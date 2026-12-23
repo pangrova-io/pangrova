@@ -452,12 +452,92 @@ class JdbcSourceRevisionReceiptIntegrationTest {
         }
     }
 
+    @Test
+    void cleanupRejectsAnUnversionedParentRootAliasButDoesNotBlockDisjointSiblingRoots() throws Exception {
+        exerciseOverlappingSourceRegistrationFence(MigratedPostgres.create(), true);
+    }
+
+    @Test
+    void parentRootAliasRegistrationPreventsTypedCleanupOfTheSameProviderKey() throws Exception {
+        exerciseOverlappingSourceRegistrationFence(MigratedPostgres.create(), false);
+    }
+
+    static void exerciseOverlappingSourceRegistrationFence(DataSource source, boolean cleanupFirst)
+            throws Exception {
+        var fixture = seedCleanupRegistrationCompetition(source, "s3://bucket/warehouse/");
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (var first = source.getConnection(); var second = source.getConnection()) {
+            first.setAutoCommit(false);
+            second.setAutoCommit(false);
+            int contender = second.unwrap(org.postgresql.PGConnection.class).getBackendPID();
+            java.util.concurrent.Future<?> outcome;
+            if (cleanupFirst) {
+                assertThat(JdbcSourceObjectCleanup.reserve(first, fixture.retiring(), true)).isPresent();
+                verifyDisjointSourceRootDoesNotWait(source, fixture.incoming());
+                outcome = executor.submit(() -> {
+                    assertThatThrownBy(() -> registerOverlappingSource(second, fixture.incoming()))
+                            .hasMessageContaining("Source object version is held by exact cleanup");
+                    return null;
+                });
+            } else {
+                registerOverlappingSource(first, fixture.incoming());
+                outcome = executor.submit(() -> {
+                    assertThat(JdbcSourceObjectCleanup.reserve(second, fixture.retiring(), true)).isEmpty();
+                    return null;
+                });
+            }
+            completeAfterContenderWaits(first, contender, true);
+            outcome.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private static void verifyDisjointSourceRootDoesNotWait(DataSource source, SourcePublicationReservation incoming)
+            throws SQLException {
+        var table = incoming.base();
+        var sibling = new SourceTableState(table.key(), table.tableId(), "s3://bucket/warehouse/peer.lance",
+                1, 1, 0, 0, SHA, new byte[]{1});
+        var reservation = competingReservation(sibling, incoming.executionId(), incoming.fingerprint(),
+                incoming.exactRevisionScopeSha256());
+        try (var unrelated = source.getConnection()) {
+            unrelated.setAutoCommit(false);
+            try (var timeout = unrelated.createStatement()) {
+                timeout.execute("SET LOCAL lock_timeout='500ms'");
+            }
+            JdbcSourceCleanupRegistrationFence.lock(unrelated, reservation);
+            unrelated.rollback();
+        }
+    }
+
+    private static void registerOverlappingSource(Connection connection, SourcePublicationReservation reservation)
+            throws SQLException {
+        var deployment = new SourceCatalogDeployment("source-scope", "source-instance", 1);
+        var objects = List.of(new SourceObjectPage.ObjectReference(reservation.manifestRelativePath(), 7,
+                        SourceObjectPurpose.SOURCE),
+                new SourceObjectPage.ObjectReference("table.lance/_pangrova/staged/transaction-"
+                        + "c".repeat(64) + ".pb", 11, SourceObjectPurpose.SOURCE));
+        byte[] digest = SourceObjectPage.digest(objects);
+        var base = reservation.base();
+        var candidate = new AcceptedSourceSnapshot(deployment, "tenant", base.tableId(), 1, base.datasetUri(), 1,
+                reservation.manifestRelativePath(), SHA, SHA, 7, "V2", reservation.fingerprint(), 1,
+                reservation.exactRevisionScopeSha256());
+        var header = new PreparedSourcePublication(candidate, 2, objects.size(), digest, "");
+        JdbcSourceObjectRegistrar.register(connection, deployment, reservation, header,
+                new SourceObjectPage(0, "", objects, digest, true));
+    }
+
     private record CleanupCompetition(SourcePublicationReservation retiring, SourcePublicationReservation incoming) {}
 
     private static CleanupCompetition seedCleanupRegistrationCompetition(DataSource source) throws Exception {
+        return seedCleanupRegistrationCompetition(source, ROOT);
+    }
+
+    private static CleanupCompetition seedCleanupRegistrationCompetition(DataSource source, String incomingUri)
+            throws Exception {
         var key = new SourceTableKey("tenant", new SchemaTableName("db", "records"));
         var base = new SourceTableState(key, "table-id", ROOT, 1, 1, 0, 0, SHA, new byte[]{1});
-        var alias = new SourceTableState(key, "recreated-table-id", ROOT, 1, 1, 0, 0, SHA, new byte[]{1});
+        var alias = new SourceTableState(key, "recreated-table-id", incomingUri, 1, 1, 0, 0, SHA, new byte[]{1});
         var retiring = competingReservation(base, "retiring", FINGERPRINT, SCOPE);
         // A different route profile digest cannot bypass a fence for the same literal URI.
         var incoming = competingReservation(alias, "incoming", "b".repeat(64), "e".repeat(64));
@@ -660,15 +740,16 @@ class JdbcSourceRevisionReceiptIntegrationTest {
                     base_version,state,manifest_relative_path,published_version,schema_sha256,intent_owner_id,
                     intent_owner_incarnation,intent_owner_token,exact_revision_scope_sha256,exact_receipt_protocol)
                 VALUES(?,?,'source-scope','source-instance',1,'tenant','db','records',?,
-                    's3://bucket/warehouse/table.lance',1,1,0,'PREPARING',?,1,decode(repeat('ab',32),'hex'),
+                    ?,1,1,0,'PREPARING',?,1,decode(repeat('ab',32),'hex'),
                     'coordinator','process',1,?,?)
                 """)) {
             statement.setString(1, reservation.fingerprint());
             statement.setString(2, reservation.executionId());
             statement.setString(3, reservation.base().tableId());
-            statement.setString(4, reservation.manifestRelativePath());
-            statement.setString(5, reservation.exactRevisionScopeSha256());
-            statement.setObject(6, reservation.receiptProtocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3
+            statement.setString(4, reservation.base().datasetUri());
+            statement.setString(5, reservation.manifestRelativePath());
+            statement.setString(6, reservation.exactRevisionScopeSha256());
+            statement.setObject(7, reservation.receiptProtocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3
                     ? reservation.receiptProtocol() : null);
             statement.executeUpdate();
         }

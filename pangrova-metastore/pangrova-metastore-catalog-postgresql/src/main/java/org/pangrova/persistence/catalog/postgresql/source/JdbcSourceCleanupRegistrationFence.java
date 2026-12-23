@@ -1,15 +1,23 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.SourceObjectPage.ObjectReference;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /** Serializes exact sidecar cleanup versus new object registration for one literal dataset location. */
 final class JdbcSourceCleanupRegistrationFence {
     private static final String LOCK = "SELECT pg_advisory_xact_lock(hashtextextended(?, 1406211451))";
+    private static final String LOCK_ANCESTORS = """
+            SELECT pg_advisory_xact_lock_shared(hashtextextended(path, 1406211451))
+            FROM unnest(CAST(? AS text[])) WITH ORDINALITY AS roots(path, depth)
+            ORDER BY depth
+            """;
 
     private JdbcSourceCleanupRegistrationFence() {}
 
@@ -18,18 +26,59 @@ final class JdbcSourceCleanupRegistrationFence {
                 || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
             throw new IllegalStateException("Source cleanup registration requires a READ COMMITTED transaction");
         }
-        try (var query = connection.prepareStatement(LOCK)) {
-            query.setString(1, reservation.base().datasetUri());
+        var scope = scope(reservation);
+        // Every managed transaction writes one candidate or reserves one cleanup. Lock its
+        // parents in increasing depth order, then its own root. Two sibling roots can still
+        // register concurrently; a parent/child pair must not race on a shared provider key.
+        var names = connection.createArrayOf("text", scope.ancestors().toArray());
+        try (var query = connection.prepareStatement(LOCK_ANCESTORS)) {
+            query.setArray(1, names);
             query.execute();
+        } finally {
+            names.free();
+        }
+        try (var query = connection.prepareStatement(LOCK)) {
+            query.setString(1, scope.location());
+            query.execute();
+        }
+    }
+
+    static StoragePrefix scope(SourcePublicationReservation reservation) {
+        String location = reservation.base().datasetUri();
+        var provider = StorageObjectScope.requireRemoteProvider(location);
+        String scheme = provider.name().toLowerCase(Locale.ROOT);
+        var canonical = StorageObjectScope.canonical(scheme, location);
+        return new StoragePrefix(provider.name(), scheme + "://" + canonical.getRawAuthority() + "/",
+                canonical.getRawPath().substring(1).replaceAll("/+$", ""));
+    }
+
+    record StoragePrefix(String provider, String bucketPrefix, String rootKey) {
+        String location() { return bucketPrefix + rootKey; }
+
+        List<String> ancestors() {
+            if (rootKey.isEmpty()) return List.of();
+            var parents = new ArrayList<String>();
+            parents.add(bucketPrefix);
+            for (int separator = rootKey.indexOf('/'); separator >= 0;
+                    separator = rootKey.indexOf('/', separator + 1)) {
+                parents.add(bucketPrefix + rootKey.substring(0, separator));
+            }
+            return parents;
+        }
+
+        String objectKey(String relativePath) {
+            return rootKey.isEmpty() ? relativePath : rootKey + "/" + relativePath;
         }
     }
 
     static void requireUnreserved(Connection connection, SourcePublicationReservation reservation,
             List<ObjectReference> page) throws SQLException {
         // The route fingerprint includes profile name and root; never use a different hash as
-        // evidence of a different physical object at the same literal location. The version itself
+        // evidence of a different physical object at a potentially overlapping bucket path. The version itself
         // can establish disjointness only when the new registration has an exact receipt.
-        var paths = connection.createArrayOf("text", page.stream().map(ObjectReference::relativePath).toArray());
+        var scope = scope(reservation);
+        var paths = connection.createArrayOf("text", page.stream()
+                .map(object -> scope.objectKey(object.relativePath())).toArray());
         try {
             var versions = connection.createArrayOf("text", page.stream()
                     .map(object -> reservation.receiptProtocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3
@@ -37,17 +86,18 @@ final class JdbcSourceCleanupRegistrationFence {
                     .toArray());
             try (var query = connection.prepareStatement("""
                     SELECT 1 FROM unnest(CAST(? AS text[]),CAST(? AS text[])) AS incoming(path,version)
-                    JOIN managed_source_objects older ON older.relative_path=incoming.path
+                    JOIN managed_source_objects older ON older.exact_revision_key=incoming.path
                     JOIN managed_source_publications p ON p.fingerprint=older.fingerprint
                     JOIN managed_source_cleanup_batches b
                         ON b.fingerprint=older.fingerprint AND b.cleanup_id=older.cleanup_id
-                    WHERE p.dataset_uri=? AND older.exact_revision_provider IS NOT NULL
+                    WHERE starts_with(p.dataset_uri,?) AND older.exact_revision_provider=?
                         AND (incoming.version='' OR older.exact_revision_version=incoming.version)
                     LIMIT 1
                     """)) {
                 query.setArray(1, paths);
                 query.setArray(2, versions);
-                query.setString(3, reservation.base().datasetUri());
+                query.setString(3, scope.bucketPrefix());
+                query.setString(4, scope.provider());
                 try (var result = query.executeQuery()) {
                     if (result.next()) {
                         throw new IllegalStateException("Source object version is held by exact cleanup");

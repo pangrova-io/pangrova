@@ -26,8 +26,16 @@ final class JdbcSourceRevisionCleanup {
     private static final String LIVE_SIBLING = """
             SELECT 1 FROM managed_source_objects other JOIN managed_source_publications p
                 ON p.fingerprint=other.fingerprint
-            WHERE other.relative_path=o.relative_path AND p.dataset_uri=?
-                AND p.fingerprint<>o.fingerprint AND p.state<>'ABORTED' AND other.deleted_at IS NULL
+            CROSS JOIN (VALUES (CAST(? AS text),CAST(? AS text))) AS reserved(dataset_uri,bucket_prefix)
+            WHERE p.fingerprint<>o.fingerprint AND p.state<>'ABORTED' AND other.deleted_at IS NULL
+                AND (
+                    (other.relative_path=o.relative_path AND p.dataset_uri=reserved.dataset_uri)
+                    OR (starts_with(p.dataset_uri,reserved.bucket_prefix)
+                        AND starts_with(reserved.bucket_prefix||o.exact_revision_key,
+                            rtrim(p.dataset_uri,'/')||'/')
+                        AND other.relative_path=substring(reserved.bucket_prefix||o.exact_revision_key
+                            FROM char_length(rtrim(p.dataset_uri,'/'))+2))
+                )
             """;
 
     private JdbcSourceRevisionCleanup() {}
@@ -35,6 +43,7 @@ final class JdbcSourceRevisionCleanup {
     static Optional<SourceCleanupBatch> reserve(Connection connection, SourcePublicationReservation reservation)
             throws SQLException {
         JdbcSourceCleanupRegistrationFence.lock(connection, reservation);
+        var scope = JdbcSourceCleanupRegistrationFence.scope(reservation);
         var replay = reservedBatch(connection, reservation);
         if (replay.isPresent()) {
             var original = batch(connection, reservation, replay.orElseThrow());
@@ -52,7 +61,8 @@ final class JdbcSourceRevisionCleanup {
                 + " ORDER BY o.relative_path COLLATE \"C\" LIMIT ? FOR UPDATE OF o")) {
             statement.setString(1, reservation.fingerprint());
             statement.setString(2, reservation.base().datasetUri());
-            statement.setInt(3, SourceCleanupBatch.MAX_EXACT_OBJECTS);
+            statement.setString(3, scope.bucketPrefix());
+            statement.setInt(4, SourceCleanupBatch.MAX_EXACT_OBJECTS);
             try (var result = statement.executeQuery()) {
                 readMembers(result, reservation, objects, revisions);
             }
@@ -105,6 +115,7 @@ final class JdbcSourceRevisionCleanup {
             query.setString(1, reservation.fingerprint());
             query.setString(2, cleanupId);
             query.setString(3, reservation.base().datasetUri());
+            query.setString(4, JdbcSourceCleanupRegistrationFence.scope(reservation).bucketPrefix());
             try (var result = query.executeQuery()) {
                 return result.next();
             }
