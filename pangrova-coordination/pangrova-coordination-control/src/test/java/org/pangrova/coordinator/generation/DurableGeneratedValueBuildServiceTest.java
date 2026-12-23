@@ -206,14 +206,31 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
     }
 
     static void verifyMultiColumnBuilds(javax.sql.DataSource db, boolean interruptedRelease) throws Exception {
+        verifyMultiColumnBuilds(db, interruptedRelease, false);
+    }
+
+    static void verifyDurableGeneratedExportTemplate(javax.sql.DataSource db) throws Exception {
+        verifyMultiColumnBuilds(db, false, true);
+    }
+
+    private static void verifyMultiColumnBuilds(javax.sql.DataSource db, boolean interruptedRelease,
+            boolean vectorFixture) throws Exception {
         var original = definitions().getDefinitions(0);
         var generated = GeneratedColumnSet.newBuilder().setSchemaVersion(1)
                 .addDefinitions(original.toBuilder().clearSourceColumns().addSourceColumns("title"))
                 .addDefinitions(original.toBuilder().setTargetColumn("body_embedding")
                         .clearSourceColumns().addSourceColumns("body")).build();
         var fields = new java.util.ArrayList<>(GeneratedBuildTestConnectors.sdkColumns());
-        fields.add(new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column("body_embedding",
-                org.pangrova.types.enums.PangrovaType.VARBINARY));
+        if (vectorFixture) {
+            var type = new org.pangrova.types.VectorType(768, org.pangrova.types.enums.VectorElementType.FLOAT);
+            fields.set(2, new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column("embedding",
+                    org.pangrova.types.enums.PangrovaType.VECTOR, java.util.OptionalInt.of(3), type));
+            fields.add(new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column("body_embedding",
+                    org.pangrova.types.enums.PangrovaType.VECTOR, java.util.OptionalInt.of(4), type));
+        } else {
+            fields.add(new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column("body_embedding",
+                    org.pangrova.types.enums.PangrovaType.VARBINARY));
+        }
         var connector = new SnapshotConnector(GeneratedColumnMetadataCodec.encode(generated), SNAPSHOT,
                 () -> {}, fields);
         var handle = new ConnectorCatalogHandle(new CatalogDescriptor("lake", CatalogType.CONNECTOR, "test",
@@ -294,13 +311,13 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 Instant.now()));
         assertThat(index.state()).isEqualTo(org.pangrova.persistence.generation.api.enums.SnapshotPinState.INTENDED);
         assertThat(jobs.findSnapshotPin(TENANT, index.pinOwner())).isPresent();
-        verifyRetainedReadAndCleanup(db, jobs, registry, buildService, first, interruptedRelease);
+        verifyRetainedReadAndCleanup(db, jobs, registry, buildService, first, interruptedRelease, vectorFixture);
     }
 
     /** Ordinary real PG publication/retention and drain fixture, not actual Native object IO. */
     private static void verifyRetainedReadAndCleanup(javax.sql.DataSource db, PostgresGenerationJobStore jobs,
             FixedCatalogRegistry registry, DurableGeneratedValueBuildService service,
-            List<GenerationJobKey> keys, boolean interruptedRelease) throws Exception {
+            List<GenerationJobKey> keys, boolean interruptedRelease, boolean vectorFixture) throws Exception {
         var selectedJob = jobs.findJob(TENANT, keys.get(0).jobId()).orElseThrow();
         var other = keys.stream().filter(key -> !key.jobId().equals(selectedJob.jobId())).findFirst().orElseThrow();
         var otherJob = jobs.findJob(TENANT, other.jobId()).orElseThrow();
@@ -357,7 +374,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
             var resolver = new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
                     publications, jobs, validator::validate);
             verifyUnsignedDurableTemplate(db, resolver, selectedJob, column, actualSplits, selected,
-                    read.executionId(), catalogWire);
+                    read.executionId(), catalogWire, vectorFixture);
             assertThat(resolver.resolveRetainedTemplate(TENANT, selectedJob.sourceId(), column, SNAPSHOT,
                     actualSplits, selected, read.executionId())).isPresent();
             assertThat(readReferences(db, read.executionId())).isEqualTo(1);
@@ -511,7 +528,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
             org.pangrova.generation.api.job.GenerationJob selectedJob, String column,
             List<org.pangrova.protocol.v2.DataSplit> actualSplits,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String executionId,
-            org.pangrova.protocol.v2.CatalogExecutionBinding catalogWire) throws Exception {
+            org.pangrova.protocol.v2.CatalogExecutionBinding catalogWire, boolean vectorFixture) throws Exception {
         var durable = resolver.prepareDurableTemplate(TENANT, selectedJob.sourceId(), column, SNAPSHOT,
                 actualSplits, selected).orElseThrow();
         assertThat(durable.artifact().getArtifactId()).isEqualTo(selectedJob.artifactId());
@@ -519,6 +536,11 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         assertThat(durable.artifact().hasBindingChecksum()).isFalse();
         assertThat(durable.definitionSnapshot()).isPresent();
         assertThat(readReferences(db, executionId)).isZero();
+        if (vectorFixture) {
+            org.pangrova.coordinator.feature.GeneratedExportTemplateFixture.verify(
+                    resolver, selected, actualSplits, TENANT, selectedJob.sourceId(), column, durable);
+            assertThat(readReferences(db, executionId)).isZero();
+        }
         assertThatThrownBy(() -> resolver.prepareDurableTemplate(TENANT, selectedJob.sourceId(), column,
                 SNAPSHOT, actualSplits.subList(0, 1), selected))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("exactly cover");
