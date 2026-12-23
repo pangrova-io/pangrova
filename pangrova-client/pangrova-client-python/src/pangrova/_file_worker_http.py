@@ -60,14 +60,17 @@ class FileWorkerHttp:
                     raise PangrovaError("Could not enforce the FILE range deadline") from None
             self._deadline_changed.notify()
 
-    def _disarm_range(self, sock: socket) -> None:
+    def _disarm_range(self, sock: socket) -> bool:
         with self._deadline_changed:
-            self._range_deadlines.pop(sock, None)
+            deadline = self._range_deadlines.pop(sock, None)
             self._deadline_changed.notify()
+            # A watchdog that already claimed this socket may still be shutting
+            # it down. Never offer it for another request, even on full ACK.
+            return deadline is not None and monotonic() < deadline
 
     def _watch_ranges(self) -> None:
         # One watcher per active transport, not one timer/thread per request.
-        # The registry contains only currently armed non-reusable range sockets.
+        # The registry contains only sockets owned by currently admitted requests.
         while True:
             with self._deadline_changed:
                 if not self._range_deadlines:
@@ -85,7 +88,7 @@ class FileWorkerHttp:
                 for sock in expired:
                     del self._range_deadlines[sock]
             # shutdown interrupts an aggregate HTTP/TLS read even if each recv
-            # was individually within its idle timeout. No socket is reused here.
+            # was individually within its idle timeout. A claimed socket cannot return to the idle pool.
             for sock in expired:
                 try:
                     sock.shutdown(SHUT_RDWR)
@@ -138,12 +141,21 @@ class FileWorkerHttp:
         try:
             if not reuse_ack:
                 headers = {**headers, "Connection": "close"}
-            connection.request(method, path, body=data, headers=headers)
             if range_deadline is not None:
-                if reuse_ack or connection.sock is None:
-                    raise OSError("Cannot arm an exact non-reusable FILE range socket")
+                # Connect under the remaining socket timeout, then arm before
+                # the first HTTP header/body byte is sent. A slow local source
+                # may block its own read; it cannot keep the socket authorized.
+                if connection.sock is None:
+                    connection.connect()
+                remaining = range_deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("FILE request deadline expired")
                 range_socket = connection.sock
+                if range_socket is None:
+                    raise OSError("Cannot arm the exact FILE request socket")
+                range_socket.settimeout(min(timeout, remaining))
                 self._arm_range(range_socket, range_deadline)
+            connection.request(method, path, body=data, headers=headers)
             with connection.getresponse() as response:
                 lengths = response.headers.get_all("Content-Length", ())
                 framed_ack = (reuse_ack and response.status == 200 and not response.will_close
@@ -151,9 +163,13 @@ class FileWorkerHttp:
                               and len(lengths) == 1 and response.length is not None and response.length > 0)
                 yield response
                 reusable = framed_ack and response.isclosed() and response.length == 0
+                if reuse_ack and range_deadline is not None and monotonic() >= range_deadline:
+                    reusable = False
+                    raise TimeoutError("FILE request deadline expired")
         finally:
             if range_socket is not None:
-                self._disarm_range(range_socket)
+                live = self._disarm_range(range_socket)
+                reusable = reusable and live
             self._release(origin, connection, reusable)
 
     def close(self) -> None:

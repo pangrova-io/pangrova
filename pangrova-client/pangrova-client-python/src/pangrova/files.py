@@ -463,7 +463,12 @@ class FileClient:
         path = "/v1/file-space/" + resource
         if fields:
             path += "?" + urlencode(fields)
-        reuse_ack = resource.startswith("multipart/") and method in {"POST", "PUT"}
+        multipart = resource == "multipart" or resource.startswith("multipart/")
+        reuse_ack = multipart and method in {"POST", "PUT"}
+        if multipart:
+            # Bound the entire authorized transfer, not only consecutive idle
+            # socket operations; a slow acknowledgment is not proof of success.
+            range_deadline = monotonic() + self._remaining(grant)
         timeout = self._remaining(grant, range_deadline)
         with ExitStack() as stack:
             try:
@@ -478,8 +483,12 @@ class FileClient:
                 self._remaining(grant, range_deadline)
             if not 200 <= response.status < 300:
                 code = self._admission_refusal_code(response, resource, method)
+                if multipart:
+                    self._remaining(grant, range_deadline)
                 raise RequestError(response.status, code, "FILE Worker rejected authorized operation")
             yield response
+            if multipart:
+                self._remaining(grant, range_deadline)
 
     @staticmethod
     def _admission_refusal_code(response, resource: str, method: str) -> str | None:

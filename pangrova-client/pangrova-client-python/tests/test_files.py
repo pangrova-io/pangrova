@@ -552,6 +552,8 @@ class MultipartFixture:
         self.drop_part_reply = False
         self.worker_peers = []
         self.after_begin = None
+        self.slow_ack = False
+        self.slow_ack_disconnected = threading.Event()
 
     @contextmanager
     def worker(self, tls=None):
@@ -570,11 +572,29 @@ class MultipartFixture:
             def log_message(self, *args):
                 pass
 
+            def handle(self):
+                try:
+                    super().handle()
+                except ssl.SSLError as failure:
+                    if failure.reason != "UNEXPECTED_EOF_WHILE_READING":
+                        raise
+
             def send_json(self, body, status=200):
                 payload = json.dumps(body).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
+                if owner.slow_ack:
+                    import time
+                    try:
+                        for byte in payload:
+                            self.wfile.write(bytes([byte]))
+                            self.wfile.flush()
+                            time.sleep(0.035)
+                    except (BrokenPipeError, ConnectionResetError, SSLEOFError):
+                        owner.slow_ack_disconnected.set()
+                        self.close_connection = True
+                    return
                 self.wfile.write(payload)
 
             def do_POST(self):
@@ -609,7 +629,7 @@ class MultipartFixture:
                 while length:
                     part = self.rfile.read(min(64 * 1024, length))
                     if not part:
-                        self.send_error(400)
+                        self.close_connection = True
                         return
                     length -= len(part)
                     digest.update(part)
@@ -708,6 +728,111 @@ class MultipartClientTest(unittest.TestCase):
                 self.assertGreaterEqual(idle_socket.fileno(), 0)
             self.assertEqual(idle_socket.fileno(), -1)
             self.assertIsNone(new_files._worker_http._idle)
+
+    def test_multipart_slow_tls_ack_after_grant_expiry_preserves_uncertainty(self):
+        import io
+        import time
+        from pathlib import Path
+        from pangrova.files import MultipartOutcomeUncertain, MultipartReceipt
+
+        root = Path(__file__).resolve().parents[3]
+        tls_root = root / ("pangrova-testing/pangrova-testing-integration-tests/"
+                           "src/test/resources/shuffle-fixture/tls")
+        tls = str(tls_root / "localhost-cert.pem"), str(tls_root / "localhost-key.pem")
+        for phase in ("part", "complete"):
+            with self.subTest(phase=phase):
+                fixture = MultipartFixture(part_size=4)
+                with fixture.worker(tls) as origin:
+                    coord = fixture.coord(origin)
+                    original = coord.override
+                    short = False
+
+                    def grant(method, path, body):
+                        status, payload = original(method, path, body)
+                        if short:
+                            payload["expiresAtEpochMillis"] = int((datetime.now(timezone.utc)
+                                + timedelta(milliseconds=450)).timestamp() * 1000)
+                        return status, payload
+
+                    coord.override = grant
+                    with coordinator(coord, tls) as url, Client(url, ca_file=tls[0]) as client:
+                        files = FileClient(client, worker_origins=[origin], ca_file=tls[0], timeout=3)
+                        saved = []
+                        source = io.BytesIO(b"abcdefgh")
+                        receipt = files.begin_upload(self.location, total_bytes=8, content_type="image/png")
+                        receipt = files.bind_upload_source(receipt, source, saved.append)
+                        receipt = files.upload_next_part(receipt, source, saved.append)
+                        if phase == "complete":
+                            receipt = files.upload_next_part(receipt, source, saved.append)
+                        short = True
+                        fixture.slow_ack = True
+                        started = time.monotonic()
+                        with self.assertRaises(MultipartOutcomeUncertain) as lost:
+                            if phase == "part":
+                                files.upload_next_part(receipt, source, saved.append)
+                            else:
+                                files.complete_upload(receipt, saved.append)
+                        self.assertLess(time.monotonic() - started, 1.1)
+                        pending = MultipartReceipt.from_dict(saved[-1].to_dict())
+                        self.assertEqual(pending, lost.exception.receipt)
+                        self.assertEqual(pending.accepted_bytes, 4 if phase == "part" else 8)
+                        self.assertEqual(pending.part_attempted, 2 if phase == "part" else None)
+                        self.assertEqual(pending.completion_attempted, phase == "complete")
+                        self.assertEqual(fixture.part_sizes, [4, 4])
+                        self.assertEqual(fixture.completion_calls, int(phase == "complete"))
+                        self.assertIsNone(files._worker_http._idle)
+                        self.assertFalse(files._worker_http._range_deadlines)
+                        self.assertTrue(fixture.slow_ack_disconnected.wait(1))
+                        with self.assertRaises(ValueError):
+                            files.upload_next_part(pending, source, saved.append)
+                        with self.assertRaises(ValueError):
+                            files.complete_upload(pending, saved.append)
+                        # A fresh unrelated session remains usable, without replaying this mutation.
+                        fixture.slow_ack = False
+                        short = False
+                        files.begin_upload(self.location, total_bytes=4, content_type="image/png")
+                        self.assertEqual(fixture.part_sizes, [4, 4])
+
+    def test_multipart_absolute_timeout_cuts_slow_connected_send(self):
+        import io
+        import time
+        from pathlib import Path
+        from pangrova.files import MultipartOutcomeUncertain
+
+        class SlowSource(io.BytesIO):
+            slow = False
+
+            def read(self, size=-1):
+                if self.slow:
+                    time.sleep(0.08)
+                return super().read(size)
+
+        root = Path(__file__).resolve().parents[3]
+        tls_root = root / ("pangrova-testing/pangrova-testing-integration-tests/"
+                           "src/test/resources/shuffle-fixture/tls")
+        tls = str(tls_root / "localhost-cert.pem"), str(tls_root / "localhost-key.pem")
+        fixture = MultipartFixture(part_size=32)
+        with fixture.worker(tls) as origin, coordinator(fixture.coord(origin), tls) as url:
+            with Client(url, ca_file=tls[0]) as client:
+                files = FileClient(client, worker_origins=[origin], ca_file=tls[0], timeout=0.45, chunk_bytes=2)
+                saved = []
+                source = SlowSource(b"abcd" * 8)
+                receipt = files.begin_upload(self.location, total_bytes=32, content_type="image/png")
+                receipt = files.bind_upload_source(receipt, source, saved.append)
+                source.slow = True
+                start = time.monotonic()
+                with self.assertRaises(MultipartOutcomeUncertain) as lost:
+                    files.upload_next_part(receipt, source, saved.append)
+                self.assertLess(time.monotonic() - start, 1.1)
+                self.assertEqual(saved[-1], lost.exception.receipt)
+                self.assertEqual(saved[-1].accepted_bytes, 0)
+                self.assertEqual(saved[-1].part_attempted, 1)
+                self.assertFalse(fixture.part_sizes)
+                self.assertFalse(files._worker_http._range_deadlines)
+                self.assertIsNone(files._worker_http._idle)
+                self.assertEqual(fixture.completion_calls, 0)
+                with self.assertRaises(ValueError):
+                    files.upload_next_part(saved[-1], source, saved.append)
 
     def test_idle_tls_application_data_is_discarded_before_next_mutation(self):
         import io
