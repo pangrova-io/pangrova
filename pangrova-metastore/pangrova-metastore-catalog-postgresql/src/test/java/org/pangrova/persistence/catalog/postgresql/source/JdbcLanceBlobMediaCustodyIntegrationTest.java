@@ -29,6 +29,66 @@ class JdbcLanceBlobMediaCustodyIntegrationTest {
         }
     }
 
+    @Test
+    void originalTwoDatasetOwnersHoldTheSharedVersionUntilTheLastReceipt() throws Exception {
+        exerciseSharedOwnerLifetime(MigratedPostgres.create());
+    }
+
+    static void exerciseSharedOwnerLifetime(DataSource source) throws SQLException {
+        var retained = new ExactObjectRevision(StorageType.S3, "f".repeat(64),
+                "warehouse/table.lance/_pangrova/prepared/shared.manifest", "original-version", 11);
+        var other = new ExactObjectRevision(retained.provider(), retained.scopeSha256(), retained.objectKey(),
+                "replacement-version", retained.sizeBytes());
+        String datasetA = "original-a";
+        String datasetB = "original-b";
+        String uri = "s3://bucket/warehouse/table.lance";
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                DatasetMediaCleanupAssertions.addDatasetMediaOwner(connection, datasetA, retained, "bucket", true);
+                DatasetMediaCleanupAssertions.addDatasetMediaOwner(connection, datasetB, retained, "bucket", true);
+                assertThat(JdbcLanceBlobRetention.activeDatasetMedia(connection, uri, List.of(retained))).isTrue();
+                assertThat(JdbcLanceBlobRetention.activeDatasetMedia(connection, uri, List.of(other))).isFalse();
+                // Only metadata transitions and owner lookups: a missing hold is never a deletion permit.
+                beginMediaRelease(connection, datasetA);
+                assertThat(JdbcLanceBlobRetention.activeDatasetMedia(connection, uri, List.of(retained))).isTrue();
+                finishMediaRelease(connection, datasetA);
+                assertThat(JdbcLanceBlobRetention.activeDatasetMedia(connection, uri, List.of(retained))).isTrue();
+                beginMediaRelease(connection, datasetB);
+                assertThat(JdbcLanceBlobRetention.activeDatasetMedia(connection, uri, List.of(retained))).isTrue();
+                finishMediaRelease(connection, datasetB);
+                assertThat(JdbcLanceBlobRetention.activeDatasetMedia(connection, uri, List.of(retained))).isFalse();
+                assertThat(JdbcLanceBlobRetention.activeDatasetMedia(connection, uri, List.of(other))).isFalse();
+            } finally {
+                connection.rollback();
+            }
+        }
+    }
+
+    private static void beginMediaRelease(Connection connection, String dataset) throws SQLException {
+        updateOwner(connection, dataset, "UPDATE training_dataset_lifecycle SET state='RETIRING'");
+        updateOwner(connection, dataset, """
+                UPDATE dataset_source_retention_members SET pin_state='RELEASING',
+                    release_claim_id=gen_random_uuid(),release_claimed_at=clock_timestamp(),
+                    release_action='UNPIN_CONFIRMED'
+                """);
+        updateOwner(connection, dataset, "UPDATE training_dataset_lifecycle SET pin_state='RELEASING'");
+    }
+
+    private static void finishMediaRelease(Connection connection, String dataset) throws SQLException {
+        updateOwner(connection, dataset, """
+                UPDATE dataset_source_retention_members SET pin_state='RELEASED',release_ack_at=clock_timestamp()
+                """);
+        updateOwner(connection, dataset, "UPDATE training_dataset_lifecycle SET state='RETIRED',pin_state='RELEASED'");
+    }
+
+    private static void updateOwner(Connection connection, String dataset, String update) throws SQLException {
+        try (var statement = connection.prepareStatement(update + " WHERE dataset_name=?")) {
+            statement.setString(1, dataset);
+            assertThat(statement.executeUpdate()).isOne();
+        }
+    }
+
     static void exercise(DataSource source, boolean retirementFirst, boolean commitFirst) throws Exception {
         var owner = seedCleanupRegistrationCompetition(source).retiring();
         var revision = new ExactObjectRevision(StorageType.S3, owner.exactRevisionScopeSha256(),
