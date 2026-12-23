@@ -558,6 +558,37 @@ public interface TrainingDatasetLifecycleStore {
     /** Publishes a retained logical source identity without creating a physical realization. */
     Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now);
 
+    /** Next unverified original declaration; the owner remains PUBLISHING and inaccessible to readers. */
+    default Optional<DatasetMediaPageDeclaration.Page> nextPagedMediaProof(Key key, Intent intent, Instant now) {
+        throw new UnsupportedOperationException("Paged media proof is unavailable");
+    }
+
+    /** Rechecks the original retained source custody for a single page during provider verification. */
+    default void requirePagedMediaPublicationCustody(Key key, Intent intent, int ordinal, Instant now) {
+        throw new UnsupportedOperationException("Paged media custody is unavailable");
+    }
+
+    /** Commit only one exact independently verified page behind its original publication owner. */
+    default void recordPagedMediaProof(Key key, Intent intent, int ordinal,
+            DatasetExternalMediaManifest proof, Instant now) {
+        throw new UnsupportedOperationException("Paged media proof is unavailable");
+    }
+
+    /** Atomically makes the complete original proof tree visible under the original snapshot owner. */
+    default Version markPagedSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now) {
+        throw new UnsupportedOperationException("Paged media publication is unavailable");
+    }
+
+    /** Read one original declaration page, not an access grant. */
+    default Optional<DatasetMediaPageDeclaration.Page> externalMediaDeclarationPage(Key key, int ordinal) {
+        throw new UnsupportedOperationException("Paged media declaration read is unavailable");
+    }
+
+    /** Resolve one exact immutable member to its original page without reconstructing the roster. */
+    default Optional<Integer> externalMediaDeclarationOrdinal(Key key, String memberId) {
+        throw new UnsupportedOperationException("Paged media declaration lookup is unavailable");
+    }
+
     /** Persist one exact, bounded declaration page of the original Dataset version. */
     default void appendMediaDeclarationPage(Key key, String definitionSha256, String principal,
             DatasetMediaPageDeclaration.Page page, Instant now) {

@@ -705,12 +705,6 @@ public final class TrainingDatasetStatementService {
         var candidate = requireOwner(key, session);
         Version version = requireVersion(key);
         var stored = authorizePublicSources(version, candidate, session);
-        // A paged declaration must never silently pass through the ordinary snapshot publication path.
-        var media = CanonicalJsonMapper.readValueUnchecked(candidate.definitionJson(),
-                com.fasterxml.jackson.databind.JsonNode.class).get("external_media");
-        if (DatasetMediaPageDeclaration.isPaged(media)) {
-            throw invalid("Paged external media requires its original complete verified page publication");
-        }
         if (version.definition().publicMaterializedVector(stored.size())
                 || isPublicOssBlobPublication(version, stored) || hasExternalMedia(candidate)) {
             return withPublicMaterializedOwner(session, checkOwner ->
@@ -729,6 +723,16 @@ public final class TrainingDatasetStatementService {
             // A logical publication has no physical export to refresh.
             validateRetainedSource(version);
             if (hasExternalMedia(candidate)) {
+                var originalDefinition = validator.validatePublic(candidate.definitionJson(), false);
+                if (TrainingDatasetDefinitionValidator.pagedExternalMedia(originalDefinition).isPresent()) {
+                    var page = lifecycle.externalMediaPage(key, 0).orElseThrow();
+                    if (!Sha256Digests.equalSha256(page.definitionSha256(), candidate.definitionSha256())
+                            || !page.retainThrough().equals(version.definition().retentionUntil())) {
+                        throw invalid("Original paged media proof no longer matches its publication");
+                    }
+                    checkOwner.run();
+                    return version;
+                }
                 var mediaRole = requireExternalMediaRole();
                 var root = lifecycle.externalMedia(key).orElseThrow();
                 if (!root.definitionSha256().equals(candidate.definitionSha256())
@@ -803,6 +807,9 @@ public final class TrainingDatasetStatementService {
         String sourceReadIdentity = selectedAtPublication.sourceIdentity();
         var publicationIdentity = new SnapshotPublication(snapshotFingerprint(version.definition(), candidate, intent,
                 sourceReadIdentity), sourceReadIdentity, clock.instant());
+        if (TrainingDatasetDefinitionValidator.pagedExternalMedia(definition).isPresent()) {
+            return publishPagedMedia(key, version, candidate, intent, publicationIdentity, session, checkOwner);
+        }
         var externalMedia = TrainingDatasetDefinitionValidator.externalMedia(definition);
         if (externalMedia.isPresent()) {
             var recipe = TrainingDatasetDefinitionValidator.externalMediaDerivation(definition);
@@ -834,6 +841,28 @@ public final class TrainingDatasetStatementService {
                     proof, decision, clock.instant());
         }
         return lifecycle.markSnapshotPublished(key, publicationIdentity, intent, clock.instant());
+    }
+
+    private Version publishPagedMedia(Key key, Version version, TrainingDatasetVersion candidate, Intent intent,
+            SnapshotPublication publication, QuerySession session, Runnable requireOwner) {
+        var next = lifecycle.nextPagedMediaProof(key, intent, clock.instant());
+        if (next.isPresent()) {
+            var page = next.orElseThrow();
+            var role = requireExternalMediaRole();
+            Runnable custody = () -> lifecycle.requirePagedMediaPublicationCustody(
+                    key, intent, page.ordinal(), clock.instant());
+            var proof = role.prove(session.userIdentity(), key.id().tenantId(), page.declaration(),
+                    candidate.definitionSha256(), version.definition().retentionUntil(), requireOwner, custody);
+            requireSourceDeployment(version);
+            validateRetainedSource(version);
+            requireOwner.run();
+            lifecycle.recordPagedMediaProof(key, intent, page.ordinal(), proof, clock.instant());
+            if (lifecycle.nextPagedMediaProof(key, intent, clock.instant()).isPresent()) {
+                return requireVersion(key);
+            }
+        }
+        requireOwner.run();
+        return lifecycle.markPagedSnapshotPublished(key, publication, intent, clock.instant());
     }
 
     private void requireDerivedMediaInput(Key target, QuerySession session, Instant outputHorizon,

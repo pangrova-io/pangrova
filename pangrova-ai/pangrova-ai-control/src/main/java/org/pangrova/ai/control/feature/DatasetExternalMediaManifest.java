@@ -214,7 +214,7 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
             Sha256Digests.requireSha256(definitionSha256, "Dataset external-media definition SHA-256");
             Objects.requireNonNull(retainThrough);
             members = List.copyOf(members);
-            if (memberCount <= 0 || memberCount > MAX_DECLARED_MEMBERS
+            if (memberCount <= 0 || memberCount > DatasetMediaPageDeclaration.MAX_MEMBERS
                     || ordinal < 0 || ordinal >= (memberCount + MAX_PAGE_MEMBERS - 1) / MAX_PAGE_MEMBERS
                     || members.size() != Math.min(MAX_PAGE_MEMBERS, memberCount - ordinal * MAX_PAGE_MEMBERS)) {
                 throw new IllegalArgumentException("Invalid exact external media page");

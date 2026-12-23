@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import org.pangrova.ai.control.feature.DatasetDefinitionJson;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
+import org.pangrova.ai.control.feature.DatasetMediaPagedProof;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
@@ -35,7 +36,7 @@ final class JdbcDatasetExternalMediaRoots {
 
     record MediaProofHeader(String definitionSha256, Instant retainThrough, int memberCount) {
         MediaProofHeader {
-            if (memberCount < 1 || memberCount > MAX_DECLARED_MEMBERS) throw invalidPages();
+            if (memberCount < 1 || memberCount > DatasetMediaPageDeclaration.MAX_MEMBERS) throw invalidPages();
         }
     }
 
@@ -66,13 +67,25 @@ final class JdbcDatasetExternalMediaRoots {
     }
 
     private record StoredMediaRoot(MediaProofHeader header, String root, List<String> pageDigests,
-            Optional<DatasetExternalMediaQualityDecision> quality, Optional<DerivationReceipt> derivation) {
+            Optional<DatasetExternalMediaQualityDecision> quality, Optional<DerivationReceipt> derivation,
+            String merkle) {
         private StoredMediaRoot {
             pageDigests = List.copyOf(pageDigests);
-            if (pageDigests.size() != (header.memberCount() + MAX_PAGE_MEMBERS - 1) / MAX_PAGE_MEMBERS
-                    || pageDigests.stream().anyMatch(digest -> !Sha256Digests.isSha256Hex(digest))) {
+            if (merkle == null) {
+                if (header.memberCount() > MAX_DECLARED_MEMBERS
+                        || pageDigests.size() != (header.memberCount() + MAX_PAGE_MEMBERS - 1) / MAX_PAGE_MEMBERS
+                        || pageDigests.stream().anyMatch(digest -> !Sha256Digests.isSha256Hex(digest))) {
+                    throw invalidPages();
+                }
+            } else if (!pageDigests.isEmpty() || !Sha256Digests.isSha256Hex(merkle)
+                    || !Sha256Digests.equalSha256(root, DatasetMediaPagedProof.root(header.definitionSha256(),
+                            header.retainThrough(), header.memberCount(), merkle))) {
                 throw invalidPages();
             }
+        }
+
+        private int pageCount() {
+            return (header.memberCount() + MAX_PAGE_MEMBERS - 1) / MAX_PAGE_MEMBERS;
         }
     }
 
@@ -80,6 +93,9 @@ final class JdbcDatasetExternalMediaRoots {
         var stored = readRoot(connection, key);
         if (stored.isEmpty()) return Optional.empty();
         var original = stored.orElseThrow();
+        if (original.merkle() != null) {
+            throw new IllegalStateException("Paged Dataset root requires bounded original media page reads");
+        }
         var header = original.header();
         var members = new ArrayList<DatasetExternalMediaManifest.Member>(header.memberCount());
         var root = new DatasetExternalMediaManifest.RootAccumulator(
@@ -90,7 +106,8 @@ final class JdbcDatasetExternalMediaRoots {
             int ordinal = 0;
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
-                    var page = checkedPage(original, ordinal++, rows.getInt(1), rows.getString(2), rows.getString(3));
+                    var page = checkedPage(
+                            connection, key, original, ordinal++, rows.getInt(1), rows.getString(2), rows.getString(3));
                     try {
                         root.appendPage(page.members());
                     } catch (IllegalArgumentException failure) {
@@ -112,14 +129,14 @@ final class JdbcDatasetExternalMediaRoots {
         var stored = readRoot(connection, key);
         if (stored.isEmpty()) return Optional.empty();
         var original = stored.orElseThrow();
-        if (ordinal < 0 || ordinal >= original.pageDigests().size()) return Optional.empty();
+        if (ordinal < 0 || ordinal >= original.pageCount()) return Optional.empty();
         try (var query = connection.prepareStatement(
                 "SELECT ordinal,members,page_sha256 FROM " + PAGES + WHERE_KEY + " AND ordinal=?")) {
             query.setInt(bindKey(query, key, 1), ordinal);
             try (var rows = query.executeQuery()) {
                 if (!rows.next()) throw invalidPages();
                 return Optional.of(checkedPage(
-                        original, ordinal, rows.getInt(1), rows.getString(2), rows.getString(3)));
+                        connection, key, original, ordinal, rows.getInt(1), rows.getString(2), rows.getString(3)));
             }
         }
     }
@@ -135,7 +152,7 @@ final class JdbcDatasetExternalMediaRoots {
     private static Optional<StoredMediaRoot> readRoot(Connection connection, Key key) throws SQLException {
         try (var query = connection.prepareStatement(
                 "SELECT definition_sha256,root_sha256,proof_metadata,page_sha256s,quality_decision,"
-                        + "derivation_recipe_sha256,derivation_previous_version FROM "
+                        + "derivation_recipe_sha256,derivation_previous_version,page_merkle_sha256 FROM "
                         + ROOTS + WHERE_KEY)) {
             bindKey(query, key, 1);
             try (var rows = query.executeQuery()) {
@@ -143,7 +160,8 @@ final class JdbcDatasetExternalMediaRoots {
                 var header = CanonicalJsonMapper.readExactValueUnchecked(rows.getString(3), MediaProofHeader.class);
                 if (!Sha256Digests.equalSha256(header.definitionSha256(), rows.getString(1))) throw invalidPages();
                 var encoded = rows.getArray(4);
-                if (encoded == null) throw invalidPages();
+                String merkle = rows.getString(8);
+                if (encoded == null && merkle == null) throw invalidPages();
                 try {
                     String root = rows.getString(2);
                     var decision = Optional.ofNullable(rows.getString(5))
@@ -153,8 +171,91 @@ final class JdbcDatasetExternalMediaRoots {
                     var predecessor = rows.getObject(7, Long.class);
                     var derivation = Optional.ofNullable(rows.getString(6))
                             .map(digest -> new DerivationReceipt(digest, predecessor));
-                    return Optional.of(new StoredMediaRoot(header, root, List.of((String[]) encoded.getArray()),
-                            decision, derivation));
+                    return Optional.of(new StoredMediaRoot(header, root,
+                            encoded == null ? List.of() : List.of((String[]) encoded.getArray()),
+                            decision, derivation, merkle));
+                } finally {
+                    if (encoded != null) encoded.free();
+                }
+            }
+        }
+    }
+
+    private static DatasetExternalMediaManifest.Page checkedPage(Connection connection, Key key,
+            StoredMediaRoot stored, int expectedOrdinal, int ordinal, String canonicalPage, String pageDigest)
+            throws SQLException {
+        var header = stored.header();
+        if (ordinal != expectedOrdinal || ordinal < 0 || ordinal >= stored.pageCount()
+                || (stored.merkle() == null
+                    && !Sha256Digests.equalSha256(pageDigest, stored.pageDigests().get(ordinal)))
+                || !Sha256Digests.equalSha256(Sha256Digests.sha256Hex(canonicalPage), pageDigest)) {
+            throw invalidPages();
+        }
+        if (stored.merkle() != null) {
+            requireProofTreePage(connection, key, stored, ordinal, pageDigest);
+        }
+        var page = CanonicalJsonMapper.readExactValueUnchecked(canonicalPage,
+                DatasetExternalMediaManifest.Member[].class);
+        return new DatasetExternalMediaManifest.Page(stored.root(), header.definitionSha256(), header.retainThrough(),
+                header.memberCount(), ordinal, List.of(page));
+    }
+
+    private static void requireProofTreePage(Connection connection, Key key, StoredMediaRoot stored,
+            int ordinal, String pageDigest) throws SQLException {
+        String current = DatasetMediaPagedProof.leaf(ordinal, pageDigest);
+        if (!Sha256Digests.equalSha256(current, proofNode(connection, key, 0, ordinal))) {
+            throw invalidPages();
+        }
+        int depth = Integer.SIZE - Integer.numberOfLeadingZeros(stored.pageCount() - 1);
+        for (int level = 0; level < depth; level++) {
+            int position = ordinal >>> level;
+            int siblingPosition = position ^ 1;
+            String sibling = (siblingPosition << level) >= stored.pageCount()
+                    ? DatasetMediaPagedProof.empty(level)
+                    : proofNode(connection, key, level, siblingPosition);
+            current = (position & 1) == 0
+                    ? DatasetMediaPagedProof.combine(current, sibling)
+                    : DatasetMediaPagedProof.combine(sibling, current);
+        }
+        if (!Sha256Digests.equalSha256(stored.merkle(), current)) throw invalidPages();
+    }
+
+    private static String proofNode(Connection connection, Key key, int level, int ordinal) throws SQLException {
+        try (var query = connection.prepareStatement("SELECT node_sha256 FROM "
+                + "training_dataset_external_media_proof_nodes" + WHERE_KEY + " AND level=? AND ordinal=?")) {
+            int i = bindKey(query, key, 1);
+            query.setInt(i++, level);
+            query.setInt(i, ordinal);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next() || !Sha256Digests.isSha256Hex(rows.getString(1))) throw invalidPages();
+                return rows.getString(1);
+            }
+        }
+    }
+
+    static Optional<DatasetMediaPageDeclaration.Page> pagedDeclaration(Connection connection, Key key,
+            DatasetMediaPageDeclaration.Header header, int ordinal) throws SQLException {
+        if (ordinal < 0 || ordinal >= header.pageCount()) return Optional.empty();
+        try (var query = connection.prepareStatement(
+                "SELECT declaration_wire,declaration_leaf_sha256,declared_siblings,declaration::text,"
+                        + "declaration_sha256 FROM " + PAGES + WHERE_KEY + " AND ordinal=?")) {
+            query.setInt(bindKey(query, key, 1), ordinal);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                var encoded = rows.getArray(3);
+                if (encoded == null || rows.getString(1) == null || rows.getString(4) == null
+                        || !Sha256Digests.equalSha256(Sha256Digests.sha256Hex(rows.getString(4)), rows.getString(5))) {
+                    throw invalidPages();
+                }
+                try {
+                    var page = new DatasetMediaPageDeclaration.Page(ordinal,
+                            DatasetExternalMediaManifest.Declaration.readExact(rows.getString(1)),
+                            List.of((String[]) encoded.getArray()));
+                    if (!page.canonicalWire().equals(rows.getString(1))
+                            || !Sha256Digests.equalSha256(page.require(header), rows.getString(2))) {
+                        throw invalidPages();
+                    }
+                    return Optional.of(page);
                 } finally {
                     encoded.free();
                 }
@@ -162,18 +263,87 @@ final class JdbcDatasetExternalMediaRoots {
         }
     }
 
-    private static DatasetExternalMediaManifest.Page checkedPage(StoredMediaRoot stored, int expectedOrdinal,
-            int ordinal, String canonicalPage, String pageDigest) {
-        var header = stored.header();
-        if (ordinal != expectedOrdinal || ordinal < 0 || ordinal >= stored.pageDigests().size()
-                || !Sha256Digests.equalSha256(pageDigest, stored.pageDigests().get(ordinal))
-                || !Sha256Digests.equalSha256(Sha256Digests.sha256Hex(canonicalPage), pageDigest)) {
-            throw invalidPages();
+    static Optional<Integer> declarationOrdinal(Connection connection, Key key, String memberId) throws SQLException {
+        try (var query = connection.prepareStatement("SELECT ordinal FROM " + PAGES + WHERE_KEY
+                + " AND declaration_wire IS NOT NULL AND declaration->'members' @> "
+                + "jsonb_build_array(jsonb_build_object('memberId',CAST(? AS text))) LIMIT 2")) {
+            query.setString(bindKey(query, key, 1), memberId);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                int ordinal = rows.getInt(1);
+                if (rows.next()) throw invalidPages();
+                return Optional.of(ordinal);
+            }
         }
-        var page = CanonicalJsonMapper.readExactValueUnchecked(canonicalPage,
-                DatasetExternalMediaManifest.Member[].class);
-        return new DatasetExternalMediaManifest.Page(stored.root(), header.definitionSha256(), header.retainThrough(),
-                header.memberCount(), ordinal, List.of(page));
+    }
+
+    static int provedPages(Connection connection, Key key) throws SQLException {
+        try (var query = connection.prepareStatement("SELECT media_proved_pages FROM training_dataset_lifecycle"
+                + WHERE_KEY)) {
+            bindKey(query, key, 1);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw invalidPages();
+                return rows.getInt(1);
+            }
+        }
+    }
+
+    static void commitPagedProof(Connection connection, Key key, int ordinal,
+            DatasetExternalMediaManifest proof) throws SQLException {
+        var members = proof.members();
+        JdbcObjectVersionCustodyFence.requireAvailable(connection, members.stream().map(member -> {
+            var version = member.object();
+            return new JdbcObjectVersionCustodyFence.VersionPin(member.profileIncarnation(), member.profileRevision(),
+                    new JdbcObjectVersionCustodyFence.ObjectVersion(
+                            version.provider().name(), version.objectKey(), version.versionId()));
+        }).toList());
+        var receipt = preparePageCommitments(connection, members).get(0);
+        try (var query = connection.prepareStatement("SELECT page_sha256 FROM " + PAGES + WHERE_KEY
+                + " AND ordinal=? AND members IS NOT NULL AND declaration_wire IS NOT NULL")) {
+            query.setInt(bindKey(query, key, 1), ordinal);
+            try (var rows = query.executeQuery()) {
+                if (rows.next()) {
+                    if (!Sha256Digests.equalSha256(receipt, rows.getString(1))) {
+                        throw new IllegalStateException("Verified original media page cannot change on replay");
+                    }
+                    return;
+                }
+            }
+        }
+        try (var update = connection.prepareStatement("UPDATE " + PAGES
+                + " SET members=CAST(? AS jsonb),page_sha256=?" + WHERE_KEY + " AND ordinal=? AND members IS NULL"
+                + " AND declaration_wire IS NOT NULL")) {
+            update.setString(1, CanonicalJsonMapper.writeValueAsStringUnchecked(members));
+            update.setString(2, receipt);
+            update.setInt(bindKey(update, key, 3), ordinal);
+            one(update, "record independent original verified Dataset media page");
+        }
+    }
+
+    static void sealPaged(Connection connection, Key key, DatasetMediaPageDeclaration.Header declaration,
+            String definitionSha256, Instant retainThrough, Instant now) throws SQLException {
+        if (provedPages(connection, key) != declaration.pageCount()) {
+            throw new IllegalStateException("Original Dataset media proof tree is incomplete");
+        }
+        String tree = proofNode(connection, key, declaration.depth(), 0);
+        String root = DatasetMediaPagedProof.root(definitionSha256, retainThrough, declaration.memberCount(), tree);
+        var previous = readRoot(connection, key);
+        if (previous.isPresent()) {
+            if (!Sha256Digests.equalSha256(root, previous.orElseThrow().root())) throw invalidPages();
+            return;
+        }
+        var header = new MediaProofHeader(definitionSha256, retainThrough, declaration.memberCount());
+        try (var insert = connection.prepareStatement("INSERT INTO " + ROOTS
+                + "(tenant_id,catalog_name,schema_name,dataset_name,version,definition_sha256,root_sha256,"
+                + "proof_metadata,recorded_at,page_merkle_sha256) VALUES(?,?,?,?,?,?,?,CAST(? AS jsonb),?,?)")) {
+            int i = bindKey(insert, key, 1);
+            insert.setString(i++, definitionSha256);
+            insert.setString(i++, root);
+            insert.setString(i++, CanonicalJsonMapper.writeValueAsStringUnchecked(header));
+            setInstant(insert, i++, now);
+            insert.setString(i, tree);
+            one(insert, "seal original complete Dataset media proof tree");
+        }
     }
 
     /**

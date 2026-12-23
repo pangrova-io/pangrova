@@ -1,5 +1,6 @@
 package org.pangrova.persistence.ai.postgresql.feature;
 
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
@@ -9,6 +10,21 @@ import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotPublication;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission;
+import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import java.util.Optional;
+import java.util.Set;
+import java.util.Map;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -91,6 +107,141 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
             assertThatThrownBy(() -> statement.executeUpdate("""
                     UPDATE training_dataset_lifecycle SET state='PUBLISHING' WHERE dataset_name='duplicate'
                     """)).hasStackTraceContaining("complete original paged declaration");
+        }
+    }
+
+    @Test
+    void originalPagedProofSurvivesRestartAndPublishesOnlyCompleteTree() throws Exception {
+        verifyPagedProof(SharedPostgresContainer.migratedDataSource("media_paged_proof"));
+    }
+
+    @Test
+    void declarationIntakeFromPriorMigrationResumesWithoutManufacturedProof() throws Exception {
+        verifyPagedProofUpgrade(SharedPostgresContainer.isolatedDataSource("media_paged_upgrade"));
+    }
+
+    static void verifyPagedProofUpgrade(DataSource db) throws Exception {
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("412").load().migrate();
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "verified"), 1);
+        var pages = pages(257, false);
+        var logical = enroll(store, key, pages.header());
+        for (var page : pages.pages()) {
+            store.appendMediaDeclarationPage(key, logical.definitionSha256(), "owner", page, logical.createdAt());
+        }
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("413").load().migrate();
+        verifyPagedProof(db, true);
+    }
+
+    static void verifyPagedProof(DataSource db) throws Exception {
+        verifyPagedProof(db, false);
+    }
+
+    private static void verifyPagedProof(DataSource db, boolean existingIntake) throws Exception {
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "verified"), 1);
+        var pages = pages(257, false);
+        TrainingDatasetVersion logical;
+        if (existingIntake) {
+            try (var c = db.getConnection()) {
+                logical = JdbcDatasetDefinitions.requireLogical(c, key);
+            }
+        } else {
+            logical = enroll(store, key, pages.header());
+            for (var page : pages.pages()) {
+                store.appendMediaDeclarationPage(key, logical.definitionSha256(), "owner", page, logical.createdAt());
+            }
+        }
+        var now = logical.createdAt();
+        var definition = store.find(key).orElseThrow().definition();
+        var scope = new DeferredAuthorizationScope(List.of(new TablePermission(
+                new QualifiedTableName("lake", "raw", "source"), Set.of("label"), Privilege.SELECT,
+                AuthorizedReadMode.SECURITY_TRANSFORMED, new PolicySnapshot(Optional.empty(),
+                Map.of("label", Optional.empty()))), new TablePermission(
+                    new QualifiedTableName("lake", "ml", "verified"), Set.of(), Privilege.ALTER,
+                    AuthorizedReadMode.NONE, PolicySnapshot.empty())), Optional.empty());
+        var intent = new Intent("owner", scope);
+        store.reservePublication(key, intent, now);
+        var hold = store.sourceHolds(key).get(0).hold();
+        store.confirmSourceHold(key, intent, hold, ignored -> {}, now);
+        String manifest = TrainingDatasetLifecycleStore.snapshotManifestSha256(definition, logical,
+                intent.principal(), DeferredAuthorizationScopeCodec.sha256(scope), hold.readIdentity());
+        var publication = new SnapshotPublication(manifest, hold.readIdentity(), now);
+        assertThatThrownBy(() -> store.markPagedSnapshotPublished(key, publication, intent, now))
+                .hasMessageContaining("incomplete");
+        assertThat(store.externalMediaPage(key, 0)).isEmpty();
+        for (var expected : pages.pages()) {
+            var restarted = JdbcDatasetReadBatchLookupTest.store(db);
+            var page = restarted.nextPagedMediaProof(key, intent, now).orElseThrow();
+            assertThat(page).isEqualTo(expected);
+            var proof = new DatasetExternalMediaManifest(logical.definitionSha256(), definition.retentionUntil(),
+                    page.declaration().members().stream()
+                            .map(member -> member.prove(member.object(), member.objectSha256(),
+                                    definition.retentionUntil())).toList());
+            if (page.ordinal() == 0) {
+                var wrong = new ArrayList<>(proof.members());
+                var first = wrong.get(0);
+                wrong.set(0, new DatasetExternalMediaManifest.Member(first.memberId(), first.stageId(),
+                        first.stageRevision(), first.profileIncarnation(), first.profileRevision(), first.path(),
+                        first.object(), "0".repeat(64), first.offset(), first.length(), first.retainedUntil()));
+                assertThatThrownBy(() -> restarted.recordPagedMediaProof(key, intent, page.ordinal(),
+                        new DatasetExternalMediaManifest(logical.definitionSha256(), definition.retentionUntil(), wrong),
+                        now)).isInstanceOf(IllegalArgumentException.class);
+                assertThat(restarted.nextPagedMediaProof(key, intent, now)).contains(page);
+            }
+            restarted.recordPagedMediaProof(key, intent, page.ordinal(), proof, now);
+            restarted.recordPagedMediaProof(key, intent, page.ordinal(), proof, now);
+            assertThat(restarted.externalMediaPage(key, page.ordinal())).isEmpty();
+            if (page.ordinal() == 0) {
+                try (var c = db.getConnection()) {
+                    c.setAutoCommit(false);
+                    var original = proof.members().get(0).object();
+                    var exact = new JdbcObjectVersionCustodyFence.ObjectVersion(
+                            original.provider().name(), original.objectKey(), original.versionId());
+                    JdbcObjectVersionCustodyFence.lock(c, List.of(exact), true);
+                    assertThat(JdbcObjectVersionCustodyFence.activeDatasetMedia(c, "S3", "bucket", List.of(exact)))
+                            .isTrue();
+                    c.rollback();
+                }
+            }
+        }
+        assertThat(store.nextPagedMediaProof(key, intent, now)).isEmpty();
+        assertThat(store.markPagedSnapshotPublished(key, publication, intent, now).state())
+                .isEqualTo(TrainingDatasetState.PUBLISHED);
+        assertThat(store.markPagedSnapshotPublished(key, publication, intent, now).state())
+                .isEqualTo(TrainingDatasetState.PUBLISHED);
+        var first = store.externalMediaPage(key, 0).orElseThrow();
+        var last = store.externalMediaPage(key, 32).orElseThrow();
+        assertThat(first.rootSha256()).isEqualTo(last.rootSha256());
+        assertThat(first.memberCount()).isEqualTo(257);
+        assertThat(last.members()).extracting(member -> member.memberId()).containsExactly("sample-000256");
+        assertThat(last.nextPage()).isNull();
+        assertThat(store.externalMediaDeclarationOrdinal(key, "sample-000256")).contains(32);
+        assertThat(store.externalMediaDeclarationPage(key, 32)).contains(pages.pages().get(32));
+        assertThatThrownBy(() -> store.externalMedia(key)).hasMessageContaining("bounded");
+        try (var c = db.getConnection(); var q = c.createStatement()) {
+            try (var rows = q.executeQuery("""
+                    SELECT page_sha256s IS NULL,page_merkle_sha256 IS NOT NULL FROM training_dataset_external_media_roots
+                    WHERE dataset_name='verified'
+                    """)) {
+                rows.next();
+                assertThat(rows.getBoolean(1)).isTrue();
+                assertThat(rows.getBoolean(2)).isTrue();
+            }
+            c.setAutoCommit(false);
+            try {
+                q.execute("ALTER TABLE training_dataset_external_media_proof_nodes "
+                        + "DISABLE TRIGGER guard_dataset_media_proof_node");
+                q.executeUpdate("""
+                        UPDATE training_dataset_external_media_proof_nodes SET node_sha256=repeat('0',64)
+                        WHERE dataset_name='verified' AND level=0 AND ordinal=0
+                        """);
+                assertThat(JdbcDatasetExternalMediaRoots.findPage(c, key, 32)).contains(last);
+                assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.findPage(c, key, 0))
+                        .hasMessageContaining("cannot be reopened exactly");
+            } finally {
+                c.rollback();
+            }
         }
     }
 
