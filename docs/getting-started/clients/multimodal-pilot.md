@@ -486,6 +486,33 @@ is generated locally only after verifying those facts; it contains the new
 absolute local WAV path and duration from the sample count. This is a development
 utterance, not a training split. It does not run ASR or measure model accuracy.
 
+### Opt-in: reopen a real 60-frame MP4 window
+
+The original [MDN flower clip](https://github.com/mdn/shared-assets/blob/bce59dcddb61940e27bb690b1298b1b311a4a7cf/videos/flower.mp4)
+matches the identical blob in the [original MDN CC0 video collection](https://github.com/mdn/interactive-examples/tree/d219a246408cff9a4b15a766acb3d8746cde341d/live-examples/media/cc0-videos).
+Obtain the source separately and install FFmpeg and FFprobe. There is no media download in the SDK or CI.
+
+```bash
+curl --fail --location --max-filesize 1200000 --output flower.mp4 \
+  https://raw.githubusercontent.com/mdn/shared-assets/bce59dcddb61940e27bb690b1298b1b311a4a7cf/videos/flower.mp4
+python examples/python/multimodal_mdn_video.py prepare --source flower.mp4 \
+  --directory video-input --manifest video-files.json
+```
+
+Use the same two `multimodal_corpus.py` commands above with a new Stage prefix,
+`--source-dir video-input --manifest video-files.json`, then
+`--restore-to video-restored` in a fresh process. Run:
+
+```bash
+python examples/python/multimodal_mdn_video.py verify --directory video-restored
+```
+
+The verifier checks the unchanged MP4 container and its H.264 stream with 150 ordered
+presentation timestamps. It selects `[30030, 90090)` at time base `1/30000`
+and compares the 60 independently decoded window frames by hash against the
+full original decode. The case publishes a clip reference, not a re-encoded
+video, a general variable-frame-rate claim, or an action model evaluation.
+
 ### Opt-in: reopen real SO-101 episode boundaries offline
 
 The synthetic `lerobot` case above does not need third-party downloads. For an

@@ -122,6 +122,18 @@ class MultimodalTrainingCaseTest(unittest.TestCase):
     def test_video_reopens_exact_half_open_frame_window(self):
         self.roundtrip("video", {"source_frames": 40, "clip_frames": 20, "clip_id": "motion-01"})
 
+    def test_pinned_mdn_video_case_refuses_non_original_container(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / "flower.mp4"
+            source.write_bytes(b"not the pinned original")
+            result = self.invoke("multimodal_mdn_video.py",
+                                 ["prepare", "--source", source, "--directory", directory / "input",
+                                  "--manifest", directory / "files.json"], expect_success=False)
+            self.assertIn("pinned MDN original MP4", result.stderr)
+            self.assertFalse((directory / "input").exists())
+            self.assertFalse((directory / "files.json").exists())
+
     @unittest.skipUnless(importlib.util.find_spec("PIL"), "external defect example needs Pillow")
     def test_defect_and_mask_pixel_pairing(self):
         self.roundtrip("defect", {"class": "scratch", "images": 1, "mask_pixels": 15})
