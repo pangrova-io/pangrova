@@ -608,6 +608,13 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     }
 
     @Override
+    public boolean reserveNativeOutputReclaim(NativeRetiredPublication publication, int limit,
+            List<NativeRetiredOutput> outputs, Runnable requireCurrent) {
+        requireNativeRetirementLock(publication);
+        return gcStore.reserveNativeOutputReclaim(publication, limit, outputs, requireCurrent);
+    }
+
+    @Override
     public boolean recordNativeOutputAbsence(NativeRetiredPublication publication, int limit,
             List<NativeOutputAbsence> observations, Instant now, Runnable requireCurrent) {
         requireNativeRetirementLock(publication);

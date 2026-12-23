@@ -5,6 +5,7 @@ import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.common.file.ExactObjectReclaimEvidence;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.NativeRetiredPublication;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
 import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.NativeOutputCursor;
 import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.NativeOutputAbsence;
 import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.NativeRetiredOutput;
@@ -154,6 +155,46 @@ final class JdbcNativeIndexRetiredOutputs {
         return readPage(connection, publication, Optional.empty(), maxRows, true);
     }
 
+    /** The durable, original exact page handoff precedes any provider reclaim request. */
+    static boolean reserveOutputPage(Connection connection, NativeRetiredPublication publication, int maxRows,
+            List<NativeRetiredOutput> outputs, Runnable requireCurrent) throws SQLException {
+        requireCurrent.run();
+        outputs = List.copyOf(outputs);
+        if (outputs.isEmpty() || outputs.size() > maxRows) return false;
+        var current = readPendingPage(connection, publication, maxRows);
+        if (current.isEmpty() || !outputs.equals(current.orElseThrow())) return false;
+        var identities = outputs.stream().map(output -> {
+            var revision = output.revision();
+            return new JdbcObjectVersionCustodyFence.ObjectVersion(revision.provider().name(),
+                    revision.objectKey(), revision.versionId());
+        }).toList();
+        // The same provider/bucket/key route was authorized before this handoff.
+        // Recheck its exact immutable URI from the current durable output page.
+        var original = outputs.get(0).revision();
+        String provider = original.provider().name();
+        String bucket = java.net.URI.create(outputs.get(0).opaqueUri()).getRawAuthority();
+        if (bucket == null || bucket.isBlank()) return false;
+        String prefix = provider.toLowerCase(java.util.Locale.ROOT) + "://" + bucket + "/";
+        if (outputs.stream().anyMatch(output -> !provider.equals(output.revision().provider().name())
+                || !output.opaqueUri().equals(prefix + output.revision().objectKey()))) {
+            return false;
+        }
+        JdbcObjectVersionCustodyFence.lock(connection, identities, true);
+        if (JdbcObjectVersionCustodyFence.activeDatasetMedia(connection, provider, bucket, identities)) return false;
+        try (var update = connection.prepareStatement("""
+                UPDATE artifact_build_outputs SET native_index_reclaim_reserved_at=
+                    COALESCE(native_index_reclaim_reserved_at,clock_timestamp())
+                """ + FULL_OUTPUT_IDENTITY + " AND native_index_reclaimed_at IS NULL")) {
+            for (var output : outputs) {
+                requireCurrent.run();
+                bindOutputIdentity(update, 1, publication, output);
+                if (update.executeUpdate() != 1) throw new IllegalStateException("Native reclaim page changed");
+            }
+        }
+        requireCurrent.run();
+        return true;
+    }
+
     private static Optional<List<NativeRetiredOutput>> readPage(Connection connection,
             NativeRetiredPublication publication, Optional<NativeOutputCursor> after, int maxRows, boolean pendingOnly)
             throws SQLException {
@@ -256,7 +297,8 @@ final class JdbcNativeIndexRetiredOutputs {
                     native_index_reclaimed_at=COALESCE(native_index_reclaimed_at,?),
                     native_index_reclaim_observation=COALESCE(native_index_reclaim_observation,?),
                     native_index_reclaim_absence_reason=COALESCE(native_index_reclaim_absence_reason,?)
-                """ + FULL_OUTPUT_IDENTITY)) {
+                """ + FULL_OUTPUT_IDENTITY + " AND (native_index_reclaim_reserved_at IS NOT NULL"
+                + " OR native_index_reclaimed_at IS NOT NULL)")) {
             for (var observation : observations) {
                 requireCurrent.run();
                 org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant(update, 1, now);

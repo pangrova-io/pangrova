@@ -49,7 +49,7 @@ public final class JdbcObjectVersionCustodyFence {
     }
 
     /**
-     * Protects all new media pins against existing or concurrently reserved exact cleanup, including Blob retirement.
+     * Protects new pins against existing or concurrent exact cleanup, including Blob and Native index retirement.
      *
      * @param connection original READ COMMITTED transaction
      * @param pins exact provider versions and their immutable profile authorities
@@ -81,6 +81,17 @@ public final class JdbcObjectVersionCustodyFence {
                         AND md5(object.object_key)=md5(incoming.object_key)
                         AND md5(object.version_id)=md5(incoming.version_id)
                         AND object.object_key=incoming.object_key AND object.version_id=incoming.version_id
+                    UNION ALL
+                    SELECT object.opaque_uri FROM artifact_build_outputs object
+                    JOIN artifact_build_jobs original_job USING(tenant_id,job_id)
+                    WHERE original_job.state='PUBLISHED' AND original_job.artifact_type IN ('TEXT_INDEX','VECTOR_INDEX')
+                        AND (object.native_index_reclaim_reserved_at IS NOT NULL
+                             OR object.native_index_reclaimed_at IS NOT NULL)
+                        AND object.exact_revision_provider=incoming.provider
+                        AND md5(object.exact_revision_key)=md5(incoming.object_key)
+                        AND md5(object.exact_revision_version)=md5(incoming.version_id)
+                        AND object.exact_revision_key=incoming.object_key
+                        AND object.exact_revision_version=incoming.version_id
                 ) retired ON TRUE
                 LEFT JOIN storage_profile_revisions original
                     ON original.incarnation_id=incoming.incarnation
@@ -100,6 +111,69 @@ public final class JdbcObjectVersionCustodyFence {
                     throw new IllegalStateException("Dataset media object version is held by exact cleanup");
                 }
             }
+        }
+    }
+
+    /** Veto exact physical versions under an existing Dataset media proof root. Caller holds the version fence. */
+    public static boolean activeDatasetMedia(Connection connection, String provider, String bucket,
+            List<ObjectVersion> revisions) throws SQLException {
+        if (revisions.stream().anyMatch(revision -> !provider.equals(revision.provider()))) {
+            throw new IllegalArgumentException("Dataset custody lookup requires one provider route");
+        }
+        if (revisions.isEmpty() || !hasLiveMediaOwners(connection)) return false;
+        var keys = connection.createArrayOf("text", revisions.stream().map(ObjectVersion::objectKey).toArray());
+        try {
+            var versions = connection.createArrayOf("text",
+                    revisions.stream().map(ObjectVersion::versionId).toArray());
+            try (var query = connection.prepareStatement("""
+                    SELECT 1 FROM unnest(CAST(? AS text[]),CAST(? AS text[])) AS candidate(object_key,version_id)
+                    CROSS JOIN (VALUES (CAST(? AS text),CAST(? AS text))) AS route(provider,bucket)
+                    JOIN training_dataset_external_media_pages page ON page.members @> jsonb_build_array(
+                        jsonb_build_object('object',jsonb_build_object('provider',route.provider,
+                            'objectKey',candidate.object_key,'versionId',candidate.version_id)))
+                    JOIN training_dataset_lifecycle owner
+                        USING(tenant_id,catalog_name,schema_name,dataset_name,version)
+                    CROSS JOIN LATERAL jsonb_array_elements(page.members) AS entry(member)
+                    LEFT JOIN storage_profile_revisions original
+                        ON original.incarnation_id::text=entry.member->>'profileIncarnation'
+                        AND original.revision::text=entry.member->>'profileRevision'
+                        AND original.storage_type=route.provider
+                    WHERE owner.state IN ('PUBLISHING','PUBLISHED','RETIRING')
+                        AND owner.pin_state IN ('PINNED','RELEASING')
+                        AND entry.member->'object' @> jsonb_build_object('provider',route.provider,
+                            'objectKey',candidate.object_key,'versionId',candidate.version_id)
+                        AND (original.bucket=route.bucket OR original.incarnation_id IS NULL)
+                    LIMIT 1
+                    """)) {
+                query.setArray(1, keys);
+                query.setArray(2, versions);
+                query.setString(3, provider);
+                query.setString(4, bucket);
+                try (var results = query.executeQuery()) {
+                    return results.next();
+                }
+            } finally {
+                versions.free();
+            }
+        } finally {
+            keys.free();
+        }
+    }
+
+    private static boolean hasLiveMediaOwners(Connection connection) throws SQLException {
+        // Do not scan proof pages when no live owner declared external media. A live
+        // declaration still requires its original page schema to be usable.
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM training_dataset_lifecycle owner
+                JOIN training_dataset_versions definition
+                    USING(tenant_id,catalog_name,schema_name,dataset_name,version)
+                WHERE owner.state IN ('PUBLISHING','PUBLISHED','RETIRING')
+                    AND owner.pin_state IN ('PINNED','RELEASING')
+                    AND jsonb_exists(definition.definition_json,'external_media')
+                LIMIT 1
+                """);
+                var results = query.executeQuery()) {
+            return results.next();
         }
     }
 
