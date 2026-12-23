@@ -79,6 +79,72 @@ class CheckpointTest(unittest.TestCase):
             with sqlite3.connect(db) as con:
                 self.assertEqual(con.execute("SELECT count(*) FROM outputs").fetchone()[0], 1)
 
+    def test_receipt_callback_cannot_modify_original_control_table_or_escape_via_trigger(self):
+        fixture = IntegrationContractTest()
+        fixture.setUp()
+        initial = ApplicationCheckpoint.begin(fixture.select().shard(0, 1), "original")
+        candidate = initial.next(initial.cursor.advance(0, 3))
+        with TemporaryDirectory() as path:
+            db = Path(path) / "app.db"
+            store = LocalCheckpointStore(db)
+            store.enroll(initial)
+            with sqlite3.connect(db) as con:
+                con.execute("CREATE TABLE outputs (key TEXT PRIMARY KEY)")
+                con.execute("CREATE TABLE indirect (key TEXT)")
+                con.execute("""CREATE TRIGGER bad_trigger AFTER INSERT ON indirect
+                               BEGIN DELETE FROM pangrova_application_checkpoint; END""")
+            forbidden = (
+                "DELETE FROM pangrova_application_checkpoint",
+                "UPDATE pangrova_application_checkpoint SET wire='wrong'",
+                "INSERT INTO pangrova_application_checkpoint VALUES ('other','other',0,'wrong',NULL)",
+                "DROP TABLE pangrova_application_checkpoint",
+                "ALTER TABLE pangrova_application_checkpoint RENAME TO wrong",
+                "CREATE TEMP TABLE PANGROVA_APPLICATION_CHECKPOINT (wire TEXT)",
+                "CREATE TEMP VIEW pangrova_application_checkpoint AS SELECT 'wrong' AS wire",
+                "CREATE TRIGGER bad_owner AFTER UPDATE ON pangrova_application_checkpoint BEGIN SELECT 1; END",
+                "CREATE INDEX bad_idx ON pangrova_application_checkpoint (wire)",
+                "PRAGMA writable_schema=ON",
+                "INSERT INTO indirect VALUES ('indirect')",
+            )
+            for sql in forbidden:
+                def write(con, key):
+                    con.execute("INSERT INTO outputs VALUES (?)", (key,))
+                    con.execute(sql)
+                with self.subTest(sql=sql), self.assertRaises(sqlite3.DatabaseError):
+                    store.acknowledge(initial, candidate, write)
+                self.assertEqual(store.read(initial), initial)
+                with sqlite3.connect(db) as con:
+                    self.assertEqual(con.execute("SELECT count(*) FROM outputs").fetchone()[0], 0)
+                    self.assertEqual(con.execute("SELECT count(*) FROM indirect").fetchone()[0], 0)
+
+            # Previously existing owner-table triggers can suppress or modify
+            # even the trusted internal update. Exact CAS/readback rejects both
+            # and rolls back the application receipt with the control row.
+            for trigger in (
+                "CREATE TRIGGER bad_owner BEFORE UPDATE ON pangrova_application_checkpoint BEGIN SELECT RAISE(IGNORE); END",
+                "CREATE TRIGGER bad_owner AFTER UPDATE ON pangrova_application_checkpoint BEGIN DELETE FROM pangrova_application_checkpoint; END",
+            ):
+                with sqlite3.connect(db) as con:
+                    con.execute(trigger)
+                with self.assertRaisesRegex(DatasetReadError, "did not persist exact progress"):
+                    store.acknowledge(initial, candidate,
+                                      lambda con, key: con.execute("INSERT INTO outputs VALUES (?)", (key,)))
+                self.assertEqual(store.read(initial), initial)
+                with sqlite3.connect(db) as con:
+                    self.assertEqual(con.execute("SELECT count(*) FROM outputs").fetchone()[0], 0)
+                    con.execute("DROP TRIGGER bad_owner")
+
+            def good_write(con, key):
+                # Other ordinary application tables/DDL/DML remain allowed.
+                con.execute("CREATE TABLE IF NOT EXISTS app_state (value INTEGER)")
+                con.execute("INSERT INTO app_state VALUES (3)")
+                con.execute("INSERT INTO outputs VALUES (?)", (key,))
+            self.assertEqual(store.acknowledge(initial, candidate, good_write), candidate)
+            self.assertEqual(store.read(initial), candidate)
+            with sqlite3.connect(db) as con:
+                self.assertEqual(con.execute("SELECT value FROM app_state").fetchall(), [(3,)])
+                self.assertEqual(con.execute("SELECT key FROM outputs").fetchall(), [(candidate.output_key,)])
+
     def test_two_real_connections_one_wins(self):
         fixture = IntegrationContractTest()
         fixture.setUp()

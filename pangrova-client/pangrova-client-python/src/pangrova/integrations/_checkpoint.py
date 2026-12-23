@@ -180,38 +180,76 @@ class LocalCheckpointStore:
     def _change(self, previous, candidate, write, *, expected_pending=None):
         with closing(sqlite3.connect(self.database)) as con, con:
             con.execute("BEGIN IMMEDIATE")
-            row = con.execute("""SELECT wire, pending_stage_output FROM pangrova_application_checkpoint
-                              WHERE selection=? AND shard=? AND epoch=?""", self._key(previous)).fetchone()
+            identity = self._key(previous)
+            lookup = """SELECT wire, pending_stage_output FROM main.pangrova_application_checkpoint
+                        WHERE selection=? AND shard=? AND epoch=?"""
+            row = con.execute(lookup, identity).fetchone()
             if row is None or row[0] != previous.wire():
                 raise DatasetReadError("Application progress changed or original owner was fenced")
             if write is not None:
                 if row[1] != expected_pending:
                     raise DatasetReadError("Pending Stage output must be exactly reconciled before confirming progress")
-                # Prevent accidental transaction escape (including executescript's
-                # implicit COMMIT), not merely detection after irreversible output.
-                def preserve_transaction(action, _first, _second, _database, _trigger):
-                    return sqlite3.SQLITE_DENY if action in (
-                        sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT,
-                        sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH) else sqlite3.SQLITE_OK
+
+                # Preserve the original transaction and protect its control
+                # table from accidental application callback writes, including
+                # indirect trigger actions and temp-schema shadowing. This is
+                # a trusted application callback, not a hostile-code sandbox.
+                def owner_table(name):
+                    return type(name) is str and name.casefold() == "pangrova_application_checkpoint"
+
+                def preserve_transaction(action, first, second, _database, _trigger):
+                    if action in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT,
+                                  sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH):
+                        return sqlite3.SQLITE_DENY
+                    if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
+                                  sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_CREATE_TEMP_TABLE,
+                                  sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_DROP_TEMP_TABLE,
+                                  sqlite3.SQLITE_CREATE_VIEW, sqlite3.SQLITE_CREATE_TEMP_VIEW,
+                                  sqlite3.SQLITE_DROP_VIEW, sqlite3.SQLITE_DROP_TEMP_VIEW,
+                                  sqlite3.SQLITE_CREATE_VTABLE, sqlite3.SQLITE_DROP_VTABLE):
+                        if owner_table(first):
+                            return sqlite3.SQLITE_DENY
+                    if action in (sqlite3.SQLITE_ALTER_TABLE,
+                                  sqlite3.SQLITE_CREATE_TRIGGER, sqlite3.SQLITE_CREATE_TEMP_TRIGGER,
+                                  sqlite3.SQLITE_DROP_TRIGGER, sqlite3.SQLITE_DROP_TEMP_TRIGGER,
+                                  sqlite3.SQLITE_CREATE_INDEX, sqlite3.SQLITE_CREATE_TEMP_INDEX,
+                                  sqlite3.SQLITE_DROP_INDEX, sqlite3.SQLITE_DROP_TEMP_INDEX):
+                        if owner_table(second):
+                            return sqlite3.SQLITE_DENY
+                    if action == sqlite3.SQLITE_PRAGMA and type(first) is str and first.casefold() == "writable_schema":
+                        return sqlite3.SQLITE_DENY
+                    return sqlite3.SQLITE_OK
 
                 con.set_authorizer(preserve_transaction)
                 try:
                     write(con, candidate.output_key)
                 finally:
                     # Python 3.10 accepts None but does not reliably remove its
-                    # authorizer: subsequent trusted UPDATE/rollback can fail.
-                    # This connection is owned and closed by this method;
-                    # restore ordinary SQL only after the callback returns.
+                    # authorizer. Restore trusted internal SQL only after the
+                    # callback; this connection is owned and closed by us.
                     con.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
                 if not con.in_transaction:
                     raise DatasetReadError("Application callback must preserve its original transaction")
+                if con.execute(lookup, identity).fetchone() != row:
+                    raise DatasetReadError("Original application checkpoint changed during its receipt callback")
+
+            # The original compare-and-swap is explicit at the actual write.
+            # Inspect its effect as well: even a pre-existing application
+            # trigger must not silently suppress or change the owner update.
+            expected = (candidate.wire(), row[1] if write is None else None)
             if write is None:
-                # Handoff changes only ownership, preserving the original pending attempt.
-                con.execute("UPDATE pangrova_application_checkpoint SET wire=? WHERE selection=? AND shard=? AND epoch=?",
-                            (candidate.wire(), *self._key(previous)))
+                changed = con.execute("""UPDATE main.pangrova_application_checkpoint SET wire=?
+                                       WHERE selection=? AND shard=? AND epoch=? AND wire=?
+                                       AND pending_stage_output IS ?""",
+                                      (expected[0], *identity, *row))
             else:
-                con.execute("""UPDATE pangrova_application_checkpoint SET wire=?, pending_stage_output=NULL
-                            WHERE selection=? AND shard=? AND epoch=?""", (candidate.wire(), *self._key(previous)))
+                changed = con.execute("""UPDATE main.pangrova_application_checkpoint
+                                       SET wire=?, pending_stage_output=NULL
+                                       WHERE selection=? AND shard=? AND epoch=? AND wire=?
+                                       AND pending_stage_output IS ?""",
+                                      (expected[0], *identity, *row))
+            if changed.rowcount != 1 or con.execute(lookup, identity).fetchone() != expected:
+                raise DatasetReadError("Original application checkpoint compare-and-swap did not persist exact progress")
         return candidate
 
     def handoff(self, previous: ApplicationCheckpoint, new_owner: str):
