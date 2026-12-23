@@ -143,6 +143,9 @@ class DurableIndexBuildSubmissionTest {
         var stage = graph.requireStage(0);
         var bindings = OperatorBindingSet.parseFrom(stage.bindingSetBytes());
         assertThat(bindings.getBindings(1)).isEqualTo(overlay);
+        assertThat(stage.template().publicationReads()).containsExactly(
+                org.pangrova.generation.publication.read.PublishedGenerationBindingResolver
+                        .publicationRead(overlay.getArtifacts(0)));
         assertThat(graph.modelSnapshots()).containsExactly(model);
         assertThat(submission.job().dependencySet().nativeGeneratedVectorIdentity(table.toString(), "snapshot-7"))
                 .contains(identity);

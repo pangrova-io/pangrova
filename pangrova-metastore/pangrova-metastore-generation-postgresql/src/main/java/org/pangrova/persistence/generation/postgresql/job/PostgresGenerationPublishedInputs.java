@@ -1,6 +1,10 @@
 package org.pangrova.persistence.generation.postgresql.job;
 
 import org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQueries;
+import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.protocol.v2.DataSplit;
 
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PublishedInput;
 
@@ -91,10 +95,12 @@ final class PostgresGenerationPublishedInputs {
     }
 
     /** Reads publication evidence once for the union of requested sources, then verifies each page separately. */
-    static List<Map<PublicationRead, PublishedInput>> load(Connection connection, GenerationJob consumer,
-            GenerationDispatchSpec dispatch, String executionId, List<PublicationRead> reads,
+    static List<Map<PublicationRead, PublishedInput>> load(Connection connection,
+            GenerationTransactionAuthority authorization, GenerationJob consumer, GenerationDispatchSpec dispatch,
+            String executionId, List<PublicationRead> reads,
             List<List<GenerationSplit>> partitionSplits)
             throws SQLException {
+        requireGeneratedAnnPointer(consumer, reads);
         if (reads.isEmpty()) return Collections.nCopies(partitionSplits.size(), Map.of());
         String tenantId = consumer.tenantId();
         var requested = partitionSplits.stream().flatMap(List::stream).map(GenerationSplit::dataObjectId)
@@ -119,11 +125,131 @@ final class PostgresGenerationPublishedInputs {
                         read.generation(), read.sourceSnapshot(), executionId);
             }
             if (GENERATED_COLUMN_VALUES.equals(manifest.artifactType())) {
-                retainGeneratedExport(connection, consumer, dispatch, executionId, manifest, partitionSplits);
+                if (VECTOR_INDEX.equals(consumer.artifactType())) {
+                    retainGeneratedAnn(connection, authorization, consumer, dispatch, executionId,
+                            manifest, partitionSplits);
+                } else {
+                    retainGeneratedExport(connection, consumer, dispatch, executionId, manifest, partitionSplits);
+                }
             }
             loadPublicationWindow(connection, tenantId, manifest, read, requested, partitionSplits, result);
         }
         return result.stream().map(Map::copyOf).toList();
+    }
+
+    static void requireGeneratedAnnPointer(GenerationJob consumer, List<PublicationRead> reads) {
+        var composite = consumer.dependencySet().nativeGeneratedVectorIdentity(
+                consumer.sourceId(), consumer.sourceSnapshot());
+        if (composite.isEmpty()) return;
+        var input = composite.orElseThrow().publication();
+        var exact = new PublicationRead(input.artifactId(), input.generation(), consumer.sourceId(),
+                consumer.sourceSnapshot(), input.manifestSha256());
+        if (!reads.equals(List.of(exact))) {
+            throw new IllegalStateException("Generated ANN requires its exact frozen stage publication pointer");
+        }
+    }
+
+    private static void retainGeneratedAnn(Connection connection, GenerationTransactionAuthority authorization,
+            GenerationJob consumer, GenerationDispatchSpec dispatch, String executionId, GenerationManifest manifest,
+            List<List<GenerationSplit>> partitionSplits) throws SQLException {
+        var expected = requireGeneratedAnnConsumer(consumer, dispatch, executionId, manifest);
+        var original = authorization.requireCurrent(connection, manifest.tenantId(), manifest.jobId());
+        requireGeneratedAnnProducer(manifest, original, dispatch, expected.publication());
+        String originalTarget = GeneratedValueSnapshotPinLedger.originalPublishedTarget(connection, manifest);
+        if (!originalTarget.equals(expected.publication().targetColumn())) {
+            throw new IllegalStateException("Generated ANN target differs from its original published target");
+        }
+        String deployment = generatedInputDeployment(consumer, manifest.sourceId(), partitionSplits);
+        PostgresSnapshotPinLedger.requireBoundIndexForRead(connection, consumer, dispatch);
+        GeneratedValueSnapshotPinLedger.retainForExecution(connection, manifest.tenantId(), manifest.jobId(),
+                manifest.artifactId(), manifest.generation(), manifest.sourceId(), manifest.sourceSnapshot(),
+                deployment, expected.source(), executionId);
+    }
+
+    static GenerationDependencySet.NativeGeneratedVectorIdentity requireGeneratedAnnConsumer(
+            GenerationJob consumer, GenerationDispatchSpec dispatch, String executionId, GenerationManifest manifest) {
+        var identity = consumer.dependencySet().nativeGeneratedVectorIdentity(
+                consumer.sourceId(), consumer.sourceSnapshot()).orElseThrow(() ->
+                        new IllegalStateException("Generated ANN requires its exact composite input"));
+        var expected = identity.publication();
+        if (consumer.executionKind() != GenerationExecutionKind.BUILD || !VECTOR_INDEX.equals(consumer.artifactType())
+                || !consumer.sourceId().equals(manifest.sourceId())
+                || !consumer.sourceSnapshot().equals(manifest.sourceSnapshot())
+                || !consumer.tenantId().equals(manifest.tenantId()) || !consumer.jobId().equals(dispatch.jobId())
+                || !consumer.tenantId().equals(dispatch.tenantId())
+                || !new GenerationJobKey(consumer.tenantId(), consumer.jobId()).executionId().equals(executionId)
+                || !matchesGeneratedAnnPublication(manifest, identity)) {
+            throw new IllegalStateException("Generated ANN differs from its original retained publication");
+        }
+        requireRawGeneratedTarget(dispatch, manifest, expected);
+        return identity;
+    }
+
+    private static boolean matchesGeneratedAnnPublication(GenerationManifest manifest,
+            GenerationDependencySet.NativeGeneratedVectorIdentity identity) {
+        var expected = identity.publication();
+        return expected.artifactId().equals(manifest.artifactId())
+                && expected.generation().equals(manifest.generation())
+                && Sha256Digests.equalSha256(expected.manifestSha256(), manifest.manifestSha256())
+                && manifest.dependencySet().nativeSourceIdentity(manifest.sourceId(), manifest.sourceSnapshot())
+                        .filter(identity.source()::equals).isPresent();
+    }
+
+    private static void requireRawGeneratedTarget(GenerationDispatchSpec dispatch,
+            GenerationManifest manifest, GenerationDependencySet.GeneratedVectorPublication expected) {
+        var selected = dispatch.authorizationScope().permissions().stream()
+                .filter(permission -> permission.privilege() == Privilege.SELECT
+                        && permission.table().toString().equals(manifest.sourceId())
+                        && permission.readMode() == AuthorizedReadMode.RAW_READ
+                        && permission.columns().contains(expected.targetColumn())).toList();
+        if (selected.size() != 1) {
+            throw new IllegalStateException("Generated ANN lacks permission on its exact original vector column");
+        }
+    }
+
+    static void requireGeneratedAnnProducer(GenerationManifest manifest, GenerationDispatchSpec original,
+            GenerationDispatchSpec consumer, GenerationDependencySet.GeneratedVectorPublication expected) {
+        var declaration = original.authorizationScope().definitionSnapshot().orElseThrow(() ->
+                new IllegalStateException("Generated ANN source has no original model declaration")).declaration();
+        if (!manifest.jobId().equals(original.jobId()) || !manifest.tenantId().equals(original.tenantId())
+                || !manifest.sourceId().equals(declaration.table().toString())
+                || !Sha256Digests.equalSha256(expected.schemaSha256(), declaration.schemaSha256())
+                || !Sha256Digests.equalSha256(expected.generatedColumnsSha256(),
+                        declaration.generatedColumnsSha256())) {
+            throw new IllegalStateException("Generated ANN source declaration differs from its original publisher");
+        }
+        var models = consumer.stageGraph().modelSnapshots();
+        if (models.size() != 1 || !original.stageGraph().modelSnapshots().contains(models.get(0))) {
+            throw new IllegalStateException("Generated ANN model differs from its original publisher");
+        }
+        var model = models.get(0);
+        String deployment = model.deploymentVersion().startsWith("sha256:")
+                ? model.deploymentVersion().substring("sha256:".length()) : model.deploymentVersion();
+        if (!Sha256Digests.equalSha256(expected.modelArtifactSha256(), deployment)
+                || !Sha256Digests.equalSha256(expected.modelSignatureSha256(), model.signature())
+                || !usesOriginalModel(original, model)) {
+            throw new IllegalStateException("Generated ANN model identity differs from its original publisher");
+        }
+    }
+
+    private static boolean usesOriginalModel(GenerationDispatchSpec original,
+            org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot model) {
+        if (original.stageGraph().stages().size() != 1) return false;
+        try {
+            var stage = original.stageGraph().requireStage(0);
+            var invoked = org.pangrova.protocol.v2.OperatorBindingSet.parseFrom(stage.bindingSetBytes())
+                    .getBindingsList().stream().filter(org.pangrova.protocol.v2.OperatorBinding::hasModel).toList();
+            if (invoked.size() != 1) return false;
+            var binding = invoked.get(0);
+            var ref = binding.getModel().getModel();
+            return org.pangrova.protocol.capability.CapabilityIdentities.matches(binding.getCapability(),
+                    org.pangrova.protocol.capability.BuiltInCapabilityCatalog.aiEmbeddingPlanRef())
+                    && model.logicalName().equals(ref.getId()) && model.deploymentVersion().equals(ref.getVersion())
+                    && Sha256Digests.equalSha256(model.signature(),
+                            java.util.HexFormat.of().formatHex(ref.getSignatureSha256().toByteArray()));
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalStateException("Generated ANN producer has malformed frozen bindings", malformed);
+        }
     }
 
     /** Only one exact relational source may consume a generated publication through this initial boundary. */
@@ -139,24 +265,31 @@ final class PostgresGenerationPublishedInputs {
                 || !new GenerationJobKey(consumer.tenantId(), consumer.jobId()).executionId().equals(executionId)) {
             throw new IllegalStateException("Generated stage read lacks its exact retained export consumer");
         }
+        String deployment = generatedInputDeployment(consumer, manifest.sourceId(), partitionSplits);
+        GeneratedValueSnapshotPinLedger.retainForDurableExport(connection, manifest, dispatch, deployment, executionId);
+    }
+
+    private static String generatedInputDeployment(GenerationJob consumer, String source,
+            List<List<GenerationSplit>> partitionSplits) {
+        var allocation = GenerationSourceAllocation.of(consumer);
         String deployment = null;
         for (var partition : partitionSplits) {
-            var splits = allocation.decode(partition, List.of(manifest.sourceId()), true);
+            List<DataSplit> splits = allocation.decode(partition, List.of(source), true);
             for (var split : splits) {
                 if (!split.hasCatalog()) {
-                    throw new IllegalStateException("Generated export input lacks its exact catalog deployment");
+                    throw new IllegalStateException("Generated input lacks its exact catalog deployment");
                 }
                 String actual = Sha256Digests.sha256Hex(split.getCatalog().toByteArray());
                 if (deployment != null && !deployment.equals(actual)) {
-                    throw new IllegalStateException("Generated export input spans different catalog deployments");
+                    throw new IllegalStateException("Generated input spans different catalog deployments");
                 }
                 deployment = actual;
             }
         }
         if (deployment == null) {
-            throw new IllegalStateException("Generated export input lacks its original source coverage");
+            throw new IllegalStateException("Generated input lacks its original source coverage");
         }
-        GeneratedValueSnapshotPinLedger.retainForDurableExport(connection, manifest, dispatch, deployment, executionId);
+        return deployment;
     }
 
     /** The already-fenced current catalog decoration is the only permitted historical split difference. */

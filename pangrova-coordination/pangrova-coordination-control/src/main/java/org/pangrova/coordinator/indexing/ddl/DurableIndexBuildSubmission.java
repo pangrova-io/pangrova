@@ -1,6 +1,9 @@
 package org.pangrova.coordinator.indexing.ddl;
 
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
+import org.pangrova.generation.api.graph.template.GenerationStageTemplate;
+import org.pangrova.generation.execution.template.GenerationStageTemplateCodec;
+import org.pangrova.protocol.execution.BoundExecutionPlan;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
@@ -79,12 +82,13 @@ record DurableIndexBuildSubmission(
                 .build();
         GenerationJob job = buildJob(
                 definition, sourceId, dependencies, output);
+        var bindings = OperatorBindingSet.newBuilder().addBindings(binding).addAllBindings(inputs).build();
+        var template = input == null ? GenerationStageTemplate.of(bindings.toByteArray(), List.of(), List.of())
+                : GenerationStageTemplateCodec.freeze(new BoundExecutionPlan(plan, bindings.getBindingsList()), models);
         GenerationDispatchSpec dispatch = GenerationDispatchSpecFactory.create(
                 definition.jobId(),
                         org.pangrova.generation.submission.GenerationStageGraphFactory.forArtifactPages(
-                        plan, OperatorBindingSet.newBuilder().addBindings(binding).addAllBindings(inputs)
-                                .build().toByteArray(),
-                        definition.pages(), models),
+                        plan, template, definition.pages(), models),
                 definition.tenantId(), definition.principal(),
                 org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(
                         definition.table(), java.util.Set.copyOf(definition.descriptor().columnNames()),
@@ -146,7 +150,6 @@ record DurableIndexBuildSubmission(
                 || !Sha256Digests.equalSha256(publication.manifestSha256(), template.getReadEpoch())) {
             throw new IllegalArgumentException("Generated ANN template does not match its original publication");
         }
-        org.pangrova.generation.publication.read.PublishedGenerationBindingResolver.publicationRead(template);
     }
 
     private static String modelArtifact(ModelSnapshot model) {

@@ -192,7 +192,7 @@ public final class GeneratedValueSnapshotPinLedger {
                 proof, executionId);
     }
 
-    private static String originalPublishedTarget(Connection connection,
+    static String originalPublishedTarget(Connection connection,
             org.pangrova.generation.api.publication.GenerationManifest manifest) throws SQLException {
         try (var statement = connection.prepareStatement("""
                 SELECT target_column FROM generated_value_generation_manifests
