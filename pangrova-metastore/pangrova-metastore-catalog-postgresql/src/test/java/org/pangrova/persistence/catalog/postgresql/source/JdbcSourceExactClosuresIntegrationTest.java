@@ -315,7 +315,8 @@ class JdbcSourceExactClosuresIntegrationTest {
         Map<String, String> originalSeals;
         try (var connection = source.getConnection()) {
             connection.setAutoCommit(false);
-            chain = createAppend(connection, SCOPE, JdbcSourceExactClosuresIntegrationTest::acknowledgeV233);
+            chain = createVersionTwo(connection, SCOPE, JdbcSourceExactClosuresIntegrationTest::acknowledgeV233,
+                    true, JdbcSourceExactClosuresIntegrationTest::verifyHistoricalAccepted);
             originalSeals = originalSealWitnesses(connection);
             connection.commit();
         }
@@ -323,15 +324,43 @@ class JdbcSourceExactClosuresIntegrationTest {
         assertThat(upgraded.migrate().migrationsExecuted).isOne();
         upgraded.validate();
         assertThat(upgraded.migrate().migrationsExecuted).isZero();
+        AcceptedSourceSnapshot historicalOverwrite;
+        AcceptedSourceClosure historicalOverwriteSeal;
+        Map<String, String> v233Seals;
         try (var connection = source.getConnection()) {
             connection.setAutoCommit(false);
             assertThat(originalSealWitnesses(connection)).isEqualTo(originalSeals);
+            assertThat(verifyHistoricalAccepted(connection, chain.initial(), List.of(chain.firstData())))
+                    .isEqualTo(chain.firstSeal());
+            assertThat(verifyHistoricalAccepted(connection, chain.appended(), List.of(chain.firstData(), chain.addedData())))
+                    .isEqualTo(chain.appendSeal());
+            historicalOverwrite = overwrite(connection, chain, JdbcSourceExactClosuresIntegrationTest::acknowledgeV233,
+                    JdbcSourceExactClosuresIntegrationTest::verifyHistoricalAccepted);
+            historicalOverwriteSeal = verifyHistoricalAccepted(connection, historicalOverwrite,
+                    List.of(receipt("data/c-replaced.lance", "fixture-data-replaced", 19)));
+            v233Seals = originalSealWitnesses(connection);
+            assertThat(v233Seals).hasSize(3).containsAllEntriesOf(originalSeals);
+            assertThat(v233Seals).containsKey(historicalOverwrite.membershipId());
+            connection.commit();
+        }
+        // Only a fully migrated catalog may invoke the current retained-read owner.
+        // The old ordinary publications have no Blob terminal witness and stay readable.
+        var current = Flyway.configure().dataSource(source).locations("classpath:db/migration").load();
+        assertThat(current.migrate().migrationsExecuted).isPositive();
+        current.validate();
+        assertThat(current.migrate().migrationsExecuted).isZero();
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
             assertThat(verifyAccepted(connection, chain.initial(), List.of(chain.firstData())))
                     .isEqualTo(chain.firstSeal());
             assertThat(verifyAccepted(connection, chain.appended(), List.of(chain.firstData(), chain.addedData())))
                     .isEqualTo(chain.appendSeal());
-            overwrite(connection, chain, JdbcSourceExactClosuresIntegrationTest::acknowledgeV233);
-            connection.commit();
+            assertThat(verifyAccepted(connection, historicalOverwrite,
+                    List.of(receipt("data/c-replaced.lance", "fixture-data-replaced", 19))))
+                    .isEqualTo(historicalOverwriteSeal);
+            assertThat(originalSealWitnesses(connection)).isEqualTo(v233Seals);
+            assertThat(count(connection, "managed_lance_blob_retention")).isZero();
+            connection.rollback();
         }
     }
 
@@ -742,15 +771,21 @@ class JdbcSourceExactClosuresIntegrationTest {
 
     private static Chain createVersionTwo(Connection connection, String scope, FixtureAcknowledger receipts,
             boolean append) throws Exception {
+        return createVersionTwo(connection, scope, receipts, append,
+                JdbcSourceExactClosuresIntegrationTest::verifyAccepted);
+    }
+
+    private static Chain createVersionTwo(Connection connection, String scope, FixtureAcknowledger receipts,
+            boolean append, FixtureVerifier verifier) throws Exception {
         var firstData = receipt("data/a-initial.lance", "fixture-data-initial", 13, scope);
         var addedData = receipt("data/b-appended.lance", "fixture-data-appended", 17, scope);
         var initial = physicalCandidate(0, Optional.empty(), "1", false, firstData, 0, 2);
         sealFixture(connection, initial, List.of(firstData), receipts);
-        var firstSeal = verifyAccepted(connection, initial.header().candidate(), List.of(firstData));
+        var firstSeal = verifier.verify(connection, initial.header().candidate(), List.of(firstData));
         var appended = physicalCandidate(1, Optional.of(initial.header().candidate()), "2", append, addedData, 2, 4);
         var members = append ? List.of(firstData, addedData) : List.of(addedData);
         sealFixture(connection, appended, members, receipts);
-        var appendSeal = verifyAccepted(connection, appended.header().candidate(), members);
+        var appendSeal = verifier.verify(connection, appended.header().candidate(), members);
         assertThat(count(connection, "managed_source_exact_closure_receipts")).isEqualTo(4);
         assertThat(count(connection, "managed_source_exact_closure_members")).isEqualTo(append ? 3 : 2);
         return new Chain(initial.header().candidate(), appended.header().candidate(), firstData, addedData,
@@ -763,6 +798,11 @@ class JdbcSourceExactClosuresIntegrationTest {
 
     private static void overwrite(Connection connection, Chain chain, FixtureAcknowledger receipts)
             throws Exception {
+        overwrite(connection, chain, receipts, JdbcSourceExactClosuresIntegrationTest::verifyAccepted);
+    }
+
+    private static AcceptedSourceSnapshot overwrite(Connection connection, Chain chain, FixtureAcknowledger receipts,
+            FixtureVerifier verifier) throws Exception {
         var replacement = receipt("data/c-replaced.lance", "fixture-data-replaced", 19);
         var base = Optional.of(chain.appended());
         // A stale ordinary manifest would still select the prior physical
@@ -782,7 +822,7 @@ class JdbcSourceExactClosuresIntegrationTest {
 
         var overwrite = physicalCandidate(2, base, "3", false, replacement, 4, 1);
         sealFixture(connection, overwrite, List.of(replacement), receipts);
-        assertThat(verifyAccepted(connection, overwrite.header().candidate(), List.of(replacement))
+        assertThat(verifier.verify(connection, overwrite.header().candidate(), List.of(replacement))
                 .dataObjects()).isOne();
         // The accepted read/CAS base remains exactly the preceding snapshot,
         // but the overwritten snapshot inherits no physical members from it.
@@ -799,12 +839,13 @@ class JdbcSourceExactClosuresIntegrationTest {
                 assertThat(row.getString(2)).isNull();
             }
         }
-        assertThat(verifyAccepted(connection, chain.initial(), List.of(chain.firstData())))
+        assertThat(verifier.verify(connection, chain.initial(), List.of(chain.firstData())))
                 .isEqualTo(chain.firstSeal());
-        assertThat(verifyAccepted(connection, chain.appended(), List.of(chain.firstData(), chain.addedData())))
+        assertThat(verifier.verify(connection, chain.appended(), List.of(chain.firstData(), chain.addedData())))
                 .isEqualTo(chain.appendSeal());
         assertThat(count(connection, "managed_source_exact_closure_receipts")).isEqualTo(6);
         assertThat(count(connection, "managed_source_exact_closure_members")).isEqualTo(4);
+        return overwrite.header().candidate();
     }
 
     private static void sealFixture(Connection connection, Candidate candidate, List<ExactReceipt> data,
@@ -817,6 +858,62 @@ class JdbcSourceExactClosuresIntegrationTest {
         acknowledge(connection, candidate, issued, originalManifest, data, digest, receipts);
         admit(connection, candidate, issued, originalManifest, data, digest);
         acceptFixture(connection, candidate.reservation().fingerprint());
+    }
+
+    @FunctionalInterface
+    private interface FixtureVerifier {
+        AcceptedSourceClosure verify(Connection connection, AcceptedSourceSnapshot publication,
+                List<ExactReceipt> expected) throws Exception;
+    }
+
+    // V232/V233 predate the V388 retained-read owner. Inspect original persisted
+    // evidence in the historical schema; never use this verifier in production.
+    private static AcceptedSourceClosure verifyHistoricalAccepted(Connection connection,
+            AcceptedSourceSnapshot publication, List<ExactReceipt> expected) throws Exception {
+        AcceptedSourceClosure seal;
+        try (var query = connection.prepareStatement("""
+                SELECT s.data_count,s.data_sha256,r.* FROM managed_source_publications p
+                JOIN managed_source_exact_closure_seals s USING(fingerprint)
+                JOIN managed_source_exact_closure_receipts r ON r.fingerprint=s.fingerprint
+                    AND r.relative_path=s.manifest_relative_path
+                WHERE p.fingerprint=? AND p.state='ACCEPTED'
+                """)) {
+            query.setString(1, publication.membershipId());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                var actual = historicalReceipt(row, publication.datasetUri());
+                assertThat(actual).isEqualTo(receipt(publication.manifestRelativePath(),
+                        "fixture-manifest-version", publication.manifestSize(), publication.exactRevisionScopeSha256()));
+                seal = new AcceptedSourceClosure(SourceRetentionIdentity.from(publication), actual,
+                        row.getLong("data_count"), row.getString("data_sha256"));
+                assertThat(row.next()).isFalse();
+            }
+        }
+        var actual = new ArrayList<ExactReceipt>();
+        try (var query = connection.prepareStatement("""
+                SELECT r.* FROM managed_source_exact_closure_members m
+                JOIN managed_source_exact_closure_receipts r
+                    ON r.fingerprint=m.receipt_fingerprint AND r.relative_path=m.relative_path
+                WHERE m.fingerprint=? ORDER BY m.relative_path COLLATE "C"
+                """)) {
+            query.setString(1, publication.membershipId());
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    actual.add(historicalReceipt(rows, publication.datasetUri()));
+                }
+            }
+        }
+        assertThat(actual).containsExactlyElementsOf(expected);
+        assertThat(seal.dataObjects()).isEqualTo(actual.size());
+        assertThat(seal.dataMembershipSha256()).isEqualTo(membership(expected));
+        return seal;
+    }
+
+    private static ExactReceipt historicalReceipt(java.sql.ResultSet row, String root) throws java.sql.SQLException {
+        return new ExactReceipt(root + "/" + row.getString("relative_path"),
+                new ExactObjectRevision(StorageType.valueOf(row.getString("provider")), row.getString("scope_sha256"),
+                        row.getString("object_key"), row.getString("version_id"), row.getLong("size_bytes")),
+                row.getString("content_sha256"));
     }
 
     private static AcceptedSourceClosure verifyAccepted(Connection connection, AcceptedSourceSnapshot publication,
