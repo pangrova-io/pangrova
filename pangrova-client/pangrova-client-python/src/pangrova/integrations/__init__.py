@@ -2,10 +2,13 @@
 
 from ._checkpoint import ApplicationCheckpoint, LocalCheckpointStore
 from ._input import InputSelection, InputShard, PhysicalInputShard, ReadBudget, WorkerClientFactory
+from ._output import (StageOutputIntent, VerifiedStageArtifact, require_published_stage_output,
+                      submit_or_observe_stage_output, verify_acknowledged_stage_artifact)
 from ._reader import consume_physical_shard, discover_physical_shards, open_physical_shard_pages, open_shard_batches
 
 __all__ = [
     "ApplicationCheckpoint", "InputSelection", "InputShard", "LocalCheckpointStore", "PhysicalInputShard",
     "ReadBudget", "WorkerClientFactory", "consume_physical_shard", "discover_physical_shards",
-    "open_physical_shard_pages", "open_shard_batches",
+    "open_physical_shard_pages", "open_shard_batches", "StageOutputIntent", "VerifiedStageArtifact",
+    "require_published_stage_output", "submit_or_observe_stage_output", "verify_acknowledged_stage_artifact",
 ]

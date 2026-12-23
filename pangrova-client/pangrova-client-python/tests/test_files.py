@@ -48,8 +48,11 @@ class FileFixture:
                     self.end_headers()
                     self.wfile.write(data)
                     return
-                data = json.dumps({"path": "images/item.png", "size": owner.size, "providerVersion": owner.version,
-                                   "etag": owner.etag, "contentType": "image/png", "lastModified": "2026-11-30T00:00:00Z"}).encode()
+                head = {"path": "images/item.png", "size": owner.size, "providerVersion": owner.version,
+                        "etag": owner.etag, "contentType": "image/png", "lastModified": "2026-11-30T00:00:00Z"}
+                if hasattr(owner, "head_immutable_version"):
+                    head["immutableVersionId"] = owner.head_immutable_version
+                data = json.dumps(head).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data) + (5 if owner.response_mode == "truncated-stat" else 0)))
                 self.end_headers()

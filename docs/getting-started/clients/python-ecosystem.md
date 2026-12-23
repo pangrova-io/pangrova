@@ -150,6 +150,15 @@ must atomically publish all relevant model, optimizer, RNG and shard states
 using its own durable authority. A prefetched batch, Flight EOF, candidate
 cursor, and framework task completion do not acknowledge consumption.
 
+For known successful FILE writes, `verify_acknowledged_stage_artifact` reopens
+the original immutable version with fresh authority and verifies an independent
+content digest within a bounded read budget. `StageOutputIntent` binds the
+application input/transform and exact artifact roster. Persist the entire intent
+atomically before its first submission using the caller-owned attempt marker.
+`submit_or_observe_stage_output` then uses only the original Stage API;
+`require_published_stage_output` checks all original per-source receipts.
+The application still owns the cursor commit.
+
 Existing Stage import status can be recovered through authorized GET and
 the same saved request identity, never by blindly repeating a write. This
 does not by itself establish exactly-once framework output: immutable input
