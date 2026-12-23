@@ -45,7 +45,7 @@ public final class DatasetSnapshotReadAssertions {
     /** Exercises the exact Stage authorization, immutable media selection and Worker read used by public delivery. */
     public static byte[] externalMediaWindow(TrainingDatasetStatementService statements, Key key,
             QuerySession reader, String manifest, String root, String member, long offset, int length) {
-        var page = statements.externalMediaDescription(key, reader, manifest, 0, root);
+        var page = statements.externalMediaDescription(key, reader, manifest, 0, root).proof();
         assertThat(page.members()).anyMatch(value -> value.memberId().equals(member));
         var selection = new DatasetExternalMediaWindowBatch.SelectedRequest(member,
                 new DatasetExternalMediaWindowBatch.Request("fixture-window", new Window(offset, length)));

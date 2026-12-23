@@ -150,6 +150,22 @@ These checks cannot revoke previously delivered bytes. Large paged manifests,
 native external-media Flight delivery and managed-copy retirement remain
 separate capabilities.
 
+An ordinary public multi-source SNAPSHOT may additionally declare the exact
+`external_media_sources` JSON object: each inline media member ID maps to one
+original qualified source ID present in `source_snapshots`. All declared
+members must appear exactly once; no extra or foreign source is allowed.
+The existing `source_consistency` version-vector evidence remains mandatory.
+Publication uses the original Dataset transaction and all exact source holds
+and Stage version/retention proofs. Every source, even a label-only source
+without media, must have current independent untransformed SELECT authority.
+Metadata exposes the mapped `sourceId` per member for this multi-source
+contract, and the SDK rejects missing or foreign IDs. The association is
+producer-declared, not independent physical row provenance, global atomicity,
+or a substitute for per-source retention or Stage authorization. Paged,
+managed-copy, and derived media still require their original narrower
+contracts: this multi-source cohort cannot be used as a derivation ancestor.
+The original singleton wire and historical definition identity are unchanged.
+
 For an existing qualified publisher session and a nonempty member, the
 SDK reads the first bounded interval without receiving a storage locator:
 

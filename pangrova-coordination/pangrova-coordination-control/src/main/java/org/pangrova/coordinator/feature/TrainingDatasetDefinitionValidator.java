@@ -11,6 +11,7 @@ import org.pangrova.ai.control.feature.DatasetDefinitionJson;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration;
 import org.pangrova.ai.control.feature.DatasetSourceConsistencyEvidence;
+import org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.common.text.Utf8Order;
@@ -244,6 +245,7 @@ final class TrainingDatasetDefinitionValidator {
             boolean tensors = fields.remove(TrainingDatasetTensorLayout.FIELD);
             boolean variableTensors = fields.remove(TrainingDatasetVariableTensorLayout.FIELD);
             boolean sourceConsistency = fields.remove(DatasetSourceConsistencyEvidence.FIELD);
+            fields.remove(DatasetExternalMediaSourceAssociation.FIELD);
             if (!DATASET_FIELDS.equals(fields)) {
                 throw invalid("Dataset definition must contain only and all supported fields");
             }
@@ -257,8 +259,14 @@ final class TrainingDatasetDefinitionValidator {
                     throw invalid(mismatch.getMessage());
                 }
             }
-            if (externalMedia && (selected.size() != 1 || strategy != TrainingDatasetReadStrategy.SNAPSHOT)) {
-                throw invalid("External media requires the original singleton SNAPSHOT Dataset cohort");
+            if (externalMedia && strategy != TrainingDatasetReadStrategy.SNAPSHOT) {
+                throw invalid("External media requires the original singleton SNAPSHOT or ordinary multi-source "
+                        + "SNAPSHOT cohort");
+            }
+            try {
+                DatasetExternalMediaSourceAssociation.require(root);
+            } catch (IllegalArgumentException | java.io.UncheckedIOException malformedAssociation) {
+                throw invalid(malformedAssociation.getMessage());
             }
             if (externalMedia && DatasetMediaPageDeclaration.isPaged(root.get(EXTERNAL_MEDIA))) {
                 var header = DatasetMediaPageDeclaration.readHeader(root.get(EXTERNAL_MEDIA));
@@ -336,6 +344,14 @@ final class TrainingDatasetDefinitionValidator {
                     canonicalJson, Sha256Digests.sha256Hex(canonicalJson), strategy);
         } catch (JsonProcessingException invalidJson) {
             throw invalid("Training Dataset definition is not strict JSON");
+        }
+    }
+
+    static Map<String, String> externalMediaAssociation(Definition definition) {
+        try {
+            return DatasetExternalMediaSourceAssociation.require(STRICT.readTree(definition.canonicalJson()));
+        } catch (JsonProcessingException | IllegalArgumentException | java.io.UncheckedIOException malformed) {
+            throw invalid(malformed.getMessage());
         }
     }
 

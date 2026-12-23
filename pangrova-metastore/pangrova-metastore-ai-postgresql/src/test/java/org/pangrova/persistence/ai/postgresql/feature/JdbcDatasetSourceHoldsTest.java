@@ -111,6 +111,86 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void ordinaryMultiSourceMediaPublishesOnlyAfterBothOriginalHoldsAndExactRoot() throws SQLException {
+        verifyOrdinaryMultiSourceMedia(MigratedPostgres.create());
+    }
+
+    static void verifyOrdinaryMultiSourceMedia(DataSource db) {
+        var first = new Source("cat.raw.a", "4", "ICEBERG", "uuid-a", "s3://bucket/a", "schema-a");
+        var second = new Source("cat.raw.b", "7", "LANCE", "uuid-b", "s3://bucket/b", "schema-b");
+        var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "multi_media"), 1);
+        var base = definition(key, first);
+        var definition = new Definition(key, first, base.columns(), base.outputSchemaBase64(),
+                base.outputSchemaSha256(), base.retentionUntil(), base.pinOwner(),
+                TrainingDatasetReadStrategy.SNAPSHOT, SHA, false, true);
+        var a = new DatasetSourceHold(first, SHA, "manifest-a", definition.pinOwner());
+        var b = secondary(definition, second);
+        var old = catalog(key, first, second);
+        var declared = java.util.stream.IntStream.range(0, 2).mapToObj(i -> {
+            var object = new ExactObjectRevision(StorageType.S3, SHA, "stage/media-" + i, "v1", 10);
+            return new org.pangrova.ai.control.feature.DatasetExternalMediaManifest.DeclaredMember(
+                    "sample-" + i, java.util.UUID.randomUUID(), NOW, "media", java.util.UUID.randomUUID(),
+                    1, "media-" + i, object, SHA, 0, 10);
+        }).toList();
+        var declaration = new org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration(declared);
+        var document = (com.fasterxml.jackson.databind.node.ObjectNode) org.pangrova.common.json.CanonicalJsonMapper
+                .readValueUnchecked(old.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+        document.set("source_consistency", org.pangrova.ai.control.feature.DatasetSourceConsistencyEvidence.reference(
+                document.path("source_snapshots"), SHA));
+        document.set("external_media", org.pangrova.common.json.CanonicalJsonMapper.readValueUnchecked(
+                org.pangrova.common.json.CanonicalJsonMapper.writeValueAsStringUnchecked(declaration),
+                com.fasterxml.jackson.databind.JsonNode.class));
+        var association = document.putObject("external_media_sources").put("sample-0", first.id())
+                .put("sample-1", second.id());
+        var owner = store(db);
+        association.put("sample-1", "absent.raw.source");
+        assertThatThrownBy(() -> owner.createWithSources(mediaLogical(old, document), definition,
+                List.of(a, b), false, NOW)).hasMessageContaining("exact declared source vector");
+        assertThat(owner.find(key)).isEmpty();
+        association.put("sample-1", second.id());
+        var logical = mediaLogical(old, document);
+        var target = new TablePermission(new QualifiedTableName("lake", "ml", "multi_media"), Set.of(),
+                Privilege.ALTER, AuthorizedReadMode.NONE, PolicySnapshot.empty());
+        var authorization = new DeferredAuthorizationScope(List.of(select("a"), select("b"), target), Optional.empty());
+        var intent = new Intent("owner", authorization);
+        owner.createWithSources(logical, definition, List.of(b, a), false, NOW);
+        owner.reservePublication(key, intent, NOW);
+        owner.confirmSourceHold(key, intent, a, ignored -> {}, NOW);
+        String manifest = TrainingDatasetLifecycleStore.publishedVectorManifest(definition, logical, intent,
+                DeferredAuthorizationScopeCodec.sha256(authorization), List.of(a, b));
+        var publication = new SnapshotPublication(manifest, a.readIdentity(), NOW);
+        var proof = new org.pangrova.ai.control.feature.DatasetExternalMediaManifest(logical.definitionSha256(),
+                definition.retentionUntil(), declared.stream().map(member -> member.prove(member.object(),
+                        SHA, definition.retentionUntil())).toList());
+        assertThatThrownBy(() -> owner.markSnapshotPublishedWithExternalMedia(key, publication, intent,
+                proof, Optional.empty(), NOW)).hasMessageContaining("exact retained logical source");
+        assertThat(owner.externalMedia(key)).isEmpty();
+        owner.confirmSourceHold(key, intent, b, ignored -> {}, NOW);
+        assertThatThrownBy(() -> owner.markSnapshotPublished(key, publication, intent, NOW))
+                .hasMessageContaining("declared external-media proof root");
+        var publicationResult = owner.markSnapshotPublishedWithExternalMedia(key, publication, intent,
+                proof, Optional.empty(), NOW);
+        assertThat(publicationResult.state()).isEqualTo(TrainingDatasetState.PUBLISHED);
+        var reopened = store(db);
+        assertThat(reopened.externalMedia(key)).contains(proof);
+        assertThat(reopened.sourceHolds(key)).extracting(member -> member.hold().source().id())
+                .containsExactly(first.id(), second.id());
+        assertThat(reopened.externalMediaPage(key, 0).orElseThrow().definitionSha256())
+                .isEqualTo(logical.definitionSha256());
+        var wrongTenant = new Key(new TrainingDatasetId("tenant-b", "lake", "ml", "multi_media"), 1);
+        assertThat(reopened.externalMedia(wrongTenant)).isEmpty();
+    }
+
+    private static TrainingDatasetVersion mediaLogical(TrainingDatasetVersion old,
+            com.fasterxml.jackson.databind.JsonNode document) {
+        String json = org.pangrova.common.json.CanonicalJsonMapper.writeValueAsStringUnchecked(document);
+        return new TrainingDatasetVersion(old.id(), old.version(), old.ownerPrincipal(), old.sourceSnapshots(),
+                old.featureVersions(), old.labelColumn(), old.normalizedPlan(), old.normalizedPlanSha256(),
+                old.splitKind(), old.splitSeed(), old.splitSpecJson(), old.schemaJson(), old.lineageJson(),
+                json, Sha256Digests.sha256Hex(json), NOW);
+    }
+
     /** Two ordinary immutable table selections sharing one physical object retain UNION ALL multiplicity. */
     static void verifyPhysicalUnion(DataSource db) {
         String root = "s3://bucket/table";
@@ -619,36 +699,38 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         var emitted = new AtomicInteger();
         var header = resume ? store(db).physicalManifests().resumePrepared(key, intent, storageScope, resumedClock)
                 .orElseThrow() : store.physicalManifests().sealMembers(key, intent, storageScope, visitor -> {
-            // A connector performs its own ordinary catalogue lookup during split enumeration.
-            // With one available connection, the old inside-transaction callback could not do so.
-            assertThat(db.getHikariPoolMXBean().getActiveConnections()).isZero();
-            try (var nested = db.getConnection();
-                    var lookup = nested.createStatement();
-                    var rows = lookup.executeQuery("SELECT 1")) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getInt(1)).isOne();
-            } catch (java.sql.SQLException failure) {
-                throw new IllegalStateException("Cannot borrow the connector metadata connection", failure);
-            }
-            if (racingReader) {
-                // The first caller has begun enumeration, but a second admitted reader seals
-                // before the first obtains a build. Its private GC does not block reuse.
-                var concurrent = store.physicalManifests().sealMembers(key, intent, storageScope, nested -> {
-                    for (int index = 0; index < memberCount; index++) nested.accept(member.apply(index));
+                    // A connector performs its own ordinary catalogue lookup during split enumeration.
+                    // With one available connection, the old inside-transaction callback could not do so.
+                    assertThat(db.getHikariPoolMXBean().getActiveConnections()).isZero();
+                    try (var nested = db.getConnection();
+                        var lookup = nested.createStatement();
+                        var rows = lookup.executeQuery("SELECT 1")) {
+                        assertThat(rows.next()).isTrue();
+                        assertThat(rows.getInt(1)).isOne();
+                    } catch (java.sql.SQLException failure) {
+                        throw new IllegalStateException("Cannot borrow the connector metadata connection", failure);
+                    }
+                    if (racingReader) {
+                        // The first caller has begun enumeration, but a second admitted reader seals
+                        // before the first obtains a build. Its private GC does not block reuse.
+                        var concurrent = store.physicalManifests().sealMembers(key, intent, storageScope, nested -> {
+                            for (int index = 0; index < memberCount; index++) nested.accept(member.apply(index));
+                        }, resumedClock);
+                        assertThat(concurrent.memberCount()).isEqualTo(memberCount);
+                        try {
+                            assertThat(privateInventory(db).reclaiming()).isTrue();
+                        } catch (SQLException failure) {
+                            throw new IllegalStateException("Cannot inspect concurrent intake cleanup", failure);
+                        }
+                    }
+                    for (int index = memberCount - 1; index >= 0; index--) {
+                        visitor.accept(member.apply(index));
+                        emitted.incrementAndGet();
+                        if ((index & 63) == 0) {
+                            sampled.accumulateAndGet(memory.getHeapMemoryUsage().getUsed(), Math::max);
+                        }
+                    }
                 }, resumedClock);
-                assertThat(concurrent.memberCount()).isEqualTo(memberCount);
-                try {
-                    assertThat(privateInventory(db).reclaiming()).isTrue();
-                } catch (SQLException failure) {
-                    throw new IllegalStateException("Cannot inspect concurrent intake cleanup", failure);
-                }
-            }
-            for (int index = memberCount - 1; index >= 0; index--) {
-                visitor.accept(member.apply(index));
-                emitted.incrementAndGet();
-                if ((index & 63) == 0) sampled.accumulateAndGet(memory.getHeapMemoryUsage().getUsed(), Math::max);
-            }
-        }, resumedClock);
         assertThat(emitted.get()).isEqualTo(resume ? 0 : memberCount);
         assertThat(header.memberCount()).isEqualTo(memberCount);
         assertThat(header.planSha256()).isEqualTo(java.util.HexFormat.of().formatHex(plan.digest()));

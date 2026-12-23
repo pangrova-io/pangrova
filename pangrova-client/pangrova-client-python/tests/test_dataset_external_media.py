@@ -50,6 +50,34 @@ class DatasetExternalMediaTest(unittest.TestCase):
             "manifestSha256": self.manifest, "mediaRootSha256": self.root, "memberId": "cam-1",
             "offset": 57, "length": 3})
 
+    def test_multi_source_metadata_and_exact_windows_reject_missing_foreign_owner(self):
+        from dataclasses import replace
+        snapshot = replace(self.snapshot(), source_versions=(
+            DatasetSourceVersion("lake.raw.samples", "ICEBERG", "3"),
+            DatasetSourceVersion("other.raw.labels", "LANCE", "7"),
+        ))
+        fixture = CoordinatorFixture()
+        metadata = self.metadata()
+        metadata["members"][0]["sourceId"] = "lake.raw.samples"
+        metadata["members"].append({"memberId": "cam-2", "offset": 0, "length": 3,
+                                    "objectSha256": "e" * 64, "sourceId": "other.raw.labels"})
+        payload = b"rgb"
+        fixture.override = lambda method, path, body: (200, metadata if method == "GET" else {
+            "manifestSha256": self.manifest, "mediaRootSha256": self.root,
+            "memberId": body["memberId"], "offset": body["offset"], "data": b64encode(payload).decode(),
+            "windowSha256": sha256(payload).hexdigest()})
+        with coordinator(fixture) as url, Client(url, token="fixture", allow_insecure=True) as client:
+            retained = discover_external_media(client, snapshot)
+            self.assertEqual([m.source_id for m in retained.members],
+                             ["lake.raw.samples", "other.raw.labels"])
+            self.assertEqual(read_external_media_window(client, retained, "cam-2", offset=0, length=3), payload)
+            metadata["members"][1]["sourceId"] = "absent.raw.labels"
+            with self.assertRaises(ProtocolError):
+                discover_external_media(client, snapshot)
+            del metadata["members"][1]["sourceId"]
+            with self.assertRaises(ProtocolError):
+                discover_external_media(client, snapshot)
+
     def test_page_chain_pins_the_root_and_rejects_switches_and_over_limit(self):
         fixture = CoordinatorFixture()
         mode = "complete"

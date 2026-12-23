@@ -42,13 +42,18 @@ class ExternalMediaMember:
     offset: int
     length: int
     object_sha256: str
+    source_id: str | None = None
 
     def __post_init__(self) -> None:
         if (type(self.member_id) is not str or not self.member_id.strip()
                 or len(self.member_id.encode("utf-8")) > 128
                 or type(self.offset) is not int or type(self.length) is not int
                 or not 0 <= self.offset <= _LONG_MAX
-                or not 0 <= self.length <= _LONG_MAX - self.offset or not _digest(self.object_sha256)):
+                or not 0 <= self.length <= _LONG_MAX - self.offset or not _digest(self.object_sha256)
+                or (self.source_id is not None and (type(self.source_id) is not str
+                    or len(self.source_id.encode("utf-8")) > 2048
+                    or len(self.source_id.split(".")) != 3
+                    or any(not part.strip() for part in self.source_id.split("."))))):
             raise ValueError("Invalid external media member")
 
 
@@ -69,6 +74,11 @@ class ExternalMediaManifest:
                 or any(not isinstance(member, ExternalMediaMember) for member in self.members)
                 or len({member.member_id for member in self.members}) != len(self.members)):
             raise ValueError("Invalid retained Dataset external media manifest")
+        sources = {source.source_id for source in self.dataset.source_versions}
+        if (len(sources) == 1 and any(member.source_id is not None for member in self.members)
+                or len(sources) > 1 and (self.proof_format is not None
+                    or any(member.source_id not in sources for member in self.members))):
+            raise ValueError("External media members differ from the original source vector")
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,8 +119,8 @@ class ExternalMediaPageCheckpoint:
 
 
 def _path(dataset: SnapshotDatasetManifest) -> str:
-    if not isinstance(dataset, SnapshotDatasetManifest) or len(dataset.source_versions) != 1:
-        raise ValueError("External retained media requires its original singleton Snapshot Dataset")
+    if not isinstance(dataset, SnapshotDatasetManifest):
+        raise ValueError("External retained media requires its original Snapshot Dataset")
     return _version_path(dataset.catalog, dataset.schema, dataset.name, dataset.version) + "/external-media"
 
 
@@ -135,6 +145,8 @@ def _iter_external_media_pages(
 ) -> Iterator[tuple[str, tuple[ExternalMediaMember, ...], str | None, int | None]]:
     """Yield root and one validated page at a time; normal exhaustion confirms the complete roster."""
     path = _path(dataset)
+    sources = {source.source_id for source in dataset.source_versions}
+    multi = len(sources) > 1
     deadline = _dataset_deadline(timeout)
     _check_expiry(dataset.retention_until)
     if resume_after is not None and (
@@ -153,7 +165,7 @@ def _iter_external_media_pages(
         if root is not None:
             parameters["mediaRootSha256"] = root
         _, response = client._request_json("GET", path + "?" + urlencode(parameters),
-                                          timeout=_remaining_timeout(deadline), response_limit=8192)
+                                          timeout=_remaining_timeout(deadline), response_limit=32768 if multi else 8192)
         _remaining_timeout(deadline)
         _check_expiry(dataset.retention_until)
         try:
@@ -163,6 +175,8 @@ def _iter_external_media_pages(
             observed_count = response.get("memberCount")
             fields = {"manifestSha256", "mediaRootSha256", "page", "nextPage", "members"}
             if observed_format is not None:
+                if multi:
+                    raise ValueError
                 fields |= {"proofFormat", "memberCount"}
                 if (observed_format != _PAGED_PROOF_FORMAT or type(observed_count) is not int
                         or not 1 <= observed_count <= _MAX_PAGED_MEMBERS):
@@ -183,10 +197,15 @@ def _iter_external_media_pages(
             root = response["mediaRootSha256"]
             members = []
             for member in response["members"]:
-                if type(member) is not dict or set(member) != {"memberId", "offset", "length", "objectSha256"}:
+                expected_member_fields = {"memberId", "offset", "length", "objectSha256"}
+                if multi:
+                    expected_member_fields.add("sourceId")
+                if type(member) is not dict or set(member) != expected_member_fields:
                     raise ValueError
                 item = ExternalMediaMember(member["memberId"], member["offset"], member["length"],
-                                           member["objectSha256"])
+                                           member["objectSha256"], member.get("sourceId"))
+                if multi and item.source_id not in sources:
+                    raise ValueError
                 selected = item.member_id.encode("utf-8")
                 if previous >= selected:
                     raise ValueError

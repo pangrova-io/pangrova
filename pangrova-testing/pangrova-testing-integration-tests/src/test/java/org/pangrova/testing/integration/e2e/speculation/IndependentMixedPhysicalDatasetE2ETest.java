@@ -135,6 +135,10 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 wholeCatalogs.keySet().forEach(name -> processes.allowCatalog(name, "db"));
                 processes.allowCatalog("lance_physical", "default");
                 if (scenario == Scenario.PHYSICAL) processes.enablePhysicalDatasetQualification();
+                if (scenario == Scenario.PHYSICAL && wholeCatalogs.size() == 2) {
+                    processes.enableRetainedExternalMediaQualification();
+                    processes.enableInsertOnlyWriter("spec_catalog", "multi_external_media");
+                }
                 var observeReads = new java.util.concurrent.atomic.AtomicBoolean();
                 processes.reports().mapWorkerHttpPorts(worker -> {
                     if (!observeReads.get()) return worker.httpPort();
@@ -212,6 +216,9 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                         processes.verifyInstalledPhysicalClient(Path.of(python), manifest, plan, expected.size());
                     }
                     assertSealed(db, manifest, allocated);
+                    if (wholeCatalogs.size() == 2 && python != null) {
+                        IndependentMultiSourceMediaAssertion.verify(processes, snapshots, expected);
+                    }
                 }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
                 org.awaitility.Awaitility.await("periodic observer sees all current source heads")

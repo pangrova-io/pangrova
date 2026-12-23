@@ -616,7 +616,7 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
         processes.query("ALTER TRAINING DATASET spec_catalog.default." + name + " PUBLISH VERSION 1", FLIGHT);
     }
 
-    private static DatasetExternalMediaManifest.DeclaredMember retained(IndependentStageStorage storage,
+    static DatasetExternalMediaManifest.DeclaredMember retained(IndependentStageStorage storage,
             org.pangrova.file.api.space.FileSpace stage,
             org.pangrova.file.api.profile.StorageProfileRevision profile, Instant through, String member,
             String value) {

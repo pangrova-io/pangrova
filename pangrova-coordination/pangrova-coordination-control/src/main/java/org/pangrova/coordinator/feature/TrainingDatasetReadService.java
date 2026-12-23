@@ -1035,18 +1035,26 @@ public final class TrainingDatasetReadService {
                 (session, state) -> {
                     var selected = statements.externalMediaDescription(key, session, manifestSha256, page,
                             expectedMediaRoot);
-                    return new ExternalMediaMetadata(manifestSha256, selected.rootSha256(),
-                            selected.ordinal(), selected.nextPage(), selected.members().stream()
+                    var proof = selected.proof();
+                    return new ExternalMediaMetadata(manifestSha256, proof.rootSha256(),
+                            proof.ordinal(), proof.nextPage(), proof.members().stream()
                                     .map(member -> new ExternalMediaMember(member.memberId(), member.offset(),
-                                            member.length(), member.objectSha256()))
-                                    .toList(), selected.proofFormat(),
-                            selected.proofFormat() == null ? null : selected.memberCount());
+                                            member.length(), member.objectSha256(),
+                                            selected.sourceIds().get(member.memberId())))
+                                    .toList(), proof.proofFormat(),
+                            proof.proofFormat() == null ? null : proof.memberCount());
                 });
     }
 
     public boolean externalMediaEnabled() { return statements.externalMediaEnabled(); }
 
-    public record ExternalMediaMember(String memberId, long offset, long length, String objectSha256) {}
+    public record ExternalMediaMember(String memberId, long offset, long length, String objectSha256,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            String sourceId) {
+        public ExternalMediaMember(String memberId, long offset, long length, String objectSha256) {
+            this(memberId, offset, length, objectSha256, null);
+        }
+    }
 
     public record ExternalMediaMetadata(String manifestSha256, String mediaRootSha256,
             int page, @com.fasterxml.jackson.annotation.JsonInclude(
