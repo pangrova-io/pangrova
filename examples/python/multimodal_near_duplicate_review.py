@@ -14,6 +14,7 @@ import io
 import json
 from pathlib import Path
 import re
+import struct
 
 from multimodal_release_preflight import _canonical_sha256, _identity, _load
 
@@ -62,6 +63,24 @@ def _labeled_pairs(rows, members):
     if sum(pairs.values()) > MAX_COHORTS:
         raise ValueError("Reviewed positive pairs exceed the frozen policy cohort limit")
     return pairs
+
+
+def _source_binding(evidence, content):
+    """Match the Coordinator's UTF-8 length-framed selected-byte commitment."""
+    def frame(value):
+        raw = value.encode("utf-8")
+        return struct.pack(">I", len(raw)) + raw
+
+    digest = hashlib.sha256()
+    fields = ("dataset-similarity-source-binding-v1", evidence["modelSha256"], evidence["reportSha256"],
+              evidence["indexGeneration"], evidence["metric"], str(evidence["threshold"]),
+              str(len(evidence["modalities"])), *evidence["modalities"], str(len(content)))
+    for field in fields:
+        digest.update(frame(field))
+    for member, value in sorted(content.items(), key=lambda item: item[0].encode("utf-8")):
+        digest.update(frame(member))
+        digest.update(frame(value))
+    return digest.hexdigest()
 
 
 def review_images(spec, source_dir):
@@ -126,7 +145,18 @@ def review_images(spec, source_dir):
               "candidates": candidates, "reviews": reviews, "cohorts": cohorts,
               "labeledNearDuplicateMetrics": {**counts, "precision": tp / (tp + fp) if tp + fp else None,
                                               "recall": tp / (tp + fn)}}
-    return {**report, "reportSha256": _canonical_sha256(report)}
+    # Identify the actual reference algorithm source and decoder version.
+    # This is producer-attested artifact identity, not server model execution.
+    model_identity = {"model": MODEL, "decoderVersion": decoder_version,
+                      "algorithmSourceSha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+    report["modelSha256"] = _canonical_sha256(model_identity)
+    report_sha = _canonical_sha256(report)
+    declared = {"modelSha256": report["modelSha256"], "reportSha256": report_sha,
+                "indexGeneration": generation, "metric": "HAMMING_64", "threshold": threshold,
+                "modalities": ["IMAGE"]}
+    return {**report, "reportSha256": report_sha,
+            "similarityEvidence": {**declared,
+                "sourceBindingSha256": _source_binding(declared, report["contentSha256"])}}
 
 
 def main():

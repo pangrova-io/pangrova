@@ -367,13 +367,16 @@ class ExternalMediaSimilarityReview:
     metric: str
     threshold: int
     modalities: tuple[str, ...]
+    source_binding_sha256: str | None = None
 
 
 def _similarity_review(wire: object) -> ExternalMediaSimilarityReview:
-    if type(wire) is not dict or set(wire) != {
+    if type(wire) is not dict or set(wire) - {"sourceBindingSha256"} != {
         "modelSha256", "reportSha256", "indexGeneration", "metric", "threshold", "modalities",
     }:
         raise ValueError("Expected one complete similarity evidence record")
+    if "sourceBindingSha256" in wire and not _digest(wire["sourceBindingSha256"]):
+        raise ValueError("Invalid retained similarity content binding")
     model, report, generation = wire["modelSha256"], wire["reportSha256"], wire["indexGeneration"]
     metric, threshold, modalities = wire["metric"], wire["threshold"], wire["modalities"]
     maximum = 64 if metric == "HAMMING_64" else 2_000_000 if metric == "COSINE_DISTANCE_PPM" else -1
@@ -385,7 +388,8 @@ def _similarity_review(wire: object) -> ExternalMediaSimilarityReview:
                 "TEXT", "IMAGE", "AUDIO", "VIDEO", "POINT_CLOUD") for item in modalities)
             or modalities != sorted(set(modalities)) or (metric == "HAMMING_64" and modalities != ["IMAGE"])):
         raise ValueError("Invalid immutable similarity evidence")
-    return ExternalMediaSimilarityReview(model, report, generation, metric, threshold, tuple(modalities))
+    return ExternalMediaSimilarityReview(model, report, generation, metric, threshold, tuple(modalities),
+                                         wire.get("sourceBindingSha256"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,9 +440,12 @@ def get_external_media_quality(
                 or any(type(count) is not int or not 1 <= count <= _MAX_MEMBERS for count in counts.values())
                 or sum(counts.values()) != len(manifest.members)):
             raise ValueError
+        review = _similarity_review(decision["similarityEvidence"]) if "similarityEvidence" in decision else None
+        if review is not None and review.source_binding_sha256 is not None and "sliceDigestsSha256" not in decision:
+            raise ValueError("Source-bound similarity evidence requires its verified slice roster")
         return ExternalMediaQualityDecision(decision["algorithm"], decision["definitionSha256"],
                 decision["proofRootSha256"], decision["policySha256"], tuple(uses), tuple(sorted(counts.items())),
-                _similarity_review(decision["similarityEvidence"]) if "similarityEvidence" in decision else None,
+                review,
                 decision.get("sliceDigestsSha256"))
     except (ValueError, TypeError) as exc:
         raise ProtocolError("Dataset media quality response differs from its original immutable proof") from exc

@@ -73,6 +73,10 @@ public record DatasetExternalMediaQualityDecision(String algorithm, String defin
         }
         if (object.has("similarityEvidence")) {
             DatasetSimilarityReviewEvidence.read(object.get("similarityEvidence"));
+            var review = (ObjectNode) object.get("similarityEvidence");
+            if (!review.has("sourceBindingSha256")) {
+                review.putNull("sourceBindingSha256");
+            }
         } else {
             object.putNull("similarityEvidence");
         }

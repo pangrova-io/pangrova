@@ -109,6 +109,13 @@ final class DatasetExternalMediaQualityPolicy {
                     TrainingDatasetDefinitionValidator.externalMediaQualityDocument(definition)
                             .get("similarityEvidence"));
             requireCanonicalEvidence(evidence);
+            if (evidence != null) {
+                try {
+                    evidence.requireSourceBinding();
+                } catch (IllegalArgumentException malformed) {
+                    throw invalid(malformed.getMessage());
+                }
+            }
         });
     }
 
@@ -127,15 +134,22 @@ final class DatasetExternalMediaQualityPolicy {
             String tenant, String principal, java.util.function.Supplier<DatasetMediaSliceDigests> verifiedSlices) {
         return evaluatePolicy(definition, proof).map(decision -> {
             requireCanonicalEvidence(decision.similarityEvidence());
+            var similarity = decision.similarityEvidence();
             var validator = validatorReport(definition);
             try {
                 validator.ifPresent(report -> {
                     report.requireProducer(tenant, principal);
                     requirePassingValidator(report);
                 });
+                if (similarity != null) {
+                    similarity.requireSourceBinding();
+                }
                 var slices = verifiedSlices.get();
                 slices.requireDistinct(proof);
                 validator.ifPresent(report -> slices.requireReportedDigests(proof, report.memberDigests()));
+                if (similarity != null) {
+                    slices.requireSimilarityBinding(proof, similarity);
+                }
                 return decision.withSliceDigests(slices.sha256(proof));
             } catch (IllegalArgumentException failure) {
                 throw invalid(failure.getMessage());
@@ -150,7 +164,9 @@ final class DatasetExternalMediaQualityPolicy {
         var validator = validatorReport(definition);
         validator.ifPresent(DatasetExternalMediaQualityPolicy::requirePassingValidator);
         var sliceDigest = original.map(DatasetExternalMediaQualityDecision::sliceDigestsSha256);
-        if (validator.isPresent() && sliceDigest.isEmpty()) {
+        boolean sourceBoundReview = observed.map(DatasetExternalMediaQualityDecision::similarityEvidence)
+                .filter(review -> review.sourceBindingSha256() != null).isPresent();
+        if ((validator.isPresent() || sourceBoundReview) && sliceDigest.isEmpty()) {
             throw invalid("Original producer-attested quality receipt lacks the verified retained slice roster");
         }
         if (sliceDigest.isPresent()) {

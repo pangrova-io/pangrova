@@ -790,9 +790,19 @@ approval, an authenticated quality decision or approximate duplicate detection.
 
 Include optional `similarityEvidence` inside the existing `external_media_quality`
 policy: `modelSha256`, `reportSha256`, `indexGeneration`, `metric`, integer
-`threshold` and `modalities`. New quality policies and publications require
-both digests in canonical 64-character lowercase hexadecimal form. Historical
-stored identities are never rewritten. For example, an audio/text model can use
+`threshold`, `modalities` and `sourceBindingSha256`. New quality policies and
+publications require all digests in canonical 64-character lowercase
+hexadecimal form, including the external report's bound selected-content
+roster. The Coordinator independently recomputes the source binding from
+the retained Worker-verified selected bytes, in unsigned UTF-8 member
+identity order, binding the model/report identities, generation, metric,
+threshold and modalities. The original proof root separately commits the
+source versions and ranges; the same exact reviewed bytes may be retained in
+a different qualified object version. Historical stored identities without
+the binding remain readable but cannot qualify a new publication. The
+reference near-duplicate example emits this field in its
+`similarityEvidence` output; `reportSha256` covers the report body without
+the two envelope fields `reportSha256` and `similarityEvidence`. For example, an audio/text model can use
 `COSINE_DISTANCE_PPM` with threshold 250000 (cosine distance 0.25).
 `HAMMING_64` has a 0–64 threshold and is restricted to images.
 Publish a new version when the model, review report or index generation changes.

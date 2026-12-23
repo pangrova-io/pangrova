@@ -1,6 +1,7 @@
 """Exercise the real external review command with re-encoded, distinct image bytes."""
 
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -51,6 +52,13 @@ class NearDuplicateReviewTest(unittest.TestCase):
         run, report = self.invoke("one.json")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertNotEqual(report["contentSha256"]["capture"], report["contentSha256"]["reencoded"])
+        evidence = report["similarityEvidence"]
+        body = {key: value for key, value in report.items() if key not in {"similarityEvidence", "reportSha256"}}
+        self.assertEqual(evidence["reportSha256"], hashlib.sha256(json.dumps(
+            body, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest())
+        self.assertEqual(evidence["reportSha256"], report["reportSha256"])
+        self.assertEqual(evidence["modelSha256"], report["modelSha256"])
+        self.assertEqual(len(evidence["sourceBindingSha256"]), 64)
         self.assertEqual(report["labeledNearDuplicateMetrics"], {
             "truePositive": 1, "falsePositive": 1, "falseNegative": 1, "trueNegative": 1,
             "precision": 0.5, "recall": 0.5,
@@ -69,6 +77,24 @@ class NearDuplicateReviewTest(unittest.TestCase):
         changed, new = self.invoke("three.json")
         self.assertEqual(changed.returncode, 0, changed.stderr)
         self.assertNotEqual(report["cohorts"][0]["evidenceSha256"], new["cohorts"][0]["evidenceSha256"])
+
+    def test_source_framing_matches_coordinator_golden_and_binds_actual_bytes(self):
+        spec = importlib.util.spec_from_file_location("near_duplicate_example", self.script)
+        module = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, str(self.script.parent))
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.path.pop(0)
+        evidence = {"modelSha256": "a" * 64, "reportSha256": "b" * 64,
+                    "indexGeneration": "review-1", "metric": "HAMMING_64", "threshold": 4,
+                    "modalities": ["IMAGE"]}
+        content = {name: hashlib.sha256(name.encode() * 20).hexdigest() for name in ("b", "a")}
+        golden = "6e2b4713cc9916ecc0dcd52a766abdf62e4c14909b3d4d28bbdb689d0431d1c9"
+        self.assertEqual(module._source_binding(evidence, content), golden)
+        self.assertNotEqual(module._source_binding(evidence, {**content, "b": "f" * 64}), golden)
+        self.assertNotEqual(module._source_binding({**evidence, "reportSha256": "0" * 64}, content), golden)
+        self.assertNotEqual(module._source_binding(evidence, {**content, "c": "f" * 64}), golden)
 
     def test_unreviewed_candidate_never_becomes_a_cohort_and_overflow_fails_closed(self):
         del self.spec["reviews"][2]

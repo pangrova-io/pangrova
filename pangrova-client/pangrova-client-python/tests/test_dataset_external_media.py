@@ -241,7 +241,11 @@ class DatasetExternalMediaTest(unittest.TestCase):
                     "allowedUses": ["TRAINING"], "splitCounts": {"TRAIN": 1}}
         evidence = {"modelSha256": "c" * 64, "reportSha256": "d" * 64, "indexGeneration": "qualified-1",
                     "metric": "COSINE_DISTANCE_PPM", "threshold": 250000, "modalities": ["AUDIO", "TEXT"]}
+        bound = {**evidence, "sourceBindingSha256": "2" * 64}
         replies = iter(((200, accepted), (200, {**accepted, "similarityEvidence": evidence, "sliceDigestsSha256": "1" * 64}),
+                        (200, {**accepted, "similarityEvidence": bound, "sliceDigestsSha256": "1" * 64}),
+                        (200, {**accepted, "similarityEvidence": bound}),
+                        (200, {**accepted, "similarityEvidence": {**bound, "sourceBindingSha256": None}}),
                         (200, {**accepted, "sliceDigestsSha256": "not-a-digest"}),
                         (200, {**accepted, "similarityEvidence": {**evidence, "threshold": True}}),
                         (200, {**accepted, "proofRootSha256": "a" * 64}),
@@ -270,6 +274,13 @@ class DatasetExternalMediaTest(unittest.TestCase):
             self.assertEqual(qualified.slice_digests_sha256, "1" * 64)
             review = qualified.similarity_evidence
             self.assertEqual(review.modalities, ("AUDIO", "TEXT"))
+            self.assertIsNone(review.source_binding_sha256)
+            bound_quality = get_external_media_quality(client, retained)
+            self.assertEqual(bound_quality.similarity_evidence.source_binding_sha256, "2" * 64)
+            self.assertEqual(bound_quality.slice_digests_sha256, "1" * 64)
+            for _ in range(2):
+                with self.assertRaises(ProtocolError):
+                    get_external_media_quality(client, retained)
             self.assertEqual(review.model_sha256, "c" * 64)
             self.assertEqual(review.threshold, 250000)
             for _ in range(5):
@@ -277,4 +288,4 @@ class DatasetExternalMediaTest(unittest.TestCase):
                     get_external_media_quality(client, retained)
             with self.assertRaises(PangrovaError):
                 get_external_media_quality(client, retained)
-        self.assertEqual(len(fixture.requests), 9)
+        self.assertEqual(len(fixture.requests), 12)

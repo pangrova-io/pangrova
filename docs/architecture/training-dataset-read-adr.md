@@ -291,9 +291,14 @@ Boolean). Review a sample independently of the candidate output so the labels
 include misses. The report records all candidate pairs, model and decoder
 versions, metric, generation, and precision and recall measured only on the
 labeled pairs. Unreviewed candidates do not become cohorts, and a human-confirmed
-miss must still be grouped. After review, copy its `cohorts` into the existing
-quality policy for the same original roster. The report and cohort evidence use
-the exact media digests; do not reuse them after changing the originals.
+miss must still be grouped. After review, copy its `cohorts` and
+`similarityEvidence` into the existing quality policy for the same original
+roster. The source binding commits all selected-byte digests and the
+model/report identity, and the Coordinator compares it against independently
+verified retained byte evidence before publication. The original proof root
+still owns source versions and coordinates. The digest is not a signature or
+proof of an independently run model. Do not reuse the report after changing
+the reviewed bytes.
 
 This reference dHash is limited to small still images. Its re-encoding example
 also intentionally demonstrates a collision and a transformation it misses.

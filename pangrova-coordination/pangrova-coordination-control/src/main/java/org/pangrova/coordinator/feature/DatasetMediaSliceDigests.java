@@ -88,6 +88,16 @@ final class DatasetMediaSliceDigests {
         }
     }
 
+    void requireSimilarityBinding(DatasetExternalMediaManifest root,
+            org.pangrova.ai.control.feature.DatasetSimilarityReviewEvidence review) {
+        requireRoot(root);
+        review.requireSourceBinding();
+        if (!Sha256Digests.equalSha256(review.sourceBindingSha256(), review.sourceFingerprint(digests))) {
+            throw new IllegalArgumentException(
+                    "External similarity evidence differs from verified retained slice bytes");
+        }
+    }
+
     void requireDistinct(DatasetExternalMediaManifest root) {
         requireRoot(root);
         var seen = new HashSet<String>();
