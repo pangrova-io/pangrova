@@ -146,6 +146,12 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         var association = document.putObject("external_media_sources").put("sample-0", first.id())
                 .put("sample-1", second.id());
         var owner = store(db);
+        assertThatThrownBy(() -> owner.createWithSources(mediaLogical(old, document), definition,
+                List.of(a, b), false, NOW)).hasMessageContaining("ordinary inline SNAPSHOT");
+        assertThat(owner.find(key)).isEmpty();
+        document.put("read_strategy", "SNAPSHOT");
+        document.put("source_query", "SELECT a.id AS label FROM cat.raw.a a JOIN cat.raw.b b ON a.id=b.id");
+        document.putArray("lineage").add(first.id()).add(second.id());
         association.put("sample-1", "absent.raw.source");
         assertThatThrownBy(() -> owner.createWithSources(mediaLogical(old, document), definition,
                 List.of(a, b), false, NOW)).hasMessageContaining("exact declared source vector");
@@ -312,6 +318,9 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         var document = (com.fasterxml.jackson.databind.node.ObjectNode)
                 org.pangrova.common.json.CanonicalJsonMapper.readValueUnchecked(
                         old.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+        document.put("read_strategy", "SNAPSHOT");
+        document.put("source_query", "SELECT a.id AS label FROM cat.raw.a a JOIN cat.raw.b b ON a.id=b.id");
+        document.putArray("lineage").add(first.id()).add(second.id());
         document.set("external_media", mapper.valueToTree(header));
         document.set("source_consistency", org.pangrova.ai.control.feature.DatasetSourceConsistencyEvidence.reference(
                 document.path("source_snapshots"), SHA));
