@@ -597,20 +597,24 @@ root, and rejects a substituted root. That transport uses a loopback TLS
 fixture: it does not qualify deployed Coordinator/Worker, native readers,
 production storage, or full-dataset throughput.
 
-### Opt-in: reopen an original 13-band EuroSAT GeoTIFF
+### Opt-in: reopen original EuroSAT Forest and River tiles
 
-Use the pinned [AnnualCrop multispectral TIFF](https://github.com/kai-tub/rico-hdl/blob/dc41c07dee68b0574ccec71f535424a09486eb68/integration_tests/tiffs/EuroSAT_MS/AnnualCrop/AnnualCrop_1.tif)
-from the [EuroSAT dataset](https://github.com/phelber/EuroSAT/blob/353fc2ff01447cbcf84c4496dd98e82f197515bd/README.md#license)
-by Patrick Helber, Benjamin Bischke, Andreas Dengel, and Damian Borth. EuroSAT
-is distributed under MIT; the imagery contains modified Copernicus Sentinel data
-and is subject to the [Copernicus Sentinel data terms](https://ewds.climate.copernicus.eu/licences/ec-sentinel).
-The pinned TIFF is verified independently of the separately archived dataset.
-Install NumPy and tifffile in the example environment.
+Use the pinned [Forest](https://github.com/SohailaMMostafa/Land-Type-Classification-using-Sentinel-2-Satellite-Images/blob/8433094f363e594a0b687c7ed3a3ebaced73e346/EuroSATallBands/Forest/Forest_1.tif)
+and [River](https://github.com/SohailaMMostafa/Land-Type-Classification-using-Sentinel-2-Satellite-Images/blob/8433094f363e594a0b687c7ed3a3ebaced73e346/EuroSATallBands/River/River_1.tif)
+raw multispectral tiles from the [EuroSAT dataset](https://github.com/phelber/EuroSAT/blob/353fc2ff01447cbcf84c4496dd98e82f197515bd/README.md#license)
+by Patrick Helber, Benjamin Bischke, Andreas Dengel, and Damian Borth. The dataset
+uses the [MIT license](https://github.com/phelber/EuroSAT/blob/353fc2ff01447cbcf84c4496dd98e82f197515bd/LICENSE);
+the imagery contains modified Copernicus Sentinel data subject to the
+[Copernicus Sentinel data terms](https://ewds.climate.copernicus.eu/licences/ec-sentinel).
+The example verifies the pinned mirror files separately from the archived dataset.
+Install NumPy and tifffile.
 
 ```bash
-curl --fail --location --max-filesize 107244 --output AnnualCrop_1.tif \
-  https://raw.githubusercontent.com/kai-tub/rico-hdl/dc41c07dee68b0574ccec71f535424a09486eb68/integration_tests/tiffs/EuroSAT_MS/AnnualCrop/AnnualCrop_1.tif
-python examples/python/multimodal_eurosat.py prepare --source AnnualCrop_1.tif \
+mkdir eurosat-source
+eurosat=https://raw.githubusercontent.com/SohailaMMostafa/Land-Type-Classification-using-Sentinel-2-Satellite-Images/8433094f363e594a0b687c7ed3a3ebaced73e346/EuroSATallBands
+curl --fail --location --max-filesize 107244 --output eurosat-source/Forest_1.tif "$eurosat/Forest/Forest_1.tif"
+curl --fail --location --max-filesize 107244 --output eurosat-source/River_1.tif "$eurosat/River/River_1.tif"
+python examples/python/multimodal_eurosat.py prepare --source eurosat-source \
   --directory eurosat-input --manifest eurosat-files.json
 ```
 
@@ -622,11 +626,14 @@ Use the same two `multimodal_corpus.py` commands above with a new Stage prefix,
 python examples/python/multimodal_eurosat.py verify --directory eurosat-restored
 ```
 
-Both the original TIFF bytes and the decoded `64 × 64 × 13` UInt16 pixels are
-checked by SHA-256. The verifier also checks the original EPSG:32635 projection,
-tiepoint, pixel scale, and source-declared band order. This is an opt-in sample
-check, not a deployed storage, cross-format GeoTIFF, or model evaluation.
-The original sample is not bundled or downloaded by default CI.
+For each class, the verifier checks the original TIFF bytes, decoded
+`64 × 64 × 13` UInt16 array, and an independently pinned `13 × 16 × 16`
+spectral window. It checks EPSG:32632, individual tile tiepoints and pixel
+sizes, no source-declared NoData value, and the
+[original multispectral band order](https://github.com/torchgeo/torchgeo/blob/63a553bf5e7de0babd169a8fc29606fe8c9677c1/torchgeo/datasets/eurosat.py).
+The window is evaluated after restoring the intact TIFF. This does not claim
+spatial pushdown, cross-CRS joins, deployed storage, or model validation.
+Default CI neither downloads nor packages the original tiles.
 
 ## Consume retained media manifests a page at a time
 
