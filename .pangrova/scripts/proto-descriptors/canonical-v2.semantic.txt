@@ -2785,6 +2785,7 @@ file {
     field { name: "execution_kind" number: 18 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.ArtifactExecutionKind" json_name: "executionKind" }
     field { name: "empty_partition_policy" number: 19 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.ArtifactEmptyPartitionPolicy" json_name: "emptyPartitionPolicy" }
     field { name: "original_index_storage" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactStorageAuthority" json_name: "originalIndexStorage" }
+    field { name: "original_generated_values_storage" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactStorageAuthority" json_name: "originalGeneratedValuesStorage" }
   }
   message_type {
     name: "ArtifactStorageAuthority"

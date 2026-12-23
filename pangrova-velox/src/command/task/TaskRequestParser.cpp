@@ -2503,6 +2503,9 @@ void validateOperatorBindings(
                 resources.object_store_write_bytes(), "object_store_write_bytes");
     for (const auto& artifact : binding.artifacts()) {
       validateArtifact(artifact, request);
+      if (artifact.has_original_generated_values_storage()) {
+        throw std::invalid_argument("Versioned generated values require independent exact remote read qualification");
+      }
       if (artifact.has_original_index_storage() &&
           !config.index_read_storage_by_node.emplace(binding.plan_node_id(),
               requireNativeIndexRead(request, binding, artifact.original_index_storage(),

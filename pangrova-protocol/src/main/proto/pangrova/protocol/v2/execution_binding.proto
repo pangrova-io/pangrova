@@ -102,6 +102,9 @@ message ArtifactBinding {
   // Original non-secret authority for exact index member reads. The Worker
   // must independently authorize the current read before resolving credentials.
   ArtifactStorageAuthority original_index_storage = 20;
+  // Original generated-value writer's frozen authority. It is not permission to read;
+  // independent exact-version read qualification must supply its private Worker route.
+  ArtifactStorageAuthority original_generated_values_storage = 21;
 }
 
 // Non-secret scoped backend authority. Resolved only on the Worker into its

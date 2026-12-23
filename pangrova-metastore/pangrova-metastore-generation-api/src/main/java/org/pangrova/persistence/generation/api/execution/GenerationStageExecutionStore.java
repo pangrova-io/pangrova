@@ -2,6 +2,7 @@ package org.pangrova.persistence.generation.api.execution;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.generation.api.page.GenerationLease;
 import org.pangrova.generation.api.output.GenerationOutput;
@@ -185,10 +186,17 @@ public interface GenerationStageExecutionStore {
 
     /** Immutable publication evidence already read on the claim connection, not a second pool borrow. */
     record PublishedInput(GenerationManifest manifest, List<GenerationOutput> outputs,
-            Set<String> sourceObjectIds) {
+            Set<String> sourceObjectIds, Optional<GenerationDispatchSpec> originalDispatch) {
         public PublishedInput {
             outputs = List.copyOf(outputs);
             sourceObjectIds = Set.copyOf(sourceObjectIds);
+            originalDispatch = Objects.requireNonNull(originalDispatch);
+        }
+
+        /** Existing non-generated evidence carries no additional writer graph. */
+        public PublishedInput(GenerationManifest manifest, List<GenerationOutput> outputs,
+                Set<String> sourceObjectIds) {
+            this(manifest, outputs, sourceObjectIds, Optional.empty());
         }
     }
 

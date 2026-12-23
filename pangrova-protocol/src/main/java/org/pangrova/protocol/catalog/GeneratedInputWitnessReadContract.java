@@ -216,6 +216,9 @@ public final class GeneratedInputWitnessReadContract {
         if (original.hasOriginalIndexStorage()) {
             throw invalid("Native input proof cannot borrow original index storage authority");
         }
+        if (original.hasOriginalGeneratedValuesStorage()) {
+            throw invalid("Versioned generated values require independent qualified remote proof reader");
+        }
     }
 
     private static Map<String, Pair> originalPairs(ArtifactBinding original) {

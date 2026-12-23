@@ -17,6 +17,7 @@ import org.pangrova.generation.api.graph.template.GenerationStageTemplate.Public
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PublishedInput;
 import org.pangrova.protocol.generation.PublishedGenerationBindingChecksum;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
+import org.pangrova.protocol.storage.GeneratedValueOutputStorageContract;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.protocol.v2.ArtifactBinding;
 import org.pangrova.protocol.v2.ArtifactWriteBinding;
@@ -152,7 +153,7 @@ public final class PublishedGenerationBindingResolver {
         return Optional.of(Map.copyOf(identities));
     }
 
-    private static ArtifactBinding bindingTemplate(
+    static ArtifactBinding bindingTemplate(
             GenerationManifest manifest, ArtifactWriteBinding writeTemplate) {
         var builder = ArtifactBinding.newBuilder()
                 .setArtifactId(manifest.artifactId())
@@ -183,6 +184,12 @@ public final class PublishedGenerationBindingResolver {
                 throw new IllegalStateException("Published index differs from its original versioned storage");
             }
             builder.setOriginalIndexStorage(authority);
+        }
+        if (isGenerated(manifest.artifactType()) && writeTemplate.hasStorageAuthority()) {
+            // Reconstruct the exact typed original writer scope, never borrow another artifact role.
+            var original = GeneratedValueOutputStorageContract.freezeOriginalTemplate(manifest.tenantId(),
+                    writeTemplate.getStorageAuthority(), writeTemplate.toBuilder().clearStorageAuthority().build());
+            builder.setOriginalGeneratedValuesStorage(original.getStorageAuthority());
         }
         return builder.build();
     }
@@ -236,6 +243,10 @@ public final class PublishedGenerationBindingResolver {
         GenerationManifest manifest = store.findPublishedGeneration(
                 tenantId, read.artifactId(), read.generation(), read.sourceSnapshot())
                 .orElseThrow(() -> new IllegalStateException("pinned artifact generation is no longer published"));
+        var originalDispatch = isGenerated(manifest.artifactType())
+                ? Optional.of(store.findDispatchSpec(tenantId, manifest.jobId()).orElseThrow(() ->
+                        new IllegalStateException("Generated publication lacks its original durable graph")))
+                : Optional.<GenerationDispatchSpec>empty();
         List<GenerationOutput> generationOutputs = new ArrayList<>();
         Map<String, List<GenerationOutput>> sourceOutputs = new HashMap<>();
         for (var output : store.loadPublishedOutputs(manifest.tenantId(), manifest.jobId(), windowSources)) {
@@ -254,7 +265,7 @@ public final class PublishedGenerationBindingResolver {
             for (String sourceId : sourceIds) {
                 outputs.addAll(sourceOutputs.getOrDefault(sourceId, List.of()));
             }
-            prepared.get(partition).put(read, new PublishedInput(manifest, outputs, sourceIds));
+            prepared.get(partition).put(read, new PublishedInput(manifest, outputs, sourceIds, originalDispatch));
         }
     }
 
@@ -323,6 +334,26 @@ public final class PublishedGenerationBindingResolver {
         if (isIndex(template.getArtifactType()) && !template.hasOriginalIndexStorage()) {
             throw new IllegalStateException("Published index lacks its original read authority; rebuild the index");
         }
+        if (isGenerated(template.getArtifactType())) {
+            var originalDispatch = evidence.originalDispatch().orElseThrow(() ->
+                    new IllegalStateException("Prepared generated publication lacks its original durable graph"));
+            if (!originalDispatch.tenantId().equals(evidence.manifest().tenantId())
+                    || !originalDispatch.jobId().equals(evidence.manifest().jobId())) {
+                throw new IllegalStateException("Generated publication differs from original durable graph owner");
+            }
+            var originalWrite = loadWriteTemplate(originalDispatch);
+            PublishedGenerationBindingValidator.validateWriteTemplate(evidence.manifest(), originalWrite);
+            var originalBinding = bindingTemplate(evidence.manifest(), originalWrite);
+            if (template.hasOriginalIndexStorage()
+                    || template.hasOriginalGeneratedValuesStorage()
+                        != originalBinding.hasOriginalGeneratedValuesStorage()
+                    || !template.getOriginalGeneratedValuesStorage().equals(
+                            originalBinding.getOriginalGeneratedValuesStorage())) {
+                throw new IllegalStateException("Generated publication differs from original versioned authority");
+            }
+        } else if (template.hasOriginalGeneratedValuesStorage()) {
+            throw new IllegalStateException("Generated storage authority cannot supply another artifact role");
+        }
         ArtifactBinding.Builder builder = template.toBuilder();
         outputs.stream()
                 .sorted(java.util.Comparator
@@ -339,7 +370,17 @@ public final class PublishedGenerationBindingResolver {
                     }
                     builder.addSplitObjects(object);
                 });
+        if (template.hasOriginalGeneratedValuesStorage()) {
+            builder.getSplitObjectsList().stream().collect(java.util.stream.Collectors.groupingBy(
+                    org.pangrova.protocol.v2.ArtifactObject::getSourceObjectId)).values().forEach(members ->
+                    GeneratedValueOutputStorageContract.requirePublishedPair(
+                            template.getOriginalGeneratedValuesStorage(), members));
+        }
         return PublishedGenerationBindingChecksum.sign(builder.build());
+    }
+
+    private static boolean isGenerated(String artifactType) {
+        return GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(artifactType);
     }
 
     private static boolean isIndex(String artifactType) {

@@ -117,6 +117,12 @@ final class PostgresGenerationPublishedInputs {
     private static void loadPublicationWindow(Connection connection, String tenantId, GenerationManifest manifest,
             PublicationRead read, List<String> requested, List<List<GenerationSplit>> partitionSplits,
             List<Map<PublicationRead, PublishedInput>> result) throws SQLException {
+        // Re-read the generated publication's own original graph on the claim connection.
+        var originalDispatch = org.pangrova.generation.api.constants.GenerationOutputTypeIds.GENERATED_COLUMN_VALUES
+                .equals(manifest.artifactType()) ? Optional.of(INPUTS.findDispatchSpec(
+                        connection, tenantId, manifest.jobId()).orElseThrow(() ->
+                                new IllegalStateException("Generated publication lacks its original durable graph")))
+                        : Optional.<org.pangrova.generation.api.job.GenerationDispatchSpec>empty();
         Map<String, List<GenerationOutput>> bySource = new HashMap<>();
         var generationOutputs = new ArrayList<GenerationOutput>();
         for (var output : PostgresGenerationOutputQueries.loadLockedPublishedOutputs(
@@ -144,7 +150,7 @@ final class PostgresGenerationPublishedInputs {
                 }
                 outputs.addAll(scoped);
             }
-            result.get(i).put(read, new PublishedInput(manifest, outputs, covered));
+            result.get(i).put(read, new PublishedInput(manifest, outputs, covered, originalDispatch));
         }
     }
 }

@@ -140,6 +140,54 @@ public final class GeneratedValueOutputStorageContract {
         return revision;
     }
 
+    /** Verify a published original member without trusting a latest-key read or substituting index scope. */
+    public static ExactObjectRevision requirePublishedObject(
+            ArtifactStorageAuthority authority, ArtifactObject object) {
+        boolean values = VALUES.equals(object.getObjectRole()) && object.getOrdinal() == 0;
+        boolean locator = LOCATORS.equals(object.getObjectRole()) && object.getOrdinal() == 1;
+        if ((!values && !locator) || object.getObjectId().isBlank() || object.getSourceObjectId().isBlank()
+                || object.getScope() != ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT
+                || !object.getUnknownFields().asMap().isEmpty() || !object.getEncryptionKeyRef().isEmpty()
+                || object.getSizeBytes() <= 0
+                || object.getSizeBytes() > ArtifactStorageAuthorityContract.MAX_VERSIONED_OBJECT_BYTES
+                || object.getRowCount() < 0
+                || object.getChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
+                || object.getChecksum().getDigest().size() != 32) {
+            throw invalid("Published generated value lacks its original immutable member identity");
+        }
+        String prefix = authority.getRootUri() + "/attempt-";
+        String suffix = "/" + object.getObjectRole() + "-"
+                + HexFormat.of().formatHex(object.getChecksum().getDigest().toByteArray()) + ".bin";
+        String uri = object.getOpaqueUri();
+        if (!uri.startsWith(prefix) || !uri.endsWith(suffix)
+                || uri.length() != prefix.length() + 64 + suffix.length()
+                || !Sha256Digests.isSha256Hex(uri.substring(prefix.length(), prefix.length() + 64))) {
+            throw invalid("Published generated value differs from its original content-addressed attempt key");
+        }
+        return ArtifactStorageAuthorityContract.requireQualifiedTypedRevision(authority, object)
+                .orElseThrow(() -> invalid("Published generated value lacks its exact provider version"));
+    }
+
+    /** Recheck that both published original physical roles came from exactly the same fenced source attempt. */
+    public static void requirePublishedPair(ArtifactStorageAuthority authority, List<ArtifactObject> members) {
+        if (members.size() != 2) throw invalid("Published generated source lacks its exact two original members");
+        ArtifactObject first = members.get(0);
+        ArtifactObject second = members.get(1);
+        requirePublishedObject(authority, first);
+        requirePublishedObject(authority, second);
+        if (first.getObjectRole().equals(second.getObjectRole()) || first.getObjectId().equals(second.getObjectId())
+                || !first.getSourceObjectId().equals(second.getSourceObjectId())
+                || first.getRowCount() != second.getRowCount()
+                || !attemptRoot(first).equals(attemptRoot(second))) {
+            throw invalid("Published generated source differs from its original fenced physical pair");
+        }
+    }
+
+    private static String attemptRoot(ArtifactObject object) {
+        String uri = object.getOpaqueUri();
+        return uri.substring(0, uri.lastIndexOf('/'));
+    }
+
     private static StorageType requireStorage(ArtifactWriteBinding target) {
         if (!requiresVersionedOutput(target) || !target.getUnknownFields().asMap().isEmpty()
                 || target.getExecutionKind() != ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_BUILD
