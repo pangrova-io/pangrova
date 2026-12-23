@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import UUID
 from datetime import datetime
 from tempfile import TemporaryDirectory
-from re import fullmatch
+from re import compile as compile_regex, fullmatch
 from typing import TYPE_CHECKING
 
 from .dataset_client import _dataset_deadline, _remaining_timeout, _version_path
@@ -78,6 +78,28 @@ def _validate_member(member: dict) -> None:
         raise ValueError("Invalid original declared immutable object extent")
 
 
+# Jackson uses upper-case hexadecimal control escapes. Consume complete escape tokens
+# so that the literal characters "\\u000b" are never mistaken for an actual escape.
+_JSON_ESCAPE = compile_regex(r'\\(?:["\\/bfnrt]|u[0-9a-f]{4})')
+
+
+def _java_order(value):
+    """Mirror the original Java definition's UTF-16 field ordering, not member ID ordering."""
+    if isinstance(value, dict):
+        return {key: _java_order(value[key]) for key in sorted(value, key=lambda name: name.encode("utf-16-be"))}
+    if isinstance(value, list):
+        return [_java_order(item) for item in value]
+    return value
+
+
+def _canonical_java_json(value) -> bytes:
+    wire = json.dumps(_java_order(value), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if "\\u" in wire:
+        wire = _JSON_ESCAPE.sub(lambda match: match[0][:2] + match[0][2:].upper()
+                                if match[0].startswith("\\u") else match[0], wire)
+    return wire.encode("utf-8")
+
+
 def canonical_declaration(declaration: dict) -> bytes:
     """Normalize at most eight declared members exactly as the immutable server declaration."""
     if (type(declaration) is not dict or not {"members"} <= set(declaration)
@@ -110,7 +132,7 @@ def canonical_declaration(declaration: dict) -> bytes:
     canonical = {"members": members}
     if managed:
         canonical["managedPublications"] = managed
-    wire = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    wire = _canonical_java_json(canonical)
     if len(wire) > 65536:
         raise ValueError("Dataset declaration page exceeds its byte bound")
     return wire

@@ -6,6 +6,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -28,5 +29,26 @@ class DatasetMediaPageDeclarationTest {
         assertThatThrownBy(() -> page.require(new DatasetMediaPageDeclaration.Header(
                 DatasetMediaPageDeclaration.FORMAT, 1, "0".repeat(64))))
                 .hasMessageContaining("immutable root");
+    }
+
+    @Test
+    void canonicalMapKeysMatchPythonUtf16AndRetainOriginalControlEscapes() {
+        var stage = UUID.fromString("58970be2-1392-412c-86a1-3d6d3d961a24");
+        var profile = UUID.fromString("9b4efa82-b028-4acc-872a-2f7a4ad35e8c");
+        var object = new ExactObjectRevision(StorageType.S3, "b".repeat(64), "stage/media.bin", "old", 100);
+        var time = Instant.parse("2031-01-01T00:00:00Z");
+        String first = Character.toString(0xe000);
+        String second = Character.toString(0x10000);
+        var members = List.of(new DatasetExternalMediaManifest.DeclaredMember(first, stage, time,
+                    "media", profile, 7, "x" + Character.toString(11) + "\\u000b", object, "a".repeat(64), 11, 31),
+                new DatasetExternalMediaManifest.DeclaredMember(second, stage, time,
+                    "media", profile, 7, "media.bin", object, "a".repeat(64), 11, 31));
+        var declaration = new DatasetExternalMediaManifest.Declaration(members, Map.of(first, stage, second, profile));
+        var page = new DatasetMediaPageDeclaration.Page(0, declaration, List.of());
+        var header = new DatasetMediaPageDeclaration.Header(DatasetMediaPageDeclaration.FORMAT, 2,
+                "ddf7f59b7a12ebe96aa01e416b6697aa3d5a99a8accaded0cbc85c8c7c5b9874");
+        assertThat(page.require(header)).isEqualTo(header.rootSha256());
+        assertThat(page.canonicalWire()).contains("\\u000B", "\\\\u000b");
+        assertThat(page.canonicalWire().indexOf(second)).isLessThan(page.canonicalWire().indexOf(first));
     }
 }

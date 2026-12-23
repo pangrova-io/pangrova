@@ -1,3 +1,4 @@
+import copy
 import unittest
 from unittest.mock import Mock
 
@@ -34,6 +35,30 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
                                      dict(header, rootSha256="0" * 64), 0, declaration, ())
         self.assertEqual(client._request_json.call_count, 1)
 
+
+    def test_original_java_utf16_keys_and_control_escaping_keep_the_same_root(self):
+        stage = "58970be2-1392-412c-86a1-3d6d3d961a24"
+        profile = "9b4efa82-b028-4acc-872a-2f7a4ad35e8c"
+        first, second = chr(0xe000), chr(0x10000)
+        member = {"memberId": first, "stageId": stage, "stageRevision": "2031-01-01T00:00:00Z",
+                  "profileName": "media", "profileIncarnation": profile, "profileRevision": 7,
+                  "path": "x" + chr(11) + r"\u000b", "object": {"provider": "S3", "scopeSha256": "b" * 64,
+                  "objectKey": "stage/media.bin", "versionId": "old", "sizeBytes": 100},
+                  "objectSha256": "a" * 64, "offset": 11, "length": 31}
+        other = copy.deepcopy(member)
+        other.update(memberId=second, path="media.bin")
+        declaration = {"members": [other, member], "managedPublications": {first: stage, second: profile}}
+        header = {"format": FORMAT, "memberCount": 2,
+                  "rootSha256": "ddf7f59b7a12ebe96aa01e416b6697aa3d5a99a8accaded0cbc85c8c7c5b9874"}
+        self.assertEqual(leaf_sha256(0, declaration), header["rootSha256"])
+        client = Mock()
+        client._request_json.return_value = (200, header)
+        with build_media_declaration([declaration]) as original:
+            self.assertEqual(original.header, header)
+            for ordinal, page, siblings in original.pages():
+                self.assertEqual(append_media_declaration(client, "lake", "ml", "unicode", 1,
+                                                         header, ordinal, page, siblings), header)
+        self.assertEqual(client._request_json.call_count, 1)
 
     def test_publish_continues_original_pages_without_restarting_or_changing_header(self):
         header = {"format": FORMAT, "memberCount": 17, "rootSha256": "a" * 64}
