@@ -41,19 +41,30 @@ import java.util.function.Supplier;
 
 /** Actual canonical budget/admission for transport component tests, not model/SQL/JNI acceptance. */
 public final class AiTransportTestAdmission implements AutoCloseable {
-    private final AiInvocationBudgetManager manager = new AiInvocationBudgetManager();
+    private static final int TASK_TIMEOUT_SECONDS = 30;
+    private static final int KIB = 1024;
+    private static final int MIB = KIB * KIB;
+    private static final int FOURTH_MIB = MIB / 4;
+    private final AiInvocationBudgetManager manager;
     private final AiExecutionContext context;
     private final BoundAiInvocation binding;
     private final AiPhysicalInvocationAdmission admission;
 
     public AiTransportTestAdmission(AiOperation operation, int dimension,
             int items, int providerRequests, Limits limits, Instant deadline) {
+        this(new AiInvocationBudgetManager(), "tenant", operation, dimension, items,
+                providerRequests, limits, deadline);
+    }
+
+    AiTransportTestAdmission(AiInvocationBudgetManager manager, String tenant, AiOperation operation,
+            int dimension, int items, int providerRequests, Limits limits, Instant deadline) {
+        this.manager = manager;
         String taskId = UUID.randomUUID().toString();
         var operator = operator(operation, dimension, limits);
         var task = AiTestTaskAuthority.request(new AiTestTaskAuthority.Identity(
-                "tenant", "alice", "query", taskId, "trace", deadline.toEpochMilli()),
+                tenant, "alice", "query", taskId, "trace", deadline.toEpochMilli()),
                 StageResourceGrant.newBuilder().setGrantId(taskId + ":grant").setCpuSlots(1)
-                        .setNativeMemoryBytes(1048576).setProviderConcurrency(limits.concurrency())
+                        .setNativeMemoryBytes(MIB).setProviderConcurrency(limits.concurrency())
                         .setProviderItems(limits.items()).setProviderAttempts(limits.attempts())
                         .setProviderRequestBytes(limits.requestBytes()).setProviderResponseBytes(limits.responseBytes())
                         .setMediaBytes(limits.mediaBytes()).build()).toBuilder().addOperatorBindings(operator).build();
@@ -73,12 +84,13 @@ public final class AiTransportTestAdmission implements AutoCloseable {
 
     public static AiTransportTestAdmission embedding(int dimension, int items, int requests) {
         return new AiTransportTestAdmission(AiOperation.EMBEDDING, dimension,
-                items, requests, Limits.defaults(), Instant.now().plusSeconds(30));
+                items, requests, Limits.defaults(), Instant.now().plusSeconds(TASK_TIMEOUT_SECONDS));
     }
 
+    /** Runs a test inference callback with canonical physical admission. */
     public static <T> T inference(Supplier<T> callback) {
         try (var budget = new AiTransportTestAdmission(AiOperation.TEXT_GENERATION, 0,
-                1, 1, Limits.defaults(), Instant.now().plusSeconds(30))) {
+                1, 1, Limits.defaults(), Instant.now().plusSeconds(TASK_TIMEOUT_SECONDS))) {
             return budget.call("transport-inference", callback);
         }
     }
@@ -90,13 +102,18 @@ public final class AiTransportTestAdmission implements AutoCloseable {
     }
 
     public PhysicalAttempt openAttempt(long bytes) { return admission.openAttempt(bytes); }
+
+    void prepareInlineMedia() { admission.reserveInlineMediaPreparation(); }
     public ResourceUsage usage() { return manager.usage(context.tenantId(), context.taskAttempt()); }
     public void cancel() { manager.cancelTask(context.tenantId(), context.taskAttempt()); }
     public void terminate() { manager.releaseTask(context.tenantId(), context.taskAttempt()); }
 
     @Override public void close() {
-        try { admission.close(); }
-        finally { manager.releaseTask(context.tenantId(), context.taskAttempt()); }
+        try {
+            admission.close();
+        } finally {
+            manager.releaseTask(context.tenantId(), context.taskAttempt());
+        }
     }
 
     private AiInvocationRequest request(AiOperation operation, int items, Instant deadline) {
@@ -106,7 +123,8 @@ public final class AiTransportTestAdmission implements AutoCloseable {
                         : AiExecutionMode.BATCH,
                 operation == AiOperation.EMBEDDING ? Optional.of(EmbeddingPurpose.RAW) : Optional.empty(),
                 inputs(operation, items), GenerationParameters.DEFAULTS, deadline,
-                binding.idempotencyBase() + ":" + "0".repeat(64), Map.of("task_id", context.taskId(),
+                binding.idempotencyBase() + ":" + "0".repeat(64),
+                Map.of("task_id", context.taskId(),
                         "task_attempt_base64", Base64.getEncoder().encodeToString(context.taskAttempt().toByteArray())));
     }
 
@@ -116,8 +134,9 @@ public final class AiTransportTestAdmission implements AutoCloseable {
                         resultType(operation), List.of("VARCHAR"))),
                 Set.of(AiExecutionMode.SCALAR, AiExecutionMode.BATCH),
                 Set.of(Modality.TEXT), 128,
-                new AiCapabilityDescriptor.ResourceLimits(limits.constraints(), limits.mediaBytes(), limits.concurrency(),
-                        limits.items(), limits.attempts()), false,
+                new AiCapabilityDescriptor.ResourceLimits(
+                        limits.constraints(), limits.mediaBytes(), limits.concurrency(), limits.items(), limits.attempts()),
+                false,
                 new AiCapabilityDescriptor.RetryPolicy(4, Duration.ZERO, Duration.ZERO, Set.of()), Set.of());
     }
 
@@ -136,8 +155,10 @@ public final class AiTransportTestAdmission implements AutoCloseable {
                         .setVersion("v1").setSignatureSha256(ByteString.copyFrom(new byte[32])))
                         .setBindingContractSha256(ByteString.copyFromUtf8("b".repeat(32)))
                         .setOutputType(output).setRequestLimits(ModelRequestLimits.newBuilder()
-                                .setMaxInputTokens(constraints.maxInputTokens()).setMaxOutputTokens(constraints.maxOutputTokens())
-                                .setMaxRequestBytes(constraints.maxRequestBytes()).setMaxResponseBytes(constraints.maxResponseBytes())))
+                                .setMaxInputTokens(constraints.maxInputTokens())
+                                .setMaxOutputTokens(constraints.maxOutputTokens())
+                                .setMaxRequestBytes(constraints.maxRequestBytes())
+                                .setMaxResponseBytes(constraints.maxResponseBytes())))
                 .setResources(OperatorResourceRequirement.newBuilder().setProviderConcurrency(limits.concurrency())
                         .setProviderItems(limits.items()).setProviderAttempts(limits.attempts())
                         .setProviderRequestBytes(limits.requestBytes()).setProviderResponseBytes(limits.responseBytes())
@@ -171,8 +192,8 @@ public final class AiTransportTestAdmission implements AutoCloseable {
     public record Limits(int concurrency, long items, long attempts, long requestBytes, long responseBytes,
             long mediaBytes, AiRequestConstraints constraints) {
         public static Limits defaults() {
-            return new Limits(2, 1024, 4096, 268435456, 1073741824, 1048576,
-                    new AiRequestConstraints(8192, 4096, 262144, 1048576));
+            return new Limits(2, KIB, 4 * KIB, MIB * (KIB / 4), KIB * MIB, MIB,
+                    new AiRequestConstraints(8 * KIB, 4 * KIB, FOURTH_MIB, MIB));
         }
     }
 }

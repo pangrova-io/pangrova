@@ -27,6 +27,8 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
     private boolean closed;
     private boolean finalized;
     private boolean reused;
+    private boolean preparingInlineMedia;
+    private AiInvocationPermits inlineMediaPermits;
 
     java.util.Optional<GeneratedEmbeddingCache.Scope> generatedScope() {
         return task.generatedScope;
@@ -58,34 +60,70 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
         if (costs != null) costs.markGoverned();
     }
 
+    /**
+     * Acquire the original physical permit before full media preparation.
+     * No request bytes or attempt count are recorded until the encoded send.
+     */
+    void reserveInlineMediaPreparation() {
+        synchronized (this) {
+            requireOpen();
+            if (preparingInlineMedia || attempts != 0) {
+                throw new IllegalStateException("AI inline media admission must precede the first send");
+            }
+            preparingInlineMedia = true;
+        }
+        var permits = acquirePermits();
+        boolean retained = false;
+        try {
+            synchronized (this) {
+                requireOpen();
+                inlineMediaPermits = permits;
+                retained = true;
+            }
+        } finally {
+            if (!retained) permits.close();
+        }
+    }
+
     PhysicalAttempt openAttempt(long requestBytes) {
         constraints.requireRequestBytes(requestBytes);
         synchronized (this) {
             requireOpen();
+            if (preparingInlineMedia) {
+                if (inlineMediaPermits == null || liveAttempts != 0) {
+                    throw budgetExceeded("AI inline media invocation already has an active or pending send");
+                }
+                // The invocation retains the permit across encoding and sequential sends.
+                return beginAttempt(requestBytes, null);
+            }
         }
-        AiInvocationPermits permits =
-                AiInvocationPermits.acquire(
-                        task,
-                        deadline,
-                        task.concurrency,
-                        budgets.operator().concurrency,
-                        model.concurrency());
+        var permits = acquirePermits();
+        boolean retained = false;
         try {
             synchronized (this) {
                 requireOpen();
-                if (attempts >= reservation.maxAttempts()) {
-                    throw budgetExceeded(
-                            "AI provider exceeded its exact invocation retry envelope");
-                }
-                task.chargeAttempt(budgets, requestBytes, reservation, attempts == 0);
-                attempts++;
-                liveAttempts++;
-                return new Attempt(permits);
+                var attempt = beginAttempt(requestBytes, permits);
+                retained = true;
+                return attempt;
             }
-        } catch (RuntimeException failure) {
-            permits.close();
-            throw failure;
+        } finally {
+            if (!retained) permits.close();
         }
+    }
+
+    private AiInvocationPermits acquirePermits() {
+        return AiInvocationPermits.acquire(
+                task, deadline, task.concurrency, budgets.operator().concurrency, model.concurrency());
+    }
+
+    private PhysicalAttempt beginAttempt(long requestBytes, AiInvocationPermits ownedPermits) {
+        if (attempts >= reservation.maxAttempts()) {
+            throw budgetExceeded("AI provider exceeded its exact invocation retry envelope");
+        }
+        task.chargeAttempt(budgets, requestBytes, reservation, attempts == 0);
+        attempts++;
+        liveAttempts++;
+        return new Attempt(ownedPermits);
     }
 
     synchronized long physicalAttempts() {
@@ -116,6 +154,7 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
                 task.finishLogical(budgets, reservation, attempts != 0 || reused);
             } finally {
                 try {
+                    if (inlineMediaPermits != null) inlineMediaPermits.close();
                     model.close();
                 } finally {
                     onFinalized.run();
@@ -161,7 +200,7 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
             if (!finished) {
                 finished = true;
                 long elapsed = System.nanoTime() - openedNanos;
-                permits.close();
+                if (permits != null) permits.close();
                 synchronized (AiPhysicalInvocationAdmission.this) {
                     liveAttempts--;
                     finalizeIfIdle();

@@ -1,6 +1,8 @@
 package org.pangrova.ai.worker.invocation;
 
 import org.pangrova.ai.api.enums.AiFailureCategory;
+import org.pangrova.ai.api.invocation.ClientExchange;
+import org.pangrova.ai.api.invocation.ExchangeRegistration;
 import org.pangrova.protocol.v2.ResourceUsage;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.ai.api.capability.AiCapabilityDescriptor;
@@ -149,6 +151,10 @@ final class AiInvocationBudgetManager {
     ResourceUsage usage(String tenantId, TaskAttemptId attempt) {
         AiTaskBudget task = taskBudgets.get(new TaskKey(tenantId, attempt));
         return task == null ? ResourceUsage.getDefaultInstance() : task.usage();
+    }
+
+    ExchangeRegistration registerGovernedFileRead(AiExecutionContext context, ClientExchange exchange) {
+        return taskBudget(context).registerExchange(exchange);
     }
 
     void chargeGovernedFileBytes(AiExecutionContext context, long bytes) {

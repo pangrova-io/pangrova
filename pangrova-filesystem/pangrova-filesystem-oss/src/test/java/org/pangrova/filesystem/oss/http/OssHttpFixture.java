@@ -113,6 +113,8 @@ final class OssHttpFixture implements AutoCloseable {
     volatile Runnable onVersioning;
     volatile PutEvidence lastPut;
     volatile BodyBlock bodyBlock;
+    volatile BodyBlock headerBlock;
+    volatile String headerBlockPath;
     volatile BodyBlock controlBlock;
     private TestTlsAuthority authority;
     private HttpsServer server;
@@ -146,6 +148,7 @@ final class OssHttpFixture implements AutoCloseable {
 
     void reset() {
         if (bodyBlock != null) bodyBlock.close();
+        if (headerBlock != null) headerBlock.close();
         if (controlBlock != null) controlBlock.close();
         objects.clear();
         immutableVersions.clear();
@@ -213,6 +216,8 @@ final class OssHttpFixture implements AutoCloseable {
         onVersioning = null;
         lastPut = null;
         bodyBlock = null;
+        headerBlock = null;
+        headerBlockPath = null;
         controlBlock = null;
     }
 
@@ -315,6 +320,10 @@ final class OssHttpFixture implements AutoCloseable {
                 exchange.sendResponseHeaders(forgedRangeStatus ? 200 : 206, slice.length);
                 exchange.getResponseBody().write(slice);
                 return;
+            }
+            var beforeHeaders = headerBlock;
+            if (beforeHeaders != null && exchange.getRequestURI().getPath().equals(headerBlockPath)) {
+                beforeHeaders.awaitRelease();
             }
             exchange.sendResponseHeaders(200, object.length() == 0 ? -1 : object.length());
             BodyBlock block = bodyBlock;
@@ -726,6 +735,7 @@ final class OssHttpFixture implements AutoCloseable {
     @Override
     public void close() throws Exception {
         if (bodyBlock != null) bodyBlock.close();
+        if (headerBlock != null) headerBlock.close();
         if (controlBlock != null) controlBlock.close();
         Throwable failure = null;
         for (AutoCloseable owner : new AutoCloseable[]{() -> { if (server != null) server.stop(0); },
