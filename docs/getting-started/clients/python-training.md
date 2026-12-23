@@ -949,6 +949,93 @@ and at most 32 fields per structure. Maps, FILE, vector and the managed-Blob
 lookalike are not admitted through the generic nested route. Deployments must
 qualify each connector and read strategy against their actual Arrow/Native path.
 
+### Qualify complete typed industry samples from the original snapshot
+
+The fixed/variable tensor examples qualify their own binary contracts. For a
+full sample that contains detection boxes, point geometry, audio and RGB-D,
+do not correlate independently reopened unordered SNAPSHOT streams by row
+position. Reuse the same protected Arrow row and the original stable sample
+ID when comparing all these values.
+
+Prepare a small independent Arrow IPC **file** from the original producer
+data (at most 4,096 rows and 64 MiB). It must have the independently expected
+full physical Arrow schema, including named nested fields, integer widths,
+nullability and metadata. Do not generate an oracle by exporting the
+unverified Dataset which is being qualified. The producer declares the
+following logical fields using the existing SQL Dataset definition:
+
+```sql
+sample_id BIGINT, time_ns BIGINT,
+detections ARRAY(STRUCT(time_ns BIGINT, confidence DOUBLE, bbox ARRAY(DOUBLE))),
+point_cloud ARRAY(ARRAY(DOUBLE)),
+point_values VARBINARY, point_shape ARRAY(INTEGER),
+audio_pcm VARBINARY, audio_shape ARRAY(INTEGER),
+audio_start_sample BIGINT, audio_stop_sample BIGINT,
+rgb VARBINARY, depth VARBINARY
+```
+
+Use the existing retained single-source SNAPSHOT publication for the actual
+Lance, Iceberg or Paimon source version. Preserve the original declared
+tensor metadata via `tensor_columns` and `variable_tensor_columns` in the
+Dataset definition; for the qualification input, provide the independently
+expected wire layouts, source identity and the exact published manifest and
+schema digests. For example, a two-by-two RGB-D sample has these layout fields
+inside the private `typed-contract.json`:
+
+```json
+{
+  "dataset": {"catalog": "lake", "schema": "training", "name": "samples", "version": 7,
+    "manifestSha256": "<exact published manifest sha256>",
+    "schemaSha256": "<exact published schema sha256>"},
+  "source": {"sourceId": "lake.raw.samples", "format": "LANCE", "snapshot": "12"},
+  "oracleSha256": "<independent Arrow IPC file sha256>",
+  "fixedTensorColumns": [
+    {"column":"rgb","dtype":"uint8","shape":[2,2,3],"axes":["height","width","channel"],
+      "byteOrder":"little","unit":"1","byteLength":12},
+    {"column":"depth","dtype":"uint16","shape":[2,2],"axes":["height","width"],
+      "byteOrder":"little","unit":"mm","byteLength":8}
+  ],
+  "variableTensorColumns": [
+    {"column":"audio_pcm","shapeColumn":"audio_shape","dtype":"int16","axes":["sample"],
+      "byteOrder":"little","unit":"pcm"},
+    {"column":"point_values","shapeColumn":"point_shape","dtype":"float32","axes":["point","coordinate"],
+      "byteOrder":"big","unit":"m"}
+  ]
+}
+```
+
+Replace the placeholders with the actual original immutable identities and
+use the source's actual image dimensions, units and byte order. The original
+audio interval is in sample units and half-open. A non-null variable point
+tensor has shape `[N,3]`, including `[0,3]`; null shape and null payload remain
+distinct from zero length. It does not imply that a separate nested point
+cloud containing missing point elements can be reconstructed by silently
+dropping those elements.
+
+With the installed same-source SDK, PyArrow and NumPy, the existing qualified
+deployment evidence and authorized client environment:
+
+```bash
+export PANGROVA_ACCEPTANCE_REVISION="$(git rev-parse HEAD)"
+python pangrova-client/pangrova-client-python/acceptance/multimodal_typed_snapshot.py \
+  --contract typed-contract.json --oracle original-samples.arrow \
+  --deployment-evidence deployment.json --report typed-verified.json
+```
+
+It reads the actual published snapshot once and compares its stable IDs,
+complete per-row values, logical nested offsets/validity and immutable
+readonly tensor views with the independent source. It fails on changed
+schema, layout, source, missing/repeated rows, changed PCM interval, altered
+association between modalities, or unsuccessful terminal Flight. Repeat from
+a fresh installed SDK process, with a new report file, for each actual
+connector and deployment route; no physical qualification is inferred from
+a source-format label. The local mandatory fixture uses real PyArrow
+Parquet/IPC and TLS REST/Flight and exercises each of the three manifest
+source-format declarations. That does not establish real backend connector
+storage, metadata-only media-read counts, production throughput or source
+license qualification. The existing independent connector/Native tests and
+deployed storage counters remain separate gates.
+
 ### Stream a retained Dataset Blob across bounded Flight windows
 
 For an authorized single-source Lance Dataset with the retained Blob Flight
