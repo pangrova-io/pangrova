@@ -131,7 +131,7 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         for (var page : pages.pages()) {
             store.appendMediaDeclarationPage(key, logical.definitionSha256(), "owner", page, logical.createdAt());
         }
-        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("413").load().migrate();
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("416").load().migrate();
         verifyPagedProof(db, true);
     }
 
@@ -173,11 +173,14 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         String manifest = TrainingDatasetLifecycleStore.snapshotManifestSha256(definition, logical,
                 intent.principal(), DeferredAuthorizationScopeCodec.sha256(scope), hold.readIdentity());
         var publication = new SnapshotPublication(manifest, hold.readIdentity(), now);
-        assertThatThrownBy(() -> store.markPagedSnapshotPublished(key, publication, intent, now))
+        String subject = "c".repeat(64);
+        var initialAuthority = store.beginPagedMediaAuthority(key, intent, subject, now);
+        assertThatThrownBy(() -> store.markPagedSnapshotPublished(key, publication, intent, initialAuthority, now))
                 .hasMessageContaining("incomplete");
         assertThat(store.externalMediaPage(key, 0)).isEmpty();
         for (var expected : pages.pages()) {
             var restarted = JdbcDatasetReadBatchLookupTest.store(db);
+            var captured = restarted.beginPagedMediaAuthority(key, intent, subject, now);
             var page = restarted.nextPagedMediaProof(key, intent, now).orElseThrow();
             assertThat(page).isEqualTo(expected);
             var proof = new DatasetExternalMediaManifest(logical.definitionSha256(), definition.retentionUntil(),
@@ -197,8 +200,33 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
             }
             restarted.recordPagedMediaProof(key, intent, page.ordinal(), proof, now);
             restarted.recordPagedMediaProof(key, intent, page.ordinal(), proof, now);
+            var checked = restarted.recordPagedMediaAuthority(key, intent, captured, page.ordinal(), now);
+            assertThat(checked.checkedPages()).isEqualTo(page.ordinal() + 1);
+            assertThat(restarted.recordPagedMediaAuthority(key, intent, captured, page.ordinal(), now)).isEqualTo(checked);
             assertThat(restarted.externalMediaPage(key, page.ordinal())).isEmpty();
             if (page.ordinal() == 0) {
+                try (var c = db.getConnection(); var q = c.createStatement()) {
+                    q.executeUpdate("INSERT INTO pangrova_roles(role_name) VALUES('changed_during_media')");
+                }
+                assertThatThrownBy(() -> restarted.recordPagedMediaAuthority(key, intent, checked, 0, now))
+                        .hasMessageContaining("authorization changed");
+                var recheck = restarted.beginPagedMediaAuthority(key, intent, subject, now);
+                assertThat(recheck.generation()).isEqualTo(checked.generation() + 1);
+                assertThat(recheck.checkedPages()).isZero();
+                assertThat(recheck.provedPages()).isOne();
+                assertThat(restarted.pagedMediaAuthorityPage(key, intent, recheck, now)).isEqualTo(page);
+                try (var c = db.getConnection(); var q = c.createStatement()) {
+                    assertThatThrownBy(() -> q.executeUpdate("""
+                            UPDATE training_dataset_lifecycle SET media_authority_checked_pages=1
+                            WHERE dataset_name='verified'
+                            """)).hasMessageContaining("advances only");
+                    assertThatThrownBy(() -> q.executeUpdate("""
+                            UPDATE training_dataset_external_media_pages SET authorization_revision=
+                                (SELECT revision FROM pangrova_authorization_revision WHERE singleton),authorization_generation=2
+                            WHERE dataset_name='verified' AND ordinal=0
+                            """)).hasMessageContaining("current original owner");
+                }
+                assertThat(restarted.recordPagedMediaAuthority(key, intent, recheck, 0, now).checkedPages()).isOne();
                 try (var c = db.getConnection()) {
                     c.setAutoCommit(false);
                     var original = proof.members().get(0).object();
@@ -212,10 +240,38 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
             }
         }
         assertThat(store.nextPagedMediaProof(key, intent, now)).isEmpty();
-        assertThat(store.markPagedSnapshotPublished(key, publication, intent, now).state())
+        var beforeSubjectChange = store.beginPagedMediaAuthority(key, intent, subject, now);
+        var newSubject = store.beginPagedMediaAuthority(key, intent, "d".repeat(64), now);
+        assertThat(newSubject.revision()).isEqualTo(beforeSubjectChange.revision());
+        assertThat(newSubject.generation()).isEqualTo(beforeSubjectChange.generation() + 1);
+        assertThat(newSubject.provedPages()).isEqualTo(33);
+        assertThat(newSubject.checkedPages()).isZero();
+        assertThatThrownBy(() -> store.markPagedSnapshotPublished(key, publication, intent, beforeSubjectChange, now))
+                .hasMessageContaining("authorization changed");
+        assertThatThrownBy(() -> store.markPagedSnapshotPublished(key, publication, intent, newSubject, now))
+                .hasMessageContaining("incomplete current Stage");
+        var current = newSubject;
+        for (int ordinal = 0; ordinal < 33; ordinal++) {
+            var restarted = JdbcDatasetReadBatchLookupTest.store(db);
+            assertThat(restarted.pagedMediaAuthorityPage(key, intent, current, now)).isEqualTo(pages.pages().get(ordinal));
+            current = restarted.recordPagedMediaAuthority(key, intent, current, ordinal, now);
+        }
+        var finalWitness = current;
+        assertThat(store.markPagedSnapshotPublished(key, publication, intent, finalWitness, now).state())
                 .isEqualTo(TrainingDatasetState.PUBLISHED);
-        assertThat(store.markPagedSnapshotPublished(key, publication, intent, now).state())
+        assertThat(store.markPagedSnapshotPublished(key, publication, intent, finalWitness, now).state())
                 .isEqualTo(TrainingDatasetState.PUBLISHED);
+        assertThat(store.mediaDeclarationProgress(key, "owner", now).authorityCheckedPages()).isEqualTo(33);
+        try (var c = db.getConnection(); var q = c.createStatement(); var rows = q.executeQuery("""
+                SELECT publication_authorization_revision,publication_authorization_subject_sha256,
+                    publication_authorization_generation FROM training_dataset_external_media_roots
+                WHERE dataset_name='verified'
+                """)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isEqualTo(finalWitness.revision());
+            assertThat(rows.getString(2)).isEqualTo(finalWitness.subjectSha256());
+            assertThat(rows.getLong(3)).isEqualTo(finalWitness.generation());
+        }
         assertThat(store.mediaDeclarationProgress(key, "owner", now).verifiedPages()).isEqualTo(33);
         assertThat(store.mediaDeclarationProgress(key, "owner", now).state()).isEqualTo("PUBLISHED");
         try (var c = db.getConnection(); var q = c.createStatement()) {
@@ -281,6 +337,107 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 c.rollback();
             }
         }
+    }
+
+    @Test
+    void oldCompletePhysicalProofCannotPublishWithoutCurrentStageAuthority() throws Exception {
+        verifyPriorProofNeedsStageAuthority(SharedPostgresContainer.isolatedDataSource("media_authority_upgrade"));
+    }
+
+    static void verifyPriorProofNeedsStageAuthority(DataSource db) throws Exception {
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("413").load().migrate();
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "priorproof"), 1);
+        var historical = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "historical"), 1);
+        var committed = pages(9, false);
+        var prepared = preparePriorProof(store, key, committed);
+        var history = preparePriorProof(store, historical, committed);
+        try (var c = db.getConnection()) {
+            c.setAutoCommit(false);
+            JdbcDatasetExternalMediaRoots.sealPaged(c, historical, committed.header(),
+                    history.logical().definitionSha256(), history.horizon(), history.now());
+            try (var update = c.prepareStatement("""
+                    UPDATE training_dataset_lifecycle SET state='PUBLISHED',snapshot_manifest_sha256=?,
+                        snapshot_source_identity=?,snapshot_published_at=? WHERE dataset_name='historical'
+                    """)) {
+                update.setString(1, history.publication().manifestSha256());
+                update.setString(2, history.publication().sourceReadIdentity());
+                update.setObject(3, history.now().atOffset(java.time.ZoneOffset.UTC));
+                assertThat(update.executeUpdate()).isOne();
+            }
+            c.commit();
+        }
+        var original = store.externalMediaPage(historical, 0).orElseThrow();
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("416").load().migrate();
+        assertThat(store.externalMediaPage(historical, 0)).contains(original);
+        assertThat(store.mediaDeclarationProgress(historical, "owner", history.now()).authorityGeneration()).isZero();
+        try (var c = db.getConnection()) {
+            c.setAutoCommit(false);
+            assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.sealPaged(c, key, committed.header(),
+                    prepared.logical().definitionSha256(), prepared.horizon(), prepared.now()))
+                    .hasMessageContaining("complete current original Stage authorization");
+            c.rollback();
+        }
+        var witness = store.beginPagedMediaAuthority(key, prepared.intent(), "d".repeat(64), prepared.now());
+        assertThat(witness.checkedPages()).isZero();
+        assertThat(witness.provedPages()).isEqualTo(2);
+        for (int ordinal = 0; ordinal < 2; ordinal++) {
+            assertThat(store.pagedMediaAuthorityPage(key, prepared.intent(), witness, prepared.now()))
+                    .isEqualTo(committed.pages().get(ordinal));
+            witness = store.recordPagedMediaAuthority(key, prepared.intent(), witness, ordinal, prepared.now());
+        }
+        var oldWitness = witness;
+        try (var c = db.getConnection(); var q = c.createStatement()) {
+            q.executeUpdate("INSERT INTO pangrova_roles(role_name) VALUES('changed_before_terminal_seal')");
+        }
+        assertThatThrownBy(() -> store.markPagedSnapshotPublished(
+                key, prepared.publication(), prepared.intent(), oldWitness, prepared.now()))
+                .hasMessageContaining("authorization changed");
+        witness = store.beginPagedMediaAuthority(key, prepared.intent(), "d".repeat(64), prepared.now());
+        assertThat(witness.checkedPages()).isZero();
+        assertThat(witness.provedPages()).isEqualTo(2);
+        for (int ordinal = 0; ordinal < 2; ordinal++) {
+            assertThat(store.pagedMediaAuthorityPage(key, prepared.intent(), witness, prepared.now()))
+                    .isEqualTo(committed.pages().get(ordinal));
+            witness = store.recordPagedMediaAuthority(key, prepared.intent(), witness, ordinal, prepared.now());
+        }
+        assertThat(store.markPagedSnapshotPublished(key, prepared.publication(), prepared.intent(),
+                witness, prepared.now()).state()).isEqualTo(TrainingDatasetState.PUBLISHED);
+        assertThat(store.externalMediaPage(key, 1)).isPresent();
+        assertThat(store.externalMediaPage(historical, 0)).contains(original);
+    }
+
+    private record PriorProof(TrainingDatasetVersion logical, Intent intent, SnapshotPublication publication,
+            Instant horizon, Instant now) {}
+
+    private static PriorProof preparePriorProof(JdbcTrainingDatasetLifecycleStore store, Key key,
+            CommittedPages committed) {
+        var logical = enroll(store, key, committed.header());
+        var now = logical.createdAt();
+        for (var page : committed.pages()) {
+            store.appendMediaDeclarationPage(key, logical.definitionSha256(), "owner", page, now);
+        }
+        var definition = store.find(key).orElseThrow().definition();
+        var scope = new DeferredAuthorizationScope(List.of(new TablePermission(
+                new QualifiedTableName("lake", "raw", "source"), Set.of("label"), Privilege.SELECT,
+                AuthorizedReadMode.SECURITY_TRANSFORMED, new PolicySnapshot(Optional.empty(),
+                Map.of("label", Optional.empty()))), new TablePermission(
+                    new QualifiedTableName("lake", "ml", key.id().datasetName()), Set.of(), Privilege.ALTER,
+                    AuthorizedReadMode.NONE, PolicySnapshot.empty())), Optional.empty());
+        var intent = new Intent("owner", scope);
+        store.reservePublication(key, intent, now);
+        var hold = store.sourceHolds(key).get(0).hold();
+        store.confirmSourceHold(key, intent, hold, ignored -> {}, now);
+        String manifest = TrainingDatasetLifecycleStore.snapshotManifestSha256(definition, logical,
+                intent.principal(), DeferredAuthorizationScopeCodec.sha256(scope), hold.readIdentity());
+        var publication = new SnapshotPublication(manifest, hold.readIdentity(), now);
+        for (var page : committed.pages()) {
+            var proof = new DatasetExternalMediaManifest(logical.definitionSha256(), definition.retentionUntil(),
+                    page.declaration().members().stream().map(member -> member.prove(
+                            member.object(), member.objectSha256(), definition.retentionUntil())).toList());
+            store.recordPagedMediaProof(key, intent, page.ordinal(), proof, now);
+        }
+        return new PriorProof(logical, intent, publication, definition.retentionUntil(), now);
     }
 
     @Test

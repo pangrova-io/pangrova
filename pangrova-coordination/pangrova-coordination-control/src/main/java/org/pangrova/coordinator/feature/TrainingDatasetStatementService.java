@@ -809,8 +809,10 @@ public final class TrainingDatasetStatementService {
         String sourceReadIdentity = selectedAtPublication.sourceIdentity();
         var publicationIdentity = new SnapshotPublication(snapshotFingerprint(version.definition(), candidate, intent,
                 sourceReadIdentity), sourceReadIdentity, clock.instant());
-        if (TrainingDatasetDefinitionValidator.pagedExternalMedia(definition).isPresent()) {
-            return publishPagedMedia(key, version, candidate, intent, publicationIdentity, session, checkOwner);
+        var pagedMedia = TrainingDatasetDefinitionValidator.pagedExternalMedia(definition);
+        if (pagedMedia.isPresent()) {
+            return publishPagedMedia(key, version, candidate, intent, publicationIdentity,
+                    pagedMedia.orElseThrow(), session, checkOwner);
         }
         var externalMedia = TrainingDatasetDefinitionValidator.externalMedia(definition);
         if (externalMedia.isPresent()) {
@@ -846,25 +848,55 @@ public final class TrainingDatasetStatementService {
     }
 
     private Version publishPagedMedia(Key key, Version version, TrainingDatasetVersion candidate, Intent intent,
-            SnapshotPublication publication, QuerySession session, Runnable requireOwner) {
-        var next = lifecycle.nextPagedMediaProof(key, intent, clock.instant());
-        if (next.isPresent()) {
-            var page = next.orElseThrow();
-            var role = requireExternalMediaRole();
-            Runnable custody = () -> lifecycle.requirePagedMediaPublicationCustody(
-                    key, intent, page.ordinal(), clock.instant());
-            var proof = role.prove(session.userIdentity(), key.id().tenantId(), page.declaration(),
-                    candidate.definitionSha256(), version.definition().retentionUntil(), requireOwner, custody);
-            requireSourceDeployment(version);
-            validateRetainedSource(version);
+            SnapshotPublication publication, DatasetMediaPageDeclaration.Header header, QuerySession session,
+            Runnable requireOwner) {
+        var role = requireExternalMediaRole();
+        var subject = session.userIdentity();
+        var witness = lifecycle.beginPagedMediaAuthority(key, intent, mediaAuthoritySubject(subject), clock.instant());
+        if (witness.checkedPages() < witness.provedPages()) {
+            // Prior physical proof remains durable across restart or real authority mutation.
+            // Recheck original Stage metadata and exact managed custody, never transfer those bytes again.
+            var page = lifecycle.pagedMediaAuthorityPage(key, intent, witness, clock.instant());
             requireOwner.run();
-            lifecycle.recordPagedMediaProof(key, intent, page.ordinal(), proof, clock.instant());
-            if (lifecycle.nextPagedMediaProof(key, intent, clock.instant()).isPresent()) {
+            role.requireCurrentStages(subject, key.id().tenantId(), page.declaration().members());
+            // The original exact managed custody is rechecked in the authority acknowledgment transaction.
+            requireOwner.run();
+            witness = lifecycle.recordPagedMediaAuthority(key, intent, witness, page.ordinal(), clock.instant());
+            if (witness.checkedPages() < witness.provedPages()
+                    || witness.provedPages() < header.pageCount()) {
                 return requireVersion(key);
+            }
+        } else if (witness.provedPages() < header.pageCount()) {
+            var next = lifecycle.nextPagedMediaProof(key, intent, clock.instant());
+            if (next.isPresent()) {
+                var page = next.orElseThrow();
+                Runnable custody = () -> lifecycle.requirePagedMediaPublicationCustody(
+                        key, intent, page.ordinal(), clock.instant());
+                var proof = role.prove(subject, key.id().tenantId(), page.declaration(),
+                        candidate.definitionSha256(), version.definition().retentionUntil(), requireOwner, custody);
+                requireSourceDeployment(version);
+                validateRetainedSource(version);
+                requireOwner.run();
+                lifecycle.recordPagedMediaProof(key, intent, page.ordinal(), proof, clock.instant());
+                // A changed original revision leaves the independent proof durable, but no current Stage witness.
+                witness = lifecycle.recordPagedMediaAuthority(key, intent, witness, page.ordinal(), clock.instant());
+                if (witness.checkedPages() < witness.provedPages()
+                        || witness.provedPages() < header.pageCount()) {
+                    return requireVersion(key);
+                }
             }
         }
         requireOwner.run();
-        return lifecycle.markPagedSnapshotPublished(key, publication, intent, clock.instant());
+        return lifecycle.markPagedSnapshotPublished(key, publication, intent, witness, clock.instant());
+    }
+
+    static String mediaAuthoritySubject(org.pangrova.security.api.identity.UserIdentity subject) {
+        // Current authenticated groups/attributes drive Stage RBAC and can change independently of PostgreSQL.
+        // A token refresh with identical effective claims need not discard proof.
+        var canonical = CanonicalJsonMapper.readValueUnchecked(CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of(
+                "principal", subject.principal(), "groups", subject.groups().stream().sorted().toList(),
+                "attributes", subject.attributes())), com.fasterxml.jackson.databind.JsonNode.class);
+        return org.pangrova.ai.control.feature.DatasetDefinitionJson.fragmentSha256(canonical);
     }
 
     private void requireDerivedMediaInput(Key target, QuerySession session, Instant outputHorizon,

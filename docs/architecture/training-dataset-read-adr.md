@@ -1215,3 +1215,25 @@ carry exact release acknowledgements, and no active read lease/root exists. Veri
 their proof nodes, historical roots and provider objects are never reclaimed by this step.
 The original owner retains declared/proved/discarded counts and the discard audit timestamp.
 This is metadata-only reclamation; it does not authorize storage object deletion.
+
+
+The final paged publication witness also covers current original Stage authorization,
+not just the immutable media proof. The existing PostgreSQL authorization revision and
+shared/exclusive publication gate already order all local Stage/profile/ACL mutations.
+The original owner captures that actual revision and canonical authenticated
+principal/group/attribute claims. Every verified page advances independent current
+Stage metadata coverage. On a changed revision or subject, only authority coverage
+resets; previously verified physical bytes and their Merkle commitments remain
+untouched. A resumed PUBLISH checks at most one previously verified page's Stage
+and managed custody without retransferring media, until full current coverage is
+restored. The terminal original transaction verifies both the proof and current
+authorization coverage under the same shared gate and records the admission receipt.
+Published historical roots without this newer receipt are not retroactively qualified;
+their exact media reads still independently authorize the selected Stage.
+
+The progress DTO exposes bounded verified pages, authorization generation and checked
+pages. A newer authority generation may legitimately restart metadata coverage while
+verified pages remain monotonic. An unchanged generation and unchanged progress does
+not authorize blind retries. A globally unrelated authority mutation may conservatively
+require metadata rechecks; it does not authorize retransferring or altering proof bytes.
+Production-scale mutation rate and recheck cost require separate measurement.

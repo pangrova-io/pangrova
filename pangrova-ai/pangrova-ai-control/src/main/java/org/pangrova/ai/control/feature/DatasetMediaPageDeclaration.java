@@ -49,14 +49,34 @@ public final class DatasetMediaPageDeclaration {
     }
 
     /** Owner-only durable progress, never a media read capability or proof of unverified bytes. */
-    public record Progress(Header header, int declaredPages, int verifiedPages, String state) {
+    public record Progress(Header header, int declaredPages, int verifiedPages, String state,
+            long authorityGeneration, int authorityCheckedPages) {
         public Progress {
             if (header == null || declaredPages < 0 || declaredPages > header.pageCount()
                     || verifiedPages < 0 || verifiedPages > declaredPages
+                    || !validAuthorityProgress(authorityGeneration, authorityCheckedPages, verifiedPages, state)
                     || !List.of("DEFINED", "PUBLISHING", "PUBLISHED").contains(state)
                     || ("PUBLISHED".equals(state) && verifiedPages != header.pageCount())) {
                 throw new IllegalArgumentException("Invalid original Dataset declaration progress");
             }
+        }
+    }
+
+    private static boolean validAuthorityProgress(long generation, int checked, int proved, String state) {
+        return generation >= 0 && checked >= 0 && checked <= proved
+                && (generation != 0 || checked == 0)
+                && (!"PUBLISHED".equals(state) || generation == 0 || checked == proved);
+    }
+
+    /** Exact current original-owner authorization check, not a provider proof or public read capability. */
+    public record AuthorityCheck(long revision, String subjectSha256, long generation,
+            int checkedPages, int provedPages) {
+        public AuthorityCheck {
+            if (revision <= 0 || generation <= 0 || checkedPages < 0 || checkedPages > provedPages
+                    || provedPages > (MAX_MEMBERS + MAX_PAGE_MEMBERS - 1) / MAX_PAGE_MEMBERS) {
+                throw new IllegalArgumentException("Invalid original paged media authority check");
+            }
+            Sha256Digests.requireSha256(subjectSha256, "paged media authority subject");
         }
     }
 

@@ -2,6 +2,7 @@ import copy
 import unittest
 from unittest.mock import Mock
 
+from pangrova.errors import ProtocolError
 from pangrova.dataset_media_declaration import FORMAT, append_media_declaration, build_media_declaration, leaf_sha256, publish_paged_media
 
 
@@ -64,10 +65,10 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
         header = {"format": FORMAT, "memberCount": 17, "rootSha256": "a" * 64}
         client = Mock()
         client._request_json.side_effect = [
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 0, "state": "DEFINED"}),
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 1, "state": "PUBLISHING"}),
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 2, "state": "PUBLISHING"}),
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 3, "state": "PUBLISHED"}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 0, "state": "DEFINED", "authorityGeneration": 0, "authorityCheckedPages": 0}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 1, "state": "PUBLISHING", "authorityGeneration": 1, "authorityCheckedPages": 1}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 2, "state": "PUBLISHING", "authorityGeneration": 1, "authorityCheckedPages": 2}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 3, "state": "PUBLISHED", "authorityGeneration": 1, "authorityCheckedPages": 3}),
         ]
         result = publish_paged_media(client, "lake", "ml", "large", 1, header)
         self.assertEqual(result["verifiedPages"], 3)
@@ -75,6 +76,22 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
         self.assertEqual(client.execute_update.call_args.args[0],
                          'PUBLISH TRAINING DATASET "lake"."ml"."large" VERSION 1')
 
+
+    def test_authority_generation_rechecks_existing_proofs_without_false_progress(self):
+        header = {"format": FORMAT, "memberCount": 9, "rootSha256": "a" * 64}
+        client = Mock()
+        def progress(verified, generation, checked, state="PUBLISHING"):
+            return 200, {"header": header, "declaredPages": 2, "verifiedPages": verified, "state": state,
+                         "authorityGeneration": generation, "authorityCheckedPages": checked}
+        client._request_json.side_effect = [progress(1, 1, 1), progress(1, 2, 0), progress(1, 2, 1),
+                                            progress(2, 2, 2, "PUBLISHED")]
+        self.assertEqual(publish_paged_media(client, "lake", "ml", "large", 1, header)["authorityCheckedPages"], 2)
+        self.assertEqual(client.execute_update.call_count, 3)
+        client.reset_mock()
+        client._request_json.side_effect = [progress(1, 2, 1), progress(1, 2, 0)]
+        with self.assertRaises(ProtocolError):
+            publish_paged_media(client, "lake", "ml", "large", 1, header)
+        self.assertEqual(client.execute_update.call_count, 1)
 
     def test_disk_backed_builder_produces_33_independently_admissible_ordered_pages(self):
         def member(index):

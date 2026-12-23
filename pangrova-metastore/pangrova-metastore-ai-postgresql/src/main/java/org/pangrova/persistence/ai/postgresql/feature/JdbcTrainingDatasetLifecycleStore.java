@@ -127,13 +127,14 @@ public final class JdbcTrainingDatasetLifecycleStore
             }
             var header = pagedHeader(connection, key);
             try (var query = connection.prepareStatement(
-                    "SELECT state,media_declared_pages,media_proved_pages FROM training_dataset_lifecycle"
+                    "SELECT state,media_declared_pages,media_proved_pages,media_authority_generation,"
+                            + "media_authority_checked_pages FROM training_dataset_lifecycle"
                             + WHERE_KEY)) {
                 bindKey(query, key, 1);
                 try (var rows = query.executeQuery()) {
                     if (!rows.next()) throw new IllegalStateException("Original media declaration is unavailable");
                     return new DatasetMediaPageDeclaration.Progress(
-                            header, rows.getInt(2), rows.getInt(3), rows.getString(1));
+                            header, rows.getInt(2), rows.getInt(3), rows.getString(1), rows.getLong(4), rows.getInt(5));
                 }
             }
         });
@@ -158,6 +159,45 @@ public final class JdbcTrainingDatasetLifecycleStore
             throw new IllegalStateException("Paged media proof requires the original publishing retained source");
         }
         return version;
+    }
+
+    @Override
+    public DatasetMediaPageDeclaration.AuthorityCheck beginPagedMediaAuthority(
+            Key key, Intent intent, String subjectSha256, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            requirePagedProofOwner(connection, key, intent, now);
+            return JdbcDatasetPagedMediaAuthorization.begin(connection, key, subjectSha256);
+        });
+    }
+
+    @Override
+    public DatasetMediaPageDeclaration.Page pagedMediaAuthorityPage(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck expected, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            requirePagedProofOwner(connection, key, intent, now);
+            var current = JdbcDatasetPagedMediaAuthorization.require(connection, key, expected);
+            if (current.checkedPages() >= current.provedPages()) {
+                throw new IllegalStateException("No original proved page needs a current Stage check");
+            }
+            return JdbcDatasetExternalMediaRoots.pagedDeclaration(connection, key, pagedHeader(connection, key),
+                    current.checkedPages()).orElseThrow();
+        });
+    }
+
+    @Override
+    public DatasetMediaPageDeclaration.AuthorityCheck recordPagedMediaAuthority(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck expected, int ordinal, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requirePagedProofOwner(connection, key, intent, now);
+            var page = JdbcDatasetExternalMediaRoots.pagedDeclaration(
+                    connection, key, pagedHeader(connection, key), ordinal).orElseThrow();
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, version.definition().source(),
+                    version.definition().pinOwner(), page.declaration());
+            return JdbcDatasetPagedMediaAuthorization.record(connection, key, expected, ordinal);
+        });
     }
 
     @Override
@@ -1029,14 +1069,14 @@ public final class JdbcTrainingDatasetLifecycleStore
 
     @Override
     public Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now) {
-        return markSnapshotPublished(key, publication, intent, Optional.empty(), Optional.empty(), false, now);
+        return markSnapshotPublished(key, publication, intent, Optional.empty(), Optional.empty(), null, now);
     }
 
     @Override
     public Version markSnapshotPublishedWithExternalMedia(Key key, SnapshotPublication publication, Intent intent,
             DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
             Instant now) {
-        return markSnapshotPublished(key, publication, intent, Optional.of(manifest), quality, false, now);
+        return markSnapshotPublished(key, publication, intent, Optional.of(manifest), quality, null, now);
     }
 
     @Override
@@ -1155,14 +1195,18 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
-    public Version markPagedSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now) {
-        return markSnapshotPublished(key, publication, intent, Optional.empty(), Optional.empty(), true, now);
+    public Version markPagedSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck expected, Instant now) {
+        return markSnapshotPublished(key, publication, intent, Optional.empty(), Optional.empty(),
+                Objects.requireNonNull(expected), now);
     }
 
     private Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
             Optional<DatasetExternalMediaManifest> media, Optional<DatasetExternalMediaQualityDecision> quality,
-            boolean paged, Instant now) {
+            DatasetMediaPageDeclaration.AuthorityCheck mediaAuthority, Instant now) {
+        boolean paged = mediaAuthority != null;
         return transaction(connection -> {
+            if (paged) JdbcDatasetPagedMediaAuthorization.lock(connection);
             authorize(connection, key, intent);
             var version = require(connection, key, true);
             requireIntent(version, intent);
@@ -1204,6 +1248,9 @@ public final class JdbcTrainingDatasetLifecycleStore
                 throw new IllegalStateException("Dataset snapshot requires its declared external-media proof root");
             }
             if (paged) {
+                if (version.state() != TrainingDatasetState.PUBLISHED) {
+                    JdbcDatasetPagedMediaAuthorization.requireSeal(connection, key, mediaAuthority);
+                }
                 JdbcDatasetExternalMediaRoots.sealPaged(
                         connection, key, DatasetMediaPageDeclaration.readHeader(declared),
                         logical.definitionSha256(), version.definition().retentionUntil(), now);

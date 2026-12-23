@@ -563,6 +563,24 @@ public interface TrainingDatasetLifecycleStore {
         throw new UnsupportedOperationException("Paged media declaration progress is unavailable");
     }
 
+    /** Capture current original authorization revision and subject; reset only metadata checks if changed. */
+    default DatasetMediaPageDeclaration.AuthorityCheck beginPagedMediaAuthority(
+            Key key, Intent intent, String subjectSha256, Instant now) {
+        throw new UnsupportedOperationException("Paged media authority is unavailable");
+    }
+
+    /** Fetch one already verified page needing original Stage metadata requalification. */
+    default DatasetMediaPageDeclaration.Page pagedMediaAuthorityPage(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck expected, Instant now) {
+        throw new UnsupportedOperationException("Paged media authority is unavailable");
+    }
+
+    /** Commit the exact next current Stage authorization check after independent authorization. */
+    default DatasetMediaPageDeclaration.AuthorityCheck recordPagedMediaAuthority(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck expected, int ordinal, Instant now) {
+        throw new UnsupportedOperationException("Paged media authority is unavailable");
+    }
+
     /** Next unverified original declaration; the owner remains PUBLISHING and inaccessible to readers. */
     default Optional<DatasetMediaPageDeclaration.Page> nextPagedMediaProof(Key key, Intent intent, Instant now) {
         throw new UnsupportedOperationException("Paged media proof is unavailable");
@@ -580,7 +598,8 @@ public interface TrainingDatasetLifecycleStore {
     }
 
     /** Atomically makes the complete original proof tree visible under the original snapshot owner. */
-    default Version markPagedSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now) {
+    default Version markPagedSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck expected, Instant now) {
         throw new UnsupportedOperationException("Paged media publication is unavailable");
     }
 
