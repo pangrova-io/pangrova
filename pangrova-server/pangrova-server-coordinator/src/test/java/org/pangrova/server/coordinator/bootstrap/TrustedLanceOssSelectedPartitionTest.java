@@ -104,6 +104,89 @@ class TrustedLanceOssSelectedPartitionTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("selected read cohorts");
     }
 
+    @Test
+    void independentPublicTensorProofRejectsBorrowedSourceIncarnationAndEvidence(@TempDir Path root)
+            throws Exception {
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake")
+                .setCatalogIncarnationId("catalog-a").setCatalogRevision(2).setConnectorProvider("lance")
+                .setConfigurationFingerprint(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(new byte[32]))).build();
+        var worker = new WorkerExecutionIdentity("11111111-1111-4111-8111-111111111111",
+                "22222222-2222-4222-8222-222222222222");
+        var otherWorker = new WorkerExecutionIdentity(worker.admissionDomainId(),
+                "33333333-3333-4333-8333-333333333333");
+        var source = snapshot("tenant-a", "oss://lake-store/warehouse/table");
+        var inventory = CapabilityInventory.newBuilder().setProtocol(CanonicalProtocolIdentity.current()).build();
+        var release = new TrustedReleaseEvidence.Release("a".repeat(40), "tensor-fixture", "linux-x86_64", "2", "1");
+        var coordinator = Files.writeString(root.resolve("coordinator"), "fixture-coordinator");
+        var binary = Files.writeString(root.resolve("worker"), "fixture-worker");
+        var nativeLibrary = Files.writeString(root.resolve("native"), "fixture-native");
+        var observed = Files.write(root.resolve("inventory"), inventory.toByteArray());
+        var selectedReport = Files.writeString(root.resolve("selected"), "fixture-only selected observation");
+        var tensorReport = Files.writeString(root.resolve("tensor"), "fixture-only typed transport observation");
+        var artifacts = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(binary),
+                digest(nativeLibrary), digest(observed));
+        var selectedCohort = LanceOssSelectedReadQualification.cohort(source, catalog, worker);
+        var tensorCohort = org.pangrova.protocol.catalog.LanceOssTensorReadQualification
+                .cohort(source, catalog, worker);
+        var selectedRole = TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ;
+        var tensorRole = TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_TENSOR_READ;
+        var selected = new TrustedReleaseEvidence.Acceptance(selectedRole, release, artifacts,
+                "fixture-selected", digest(selectedReport), Set.of(selectedCohort));
+        var tensor = new TrustedReleaseEvidence.Acceptance(tensorRole, release, artifacts,
+                "fixture-tensor", digest(tensorReport), Set.of(tensorCohort));
+        var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var selectedProof = signed(keys, selected, new TrustedReleaseEvidence.Observation(release,
+                coordinator, binary, nativeLibrary, observed, selectedReport));
+        var tensorProof = signed(keys, tensor, new TrustedReleaseEvidence.Observation(release,
+                coordinator, binary, nativeLibrary, observed, tensorReport));
+        assertThat(org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ossPublicTensor(
+                Map.of(selectedRole, selectedProof, tensorRole, tensorProof))).contains(tensorProof);
+        assertThat(org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ossPublicTensor(
+                Map.of(selectedRole, selectedProof))).isEmpty();
+        assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ossPublicTensor(
+                Map.of(tensorRole, tensorProof))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ossPublicTensor(
+                Map.of(selectedRole, selectedProof, tensorRole, selectedProof)))
+                .isInstanceOf(IllegalArgumentException.class);
+        var borrowedReport = new TrustedReleaseEvidence.Acceptance(tensorRole, release, artifacts,
+                "fixture-tensor", digest(selectedReport), Set.of(tensorCohort));
+        var borrowed = signed(keys, borrowedReport, new TrustedReleaseEvidence.Observation(release,
+                coordinator, binary, nativeLibrary, observed, selectedReport));
+        assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ossPublicTensor(
+                Map.of(selectedRole, selectedProof, tensorRole, borrowed)))
+                .isInstanceOf(IllegalArgumentException.class);
+        var privateSelected = new LanceOssSelectedReadQualification(Set.of(selectedCohort),
+                selected.acceptanceSha256(), artifacts.inventorySha256());
+        var qualification = new org.pangrova.protocol.catalog.LanceOssTensorReadQualification(
+                Set.of(tensorCohort), tensor.acceptanceSha256(), artifacts.inventorySha256(), privateSelected);
+        var witness = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
+                "same-worker", worker.admissionDomainId(), worker.incarnationId(), artifacts.inventorySha256());
+        qualification.requireDeclaredWorker(source, catalog, witness);
+        assertThatThrownBy(() -> qualification.requireDeclaredWorker(snapshot("tenant-b", source.datasetUri()),
+                catalog, witness)).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> qualification.requireDeclaredWorker(source, catalog,
+                new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
+                        "same-worker", otherWorker.admissionDomainId(), otherWorker.incarnationId(),
+                        artifacts.inventorySha256()))).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> qualification.requireDeclaredWorker(source, catalog,
+                new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
+                        "same-worker", worker.admissionDomainId(), worker.incarnationId(), "9".repeat(64))))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> new org.pangrova.protocol.catalog.LanceOssTensorReadQualification(
+                Set.of(tensorCohort), selected.acceptanceSha256(), artifacts.inventorySha256(), privateSelected))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static TrustedReleaseEvidence.VerifiedRole signed(java.security.KeyPair keys,
+            TrustedReleaseEvidence.Acceptance acceptance, TrustedReleaseEvidence.Observation observation)
+            throws Exception {
+        var signer = Signature.getInstance("Ed25519");
+        signer.initSign(keys.getPrivate());
+        signer.update(acceptance.canonicalPayload());
+        return TrustedReleaseEvidence.verify(keys.getPublic(), acceptance, signer.sign(), observation);
+    }
+
     private static AcceptedSourceSnapshot snapshot(String tenant, String uri) {
         String membership = "f".repeat(64);
         return new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "catalog-a", 2), tenant, "table",

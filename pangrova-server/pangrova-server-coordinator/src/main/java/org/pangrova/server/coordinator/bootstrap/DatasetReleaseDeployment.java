@@ -49,6 +49,31 @@ final class DatasetReleaseDeployment {
         });
     }
 
+    static Optional<org.pangrova.protocol.catalog.LanceOssTensorReadQualification> loadOssTensor(
+            String[] args, Path coordinator, TrustedDatasetRelease admitted)
+            throws IOException, GeneralSecurityException {
+        var trust = VerifiedDatasetDeployment.argument(args, VerifiedDatasetDeployment.KEY);
+        var manifest = VerifiedDatasetDeployment.argument(args, VerifiedDatasetDeployment.MANIFEST);
+        if (trust.isEmpty() && manifest.isEmpty()) return Optional.empty();
+        if (trust.isEmpty() || manifest.isEmpty()) {
+            throw new IllegalArgumentException("Public OSS tensor requires its signed Dataset role manifest");
+        }
+        var roles = VerifiedDatasetDeployment.verify(trust.orElseThrow(), manifest.orElseThrow(),
+                coordinator, Optional.empty());
+        return VerifiedDatasetDeployment.ossPublicTensor(roles).map(proof -> {
+            var selected = admitted.selectedOssPartition().orElseThrow();
+            var current = roles.get(TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ);
+            if (!selected.acceptance().equals(current.acceptance())
+                    || !selected.observedArtifacts().equals(current.observedArtifacts())) {
+                throw new IllegalStateException("Selected OSS release changed while enrolling public tensor");
+            }
+            return new org.pangrova.protocol.catalog.LanceOssTensorReadQualification(
+                    proof.acceptance().cohorts(), proof.acceptance().acceptanceSha256(),
+                    proof.observedArtifacts().inventorySha256(),
+                    CoordinatorBootstrap.lanceOssSelectedPartitionProof(selected));
+        });
+    }
+
     static TrustedDatasetRelease verify(Path key, Path manifest, Path coordinator)
             throws IOException, GeneralSecurityException {
         var roles = VerifiedDatasetDeployment.verify(key, manifest, coordinator, Optional.empty());

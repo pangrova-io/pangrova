@@ -501,6 +501,8 @@ ExactObjectRoute requireQualifiedOssSelectedReadRoute(const ExactObjectRevisionR
   const auto& admitted = metadataRequest ? policy.metadata_request_sha256() : policy.task_sha256();
   if (!known(policy) || admissionSha256.size() != 32 || admitted != admissionSha256
       || (metadataRequest ? !policy.has_metadata_request_sha256() : !policy.has_task_sha256())
+      || (metadataRequest && !policy.tensor_acceptance_sha256().empty())
+      || (!policy.tensor_acceptance_sha256().empty() && policy.tensor_acceptance_sha256().size() != 32)
       || policy.scope_sha256() != original.scope_sha256()) {
     throw std::invalid_argument("Original OSS Dataset storage does not match its immutable read request");
   }

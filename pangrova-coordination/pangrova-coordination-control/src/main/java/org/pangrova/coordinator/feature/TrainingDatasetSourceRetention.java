@@ -161,6 +161,28 @@ final class TrainingDatasetSourceRetention {
     /** Observe one eligible OSS definition without acquiring a hold, starting a task or reading an object. */
     Optional<DeclaredPartitionContext> declarePublicOssBlobEnrollment(SourceContext context, String owner,
             TrainingDatasetReadService.OssBlobRestRole release) {
+        return declarePublicOssEnrollment(context, owner,
+                (publication, worker) -> release.requireDeclaredWorker(worker));
+    }
+
+    Optional<DeclaredPartitionContext> declarePublicOssTensorEnrollment(SourceContext context, String owner,
+            org.pangrova.protocol.catalog.LanceOssTensorReadQualification release) {
+        return declarePublicOssEnrollment(context, owner, (publication, worker) ->
+                release.requireDeclaredWorker(publication,
+                        org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(
+                                context.deployment().descriptor()), worker));
+    }
+
+    static boolean lanceOssContext(SourceContext context) {
+        var descriptor = context.deployment().descriptor();
+        return ConnectorFormat.LANCE.connectorId().equals(descriptor.provider())
+                && descriptor.properties().getOrDefault("warehouse", "").startsWith("oss://");
+    }
+
+    private Optional<DeclaredPartitionContext> declarePublicOssEnrollment(SourceContext context, String owner,
+            java.util.function.BiConsumer<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot,
+                    org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker> authorize) {
+        if (!lanceOssContext(context)) return Optional.empty();
         var selector = context.selector();
         var name = selector.name();
         var connector = context.connector();
@@ -174,8 +196,8 @@ final class TrainingDatasetSourceRetention {
                 SplitPlanningBudget.standard()).orElseThrow(
                         () -> new IllegalStateException(
                                 "Original OSS enrollment lacks signed selected-source evidence"));
-        release.requireDeclaredWorker(witness.worker());
         var declared = witness.declaration();
+        authorize.accept(declared.publication(), witness.worker());
         var descriptor = deployment.descriptor();
         var accepted = declared.publication();
         if (descriptor.deploymentUse() != org.pangrova.metadata.api.enums.CatalogDeploymentUse.SERVING

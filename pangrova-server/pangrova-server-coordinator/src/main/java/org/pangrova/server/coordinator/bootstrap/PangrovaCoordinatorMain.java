@@ -87,6 +87,8 @@ public final class PangrovaCoordinatorMain {
                     .ifPresent(bootstrap::configureBlobFlight);
             release.datasets().publicOssBlobRead().ifPresent(bootstrap::configureOssBlobRest);
             release.datasets().publicOssBlobFlight().ifPresent(bootstrap::configureOssBlobFlight);
+            DatasetReleaseDeployment.loadOssTensor(args, coordinatorArtifact, release.datasets())
+                    .ifPresent(bootstrap::configureOssTensor);
             configureRetainedStageFile(args, bootstrap);
             var originalResult = CoordinatorOriginalResultRelease.load(args, coordinatorArtifact);
             originalResult.ifPresent(bootstrap::configureOriginalResultContinuation);

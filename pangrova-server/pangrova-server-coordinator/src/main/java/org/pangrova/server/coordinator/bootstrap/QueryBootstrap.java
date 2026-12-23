@@ -129,6 +129,15 @@ final class QueryBootstrap {
         ossBlobFlightRole = java.util.Objects.requireNonNull(role);
     }
 
+    private org.pangrova.protocol.catalog.LanceOssTensorReadQualification ossTensorRole;
+
+    void configureOssTensor(org.pangrova.protocol.catalog.LanceOssTensorReadQualification role) {
+        if (ossTensorRole != null || trainingDatasetReads != null) {
+            throw new IllegalStateException("Public OSS tensor must bind before Dataset query startup");
+        }
+        ossTensorRole = java.util.Objects.requireNonNull(role);
+    }
+
     private final CoordinatorQueryReleasePolicies releasePolicies;
     private final PostgresGenerationStores artifactStores;
 
@@ -668,7 +677,7 @@ final class QueryBootstrap {
                         workerManager, taskScheduler, cacheAffinityAssigner,
                         dataCatalogStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver,
                         paimonSourceAuthority, releasePolicies),
-                java.util.Optional.ofNullable(ossBlobRestRole));
+                java.util.Optional.ofNullable(ossBlobRestRole), java.util.Optional.ofNullable(ossTensorRole));
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog);
         var generatedValueReads = materializationFactory.createGeneratedValueReads(
                 this::validateArtifactSnapshot, catalog);

@@ -598,7 +598,9 @@ public final class TrainingDatasetReadService {
     /** Opens an admitted ordinary SQL query against the exact retained source. */
     public CompletionStage<OpenedSnapshot> openSnapshot(Key key, String manifestSha256, QuerySession caller) {
         return openRetainedSnapshot(key, manifestSha256, caller, "DATASET SNAPSHOT READ",
-                (state, read, request) -> dispatchSnapshot.dispatch(state, read.sql(), read.session()),
+                (state, read, request) -> TrainingDatasetStatementService.ossTensorSnapshot(read)
+                        ? dispatchOssTensorSnapshot(state, read, request)
+                        : dispatchSnapshot.dispatch(state, read.sql(), read.session()),
                 (result, request) -> result);
     }
 
@@ -1614,6 +1616,39 @@ public final class TrainingDatasetReadService {
         return issuePhysicalPage(state, lease, worker, exact);
     }
 
+    private CompletionStage<QueryDispatchOutcome> dispatchOssTensorSnapshot(QueryStateMachine state,
+            TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease) {
+        if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
+        var role = statements.requirePublicOssTensor();
+        var plan = statements.partitionManifest(read, Optional.empty());
+        var target = plan.worker().orElseThrow();
+        var selector = workerPlacement.get().bindStagePlacement(read.session().tenantId());
+        long minimum = plan.empty() ? 0 : 1;
+        var worker = selectPageCandidate(selector, read.session().tenantId(), minimum,
+                inventory -> Sha256Digests.matchesSha256(inventory.toByteArray(), role.nativeInventorySha256()),
+                candidate -> matchesRetainedWorker(candidate, target));
+        var offered = recheckPageWorker(selector, worker, minimum).grant();
+        var data = plan.prepareTensor(lease.expiresAt(), offered.getObjectStoreReadBytes(), role, nativeReadReceipts);
+        if (!data.worker().equals(target)) throw new IllegalStateException("Original OSS tensor Worker changed");
+        var grant = recheckPageWorker(selector, worker, data.objectBytes()).grant().toBuilder()
+                .setObjectStoreReadBytes(data.objectBytes()).setShuffleSendBytes(0).setShuffleReceiveBytes(0).build();
+        read.members().forEach(member -> read.validateOwner().accept(member.hold()));
+        statements.checkSnapshotRead(lease, clock.instant());
+        var task = DatasetReadPageTasks.ossTensor(read.session(), data, role, grant, lease,
+                read.relation().stageGraph().stages().get(0).resultColumnTypes(), clock.instant());
+        return issuePhysicalPage(state, lease, worker, task, () -> {
+            if (data.splits().isEmpty()) {
+                DatasetReadLineage.bindEmptyTensor(state, task.taskRequest(), data);
+            } else {
+                DatasetReadLineage.bindTensor(state, task.taskRequest());
+            }
+        }, () -> {
+            statements.checkSnapshotRead(lease, clock.instant());
+            read.members().forEach(member -> read.validateOwner().accept(member.hold()));
+            recheckPageWorker(selector, worker, data.objectBytes());
+        });
+    }
+
     private CompletionStage<QueryDispatchOutcome> dispatchNativePartitionPage(QueryStateMachine state,
             TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease,
             DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, PhysicalLocatorPagePlan.Projection projection,
@@ -1657,6 +1692,12 @@ public final class TrainingDatasetReadService {
 
     private CompletionStage<QueryDispatchOutcome> issuePhysicalPage(QueryStateMachine state,
             ReadRequest lease, WorkerInfo worker, SubmitTaskRequest exact, Runnable bindLineage) {
+        return issuePhysicalPage(state, lease, worker, exact, bindLineage, () -> {});
+    }
+
+    private CompletionStage<QueryDispatchOutcome> issuePhysicalPage(QueryStateMachine state,
+            ReadRequest lease, WorkerInfo worker, SubmitTaskRequest exact, Runnable bindLineage,
+            Runnable requireCurrent) {
         if (!state.tryTransition(QueryState.SCHEDULING)) return cancelled();
         bindLineage.run();
         state.markReadOnlyTaskExecution();
@@ -1667,6 +1708,7 @@ public final class TrainingDatasetReadService {
             return bound;
         }, journal);
         var issued = partitions.dispatch(exact, worker, bound -> {
+            requireCurrent.run();
             var prepared = statements.readLeaseByExecution(lease.readId()).orElseThrow();
             if (state.isTerminal() || !lease.expiresAt().isAfter(clock.instant())
                     || prepared.state() != TrainingDatasetReadState.PREPARING || !prepared.request().equals(lease)) {

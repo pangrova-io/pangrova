@@ -27,7 +27,8 @@ public final class LanceOssSelectedPartitionContract {
 
     /** Require the complete physical read, one original parent, and one shared object-read grant. */
     public static AcceptedSourceSnapshot requireStableTarget(TaskRequest task) {
-        if (task.getSplitsCount() == 0 || task.getExecutionOptions().getDirectResultOutput()) throw wrongPage();
+        if (task.hasLanceOssTensorSnapshot() || task.getSplitsCount() == 0
+                || task.getExecutionOptions().getDirectResultOutput()) throw wrongPage();
         var projection = requireProjection(task);
         var parent = task.getSplits(0).getFileDetail().getScanPartition().getAcceptedSnapshot();
         var partitions = new java.util.HashSet<Long>();
@@ -57,8 +58,58 @@ public final class LanceOssSelectedPartitionContract {
 
     /** The original Dataset page already owns the plan, result route, and immutable resource reservation. */
     public static Selection requirePage(TaskRequest task) {
-        if (task.getSplitsCount() != 1 || isStableTarget(task.getSplits(0))) throw wrongPage();
+        if (task.hasLanceOssTensorSnapshot() || task.getSplitsCount() != 1
+                || isStableTarget(task.getSplits(0))) throw wrongPage();
         return requireSelection(task, task.getSplits(0), requireProjection(task));
+    }
+
+    /** Bounded, ordinary read-only stage. No mutation, private page, index, or mixed-source fallback. */
+    public static AcceptedSourceSnapshot requireTensorStage(TaskRequest task) {
+        if (!task.hasLanceOssTensorSnapshot() || task.getSplitsCount() == 0 || task.getSplitsCount() > 128
+                || task.getExchangeInputsCount() != 0 || task.getBuildKeyOrdinalsCount() != 0
+                || task.getInitialRuntimeFiltersCount() != 0 || !task.getSourceManifestSha256().isEmpty()
+                || (!task.getExecutionOptions().getDirectResultOutput() || task.getExecutionOptions().hasShuffle())) {
+            throw wrongPage();
+        }
+        var admission = task.getLanceOssTensorSnapshot();
+        if (!admission.getUnknownFields().asMap().isEmpty()
+                || admission.getDatasetManifestSha256().size() != 32
+                || admission.getTensorAcceptanceSha256().size() != 32
+                || admission.getSelectedSplitRosterSha256().size() != 32
+                || admission.getReadLeaseId().isBlank()
+                || !admission.getReadLeaseId().equals(task.getAttempt().getQueryOrJobId())
+                || admission.getSourceId().isBlank()
+                || !roster(task.getSplitsList()).equals(admission.getSelectedSplitRosterSha256())) {
+            throw wrongPage();
+        }
+        org.pangrova.connector.api.index.SnapshotPinOwner.fromId(admission.getDatasetPinOwner())
+                .requireTrainingDataset();
+        var projection = requireProjection(task);
+        var first = task.getSplits(0);
+        var parent = first.getFileDetail().getScanPartition().getAcceptedSnapshot();
+        var partitions = new java.util.HashSet<Long>();
+        long bytes = 0;
+        for (var split : task.getSplitsList()) {
+            var partition = split.getFileDetail().getScanPartition();
+            if (isStableTarget(split) || !isCandidate(split) || !parent.equals(partition.getAcceptedSnapshot())
+                    || !first.getCatalog().equals(split.getCatalog())
+                    || !admission.getSourceId().equals(split.getSourceId())
+                    || !partitions.add(partition.getPartitionId())) {
+                throw wrongPage();
+            }
+            bytes = Math.addExact(bytes, requireSelection(task, split, projection).objectBytes());
+        }
+        if (bytes > task.getResourceGrant().getObjectStoreReadBytes()) throw wrongPage();
+        return SourceSnapshotCodec.decode(parent, first.getCatalog());
+    }
+
+    /** Stable digest of the exact per-stage roster; completeness against the held source is a Coordinator duty. */
+    public static com.google.protobuf.ByteString roster(java.util.List<DataSplit> splits) {
+        var hash = org.pangrova.common.crypto.Sha256Digests.sha256();
+        org.pangrova.common.crypto.Sha256Digests.updateUtf8Frame(hash, "lance-oss-tensor-snapshot-roster-v1");
+        splits.stream().map(DataSplitProtoCodec::requireStableSplitId).sorted()
+                .forEach(id -> org.pangrova.common.crypto.Sha256Digests.updateUtf8Frame(hash, id));
+        return com.google.protobuf.ByteString.copyFrom(hash.digest());
     }
 
     private static NativeDatasetReadPlanCodec.PhysicalProjection requireProjection(TaskRequest task) {

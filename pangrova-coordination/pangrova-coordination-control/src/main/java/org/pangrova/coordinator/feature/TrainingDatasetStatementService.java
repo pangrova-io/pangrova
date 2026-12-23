@@ -87,6 +87,7 @@ public final class TrainingDatasetStatementService {
     private final StorageAuthorityResolver storageAuthority;
     private final DatasetPhysicalServingPolicy servingPolicy;
     private final Optional<TrainingDatasetReadService.OssBlobRestRole> publicOssBlobRest;
+    private final Optional<org.pangrova.protocol.catalog.LanceOssTensorReadQualification> publicOssTensor;
     private final Optional<DatasetExternalMediaProofs> externalMediaProofs;
     private final PhysicalManifestPlanner physicalManifestPlanner;
     private final PartitionManifestPlanner partitionManifestPlanner;
@@ -149,7 +150,15 @@ public final class TrainingDatasetStatementService {
     public record ExportStorage(String artifactUri, CurrentStorageProfile profiles,
             DatasetPhysicalServingPolicy servingPolicy, long sourceReadBytesPerComputeTask,
             Optional<TrainingDatasetReadService.OssBlobRestRole> publicOssBlobRest,
-            Optional<DatasetExternalMediaProofs> externalMediaProofs) {
+            Optional<DatasetExternalMediaProofs> externalMediaProofs,
+            Optional<org.pangrova.protocol.catalog.LanceOssTensorReadQualification> publicOssTensor) {
+        public ExportStorage(String artifactUri, CurrentStorageProfile profiles,
+                DatasetPhysicalServingPolicy servingPolicy, long sourceReadBytesPerComputeTask,
+                Optional<TrainingDatasetReadService.OssBlobRestRole> publicOssBlobRest,
+                Optional<DatasetExternalMediaProofs> externalMediaProofs) {
+            this(artifactUri, profiles, servingPolicy, sourceReadBytesPerComputeTask, publicOssBlobRest,
+                    externalMediaProofs, Optional.empty());
+        }
         public ExportStorage(String artifactUri, CurrentStorageProfile profiles,
                 DatasetPhysicalServingPolicy servingPolicy, long sourceReadBytesPerComputeTask,
                 Optional<TrainingDatasetReadService.OssBlobRestRole> publicOssBlobRest) {
@@ -178,6 +187,7 @@ public final class TrainingDatasetStatementService {
 
         public ExportStorage {
             Objects.requireNonNull(publicOssBlobRest);
+            Objects.requireNonNull(publicOssTensor);
             Objects.requireNonNull(externalMediaProofs);
             Objects.requireNonNull(artifactUri);
             Objects.requireNonNull(profiles);
@@ -231,6 +241,7 @@ public final class TrainingDatasetStatementService {
         this.compiler = Objects.requireNonNull(compiler);
         servingPolicy = storage.servingPolicy();
         publicOssBlobRest = storage.publicOssBlobRest();
+        publicOssTensor = storage.publicOssTensor();
         externalMediaProofs = storage.externalMediaProofs();
         planner = new DurableTabularExportPlanner(splitPlanner, storage.artifactUri(), catalogs, storage.profiles(),
                 storage.sourceReadBytesPerComputeTask());
@@ -546,15 +557,14 @@ public final class TrainingDatasetStatementService {
         String versionOwner = SnapshotPinOwner.forTrainingDataset(keyDigest(key)).id();
         var originalOss = mode == DatasetCreationMode.PUBLIC && contexts.size() == 1
                 && definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT
-                ? publicOssBlobRest.flatMap(role ->
-                        retention.declarePublicOssBlobEnrollment(contexts.get(0), versionOwner, role))
+                ? declarePublicOssEnrollment(definition, contexts.get(0), versionOwner)
                 : Optional.<TrainingDatasetSourceRetention.DeclaredPartitionContext>empty();
         var compiled = originalOss.map(original -> compileDeclaredPartition(definition, sourceSession, original))
                 .orElseGet(() -> compileSelected(definition.query(), sourceSession, contexts, mode));
         if (originalOss.isPresent() && TrainingDatasetDefinitionValidator.externalMedia(definition).isPresent()) {
             throw invalid("The retained Blob publication is separate from the external Stage proof cohort");
         }
-        originalOss.ifPresent(original -> requirePublicOssBlobProjection(definition, compiled, original));
+        originalOss.ifPresent(original -> requirePublicOssProjection(definition, compiled, original));
         checkOwner.run();
         var output = validator.verifyCompiled(definition, compiled);
         var members = originalOss.map(original -> List.of(original.member()))
@@ -582,6 +592,45 @@ public final class TrainingDatasetStatementService {
         checkOwner.run();
         return lifecycle.createWithSources(candidate, durable, members, statement.ifNotExists(),
                 clock.instant());
+    }
+
+    private Optional<TrainingDatasetSourceRetention.DeclaredPartitionContext> declarePublicOssEnrollment(
+            TrainingDatasetDefinitionValidator.Definition definition, SourceContext context, String owner) {
+        if (!TrainingDatasetSourceRetention.lanceOssContext(context)) return Optional.empty();
+        if (tensorDefinition(definition.canonicalJson())) {
+            return retention.declarePublicOssTensorEnrollment(context, owner, requirePublicOssTensor());
+        }
+        return retention.declarePublicOssBlobEnrollment(context, owner,
+                publicOssBlobRest.orElseThrow(() -> invalid("Public OSS Blob requires its own release")));
+    }
+
+    org.pangrova.protocol.catalog.LanceOssTensorReadQualification requirePublicOssTensor() {
+        return publicOssTensor.orElseThrow(() -> invalid("Public OSS tensor requires its own independent release"));
+    }
+
+    static boolean tensorDefinition(String canonical) {
+        var node = CanonicalJsonMapper.readValueUnchecked(canonical, com.fasterxml.jackson.databind.JsonNode.class);
+        return !TrainingDatasetTensorLayout.read(node).isEmpty()
+                || !TrainingDatasetVariableTensorLayout.read(node).isEmpty();
+    }
+
+    static boolean ossTensorSnapshot(SnapshotRead read) {
+        return read.logical() != null && read.version().definition().source().location().startsWith("oss://")
+                && ConnectorFormat.LANCE.formatName().equals(read.version().definition().source().format())
+                && tensorDefinition(read.logical().definitionJson());
+    }
+
+    private static void requirePublicOssProjection(TrainingDatasetDefinitionValidator.Definition definition,
+            AuthorizedRelation compiled, TrainingDatasetSourceRetention.DeclaredPartitionContext original) {
+        if (tensorDefinition(definition.canonicalJson())) {
+            if (!compiled.splitIndependent() || compiled.sources().size() != 1
+                    || compiled.stageGraph().stages().size() != 1 || !compiled.stageGraph().transfers().isEmpty()
+                    || TrainingDatasetDefinitionValidator.externalMedia(definition).isPresent()) {
+                throw invalid("OSS tensor snapshot requires its one original independent source scan");
+            }
+            return; // verifyCompiled independently validates every fixed and variable tensor output.
+        }
+        requirePublicOssBlobProjection(definition, compiled, original);
     }
 
     private static void requirePublicOssBlobProjection(TrainingDatasetDefinitionValidator.Definition definition,
@@ -1084,8 +1133,8 @@ public final class TrainingDatasetStatementService {
                 lifecycle.sourceHolds(version.definition().key()));
         if (!expected.member().equals(hold)) throw invalid("Original public OSS Blob hold changed");
         retention.validateDeclaredHold(version, hold);
-        var current = retention.declarePublicOssBlobEnrollment(expected.source(), hold.owner(),
-                publicOssBlobRest.orElseThrow()).orElseThrow();
+        var current = declarePublicOssEnrollment(compiled.definition(), expected.source(), hold.owner())
+                .orElseThrow();
         if (!expected.member().equals(current.member()) || !expected.publication().equals(current.publication())
                 || !expected.worker().equals(current.worker())) {
             throw invalid("Original public OSS Blob source or registered Worker changed");
@@ -1505,12 +1554,12 @@ public final class TrainingDatasetStatementService {
             }
         }
         checkOwner.run();
-        var originalOss = publicOssPublication ? Optional.of(retention.declarePublicOssBlobEnrollment(contexts.get(0),
-                version.definition().pinOwner(), publicOssBlobRest.orElseThrow()).orElseThrow())
+        var originalOss = publicOssPublication ? Optional.of(declarePublicOssEnrollment(definition, contexts.get(0),
+                version.definition().pinOwner()).orElseThrow())
                 : Optional.<TrainingDatasetSourceRetention.DeclaredPartitionContext>empty();
         var compiled = originalOss.map(original -> compileDeclaredPartition(definition, selectedSession, original))
                 .orElseGet(() -> compileSelected(definition.query(), selectedSession, contexts, mode));
-        originalOss.ifPresent(original -> requirePublicOssBlobProjection(definition, compiled, original));
+        originalOss.ifPresent(original -> requirePublicOssProjection(definition, compiled, original));
         checkOwner.run();
         var output = validator.verifyCompiled(definition, compiled);
         if (!output.sha256().equals(version.definition().outputSchemaSha256())
@@ -2071,7 +2120,12 @@ public final class TrainingDatasetStatementService {
     }
 
     SnapshotRead snapshotRead(Key key, QuerySession caller, String manifestSha256) {
-        return snapshotRead(key, caller, manifestSha256, false, false);
+        var logical = requireOwner(key, caller);
+        var version = requireVersion(key);
+        boolean tensor = tensorDefinition(logical.definitionJson())
+                && isPublicOssBlobPublication(version, lifecycle.sourceHolds(key));
+        if (tensor) requirePublicOssTensor();
+        return snapshotRead(key, caller, manifestSha256, false, tensor);
     }
 
     TrainingDatasetSourceRetention.RetainedBlobSource retainedBlobSource(Key key, QuerySession caller,
@@ -2125,6 +2179,10 @@ public final class TrainingDatasetStatementService {
 
     /** Public permits only the sealed OSS source reopen, never the private declared-partition entry. */
     SnapshotRead publicOssBlobSnapshotRead(Key key, QuerySession caller, String manifestSha256) {
+        if (tensorDefinition(requireOwner(key, caller).definitionJson())
+                && isPublicOssBlobPublication(requireVersion(key), lifecycle.sourceHolds(key))) {
+            throw invalid("Public OSS tensor does not confer a Blob read capability");
+        }
         return snapshotRead(key, caller, manifestSha256, false, true);
     }
 
@@ -2171,6 +2229,14 @@ public final class TrainingDatasetStatementService {
         }
         var compiled = compileVersion(candidate, version, members, caller,
                 heldOss ? () -> validateOwner.accept(members.get(0).hold()) : () -> {}, heldOss);
+        if (heldOss && tensorDefinition(candidate.definitionJson())) {
+            var witness = declarePublicOssEnrollment(compiled.definition(), compiled.contexts().get(0),
+                    members.get(0).hold().owner()).orElseThrow();
+            if (!witness.member().equals(members.get(0).hold())) {
+                throw invalid("Reopened OSS tensor source differs from its original held declaration");
+            }
+            requirePublicOssProjection(compiled.definition(), compiled.relation(), witness);
+        }
         var intent = compiled.intent();
         String sourceIdentity = compiled.members().get(0).readIdentity();
         if (!version.intent().orElseThrow().equals(intent)

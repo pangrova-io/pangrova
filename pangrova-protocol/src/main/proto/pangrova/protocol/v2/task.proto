@@ -153,6 +153,20 @@ message TaskRequest {
   bytes source_manifest_sha256 = 26;
   // Worker -> JNI only. Reject on network admission and exclude from creation identity.
   WorkerLocalRetainedFile worker_local_retained_file = 27;
+  // Original durable public typed OSS Dataset read; no provider credentials.
+  LanceOssTensorSnapshotAdmission lance_oss_tensor_snapshot = 28;
+}
+
+// One ordinary read stage over a single original Dataset hold. The canonical task
+// digest additionally binds the exact attempt, coordinator owner, plan, catalog,
+// accepted source, selected receipts, resource budget and Worker incarnation.
+message LanceOssTensorSnapshotAdmission {
+  bytes dataset_manifest_sha256 = 1;
+  string dataset_pin_owner = 2;
+  string read_lease_id = 3;
+  bytes tensor_acceptance_sha256 = 4;
+  string source_id = 5;
+  bytes selected_split_roster_sha256 = 6;
 }
 
 // The exact, immutable metadata-only admission for one Worker compaction stage.
@@ -383,6 +397,8 @@ message QualifiedLanceOssSelectedRead {
   bytes scope_sha256 = 3;
   OrdinaryOssWritePolicy.ServerSideEncryption server_side_encryption = 4;
   string kms_key_id = 5;
+  // Worker-local only: independently verified public tensor role, not a network authorization.
+  bytes tensor_acceptance_sha256 = 6;
 }
 
 message QualifiedPaimonOssLogicalRead {

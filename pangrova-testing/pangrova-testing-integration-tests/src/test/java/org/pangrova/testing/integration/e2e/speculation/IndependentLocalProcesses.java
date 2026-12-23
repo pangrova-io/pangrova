@@ -921,6 +921,54 @@ final class IndependentLocalProcesses implements AutoCloseable {
         enrollOrdinaryWorkers();
     }
 
+    /** Test-only same-source read roles; official SDK observations are independent of the public Flight case. */
+    void restartWithOssTensorFixture(org.pangrova.connector.api.metadata.AcceptedSourceSnapshot source,
+            Path selectedReport, Path tensorReport) throws Exception {
+        if (LocalRuntimeArtifacts.hash(selectedReport).equals(LocalRuntimeArtifacts.hash(tensorReport))) {
+            throw new IllegalArgumentException("Separate selected and typed observations are required");
+        }
+        String id = workerId(1);
+        var previous = acceptedWorkers.get(id).request();
+        byte[] inventory = CapabilityInventoryCodec.decode(previous.capabilityInventory()).toByteArray();
+        var binding = CatalogExecutionBindingFactory.from(new PostgresCatalogDeploymentRepository(metadataDataSource())
+                .getCatalogDescriptor(source.deployment().catalog()).orElseThrow());
+        var issuer = LocalReleaseEvidence.DATASET;
+        var root = Files.createDirectory(workspace.resolve("oss-tensor-read"),
+                java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))).toRealPath();
+        var signing = issuer.prepare(root);
+        var args = issuer.arguments(signing);
+        var workerArgs = new ArrayList<>(args);
+        workerArgs.addAll(List.of("--dataset-coordinator-artifact", artifacts.roleArtifact("coordinator").toString(),
+                "--dataset-await-signed-release"));
+        stopWorkers();
+        ordinaryReceiptPort = availablePort();
+        workerReleaseArguments = List.copyOf(workerArgs);
+        var observed = new java.util.concurrent.atomic.AtomicReference<
+                org.pangrova.protocol.execution.identity.WorkerExecutionIdentity>();
+        startWorker(id, ignored -> {
+            var identity = stagedOssWorker(id, previous);
+            observed.set(identity);
+            issuer.signedArguments(signing, artifacts, LocalRuntimeArtifacts.fixtureReleaseSourceCommit(),
+                    role -> switch (role) {
+                        case LANCE_OSS_SELECTED_PARTITION_READ -> org.pangrova.protocol.catalog
+                                .LanceOssSelectedReadQualification.cohort(source, binding, identity);
+                        case DATASET_PUBLIC_LANCE_OSS_TENSOR_READ -> org.pangrova.protocol.catalog
+                                .LanceOssTensorReadQualification.cohort(source, binding, identity);
+                        default -> throw new IllegalArgumentException("Unexpected OSS tensor test role");
+                    }, Map.of(TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ, selectedReport,
+                            TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_TENSOR_READ, tensorReport), inventory);
+        });
+        var actual = acceptedWorkers.get(id).request();
+        if (!actual.workerExecutionIdentity().equals(observed.get()) || !Arrays.equals(inventory,
+                CapabilityInventoryCodec.decode(actual.capabilityInventory()).toByteArray())) {
+            throw new IllegalStateException("Original OSS tensor Worker differs from its staged proof");
+        }
+        coordinatorReleaseArguments = args;
+        coordinatorQualification = null;
+        enrollOrdinaryWorkers();
+    }
+
     private org.pangrova.protocol.execution.identity.WorkerExecutionIdentity stagedOssWorker(
             String id, WorkerRegistrationRequest original) {
         var ledger = workspace.resolve("admission-" + id);
@@ -2112,6 +2160,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
     void verifyInstalledMediaClient(String manifest, String digest, String... arguments) throws Exception {
         String evidence = "Lance Python manifest=" + manifest + " media=" + digest + " python=[0-9.]+";
         runArrowAcceptance("managed_blob.py", "--managed-blob", evidence, arguments);
+    }
+
+    void verifyInstalledEmptyTensorClient(String manifest, String catalog, String snapshot) throws Exception {
+        runArrowAcceptance("fixed_tensor.py", "--fixed-tensor", "Fixed tensor manifest=" + manifest + " rows=0",
+                manifest, catalog, snapshot, "0");
     }
 
     void verifyInstalledFixedTensorClient(String manifest, String catalog, String snapshot) throws Exception {

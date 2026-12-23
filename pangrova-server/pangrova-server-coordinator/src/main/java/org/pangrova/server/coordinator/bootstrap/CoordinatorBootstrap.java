@@ -468,6 +468,12 @@ public final class CoordinatorBootstrap {
         if (blobRoles.ossFlight() != null) {
             result.configureOssBlobFlight(blobRoles.ossFlight());
         }
+        if (ossTensorRole != null) {
+            if (metadataDataSource == null || ha.haService() == null) {
+                throw new IllegalStateException("Public OSS tensor requires the durable Dataset query owner");
+            }
+            result.configureOssTensor(ossTensorRole);
+        }
         var originalRoles = new java.util.ArrayList<
                 org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime>();
         if (originalSdkWriteDeployment != null) {
@@ -1178,6 +1184,20 @@ public final class CoordinatorBootstrap {
         }
         ossBlobFlightRole = new org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole(
                 worker, acceptance, inventory);
+    }
+
+    private org.pangrova.protocol.catalog.LanceOssTensorReadQualification ossTensorRole;
+
+    synchronized void configureOssTensor(org.pangrova.protocol.catalog.LanceOssTensorReadQualification role) {
+        if (ossTensorRole != null || !lifecycle.canConfigureStartup()
+                || releasePolicies.selectedOssPartition().filter(role.selected()::equals).isEmpty()) {
+            throw new IllegalStateException("Public OSS tensor requires the same installed original selected proof");
+        }
+        requireSelectedOssDeployment(config);
+        if (config.transport().fileCustodyPeerRoster().isEmpty()) {
+            throw new IllegalStateException("Public OSS tensor requires the original custody peer roster");
+        }
+        ossTensorRole = java.util.Objects.requireNonNull(role);
     }
 
     private record BlobReadRoles(org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole flight,

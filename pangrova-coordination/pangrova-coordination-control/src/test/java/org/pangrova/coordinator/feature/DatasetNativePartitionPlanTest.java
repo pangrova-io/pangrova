@@ -179,6 +179,59 @@ class DatasetNativePartitionPlanTest {
     }
 
     @Test
+    void sealedEmptyTensorTaskHasNoProviderAuthorityAndRejectsReadGrant() {
+        String root = "oss://bucket/warehouse/table";
+        var oss = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.OSS, root,
+                "https://oss-cn-hangzhou.aliyuncs.com", "cn-hangzhou", Map.of(), Map.of());
+        var snapshot = new AcceptedSourceSnapshot(accepted.deployment(), accepted.tenant(), accepted.tableId(),
+                accepted.generation(), root, accepted.version(), MANIFEST, accepted.manifestSha256(),
+                accepted.schemaSha256(), accepted.manifestSize(), "V2", MEMBERSHIP, accepted.acceptedOriginRevision(),
+                oss.revisionScopeSha256());
+        var inventory = "e".repeat(64);
+        var worker = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
+                "worker", "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222", inventory);
+        var identity = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity("11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222");
+        var selected = new org.pangrova.protocol.catalog.LanceOssSelectedReadQualification(Set.of(
+                org.pangrova.protocol.catalog.LanceOssSelectedReadQualification.cohort(snapshot, catalog, identity)),
+                "a".repeat(64), inventory);
+        var role = new org.pangrova.protocol.catalog.LanceOssTensorReadQualification(Set.of(
+                org.pangrova.protocol.catalog.LanceOssTensorReadQualification.cohort(snapshot, catalog, identity)),
+                "b".repeat(64), inventory, selected);
+        role.requireDeclaredWorker(snapshot, catalog, worker);
+        var publication = SourceSnapshotCodec.encode(snapshot, catalog);
+        var data = new DatasetNativePartitionPlan.PreparedTensor(protectedPlan(), List.of(), 0, worker,
+                "original-owner", publication, SOURCE);
+        var query = querySession();
+        var key = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key(
+                new org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId(
+                        "tenant", "lake", "db", "training"), 1);
+        var now = Instant.now();
+        var lease = org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest.snapshot(
+                key, "d".repeat(64), "trainer", query.queryId(), List.of("key"),
+                "coordinator", "instance", 3, now.plusSeconds(15));
+        var grant = StageResourceGrant.newBuilder().setGrantId("grant").setCpuSlots(1)
+                .setNativeMemoryBytes(64L * 1024 * 1024).setShuffleBufferBytes(1024 * 1024)
+                .setObjectStoreReadBytes(0).setShuffleSendBytes(0).setShuffleReceiveBytes(0).build();
+        var task = DatasetReadPageTasks.ossTensor(query, data, role, grant, lease, List.of(), now).taskRequest();
+        assertThat(task.getTaskKind()).isEqualTo(TaskKind.TASK_KIND_READ);
+        assertThat(task.getExecutionOptions().getDirectResultOutput()).isTrue();
+        assertThat(task.getExecutionOptions().hasShuffle()).isFalse();
+        assertThat(task.getSplitsList()).isEmpty();
+        assertThat(task.getWorkerLocalStorageBindingsList()).isEmpty();
+        assertThat(task.hasLanceOssTensorSnapshot()).isFalse();
+        assertThat(task.getResourceGrant().getObjectStoreReadBytes()).isZero();
+        assertThat(task.getAttempt().getExecutionOwner().getFencingToken()).isEqualTo(3);
+        assertThat(task.getSubstraitPlan().toByteArray()).isEqualTo(protectedPlan());
+        assertThatThrownBy(() -> DatasetReadPageTasks.ossTensor(query, data, role,
+                grant.toBuilder().setObjectStoreReadBytes(1).build(), lease, List.of(), now))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("cannot receive an object-read grant");
+        assertThatThrownBy(() -> new DatasetNativePartitionPlan.PreparedTensor(protectedPlan(), List.of(), 1,
+                worker, "original-owner", publication, SOURCE)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract.requireTensorStage(task))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void finalPageProjectionHydratesTwoCarriersAndBudgetsOnlyOriginalSelectedRevisions() {
         var checkpoint = new DatasetPhysicalSplitPlan.Checkpoint("a".repeat(64), "b".repeat(64), 1);
         byte[] page = new PhysicalLocatorPagePlan(protectedPlan(), List.of("lake", "db", "records"))

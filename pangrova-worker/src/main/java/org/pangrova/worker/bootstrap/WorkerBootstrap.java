@@ -216,6 +216,18 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Independent public tensor qualification cannot replace the original selected owner. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedOriginalOssTensorRead(
+            org.pangrova.protocol.catalog.LanceOssTensorReadQualification role) {
+        lifecycle.beginConfiguration();
+        try {
+            refs.installOriginalOssTensorQualification(role);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Installs a separate verified history role, without admitting plain Paimon reads or extra storage. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedPaimonSnapshotHistory(

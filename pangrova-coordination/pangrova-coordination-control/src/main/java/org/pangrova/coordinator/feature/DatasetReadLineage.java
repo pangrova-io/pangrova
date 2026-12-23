@@ -23,6 +23,23 @@ final class DatasetReadLineage {
         bind(state, split.getSourceId(), new SourceSnapshot(split.getConnectorId(), split.getSourceSnapshot()));
     }
 
+    static void bindTensor(QueryStateMachine state, TaskRequest exactRequest) {
+        org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract.requireTensorStage(exactRequest);
+        var split = exactRequest.getSplits(0);
+        bind(state, split.getSourceId(), new SourceSnapshot(split.getConnectorId(), split.getSourceSnapshot()));
+    }
+
+    static void bindEmptyTensor(QueryStateMachine state, TaskRequest exactRequest,
+            DatasetNativePartitionPlan.PreparedTensor data) {
+        if (!data.splits().isEmpty() || exactRequest.getSplitsCount() != 0
+                || data.objectBytes() != 0 || exactRequest.getResourceGrant().getObjectStoreReadBytes() != 0
+                || exactRequest.hasLanceOssTensorSnapshot()) {
+            throw new IllegalArgumentException("Empty tensor lineage requires the sealed zero-roster");
+        }
+        bind(state, data.sourceId(), new SourceSnapshot(data.publication().getCatalog().getConnectorProvider(),
+                Long.toString(data.publication().getVersion())));
+    }
+
     /** History reads one verified immutable stage. The split's base version is only its read anchor. */
     static void bindRetainedHistory(QueryStateMachine state, TaskRequest exactRequest,
             DatasetRealtimeHistoryManifest.Stage stage) {

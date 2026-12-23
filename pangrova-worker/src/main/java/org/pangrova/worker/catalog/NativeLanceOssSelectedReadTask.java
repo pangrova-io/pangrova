@@ -20,6 +20,7 @@ public final class NativeLanceOssSelectedReadTask {
     private final LanceOssSelectedReadQualification qualification;
     private final CapabilityInventory inventory;
     private final String workerId;
+    private final java.util.Optional<org.pangrova.protocol.catalog.LanceOssTensorReadQualification> tensor;
     private final java.util.Optional<org.pangrova.protocol.catalog.LanceOssStableMutationQualification> mutation;
 
     /** Uses the original catalog access and the currently installed independent OSS read proof. */
@@ -32,14 +33,37 @@ public final class NativeLanceOssSelectedReadTask {
     public NativeLanceOssSelectedReadTask(CurrentOwner owner, LanceOssSelectedReadQualification qualification,
             CapabilityInventory inventory, String workerId,
             java.util.Optional<org.pangrova.protocol.catalog.LanceOssStableMutationQualification> mutation) {
+        this(owner, qualification, inventory, workerId, mutation, java.util.Optional.empty());
+    }
+
+    /**
+     * Uses the installed exact source-reader qualification and independently enrolled optional roles.
+     *
+     * @param owner current Worker execution owner
+     * @param qualification installed original selected source-reader role
+     * @param inventory Worker capabilities
+     * @param workerId declared Worker identity
+     * @param mutation optional independent mutation role
+     * @param tensor optional independent public tensor read role
+     */
+    public NativeLanceOssSelectedReadTask(CurrentOwner owner, LanceOssSelectedReadQualification qualification,
+            CapabilityInventory inventory, String workerId,
+            java.util.Optional<org.pangrova.protocol.catalog.LanceOssStableMutationQualification> mutation,
+            java.util.Optional<org.pangrova.protocol.catalog.LanceOssTensorReadQualification> tensor) {
+        this.tensor = Objects.requireNonNull(tensor);
+        tensor.ifPresent(role -> {
+            if (!role.selected().equals(qualification)) {
+                throw new IllegalArgumentException("OSS tensor source differs from installed selected role");
+            }
+        });
         this.workerId = Objects.requireNonNull(workerId);
         this.mutation = Objects.requireNonNull(mutation);
         this.owner = Objects.requireNonNull(owner);
         this.qualification = Objects.requireNonNull(qualification);
-        this.inventory = Objects.requireNonNull(inventory);
-        qualification.requireInventory(inventory);
+        this.inventory = Objects.requireNonNull(inventory).toBuilder().build();
+        qualification.requireInventory(this.inventory);
         var installed = NativeCapabilityLoader.loadInventory().inventory();
-        if (!installed.toBuilder().clearModels().build().equals(inventory.toBuilder().clearModels().build())) {
+        if (!installed.toBuilder().clearModels().build().equals(this.inventory.toBuilder().clearModels().build())) {
             throw new IllegalStateException("Original Lance OSS Dataset read requires its installed Native inventory");
         }
     }
@@ -53,8 +77,23 @@ public final class NativeLanceOssSelectedReadTask {
         }
         var split = original.getSplits(0);
         boolean stable = LanceOssSelectedPartitionContract.isStableTarget(split);
-        var selected = stable ? LanceOssSelectedPartitionContract.requireStableTarget(original)
+        boolean typed = original.hasLanceOssTensorSnapshot();
+        var selected = typed ? LanceOssSelectedPartitionContract.requireTensorStage(original)
+                : stable ? LanceOssSelectedPartitionContract.requireStableTarget(original)
                 : LanceOssSelectedPartitionContract.requirePage(original).source();
+        if (typed) {
+            var role = tensor.orElseThrow(() ->
+                    new SecurityException("Original OSS tensor READ has no independent release"));
+            var identity = owner.workerExecutionIdentity();
+            var witness = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
+                    workerId, identity.admissionDomainId(), identity.incarnationId(),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(inventory.toByteArray()));
+            role.requireDeclaredWorker(selected, split.getCatalog(), witness);
+            if (!ByteString.copyFrom(java.util.HexFormat.of().parseHex(role.acceptanceSha256()))
+                    .equals(original.getLanceOssTensorSnapshot().getTensorAcceptanceSha256())) {
+                throw new SecurityException("OSS tensor READ differs from installed evidence");
+            }
+        }
         if (catalogs == null || !qualification.supports(selected, split.getCatalog(),
                 owner.workerExecutionIdentity(), inventory)
                 || stable && mutation.filter(role -> role.supportsTarget(selected, split.getCatalog(),
@@ -66,7 +105,15 @@ public final class NativeLanceOssSelectedReadTask {
         try (var lease = catalogs.leaseQualifiedOssSelectedTask(accepted, original.getSecurity(), digest)) {
             lease.requireDatasetLocation(selected.datasetUri());
             requireOwner(original);
-            return original.toBuilder().addWorkerLocalStorageBindings(lease.storageBinding()).build();
+            var storage = lease.storageBinding();
+            if (typed) {
+                // A network request cannot populate local storage. Only the verified Worker writes this marker.
+                storage = storage.toBuilder().setQualifiedLanceOssSelectedRead(
+                        storage.getQualifiedLanceOssSelectedRead().toBuilder()
+                                .setTensorAcceptanceSha256(
+                                        original.getLanceOssTensorSnapshot().getTensorAcceptanceSha256())).build();
+            }
+            return original.toBuilder().addWorkerLocalStorageBindings(storage).build();
         }
     }
 

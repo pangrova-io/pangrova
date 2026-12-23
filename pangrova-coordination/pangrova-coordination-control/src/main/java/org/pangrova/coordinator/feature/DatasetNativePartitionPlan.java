@@ -107,7 +107,7 @@ final class DatasetNativePartitionPlan {
                             }
                         }, decoder));
                 return new Stored(read, context, route, manifest, descriptor,
-                        Optional.ofNullable(held).map(value -> value.source().worker()));
+                        Optional.ofNullable(held).map(value -> value.source().worker()), publication);
             }
         });
     }
@@ -190,10 +190,12 @@ final class DatasetNativePartitionPlan {
         private final DatasetStoredManifest<DataSplit> manifest;
         private final CatalogDescriptor catalog;
         private final Optional<RetainedReadWorker> worker;
+        private final AcceptedSourceSnapshotRef publication;
 
         private Stored(TrainingDatasetStatementService.SnapshotRead read, DatasetPhysicalSplitPlan.Context context,
                 ObjectLocation route, DatasetStoredManifest<DataSplit> manifest, CatalogDescriptor catalog,
-                Optional<RetainedReadWorker> worker) {
+                Optional<RetainedReadWorker> worker, AcceptedSourceSnapshotRef publication) {
+            this.publication = publication;
             this.worker = worker;
             this.read = read;
             this.context = context;
@@ -222,6 +224,91 @@ final class DatasetNativePartitionPlan {
         }
 
         Optional<RetainedReadWorker> worker() { return worker; }
+
+        boolean empty() { return owned(read, () -> manifest.count() == 0); }
+
+        /** Complete bounded snapshot, not a physical locator range or partial result. */
+        PreparedTensor prepareTensor(Instant expiresAt, long readBudget,
+                org.pangrova.protocol.catalog.LanceOssTensorReadQualification role,
+                Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authorities) {
+            return owned(read, () -> {
+                int count = manifest.count();
+                if (count < 0 || count > 128 || readBudget < 0 || (count > 0 && readBudget == 0)) {
+                    throw new IllegalArgumentException(
+                            "OSS tensor snapshot exceeds its 128 original-partition read bound");
+                }
+                var target = worker.orElseThrow();
+                var hold = read.members().get(0).hold();
+                var source = read.relation().sources().get(0);
+                var connectorSession = SessionContextConverter.toConnectorSession(
+                        read.session(), source.catalogName(), source.schemaName());
+                var key = new SourceTableKey(read.session().tenantId(),
+                        new org.pangrova.connector.api.metadata.table.SchemaTableName(
+                                source.schemaName(), source.tableName()));
+                var owner = SnapshotPinOwner.fromId(hold.owner()).requireTrainingDataset();
+                var plan = read.relation().planBytes();
+                var binding = CatalogExecutionBindingFactory.from(catalog);
+                var acceptedSource = SourceSnapshotCodec.decode(publication, binding);
+                role.requireDeclaredWorker(acceptedSource, binding, target);
+                var sourceId = source.catalogName() + "." + source.schemaName() + "." + source.tableName();
+                var standard = ReadPlanningLimits.standard();
+                var limits = new ReadPlanningLimits(Math.min(expiresAt.toEpochMilli(), standard.deadlineEpochMs()),
+                        standard.metadataBytes());
+                if (plan.length > limits.metadataBytes()) {
+                    throw new IllegalArgumentException("OSS tensor plan exceeds its metadata grant");
+                }
+                limits.requireCurrent();
+                // The sealed manifest header is the original accepted empty roster, not an
+                // inference from a missing split response. Never reopen a planner for this result.
+                if (count == 0) {
+                    if (manifest.begin().isPresent() || !manifest.metadataPage(Optional.empty(), 1)
+                            .memberIds().isEmpty()) {
+                        throw new IllegalStateException("Empty original partition roster is inconsistent");
+                    }
+                    return new PreparedTensor(plan, List.of(), 0, target, hold.owner(), publication, sourceId);
+                }
+                var receipts = authorities.apply(catalog).orElseThrow();
+                var splits = new java.util.ArrayList<DataSplit>(count);
+                Optional<DatasetPhysicalSplitPlan.MetadataCursor> after = Optional.empty();
+                long bytes = 0;
+                long encodedBytes = plan.length;
+                do {
+                    var page = manifest.metadataPage(after, count);
+                    for (var memberId : page.memberIds()) {
+                        var cursor = new DatasetPhysicalSplitPlan.Checkpoint(manifest.sha256(), memberId, -1);
+                        if (splits.size() >= count) {
+                            throw new IllegalStateException("Original partition roster overflow");
+                        }
+                        var split = manifest.requireCheckpoint(cursor).descriptor();
+                        var accepted = SourceSnapshotCodec.decode(
+                                split.getFileDetail().getScanPartition().getAcceptedSnapshot(), split.getCatalog());
+                        role.requireDeclaredWorker(accepted, split.getCatalog(), target);
+                        validateOwner(read);
+                        long remainingMetadata = Math.subtractExact(limits.metadataBytes(), encodedBytes);
+                        if (remainingMetadata <= 0) {
+                            throw new IllegalArgumentException("Complete OSS tensor exceeds its metadata grant");
+                        }
+                        var planned = hydrate(cursor, plan, split, route, connectorSession,
+                                (session, original, projection, budget) -> {
+                                    limits.requireCurrent();
+                                    return receipts.planHeldOssReadSplit(session, key, owner, original, projection,
+                                            new ReadPlanningLimits(limits.deadlineEpochMs(),
+                                                    Math.min(remainingMetadata, budget.metadataBytes())), target);
+                                }, expiresAt);
+                        bytes = Math.addExact(bytes, planned.exactObjectBytes());
+                        encodedBytes = Math.addExact(encodedBytes, planned.split().getSerializedSize());
+                        if (bytes > readBudget || encodedBytes > limits.metadataBytes()) {
+                            throw new IllegalArgumentException("Complete OSS tensor exceeds its original read grant");
+                        }
+                        splits.add(planned.split());
+                    }
+                    after = page.next();
+                } while (after.isPresent());
+                if (splits.size() != count) throw new IllegalStateException("Original partition roster incomplete");
+                return new PreparedTensor(
+                        plan, List.copyOf(splits), bytes, target, hold.owner(), publication, sourceId);
+            });
+        }
 
         PreparedPage preparePage(DatasetPhysicalSplitPlan.Checkpoint checkpoint, int maxRows,
                 List<String> columns, Instant expiresAt,
@@ -256,6 +343,19 @@ final class DatasetNativePartitionPlan {
     }
 
     /** Private page candidate; independently admitted execution, not a consumer checkpoint advancement. */
+    record PreparedTensor(byte[] planBytes, List<DataSplit> splits, long objectBytes,
+            RetainedReadWorker worker, String pinOwner, AcceptedSourceSnapshotRef publication, String sourceId) {
+        PreparedTensor {
+            planBytes = planBytes.clone();
+            splits = List.copyOf(splits);
+            if (splits.isEmpty() != (objectBytes == 0) || !publication.hasCatalog()
+                    || sourceId.isBlank()) {
+                throw new IllegalArgumentException("Invalid exact OSS tensor result roster");
+            }
+        }
+        @Override public byte[] planBytes() { return planBytes.clone(); }
+    }
+
     record PreparedPage(DatasetPhysicalSplitPlan.Checkpoint from, byte[] planBytes, DataSplit split,
             long exactObjectBytes, int exactObjectCount) {
         PreparedPage { planBytes = planBytes.clone(); }

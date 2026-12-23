@@ -227,6 +227,7 @@ struct SplitConfig {
   bool selected_official_index_qualified = false;
   bool selected_realtime_history_qualified = false;
   bool selected_oss_qualified = false;
+  bool selected_oss_tensor_qualified = false;
   // Derived from the exact locally qualified selected split; not client authorization.
   std::string official_read_intent;
   std::shared_ptr<const std::vector<protocol::v2::IndexEvalHintDetail>> index_hints;

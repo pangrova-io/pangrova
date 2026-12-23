@@ -244,6 +244,26 @@ public final class WorkerComponentRefs {
         originalOssSelectedQualification = java.util.Optional.of(qualification);
     }
 
+    private java.util.Optional<org.pangrova.protocol.catalog.LanceOssTensorReadQualification>
+            originalOssTensorQualification = java.util.Optional.empty();
+
+    public java.util.Optional<org.pangrova.protocol.catalog.LanceOssTensorReadQualification>
+            originalOssTensorQualification() { return originalOssTensorQualification; }
+
+    /**
+     * Installs the separate public tensor role over the already verified exact source-reader role.
+     *
+     * @param role independently qualified tensor read role
+     */
+    public void installOriginalOssTensorQualification(
+            org.pangrova.protocol.catalog.LanceOssTensorReadQualification role) {
+        if (originalOssTensorQualification.isPresent()
+                || originalOssSelectedQualification.filter(role.selected()::equals).isEmpty()) {
+            throw new IllegalStateException("OSS tensor requires its exact installed selected role");
+        }
+        originalOssTensorQualification = java.util.Optional.of(role);
+    }
+
     private java.util.Optional<WorkerFrozenStageReadDeployment> frozenStageRead = java.util.Optional.empty();
 
     public java.util.Optional<WorkerFrozenStageReadDeployment> frozenStageRead() {

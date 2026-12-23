@@ -198,6 +198,9 @@ public final class CanonicalTaskRequests {
             OriginalArrowInputTaskPlan.require(request);
         }
         validateHistorySourceManifest(request);
+        if (request.hasLanceOssTensorSnapshot()) {
+            LanceOssSelectedPartitionContract.requireTensorStage(request);
+        }
         validateCopySourceStagingCommand(request);
         requireSecurityContext(request.getSecurity());
         if (request.getSplitsList().stream().anyMatch(ExternalLanceReadQualification::isCandidate)) {

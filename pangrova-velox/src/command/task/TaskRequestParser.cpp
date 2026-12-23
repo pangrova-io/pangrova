@@ -1734,8 +1734,24 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
              })))) {
         throw std::runtime_error("Original OSS mutation requires one protected scan of the same parent");
       }
+      const bool tensor = request.has_lance_oss_tensor_snapshot();
+      if (tensor) {
+        const auto& admission = request.lance_oss_tensor_snapshot();
+        const auto& options = request.execution_options();
+        if (stableTarget || request.splits_size() == 0 || request.splits_size() > 128 ||
+            admission.dataset_manifest_sha256().size() != 32 || admission.tensor_acceptance_sha256().size() != 32 ||
+            admission.selected_split_roster_sha256().size() != 32 || admission.dataset_pin_owner().empty() ||
+            admission.read_lease_id().empty() || admission.read_lease_id() != request.attempt().query_or_job_id() ||
+            admission.source_id() != split.source_id() ||
+            !options.direct_result_output() || options.has_shuffle() || request.exchange_inputs_size() != 0 ||
+            request.build_key_ordinals_size() != 0 || request.initial_runtime_filters_size() != 0 ||
+            !request.source_manifest_sha256().empty()) {
+          throw std::runtime_error("Original OSS tensor lacks its exact read-only stage scope");
+        }
+
+      }
       if (originalAdmissionDigest.size() != 32 || request.task_kind() != proto::TASK_KIND_READ
-          || (!stableTarget && request.splits_size() != 1) || request.operator_bindings_size() != 0
+          || (!stableTarget && !tensor && request.splits_size() != 1) || request.operator_bindings_size() != 0
           || request.has_worker_local_copy_input() || request.has_cdc_ingest() || request.has_compaction_stage()
           || request.execution_options().has_write() || request.resource_grant().object_store_read_bytes() == 0
           || request.resource_grant().object_store_write_bytes() != 0
@@ -1752,9 +1768,12 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
       const auto& local = pangrova::resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
           split.catalog(), request.security().tenant_id(), accepted.dataset_uri());
       const auto& marker = local.qualified_lance_oss_selected_read();
-      if (marker.scope_sha256() != accepted.exact_revision_scope_sha256()) {
+      if (marker.scope_sha256() != accepted.exact_revision_scope_sha256() ||
+          (tensor ? marker.tensor_acceptance_sha256() != request.lance_oss_tensor_snapshot().tensor_acceptance_sha256()
+                  : !marker.tensor_acceptance_sha256().empty())) {
         throw std::runtime_error("Original OSS Dataset scope differs from the admitted source");
       }
+      config.selected_oss_tensor_qualified = tensor;
       (void)pangrova::resource::requireQualifiedOssSelectedReadRoute(receipts.manifest().revision(),
           accepted.dataset_uri() + "/" + receipts.manifest().relative_path(), accepted.catalog(),
           accepted.dataset_uri(), local, request.security().tenant_id(), originalAdmissionDigest, false);
@@ -3010,8 +3029,84 @@ void bindRetainedFile(const proto::TaskRequest& request, executor::TaskExecutorC
   config.write_config.lance_output->retained_file_path = local.local_file_path();
 }
 
+// The entire direct tensor task is an original selected cohort, not a per-split
+// flag. Validate before dispatch loops: a zero or ordinary first split cannot
+// skip this proof, and an unused Worker-local tensor marker cannot confer access.
+void requireOriginalOssTensorTask(const proto::TaskRequest& request, std::string_view admissionDigest) {
+  size_t tensorMarkers = 0;
+  for (const auto& local : request.worker_local_storage_bindings()) {
+    if (!local.qualified_lance_oss_selected_read().tensor_acceptance_sha256().empty()) ++tensorMarkers;
+  }
+  if (!request.has_lance_oss_tensor_snapshot()) {
+    if (tensorMarkers != 0) throw std::runtime_error("Unused original OSS tensor storage marker");
+    return;
+  }
+  const auto& admission = request.lance_oss_tensor_snapshot();
+  const auto& options = request.execution_options();
+  if (admissionDigest.size() != 32 || request.splits_size() == 0 || request.splits_size() > 128 ||
+      request.task_kind() != proto::TASK_KIND_READ || !options.direct_result_output() || options.has_shuffle() ||
+      options.has_write() || request.worker_local_storage_bindings_size() != 1 || tensorMarkers != 1 ||
+      request.has_worker_local_copy_input() || request.has_cdc_ingest() || request.has_compaction_stage() ||
+      request.operator_bindings_size() != 0 || request.exchange_inputs_size() != 0 ||
+      request.build_key_ordinals_size() != 0 || request.initial_runtime_filters_size() != 0 ||
+      !request.source_manifest_sha256().empty() || request.resource_grant().native_memory_bytes() == 0 ||
+      request.resource_grant().object_store_read_bytes() == 0 || request.resource_grant().object_store_write_bytes() != 0 ||
+      !admission.GetReflection()->GetUnknownFields(admission).empty() ||
+      admission.dataset_manifest_sha256().size() != 32 || admission.tensor_acceptance_sha256().size() != 32 ||
+      admission.selected_split_roster_sha256().size() != 32 || admission.dataset_pin_owner().empty() ||
+      admission.source_id().empty() || admission.read_lease_id().empty() ||
+      admission.read_lease_id() != request.attempt().query_or_job_id()) {
+    throw std::runtime_error("Original OSS tensor lacks its exact read-only task roster");
+  }
+  const auto& local = request.worker_local_storage_bindings(0).qualified_lance_oss_selected_read();
+  if (local.tensor_acceptance_sha256() != admission.tensor_acceptance_sha256() ||
+      local.task_sha256() != admissionDigest) {
+    throw std::runtime_error("Original OSS tensor storage marker differs from the admitted task");
+  }
+  const auto& first = request.splits(0);
+  const auto& accepted = first.file_detail().scan_partition().accepted_snapshot();
+  std::unordered_set<uint64_t> partitions;
+  std::vector<std::string> ids;
+  ids.reserve(request.splits_size());
+  uint64_t remaining = request.resource_grant().object_store_read_bytes();
+  const auto consume = [&](const auto& revision) {
+    if (!revision.has_size_bytes() || revision.provider() != proto::ExactObjectRevisionRef::PROVIDER_OSS ||
+        revision.size_bytes() > remaining) {
+      throw std::runtime_error("Original OSS tensor read exceeds its aggregate object grant");
+    }
+    remaining -= revision.size_bytes();
+  };
+  for (const auto& member : request.splits()) {
+    const auto& detail = member.file_detail();
+    const auto& page = detail.scan_partition();
+    const auto& exact = page.exact_read_receipts();
+    if (detail.file_format() != proto::FILE_FORMAT_LANCE || !detail.has_scan_partition() ||
+        !page.has_accepted_snapshot() || !page.accepted_snapshot().dataset_uri().starts_with("oss://") ||
+        !page.has_exact_read_receipts() || !exact.has_manifest() ||
+        page.accepted_snapshot().SerializeAsString() != accepted.SerializeAsString() ||
+        member.catalog().SerializeAsString() != first.catalog().SerializeAsString() ||
+        member.source_id() != admission.source_id() || !partitions.insert(page.partition_id()).second ||
+        std::find(exact.physical_projection().begin(), exact.physical_projection().end(),
+            "$pangrova$stable_row_id") != exact.physical_projection().end()) {
+      throw std::runtime_error("Original OSS tensor stage contains another source or repeated partition");
+    }
+    ids.push_back(member.split_id());
+    consume(exact.manifest().revision());
+    for (const auto& object : exact.objects()) consume(object.revision());
+  }
+  // Exact Java roster parity: SHA-256 of UTF-8 length-framed sorted stable IDs.
+  std::sort(ids.begin(), ids.end());
+  std::string framed;
+  appendLengthPrefixed(framed, "lance-oss-tensor-snapshot-roster-v1");
+  for (const auto& id : ids) appendLengthPrefixed(framed, id);
+  if (!constantTimeEqual(sha256(framed.data(), framed.size()), admission.selected_split_roster_sha256())) {
+    throw std::runtime_error("Original OSS tensor split roster digest differs from its admitted task");
+  }
+}
+
 executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
     std::string_view originalAdmissionDigest = {}) {
+  requireOriginalOssTensorTask(request, originalAdmissionDigest);
   validateWorkerCopyInput(request);
   const auto& lanceWrite = request.execution_options().write().output_binding().lance();
   if (request.has_worker_local_retained_file() != lanceWrite.original_input_allocation().has_retained_file() ||

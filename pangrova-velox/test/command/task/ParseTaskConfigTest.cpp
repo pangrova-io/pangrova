@@ -252,6 +252,53 @@ TEST(ParseTaskConfigTest, DirectResultRequiresPositiveExactSerializedBufferGrant
   EXPECT_FALSE(parseTaskConfig(serializeRaw(request)).is_result_task);
 }
 
+TEST(ParseTaskConfigTest, OssTensorWholeTaskPreflightRejectsOrphanMarkerAndMixedRoster) {
+  auto request = validRequest();
+  request.mutable_execution_options()->set_direct_result_output(true);
+  request.mutable_resource_grant()->set_shuffle_buffer_bytes(1024);
+  const auto empty = taskConfigFromRequest(request);
+  EXPECT_TRUE(empty.is_result_task);
+  EXPECT_TRUE(empty.splits.empty());
+  auto* admission = request.mutable_lance_oss_tensor_snapshot();
+  admission->set_dataset_manifest_sha256(std::string(32, 'm'));
+  admission->set_tensor_acceptance_sha256(std::string(32, 'a'));
+  admission->set_selected_split_roster_sha256(std::string(32, 'r'));
+  admission->set_read_lease_id(request.attempt().query_or_job_id());
+  admission->set_dataset_pin_owner("original-owner");
+  admission->set_source_id("lake.db.table");
+  request.mutable_resource_grant()->set_object_store_read_bytes(9);
+  const std::string digest(32, 'd');
+  auto* local = request.add_worker_local_storage_bindings()->mutable_qualified_lance_oss_selected_read();
+  local->set_tensor_acceptance_sha256(admission->tensor_acceptance_sha256());
+  local->set_task_sha256(digest);
+  EXPECT_THROW(taskConfigFromRequest(request, digest), std::runtime_error); // no fake selected split
+  auto* split = request.add_splits();
+  split->set_split_id("ordinary");
+  split->set_source_id(admission->source_id());
+  EXPECT_THROW(taskConfigFromRequest(request, digest), std::runtime_error); // ordinary first split
+  split->set_split_id("selected");
+  auto* detail = split->mutable_file_detail();
+  detail->set_file_format(proto::FILE_FORMAT_LANCE);
+  auto* partition = detail->mutable_scan_partition();
+  partition->set_partition_id(7);
+  partition->mutable_accepted_snapshot()->set_dataset_uri("oss://bucket/table");
+  auto* revision = partition->mutable_exact_read_receipts()->mutable_manifest()->mutable_revision();
+  revision->set_provider(proto::ExactObjectRevisionRef::PROVIDER_OSS);
+  revision->set_size_bytes(9);
+  // Even the same selected source and valid summed bytes cannot borrow another roster digest.
+  try {
+    (void)taskConfigFromRequest(request, digest);
+    FAIL() << "Stale original roster digest was accepted";
+  } catch (const std::runtime_error& failure) {
+    EXPECT_NE(std::string(failure.what()).find("split roster digest"), std::string::npos);
+  }
+  revision->set_size_bytes(10);
+  EXPECT_THROW(taskConfigFromRequest(request, digest), std::runtime_error); // aggregate cap
+  request.clear_lance_oss_tensor_snapshot();
+  request.clear_splits();
+  EXPECT_THROW(taskConfigFromRequest(request, digest), std::runtime_error); // unused marker
+}
+
 TEST(ParseTaskConfigTest, AcceptsOnlyBoundedSortedBuildKeyOrdinalsForLeafShuffle) {
   auto request = validRequest();
   request.mutable_resource_grant()->set_shuffle_buffer_bytes(16ULL * 1024 * 1024);

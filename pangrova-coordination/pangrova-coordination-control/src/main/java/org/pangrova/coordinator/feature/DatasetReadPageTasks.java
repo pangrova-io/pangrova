@@ -116,6 +116,50 @@ final class DatasetReadPageTasks {
                         .setOwnerIncarnation(lease.ownerIncarnation()).setFencingToken(lease.ownerFence()))).build());
     }
 
+    static SubmitTaskRequest ossTensor(QuerySession session, DatasetNativePartitionPlan.PreparedTensor data,
+            org.pangrova.protocol.catalog.LanceOssTensorReadQualification role, StageResourceGrant grant,
+            ReadRequest lease, List<ResultColumnLogicalType> originalTypes, Instant now) {
+        if (!fitsPage(grant, data.objectBytes()) || grant.getObjectStoreWriteBytes() != 0
+                || lease.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || !lease.readId().equals(session.queryId()) || !lease.key().id().tenantId().equals(session.tenantId())
+                || !lease.principal().equals(session.userIdentity().principal())) {
+            throw new IllegalArgumentException("OSS tensor snapshot differs from its original admitted read");
+        }
+        var request = TaskRequestFactory.buildLeafTaskRequest(new TaskRequestFactory.LeafTask(
+                new StageExecutionContext.Live(session), new TaskRequestFactory.FrozenStagePlan(data.planBytes()),
+                new TaskStage(0, TaskPurpose.OUTPUT), 0, grant, List.of(), null, data.splits(),
+                new StageTaskDeadline(lease.expiresAt().toEpochMilli(), now), TaskAttemptDescriptor.of(1, 0),
+                List.of(), null, originalTypes));
+        var canonical = request.taskRequest();
+        // An independently proved zero-roster has no provider storage binding, no typed
+        // provider marker, and no fake split. The canonical READ executes the original
+        // named plan and produces its real typed empty Flight stream.
+        if (data.splits().isEmpty()) {
+            if (grant.getObjectStoreReadBytes() != 0) {
+                throw new IllegalArgumentException("Empty OSS tensor cannot receive an object-read grant");
+            }
+            return request.withBoundTask(canonical.toBuilder().setAttempt(canonical.getAttempt().toBuilder()
+                    .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(lease.ownerId())
+                            .setOwnerIncarnation(lease.ownerIncarnation()).setFencingToken(lease.ownerFence())))
+                    .build());
+        }
+        var admission = org.pangrova.protocol.v2.LanceOssTensorSnapshotAdmission.newBuilder()
+                .setDatasetManifestSha256(com.google.protobuf.ByteString.copyFrom(
+                        java.util.HexFormat.of().parseHex(lease.manifestSha256())))
+                .setDatasetPinOwner(data.pinOwner()).setReadLeaseId(lease.readId())
+                .setTensorAcceptanceSha256(com.google.protobuf.ByteString.copyFrom(
+                        java.util.HexFormat.of().parseHex(role.acceptanceSha256())))
+                .setSourceId(data.splits().get(0).getSourceId())
+                .setSelectedSplitRosterSha256(LanceOssSelectedPartitionContract.roster(data.splits()));
+        var bound = canonical.toBuilder().setLanceOssTensorSnapshot(admission)
+                .setAttempt(canonical.getAttempt().toBuilder()
+                        .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(lease.ownerId())
+                                .setOwnerIncarnation(lease.ownerIncarnation()).setFencingToken(lease.ownerFence())))
+                .build();
+        LanceOssSelectedPartitionContract.requireTensorStage(bound);
+        return request.withBoundTask(bound);
+    }
+
     private static SubmitTaskRequest physicalPageTask(QuerySession session, byte[] page, DataSplit split,
             long objectBytes, StageResourceGrant grant, ReadRequest lease,
             List<ResultColumnLogicalType> originalTypes, Instant now) {
