@@ -10,6 +10,7 @@ import org.pangrova.coordinator.testinfra.StatusOnlyQueryManagerFixture;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
 import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal;
+import org.pangrova.security.authentication.AuthenticationManager;
 
 import java.net.BindException;
 import java.net.InetSocketAddress;
@@ -19,6 +20,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.channels.ServerSocketChannel;
 import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -77,6 +80,36 @@ class CoordinatorHttpStartupCleanupTest {
     }
 
     @Test
+    void datasetRouteRegistrationRunsOnlyBehindAuthentication() throws Exception {
+        var tasks = new CoordinatorTaskTracker();
+        var workers = new WorkerManager(20_000, 60_000, new InMemoryWorkerRegistry());
+        var queries = StatusOnlyQueryManagerFixture.create(workers, tasks);
+        var receiver = new TaskStatusReceiver(TaskStatusReceiverContext.withoutSpeculation(
+                queries, tasks, workers, new InMemoryWriteCommitJournal()));
+        var registrations = new AtomicInteger();
+        CoordinatorHttpServerContext.TrainingDatasetRoutes routes =
+                (install, owner, peers) -> registrations.incrementAndGet();
+        assertThatThrownBy(() -> new CoordinatorHttpServer(0, datasetContext(receiver, null, routes)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Training Dataset endpoints require user authentication");
+        assertThat(registrations).hasValue(0);
+        try (var authentication = new AuthenticationManager(List.of())) {
+            var server = new CoordinatorHttpServer(0, datasetContext(receiver, authentication, routes));
+            try {
+                assertThat(registrations).hasValue(1);
+            } finally {
+                server.stop();
+            }
+        }
+    }
+
+    private static CoordinatorHttpServerContext datasetContext(TaskStatusReceiver receiver,
+            AuthenticationManager authentication, CoordinatorHttpServerContext.TrainingDatasetRoutes routes) {
+        return new CoordinatorHttpServerContext(receiver, null, null, authentication, null, null, null, null,
+                null, null, null, null, null, null, null, routes, null, null, null, null, null, null, null);
+    }
+
+    @Test
     void occupiedPortFailureStopsAcquiredServerAndThreads() throws Exception {
         var tasks = new CoordinatorTaskTracker();
         var workers = new WorkerManager(20_000, 60_000, new InMemoryWorkerRegistry());
@@ -87,7 +120,8 @@ class CoordinatorHttpStartupCleanupTest {
             existing.bind(new InetSocketAddress("127.0.0.1", 0));
             var address = (InetSocketAddress) existing.getLocalAddress();
             var owner = new CoordinatorHttpServer(address, new CoordinatorHttpServerContext(
-                    receiver, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null));
+                    receiver, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, null, null));
             var field = CoordinatorHttpServer.class.getDeclaredField("server");
             field.setAccessible(true);
             var jetty = (Server) field.get(owner);

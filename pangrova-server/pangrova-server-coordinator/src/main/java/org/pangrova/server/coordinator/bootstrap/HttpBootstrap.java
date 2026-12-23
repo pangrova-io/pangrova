@@ -100,7 +100,8 @@ final class HttpBootstrap {
                     config.internalAuthSecret(),
                     coordinatorBootstrap::currentCoordinatorEpoch,
                     coordinatorBootstrap.copySourceReadResource(),
-                    coordinatorBootstrap.fileSpaceFilesResource(), metricsProvider, trainingDatasetsResource,
+                    coordinatorBootstrap.fileSpaceFilesResource(), metricsProvider,
+                    CoordinatorHttpServerContext.datasetRoutes(trainingDatasetsResource),
                     stageImportsResource, stageImportSourceResource, sqlSessionResource,
                     tenantResolver, accessControl, lineageResource, lanceSnapshotResource);
             String peerKey = config.securityConfig() == null ? null : config.securityConfig().queryPeerKey();
