@@ -148,6 +148,24 @@ def _calibration(path, fields):
     return rows
 
 
+def project_positive_depth(points_camera, projection):
+    """Project finite positive-depth camera points using a finite 3x4 matrix."""
+    import numpy as np
+
+    points_camera = np.asarray(points_camera, dtype=np.float64)
+    projection = np.asarray(projection, dtype=np.float64)
+    if (points_camera.ndim != 2 or points_camera.shape[1] != 3
+            or projection.shape != (3, 4) or not np.isfinite(points_camera).all()
+            or not np.isfinite(projection).all()):
+        raise ValueError("Invalid camera points or projection matrix")
+    positive = points_camera[:, 2] > 0
+    visible = points_camera[positive]
+    projected = (projection @ np.column_stack((visible, np.ones(len(visible)))).T).T
+    if not np.isfinite(projected).all() or np.any(projected[:, 2] <= 0):
+        raise ValueError("Positive camera depth has invalid homogeneous projection")
+    return projected[:, :2] / projected[:, 2:3], positive
+
+
 def verify_kitti(directory):
     import numpy as np
     from PIL import Image
@@ -168,10 +186,9 @@ def verify_kitti(directory):
             raise ValueError("Incomplete KITTI XYZI records")
         cloud = points.reshape(-1, 4)[:, :3]
         camera = (rect @ ((transform @ cloud.T).T + np.asarray(velo["T"])).T).T
-        visible = camera[camera[:, 2] > 0]
-        rejected += len(camera) - len(visible)
-        projected = projection @ np.column_stack((visible, np.ones(len(visible)))).T
-        coordinates = (projected[:2] / projected[2:]).T.tolist()
+        coordinates, positive = project_positive_depth(camera, projection)
+        rejected += len(camera) - int(positive.sum())
+        coordinates = coordinates.tolist()
         with Image.open(directory / "image_02" / "data" / (basename + ".png")) as frame:
             if coordinates != [[4.0 + tick, 4.0]] or frame.getpixel((4 + tick, 4)) != (255, 0, 0):
                 raise ValueError("Projected LiDAR point does not match the left-camera reference pixel")

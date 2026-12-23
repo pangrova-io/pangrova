@@ -12,11 +12,12 @@ import csv
 import hashlib
 import io
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import shutil
 
 from multimodal_scientific_imaging import defect_geometry
+from multimodal_source_validation import bounded_file, from_root, relative
 
 SOURCE = "https://amazon-visual-anomaly.s3.us-west-2.amazonaws.com/VisA_20220922.tar"
 RELEASE = "VisA_20220922"
@@ -42,37 +43,6 @@ def git_blob(value):
     # This is Git's source-addressing digest, not a security substitute for SHA256.
     return hashlib.sha1(b"blob " + str(len(value)).encode() + b"\0" + value,
                         usedforsecurity=False).hexdigest()
-
-
-def relative(value):
-    if not isinstance(value, str) or not value or "\\" in value:
-        raise ValueError("Invalid corpus member path")
-    path = PurePosixPath(value)
-    if path.is_absolute() or any(x in {".", ".."} for x in path.parts) or str(path) != value:
-        raise ValueError("Invalid corpus member path")
-    return path
-
-
-def from_root(root, value):
-    root = root.resolve(strict=True)
-    current = root
-    for part in relative(value).parts:
-        current /= part
-        if current.is_symlink():
-            raise ValueError("Symlink outside original object custody")
-    if not current.is_file():
-        raise ValueError("Required source member is absent")
-    return current
-
-
-def bounded_file(path, limit=MAX_OBJECT):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
-        raise ValueError("Absent or oversized source member")
-    with path.open("rb") as stream:
-        value = stream.read(limit + 1)
-    if not value or len(value) > limit or len(value) != path.stat().st_size:
-        raise ValueError("Source member changed or exceeded byte budget")
-    return value
 
 
 def exact_member(row):

@@ -672,6 +672,18 @@ acceptance is 0/11. Track new evidence independently by case and exact revision.
   face/plate blurring, CC BY-ND 4.0. Use only exact original individual files,
   reference the publisher CHECKSUMS.txt, keep derived validation private and
   do not distribute adaptations under the repository's Apache license.
+  A2D2's three published continuous sequences are unlabelled; do not join
+  labels from other recordings or synthesize ego poses. It is a partial
+  sensor-projection control unless a lawful same-source full evidence set is
+  independently established.
+  [FZI-AURA v1.0.2](https://huggingface.co/datasets/fzi-forschungszentrum-informatik/FZI-AURA/tree/c6a70da075f525f542c3f07a13981addb7410b39)
+  is the preferred full-case candidate: the publisher permits commercial use
+  under CC BY-SA 4.0, describes privacy preprocessing in its
+  [official release announcement](https://www.fzi.de/en/2026/09/14/simply-better-data/),
+  and supplies eight calibrated cameras, LiDAR, same-scene time-indexed ego
+  poses and 3D/semantic annotations. Keep original and derived media out of
+  the Apache-licensed repository; attribution and any shared adaptations
+  remain subject to the publisher's terms.
   [PandaSet](https://github.com/scaleapi/pandaset-devkit) is another candidate
   only after object provenance, data terms and privacy are confirmed.
   [ZOD](https://zod.zenseact.com/) has a commercial-use BY-SA license and
@@ -687,6 +699,69 @@ acceptance is 0/11. Track new evidence independently by case and exact revision.
   mask or training exposure of the test pair is a failure. Select original
   source members, do not infer mask annotations from pixels and do not
   publish media or mask adaptations into the Apache-licensed repository.
+
+For a lawfully acquired FZI-AURA scene, use the publisher's exact
+[SDK 1.0.2](https://pypi.org/project/fzi-aura/1.0.2/), the original published
+`dataset.json`, split membership files and the selected scene's original
+metadata, sample index, calibration, ego pose Parquet, 3D annotations,
+semantic class metadata, one motion-compensated binary PCD and its
+point-indexed semantic label file, and two distinct synchronized camera
+JPEGs. Use one actual positive annotation keyframe and the exact timestamp
+and camera/LiDAR IDs listed in that scene. The source
+[coordinate contract](https://github.com/fzi-forschungszentrum-informatik/fzi-aura-sdk/blob/3cf8e15345eddf47abd99da9909fd68946ccee42/docs/coordinate-systems.md)
+defines sensor-to-base and base-to-odom transforms. Preserve original
+integer timestamps; the local pilot imposes a maximum 100 ms association
+skew and requires projected in-frame points in both cameras. Do not
+manufacture an ego pose, use a dummy calibration, or import labels from
+another recording.
+
+The official downloader requires acceptance of dataset terms and a
+publisher-authenticated download. It distributes data in large scene blocks;
+the compressed LiDAR tar.xz archives do not permit arbitrary direct
+per-member HTTP range reads. Use a separately approved existing partial
+dataset root or authorized source-acquisition environment with sufficient
+space. Do not fetch the full release for this sample. The local qualifier
+does not fetch data or accept terms.
+
+Capture independent original source provenance before qualification. The
+capture JSON has fields `publisher` (the dataset URL without tree suffix),
+`revision` (the fixed full commit above), `license`
+(`https://creativecommons.org/licenses/by-sa/4.0/`), `members` (map of
+exact root-relative original source paths to original SHA-256),
+`archive_receipts` (map of exact original published release object paths to
+`{"sha256": "<independently verified object SHA-256>", "bytes": <size>}`),
+and `member_sources` (map of each selected member path to its originating
+release object path). The receipt records a separate approved acquisition;
+it is not a self-authenticating source grant. The verifier rejects wrong
+split or sensor-layer association, changed source digests, incompatible
+timestamp, pose/metadata/Parquet mismatch, label count/class mismatch,
+invalid calibration, absent projected overlap and missing 3D annotation.
+
+```bash
+python -m pip install 'fzi-aura==1.0.2'
+python examples/python/qualify_fzi_aura.py prepare \
+  --source-root /path/to/authorized-originals --capture-manifest /path/to/observed-capture.json \
+  --scene ORIGINAL_SCENE_ID --timestamp-ns ORIGINAL_TIMESTAMP_NS \
+  --camera ORIGINAL_CAMERA_A --camera ORIGINAL_CAMERA_B --lidar ORIGINAL_LIDAR \
+  --directory fzi-input --report fzi-expected.json --manifest fzi-files.json
+```
+
+Upload `fzi-input` using the existing FILE corpus CLI and
+`--manifest fzi-files.json`; restore twice to fresh `fzi-first` and
+`fzi-second` using the saved FILE report. Validate each independently:
+
+```bash
+python examples/python/qualify_fzi_aura.py verify --directory fzi-first \
+  --expected-report fzi-expected.json
+python examples/python/qualify_fzi_aura.py verify --directory fzi-second \
+  --expected-report fzi-expected.json
+```
+
+The exact original files, independent local geometry and publisher-installed
+SDK must agree on source RGB pixels, point/semantic arrays, pose, 3D-box
+count and camera reprojections. Local fixture regression uses synthetic
+original-format bytes and the real SDK, not actual driving data; no new
+real case or deployment is qualified by the existence of these tools.
 
 For an independently admitted VisA source, the local qualification script uses
 the publisher's exact release and the original

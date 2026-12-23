@@ -75,7 +75,8 @@ run_pip "$flight" install --index-url "$pypi" 'pyarrow==20.0.0' 'numpy>=2,<3'
 # The public FILE media round trips are required in both interpreters. Keep
 # these application-side fixture decoders out of the published SDK wheel.
 run_pip "$flight" install --index-url "$pypi" --only-binary=:all: \
-    'Pillow==12.2.0' 'tifffile==2025.5.10' 'pydicom==3.0.1' 'mcap-ros2-support==0.5.5'
+    'Pillow==12.2.0' 'tifffile==2025.5.10' 'pydicom==3.0.1' 'mcap-ros2-support==0.5.5' \
+    'fzi-aura==1.0.2'
 for tool in ffmpeg tesseract pdftoppm; do
     command -v "$tool" >/dev/null || { echo "Required media fixture tool missing: $tool" >&2; exit 1; }
 done
