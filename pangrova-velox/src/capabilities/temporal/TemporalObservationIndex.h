@@ -195,7 +195,8 @@ class TemporalObservationIndex {
  private:
   using Iterator = std::vector<TemporalObservation>::const_iterator;
 
-  static auto identity(const TemporalObservation& row) {
+  static std::tuple<const std::vector<int64_t>&, const int64_t&, const int64_t&, const int64_t&>
+  identity(const TemporalObservation& row) {
     return std::tie(row.event.group, row.event.time_ns, row.sequence, row.id);
   }
 
