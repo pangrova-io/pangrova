@@ -313,6 +313,13 @@ class StageImportSourceOutcomesPostgresTest {
         assertThat(intakeHttp(client, endpoint + "/seal-intake", "POST", "", "alice")).isBetween(400, 499);
         assertThat(fixture.jobs.find(id, TENANT, ALICE.principal())).isEmpty();
         fixture.tenants.addUserToTenant(TENANT, ALICE.principal(), TenantRole.MEMBER);
+        try (var connection = fixture.db.getConnection(); var statement = connection.prepareStatement("""
+                UPDATE managed_source_heads SET visible_version=visible_version+1
+                WHERE catalog_name='lake' AND tenant_id=? AND schema_name='data' AND table_name='events'
+                """)) {
+            statement.setString(1, TENANT);
+            assertThat(statement.executeUpdate()).isOne();
+        }
         assertThat(intakeHttp(client, endpoint + "/intake/1", "PUT", lastPage, "alice")).isEqualTo(202);
         assertThat(intakeHttp(client, endpoint + "/intake/1", "PUT",
                 intakeBody(original, digest, StageSourceSelection.discoverCurrent(List.of("mutant.pdf"))),
@@ -322,6 +329,7 @@ class StageImportSourceOutcomesPostgresTest {
         assertThat(intakeHttp(client, endpoint + "/intake/0", "PUT", firstPage, "alice")).isEqualTo(202);
         var job = fixture.jobs.find(id, TENANT, ALICE.principal()).orElseThrow();
         assertThat(job.submission().selection()).isEqualTo(complete);
+        assertThat(job.submission().destination().baseVersion()).isOne();
         assertThat(job.manifest()).isEmpty();
         assertThat(job.discovered()).isEmpty();
         assertThat(fixture.jobs.runnable(StagePublicationMode.GOVERNED_CONTENT, 10)).contains(id);

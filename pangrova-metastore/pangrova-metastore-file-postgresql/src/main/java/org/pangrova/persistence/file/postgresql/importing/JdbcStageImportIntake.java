@@ -61,7 +61,7 @@ final class JdbcStageImportIntake {
         var draft = require(connection, candidate.importId(), candidate.tenantId(), candidate.principal());
         if (draft.sourceCount() != page.sourceCount() || !draft.digest().equals(page.selectionSha256())
                 || draft.submission().selection().mode() != page.selection().mode()
-                || !draft.submission().equals(candidate.withSelection(draft.submission().selection()))) {
+                || !sameFrozenIdentity(draft.submission(), candidate)) {
             throw denied();
         }
         if (!candidate.selection().equals(page.selection())) throw denied();
@@ -92,6 +92,18 @@ final class JdbcStageImportIntake {
                 return new IntakeReceipt(id, row.getInt(2), draft.pageCount(), draft.sealed());
             }
         }
+    }
+
+    private static boolean sameFrozenIdentity(Submission frozen, Submission observed) {
+        var candidate = observed.destination();
+        // The connector head can move during a multi-request intake. The first durable base stays authoritative.
+        var target = new org.pangrova.persistence.file.api.importing.StageImportJobStore.Destination(
+                candidate.tableId(), candidate.target(), candidate.physicalTableId(), candidate.catalogIncarnation(),
+                candidate.catalogRevision(), frozen.destination().baseVersion());
+        return frozen.equals(new Submission(observed.importId(), observed.tenantId(), observed.principal(),
+                observed.stageId(), observed.stageRevision(), observed.profileName(), observed.profileIncarnation(),
+                observed.profileRevision(), target, observed.backendSha256(), observed.publicationMode(),
+                frozen.selection()));
     }
 
     static void seal(Connection connection, UUID id, String tenant, String principal, Consumer<Submission> authorize)
