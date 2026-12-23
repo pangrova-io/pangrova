@@ -17,8 +17,10 @@ pnpm run typecheck
 pnpm run build
 ```
 
-The build first runs `pnpm run check:docs`, followed by `pnpm run check:images`: regression tests and a scan of
-repository Markdown image references. Local images must exist and use relative
+The build checks the publication inventory, repository Markdown image references,
+and the Pages artifact freshness policy before Docusaurus renders the site.
+Run `pnpm run check:docs` and `pnpm run check:images` to run the first two checks
+independently. Local images must exist and use relative
 paths that also resolve in GitHub previews; external image URLs are not fetched.
 Search uses a hash in the index filename rather than the query string so the
 index resolves in both GitHub Pages and `pnpm serve` under `/pangrova/`.

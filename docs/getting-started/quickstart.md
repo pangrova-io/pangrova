@@ -204,17 +204,13 @@ bin/pangrova-stop.sh --all
 
 ## Run the Iceberg Trial in One Command
 
-After the [source build](#build-from-source) and [standalone startup](#start-standalone-mode),
-run from the checkout root with Python 3.10+:
-
-```bash
-python3 examples/iceberg-smoke.py --local-standalone-port 8080 --catalog iceberg_trial_demo
-```
-
-Use the port of a **disposable, host-local standalone instance**, with one
-active Worker and no catalogs. Set `PANGROVA_ICEBERG_TRIAL_TOKEN` to a valid
+This optional trial assumes the [source build](#build-from-source) is complete.
+Provision a **separate, disposable, host-local Standalone instance** with
+OAuth2 authentication, `tenant.enabled: true`, one active Worker, and no
+catalogs. Do not point the script at the basic `NOOP` instance used for
+the first-query walkthrough. Set `PANGROVA_ICEBERG_TRIAL_TOKEN` to a valid
 OAuth2 Bearer token for a trial principal who belongs to an active tenant with
-enough query and scan quota. Set `tenant.enabled: true` on the standalone instance.
+enough query and scan quota.
 Provision that principal with catalog-scoped grants for `CREATE_CATALOG`,
 `DROP_CATALOG`, `CREATE_SCHEMA`, `CREATE_TABLE`, `DROP`, `INSERT`, and `SELECT`
 on the unused catalog name given to `--catalog`. See
@@ -225,6 +221,16 @@ listeners to a trusted environment before starting the development instance.
 Make the Worker's Flight listener reachable from the CLI at the advertised
 address so the client can consume the `SELECT` result.
 Do not use a port forwarded to a container, shared cluster or production service.
+The script checks health and submits SQL over plain HTTP to `127.0.0.1`;
+it does not support a TLS-only Coordinator. Do not disable TLS on an existing
+deployment to run the trial.
+
+Once this trial instance is running, use its port in the following command
+from the checkout root with Python 3.10+:
+
+```bash
+python3 examples/iceberg-smoke.py --local-standalone-port 8080 --catalog iceberg_trial_demo
+```
 
 The script uses a temporary local warehouse. Omitting `--catalog` generates a
 unique catalog name for a principal already authorized to use it. It checks each
@@ -239,8 +245,12 @@ distributed correctness test or production qualification.
 
 ## End-to-End Example: Query Iceberg Data
 
-Run this example in the CLI against a **local standalone instance** as described
-above. It uses three sample rows, a local warehouse, and no cloud credentials.
+This manual example shows the SQL fixture used by the trial. Run it in the CLI
+against an isolated local Standalone instance with a principal authorized to
+create, query, and drop the demo objects. Use the
+[CLI authentication and TLS options](clients/cli.md#command-line-options) if
+required by that instance. The fixture uses three sample rows, a local
+warehouse, and no cloud credentials.
 Use an isolated development instance: the example creates and later drops a
 catalog, schema, and table. From the checkout root, you can run the
 [SQL fixture](https://github.com/pangrova-io/pangrova/blob/main/examples/iceberg-smoke.sql)
