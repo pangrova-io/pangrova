@@ -161,7 +161,18 @@ application input/transform and exact artifact roster. Persist the entire intent
 atomically before its first submission using the caller-owned attempt marker.
 `submit_or_observe_stage_output` then uses only the original Stage API;
 `require_published_stage_output` checks all original per-source receipts.
-The application still owns the cursor commit.
+The application still owns the cursor commit. The existing local
+`LocalCheckpointStore` can reserve the exact intent in its same checkpoint
+row before the first POST, then use `submit_stage_output` and
+`confirm_stage_output` to reconcile exact original receipts and atomically
+commit the caller's receipt and cursor. Reopening a saved pending intent
+is GET-only, including a crash before POST where recovery has no known result.
+Takeover preserves the pending original and fences local confirmation; it
+does not cancel an already admitted or in-flight external request. Drain
+old applications before handing over if immediate dispatch isolation is
+required. This reference SQLite schema upgrade retains historical checkpoint
+wire and must not run concurrently with retired application binaries.
+It is not a distributed commit protocol.
 
 Existing Stage import status can be recovered through authorized GET and
 the same saved request identity, never by blindly repeating a write. This

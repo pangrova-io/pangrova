@@ -142,9 +142,15 @@ class LocalCheckpointStore:
             raise TypeError("Application checkpoint database must be a local Path")
         self.database = database
         with closing(sqlite3.connect(database)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
             con.execute("""CREATE TABLE IF NOT EXISTS pangrova_application_checkpoint (
                         selection TEXT NOT NULL, shard TEXT NOT NULL, epoch INTEGER NOT NULL, wire TEXT NOT NULL,
-                        PRIMARY KEY(selection, shard, epoch))""")
+                        pending_stage_output TEXT, PRIMARY KEY(selection, shard, epoch))""")
+            # Same application row, no parallel ledger. Migrate the original
+            # reference schema transactionally; historical checkpoint wire is unchanged.
+            columns = {row[1] for row in con.execute("PRAGMA table_info(pangrova_application_checkpoint)")}
+            if "pending_stage_output" not in columns:
+                con.execute("ALTER TABLE pangrova_application_checkpoint ADD COLUMN pending_stage_output TEXT")
 
     @staticmethod
     def _key(checkpoint):
@@ -160,7 +166,7 @@ class LocalCheckpointStore:
         if not at_start:
             raise ValueError("Enrollment cannot invent confirmed progress")
         with closing(sqlite3.connect(self.database)) as con, con:
-            con.execute("INSERT INTO pangrova_application_checkpoint VALUES (?, ?, ?, ?)",
+            con.execute("INSERT INTO pangrova_application_checkpoint (selection, shard, epoch, wire) VALUES (?, ?, ?, ?)",
                         (*self._key(initial), initial.wire()))
 
     def read(self, key: ApplicationCheckpoint) -> ApplicationCheckpoint:
@@ -171,14 +177,16 @@ class LocalCheckpointStore:
             raise DatasetReadError("Unknown application checkpoint")
         return ApplicationCheckpoint.from_wire(row[0])
 
-    def _change(self, previous, candidate, write):
+    def _change(self, previous, candidate, write, *, expected_pending=None):
         with closing(sqlite3.connect(self.database)) as con, con:
             con.execute("BEGIN IMMEDIATE")
-            row = con.execute("SELECT wire FROM pangrova_application_checkpoint WHERE selection=? AND shard=? AND epoch=?",
-                              self._key(previous)).fetchone()
+            row = con.execute("""SELECT wire, pending_stage_output FROM pangrova_application_checkpoint
+                              WHERE selection=? AND shard=? AND epoch=?""", self._key(previous)).fetchone()
             if row is None or row[0] != previous.wire():
                 raise DatasetReadError("Application progress changed or original owner was fenced")
             if write is not None:
+                if row[1] != expected_pending:
+                    raise DatasetReadError("Pending Stage output must be exactly reconciled before confirming progress")
                 # Prevent accidental transaction escape (including executescript's
                 # implicit COMMIT), not merely detection after irreversible output.
                 def preserve_transaction(action, _first, _second, _database, _trigger):
@@ -193,8 +201,13 @@ class LocalCheckpointStore:
                     con.set_authorizer(None)
                 if not con.in_transaction:
                     raise DatasetReadError("Application callback must preserve its original transaction")
-            con.execute("UPDATE pangrova_application_checkpoint SET wire=? WHERE selection=? AND shard=? AND epoch=?",
-                        (candidate.wire(), *self._key(previous)))
+            if write is None:
+                # Handoff changes only ownership, preserving the original pending attempt.
+                con.execute("UPDATE pangrova_application_checkpoint SET wire=? WHERE selection=? AND shard=? AND epoch=?",
+                            (candidate.wire(), *self._key(previous)))
+            else:
+                con.execute("""UPDATE pangrova_application_checkpoint SET wire=?, pending_stage_output=NULL
+                            WHERE selection=? AND shard=? AND epoch=?""", (candidate.wire(), *self._key(previous)))
         return candidate
 
     def handoff(self, previous: ApplicationCheckpoint, new_owner: str):
@@ -208,3 +221,101 @@ class LocalCheckpointStore:
                 model_state_sha256=candidate.model_state_sha256, random_state_sha256=candidate.random_state_sha256):
             raise ValueError("Candidate must be exact application-confirmed original progress")
         return self._change(previous, candidate, write)
+
+    @staticmethod
+    def _intent_wire(intent):
+        from ._output import StageOutputIntent
+        if not isinstance(intent, StageOutputIntent):
+            raise TypeError("Exact original Stage output intent required")
+        return json.dumps(intent.wire(), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    @staticmethod
+    def _intent_candidate(previous, intent):
+        original = intent.candidate
+        candidate = previous.next(original.cursor, model_state_sha256=original.model_state_sha256,
+                                  random_state_sha256=original.random_state_sha256)
+        # A fenced replacement may observe the original saved attempt, never
+        # replace its input, transform, output receipt or idempotence key.
+        if candidate != replace(original, owner=previous.owner, generation=previous.generation):
+            raise DatasetReadError("Stage output intent differs from exact current application progression")
+        return candidate
+
+    def pending_stage_output(self, previous: ApplicationCheckpoint):
+        """Load only the current owner's exact durable attempt; no network I/O."""
+        from ._output import StageOutputIntent
+        with closing(sqlite3.connect(self.database)) as con:
+            row = con.execute("""SELECT wire, pending_stage_output FROM pangrova_application_checkpoint
+                              WHERE selection=? AND shard=? AND epoch=?""", self._key(previous)).fetchone()
+        if row is None or row[0] != previous.wire():
+            raise DatasetReadError("Application progress changed or original owner was fenced")
+        if row[1] is None:
+            return None
+        intent = StageOutputIntent.from_wire(json.loads(row[1]))
+        self._intent_candidate(previous, intent)
+        if self._intent_wire(intent) != row[1]:
+            raise DatasetReadError("Stored Stage intent differs from exact canonical attempt")
+        return intent
+
+    def reserve_stage_output(self, previous: ApplicationCheckpoint, intent):
+        """Durably record one attempt before the first POST, without progressing the cursor.
+
+        True means this transaction introduced the exact attempt. False means
+        only GET is allowed. A crash between this commit and the POST remains
+        uncertain, never authorization to retry a write.
+        """
+        encoded = self._intent_wire(intent)
+        candidate = self._intent_candidate(previous, intent)
+        with closing(sqlite3.connect(self.database)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute("""SELECT wire, pending_stage_output FROM pangrova_application_checkpoint
+                              WHERE selection=? AND shard=? AND epoch=?""", self._key(previous)).fetchone()
+            if row is None or row[0] != previous.wire():
+                raise DatasetReadError("Application progress changed or original owner was fenced")
+            if row[1] is not None:
+                if row[1] != encoded:
+                    raise DatasetReadError("Changed original Stage output attempt")
+                return False
+            if candidate != intent.candidate:
+                raise DatasetReadError("Only the current original owner may reserve a fresh Stage output")
+            con.execute("""UPDATE pangrova_application_checkpoint SET pending_stage_output=?
+                        WHERE selection=? AND shard=? AND epoch=?""", (encoded, *self._key(previous)))
+        return True
+
+    def submit_stage_output(self, previous: ApplicationCheckpoint, stage, intent):
+        """Use the original Stage submission/recovery helper with this existing CAS row.
+
+        Ownership fences local mutation, never pretends to cancel an external
+        request already admitted by the original owner. Drain old applications
+        before handoff when immediate external-side-effect isolation is required.
+        """
+        from ._output import StageOutputIntent, submit_or_observe_stage_output
+
+        def reserve(value):
+            exact = StageOutputIntent.from_wire(value)
+            first = self.reserve_stage_output(previous, exact)
+            # Catch takeover before dispatch where possible. An already
+            # admitted in-flight POST may complete; the new owner is GET-only.
+            if self.pending_stage_output(previous) != exact:
+                raise DatasetReadError("Original Stage output attempt changed before dispatch")
+            return first
+
+        return submit_or_observe_stage_output(stage, intent, reserve)
+
+    def confirm_stage_output(self, previous: ApplicationCheckpoint, stage, intent, write):
+        """Reconcile exact original terminal receipts before local atomic progress.
+
+        write(conn, output_key, status) persists the application's verified
+        output receipt in the same existing CAS transaction. The network
+        proof is obtained first, with current Stage authorization; a later
+        handoff or changed pending intent fences this transaction.
+        """
+        from ._output import require_published_stage_output
+        if not callable(write):
+            raise ValueError("Application receipt commit callback is required")
+        encoded = self._intent_wire(intent)
+        if self.pending_stage_output(previous) != intent:
+            raise DatasetReadError("Exact original saved Stage output attempt required")
+        candidate = self._intent_candidate(previous, intent)
+        status = require_published_stage_output(stage, intent)
+        return self._change(previous, candidate, lambda con, key: write(con, key, status),
+                            expected_pending=encoded)
