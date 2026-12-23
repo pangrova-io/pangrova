@@ -6,10 +6,14 @@ import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -79,6 +83,54 @@ class GovernedBlobReadExchangeTest {
         assertThat(aborts).hasValue(1);
         exchange.finish();
         exchange.awaitTermination();
+    }
+
+    @Test
+    void absoluteExpirySignalsOriginalRequestAndRejectsLateBytes() throws Exception {
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var exchange = new GovernedBlobReadExchange();
+        var signalled = new CountDownLatch(1);
+        var instant = Instant.parse("2030-01-02T03:04:05Z");
+        try {
+            exchange.bindOpeningAbort(signalled::countDown);
+            var response = new ExactObjectReadStream(new ByteArrayInputStream(new byte[] {17}), () -> {}, 1);
+            exchange.attach(response);
+            exchange.arm(scheduler, Clock.fixed(instant, ZoneOffset.UTC), instant.plusMillis(20));
+            assertThat(signalled.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(exchange.expired()).isTrue();
+            assertThatThrownBy(exchange::requireActive).isInstanceOf(IOException.class)
+                    .hasMessageContaining("deadline expired");
+            response.close();
+        } finally {
+            exchange.finish();
+            scheduler.shutdownNow();
+            assertThat(scheduler.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void healthyCompletionDisarmsTimerBeforeItCanAffectAReusedConnection() throws Exception {
+        var scheduler = new ScheduledThreadPoolExecutor(1);
+        scheduler.setRemoveOnCancelPolicy(true);
+        var exchange = new GovernedBlobReadExchange();
+        var signals = new AtomicInteger();
+        var instant = Instant.parse("2030-01-02T03:04:05Z");
+        try {
+            exchange.bindOpeningAbort(signals::incrementAndGet);
+            exchange.arm(scheduler, Clock.fixed(instant, ZoneOffset.UTC), instant.plusSeconds(30));
+            var enqueued = scheduler.getQueue().peek();
+            assertThat(enqueued).isNotNull();
+            exchange.finish();
+            assertThat(scheduler.getQueue()).isEmpty();
+            // Even if the executor retained an old task reference, it cannot touch the old request.
+            enqueued.run();
+            assertThat(signals).hasValue(0);
+            assertThat(exchange.expired()).isFalse();
+        } finally {
+            exchange.finish();
+            scheduler.shutdownNow();
+            assertThat(scheduler.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
     }
 
     @Test

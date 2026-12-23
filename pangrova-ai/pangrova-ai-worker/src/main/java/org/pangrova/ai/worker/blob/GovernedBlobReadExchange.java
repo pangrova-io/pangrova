@@ -5,7 +5,13 @@ import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 /** Owns one task-scoped inline FILE read without issuing or charging an AI model send. */
 final class GovernedBlobReadExchange implements ClientExchange {
@@ -13,6 +19,11 @@ final class GovernedBlobReadExchange implements ClientExchange {
     private final CountDownLatch terminated = new CountDownLatch(1);
     private final CountDownLatch cancellationFinished = new CountDownLatch(1);
     private volatile boolean cancelled;
+    private volatile boolean expired;
+    private boolean finished;
+    private volatile Clock clock;
+    private volatile Instant cutoff;
+    private ScheduledFuture<?> alarm;
     private ExactObjectReadStream exactResponse;
     private Runnable openingAbort;
     private IOException cancellationFailure;
@@ -20,7 +31,7 @@ final class GovernedBlobReadExchange implements ClientExchange {
     void attach(InputStream response) throws IOException {
         synchronized (this) {
             if (!cancelled) {
-                openingAbort = null;
+                // Keep the exact request handle until the reader has closed the response.
                 if (response instanceof ExactObjectReadStream exact) exactResponse = exact;
                 return;
             }
@@ -32,7 +43,7 @@ final class GovernedBlobReadExchange implements ClientExchange {
 
     void bindOpeningAbort(Runnable abort) {
         synchronized (this) {
-            if (!cancelled) {
+            if (!cancelled && !finished) {
                 // The synchronous SDK may prepare its next attempt after the last one has yielded.
                 openingAbort = abort;
                 return;
@@ -41,22 +52,52 @@ final class GovernedBlobReadExchange implements ClientExchange {
         abort.run();
     }
 
+    void arm(ScheduledExecutorService scheduler, Clock sourceClock, Instant deadline) {
+        clock = sourceClock;
+        cutoff = deadline;
+        Duration remaining = Duration.between(sourceClock.instant(), deadline);
+        if (remaining.isNegative() || remaining.isZero()) {
+            terminate(true);
+            return;
+        }
+        long delay = Long.MAX_VALUE;
+        try {
+            delay = remaining.toNanos();
+        } catch (ArithmeticException overflow) {
+            // A deadline outside the nanosecond range still has a finite timer upper bound.
+        }
+        alarm = scheduler.schedule(() -> terminate(true), delay, TimeUnit.NANOSECONDS);
+    }
+
+    boolean expired() {
+        return expired;
+    }
+
     boolean cancelled() {
         return cancelled;
     }
 
     void requireActive() throws IOException {
-        if (cancelled) throw new IOException("Governed FILE read was cancelled");
+        if (cutoff != null && !clock.instant().isBefore(cutoff)) terminate(true);
+        if (cancelled) {
+            throw new IOException(expired ? "Governed FILE read deadline expired" : "Governed FILE read was cancelled");
+        }
     }
 
     @Override
     public void cancel() {
+        terminate(false);
+    }
+
+    private void terminate(boolean deadlineReached) {
         ExactObjectReadStream response;
         Runnable pending;
         synchronized (this) {
-            if (cancelled) return;
+            if (cancelled || finished) return;
+            expired = deadlineReached;
             cancelled = true;
-            response = exactResponse;
+            // The timer only signals the exact SDK request; it never drains or joins a body.
+            response = deadlineReached ? null : exactResponse;
             pending = openingAbort;
         }
         try {
@@ -75,7 +116,17 @@ final class GovernedBlobReadExchange implements ClientExchange {
     }
 
     void finish() {
-        terminated.countDown();
+        synchronized (this) {
+            finished = true;
+            openingAbort = null;
+            exactResponse = null;
+        }
+        if (alarm != null) alarm.cancel(false);
+        try {
+            if (cancelled) join(cancellationFinished);
+        } finally {
+            terminated.countDown();
+        }
     }
 
     @Override
@@ -83,21 +134,24 @@ final class GovernedBlobReadExchange implements ClientExchange {
         if (Thread.currentThread() == reader && terminated.getCount() != 0) {
             throw new IllegalStateException("A governed FILE reader cannot join itself");
         }
+        join(terminated);
+        synchronized (this) {
+            if (cancellationFailure != null) {
+                throw new IllegalStateException("Governed FILE cancellation did not verify provider cleanup",
+                        cancellationFailure);
+            }
+        }
+    }
+
+    private static void join(CountDownLatch completion) {
         boolean interrupted = false;
         try {
             while (true) {
                 try {
-                    terminated.await();
-                    if (cancelled) cancellationFinished.await();
-                    break;
+                    completion.await();
+                    return;
                 } catch (InterruptedException failure) {
                     interrupted = true;
-                }
-            }
-            synchronized (this) {
-                if (cancellationFailure != null) {
-                    throw new IllegalStateException("Governed FILE cancellation did not verify provider cleanup",
-                            cancellationFailure);
                 }
             }
         } finally {
