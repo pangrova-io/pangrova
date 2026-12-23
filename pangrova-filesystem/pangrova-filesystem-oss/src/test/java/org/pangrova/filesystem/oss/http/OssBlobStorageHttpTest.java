@@ -97,7 +97,7 @@ class OssBlobStorageHttpTest {
             http.headerBlock = pause;
             var signal = new AtomicReference<Runnable>();
             var waiting = sender.submit(() -> {
-                try (var response = storage.open(first, signal::set)) {
+                try (var response = storage.openCancellable(first, signal::set)) {
                     return response.readAllBytes();
                 }
             });

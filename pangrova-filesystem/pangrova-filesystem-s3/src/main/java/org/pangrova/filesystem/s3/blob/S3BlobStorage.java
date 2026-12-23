@@ -15,6 +15,7 @@ import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
@@ -35,6 +36,7 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /** S3-compatible durable backend for governed FILE objects. */
@@ -134,6 +136,11 @@ public final class S3BlobStorage implements ManagedBlobStorage {
     public InputStream open(BlobObjectId object) throws IOException {
         var stream = openInternal(object, null);
         return new ExactObjectReadStream(stream, stream::abort, object.size());
+    }
+
+    @Override
+    public InputStream openCancellable(BlobObjectId object, Consumer<Runnable> openingAbort) throws IOException {
+        return S3OpeningReadTransport.withAbort(openingAbort, () -> open(object));
     }
 
     /** Exact admitted payload range for a task-owned managed-object download. */
@@ -421,6 +428,7 @@ public final class S3BlobStorage implements ManagedBlobStorage {
         Objects.requireNonNull(settings, "settings must not be null");
         var builder = S3ClientRoutes.syncBuilder(settings.region(), settings.endpoint(), settings.pathStyleAccess(),
                 DefaultCredentialsProvider.create());
+        builder.httpClientBuilder(S3OpeningReadTransport.wrap(Apache5HttpClient.builder()));
         return S3ClientRoutes.openSync(builder, settings.bucket(), settings.region(), settings.endpoint(),
                 settings.pathStyleAccess());
     }

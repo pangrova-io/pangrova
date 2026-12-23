@@ -33,9 +33,7 @@ final class GovernedBlobReadExchange implements ClientExchange {
     void bindOpeningAbort(Runnable abort) {
         synchronized (this) {
             if (!cancelled) {
-                if (openingAbort != null) {
-                    throw new IllegalStateException("A governed FILE read already owns its opening request");
-                }
+                // The synchronous SDK may prepare its next attempt after the last one has yielded.
                 openingAbort = abort;
                 return;
             }

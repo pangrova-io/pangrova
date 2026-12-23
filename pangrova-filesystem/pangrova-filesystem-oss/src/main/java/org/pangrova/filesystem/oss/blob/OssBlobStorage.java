@@ -104,11 +104,11 @@ public final class OssBlobStorage implements BlobStorage {
 
     @Override
     public InputStream open(BlobObjectId object) throws IOException {
-        return open(object, ignored -> {});
+        return openCancellable(object, ignored -> {});
     }
 
     @Override
-    public InputStream open(BlobObjectId object, Consumer<Runnable> openingAbort) throws IOException {
+    public InputStream openCancellable(BlobObjectId object, Consumer<Runnable> openingAbort) throws IOException {
         Objects.requireNonNull(object, "object");
         try {
             var result = OssSdkClients.withOpeningReadAbort(openingAbort, () -> client.getObject(

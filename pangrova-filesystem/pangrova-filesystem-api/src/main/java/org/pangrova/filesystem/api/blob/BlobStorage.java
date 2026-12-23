@@ -30,7 +30,7 @@ public interface BlobStorage extends AutoCloseable {
      * @return the caller-owned response stream
      * @throws IOException when the object cannot be opened
      */
-    default InputStream open(BlobObjectId object, Consumer<Runnable> openingAbort) throws IOException {
+    default InputStream openCancellable(BlobObjectId object, Consumer<Runnable> openingAbort) throws IOException {
         return open(object);
     }
 
