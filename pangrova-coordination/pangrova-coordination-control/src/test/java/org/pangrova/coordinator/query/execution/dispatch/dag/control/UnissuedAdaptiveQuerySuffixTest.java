@@ -99,7 +99,34 @@ class UnissuedAdaptiveQuerySuffixTest {
                 .hasMessageContaining("Original result");
     }
 
+    @Test
+    void timeHaloRecoveryReusesTheOriginalCompleteBucketPublicationsWithoutRescanning() throws Exception {
+        var graph = temporalQuery(true, 4, true);
+        var producers = graph.transfers().stream()
+                .filter(edge -> edge.shuffleType() == org.pangrova.planner.enums.ShuffleType.HASH)
+                .map(org.pangrova.planner.analysis.StageTransfer::upstreamStageId)
+                .collect(java.util.stream.Collectors.toSet());
+        assertThat(producers).hasSize(2);
+        var suffix = UnissuedAdaptiveQuerySuffix.select(graph, producers);
+        assertThat(suffix.fixedTemporalInputs()).isTrue();
+        assertThat(suffix.compute().parallelism()).isEqualTo(4);
+        assertThat(suffix.compute().sources()).isEmpty();
+        assertThat(suffix.originalInputs()).hasSize(2).allSatisfy(edge -> {
+            assertThat(edge.distributionKeys()).hasSize(2);
+            assertThat(edge.partitionCount()).isEqualTo(4);
+            assertThat(edge.requireComplete()).isTrue();
+        });
+        var issued = new java.util.HashSet<>(producers);
+        issued.add(suffix.compute().stageId());
+        assertThatThrownBy(() -> UnissuedAdaptiveQuerySuffix.select(graph, issued))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static AuthorizedStageGraph temporalQuery(boolean v2, int partitions) throws Exception {
+        return temporalQuery(v2, partitions, false);
+    }
+
+    private static AuthorizedStageGraph temporalQuery(boolean v2, int partitions, boolean halo) throws Exception {
         var schema = org.apache.calcite.jdbc.CalciteSchema.createRootSchema(false);
         schema.add("frames", new org.apache.calcite.schema.impl.AbstractTable() {
             @Override public org.apache.calcite.rel.type.RelDataType getRowType(org.apache.calcite.rel.type.RelDataTypeFactory types) {
@@ -121,7 +148,8 @@ class UnissuedAdaptiveQuerySuffixTest {
         var planned = planner.plan("SELECT r.event_ns, o.obs_id FROM frames r LEFT ASOF JOIN observations o "
                 + "MATCH_CONDITION (r.event_ns >= o.event_ns) ON r.episode = o.episode "
                 + "TOLERANCE_NS 5 TIE_BREAK BY (o.seq, o.obs_id)"
-                + (v2 ? " RESOURCE_BUDGET (100000, 83886080)" : ""));
+                + (v2 ? " RESOURCE_BUDGET (100000, 83886080)" : "")
+                + (halo ? " TIME_BUCKET_NS 10" : ""));
         return AuthorizedStageGraph.compile(planned.toPlannedQuery().fragment(partitions),
                 compiler, List.of("event_ns", "obs_id"), StageTerminalPurpose.QUERY_RESULT);
     }

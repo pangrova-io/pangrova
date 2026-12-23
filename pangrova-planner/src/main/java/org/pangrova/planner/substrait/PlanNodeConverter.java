@@ -142,6 +142,8 @@ public final class PlanNodeConverter {
         this.physicalJoinConverter = new PhysicalJoinConverter(rexConverter, this::visit);
         this.dispatch = Map.ofEntries(
                 Map.entry(LogicalProject.class, n -> visitProject((LogicalProject) n)),
+                Map.entry(org.pangrova.planner.analysis.TemporalHaloSeries.class,
+                        n -> visitTemporalHaloSeries((org.pangrova.planner.analysis.TemporalHaloSeries) n)),
                 Map.entry(LogicalFilter.class, n -> visitFilter((LogicalFilter) n)),
                 Map.entry(LogicalValues.class, n -> visitValues((LogicalValues) n)),
                 Map.entry(LogicalTableScan.class, n -> visitTableScan((LogicalTableScan) n)),
@@ -293,6 +295,17 @@ public final class PlanNodeConverter {
                 .getQualifiedName();
         return ImmutableNamedScan.builder().names(qualifiedName)
                 .initialSchema(ns).build();
+    }
+
+    private Rel visitTemporalHaloSeries(org.pangrova.planner.analysis.TemporalHaloSeries halo) {
+        Rel input = visit(halo.getInput());
+        var fields = input.getRecordType().fields();
+        int start = fields.size() - 1;
+        List<Expression> arguments = List.of(FieldReference.newRootStructReference(start, fields.get(start)),
+                ExpressionCreator.i64(false, 1));
+        var detail = new LateralGenerateSeriesRelDetail("generate_series_" + nextGenerateSeriesId++, arguments,
+                buildNamedStruct(halo.getRowType()));
+        return ExtensionSingle.from(detail, input).build();
     }
 
     private Rel visitCorrelate(LogicalCorrelate correlate) {

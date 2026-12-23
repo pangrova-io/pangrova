@@ -37,13 +37,26 @@ public record JoinClause(
         public TemporalMatch {
             resourceBudget = java.util.Objects.requireNonNull(resourceBudget);
             if (toleranceNs < 0) throw new IllegalArgumentException("ASOF tolerance must be nonnegative");
+            if (resourceBudget.isPresent() && resourceBudget.get().bucketWidthNs().isPresent()
+                    && resourceBudget.get().bucketWidthNs().getAsLong() <= toleranceNs) {
+                throw new IllegalArgumentException("ASOF time bucket must be wider than tolerance");
+            }
         }
     }
 
     /** Explicit V2 scanned input limits, independent of subsequently admitted task resources. */
-    public record TemporalInputBudget(long rows, long bytes) {
+    public record TemporalInputBudget(long rows, long bytes, java.util.OptionalLong bucketWidthNs) {
+        public TemporalInputBudget(long rows, long bytes) {
+            this(rows, bytes, java.util.OptionalLong.empty());
+        }
         public TemporalInputBudget {
             if (rows <= 0 || bytes <= 0) throw new IllegalArgumentException("ASOF resource budget must be positive");
+            java.util.Objects.requireNonNull(bucketWidthNs);
+            if (bucketWidthNs.isPresent() && (bucketWidthNs.getAsLong() < 2
+                    || bucketWidthNs.getAsLong() > Long.MAX_VALUE / 2)) {
+                throw new IllegalArgumentException(
+                        "ASOF time bucket width must be between 2 and BIGINT_MAX/2 nanoseconds");
+            }
         }
     }
 

@@ -161,6 +161,93 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void temporalV2TimeHaloSplitsOneHotGroupWithoutDuplicatingOrMissingReferences() throws Exception {
+        try (var processes = IndependentLocalProcesses.remoteShuffle()) {
+            try {
+                processes.startCoordinatorAndFirstWorker();
+                processes.createSourceCatalog();
+                var protocol = ResultProtocol.GRPC_TLS;
+                String frames = "spec_catalog.default.temporal_halo_frames";
+                String observations = "spec_catalog.default.temporal_halo_observations";
+                processes.command("CREATE TABLE " + frames + " (episode BIGINT, event_ns BIGINT, id BIGINT)", protocol);
+                processes.command("CREATE TABLE " + observations
+                        + " (episode BIGINT, event_ns BIGINT, seq BIGINT, obs_id BIGINT)", protocol);
+                processes.command("INSERT INTO " + frames + " VALUES "
+                        + "(88,CAST('-9223372036854775808' AS BIGINT),8801),"
+                        + "(88,CAST('-9223372036854775803' AS BIGINT),8802),"
+                        + "(88,-10,8803),(88,0,8804),(88,CAST('9223372036854775807' AS BIGINT),8805),"
+                        + "(88,NULL,8806),(NULL,0,8807)", protocol);
+                processes.command("INSERT INTO " + observations + " VALUES "
+                        + "(88,CAST('-9223372036854775807' AS BIGINT),0,8811),"
+                        + "(88,CAST('-9223372036854775799' AS BIGINT),0,8812),"
+                        + "(88,-12,1,8820),(88,-12,2,8821),(88,-8,0,8822),"
+                        + "(88,-1,0,8831),(88,1,0,8832),(88,CAST('9223372036854775803' AS BIGINT),0,8841),"
+                        + "(88,NULL,NULL,NULL)", protocol);
+                processes.startSecondWorker();
+                String relation = " FROM " + frames + " r LEFT ASOF JOIN " + observations + " o"
+                        + " MATCH_CONDITION (r.event_ns >= o.event_ns) ON r.episode=o.episode"
+                        + " TOLERANCE_NS 5 TIE_BREAK BY (o.seq,o.obs_id)";
+                String query = "SELECT r.id,COALESCE(o.obs_id,-1) AS matched" + relation;
+                String halo = " RESOURCE_BUDGET (100000,100663296) TIME_BUCKET_NS 10";
+                var past = processes.query(query + halo, protocol);
+                assertThat(resultRows(past.output())).containsExactlyInAnyOrder(
+                        List.of("8801", "-1"), List.of("8802", "8811"), List.of("8803", "8820"),
+                        List.of("8804", "8831"), List.of("8805", "8841"), List.of("8806", "-1"),
+                        List.of("8807", "-1"));
+                var nearest = processes.query(query + " MODE NEAREST" + halo, protocol);
+                assertThat(resultRows(nearest.output())).containsExactlyInAnyOrder(
+                        List.of("8801", "8811"), List.of("8802", "8811"), List.of("8803", "8820"),
+                        List.of("8804", "8831"), List.of("8805", "8841"), List.of("8806", "-1"),
+                        List.of("8807", "-1"));
+                processes.command("INSERT INTO " + frames
+                        + " SELECT CAST(77 AS BIGINT),n,n+100000 FROM GENERATE_SERIES(1,70000) AS s(n)", protocol);
+                processes.command("INSERT INTO " + observations + " VALUES (77,1,0,7701)", protocol);
+                String hot = "SELECT COUNT(*) AS n, COUNT(DISTINCT r.id) AS unique_ids,"
+                        + " SUM(CASE WHEN o.obs_id=7701 THEN 1 ELSE 0 END) AS matches FROM (SELECT * FROM "
+                        + frames + " WHERE episode=77) r LEFT ASOF JOIN (SELECT * FROM " + observations
+                        + " WHERE episode=77) o MATCH_CONDITION (r.event_ns >= o.event_ns)"
+                        + " ON r.episode=o.episode TOLERANCE_NS 5 TIE_BREAK BY (o.seq,o.obs_id)";
+                // The unsplit single group exceeds the explicit V2 admission. With time
+                // buckets the SAME reference roster consumes only its own home partition.
+                var unsplit = processes.executeSql(hot + " RESOURCE_BUDGET (60000,100663296)", protocol);
+                assertThat(unsplit.exitCode()).isNotZero();
+                var split = processes.query(hot
+                        + " RESOURCE_BUDGET (60000,100663296) TIME_BUCKET_NS 1000", protocol);
+                assertThat(resultRows(split.output(), 3)).containsExactly(List.of("70000", "70000", "6"));
+                Awaitility.await("both actual temporal Workers publish and drain the one hot group")
+                        .atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
+                            assertThat(processes.status(split.queryId()).drained()).isTrue();
+                            var publishers = new HashSet<String>();
+                            for (var delivery : processes.reports().deliveries()) {
+                                var wire = delivery.report();
+                                if (!split.queryId().equals(wire.queryId()) || wire.terminalEvidence() == null
+                                        || delivery.response().get() == null
+                                        || delivery.response().get().statusCode() != 200) continue;
+                                var report = wire.terminalEvidence().report();
+                                if (report.getState() == TaskState.TASK_STATE_FINISHED
+                                        && report.getNativeTaskStats().getShufflePayloadBytes() > 0
+                                        && report.getNativeTaskStats().getOperatorStatsList().stream()
+                                                .anyMatch(stat -> stat.getOperatorType().equals("TemporalMatch")
+                                                        && stat.getOutputRows() > 0)) {
+                                    publishers.add(wire.workerId());
+                                }
+                            }
+                            assertThat(publishers).contains("local-worker-1", "local-worker-2");
+                        });
+                processes.command("INSERT INTO " + observations + " VALUES (77,999,0,7710),(77,999,0,7710)",
+                        protocol);
+                assertThat(processes.executeSql(hot
+                        + " RESOURCE_BUDGET (60000,100663296) TIME_BUCKET_NS 1000", protocol).exitCode()).isNotZero();
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Temporal halo diagnostics at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
     private static void verifyCompleteTemporalPublication(IndependentLocalProcesses processes,
             ResultProtocol protocol, String query) throws Exception {
         var previous = processes.reports().deliveries().stream()

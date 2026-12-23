@@ -148,8 +148,10 @@ public final class AstPrinter {
                 .append(" TIE_BREAK BY (").append(printId(match.observationSequence()))
                 .append(", ").append(printId(match.observationId())).append(')');
         if (match.nearest()) sb.append(" MODE NEAREST");
-        match.resourceBudget().ifPresent(budget -> sb.append(" RESOURCE_BUDGET (")
-                .append(budget.rows()).append(", ").append(budget.bytes()).append(')'));
+        match.resourceBudget().ifPresent(budget -> {
+            sb.append(" RESOURCE_BUDGET (").append(budget.rows()).append(", ").append(budget.bytes()).append(')');
+            budget.bucketWidthNs().ifPresent(width -> sb.append(" TIME_BUCKET_NS ").append(width));
+        });
     }
 
     private static String joinTypeText(SqlJoinType type) {

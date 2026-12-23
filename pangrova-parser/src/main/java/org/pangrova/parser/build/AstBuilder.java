@@ -824,9 +824,13 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
                         try {
                             resourceBudget = Optional.of(new JoinClause.TemporalInputBudget(
                                     Long.parseLong(temporal.budgetRows.getText()),
-                                    Long.parseLong(temporal.budgetBytes.getText())));
+                                    Long.parseLong(temporal.budgetBytes.getText()),
+                                    temporal.bucketWidth == null ? java.util.OptionalLong.empty()
+                                            : java.util.OptionalLong.of(
+                                                    Long.parseLong(temporal.bucketWidth.getText()))));
                         } catch (NumberFormatException overflow) {
-                            throw new IllegalArgumentException("ASOF resource budgets must fit positive BIGINT", overflow);
+                            throw new IllegalArgumentException(
+                                    "ASOF resource budgets must fit positive BIGINT", overflow);
                         }
                     }
                     var contract = new JoinClause.TemporalMatch((Expression) visit(temporal.matchTime),

@@ -64,7 +64,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PlanFragmenterTest {
 
     @Test
-    void temporalMatchPartitionsCompleteGroupsAndGathersWhenParallelismIsDisabled() {
+    void temporalMatchPartitionsCompleteGroupsAndGathersWhenParallelismIsDisabled() throws Exception {
         var schema = org.apache.calcite.jdbc.CalciteSchema.createRootSchema(false);
         schema.add("frames", new org.apache.calcite.schema.impl.AbstractTable() {
             @Override
@@ -129,6 +129,60 @@ class PlanFragmenterTest {
             assertThat(transfer.requireComplete()).isTrue();
         });
         var distributedV2 = PlanFragmenter.fragment(v2, 8);
+        var halo = new PangrovaPlanner(schema).plan(asofSql
+                + " RESOURCE_BUDGET (70000, 83886080) TIME_BUCKET_NS 10").plan();
+        var haloGraph = PlanFragmenter.fragment(halo, 8);
+        var haloInputs = haloGraph.transfers().stream()
+                .filter(transfer -> transfer.shuffleType() == ShuffleType.HASH).toList();
+        assertThat(haloInputs).hasSize(2).allSatisfy(transfer -> {
+            assertThat(transfer.requireComplete()).isTrue();
+            assertThat(transfer.partitionCount()).isEqualTo(8);
+            assertThat(transfer.distributionKeys()).hasSize(3);
+        });
+        assertThat(haloGraph.transfers()).hasSize(3);
+        var validator = new SubstraitPlanValidator(NativeCapabilityRegistry.defaults());
+        int sourceScans = 0;
+        int haloSeries = 0;
+        int matches = 0;
+        for (var fragment : haloGraph.stages()) {
+            var root = fragment.fragment().relNode();
+            assertThat(validator.validate(new SubstraitConverter().convert(root)).status())
+                    .isEqualTo(ValidationStatus.FULLY_NATIVE);
+            for (var rel : org.pangrova.protocol.substrait.SubstraitRelationLayout.relations(serialize(root))) {
+                if (rel.hasRead()) {
+                    sourceScans++;
+                }
+                if (rel.hasExtensionSingle() && rel.getExtensionSingle().getDetail().is(RelationDetailEnvelope.class)) {
+                    var detail = rel.getExtensionSingle().getDetail().unpack(RelationDetailEnvelope.class);
+                    if (detail.hasTableFunction()) {
+                        haloSeries++;
+                        var series = detail.getTableFunction();
+                        var names = series.getOutputSchema().getNamesList();
+                        assertThat(names.get(names.size() - 1)).isEqualTo("val");
+                        var argument = series.getInvocation().getArguments(0).getExpression();
+                        assertThat(argument.hasSelection()).isTrue();
+                        assertThat(argument.getSelection().hasRootReference()).isTrue();
+                        assertThat(argument.getSelection().getDirectReference().hasStructField()).isTrue();
+                        assertThat(argument.getSelection().getDirectReference().getStructField().getField())
+                                .isEqualTo(names.size() - 2);
+                    }
+                }
+                if (rel.hasExtensionMulti() && rel.getExtensionMulti().getDetail().is(RelationDetailEnvelope.class)) {
+                    var detail = rel.getExtensionMulti().getDetail().unpack(RelationDetailEnvelope.class);
+                    if (detail.hasTemporalMatch()) {
+                        matches++;
+                        assertThat(detail.getSchemaVersion()).isEqualTo(2);
+                        assertThat(detail.getTemporalMatch().getGroupKeysCount()).isEqualTo(3);
+                        assertThat(detail.getTemporalMatch().getMaxInputRows()).isEqualTo(70000);
+                    }
+                }
+            }
+        }
+        assertThat(sourceScans).isEqualTo(2);
+        assertThat(haloSeries).isOne();
+        assertThat(matches).isOne();
+        assertThatThrownBy(() -> PlanFragmenter.fragment(halo, 1))
+                .hasMessageContaining("distributed HASH");
         assertThat(distributedV2.transfers()).hasSize(3);
         assertThat(distributedV2.transfers().stream().filter(transfer -> transfer.shuffleType() == ShuffleType.HASH))
                 .hasSize(2).allSatisfy(transfer -> assertThat(transfer.requireComplete()).isTrue());

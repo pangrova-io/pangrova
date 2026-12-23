@@ -2883,8 +2883,27 @@ TIE_BREAK BY (o.sequence, o.observation_id);
   broadcast and ordinary adaptive hash-join splitting is not used. When
   parallel placement is disabled or cannot be proved, a single compute owner
   receives both original inputs.
-- Each compute owner rejects input above 65,536 rows or 64 MiB of charged
-  input and identity storage, and bounds retained output batch sizes. A hot
-  group is kept whole; cross-owner time-window splitting, spill and unbounded
-  groups are not supported by this operator. Dispatch requires a Worker that
-  advertises the Native relation; there is no ordinary-join fallback.
+- The default V1 compute owner rejects input above 65,536 rows or 64 MiB
+  of charged input and identity storage. An explicit V2
+  `RESOURCE_BUDGET (rows, bytes)` requires the original admitted memory and
+  spill grant and a complete externally published Shuffle before public
+  output. Dispatch requires a Worker that advertises the Native relation;
+  there is no ordinary-join fallback.
+- The V2 time-bucket candidate adds `TIME_BUCKET_NS width` after the resource
+  budget, for example `RESOURCE_BUDGET (100000, 100663296) TIME_BUCKET_NS 100000000`.
+  The width must be at least two nanoseconds, no larger than half the signed
+  BIGINT maximum, and strictly larger than the tolerance. A compatible
+  distributed HASH plan and a spare equality-key slot are required; otherwise
+  the explicit request fails closed. Each reference is routed to exactly one
+  home bucket. Each observation is scanned once and expanded through the
+  existing Native series into only the home and necessary adjacent buckets
+  (at most three); the original matching operation still chooses the one
+  winning observation, and the internal bucket is not a result field.
+  The actual expanded input, including halo rows, is subject to the original
+  task resource grant. The complete immutable producer publications and
+  untouched-bucket recovery contract are unchanged.
+- Time buckets are opt-in, not a change to ordinary V1 or V2 semantics. The
+  Java/serialized-plan tests and independent signed-boundary interval oracle
+  are not a substitute for the two-Worker packaged Native qualification.
+  Do not claim production skew throughput or general time-window splitting
+  until that same-revision qualification has passed.

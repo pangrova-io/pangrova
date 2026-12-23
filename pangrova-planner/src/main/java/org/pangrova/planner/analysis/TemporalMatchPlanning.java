@@ -78,6 +78,7 @@ public final class TemporalMatchPlanning {
         contract.resourceBudget().ifPresent(budget -> {
             options.add(Long.toString(budget.rows()));
             options.add(Long.toString(budget.bytes()));
+            budget.bucketWidthNs().ifPresent(width -> options.add(Long.toString(width)));
         });
         var hint = RelHint.builder(ExplicitTemporalJoin.PLANNER_HINT).hintOptions(options).build();
         var hints = new ArrayList<>(original.getHints());
