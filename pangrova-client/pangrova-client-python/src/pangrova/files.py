@@ -13,6 +13,7 @@ from itertools import islice
 from operator import index
 import re
 from typing import BinaryIO
+from time import monotonic
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from uuid import UUID
 from http.client import HTTPException
@@ -444,16 +445,18 @@ class FileClient:
         self._remaining(grant)
         return grant
 
-    def _remaining(self, grant: _Grant) -> float:
+    def _remaining(self, grant: _Grant, range_deadline: float | None = None) -> float:
         remaining = (grant.expires_at - datetime.now(timezone.utc)).total_seconds()
+        if range_deadline is not None:
+            remaining = min(remaining, range_deadline - monotonic())
         if remaining <= 0:
-            raise TimeoutError("FILE access grant expired; obtain a new authorized read")
+            raise TimeoutError("FILE access grant expired; obtain a new authorized read") from None
         return min(self._timeout, remaining)
 
     @contextmanager
     def _request(self, grant: _Grant, resource: str, method: str, *,
                  query: dict[str, str] | None = None, headers: dict[str, str] | None = None,
-                 data=None, query_grant: bool = True):
+                 data=None, query_grant: bool = True, range_deadline: float | None = None):
         fields = {"descriptor": grant.descriptor, "signature": grant.signature} if query_grant else {}
         if query:
             fields.update(query)
@@ -461,13 +464,18 @@ class FileClient:
         if fields:
             path += "?" + urlencode(fields)
         reuse_ack = resource.startswith("multipart/") and method in {"POST", "PUT"}
-        timeout = self._remaining(grant)
+        timeout = self._remaining(grant, range_deadline)
         with ExitStack() as stack:
             try:
                 response = stack.enter_context(self._worker_http.request(
-                    grant.origin, path, method, headers or {}, data, timeout, reuse_ack=reuse_ack))
+                    grant.origin, path, method, headers or {}, data, timeout, reuse_ack=reuse_ack,
+                    range_deadline=range_deadline))
             except (HTTPException, OSError):
+                if range_deadline is not None:
+                    self._remaining(grant, range_deadline)
                 raise ConnectionError("FILE Worker request could not complete") from None
+            if range_deadline is not None:
+                self._remaining(grant, range_deadline)
             if not 200 <= response.status < 300:
                 code = self._admission_refusal_code(response, resource, method)
                 raise RequestError(response.status, code, "FILE Worker rejected authorized operation")
@@ -487,11 +495,12 @@ class FileClient:
             pass  # Absence of complete Worker admission evidence remains ambiguous.
         return None
 
-    @staticmethod
-    def _read(response, limit: int) -> bytes:
+    def _read(self, response, limit: int, grant: _Grant, range_deadline: float) -> bytes:
         try:
             return response.read(limit)
         except (HTTPException, OSError):
+            # Report an expired grant rather than the watchdog's socket failure.
+            self._remaining(grant, range_deadline)
             # Do not chain URLs or signed descriptor-bearing exceptions.
             raise ConnectionError("FILE Worker stream could not complete") from None
 
@@ -650,13 +659,17 @@ class FileClient:
         if start == end and version.size != 0:
             raise ValueError("FILE range must be nonempty")
         grant = self._grant(version.location, "read")
+        # Convert the admitted wall-clock expiry to one monotonic deadline.
+        # An idle receive timeout cannot extend the admitted grant lifetime.
+        range_deadline = monotonic() + (grant.expires_at - datetime.now(timezone.utc)).total_seconds()
         headers = {"Accept": "application/octet-stream", "Accept-Encoding": "identity"}
         expected = end - start
         if version.strong_etag is not None:
             headers["If-Match"] = version.strong_etag
         if version.size:
             headers["Range"] = f"bytes={start}-{end - 1}"
-        with self._request(grant, "object", "GET", query={"version": version.version}, headers=headers) as response:
+        with self._request(grant, "object", "GET", query={"version": version.version}, headers=headers,
+                           range_deadline=range_deadline) as response:
             if version.size:
                 if (response.status != 206
                         or response.headers.get_all("Content-Range", ()) != [f"bytes {start}-{end - 1}/{version.size}"]):
@@ -677,9 +690,9 @@ class FileClient:
             def chunks():
                 remaining = expected
                 while remaining:
-                    self._remaining(grant)
-                    data = self._read(response, min(self._chunk_bytes, remaining))
-                    self._remaining(grant)
+                    self._remaining(grant, range_deadline)
+                    data = self._read(response, min(self._chunk_bytes, remaining), grant, range_deadline)
+                    self._remaining(grant, range_deadline)
                     if not data:
                         raise ProtocolError("FILE stream ended before declared range")
                     remaining -= len(data)

@@ -524,6 +524,14 @@ before provider clients and preserves cleanup failures. This does not impose a
 deadline on HEAD/body-open calls, provide an idle-read timeout, or actively revoke
 an otherwise unexpired ticket after an RBAC change.
 
+The Python SDK's exact `open_range` path additionally treats the received grant
+expiry as a monotonic deadline. After dispatching the range request, it can
+interrupt a blocked HTTP or TLS header/body read even if each individual socket
+receive remains within its idle timeout. This does not change the configured
+socket idle timeout or the negotiated transfer chunk size. Early close and
+expiry retire only the original non-reusable range connection; no retry or
+replacement grant is implicit.
+
 `version` is a provider-version precondition, not an HTTP entity tag or a request
 for historical content. A stale version returns `412`. Every download also pins
 the opened stream to the version observed during metadata lookup, even when the

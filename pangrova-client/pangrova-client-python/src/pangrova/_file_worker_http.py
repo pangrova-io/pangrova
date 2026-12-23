@@ -4,9 +4,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
 from select import select
-from socket import socket
+from socket import SHUT_RDWR, socket
 from ssl import SSLContext, SSLSocket, SSLWantReadError
-from threading import Lock
+from threading import Condition, Lock, Thread
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -41,6 +41,56 @@ class FileWorkerHttp:
         self._lock = Lock()
         self._idle: tuple[str, HTTPConnection, float] | None = None
         self._closed = False
+        self._deadline_changed = Condition(self._lock)
+        self._range_deadlines: dict[socket, float] = {}
+        self._watchdog: Thread | None = None
+
+    def _arm_range(self, sock: socket, deadline: float) -> None:
+        with self._deadline_changed:
+            if self._closed:
+                raise PangrovaError("FILE Worker transport is closed")
+            self._range_deadlines[sock] = deadline
+            if self._watchdog is None:
+                self._watchdog = Thread(target=self._watch_ranges, daemon=True, name="pangrova-file-deadlines")
+                try:
+                    self._watchdog.start()
+                except RuntimeError:
+                    self._watchdog = None
+                    self._range_deadlines.pop(sock, None)
+                    raise PangrovaError("Could not enforce the FILE range deadline") from None
+            self._deadline_changed.notify()
+
+    def _disarm_range(self, sock: socket) -> None:
+        with self._deadline_changed:
+            self._range_deadlines.pop(sock, None)
+            self._deadline_changed.notify()
+
+    def _watch_ranges(self) -> None:
+        # One watcher per active transport, not one timer/thread per request.
+        # The registry contains only currently armed non-reusable range sockets.
+        while True:
+            with self._deadline_changed:
+                if not self._range_deadlines:
+                    if self._closed or not self._deadline_changed.wait(_IDLE_SECONDS):
+                        if not self._range_deadlines:
+                            self._watchdog = None
+                            return
+                    continue
+                now = monotonic()
+                next_deadline = min(self._range_deadlines.values())
+                if next_deadline > now:
+                    self._deadline_changed.wait(next_deadline - now)
+                    continue
+                expired = [sock for sock, deadline in self._range_deadlines.items() if deadline <= now]
+                for sock in expired:
+                    del self._range_deadlines[sock]
+            # shutdown interrupts an aggregate HTTP/TLS read even if each recv
+            # was individually within its idle timeout. No socket is reused here.
+            for sock in expired:
+                try:
+                    sock.shutdown(SHUT_RDWR)
+                except OSError:
+                    pass  # Completion may have closed this exact socket already.
 
     def _borrow(self, origin: str, timeout: float, reuse_ack: bool) -> HTTPConnection:
         old = None
@@ -79,14 +129,21 @@ class FileWorkerHttp:
 
     @contextmanager
     def request(self, origin: str, path: str, method: str, headers: dict[str, str],
-                data, timeout: float, *, reuse_ack: bool) -> Iterator[HTTPResponse]:
+                data, timeout: float, *, reuse_ack: bool, range_deadline: float | None = None
+                ) -> Iterator[HTTPResponse]:
         """Issue exactly one origin-form request; only exact read-to-end JSON ACKs can return a socket."""
         connection = self._borrow(origin, timeout, reuse_ack)
         reusable = False
+        range_socket = None
         try:
             if not reuse_ack:
                 headers = {**headers, "Connection": "close"}
             connection.request(method, path, body=data, headers=headers)
+            if range_deadline is not None:
+                if reuse_ack or connection.sock is None:
+                    raise OSError("Cannot arm an exact non-reusable FILE range socket")
+                range_socket = connection.sock
+                self._arm_range(range_socket, range_deadline)
             with connection.getresponse() as response:
                 lengths = response.headers.get_all("Content-Length", ())
                 framed_ack = (reuse_ack and response.status == 200 and not response.will_close
@@ -95,12 +152,15 @@ class FileWorkerHttp:
                 yield response
                 reusable = framed_ack and response.isclosed() and response.length == 0
         finally:
+            if range_socket is not None:
+                self._disarm_range(range_socket)
             self._release(origin, connection, reusable)
 
     def close(self) -> None:
         """Seal new requests and close the idle socket; admitted requests retain their timeout."""
-        with self._lock:
+        with self._deadline_changed:
             self._closed = True
+            self._deadline_changed.notify()
             idle = self._idle
             self._idle = None
         if idle is not None:

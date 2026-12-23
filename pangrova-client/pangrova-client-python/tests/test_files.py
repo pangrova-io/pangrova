@@ -21,9 +21,11 @@ class FileFixture:
         self.etag = '"etag-42"'
         self.requests = []
         self.response_mode = "normal"
+        self.slow_disconnected = threading.Event()
+        self.slow_entered = threading.Event()
 
     @contextmanager
-    def worker(self):
+    def worker(self, tls=None):
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -96,6 +98,17 @@ class FileFixture:
                     self.send_header("ETag", owner.etag)
                     self.end_headers()
                     return
+                if owner.response_mode == "slow-headers":
+                    import time
+                    try:
+                        self.wfile.write(b"HTTP/1.1 206 Partial Content\r\n")
+                        for _ in range(24):
+                            self.wfile.write(b"X-Test-Delay: one\r\n")
+                            self.wfile.flush()
+                            time.sleep(0.05)
+                    except (BrokenPipeError, ConnectionResetError):
+                        owner.slow_disconnected.set()
+                    return
                 first, last = self.headers["Range"].removeprefix("bytes=").split("-")
                 start, stop = int(first), int(last) + 1
                 length = stop - start
@@ -118,6 +131,17 @@ class FileFixture:
                 if owner.response_mode == "ambiguous-transfer":
                     self.wfile.write(f"{length:x}\r\n".encode() + b"x" * length + b"\r\n0\r\n\r\n")
                     return
+                if owner.response_mode == "slow-drip" or (owner.response_mode == "slow-first" and start == 0):
+                    import time
+                    owner.slow_entered.set()
+                    try:
+                        for _ in range(length):
+                            self.wfile.write(b"x")
+                            self.wfile.flush()
+                            time.sleep(0.05)
+                    except (BrokenPipeError, ConnectionResetError):
+                        owner.slow_disconnected.set()
+                    return
                 if owner.response_mode == "short":
                     length //= 2
                 chunk = b"x" * (64 * 1024)
@@ -130,10 +154,16 @@ class FileFixture:
                     pass
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if tls is not None:
+            import ssl
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*tls)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}"
+            yield (f"https://localhost:{server.server_port}" if tls is not None
+                   else f"http://127.0.0.1:{server.server_port}")
         finally:
             server.shutdown()
             thread.join()
@@ -392,6 +422,98 @@ class FileClientTest(unittest.TestCase):
                 fixture.response_mode = "normal"
                 with files.open_range(version) as chunks:
                     self.assertEqual(b"".join(chunks), b"x" * 1024)
+
+    def test_expired_grant_interrupts_slow_body_and_headers_and_releases_socket(self):
+        from pathlib import Path
+        import time
+        tls = Path(__file__).resolve().parents[3] / (
+            "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls")
+        cert, key = str(tls / "localhost-cert.pem"), str(tls / "localhost-key.pem")
+        for transport in (None, (cert, key)):
+            for mode in ("slow-drip", "slow-headers"):
+                with self.subTest(tls=transport is not None, mode=mode):
+                    fixture = FileFixture(24)
+                    with fixture.worker(transport) as origin:
+                        coord = fixture.coord(origin)
+                        original = coord.override
+
+                        def short_grant(method, path, body):
+                            status, payload = original(method, path, body)
+                            if body["operation"] == "read":
+                                payload["expiresAtEpochMillis"] = int((datetime.now(timezone.utc)
+                                                                + timedelta(milliseconds=350)).timestamp() * 1000)
+                            return status, payload
+
+                        coord.override = short_grant
+                        with coordinator(coord) as url, Client(url, allow_insecure=True) as client:
+                            files = FileClient(client, worker_origins=[origin], allow_insecure=transport is None,
+                                               ca_file=cert if transport is not None else None,
+                                               timeout=3, chunk_bytes=24)
+                            version = files.stat(self.location)
+                            fixture.response_mode = mode
+                            started = time.monotonic()
+                            with self.assertRaises(TimeoutError):
+                                with files.open_range(version) as chunks:
+                                    list(chunks)
+                            elapsed = time.monotonic() - started
+                            self.assertLess(elapsed, 0.7, f"Expired grant held transport for {elapsed:.3f}s")
+                            self.assertTrue(fixture.slow_disconnected.wait(1))
+                            self.assertFalse(files._worker_http._range_deadlines)
+                            watcher = files._worker_http._watchdog
+                        self.assertIsNotNone(watcher)
+                        watcher.join(1)
+                        self.assertFalse(watcher.is_alive())
+
+    def test_expiring_one_range_does_not_cancel_another_active_range(self):
+        from concurrent.futures import ThreadPoolExecutor
+        fixture = FileFixture(48)
+        with fixture.worker() as origin:
+            coord = fixture.coord(origin)
+            original = coord.override
+
+            def short_grant(method, path, body):
+                status, payload = original(method, path, body)
+                if body["operation"] == "read":
+                    payload["expiresAtEpochMillis"] = int((datetime.now(timezone.utc)
+                                                            + timedelta(milliseconds=350)).timestamp() * 1000)
+                return status, payload
+
+            coord.override = short_grant
+            with coordinator(coord) as url, Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True, chunk_bytes=24)
+                version = files.stat(self.location)
+                fixture.response_mode = "slow-first"
+                def read_range(start, stop):
+                    with files.open_range(version, start=start, stop=stop) as chunks:
+                        return b"".join(chunks)
+
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    slow = executor.submit(read_range, 0, 24)
+                    self.assertTrue(fixture.slow_entered.wait(1))
+                    quick = executor.submit(read_range, 24, 48)
+                    self.assertEqual(quick.result(timeout=1), b"x" * 24)
+                    with self.assertRaises(TimeoutError):
+                        slow.result(timeout=1)
+                self.assertFalse(files._worker_http._range_deadlines)
+                self.assertTrue(fixture.slow_disconnected.wait(1))
+
+    def test_unavailable_deadline_watcher_fails_closed_and_allows_a_fresh_grant(self):
+        from unittest.mock import patch
+        from pangrova import PangrovaError
+        fixture = FileFixture(16)
+        with fixture.worker() as origin, coordinator(fixture.coord(origin)) as url:
+            with Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True)
+                version = files.stat(self.location)
+                with patch("pangrova._file_worker_http.Thread") as unavailable:
+                    unavailable.return_value.start.side_effect = RuntimeError("cannot spawn")
+                    with self.assertRaisesRegex(PangrovaError, "Could not enforce"):
+                        with files.open_range(version):
+                            self.fail("Unbounded range response admitted")
+                self.assertFalse(files._worker_http._range_deadlines)
+                self.assertIsNone(files._worker_http._watchdog)
+                with files.open_range(version) as chunks:
+                    self.assertEqual(b"".join(chunks), b"x" * 16)
 
     def test_redirect_denied_and_early_close_then_resume(self):
         fixture = FileFixture(1024 * 1024)
