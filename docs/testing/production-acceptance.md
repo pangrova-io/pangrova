@@ -169,6 +169,125 @@ recovery certificate. The real deployment acceptance driver
 an independent same-source qualification. It is not automatically called
 by this reporting utility or by the synthetic SDK contract suite.
 
+### Predeclare and enforce the scoped logical observation
+
+For a required evidence campaign, the aggregator additionally accepts
+`--observation-plan /private/approved-observation.json` and optional
+`--ledger /private/new-ledger.sqlite`. The plan is fixed before measurements.
+Its ordered manifest roster digest is SHA-256 of the concatenated ASCII
+SHA-256 hex digests of the original manifest files, each followed by LF, in
+the exact independent JSONL index order. Do not calculate the approval hash
+from a substituted post-run cohort. The CLI verifies that exact roster.
+
+The following Python code illustrates preparation of the declaration using an
+operator-approved roster digest, timestamp and preapproved thresholds. The
+values shown here for latency, request and throughput are examples, not
+release SLOs; replace them before executing:
+
+```python
+import json
+import os
+from pathlib import Path
+
+ns = 1_000_000_000
+start = int(os.environ["APPROVED_START_WALL_NS"])
+plan = {
+    "contract": "observed-file-campaign-plan-v1",
+    "profile": "24h",
+    "tier": "initial",
+    "build_reference": os.environ["BUILD_SHA"],
+    "cache_observation": "initial",
+    "ordered_manifest_sha256": os.environ["APPROVED_ROSTER_SHA256"],
+    "start_wall_ns": start,
+    "stop_wall_ns": start + (24 * 3600 + 10) * ns,
+    "minimum_host_fingerprints": 2,
+    "maximum_under_target_ns": 10 * ns,
+    "maximum_completion_gap_ns": 10 * ns,
+    "maximum_envelope_overhead_ns": 2 * ns,
+    "maximum_first_byte_p99_ns": 100_000_000,
+    "maximum_completion_p99_ns": ns,
+    "maximum_requests_per_sample": 10,
+    "minimum_samples_per_second": 10,
+    "minimum_mib_per_second": 10,
+}
+with Path("/private/approved-observation.json").open("x", encoding="utf-8") as out:
+    json.dump(plan, out, sort_keys=True)
+```
+
+The fixed tier targets are not caller-reducible: 1 TB/1M/8,
+10 TB/10M/32, 100 TB/100M/128; decimal byte counts and a minimum number of
+independent logical samples are used. For `petabyte`, the minimum byte
+target is 1 PB and the plan requires explicit positive
+`minimum_distinct_samples` and `minimum_concurrent_readers`.
+Profiles are `24h`, `72h` and `7d-window` (604800 seconds). The last is
+a duration of observed read evidence, **not** evidence of shadow traffic.
+Use a window at least the profile duration plus any declared interruption
+allowance; actual measured qualifying interval coverage must still be at
+least the full duration. Maximum aggregate under-target duration and
+completion-gap limits must be declared and cannot exceed 300 seconds.
+The process envelope overhead bound cannot exceed 60 seconds.
+
+The benchmark records actual start and finish offsets of each completed
+verified read against its monotonic process clock, with an observed wall
+origin. The campaign validates those offsets against receipt elapsed time,
+rejects missing timing and out-of-window process observations, and merges
+overlapping read intervals within each process so two threads do not count
+as two readers. It checks overlapping measured intervals across observed
+host fingerprints and the largest gap between sample completions, including
+the window boundaries. Wall-clock correspondence between hosts remains
+unattested, and a host can forge a different fingerprint or process ID. These
+client observations are not trusted independent attestation. Even if this gate passes, it cannot show truly separate physical
+hosts, GPU-feed demand, actual backend physical inventory or continuously
+calibrated server activity. Independently attest all of these.
+
+The volume checks count only completely verified logical object-version
+bytes and a conservative lower bound of distinct logical samples based on
+unique sample IDs and exact ranges; they do not measure physical storage
+allocation or prove independent corpus membership. Preapprove physical
+inventory, immutable corpus membership and actual hardware separately.
+The p50/p95/p99 use nearest-rank over recorded sample latency; successful
+reads only count after exact-byte verification. Throughput is measured
+over the full declared wall window, not a convenient subset.
+
+```bash
+python3 pangrova-client/pangrova-client-python/acceptance/multimodal_file_campaign.py \
+  --index /private/campaign-initial.jsonl --build-reference "$BUILD_SHA" \
+  --cache-observation initial --tier initial \
+  --observation-plan /private/approved-observation.json \
+  --ledger /private/new-ledger.sqlite --report /private/new-strict-campaign.json
+```
+
+A failed threshold preserves a report labelled `failed-observed-logical-plan`
+and returns exit 2. An invalid declaration, substituted roster or invalid
+raw receipt fails closed rather than producing a valid measurement report.
+Keep partial ledgers from invalid runs separately as failed diagnostics.
+The optional new SQLite output is private and the successful structural
+report binds its byte digest, including when a measured threshold fails.
+It grows with actual samples/intervals; provision adequate storage and
+preserve raw shard reports. The ledger records each input manifest/report
+byte digest and request-set digest by shard order so those independent raw
+inputs remain auditable. A pass is only `passed-observed-logical-plan`
+nested under `observed-file-evidence-only`, not production readiness.
+
+### Independent deployment work still required
+
+Use `run_multimodal.sh` against every planned real versioned store/backend
+with the approved Stage and managed table identity; it exercises a bounded
+same-source SQL/Flight/FILE pilot, not a scale workload. Record actual
+Native, SDK, runtime image and provider inventory, physical storage and
+reader hosts, actual cache state, CPU/memory/spill, WAL/transactions/lock
+wait, external decode/GPU wait and costs. Keep original production
+acceptance campaigns for independently consumed typed TPC results with
+real topology/resource sampling: sustain for the 24-hour baseline, soak
+for at least 72 hours, and the operator-driven Coordinator/Worker loss and
+upgrade/rollback phases. This does not demonstrate a multimodal fault or
+shadow run just because the TPC workload passed. Credential rotation,
+revocation, corrupted pages, lost acknowledgement and actual media
+read/write/GC recovery each need an authorized isolated deployment
+observation; the 7-day shadow/canary and rollback must independently verify
+the exact baseline/candidate media, publication and recovery evidence.
+Do not substitute this observational calculator for those deployment gates.
+
 ## Independent-process feature evidence
 
 For a local role package, run the relevant client scenarios and record their

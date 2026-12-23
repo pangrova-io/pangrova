@@ -90,7 +90,8 @@ def _read_expected(files, checkpoint, expected_digest, window_bytes, clock, canc
     if first is None:
         raise ValueError("Benchmark interval returned no bytes")
     return {"bytes": count, "worker_requests": requests, "first_byte_ns": first - started,
-            "elapsed_ns": finished - started}
+            "elapsed_ns": finished - started, "_started_monotonic_ns": started,
+            "_finished_monotonic_ns": finished}
 
 
 def request_set_digest(jobs):
@@ -122,6 +123,9 @@ def measure(jobs, factory, *, parallelism, window_bytes, cache_label, reference,
             evidence = _read_expected(files, checkpoint, digest, window_bytes, clock, cancelled)
             return {"id": identity, **evidence}
 
+    # Relative timing is measured by the same monotonic clock as each FILE read.
+    # The wall origin is only an observation, not synchronized-host attestation.
+    wall_origin_ns = time.time_ns()
     started = clock()
     completed = {}
     items = iter(jobs.items())
@@ -142,6 +146,10 @@ def measure(jobs, factory, *, parallelism, window_bytes, cache_label, reference,
             raise
     evidence = [completed[name] for name in jobs]
     elapsed_ns = clock() - started
+    sample_time_offsets = [{"id": item["id"],
+                            "started_offset_ns": item.pop("_started_monotonic_ns") - started,
+                            "finished_offset_ns": item.pop("_finished_monotonic_ns") - started}
+                           for item in evidence]
     if elapsed_ns <= 0:
         raise ValueError("Invalid benchmark duration")
     bytes_read = sum(item["bytes"] for item in evidence)
@@ -155,7 +163,9 @@ def measure(jobs, factory, *, parallelism, window_bytes, cache_label, reference,
             "verified_mib_per_s": bytes_read * 1_000_000_000 / (elapsed_ns * 1024**2),
             "worker_requests": requests, "worker_requests_per_sample": requests / len(evidence),
             "first_byte": _mc_latency(evidence, "first_byte_ns"), "completion": _mc_latency(evidence, "elapsed_ns"),
-            "samples": evidence}
+            "samples": evidence,
+            "measurement_timing": {"wall_origin_ns": wall_origin_ns,
+                                   "sample_time_offsets": sample_time_offsets}}
 
 
 def main():

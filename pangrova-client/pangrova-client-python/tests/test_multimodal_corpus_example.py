@@ -36,6 +36,7 @@ class CorpusHttpFixture:
         self.upload_counter = 0
         self.ranges = 0
         self.read_intervals = []
+        self.before_range = None
         self.part_count = 0
         self.list_calls = 0
         self.auth_forwarded = False
@@ -206,6 +207,8 @@ class CorpusHttpFixture:
                     return
                 owner.ranges += 1
                 owner.read_intervals.append((path, start, stop))
+                if owner.before_range is not None:
+                    owner.before_range(start, stop)
                 self.send_response(206)
                 self.send_header("Content-Range", f"bytes {start}-{stop-1}/{metadata['size']}")
                 self.send_header("Content-Length", str(stop-start))
