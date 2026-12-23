@@ -967,6 +967,9 @@ final class QueryBootstrap {
             indexing.validateSnapshotPin(job);
             return;
         }
+        if (job.dependencySet().nativeGeneratedVectorIdentity(job.sourceId(), job.sourceSnapshot()).isPresent()) {
+            throw new IllegalStateException("Generated ANN requires the original live model measurement owner");
+        }
         var queryIndexing = moduleBootstrap.getIndexQueryBootstrap();
         if (queryIndexing != null) {
             queryIndexing.validateSnapshotPin(job);

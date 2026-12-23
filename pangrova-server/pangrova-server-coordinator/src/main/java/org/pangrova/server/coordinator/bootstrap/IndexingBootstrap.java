@@ -103,6 +103,19 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
     private final java.util.concurrent.ConcurrentMap<String, TrustedNativeIndexOutput> nativeIndexOutputs =
             new java.util.concurrent.ConcurrentHashMap<>();
 
+    synchronized void installGeneratedAnnInput(
+            org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildMetadataStore publications,
+            org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver.MeasurementAuthority measurement) {
+        if (nativeIndexBuildService == null || artifactBuildStore == null) {
+            throw new IllegalStateException("Generated ANN needs the original durable indexing service");
+        }
+        var resolver = new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
+                publications, artifactBuildStore, nativeIndexBuildService::validateSnapshotPin);
+        nativeIndexBuildService.installGeneratedAnnInput(
+                new org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver(
+                        resolver, artifactBuildStore, measurement));
+    }
+
     synchronized void installNativeIndexOutput(
             org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole verified,
             org.pangrova.server.bootstrap.NativeIndexOutputConfiguration configuration) {

@@ -111,6 +111,11 @@ final class NativeIndexBuildSource {
 
     static ConnectorTableMetadata.Column resolveColumn(
             IndexDescriptor descriptor, String columnName, ConnectorReadSelection selected) {
+        return resolveColumn(descriptor, columnName, selected, false);
+    }
+
+    static ConnectorTableMetadata.Column resolveColumn(IndexDescriptor descriptor, String columnName,
+            ConnectorReadSelection selected, boolean bindGeneratedInput) {
         var fields = selected.schemaIdentity().orElseThrow().fields();
         try {
             if (!IndexSchemaFingerprint.of(descriptor.columnNames(), fields)
@@ -118,7 +123,7 @@ final class NativeIndexBuildSource {
                 throw validation("Native index selected schema differs from its persisted declaration");
             }
             var column = IndexSchemaFingerprint.resolveExactColumn(columnName, fields);
-            if (!org.pangrova.coordinator.indexing.PhysicalIndexColumnAuthority.supports(
+            if (!bindGeneratedInput && !org.pangrova.coordinator.indexing.PhysicalIndexColumnAuthority.supports(
                     selected, java.util.List.of(column.name()))) {
                 throw validation("Native index requires physical stored input, not an unbound generated overlay");
             }

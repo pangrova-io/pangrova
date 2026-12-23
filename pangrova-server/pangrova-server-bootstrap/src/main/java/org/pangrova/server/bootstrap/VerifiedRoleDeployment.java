@@ -184,6 +184,13 @@ public final class VerifiedRoleDeployment {
         return verify(key, manifest, coordinator, runningWorker, Set.of(role)).get(role);
     }
 
+    /** Re-read the currently deployed independent measurement authority; absence or replacement is not cached. */
+    public static VerifiedRole verifiedGeneratedAnnModel(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.GENERATED_ANN_MODEL_ARTIFACT;
+        return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
+    }
+
     /** Verify the independent generated-value writer against both packaged role artifacts. */
     public static VerifiedRole verifiedGeneratedValuesOutput(Path key, Path manifest, Path coordinator,
             Optional<Path> runningWorker) throws IOException, GeneralSecurityException {

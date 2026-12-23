@@ -147,6 +147,7 @@ public final class CoordinatorBootstrap {
     private CoordinatorRetainedStageFileDeployment retainedStageFileRead;
     private CoordinatorNativeIndexRetirementDeployment nativeIndexRetirement;
     private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
+    private volatile CoordinatorGeneratedAnnModelDeployment generatedAnnModel;
     private CoordinatorGeneratedValuesReadDeployment generatedValuesRead;
     private CoordinatorGeneratedValuesOutputDeployment generatedValuesOutput;
     private HttpBootstrap http;
@@ -867,6 +868,14 @@ public final class CoordinatorBootstrap {
         if (nativeIndexOutput != null) {
             indexing.installNativeIndexOutput(nativeIndexOutput.proof(), nativeIndexOutput.geometry());
         }
+        if (generatedAnnModel != null) {
+            if (nativeIndexOutput == null || !config.role().isQuery()) {
+                throw new IllegalStateException(
+                        "Generated ANN requires a combined Coordinator and signed Native writer");
+            }
+            indexing.installGeneratedAnnInput(artifactStores.generatedPublications(metadataDataSource),
+                    this::measureGeneratedAnnModel);
+        }
         if (nativeIndexRetirement != null) {
             indexing.installNativeIndexRetirement(nativeIndexRetirement.proof(), nativeIndexRetirement.geometry(),
                     nativeIndexRetirement.credentialRef(),
@@ -1401,6 +1410,33 @@ public final class CoordinatorBootstrap {
     }
 
     /** Install the exact writer beside the original producer and durable dispatch owner. */
+    synchronized void configureGeneratedAnnModel(CoordinatorGeneratedAnnModelDeployment installed) {
+        if (generatedAnnModel != null || !lifecycle.canConfigureStartup()) {
+            throw new IllegalStateException("Generated ANN measurement must be installed before startup");
+        }
+        generatedAnnModel = java.util.Objects.requireNonNull(installed);
+    }
+
+    private String measureGeneratedAnnModel(
+            org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver.Measurement request,
+            org.pangrova.protocol.v2.CapabilityRef build) {
+        var writer = nativeIndexOutput;
+        var workerManager = getWorkerManager();
+        if (writer == null || workerManager == null || !writer.geometry().tenant().equals(request.tenant())) {
+            throw new IllegalStateException("Generated ANN requires the original signed registered Native writer");
+        }
+        var writers = workerManager.getActiveWorkers().stream().filter(worker -> writer.enrolledWriters().stream()
+                .anyMatch(entry -> entry.workerId().equals(worker.workerId())
+                        && entry.executionIdentity().equals(worker.workerExecutionIdentity()))).toList();
+        var model = request.model();
+        var scope = new org.pangrova.server.bootstrap.GeneratedAnnModelMeasurement.Scope(request.tenant(),
+                request.catalog(), request.catalogDeploymentSha256(), request.source(), request.snapshot(),
+                request.target(), request.artifact(), request.generation(), request.manifestSha256(),
+                model.logicalName(), model.incarnation(), model.configurationVersion(), model.deploymentVersion(),
+                model.signature());
+        return generatedAnnModel.require(scope, build, writers).loadedModelArtifactSha256();
+    }
+
     synchronized void configureNativeIndexOutput(CoordinatorNativeIndexOutputDeployment installed) {
         if (nativeIndexOutput != null || !lifecycle.canConfigureStartup()) {
             throw new IllegalStateException("Native index output must be configured once before startup");

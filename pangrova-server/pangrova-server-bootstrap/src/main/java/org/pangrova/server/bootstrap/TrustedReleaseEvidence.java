@@ -102,7 +102,7 @@ public final class TrustedReleaseEvidence {
                 case NATIVE_INDEX_VERSIONED_OUTPUT, NATIVE_INDEX_VERSIONED_READ, NATIVE_INDEX_EXACT_RETIREMENT,
                         GENERATED_INPUT_WITNESS_LOCAL_READ, GENERATED_INPUT_WITNESS_VERSIONED_READ,
                         GENERATED_VALUES_VERSIONED_OUTPUT,
-                        GENERATED_VALUES_VERSIONED_READ,
+                        GENERATED_VALUES_VERSIONED_READ, GENERATED_ANN_MODEL_ARTIFACT,
                         OFFICIAL_INDEX_RETAINED_CREATE_PAIR, OFFICIAL_SCALAR_INDEX_BUILD,
                         OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_SCALAR_INDEX_SELECTED_READ -> 1;
                 case PAIMON_OSS_LOGICAL_READ, PAIMON_SNAPSHOT_HISTORY, PAIMON_ORIGINAL_SDK_WRITE,
@@ -257,6 +257,10 @@ public final class TrustedReleaseEvidence {
                     .anyMatch(cohort -> !cohort.matches("FILE:FROZEN_NATIVE_CHILD_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Native FILE write requires an independently accepted cohort");
             }
+            if (role == TrustedReleaseRole.GENERATED_ANN_MODEL_ARTIFACT
+                    && !cohorts.equals(Set.of("GENERATED_ANN:MEASURED_MODEL_V1:" + acceptanceSha256))) {
+                throw new IllegalArgumentException("Generated ANN requires a dedicated measured model report");
+            }
             var externalCohort = ExternalMetadataReleaseCohort.forRole(role);
             if (externalCohort.isPresent() && !cohorts.equals(Set.of(externalCohort.orElseThrow().name()))) {
                 throw new IllegalArgumentException("External metadata role requires its exact storage cohort");
@@ -337,6 +341,14 @@ public final class TrustedReleaseEvidence {
             }
             return externalReadReport.clone();
         }
+        /** Returns only the exact immutable, independently accepted generated ANN measurement report. */
+        public byte[] generatedAnnModelReport() {
+            if (acceptance.role() != TrustedReleaseRole.GENERATED_ANN_MODEL_ARTIFACT) {
+                throw new IllegalStateException("No independently measured generated ANN model role");
+            }
+            return externalReadReport.clone();
+        }
+
         private final Artifacts observed;
         private final Optional<ExternalMetadataArtifact> externalMetadataArtifact;
         private final Optional<OfficialIndexJointRelease.Trace> officialIndexJointTrace;
@@ -524,7 +536,8 @@ public final class TrustedReleaseEvidence {
             return verifyOfficialIndexJointReport(acceptance, observed, observation.acceptanceReport());
         }
         if (acceptance.role() == TrustedReleaseRole.PAIMON_V161_OSS_READ
-                || acceptance.role() == TrustedReleaseRole.LANCE_V241_OSS_READ) {
+                || acceptance.role() == TrustedReleaseRole.LANCE_V241_OSS_READ
+                || acceptance.role() == TrustedReleaseRole.GENERATED_ANN_MODEL_ARTIFACT) {
             try (var input = java.nio.file.Files.newInputStream(observation.acceptanceReport(),
                     java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                 int limit = 1024 * 1024;
