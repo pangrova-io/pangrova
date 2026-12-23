@@ -169,11 +169,11 @@ final class PaimonDatasetEnrollmentTests {
                 Long.toString(sources.icebergSelection().snapshotId().orElseThrow()));
         String sql = "SELECT p.id AS paimon_id, p.region AS region, i.id AS iceberg_id FROM "
                 + sources.paimon() + " p JOIN " + sources.iceberg() + " i ON p.id=i.id";
-        return CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of(
+        return CanonicalJsonMapper.writeValueAsStringUnchecked(DatasetProducerConsistencyFixture.attest(Map.of(
                 "source_snapshots", versions, "source_query", sql,
                 "schema", Map.of("paimon_id", "BIGINT", "region", "VARCHAR", "iceberg_id", "BIGINT"),
                 "lineage", versions.keySet().stream().sorted().toList(), "read_strategy", "SNAPSHOT",
-                "retention_until_epoch_ms", until.toEpochMilli()));
+                "retention_until_epoch_ms", until.toEpochMilli())));
     }
 
     static TrainingDatasetStatementService service(Fixture fixture, JdbcTrainingDatasetLifecycleStore lifecycle,

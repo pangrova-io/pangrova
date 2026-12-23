@@ -501,6 +501,9 @@ public final class TrainingDatasetStatementService {
                         ? validator.validatePublic(statement.definitionJson(),
                                 servingPolicy.publicMaterializedEnabled())
                         : validator.validate(statement.definitionJson());
+        if (mode == DatasetCreationMode.PUBLIC) {
+            validator.requireProducerSourceConsistency(definition);
+        }
         var externalMedia = TrainingDatasetDefinitionValidator.externalMedia(definition);
         if (externalMedia.isPresent() && (mode != DatasetCreationMode.PUBLIC || externalMediaProofs.isEmpty())) {
             throw invalid("External Dataset media is unavailable without its authorized proof role");

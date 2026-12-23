@@ -550,10 +550,22 @@ Ordered split reads require separate execution and replay evidence.
 
 The version vector is explicit per-source, for example `A@old` and `B@new`.
 Independent later commits and mutable tags cannot replace either retained
-numeric snapshot or its physical identity. Dataset retention is not a
-globally simultaneous snapshot, distributed transaction or atomic cut;
-applications needing cross-source consistency supply an already consistent
-version set.
+numeric snapshot or its physical identity. New public multi-source Dataset
+definitions require a `source_consistency` object containing:
+
+- `kind`: `PRODUCER_ATTESTED_VERSION_VECTOR_V1`.
+- `source_vector_sha256`: SHA-256 of the canonical `source_snapshots` JSON
+  object (sorted keys, compact JSON, UTF-8, snapshot tokens remain strings).
+- `producer_evidence_sha256`: SHA-256 of the producer's external evidence
+  artifact documenting why these particular versions belong together.
+
+The server checks that the reference covers this exact vector and freezes
+both digests into the same Dataset definition and publication identity. It
+does not fetch or independently verify the artifact or establish a globally
+simultaneous snapshot, distributed transaction or atomic cut. All original
+per-source authorization, publication and retention checks still apply. A
+previously published root without the new field remains readable without
+being rewritten or acquiring a retroactive attestation.
 
 ### Stable physical locator page qualification
 

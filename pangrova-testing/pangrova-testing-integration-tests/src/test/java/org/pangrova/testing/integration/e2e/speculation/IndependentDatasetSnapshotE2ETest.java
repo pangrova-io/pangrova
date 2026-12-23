@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
+import org.pangrova.testing.integration.catalog.DatasetProducerConsistencyFixture;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -156,10 +157,10 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                 }
                 processes.command("INSERT INTO " + source + " VALUES (11, 56)", FLIGHT);
                 Instant retention = Instant.now().plus(Duration.ofMinutes(3));
-                String definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
+                String definition = JsonMapperFactory.shared().writeValueAsString(DatasetProducerConsistencyFixture.attest(Map.of(
                         "source_snapshots", snapshots, "source_query", query,
                         "schema", Map.of("id", "BIGINT", "score", "BIGINT"), "lineage", List.copyOf(snapshots.keySet()),
-                        "retention_until_epoch_ms", retention.toEpochMilli(), "read_strategy", "SNAPSHOT"));
+                        "retention_until_epoch_ms", retention.toEpochMilli(), "read_strategy", "SNAPSHOT")));
                 processes.query("CREATE TRAINING DATASET " + DATASET + " VERSION 1 AS '"
                         + definition.replace("'", "''") + "'", FLIGHT);
                 processes.query("ALTER TRAINING DATASET " + DATASET + " PUBLISH VERSION 1", FLIGHT);

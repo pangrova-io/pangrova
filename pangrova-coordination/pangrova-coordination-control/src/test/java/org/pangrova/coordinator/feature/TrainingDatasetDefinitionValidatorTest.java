@@ -345,6 +345,39 @@ class TrainingDatasetDefinitionValidatorTest {
     }
 
     @Test
+    void newMultiSourceEvidenceBindsTheExactVectorWithoutRewritingAnOldDefinition() throws Exception {
+        var mapper = org.pangrova.common.json.JsonMapperFactory.shared();
+        var old = DEFINITION.replace("\"lake.raw.source\":\"42\"",
+                "\"other.raw.second\":\"7\",\"lake.raw.source\":\"42\"")
+                .replace("[\"lake.raw.source\"]", "[\"lake.raw.source\",\"other.raw.second\"]")
+                .replace("MATERIALIZED", "SNAPSHOT");
+        var historical = validator.validatePublic(old, false);
+        assertThatThrownBy(() -> validator.requireProducerSourceConsistency(historical))
+                .hasMessageContaining("requires producer source consistency evidence");
+        validator.requireProducerSourceConsistency(validator.validate(DEFINITION));
+        var submitted = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree(old);
+        var evidence = org.pangrova.ai.control.feature.DatasetSourceConsistencyEvidence.reference(
+                submitted.path("source_snapshots"), "b".repeat(64));
+        submitted.set("source_consistency", evidence);
+        var admitted = validator.validatePublic(submitted.toString(), false);
+        validator.requireProducerSourceConsistency(admitted);
+        assertThat(admitted.sha256()).isNotEqualTo(historical.sha256());
+        assertThat(validator.validatePublic(old, false)).isEqualTo(historical);
+        var reordered = submitted.deepCopy();
+        reordered.putObject("source_snapshots").put("lake.raw.source", "42").put("other.raw.second", "7");
+        assertThat(validator.validatePublic(reordered.toString(), false)).isEqualTo(admitted);
+        reordered.putObject("source_snapshots").put("lake.raw.source", "43").put("other.raw.second", "7");
+        assertThatThrownBy(() -> validator.validatePublic(reordered.toString(), false))
+                .hasMessageContaining("differs from the exact source vector");
+        assertThatThrownBy(() -> validator.validatePublic(admitted.canonicalJson().replace(
+                "\"source_consistency\":", "\"source_consistency\":null,\"source_consistency\":"), false))
+                .hasMessageContaining("strict JSON");
+        evidence.put("kind", "GLOBAL_COMMIT");
+        assertThatThrownBy(() -> validator.validatePublic(submitted.toString(), false))
+                .hasMessageContaining("Invalid producer source consistency evidence");
+    }
+
+    @Test
     void retainedSingletonPreservesTheExactManagedBlobRowContract() {
         var blob = DEFINITION.replace("MATERIALIZED", "SNAPSHOT")
                 .replace("VARCHAR", "ROW(data VARBINARY, uri VARCHAR)");

@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
+import org.pangrova.testing.integration.catalog.DatasetProducerConsistencyFixture;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.junit.jupiter.api.Test;
@@ -332,10 +333,10 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         var sources = List.of(WHOLE_SOURCE, ARCHIVE, PARTITION_SOURCE);
         String sql = sources.stream().map(table -> "SELECT id FROM " + table)
                 .collect(java.util.stream.Collectors.joining(" UNION ALL "));
-        String definition = mapper.writeValueAsString(Map.of("source_snapshots", snapshots,
+        String definition = mapper.writeValueAsString(DatasetProducerConsistencyFixture.attest(Map.of("source_snapshots", snapshots,
                 "source_query", sql, "schema", Map.of("id", "BIGINT"), "lineage", sources,
                 "retention_until_epoch_ms", Instant.now().plus(Duration.ofMinutes(15)).toEpochMilli(),
-                "read_strategy", "MATERIALIZED"));
+                "read_strategy", "MATERIALIZED")));
         processes.query("CREATE TRAINING DATASET " + name + " VERSION 1 AS '"
                 + definition.replace("'", "''") + "'", FLIGHT);
         processes.query("ALTER TRAINING DATASET " + name + " PUBLISH VERSION 1", FLIGHT);
@@ -587,13 +588,13 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
             throws Exception {
         var sources = snapshots.containsKey(ARCHIVE)
                 ? List.of(WHOLE_SOURCE, ARCHIVE, PARTITION_SOURCE) : List.of(WHOLE_SOURCE, PARTITION_SOURCE);
-        String definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
+        String definition = JsonMapperFactory.shared().writeValueAsString(DatasetProducerConsistencyFixture.attest(Map.of(
                 "source_snapshots", snapshots,
                 "source_query", sources.stream().map(source -> "SELECT id FROM " + source)
                         .collect(java.util.stream.Collectors.joining(" UNION ALL ")),
                 "schema", Map.of("id", "BIGINT"), "lineage", sources,
                 "retention_until_epoch_ms", Instant.now().plus(Duration.ofMinutes(15)).toEpochMilli(),
-                "read_strategy", "SNAPSHOT"));
+                "read_strategy", "SNAPSHOT")));
         processes.query("CREATE TRAINING DATASET " + DATASET + " VERSION 1 AS '"
                 + definition.replace("'", "''") + "'", FLIGHT);
         processes.query("ALTER TRAINING DATASET " + DATASET + " PUBLISH VERSION 1", FLIGHT);

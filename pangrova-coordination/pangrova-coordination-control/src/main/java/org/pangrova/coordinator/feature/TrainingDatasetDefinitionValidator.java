@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetDefinitionJson;
+import org.pangrova.ai.control.feature.DatasetSourceConsistencyEvidence;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.common.text.Utf8Order;
@@ -178,6 +179,19 @@ final class TrainingDatasetDefinitionValidator {
         return validate(raw, materializedQualified);
     }
 
+    /** New public multi-source admission requires an explicit producer reference. */
+    void requireProducerSourceConsistency(Definition definition) {
+        if (definition.sources().size() > 1) {
+            try {
+                if (!STRICT.readTree(definition.canonicalJson()).has(DatasetSourceConsistencyEvidence.FIELD)) {
+                    throw invalid("New public multi-source Dataset requires producer source consistency evidence");
+                }
+            } catch (JsonProcessingException malformed) {
+                throw invalid("Invalid immutable Dataset definition");
+            }
+        }
+    }
+
     private Definition validate(String raw, boolean materializedQualification) {
         if (raw == null || raw.isBlank() || raw.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) {
             throw invalid("Training Dataset definition must be non-empty and at most 1 MiB");
@@ -199,11 +213,20 @@ final class TrainingDatasetDefinitionValidator {
                 throw invalid("Media quality and derivation require an original retained external-media declaration");
             }
             boolean tensors = fields.remove(TrainingDatasetTensorLayout.FIELD);
+            boolean sourceConsistency = fields.remove(DatasetSourceConsistencyEvidence.FIELD);
             if (!DATASET_FIELDS.equals(fields)) {
                 throw invalid("Dataset definition must contain only and all supported fields");
             }
             var strategy = strategy(root);
             var selected = requireSources(root);
+            if (sourceConsistency) {
+                try {
+                    DatasetSourceConsistencyEvidence.requireMatch(root.path(DatasetSourceConsistencyEvidence.FIELD),
+                            root.path("source_snapshots"));
+                } catch (IllegalArgumentException mismatch) {
+                    throw invalid(mismatch.getMessage());
+                }
+            }
             if (externalMedia && (selected.size() != 1 || strategy != TrainingDatasetReadStrategy.SNAPSHOT)) {
                 throw invalid("External media requires the original singleton SNAPSHOT Dataset cohort");
             }

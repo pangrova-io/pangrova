@@ -326,17 +326,39 @@ class PaimonMixedDatasetServiceIntegrationTest {
                     return;
                 }
                 var name = Identifier.of("ice", "ml", "mixed_service");
-                var json = CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of("source_query", sql,
+                var inputs = Map.of("source_query", sql,
                         "source_snapshots", snapshots, "schema", Map.of("id", "BIGINT"),
                         "lineage", snapshots.keySet().stream().sorted().toList(),
-                        "retention_until_epoch_ms", retention.toEpochMilli(), "read_strategy", "SNAPSHOT"));
+                        "retention_until_epoch_ms", retention.toEpochMilli(), "read_strategy", "SNAPSHOT");
+                var oldWithoutAttestation = CanonicalJsonMapper.writeValueAsStringUnchecked(inputs);
+                var missing = new CreateTrainingDatasetStatement(name, 1, false, oldWithoutAttestation);
+                assertThatThrownBy(() -> service.create(missing, caller))
+                        .hasMessageContaining("requires producer source consistency evidence");
+                var key = TrainingDatasetStatementService.key(name, 1, caller);
+                assertThat(store.find(key)).isEmpty();
+                var attested = DatasetProducerConsistencyFixture.attest(inputs);
+                var json = CanonicalJsonMapper.writeValueAsStringUnchecked(attested);
+                var wrong = (com.fasterxml.jackson.databind.node.ObjectNode) CanonicalJsonMapper.readValueUnchecked(
+                        json, com.fasterxml.jackson.databind.JsonNode.class);
+                ((com.fasterxml.jackson.databind.node.ObjectNode) wrong.path("source_consistency"))
+                        .put("source_vector_sha256", "0".repeat(64));
+                assertThatThrownBy(() -> service.create(new CreateTrainingDatasetStatement(
+                        name, 1, false, wrong.toString()), caller))
+                        .hasMessageContaining("differs from the exact source vector");
+                assertThat(store.find(key)).isEmpty();
                 var created = service.create(new CreateTrainingDatasetStatement(name, 1, false, json), caller);
                 assertThat(created.state()).isEqualTo(TrainingDatasetState.DEFINED);
                 assertThat(created.definition().publicSnapshotVector()).isTrue();
                 var published = service.publish(new PublishTrainingDatasetStatement(name, 1), caller);
                 assertThat(published.state()).isEqualTo(TrainingDatasetState.PUBLISHED);
                 assertThat(published.pinState()).isEqualTo(TrainingDatasetPinState.PINNED);
-                var key = published.definition().key();
+                assertThat(published.definition().key()).isEqualTo(key);
+                var stored = new JdbcFeatureCatalogStore(db).findTrainingDataset(key.id(), key.version()).orElseThrow();
+                var frozen = CanonicalJsonMapper.readValueUnchecked(stored.definitionJson(),
+                        com.fasterxml.jackson.databind.JsonNode.class);
+                assertThat(frozen.path("source_consistency")).isEqualTo(attested.get("source_consistency"));
+                assertThat(stored.definitionSha256()).isEqualTo(
+                        org.pangrova.ai.control.feature.DatasetDefinitionJson.fragmentSha256(frozen));
                 verifyOwners(db, store, key, iceberg, snapshots, true);
                 append(iceberg, "later", 9L);
                 assertThat(Long.toString(iceberg.currentSnapshot().snapshotId())).isNotEqualTo(snapshots.get("ice.db.labels"));
@@ -344,6 +366,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
                 var reopened = service(db, reopenedStore, generation, registry, access, paimon, dispatch, clock);
                 assertThat(reopened.publish(new PublishTrainingDatasetStatement(name, 1), caller)).isEqualTo(published);
                 assertThat(reopened.describeVersion(key, caller).sourceVersions()).hasSize(snapshots.size());
+                verifyProducerEvidenceDoesNotGrantRead(db, reopened, key, caller);
                 var anchorStore = new JdbcExecutionAnchorStore(db);
                 String readId = "mixed-dataset-read";
                 var anchor = anchorStore.tryAcquireLimitedQuery(readId, "coordinator", "mixed-service",
@@ -414,6 +437,19 @@ class PaimonMixedDatasetServiceIntegrationTest {
                 authority.cleanupMetadata().requireSuccess();
                 tracker.retireQueryIssuance(queryId);
             }
+        }
+    }
+
+    private static void verifyProducerEvidenceDoesNotGrantRead(DataSource db, TrainingDatasetStatementService service,
+            Key key, QuerySession caller) {
+        var grants = new JdbcGrantStore(db);
+        String role = "mixed-dataset-service";
+        assertThat(grants.revokeGrants(role, Privilege.SELECT, "ice", "db", "labels")).isOne();
+        try {
+            assertThatThrownBy(() -> service.describeVersion(key, caller))
+                    .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+        } finally {
+            grants.addGrant(PrivilegeGrant.of(role, Privilege.SELECT, "TABLE", "ice", "db", "labels", null));
         }
     }
 
