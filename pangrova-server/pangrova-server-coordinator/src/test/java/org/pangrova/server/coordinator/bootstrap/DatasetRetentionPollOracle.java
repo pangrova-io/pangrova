@@ -86,8 +86,11 @@ final class DatasetRetentionPollOracle {
                 version -> jobs.findPublishedGeneration(manifest.tenantId(), manifest.artifactId(),
                         manifest.generation(), manifest.sourceSnapshot()).orElseThrow(),
                 (version, receipts, ack) -> receipts.forEach(receipt -> {
+                    var completion = observed(receipt);
+                    assertThat(store.reserveArtifactReclaim(version.definition().key(), receipt,
+                            completion.evidence().revision(), now)).isTrue();
                     storage.accept(receipt);
-                    ack.accept(observed(receipt));
+                    ack.accept(completion);
                 }), Clock.fixed(now, ZoneOffset.UTC)).poll();
     }
 
@@ -104,8 +107,8 @@ final class DatasetRetentionPollOracle {
                         org.pangrova.common.enums.ExactObjectAbsenceReason.NO_SUCH_VERSION));
     }
 
-    // A successful ACK rechecks the seal in the UPDATE predicate and independently in V375's
-    // BEFORE trigger. A failed storage call can only consume the bounded candidate SELECT.
+    // Both the reservation and ACK recheck the exact seal in the bounded UPDATE and trigger.
+    // One intentionally failed provider call leaves its reservation and is retried.
     private static void requireDigests(DataSource db, int candidates, int acknowledgements) throws SQLException {
         try (var connection = db.getConnection(); var query = connection.createStatement();
                 var rows = query.executeQuery("""
@@ -116,10 +119,12 @@ final class DatasetRetentionPollOracle {
                         FROM observed_digests
                         """)) {
             assertThat(rows.next()).isTrue();
-            assertThat(rows.getInt(1)).isEqualTo(candidates + 2 * acknowledgements);
+            int reservations = acknowledgements + (candidates > 4 ? 1 : 0);
+            int writes = reservations + acknowledgements;
+            assertThat(rows.getInt(1)).isEqualTo(candidates + 2 * writes);
             assertThat(rows.getInt(2)).isEqualTo(candidates);
-            assertThat(rows.getInt(3)).isEqualTo(acknowledgements);
-            assertThat(rows.getInt(4)).isEqualTo(acknowledgements);
+            assertThat(rows.getInt(3)).isEqualTo(writes);
+            assertThat(rows.getInt(4)).isEqualTo(writes);
         }
     }
 

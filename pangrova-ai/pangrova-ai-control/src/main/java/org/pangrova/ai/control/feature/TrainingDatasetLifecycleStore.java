@@ -515,6 +515,9 @@ public interface TrainingDatasetLifecycleStore {
     List<ArtifactReclaim> artifactReclaimCandidates(Key key, int limit, Instant now,
             Optional<GenerationManifest> publishedManifest);
 
+    /** Reserve the original exact provider revision before any irreversible operation. */
+    boolean reserveArtifactReclaim(Key key, ArtifactReclaim receipt, ExactObjectRevision revision, Instant now);
+
     /** Revalidate a provider operation against the current immutable retirement receipt. */
     boolean artifactReclaimCurrent(Key key, ArtifactReclaim receipt, Instant now);
 

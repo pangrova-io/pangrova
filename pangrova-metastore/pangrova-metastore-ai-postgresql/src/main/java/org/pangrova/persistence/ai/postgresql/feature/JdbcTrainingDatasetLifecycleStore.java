@@ -264,6 +264,16 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
+    public boolean reserveArtifactReclaim(Key key, ArtifactReclaim receipt, ExactObjectRevision revision, Instant now) {
+        return transaction(connection -> {
+            Version version = require(connection, key, true);
+            return canReclaim(connection, version, now)
+                    && version.export().orElseThrow().jobId().equals(receipt.jobId())
+                    && JdbcDatasetArtifactReclaimReceipts.reserve(connection, version, receipt, revision, now);
+        });
+    }
+
+    @Override
     public boolean artifactReclaimCurrent(Key key, ArtifactReclaim receipt, Instant now) {
         return transaction(connection -> {
             Version version = require(connection, key, true);

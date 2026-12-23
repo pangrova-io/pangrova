@@ -71,6 +71,7 @@ import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
 import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -258,6 +259,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             assertThat(receipt.exactRevision()).contains(original);
             assertThat(receipt.s3VersionId()).isEmpty();
             assertThat(lifecycle.artifactReclaimCurrent(key, receipt, expired)).isTrue();
+            assertThat(lifecycle.reserveArtifactReclaim(key, receipt, original, expired)).isTrue();
             var completion = org.pangrova.coordinator.feature.DatasetArtifactReclaimTestSupport.reclaim(
                     authority, job.jobId(), location, receipt, accessor, () ->
                             assertThat(lifecycle.artifactReclaimCurrent(key, receipt, expired)).isTrue(),
@@ -487,7 +489,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 .setFileDetail(FileSplitDetail.newBuilder()).build().toByteArray());
     }
 
-    private enum Cohort { CURRENT, ZERO_ROWS, UNPUBLISHED, FAILED_PAGE, HISTORICAL, BOUNDED, PROTECTED_VECTOR }
+    private enum Cohort { FOREIGN_MEDIA, CURRENT, ZERO_ROWS, UNPUBLISHED, FAILED_PAGE, HISTORICAL, BOUNDED, PROTECTED_VECTOR }
 
     @Test
     void scheduledReclaimChecksFourOf257OriginalsAndResumesAtDurableDueTime() throws Exception {
@@ -600,6 +602,11 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
 
     static void verifyProtectedVectorUpgrade(DataSource ds, Runnable upgrade) throws Exception {
         verifyPublicationLifecycle(ds, true, Cohort.PROTECTED_VECTOR, upgrade);
+    }
+
+    @Test
+    void retainedExternalMediaAndOriginalExportHandoffAreExclusive() throws Exception {
+        verifyPublicationLifecycle(MigratedPostgres.create(), true, Cohort.FOREIGN_MEDIA);
     }
 
     private static DeferredAuthorizationScope sourceScope(boolean vector) {
@@ -765,6 +772,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                         .hasMessageContaining("original Worker object");
                 changeSecondRows(ds, 4);
                 for (var receipt : receipts) {
+                    reserve(lifecycle, key, receipt, now.plusSeconds(61));
                     assertThat(lifecycle.recordArtifactReclaimed(key, observed(receipt), now.plusSeconds(61))).isTrue();
                 }
                 assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(TrainingDatasetState.RETIRING);
@@ -782,6 +790,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 var receipts = lifecycle.artifactReclaimCandidates(key, 1, now.plusSeconds(61), Optional.empty());
                 assertThat(receipts).singleElement().satisfies(receipt ->
                         assertThat(receipt.exactRevision()).isEqualTo(expected.get(0).exactRevision()));
+                reserve(lifecycle, key, receipts.get(0), now.plusSeconds(61));
                 assertThat(lifecycle.recordArtifactReclaimed(key, observed(receipts.get(0)),
                         now.plusSeconds(61))).isTrue();
                 assertThat(lifecycle.artifactReclaimCandidates(key, 1, now.plusSeconds(61), Optional.empty()))
@@ -789,7 +798,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                                 assertThat(receipt.exactRevision()).isEqualTo(expected.get(1).exactRevision()));
                 return;
             }
-            if (cohort != Cohort.CURRENT && cohort != Cohort.PROTECTED_VECTOR) {
+            if (cohort != Cohort.CURRENT && cohort != Cohort.PROTECTED_VECTOR && cohort != Cohort.FOREIGN_MEDIA) {
                 artifacts.tabularPublications(ds).publishClaimed(claim, "publisher", 2, Instant.now());
                 var manifest = jobs.findPublishedGeneration(id.tenantId(), job.artifactId(), job.stagingGeneration(),
                         job.sourceSnapshot()).orElseThrow();
@@ -819,8 +828,9 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     var receipts = lifecycle.artifactReclaimCandidates(key, 1, now.plusSeconds(61), Optional.empty());
                     assertThat(receipts).singleElement().satisfies(receipt ->
                             assertThat(receipt.exactRevision()).isEqualTo(expected.get(0).exactRevision()));
+                    reserve(lifecycle, key, receipts.get(0), now.plusSeconds(61));
                     assertThat(lifecycle.recordArtifactReclaimed(key, observed(receipts.get(0)),
-                        now.plusSeconds(61))).isTrue();
+                            now.plusSeconds(61))).isTrue();
                     assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(TrainingDatasetState.RETIRED);
                 } else {
                     retireCohort(lifecycle, key, job, executions, now);
@@ -959,8 +969,67 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     output.objectId(), output.uri(), output.sizeBytes(), output.checksumSha256(), "wrong-version")),
                     now.plusSeconds(61))).isFalse();
             assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(TrainingDatasetState.RETIRING);
+            if (cohort == Cohort.FOREIGN_MEDIA) {
+                // Original API calls, independent SQL transactions; establish a real blocked waiter before release.
+                var revision = output.exactRevision().orElseThrow();
+                var pool = Executors.newFixedThreadPool(2);
+                try (var pin = ds.getConnection()) {
+                    pin.setAutoCommit(false);
+                    addDatasetMediaOwner(pin, "foreign-export-media", revision,
+                            java.net.URI.create(output.uri()).getAuthority(), true);
+                    int pinOwner = backendPid(pin);
+                    var reserve = pool.submit(() -> lifecycle.reserveArtifactReclaim(key, output,
+                            revision, now.plusSeconds(61)));
+                    awaitBlockedBy(ds, pinOwner);
+                    pin.commit();
+                    assertThat(reserve.get(10, TimeUnit.SECONDS)).isFalse();
+                    assertThat(lifecycle.recordArtifactReclaimed(key, observed(output), now.plusSeconds(61))).isFalse();
+                    var other = reclaims.get(1);
+                    var otherRevision = other.exactRevision().orElseThrow();
+                    // A fixture-only gate pauses the real reservation transaction inside its row update,
+                    // after the real physical custody lock was acquired but before it has committed.
+                    try (var gate = ds.getConnection(); var sql = gate.createStatement()) {
+                        sql.execute("""
+                                CREATE FUNCTION pause_training_handoff() RETURNS trigger LANGUAGE plpgsql AS $$
+                                BEGIN PERFORM pg_advisory_xact_lock(718204805); RETURN NEW; END $$;
+                                CREATE TRIGGER test_pause_training_handoff BEFORE UPDATE ON artifact_build_outputs
+                                    FOR EACH ROW WHEN (OLD.training_reclaim_reserved_at IS NULL
+                                        AND NEW.training_reclaim_reserved_at IS NOT NULL)
+                                    EXECUTE FUNCTION pause_training_handoff();
+                                """);
+                        sql.execute("SELECT pg_advisory_lock(718204805)");
+                        var handoff = pool.submit(() -> lifecycle.reserveArtifactReclaim(key, other,
+                                otherRevision, now.plusSeconds(61)));
+                        int reclaimer = awaitBlockedBy(ds, backendPid(gate));
+                        var late = pool.submit(() -> rejectLateMediaPin(ds, other, otherRevision));
+                        awaitBlockedBy(ds, reclaimer);
+                        sql.execute("SELECT pg_advisory_unlock(718204805)");
+                        assertThat(handoff.get(10, TimeUnit.SECONDS)).isTrue();
+                        assertThat(late.get(10, TimeUnit.SECONDS)).isTrue();
+                        sql.execute("DROP TRIGGER test_pause_training_handoff ON artifact_build_outputs");
+                        sql.execute("DROP FUNCTION pause_training_handoff()");
+                    }
+                    assertThat(lifecycle.reserveArtifactReclaim(key, other, otherRevision, now.plusSeconds(61)))
+                            .isTrue();
+                    try (var c = ds.getConnection(); var sql = c.createStatement()) {
+                        assertThatThrownBy(() -> sql.executeUpdate("""
+                                UPDATE artifact_build_outputs SET training_reclaim_reserved_at=NULL
+                                WHERE tenant_id='training-tenant' AND object_ordinal=1
+                                """)).hasMessageContaining("handoff is immutable");
+                    }
+                    assertThat(lifecycle.recordArtifactReclaimed(key, observed(other), now.plusSeconds(61)))
+                            .isTrue();
+                    assertThat(lifecycle.recordArtifactReclaimed(key, observed(other), now.plusSeconds(61)))
+                            .isTrue();
+                } finally {
+                    pool.shutdownNow();
+                }
+                return;
+            }
             // Simulates the exact provider's deletion/absence ACK; separate S3 SDK fixture tests the actual mutation.
             var ack = observed(output);
+            assertThat(lifecycle.recordArtifactReclaimed(key, ack, now.plusSeconds(61))).isFalse();
+            reserve(lifecycle, key, output, now.plusSeconds(61));
             assertThat(lifecycle.recordArtifactReclaimed(key, ack, now.plusSeconds(61))).isTrue();
             var conflicting = new TrainingDatasetLifecycleStore.ArtifactReclaimCompletion(output,
                     new org.pangrova.common.file.ExactObjectReclaimEvidence(ack.evidence().revision(),
@@ -980,10 +1049,17 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             }
             assertThat(lifecycle.recordArtifactReclaimed(key, ack, now.plusSeconds(61))).isTrue();
             assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(TrainingDatasetState.RETIRING);
+            reserve(lifecycle, key, reclaims.get(1), now.plusSeconds(61));
             assertThat(lifecycle.recordArtifactReclaimed(key, observed(reclaims.get(1)), now.plusSeconds(61))).isTrue();
             assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(TrainingDatasetState.RETIRED);
             assertThat(lifecycle.artifactReclaimCandidates(key, 10, now.plusSeconds(61), Optional.empty())).isEmpty();
         }
+    }
+
+    private static void reserve(TrainingDatasetLifecycleStore lifecycle, Key key, ArtifactReclaim receipt,
+            Instant now) {
+        assertThat(lifecycle.reserveArtifactReclaim(key, receipt, observed(receipt).evidence().revision(), now))
+                .isTrue();
     }
 
     private static void retireCohort(TrainingDatasetLifecycleStore lifecycle, Key key, GenerationJob job,
@@ -1036,6 +1112,8 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         var restarted = DataCatalogStores.trainingDatasets(ds, artifacts.builds(ds), artifacts.authority(),
                 new JdbcExecutionTransactionFence());
         assertThat(restarted.artifactReclaimCandidates(key, 1, expired, Optional.empty())).isEqualTo(page);
+        assertThat(restarted.reserveArtifactReclaim(key, page.get(0), observed(page.get(0)).evidence().revision(),
+                expired)).isTrue();
         assertThat(restarted.recordArtifactReclaimed(key, observed(page.get(0)), expired)).isTrue();
         assertThat(restarted.recordArtifactReclaimed(key, observed(page.get(0)), expired)).isTrue();
         assertThat(restarted.finishRetirement(key, expired).state()).isEqualTo(TrainingDatasetState.RETIRED);
@@ -1287,5 +1365,142 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                                 .getSchemaSha256().toByteArray()),
                 "native-build", "", "training-export-job",
                 expectedPages, 0, GenerationJobState.QUEUED, 0, now, now, now);
+    }
+    private static boolean rejectLateMediaPin(DataSource ds, ArtifactReclaim receipt,
+            ExactObjectRevision revision) throws java.sql.SQLException {
+        try (var latePin = ds.getConnection()) {
+            latePin.setAutoCommit(false);
+            assertThatThrownBy(() -> addDatasetMediaOwner(latePin, "foreign-late-export-media",
+                    revision, java.net.URI.create(receipt.uri()).getAuthority(), true))
+                    .hasMessageContaining("held by exact cleanup");
+            latePin.rollback();
+            return true;
+        }
+    }
+
+    private static int backendPid(java.sql.Connection connection) throws java.sql.SQLException {
+        try (var query = connection.createStatement(); var rows = query.executeQuery("SELECT pg_backend_pid()")) {
+            assertThat(rows.next()).isTrue();
+            return rows.getInt(1);
+        }
+    }
+
+    private static int awaitBlockedBy(DataSource ds, int blocker) {
+        var blocked = new AtomicInteger();
+        org.awaitility.Awaitility.await("real PostgreSQL custody lock waiter").atMost(Duration.ofSeconds(10))
+                .until(() -> {
+                    try (var c = ds.getConnection(); var q = c.prepareStatement("""
+                            SELECT pid FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid)) LIMIT 1
+                            """)) {
+                        q.setInt(1, blocker);
+                        try (var rows = q.executeQuery()) {
+                            if (!rows.next()) return false;
+                            blocked.set(rows.getInt(1));
+                            return true;
+                        }
+                    }
+                });
+        return blocked.get();
+    }
+
+    private static void addDatasetMediaOwner(java.sql.Connection connection, String dataset,
+            ExactObjectRevision revision, String bucket, boolean checkCustody) throws java.sql.SQLException {
+        var incarnation = java.util.UUID.randomUUID();
+        if (bucket != null) {
+            try (var profile = connection.prepareStatement("""
+                    INSERT INTO storage_profile_definitions
+                        (name,incarnation_id,revision,storage_type,bucket,object_prefix,endpoint,region,options)
+                    VALUES(?, ?,1,'S3',?,'','https://stage.example','us-east-1','{}')
+                    """)) {
+                profile.setString(1, dataset);
+                profile.setObject(2, incarnation);
+                profile.setString(3, bucket);
+                profile.executeUpdate();
+            }
+        }
+        if (checkCustody) {
+            var identity = new JdbcObjectVersionCustodyFence.ObjectVersion(
+                    revision.provider().name(), revision.objectKey(), revision.versionId());
+            JdbcObjectVersionCustodyFence.requireAvailable(connection,
+                    List.of(new JdbcObjectVersionCustodyFence.VersionPin(incarnation, 1, identity)));
+        }
+        try (var version = connection.prepareStatement("""
+                INSERT INTO training_dataset_versions
+                    (tenant_id,catalog_name,schema_name,dataset_name,version,owner_principal,definition_json,
+                     definition_sha256,normalized_plan,normalized_plan_sha256,split_kind,split_seed,created_at)
+                VALUES('media-tenant','lake','ml',?,1,'owner',
+                       '{"external_media":{"members":[{}]},"source_snapshots":{"lake.raw.labels":"1"}}',repeat('d',64),
+                       decode('01','hex'),repeat('e',64),'ALL',0,clock_timestamp())
+                """);
+                var owner = connection.prepareStatement("""
+                INSERT INTO training_dataset_lifecycle
+                    (tenant_id,catalog_name,schema_name,dataset_name,version,source_id,source_snapshot,source_format,
+                     source_uuid,source_location,source_schema_fingerprint,source_catalog_sha256,read_strategy,
+                     columns_json,output_schema_bytes,output_schema_sha256,retention_until,pin_owner,updated_at)
+                VALUES('media-tenant','lake','ml',?,1,'lake.raw.labels','1','ICEBERG','source',
+                    's3://dataset-table/labels','schema',repeat('c',64),'SNAPSHOT','["label"]',decode('01','hex'),
+                    repeat('a',64),clock_timestamp()-interval '1 day',?,clock_timestamp())
+                """)) {
+            version.setString(1, dataset);
+            version.executeUpdate();
+            owner.setString(1, dataset);
+            owner.setString(2, dataset);
+            owner.executeUpdate();
+        }
+        enrollDatasetMember(connection, dataset);
+        // Use the real commitment constraints and guards, not a physical provider mutation.
+        try (var proof = connection.prepareStatement("""
+                WITH receipt AS (
+                    SELECT jsonb_build_array(jsonb_build_object('profileIncarnation',CAST(? AS text),
+                        'profileRevision',1,'object',jsonb_build_object('provider','S3','scopeSha256',repeat('f',64),
+                            'objectKey',CAST(? AS text),'versionId',CAST(? AS text)))) AS members
+                ), page AS (
+                    SELECT members,encode(sha256(convert_to(members::text,'UTF8')),'hex') AS digest FROM receipt
+                ), root AS (
+                    INSERT INTO training_dataset_external_media_roots
+                        (tenant_id,catalog_name,schema_name,dataset_name,version,definition_sha256,root_sha256,
+                         proof_metadata,recorded_at,page_sha256s)
+                    SELECT 'media-tenant','lake','ml',?,1,repeat('d',64),repeat('f',64),'{"memberCount":1}',
+                        clock_timestamp(),ARRAY[digest] FROM page RETURNING *
+                )
+                INSERT INTO training_dataset_external_media_pages
+                    (tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,members,page_sha256)
+                SELECT tenant_id,catalog_name,schema_name,dataset_name,version,0,members,digest FROM root,page
+                """)) {
+            proof.setString(1, incarnation.toString());
+            proof.setString(2, revision.objectKey());
+            proof.setString(3, revision.versionId());
+            proof.setString(4, dataset);
+            proof.executeUpdate();
+        }
+    }
+
+    private static void enrollDatasetMember(java.sql.Connection connection, String dataset) throws java.sql.SQLException {
+        try (var member = connection.prepareStatement("""
+                INSERT INTO dataset_source_retention_members
+                    (tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,source_id,source_snapshot,
+                     source_format,source_uuid,source_location,source_schema_fingerprint,source_catalog_sha256,
+                     source_identity,pin_owner,pin_state)
+                SELECT tenant_id,catalog_name,schema_name,dataset_name,version,0,source_id,source_snapshot,
+                    source_format,source_uuid,source_location,source_schema_fingerprint,source_catalog_sha256,
+                    'source-identity',pin_owner,'ABSENT'
+                FROM training_dataset_lifecycle WHERE dataset_name=?
+                """);
+                var intentMember = connection.prepareStatement("UPDATE dataset_source_retention_members "
+                        + "SET pin_state='INTENDED' WHERE dataset_name=?");
+                var intentOwner = connection.prepareStatement("""
+                        UPDATE training_dataset_lifecycle SET state='PUBLISHING',pin_state='INTENDED',
+                            publication_principal='owner',authorization_scope_bytes=decode('01','hex')
+                        WHERE dataset_name=?
+                        """);
+                var pinMember = connection.prepareStatement("UPDATE dataset_source_retention_members "
+                        + "SET pin_state='PINNED' WHERE dataset_name=?");
+                var pinOwner = connection.prepareStatement("UPDATE training_dataset_lifecycle "
+                        + "SET pin_state='PINNED' WHERE dataset_name=?")) {
+            for (var action : java.util.List.of(member, intentMember, intentOwner, pinMember, pinOwner)) {
+                action.setString(1, dataset);
+                assertThat(action.executeUpdate()).isOne();
+            }
+        }
     }
 }

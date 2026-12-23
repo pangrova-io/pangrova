@@ -73,6 +73,11 @@ final class TrainingDatasetArtifactReclaimer {
         try (var provider = ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader())) {
             var accessor = provider.accessor(location.profile());
             for (ArtifactReclaim receipt : receipts) {
+                var revision = revisionFor(authority, version.export().orElseThrow().jobId(), location, receipt);
+                requireCurrent(version, receipt);
+                if (!lifecycle.reserveArtifactReclaim(key, receipt, revision, clock.instant())) {
+                    throw new IllegalStateException("Training Dataset artifact version is held by another owner");
+                }
                 TrainingDatasetArtifactGc.reclaim(clock, version.definition().retentionUntil(), receipt,
                         () -> requireCurrent(version, receipt),
                         owner -> reclaimOriginal(authority, version.export().orElseThrow().jobId(),

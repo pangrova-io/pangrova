@@ -92,6 +92,16 @@ public final class JdbcObjectVersionCustodyFence {
                         AND md5(object.exact_revision_version)=md5(incoming.version_id)
                         AND object.exact_revision_key=incoming.object_key
                         AND object.exact_revision_version=incoming.version_id
+                    UNION ALL
+                    SELECT object.opaque_uri FROM artifact_build_outputs object
+                    WHERE (object.training_reclaim_reserved_at IS NOT NULL OR object.training_reclaimed_at IS NOT NULL)
+                        AND COALESCE(object.exact_revision_provider,'S3')=incoming.provider
+                        AND md5(COALESCE(object.exact_revision_key,
+                            substring(object.opaque_uri from '^[a-z]+://[^/]+/(.*)$')))=md5(incoming.object_key)
+                        AND md5(COALESCE(object.exact_revision_version,object.s3_version_id))=md5(incoming.version_id)
+                        AND COALESCE(object.exact_revision_key,
+                            substring(object.opaque_uri from '^[a-z]+://[^/]+/(.*)$'))=incoming.object_key
+                        AND COALESCE(object.exact_revision_version,object.s3_version_id)=incoming.version_id
                 ) retired ON TRUE
                 LEFT JOIN storage_profile_revisions original
                     ON original.incarnation_id=incoming.incarnation
