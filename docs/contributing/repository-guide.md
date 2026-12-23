@@ -49,7 +49,6 @@ The root README is an introduction; development inventories belong here.
 | `pangrova-materialization` | Dynamic-table/materialized-view domain kernel; relational state stores live in `pangrova-metastore/pangrova-metastore-materialization-postgresql` |
 | `pangrova-streaming` | CDC and streaming infrastructure: API, Core, format/writer providers and PostgreSQL persistence |
 | `pangrova-shuffle` | Exchange contracts and deployable shuffle service |
-| `pangrova-operations` | DDL/DML operation infrastructure |
 | `pangrova-scheduler` | Cluster admission, quota/resource placement, scheduling strategies and fair/load-balanced execution order |
 | `pangrova-security` / `pangrova-governance` | Authentication, authorization, classification, lineage and quality governance |
 | `pangrova-indexing` | API, codec, lifecycle, and built-in strategy artifacts; PostgreSQL persistence is owned by the corresponding persistence modules |

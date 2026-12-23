@@ -264,7 +264,7 @@ This is a selected ownership map, not a fixed count of Maven reactor modules.
 | Query and durable generation contracts/runtime | `pangrova-query`; `pangrova-generation` contains API, codec and core leaves; immutable generation values belong to Generation API, wire layouts/encoding to Codec, and storage contracts and PostgreSQL implementations live in `pangrova-metastore/pangrova-metastore-generation-api` / `pangrova-metastore-generation-postgresql`, with borrowed-connection ports in `pangrova-metastore/pangrova-metastore-jdbc-api` (cross-domain transaction providers live in Workflow PostgreSQL, publication stores in Generation PostgreSQL, and Server composes them) |
 | Execution | `pangrova-worker`, `pangrova-velox`, `pangrova-shuffle`, `pangrova-transport` |
 | Connectors | `pangrova-connector/pangrova-connector-api` (API/SPI), `pangrova-connector/pangrova-connector-runtime`, `pangrova-connector-{iceberg,paimon,lance}` providers |
-| Platform services | Security API/Core, PostgreSQL/Tenant-memory persistence, and authentication/policy/secret/KMS Providers, `pangrova-operations`, `pangrova-governance`, `pangrova-streaming`, `pangrova-observability`, `pangrova-indexing` |
+| Platform services | Security API/Core, PostgreSQL/Tenant-memory persistence, and authentication/policy/secret/KMS Providers, `pangrova-governance`, `pangrova-streaming`, `pangrova-observability`, `pangrova-indexing` |
 | Server, clients and packaging | `pangrova-server/pangrova-server-coordinator`, `pangrova-client`, `pangrova-standalone`, `pangrova-bundle` |
 | Validation | `pangrova-testing` and module-local test sources |
 | Documentation | `docs/`, `website/`; open work is tracked in the public roadmap |

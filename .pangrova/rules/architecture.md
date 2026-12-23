@@ -115,7 +115,6 @@ package ownership. The table summarizes the responsibilities of each family.
 | `pangrova-streaming` | CDC contracts and pipeline, Kafka source, change-format decoders and Worker ingestion |
 | `pangrova-governance` | Tags, classification, lineage and quality |
 | `pangrova-observability` | SDK-free telemetry contracts, MDC/profiling, disabled and OpenTelemetry providers |
-| `pangrova-operations` | Diagnosis, incident recovery, async DDL jobs, scaling and upgrades |
 | `pangrova-server` | Process entry points and role composition |
 | `pangrova-standalone` | Single-node deployment |
 | `pangrova-client` | HTTP SDK, CLI and JDBC driver |
