@@ -75,6 +75,19 @@ final class DatasetMediaSliceDigests {
         return HexFormat.of().formatHex(digest.digest());
     }
 
+    void requireReportedDigests(DatasetExternalMediaManifest root, Map<String, String> reported) {
+        requireRoot(root);
+        if (!digests.keySet().equals(reported.keySet())) {
+            throw new IllegalArgumentException("External validator digest roster differs from the retained media root");
+        }
+        for (var entry : digests.entrySet()) {
+            if (!Sha256Digests.equalSha256(entry.getValue(), reported.get(entry.getKey()))) {
+                throw new IllegalArgumentException(
+                        "External validator digest differs from verified retained slice bytes");
+            }
+        }
+    }
+
     void requireDistinct(DatasetExternalMediaManifest root) {
         requireRoot(root);
         var seen = new HashSet<String>();

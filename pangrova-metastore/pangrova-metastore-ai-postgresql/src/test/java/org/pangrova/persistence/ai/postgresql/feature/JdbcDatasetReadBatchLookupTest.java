@@ -1216,4 +1216,105 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
             throw new AssertionError("No export");
         }, authority, new JdbcExecutionTransactionFence());
     }
+
+
+    @Test
+    void producerAttestedValidatorPolicyDigestSurvivesRestartAndRejectsChangedReport() throws Exception {
+        // Persistence verifies the immutable qualified policy identity, never the external decoder output.
+        verifyProducerValidatorPolicyBinding(MigratedPostgres.create(), """
+                {
+                  "members": [
+                    {
+                      "category": "cat-b",
+                      "clockDeviationNanos": 4,
+                      "expectedSensors": 2,
+                      "labelConsistent": true,
+                      "mediaValid": true,
+                      "memberId": "sample-b",
+                      "missingSensors": 0,
+                      "presentFields": 10,
+                      "region": "region-b",
+                      "requiredFields": 10,
+                      "scene": "scene-b",
+                      "sliceSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+                      "source": "src-b",
+                      "sourceAllowed": true
+                    },
+                    {
+                      "category": "cat-a",
+                      "clockDeviationNanos": 5,
+                      "expectedSensors": 2,
+                      "labelConsistent": true,
+                      "mediaValid": true,
+                      "memberId": "样本一",
+                      "missingSensors": 1,
+                      "presentFields": 8,
+                      "region": "region-a",
+                      "requiredFields": 10,
+                      "scene": "scene-a",
+                      "sliceSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                      "source": "src-a",
+                      "sourceAllowed": true
+                    }
+                  ],
+                  "producerIdentitySha256": "32058826c415ae42b91c1b95fa75ee7e257053834eed944a053da80cffe25f17",
+                  "reportSha256": "c9e8784c4c65e4ff4e4262eb216c9deeb247a5075a1ec1d65b901400ddd97f75",
+                  "thresholds": {
+                    "maximumClockDeviationNanos": 5,
+                    "maximumMemberMissingSensorPpm": 500000,
+                    "maximumMissingSensorPpm": 250000,
+                    "minimumCategories": 2,
+                    "minimumMemberRequiredPpm": 800000,
+                    "minimumRegions": 2,
+                    "minimumRequiredPpm": 900000,
+                    "minimumScenes": 2,
+                    "minimumSources": 2
+                  },
+                  "validatorArtifactSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }
+                """);
+    }
+
+    static void verifyProducerValidatorPolicyBinding(javax.sql.DataSource db, String reportJson) throws Exception {
+        var lifecycle = store(db);
+        var evidence = CanonicalJsonMapper.readTree(reportJson);
+        var objects = new java.util.ArrayList<DatasetExternalMediaManifest.DeclaredMember>();
+        var policy = org.pangrova.common.json.CanonicalJsonMapper.createObjectNode().put("revision", "producer-validator");
+        policy.putArray("allowedUses").add("TRAINING");
+        policy.putObject("minimumCounts").put("TRAIN", 2);
+        var assignments = policy.putArray("assignments");
+        for (var observation : evidence.path("members")) {
+            String id = observation.path("memberId").textValue();
+            String safePath = "sample-" + objects.size() + ".bin";
+            var exact = new ExactObjectRevision(StorageType.S3, "d".repeat(64), "stage/" + safePath, "fixture-v1", 100);
+            objects.add(new DatasetExternalMediaManifest.DeclaredMember(id, UUID.randomUUID(), NOW, "media",
+                    UUID.randomUUID(), 3, safePath, exact, observation.path("sliceSha256").textValue(), 0, 100));
+            assignments.addObject().put("memberId", id).put("groupId", safePath).put("split", "TRAIN");
+        }
+        policy.set("validatorEvidence", evidence);
+        var declaration = new DatasetExternalMediaManifest.Declaration(objects);
+        var enrolled = enroll(lifecycle, "tenant-a", "producer-report", Optional.of(declaration), Optional.of(policy));
+        var key = enrolled.cohort().definition().key();
+        var horizon = enrolled.cohort().definition().retentionUntil();
+        var root = new DatasetExternalMediaManifest(enrolled.logical().definitionSha256(), horizon,
+                objects.stream().map(item -> item.prove(item.object(), item.objectSha256(), horizon)).toList());
+        var passing = new DatasetExternalMediaQualityDecision(DatasetExternalMediaQualityDecision.EXACT_MEDIA_V1,
+                enrolled.logical().definitionSha256(), root.sha256(), DatasetDefinitionJson.fragmentSha256(policy),
+                List.of("TRAINING"), Map.of("TRAIN", 2)).withSliceDigests("1".repeat(64));
+        lifecycle.markSnapshotPublishedWithExternalMedia(key, enrolled.publication(), enrolled.cohort().intent(),
+                root, Optional.of(passing), NOW);
+        var restarted = store(db);
+        assertThat(restarted.externalMediaQuality(key)).contains(passing);
+        assertThat(restarted.externalMedia(key)).contains(root);
+        var changed = policy.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) changed.path("validatorEvidence")).put("reportSha256",
+                "f".repeat(64));
+        var forged = new DatasetExternalMediaQualityDecision(passing.algorithm(), passing.definitionSha256(),
+                passing.proofRootSha256(), DatasetDefinitionJson.fragmentSha256(changed), passing.allowedUses(),
+                passing.splitCounts()).withSliceDigests(passing.sliceDigestsSha256());
+        assertThatThrownBy(() -> restarted.markSnapshotPublishedWithExternalMedia(
+                key, enrolled.publication(), enrolled.cohort().intent(), root, Optional.of(forged), NOW))
+                .hasMessageContaining("candidate");
+        assertThat(restarted.externalMediaQuality(key)).contains(passing);
+    }
 }

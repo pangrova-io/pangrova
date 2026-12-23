@@ -7,6 +7,8 @@ import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate;
+import org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport;
+import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate.AllowedUse;
 import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate.Assignment;
 import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate.Cohort;
@@ -52,12 +54,51 @@ final class DatasetExternalMediaQualityPolicy {
             });
             var policy = new Policy(text(value, "revision"), uses, minimum, assignments,
                     readCohorts(value.path("cohorts"), declaration.members().size()));
-            FrozenMediaQualityGate.requireExactRoster(policy,
-                    declaration.members().stream().map(DatasetExternalMediaManifest.DeclaredMember::memberId)
-                            .collect(Collectors.toUnmodifiableSet()));
+            var roster = declaration.members().stream().map(DatasetExternalMediaManifest.DeclaredMember::memberId)
+                    .collect(Collectors.toUnmodifiableSet());
+            FrozenMediaQualityGate.requireExactRoster(policy, roster);
+            readValidatorReport(value.get("validatorEvidence")).ifPresent(report -> report.requireExactRoster(roster));
             return policy;
         } catch (IllegalArgumentException failure) {
             throw invalid("Invalid frozen-media quality policy: require explicit usage, split counts and exact roster");
+        }
+    }
+
+    static Optional<FrozenMediaValidatorReport> readValidatorReport(JsonNode value) {
+        if (value == null) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(CanonicalJsonMapper.readExactValueUnchecked(
+                    value.toString(), FrozenMediaValidatorReport.class));
+        } catch (IllegalArgumentException malformed) {
+            throw invalid("Invalid producer-attested media validation report: require bounded fields and exact digest");
+        }
+    }
+
+    static void requireValidatorProducer(TrainingDatasetDefinitionValidator.Definition definition,
+            String tenant, String principal) {
+        validatorReport(definition).ifPresent(report -> {
+            try {
+                report.requireProducer(tenant, principal);
+            } catch (IllegalArgumentException malformed) {
+                throw invalid(malformed.getMessage());
+            }
+        });
+    }
+
+    private static Optional<FrozenMediaValidatorReport> validatorReport(
+            TrainingDatasetDefinitionValidator.Definition definition) {
+        return TrainingDatasetDefinitionValidator.externalMediaQuality(definition).flatMap(policy ->
+                readValidatorReport(TrainingDatasetDefinitionValidator.externalMediaQualityDocument(definition)
+                        .get("validatorEvidence")));
+    }
+
+    private static void requirePassingValidator(FrozenMediaValidatorReport report) {
+        var violations = report.violations();
+        if (!violations.isEmpty()) {
+            throw invalid("Producer-attested media validation blocked publication: " + violations.stream()
+                    .map(Enum::name).sorted().collect(Collectors.joining(", ")));
         }
     }
 
@@ -83,12 +124,18 @@ final class DatasetExternalMediaQualityPolicy {
 
     static Optional<DatasetExternalMediaQualityDecision> requirePublication(
             TrainingDatasetDefinitionValidator.Definition definition, DatasetExternalMediaManifest proof,
-            java.util.function.Supplier<DatasetMediaSliceDigests> verifiedSlices) {
+            String tenant, String principal, java.util.function.Supplier<DatasetMediaSliceDigests> verifiedSlices) {
         return evaluatePolicy(definition, proof).map(decision -> {
             requireCanonicalEvidence(decision.similarityEvidence());
+            var validator = validatorReport(definition);
             try {
+                validator.ifPresent(report -> {
+                    report.requireProducer(tenant, principal);
+                    requirePassingValidator(report);
+                });
                 var slices = verifiedSlices.get();
                 slices.requireDistinct(proof);
+                validator.ifPresent(report -> slices.requireReportedDigests(proof, report.memberDigests()));
                 return decision.withSliceDigests(slices.sha256(proof));
             } catch (IllegalArgumentException failure) {
                 throw invalid(failure.getMessage());
@@ -100,7 +147,12 @@ final class DatasetExternalMediaQualityPolicy {
     static void requireOriginalDecision(TrainingDatasetDefinitionValidator.Definition definition,
             DatasetExternalMediaManifest proof, Optional<DatasetExternalMediaQualityDecision> original) {
         var observed = evaluatePolicy(definition, proof);
+        var validator = validatorReport(definition);
+        validator.ifPresent(DatasetExternalMediaQualityPolicy::requirePassingValidator);
         var sliceDigest = original.map(DatasetExternalMediaQualityDecision::sliceDigestsSha256);
+        if (validator.isPresent() && sliceDigest.isEmpty()) {
+            throw invalid("Original producer-attested quality receipt lacks the verified retained slice roster");
+        }
         if (sliceDigest.isPresent()) {
             observed = observed.map(decision -> decision.withSliceDigests(sliceDigest.orElseThrow()));
         }
@@ -170,6 +222,9 @@ final class DatasetExternalMediaQualityPolicy {
         }
         if (value != null && value.has("similarityEvidence")) {
             expected.add("similarityEvidence");
+        }
+        if (value != null && value.has("validatorEvidence")) {
+            expected.add("validatorEvidence");
         }
         if (value == null || !value.isObject() || value.size() != expected.size()
                 || expected.stream().anyMatch(name -> !value.has(name))

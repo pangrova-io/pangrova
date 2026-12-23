@@ -218,7 +218,7 @@ class TrainingDatasetDefinitionValidatorTest {
         assignments.addObject().put("memberId", "b").put("groupId", "episode-2").put("split", "TEST");
         var permitted = validator.validate(json.toString());
         var approved = DatasetExternalMediaQualityPolicy.requirePublication(
-                permitted, provedMedia(permitted), () -> qualifiedSlices(provedMedia(permitted))).orElseThrow();
+                permitted, provedMedia(permitted), "fixture-tenant", "fixture-owner", () -> qualifiedSlices(provedMedia(permitted))).orElseThrow();
         assertThat(approved.policySha256())
                 .isEqualTo(TrainingDatasetDefinitionValidator.externalMediaQualityFingerprint(permitted));
         assertThat(approved.splitCounts()).containsEntry("TRAIN", 1).containsEntry("TEST", 1);
@@ -233,7 +233,7 @@ class TrainingDatasetDefinitionValidatorTest {
                 java.util.Optional.of(historical));
         assertThat(historical.sliceDigestsSha256()).isNull();
         assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(
-                permitted, provedMedia(permitted), () -> qualifiedSlices(provedMedia(permitted), true)))
+                permitted, provedMedia(permitted), "fixture-tenant", "fixture-owner", () -> qualifiedSlices(provedMedia(permitted), true)))
                 .hasMessageContaining("DUPLICATE_SLICE_CONTENT");
         var similarity = policy.putObject("similarityEvidence").put("modelSha256", "A".repeat(64))
                 .put("reportSha256", "b".repeat(64)).put("indexGeneration", "review-1")
@@ -256,7 +256,7 @@ class TrainingDatasetDefinitionValidatorTest {
         assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requireCanonicalSimilarityEvidence(legacyCase))
                 .hasMessageContaining("lowercase SHA-256");
         assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(
-                legacyCase, provedMedia(legacyCase), TrainingDatasetDefinitionValidatorTest::unexpectedSliceRead))
+                legacyCase, provedMedia(legacyCase), "fixture-tenant", "fixture-owner", TrainingDatasetDefinitionValidatorTest::unexpectedSliceRead))
                 .hasMessageContaining("lowercase SHA-256");
         similarity.put("modelSha256", "a".repeat(64));
         DatasetExternalMediaQualityPolicy.requireCanonicalSimilarityEvidence(validator.validate(json.toString()));
@@ -269,7 +269,7 @@ class TrainingDatasetDefinitionValidatorTest {
                 .put("kind", "REVIEWED_NEAR_DUPLICATE").put("evidenceSha256", "e".repeat(64));
         var nearMembers = cohort.putArray("members").add("b").add("a");
         var cross = validator.validate(json.toString());
-        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(cross, provedMedia(cross), TrainingDatasetDefinitionValidatorTest::unexpectedSliceRead))
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(cross, provedMedia(cross), "fixture-tenant", "fixture-owner", TrainingDatasetDefinitionValidatorTest::unexpectedSliceRead))
                 .hasMessageContaining("CROSS_SPLIT_COHORT");
         nearMembers.remove(0);
         nearMembers.add("b");
@@ -281,12 +281,120 @@ class TrainingDatasetDefinitionValidatorTest {
 
         first.put("groupId", "episode-2");
         var invalid = validator.validate(json.toString());
-        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(invalid, provedMedia(invalid), TrainingDatasetDefinitionValidatorTest::unexpectedSliceRead))
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(invalid, provedMedia(invalid), "fixture-tenant", "fixture-owner", TrainingDatasetDefinitionValidatorTest::unexpectedSliceRead))
                 .hasMessageContaining("CROSS_SPLIT_GROUP");
-        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(invalid, provedMedia(permitted), TrainingDatasetDefinitionValidatorTest::unexpectedSliceRead))
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(invalid, provedMedia(permitted), "fixture-tenant", "fixture-owner", TrainingDatasetDefinitionValidatorTest::unexpectedSliceRead))
                 .hasMessageContaining("immutable Dataset definition");
         assignments.remove(0);
         assertThatThrownBy(() -> validator.validate(json.toString())).hasMessageContaining("exact roster");
+    }
+
+    @Test
+    void producerAttestedValidationBindsActualDecodedMemberBytesAndRejectsBeforePublication() throws Exception {
+        var json = (com.fasterxml.jackson.databind.node.ObjectNode) org.pangrova.common.json.CanonicalJsonMapper
+                .readTree(DEFINITION.replace("MATERIALIZED", "SNAPSHOT"));
+        byte[] image = validPng();
+        byte[] damaged = java.util.Arrays.copyOf(image, 6);
+        assertThat(decodesImage(image)).isTrue();
+        assertThat(decodesImage(damaged)).isFalse();
+        var roster = json.putObject("external_media").putArray("members");
+        var digest = Sha256Digests.sha256Hex(image);
+        var row = roster.addObject().put("memberId", "image").put("stageId", "db33330d-3bbb-42d9-a589-59750deb31c1")
+                .put("stageRevision", "2026-01-01T00:00:00Z").put("profileName", "media")
+                .put("profileIncarnation", "f8b46f1e-d49f-4aa5-8832-72fa83f12604").put("profileRevision", 4)
+                .put("path", "image.png").put("objectSha256", digest).put("offset", 0).put("length", image.length);
+        row.putObject("object").put("provider", "S3").put("scopeSha256", "c".repeat(64))
+                .put("objectKey", "stage/image.png").put("versionId", "proved-v1").put("sizeBytes", image.length);
+        var policy = json.putObject("external_media_quality").put("revision", "external-valid");
+        policy.putArray("allowedUses").add("TRAINING");
+        policy.putObject("minimumCounts").put("TRAIN", 1);
+        policy.putArray("assignments").addObject().put("memberId", "image").put("groupId", "original").put("split", "TRAIN");
+        var producer = org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.producerIdentity(
+                "fixture-tenant", "fixture-owner");
+        var thresholds = new org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.Thresholds(
+                1_000_000, 1_000_000, 0, 0, 0, 1, 1, 0, 0);
+        var member = validationObservation(digest, decodesImage(image), true, true);
+        var report = externalReport(producer, thresholds, member);
+        policy.set("validatorEvidence", org.pangrova.common.json.CanonicalJsonMapper.readTree(
+                org.pangrova.common.json.CanonicalJsonMapper.writeValueAsStringUnchecked(report)));
+        var definition = validator.validate(json.toString());
+        var proof = provedMedia(definition);
+        DatasetExternalMediaQualityPolicy.requireValidatorProducer(definition, "fixture-tenant", "fixture-owner");
+        var passing = DatasetExternalMediaQualityPolicy.requirePublication(definition, proof, "fixture-tenant", "fixture-owner",
+                () -> DatasetMediaSliceDigests.verify(proof, (item, window) -> {
+                    throw new AssertionError("Full member already has the original digest");
+                })).orElseThrow();
+        assertThat(passing.policySha256()).isEqualTo(
+                TrainingDatasetDefinitionValidator.externalMediaQualityFingerprint(definition));
+        assertThat(passing.proofRootSha256()).isEqualTo(proof.sha256());
+        DatasetExternalMediaQualityPolicy.requireOriginalDecision(definition, proof, Optional.of(passing));
+        var missingVerifiedRoster = new org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision(
+                passing.algorithm(), passing.definitionSha256(), passing.proofRootSha256(), passing.policySha256(),
+                passing.allowedUses(), passing.splitCounts(), passing.similarityEvidence());
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requireOriginalDecision(
+                definition, proof, Optional.of(missingVerifiedRoster))).hasMessageContaining("lacks the verified");
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(definition, proof, "fixture-tenant", "foreign",
+                TrainingDatasetDefinitionValidatorTest::unexpectedSliceRead)).hasMessageContaining("original Dataset owner");
+
+        String damagedDigest = Sha256Digests.sha256Hex(damaged);
+        row.put("objectSha256", damagedDigest).put("length", damaged.length);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) row.path("object")).put("sizeBytes", damaged.length);
+        var invalid = externalReport(producer, thresholds, validationObservation(
+                damagedDigest, decodesImage(damaged), false, false));
+        policy.set("validatorEvidence", org.pangrova.common.json.CanonicalJsonMapper.readTree(
+                org.pangrova.common.json.CanonicalJsonMapper.writeValueAsStringUnchecked(invalid)));
+        var blocked = validator.validate(json.toString());
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(blocked, provedMedia(blocked),
+                "fixture-tenant", "fixture-owner", TrainingDatasetDefinitionValidatorTest::unexpectedSliceRead))
+                .hasMessageContaining("INVALID_MEDIA").hasMessageContaining("DISALLOWED_SOURCE")
+                .hasMessageContaining("CONFLICTING_LABEL");
+        row.put("objectSha256", digest).put("length", image.length);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) row.path("object")).put("sizeBytes", image.length);
+        var mismatched = externalReport(producer, thresholds,
+                validationObservation(damagedDigest, true, true, true));
+        policy.set("validatorEvidence", org.pangrova.common.json.CanonicalJsonMapper.readTree(
+                org.pangrova.common.json.CanonicalJsonMapper.writeValueAsStringUnchecked(mismatched)));
+        var inconsistent = validator.validate(json.toString());
+        var inconsistentProof = provedMedia(inconsistent);
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(
+                inconsistent, inconsistentProof, "fixture-tenant", "fixture-owner",
+                () -> DatasetMediaSliceDigests.verify(inconsistentProof, (item, window) -> {
+                    throw new AssertionError("Full member already has the original digest");
+                }))).hasMessageContaining("verified retained slice bytes");
+    }
+
+    private static org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.Observation
+            validationObservation(String digest, boolean valid, boolean allowed, boolean consistent) {
+        return new org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.Observation(
+                "image", digest, valid, allowed, consistent, 2, 2, 0, 0, 0,
+                "image", "fixture", "NOT_APPLICABLE", "NOT_APPLICABLE");
+    }
+
+    private static org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport externalReport(String producer,
+            org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.Thresholds thresholds,
+            org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.Observation member) {
+        var validatorDigest = Sha256Digests.sha256Hex("ImageIO fixture");
+        var members = List.of(member);
+        return new org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport(producer, validatorDigest,
+                org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.fingerprint(
+                        producer, validatorDigest, thresholds, members), thresholds, members);
+    }
+
+    private static byte[] validPng() throws java.io.IOException {
+        var image = new java.awt.image.BufferedImage(4, 4, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        image.setRGB(0, 0, 0xff0000);
+        try (var output = new java.io.ByteArrayOutputStream()) {
+            if (!javax.imageio.ImageIO.write(image, "PNG", output)) throw new AssertionError("PNG codec unavailable");
+            return output.toByteArray();
+        }
+    }
+
+    private static boolean decodesImage(byte[] bytes) {
+        try {
+            return javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(bytes)) != null;
+        } catch (java.io.IOException invalid) {
+            return false;
+        }
     }
 
     private static DatasetMediaSliceDigests unexpectedSliceRead() {

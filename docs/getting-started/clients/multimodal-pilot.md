@@ -730,6 +730,54 @@ external model, verify its labels, or promote candidate pairs. Include only
 independently reviewed positives in explicit reviewed cohorts. The existing
 cross-split block still applies, whether or not similarity evidence is present.
 
+### Bind a producer-attested external validator report
+
+For quality policies that require decoder or industry checks, include the
+optional `validatorEvidence` object in `external_media_quality`. The original
+Dataset owner attests the report using its current authenticated tenant and
+principal; the `producerIdentitySha256` field is their separately framed SHA-256
+identity (see `producer_identity` in the reference generator). Supply the
+actual validator artifact digest as `validatorArtifactSha256`.
+
+Each original member declares its exact selected `sliceSha256` and externally
+observed `mediaValid`, `sourceAllowed`, `labelConsistent`, `requiredFields`,
+`presentFields`, `expectedSensors`, `missingSensors`, `clockDeviationNanos`,
+and opaque `category`, `source`, `region`, `scene` identifiers. Use
+`NOT_APPLICABLE` where coverage is not meaningful; it contributes no coverage.
+No decoded media, labels, source URLs, or business payloads belong in this
+report. Missing or conflicting members are rejected, not silently omitted.
+
+Explicit policy `thresholds` specify minimum required-field completeness and
+maximum sensor-missing ratios in integer ppm, both per-member and aggregate
+(`minimumMemberRequiredPpm`, `minimumRequiredPpm`, `maximumMemberMissingSensorPpm`,
+`maximumMissingSensorPpm`), `maximumClockDeviationNanos` and the minimum distinct
+`minimumCategories`, `minimumSources`, `minimumRegions`, `minimumScenes`.
+Zero sensors require zero missing sensors. Aggregate ratios use integer weighted
+counts; the server never rounds a value into passing. Any invalid media,
+disallowed source or conflicting label blocks the frozen candidate.
+
+Generate the canonical `reportSha256` with the reference formatter:
+
+```bash
+python examples/python/multimodal_validator_report.py   --observations producer-observations.json --report validator-evidence.json
+```
+
+Insert the generated object unchanged. The canonical report digest is
+length-framed UTF-8 over producer identity, validator artifact, all explicit
+threshold fields and members in unsigned UTF-8 identity order (the reference
+formatter defines the field order). It is checked independently by Governance.
+The original authorized Worker slice digest roster must match every reported
+member. The existing passing decision binds the complete immutable policy
+including this report to the original proof root and verified slice roster.
+A forbidden or over-threshold attested observation blocks publication before
+additional slice verification; a changed byte digest blocks it after verification.
+The formatter does not validate media, assign labels, or verify licenses; those
+results are attested by the authenticated producer, not independently measured by
+Pangrova. Independent validator reputation/signature verification and
+industry-specific correctness still require external qualification.
+An exact-quality policy without this report remains an exact-byte/cohort check,
+not an industry-validation decision.
+
 ## Plan exact incremental derivations
 
 The application can plan reuse before recomputing slices, labels or feature

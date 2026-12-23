@@ -249,6 +249,12 @@ final class TrainingDatasetDefinitionValidator {
                         frozenPolicy.set("similarityEvidence",
                                 STRICT.readTree(CanonicalJsonMapper.writeValueAsString(similarity)));
                     }
+                    var validatorReport = DatasetExternalMediaQualityPolicy.readValidatorReport(
+                            root.path(MEDIA_QUALITY).get("validatorEvidence"));
+                    if (validatorReport.isPresent()) {
+                        frozenPolicy.set("validatorEvidence",
+                                STRICT.readTree(CanonicalJsonMapper.writeValueAsString(validatorReport.orElseThrow())));
+                    }
                     mutable.set(MEDIA_QUALITY, frozenPolicy);
                 }
                 if (mediaDerivation) {

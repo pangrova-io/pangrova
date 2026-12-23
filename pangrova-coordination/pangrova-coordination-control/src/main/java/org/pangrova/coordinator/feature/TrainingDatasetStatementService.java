@@ -510,6 +510,8 @@ public final class TrainingDatasetStatementService {
         }
         if (externalMedia.isPresent()) {
             DatasetExternalMediaQualityPolicy.requireCanonicalSimilarityEvidence(definition);
+            DatasetExternalMediaQualityPolicy.requireValidatorProducer(
+                    definition, key.id().tenantId(), principal(session));
         }
         if (externalMedia.isPresent() || (mode == DatasetCreationMode.PUBLIC && definition.sources().size() > 1
                 && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED)) {
@@ -751,7 +753,8 @@ public final class TrainingDatasetStatementService {
                     key, intent, candidate.definitionSha256(), clock.instant());
             var proof = mediaRole.prove(session.userIdentity(), key.id().tenantId(), declaration,
                     candidate.definitionSha256(), version.definition().retentionUntil(), checkOwner, checkCustody);
-            var decision = DatasetExternalMediaQualityPolicy.requirePublication(definition, proof,
+            var decision = DatasetExternalMediaQualityPolicy.requirePublication(definition, proof, key.id().tenantId(),
+                    principal(session),
                     () -> mediaRole.verifyQualitySliceDigests(session.userIdentity(), key.id().tenantId(),
                             declaration, proof, () -> {
                                 checkOwner.run();
