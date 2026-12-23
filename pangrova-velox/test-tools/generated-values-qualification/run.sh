@@ -8,6 +8,7 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/pangrova-generated-values.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I"$worker/src" \
     "$here/generated_values.cc" "$worker/src/capabilities/artifact/GeneratedValueSegment.cpp" \
+    "$worker/src/capabilities/artifact/RowLocatorSidecar.cpp" \
     -pthread -lcrypto -o "$scratch/probe"
 for mode in create eager bounded; do
     "$scratch/probe" "$mode" "$scratch/segment.bin"

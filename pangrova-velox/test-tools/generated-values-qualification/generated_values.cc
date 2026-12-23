@@ -1,5 +1,6 @@
 // Actual local immutable generated values, no model or provider substitute.
 #include "capabilities/artifact/GeneratedValueSegment.h"
+#include "capabilities/artifact/RowLocatorSidecar.h"
 
 #include <algorithm>
 #include <array>
@@ -229,6 +230,39 @@ void inputWitness(const std::string& path) {
     require(reader.readInputWitness(i) == observed[i], "Original input row witness changed");
   }
   rejects([&] { reader.readInputWitness(3); }, "Out-of-range witness was admitted");
+  const auto locatorPath = path + ".locators";
+  using pangrova::artifact::GeneratedValueRowWitness;
+  using pangrova::artifact::RowLocatorSidecar;
+  std::array<uint64_t, 3> positions{7, 2, 19};
+  RowLocatorSidecar::writePhysicalRowPositions(locatorPath, positions);
+  std::array<GeneratedValueRowWitness, 3> roster{};
+  reader.readInputRoster(locatorPath, roster, [] {});
+  for (size_t i = 0; i < roster.size(); ++i) {
+    require(roster[i].physical_row_position == positions[i] && roster[i].input == observed[i] &&
+        roster[i].output_present == (validity[i] != 0), "Exact input/output/locator attestation differs");
+  }
+  auto accepted = roster;
+  rejects([&] { reader.readInputRoster(locatorPath, std::span(roster).first(2), [] {}); },
+      "Incomplete roster was admitted");
+  rejects([&] { reader.readInputRoster(locatorPath, roster, {}); }, "Unfenced roster was admitted");
+  positions[2] = positions[0];
+  RowLocatorSidecar::writePhysicalRowPositions(locatorPath, positions);
+  rejects([&] { reader.readInputRoster(locatorPath, roster, [] {}); }, "Duplicate locator was admitted");
+  require(roster == accepted, "Partial failed roster escaped");
+  positions[2] = UINT64_MAX;
+  RowLocatorSidecar::writePhysicalRowPositions(locatorPath, positions);
+  rejects([&] { reader.readInputRoster(locatorPath, roster, [] {}); }, "Overflowing locator was admitted");
+  positions[2] = 19;
+  RowLocatorSidecar::writePhysicalRowPositions(locatorPath, positions);
+  size_t stopped = 0;
+  rejects([&] { reader.readInputRoster(locatorPath, roster, [&] {
+    if (++stopped == 5) throw std::runtime_error("cancel");
+  }); }, "Roster ignored cancellation");
+  require(roster == accepted, "Partial cancelled roster escaped");
+  std::filesystem::resize_file(locatorPath, std::filesystem::file_size(locatorPath) - 1);
+  rejects([&] { reader.readInputRoster(locatorPath, roster, [] {}); }, "Truncated locator was admitted");
+  std::filesystem::remove(locatorPath);
+
   rejects([&] { GeneratedValueSegmentReader old(path, 3, 2, length); },
       "Old format identity admitted a new witness file");
   rejects([&] { GeneratedValueSegmentReader wrong(path, 3, 2, length, 4); },
@@ -285,6 +319,9 @@ void inputWitness(const std::string& path) {
       if (++cancellation == 20) throw std::runtime_error("cancel");
     }); }, "Witness scan ignored cancellation");
     reopened.validateAll();
+    std::array<pangrova::artifact::GeneratedValueRowWitness, 1> rejected{};
+    rejects([&] { reopened.readInputRoster(locatorPath, rejected, [] {}); },
+        "Unbounded roster was admitted");
     for (size_t i : {0U, 1023U, 1024U, 65535U, 65536U}) {
       require(reopened.readInputWitness(i) == many_witnesses[i], "Witness window boundary differs");
     }

@@ -40,6 +40,15 @@ struct GeneratedValueInputWitness final {
   bool operator==(const GeneratedValueInputWitness&) const = default;
 };
 
+/** Bounded row attestation after the original Worker has pinned both artifact objects.
+ * This carries no model payload or credential. A valid input may have no output. */
+struct GeneratedValueRowWitness final {
+  uint64_t physical_row_position{0};
+  GeneratedValueInputWitness input{};
+  bool output_present{false};
+  bool operator==(const GeneratedValueRowWitness&) const = default;
+};
+
 // Driver-local, seekable access to a checksum-pinned local companion.
 // No full vector payload or validity bitmap is retained. Validation and
 // each selected read use the existing exact layout and bounded scratch.
@@ -65,6 +74,14 @@ class GeneratedValueSegmentReader final : public resource::SelectedFloatVectorRe
   GeneratedValueInputWitness readInputWitness(uint64_t ordinal,
       const std::function<void()>& checkpoint = {});
 
+  // Exact complete source-object roster, not a sampled or untrusted caller declaration.
+  // The original task owner must first materialize both immutable objects, verify
+  // their signed identities and debit their exact bytes from its read grant.
+  static constexpr size_t kMaximumWitnessRows = 4096;
+  void readInputRoster(const std::string& pinned_locator_path,
+      std::span<GeneratedValueRowWitness> destination,
+      const std::function<void()>& checkpoint);
+
   // A single adjacent run uses at most 64 KiB (or one naturally wider
   // vector) and writes directly to the caller's admitted output rows.
   size_t maxRowsPerRead() const noexcept override;
@@ -73,6 +90,8 @@ class GeneratedValueSegmentReader final : public resource::SelectedFloatVectorRe
       const std::function<void()>& checkpoint = {}) override;
 
  private:
+  GeneratedValueInputWitness readInputWitnessWithValidity(uint64_t ordinal,
+      bool& output_present, const std::function<void()>& checkpoint);
   std::ifstream input_;
   uint32_t dimension_{0};
   uint64_t rows_{0};

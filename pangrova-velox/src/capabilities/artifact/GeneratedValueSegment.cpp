@@ -13,6 +13,7 @@
 #include <stdexcept>
 
 #include "vector/ann/BinaryIndexIo.h"
+#include "capabilities/artifact/RowLocatorSidecar.h"
 
 namespace pangrova::artifact {
 namespace {
@@ -308,6 +309,12 @@ void GeneratedValueSegmentReader::validateAll(const std::function<void()>& check
 
 GeneratedValueInputWitness GeneratedValueSegmentReader::readInputWitness(uint64_t ordinal,
     const std::function<void()>& checkpoint) {
+  bool output_present = false;
+  return readInputWitnessWithValidity(ordinal, output_present, checkpoint);
+}
+
+GeneratedValueInputWitness GeneratedValueSegmentReader::readInputWitnessWithValidity(uint64_t ordinal,
+    bool& output_present, const std::function<void()>& checkpoint) {
   if (!witness_offset_ || ordinal >= rows_) {
     throw std::invalid_argument("No exact generated-value input witness for this row");
   }
@@ -320,9 +327,41 @@ GeneratedValueInputWitness GeneratedValueSegmentReader::readInputWitness(uint64_
   seek(input_, witness_offset_ + ordinal * kWitnessBytes);
   readCells(input_, std::span<uint8_t>(encoded));
   auto witness = decodeWitness(encoded);
-  requireWitness(witness, ((bitmap[0] >> (ordinal % 8)) & 1U) != 0);
+  output_present = ((bitmap[0] >> (ordinal % 8)) & 1U) != 0;
+  requireWitness(witness, output_present);
   if (checkpoint) checkpoint();
   return witness;
+}
+
+void GeneratedValueSegmentReader::readInputRoster(const std::string& pinned_locator_path,
+    std::span<GeneratedValueRowWitness> destination, const std::function<void()>& checkpoint) {
+  if (!checkpoint || !witness_offset_ || rows_ == 0 || rows_ > kMaximumWitnessRows ||
+      destination.size() != rows_) {
+    throw std::invalid_argument("Generated-value witness roster must cover the bounded original source");
+  }
+  checkpoint();
+  // Validate the complete original vector payload before any digest-only
+  // evidence leaves this reader. Both paths are already checksum-pinned.
+  validateAll(checkpoint);
+  std::array<uint64_t, kMaximumWitnessRows> positions{};
+  auto selected = std::span<uint64_t>(positions).first(destination.size());
+  artifact::RowLocatorSidecar::readExactPhysicalRowPositions(pinned_locator_path, selected, checkpoint);
+  auto sorted = positions;
+  auto ordered = std::span<uint64_t>(sorted).first(destination.size());
+  std::sort(ordered.begin(), ordered.end());
+  if (std::adjacent_find(ordered.begin(), ordered.end()) != ordered.end() ||
+      ordered.back() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    throw std::invalid_argument("Generated-value witness roster has duplicate or invalid physical positions");
+  }
+  std::array<GeneratedValueRowWitness, kMaximumWitnessRows> result{};
+  for (size_t ordinal = 0; ordinal < destination.size(); ++ordinal) {
+    auto& row = result[ordinal];
+    row.physical_row_position = selected[ordinal];
+    row.input = readInputWitnessWithValidity(ordinal, row.output_present, checkpoint);
+  }
+  checkpoint();
+  // No partial result is observable on malformed input, cancellation or I/O failure.
+  std::copy_n(result.begin(), destination.size(), destination.begin());
 }
 
 size_t GeneratedValueSegmentReader::maxRowsPerRead() const noexcept {
