@@ -1,7 +1,7 @@
 # pangrova-ray (development)
 
 A separate optional Ray Data integration for an exact Pangrova published Dataset.
-Core `pangrova` never imports or depends on Ray. This package pins Ray 2.56.0's
+Core `pangrova` never imports or depends on Ray. This package pins Ray 2.60.1's
 Datasource/ReadTask DeveloperAPI, and uses the existing Arrow 20 SDK contract.
 
 Build an `InputSelection` and a trusted `WorkerClientFactory` from the original

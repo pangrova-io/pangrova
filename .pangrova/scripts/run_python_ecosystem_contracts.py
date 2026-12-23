@@ -7,7 +7,7 @@ import site
 import sys
 import unittest
 
-PINS = {"ray": "2.56.0", "daft": "0.7.26"}
+PINS = {"ray": "2.60.1", "daft": "0.7.26"}
 REQUIRED = {
     "ray": {"test_source.py", "test_physical_source.py", "test_inference.py"},
     "daft": {"test_bridge.py", "test_projection.py", "test_daft_contract.py"},

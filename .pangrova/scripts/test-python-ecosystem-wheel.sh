@@ -3,7 +3,7 @@
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'Usage: test-python-ecosystem-wheel.sh ray|daft' >&2; exit 2; }
 case "$1" in
-  ray) framework='ray[data]==2.56.0' ;;
+  ray) framework='ray[data]==2.60.1' ;;
   daft) framework='daft==0.7.26' ;;
   *) echo 'Unknown ecosystem adapter' >&2; exit 2 ;;
 esac

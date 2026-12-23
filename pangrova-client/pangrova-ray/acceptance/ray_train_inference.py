@@ -121,8 +121,8 @@ def main():
     parser.add_argument("--address", default=None)
     parser.add_argument("--gpu", action="store_true")
     args = parser.parse_args()
-    if ray.__version__ != "2.56.0":
-        raise RuntimeError("Exact Ray 2.56.0 required")
+    if ray.__version__ != "2.60.1":
+        raise RuntimeError("Exact Ray 2.60.1 required")
     plan, expected = importlib.import_module(args.fixture).build()
     ray.init(address=args.address, num_cpus=None if args.address else 4)
     try:

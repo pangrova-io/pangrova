@@ -1,4 +1,4 @@
-"""Exact Ray 2.56.0 DeveloperAPI binding; imported only by the optional adapter."""
+"""Exact Ray 2.60.1 DeveloperAPI binding; imported only by the optional adapter."""
 from functools import partial
 
 from ray.data.block import BlockMetadata

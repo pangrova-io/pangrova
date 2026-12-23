@@ -43,7 +43,7 @@ class DaftContractTests(unittest.TestCase):
         self.assertEqual(asyncio.run(tasks(DatasetSource(selection(0), factory, schema), Pushdowns.empty())), [])
         with self.assertRaises(NotImplementedError):
             asyncio.run(tasks(source, Pushdowns(limit=1)))
-        with self.assertRaises(NotImplementedError):
+        with self.assertRaisesRegex(ValueError, "Projection must be a nonempty subset of the authorized selection"):
             asyncio.run(tasks(source, Pushdowns(columns=[])))
 
         @contextmanager

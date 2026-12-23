@@ -65,8 +65,8 @@ def main():
     parser.add_argument("fixture", help="trusted, installed fixture module exporting build()")
     parser.add_argument("--address", default=None, help="existing Ray cluster address; local Ray otherwise")
     args = parser.parse_args()
-    if ray.__version__ != "2.56.0":
-        raise RuntimeError("Exact Ray 2.56.0 required for this qualification")
+    if ray.__version__ != "2.60.1":
+        raise RuntimeError("Exact Ray 2.60.1 required for this qualification")
     plan, expected = importlib.import_module(args.fixture).build()
     ray.init(address=args.address, num_cpus=None if args.address else 2)
     try:

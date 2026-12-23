@@ -14,7 +14,7 @@ from pangrova.integrations._reader import (discover_physical_shards, open_physic
 
 ORDINAL = "__pangrova_ordinal"
 _MAX_SHARDS = 4096
-_RAY_VERSION = "2.56.0"
+_RAY_VERSION = "2.60.1"
 
 
 def _positive(value, name, maximum=(1 << 63) - 1):
