@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -580,10 +581,15 @@ DataSplit requireScalarOriginal(const DataSplit& split) {
     const auto& receipt = hint.original_revision();
     const auto& path = hint.index_file_path();
     const auto& predicate = hint.predicate();
+    const auto& box = predicate.spatial_query();
+    const bool spatial = type != "R_TREE" || (predicate.has_spatial_query() && known(box) &&
+        box.op() == "INTERSECTS" && std::isfinite(box.min_x()) && std::isfinite(box.min_y()) &&
+        std::isfinite(box.max_x()) && std::isfinite(box.max_y()) &&
+        box.min_x() <= box.max_x() && box.min_y() <= box.max_y());
     if (!known(hint) || !known(predicate) || javaBlank(predicate.column()) ||
         predicate.predicate_case() == IndexPredicate::PREDICATE_NOT_SET ||
         (type != "BLOOM_FILTER" && type != "BTREE" && type != "NGRAM_BLOOM_FILTER" && type != "BITMAP" &&
-            type != "HASH") || hint.index_root_uri() != root || hint.data_file_path() != split.opaque_location() ||
+            type != "HASH" && type != "R_TREE") || !spatial || hint.index_root_uri() != root || hint.data_file_path() != split.opaque_location() ||
         hint.index_sha256().size() != 32 || hint.index_size_bytes() < 20 ||
         hint.index_size_bytes() > 50ULL * 1024 * 1024 ||
         !canonicalIndexUuid(hint.index_id()) || hint.generation() < 0 || !hint.has_original_revision() ||

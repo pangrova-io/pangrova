@@ -88,6 +88,11 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void spatialIndexReopensExactS3LeavesWithoutLosingMixedBoundaryRows(@TempDir Path reports) throws Exception {
+        verifyInstalledFormats(reports, Fleet.RTREE);
+    }
+
+    @Test
     void sharedListenerAdmitsBothRewritesOnTheSameWorkerProcesses(@TempDir Path reports) throws Exception {
         verifyInstalledFormats(reports, Fleet.SHARED);
     }
@@ -149,7 +154,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
     }
 
-    private enum Fleet { ICEBERG, SHARED, CONCURRENT, RECOVERY, FINAL_PAGE, INDEX, REFRESH, RANGES, SSD_RANGES }
+    private enum Fleet { ICEBERG, SHARED, CONCURRENT, RECOVERY, FINAL_PAGE, INDEX, REFRESH, RANGES, SSD_RANGES, RTREE }
 
     private static void verifyInstalledFormats(Path reports, Fleet fleet) throws Exception {
         verifyInstalledFormats(reports, fleet, ignored -> { });
@@ -164,7 +169,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
             try {
                 configure.accept(processes);
                 processes.allowCatalog("lake", "db");
-                if (fleet == Fleet.INDEX) processes.configureIcebergScalarArtifacts();
+                if (fleet == Fleet.INDEX || fleet == Fleet.RTREE) processes.configureIcebergScalarArtifacts();
                 if (mixed) processes.allowCatalog("keyed", "db");
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
@@ -197,6 +202,22 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                                     "keyed", paimonReport)));
                 } else {
                     processes.enrollIcebergWrites("lake", icebergReport);
+                }
+                if (fleet == Fleet.RTREE) {
+                    try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
+                            .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
+                                    AwsBasicCredentials.create("minioadmin", "minioadmin"))).build()) {
+                        RemoteRTreeQualification.verify(processes, org.pangrova.common.enums.StorageType.S3,
+                                revisions -> {
+                                    for (var revision : revisions) {
+                                        var written = objects.putObject(request -> request.bucket(BUCKET)
+                                                        .key(revision.objectKey()),
+                                                software.amazon.awssdk.core.sync.RequestBody.fromBytes(new byte[]{1}));
+                                        assertThat(written.versionId()).isNotBlank().isNotEqualTo(revision.versionId());
+                                    }
+                                }, null);
+                    }
+                    return;
                 }
                 var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
                 processes.command(fleet == Fleet.REFRESH

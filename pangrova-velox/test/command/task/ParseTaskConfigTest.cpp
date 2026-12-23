@@ -1097,6 +1097,41 @@ TEST(ParseTaskConfigTest, ManagedOssParquetReadRequiresOneSealedSourceAndIndepen
 #endif
 }
 
+TEST(ParseTaskConfigTest, RetainedSpatialHintUsesOnlyExactClosedBoxAndOriginalReceipt) {
+  auto request = validRequest();
+  addRetainedIcebergInput(request);
+  auto* input = request.mutable_splits(0);
+  addRetainedScalarIndex(input);
+  auto* hint = input->mutable_file_detail()->mutable_index_eval_hints(0);
+  hint->set_index_type("R_TREE");
+  hint->mutable_predicate()->set_column("x");
+  auto* box = hint->mutable_predicate()->mutable_spatial_query();
+  box->set_op("INTERSECTS");
+  box->set_min_x(-1); box->set_min_y(0); box->set_max_x(0); box->set_max_y(1);
+  request.mutable_resource_grant()->set_object_store_read_bytes(resource::test::fixture::kSize + 128);
+  const auto admission = std::string(32, 'a');
+  const auto parsed = taskConfigFromRequest(request, admission);
+  ASSERT_EQ(parsed.splits.size(), 1U);
+  const auto& scan = parsed.splits.front();
+  ASSERT_TRUE(scan.exact_source);
+  ASSERT_TRUE(scan.index_hints);
+  EXPECT_EQ(scan.index_hints->front().original_revision().version_id(), "index-original+1/=");
+  EXPECT_EQ(scan.exact_source->split.exact_source_revision().version_id(), "old+version/=");
+  box->set_op("CONTAINS");
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  box->set_op("INTERSECTS");
+  box->set_min_x(std::numeric_limits<double>::quiet_NaN());
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  box->set_min_x(2);
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  box->set_min_x(-1);
+  hint->set_generation(0); // physical g1 cannot be selected by stale g0
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  hint->set_generation(2);
+  input->mutable_exact_source_revision()->set_version_id("replacement-data");
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+}
+
 TEST(ParseTaskConfigTest, RetainedScalarIndexBindsIndependentScopeAndOriginalTaskReadGrant) {
   auto request = validRequest();
   addRetainedIcebergInput(request);

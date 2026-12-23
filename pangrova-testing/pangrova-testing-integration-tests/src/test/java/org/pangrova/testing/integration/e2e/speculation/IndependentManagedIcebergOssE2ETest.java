@@ -65,7 +65,16 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
         run(root, true);
     }
 
+    @Test
+    void signedRTreePublicationReadsExactOssLeavesWithoutLosingMixedBoundaryRows(@TempDir Path root) throws Exception {
+        run(root, true, true);
+    }
+
     private static void run(Path root, boolean scalar) throws Exception {
+        run(root, scalar, false);
+    }
+
+    private static void run(Path root, boolean scalar, boolean spatial) throws Exception {
         try (var ca = new TestTlsAuthority(root);
                 var wire = OssVersionedObjectFixture.nativeOrdinary(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("managed-iceberg", "localhost", false)), bytes -> {
@@ -85,7 +94,27 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
             try {
                 processes.startCoordinatorAndFirstWorker();
                 declareCatalog(processes, wire.endpoint(), scalar);
-                exercise(processes, wire, stores, root, scalar);
+                if (spatial) {
+                    var deployment = new PostgresCatalogDeploymentRepository(processes.metadataDataSource())
+                            .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
+                    try (var sdk = new JdbcCatalog(ignored -> new InMemoryFileIO(), null, true)) {
+                        sdk.initialize("lake", deployment.properties());
+                        sdk.createNamespace(Namespace.of("db"));
+                        assertThat(sdk.listTables(Namespace.of("db"))).isEmpty();
+                    }
+                    var report = Files.writeString(root.resolve("iceberg-spatial-empty.txt"),
+                            deployment.deployment() + " warehouse=" + WAREHOUSE + " namespace=db tables=0 objects=0");
+                    processes.enrollIcebergWrites("lake", report);
+                    var config = deployment.properties();
+                    var location = org.pangrova.filesystem.api.object.ObjectLocation.forRoot("scalar-index",
+                            org.pangrova.common.enums.StorageType.OSS, WAREHOUSE + "/indexes", wire.endpoint(),
+                            config.get("native.storage.oss.region"), Map.of(),
+                            org.pangrova.protocol.catalog.CatalogStorageRoutingContract.originalOssEncryptionOptions(config));
+                    RemoteRTreeQualification.verify(processes, org.pangrova.common.enums.StorageType.OSS,
+                            revisions -> ScalarIndexReadAssertions.replaceIndexHeads(stores, location, revisions), wire);
+                } else {
+                    exercise(processes, wire, stores, root, scalar);
+                }
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Managed OSS Iceberg diagnostics at "
                         + processes.retainDiagnostics()));
