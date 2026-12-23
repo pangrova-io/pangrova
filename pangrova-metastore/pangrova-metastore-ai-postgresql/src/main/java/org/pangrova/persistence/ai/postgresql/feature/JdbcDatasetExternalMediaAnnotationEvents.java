@@ -4,7 +4,10 @@ import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation.Action;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation.Command;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation.Event;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation.Target;
+import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
+import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
 
@@ -46,6 +49,16 @@ final class JdbcDatasetExternalMediaAnnotationEvents {
         }
         target.requireMember(manifest.members().stream().filter(member -> member.memberId().equals(target.memberId()))
                 .findFirst().orElseThrow(() -> new IllegalArgumentException("No original annotation sample member")));
+        if (command.action() == Action.APPROVE) {
+            var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+            var definition = CanonicalJsonMapper.readValueUnchecked(
+                    logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+            var declaration = DatasetExternalMediaManifest.Declaration.readExact(
+                    definition.required("external_media").toString());
+            declaration.require(manifest);
+            requireApprovalCustody(connection, key, original.definition().source(), original.definition().pinOwner(),
+                    declaration, target);
+        }
         var repeat = read(connection, key, command.eventId());
         if (repeat.isPresent()) {
             var recorded = repeat.orElseThrow();
@@ -88,6 +101,14 @@ final class JdbcDatasetExternalMediaAnnotationEvents {
             }
         }
         return read(connection, key, event.command().eventId()).orElseThrow();
+    }
+
+    static void requireApprovalCustody(Connection connection, Key key, Source source, String ownerId,
+            DatasetExternalMediaManifest.Declaration declaration, Target target) throws SQLException {
+        // A positive review is evidence for subsequent publication. Join the original active custody
+        // in the same transaction as recording it; negative reviews and withdrawals do not grant use.
+        JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, source, ownerId, declaration,
+                java.util.Set.of(target.memberId()));
     }
 
     private static boolean isWithdrawn(Connection connection, Key key, UUID approval) throws SQLException {

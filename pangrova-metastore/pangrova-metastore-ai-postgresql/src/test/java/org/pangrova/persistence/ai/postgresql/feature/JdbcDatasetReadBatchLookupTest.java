@@ -817,7 +817,11 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         connection.commit();
         verifyManagedCopyRefreshesEvidenceAfterOwnerWait(db, connection, key, lance, ownerId, declaration);
         var selected = java.util.Set.of(member.memberId());
+        var review = new Target("1".repeat(64), "2".repeat(64), member.memberId(),
+                member.offset(), member.length(), "3".repeat(64));
         JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, lance, ownerId, declaration);
+        JdbcDatasetExternalMediaAnnotationEvents.requireApprovalCustody(
+                connection, key, lance, ownerId, declaration, review);
         JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
                 connection, key, lance, otherOwner.id(), declaration, selected);
         try (var statement = connection.createStatement()) {
@@ -839,6 +843,10 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         }
         assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
                 connection, key, lance, ownerId, declaration, selected)).hasMessageContaining("not retained");
+        assertThatThrownBy(() -> JdbcDatasetExternalMediaAnnotationEvents.requireApprovalCustody(
+                connection, key, lance, ownerId, declaration, review)).hasMessageContaining("not retained");
+        JdbcDatasetExternalMediaAnnotationEvents.requireApprovalCustody(
+                connection, key, lance, otherOwner.id(), declaration, review);
         JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
                 connection, key, lance, otherOwner.id(), declaration, selected);
         try (var release = connection.prepareStatement(
@@ -875,15 +883,13 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
             });
             try (var probe = writer.prepareStatement("SELECT cardinality(pg_blocking_pids(?)) > 0")) {
                 probe.setInt(1, backend);
-                var deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
-                boolean blocked = false;
-                while (!blocked && System.nanoTime() < deadline) {
-                    try (var rows = probe.executeQuery()) {
-                        blocked = rows.next() && rows.getBoolean(1);
-                    }
-                    if (!blocked) Thread.sleep(10);
-                }
-                assertThat(blocked).as("consumer reaches the original publication fence").isTrue();
+                org.awaitility.Awaitility.await("consumer reaches the original publication fence")
+                        .pollInSameThread().pollInterval(Duration.ofMillis(10)).atMost(Duration.ofSeconds(5))
+                        .until(() -> {
+                            try (var rows = probe.executeQuery()) {
+                                return rows.next() && rows.getBoolean(1);
+                            }
+                        });
             } finally {
                 writer.commit();
             }
