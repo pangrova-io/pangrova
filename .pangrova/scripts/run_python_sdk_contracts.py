@@ -15,7 +15,7 @@ CORE_SUITES = frozenset({
     "test_integration_contract.py", "test_integration_checkpoint.py", "test_integration_output.py", "test_stage_receipt_roster.py", "test_torch_integration.py",
     "test_storage_acceleration_authority.py", "test_storage_acceleration_mount_preflight.py",
     "test_external_training_framework_examples.py", TRAINING_CASES_SUITE,
-    "test_multimodal_temporal_live.py",
+    "test_multimodal_temporal_live.py", "test_multimodal_derivation_plan.py",
     "test_multimodal_typed_snapshot.py",
     "test_multimodal_file_campaign.py", "test_multimodal_file_campaign_faults.py",
     "test_multimodal_ros2_range.py",

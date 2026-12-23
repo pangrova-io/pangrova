@@ -218,6 +218,17 @@ does not by itself establish exactly-once framework output: immutable input
 and transform identity, uncertain FILE outcome, and original derived
 Dataset publication/approval receipts must be verifiably joined.
 
+For an already supported ordinary single-source non-paged external-media
+derivation, the original `examples/python/multimodal_derivation_plan.py`
+helper `publish_stage_verified_outputs` joins a saved exact physical input
+shard, a verified recipe and complete original Stage publication receipts
+to the original authorized Dataset SQL publication. It reads back the
+published schema, media roster, complete bounded protected output bytes,
+and current media root before reporting the known-positive result.
+It does not independently grant lineage or approval, admit private/paged
+or managed derived inputs, recover an ambiguous Dataset SQL publication,
+or advance an application cursor.
+
 ## Storage acceleration and production admission
 
 See [original authorization and exact range qualification](../../architecture/storage-acceleration-qualification.md).
