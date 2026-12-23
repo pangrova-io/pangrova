@@ -3318,8 +3318,18 @@ file {
     field { name: "compaction_stage" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CompactionStageAdmission" json_name: "compactionStage" }
     field { name: "source_manifest_sha256" number: 26 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sourceManifestSha256" }
     field { name: "worker_local_retained_file" number: 27 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerLocalRetainedFile" json_name: "workerLocalRetainedFile" }
+    field { name: "lance_oss_tensor_snapshot" number: 28 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssTensorSnapshotAdmission" json_name: "lanceOssTensorSnapshot" }
     reserved_range { start: 23 end: 24 }
     reserved_name: "build_key_ordinal"
+  }
+  message_type {
+    name: "LanceOssTensorSnapshotAdmission"
+    field { name: "dataset_manifest_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetManifestSha256" }
+    field { name: "dataset_pin_owner" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "datasetPinOwner" }
+    field { name: "read_lease_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "readLeaseId" }
+    field { name: "tensor_acceptance_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tensorAcceptanceSha256" }
+    field { name: "source_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceId" }
+    field { name: "selected_split_roster_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "selectedSplitRosterSha256" }
   }
   message_type {
     name: "CompactionStageAdmission"
@@ -3501,6 +3511,7 @@ file {
     field { name: "scope_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
     field { name: "server_side_encryption" number: 4 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption" json_name: "serverSideEncryption" }
     field { name: "kms_key_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "kmsKeyId" }
+    field { name: "tensor_acceptance_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tensorAcceptanceSha256" }
     oneof_decl { name: "original_admission" }
   }
   message_type {
