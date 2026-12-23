@@ -85,6 +85,21 @@ class MultimodalTrainingCaseTest(unittest.TestCase):
     def test_pcm_sample_and_interval(self):
         self.roundtrip("audio", {"utterances": 1, "pcm_frames": 16000, "fixture": "synthetic-tone-not-asr"})
 
+    def test_pinned_librispeech_case_rejects_other_data_before_creating_outputs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / "mislabeled.flac"
+            source.write_bytes(b"fLaC" + bytes(120_037))
+            for candidate in (source, directory / "alias.flac"):
+                if candidate != source:
+                    candidate.symlink_to(source)
+                result = self.invoke("multimodal_librispeech.py",
+                                     ["prepare", "--source", candidate, "--directory", directory / "input",
+                                      "--manifest", directory / "manifest.json"], expect_success=False)
+                self.assertIn("LibriSpeech", result.stderr)
+                self.assertFalse((directory / "input").exists())
+                self.assertFalse((directory / "manifest.json").exists())
+
     @unittest.skipUnless(importlib.util.find_spec("PIL") and shutil.which("tesseract") and shutil.which("pdftoppm"),
                          "external OCR case needs Pillow, Tesseract and Poppler")
     def test_ocr_citation_reopens_exact_raster(self):

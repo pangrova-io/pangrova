@@ -423,6 +423,39 @@ run the restore and case verifier again. To publish an index or materialized
 Dataset, use the deployed SQL and Flight procedure below; the loopback case
 tests prove FILE transport and local semantics, not that production step.
 
+### Opt-in: restore a real LibriSpeech utterance for NeMo
+
+This example uses one recording from [LibriSpeech dev-clean](https://www.openslr.org/12)
+by Vassil Panayotov et al., recorded by LibriVox volunteers and distributed under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The
+[Qwen-Audio tutorial copy, pinned by commit](https://github.com/QwenLM/Qwen-Audio/blob/e81cc2655f744db96f1df46fde39467c5913fb9f/assets/audio/1272-128104-0000.flac)
+is 120,041 bytes. Download separately, install FFmpeg, and set `WORKER` to the
+authorized FILE origin as above. The SDK and CI do not fetch or bundle the recording.
+
+```bash
+curl --fail --location --max-filesize 1048576 --output 1272-128104-0000.flac \
+  https://raw.githubusercontent.com/QwenLM/Qwen-Audio/e81cc2655f744db96f1df46fde39467c5913fb9f/assets/audio/1272-128104-0000.flac
+PREFIX="librispeech-$(python -c 'import uuid; print(uuid.uuid4().hex)')"
+python examples/python/multimodal_librispeech.py prepare --source 1272-128104-0000.flac \
+  --directory speech-input --manifest speech-files.json
+python examples/python/multimodal_corpus.py \
+  --catalog lake --schema media --stage landing --prefix "$PREFIX" --worker-origin "$WORKER" \
+  --source-dir speech-input --manifest speech-files.json --receipt-dir speech-receipts --report speech-report.json
+python examples/python/multimodal_corpus.py \
+  --catalog lake --schema media --stage landing --prefix "$PREFIX" --worker-origin "$WORKER" \
+  --report speech-report.json --restore-to speech-restored
+python examples/python/multimodal_librispeech.py verify --directory speech-restored --nemo-manifest nemo-dev.jsonl
+```
+
+The restored FLAC is checked against the frozen source digest and decoded again;
+WAV must contain all 93,680 original mono 16 kHz frames, without resampling.
+The source transcript, dev split, speaker/chapter grouping and derivation stay in
+the relative-path corpus metadata. The
+[NeMo manifest](https://docs.nvidia.com/nemo-framework/user-guide/latest/nemotoolkit/asr/datasets.html)
+is generated locally only after verifying those facts; it contains the new
+absolute local WAV path and duration from the sample count. This is a development
+utterance, not a training split. It does not run ASR or measure model accuracy.
+
 ### Opt-in: reopen real SO-101 episode boundaries offline
 
 The synthetic `lerobot` case above does not need third-party downloads. For an
