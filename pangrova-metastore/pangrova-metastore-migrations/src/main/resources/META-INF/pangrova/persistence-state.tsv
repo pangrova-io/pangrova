@@ -271,6 +271,7 @@ public	training_dataset_external_media_pages	table	data-catalog	control
 public	training_dataset_external_media_proof_nodes	table	data-catalog	control
 public	training_dataset_external_media_roots	table	data-catalog	control
 public	training_dataset_lifecycle	table	data-catalog	control
+public	training_dataset_paged_quality_cohorts	table	data-catalog	control
 public	training_dataset_paged_quality_members	table	data-catalog	control
 public	training_dataset_read_leases	table	data-catalog	control
 public	training_dataset_read_segments	table	data-catalog	object-manifest

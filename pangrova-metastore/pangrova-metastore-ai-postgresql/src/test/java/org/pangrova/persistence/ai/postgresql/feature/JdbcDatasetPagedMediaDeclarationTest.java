@@ -697,13 +697,28 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
     }
 
     private static CommittedQuality qualityPages(CommittedPages media, boolean splitGroup, boolean overlap) {
+        return qualityPages(media, splitGroup, overlap, "NONE");
+    }
+
+    private static CommittedQuality qualityPages(CommittedPages media, boolean splitGroup, boolean overlap,
+            String cohortMode) {
         var assignments = media.pages().stream().map(page -> page.declaration().members().stream()
                 .map(member -> {
                     boolean first = member.memberId().equals("sample-000000");
                     boolean last = member.memberId().equals("sample-000008");
+                    var cohorts = new ArrayList<DatasetPagedMediaQualityDeclaration.Cohort>();
+                    if (!"NONE".equals(cohortMode) && (first || (last && !"SINGLE".equals(cohortMode)))) {
+                        cohorts.add(new DatasetPagedMediaQualityDeclaration.Cohort("episode", "EPISODE",
+                                "CHANGED".equals(cohortMode) && last ? "d".repeat(64) : "e".repeat(64)));
+                    }
+                    if (!"NONE".equals(cohortMode) && !"SINGLE".equals(cohortMode)
+                            && (last || member.memberId().equals("sample-000001"))) {
+                        cohorts.add(new DatasetPagedMediaQualityDeclaration.Cohort("document", "DOCUMENT",
+                                "f".repeat(64)));
+                    }
                     return new DatasetPagedMediaQualityDeclaration.Assignment(member.memberId(),
                             splitGroup && (first || last) ? "shared-cohort" : "cohort-" + member.memberId(),
-                            (splitGroup || overlap) && last ? "TEST" : "TRAIN");
+                            (splitGroup || overlap || "LEAK".equals(cohortMode)) && last ? "TEST" : "TRAIN", cohorts);
                 }).toList()).toList();
         int depth = media.header().depth();
         int width = 1 << depth;
@@ -843,6 +858,92 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         verifyPagedQualityLeak(db, store, "qualitygroup", false, true, "CROSS_SPLIT_GROUP");
     }
 
+    @Test
+    void priorPagedQualityRootRemainsExactAcrossCohortUpgrade() throws Exception {
+        verifyPriorPagedQualityCohortUpgrade(SharedPostgresContainer.isolatedDataSource("media_quality_cohort_upgrade"));
+    }
+
+    static void verifyPriorPagedQualityCohortUpgrade(DataSource db) throws Exception {
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("419").load().migrate();
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        var input = prepareQualityProof(store, "priorquality", 9, false, false);
+        for (int ordinal = 0; ordinal < 2; ordinal++) {
+            var observed = proveQualityMediaPage(store, input, ordinal);
+            store.recordPagedQualityProof(input.key(), input.intent(), observed.authority(), ordinal,
+                    qualityFixtureSlices(observed.page().retained()), input.now());
+        }
+        var checked = store.beginPagedMediaAuthority(input.key(), input.intent(), "d".repeat(64), input.now());
+        assertThat(store.advancePagedQualityScan(input.key(), input.intent(), checked, input.now())).isTrue();
+        store.markPagedSnapshotPublished(input.key(), input.publication(), input.intent(), checked, input.now());
+        var receipt = store.externalMediaQuality(input.key()).orElseThrow();
+        var rootPage = store.externalMediaPage(input.key(), 0).orElseThrow();
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("422").load().migrate();
+        assertThat(store.externalMediaQuality(input.key())).contains(receipt);
+        assertThat(store.externalMediaPage(input.key(), 0)).contains(rootPage);
+        try (var c = db.getConnection(); var q = c.createStatement()) {
+            q.executeUpdate("INSERT INTO pangrova_roles(role_name) VALUES('cohort_upgrade_reauthorization')");
+        }
+        var renewed = store.beginPublishedQualityAuthority(input.key(), receipt.proofRootSha256(), "owner",
+                "d".repeat(64), input.now());
+        assertThat(renewed.checkedPages()).isZero();
+        for (int ordinal = 0; ordinal < 2; ordinal++) {
+            renewed = store.recordPublishedQualityAuthority(input.key(), receipt.proofRootSha256(), "owner",
+                    renewed, ordinal, input.now());
+        }
+        assertThat(renewed.checkedPages()).isEqualTo(2);
+        assertThat(store.externalMediaQuality(input.key())).contains(receipt);
+    }
+
+    @Test
+    void originalPagedOverlappingCohortsRequireEveryReviewedMemberAndExactSplit() throws Exception {
+        verifyOriginalPagedOverlappingCohorts(SharedPostgresContainer.migratedDataSource("media_quality_cohorts"));
+    }
+
+    static void verifyOriginalPagedOverlappingCohorts(DataSource db) throws Exception {
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        for (String mode : List.of("PASS", "LEAK", "CHANGED", "SINGLE")) {
+            String name = "cohort" + mode.toLowerCase(Locale.ROOT);
+            var input = prepareQualityProof(store, name, 9, false, false, false, mode);
+            var first = proveQualityMediaPage(store, input, 0);
+            store.recordPagedQualityProof(input.key(), input.intent(), first.authority(), 0,
+                    qualityFixtureSlices(first.page().retained()), input.now());
+            var second = proveQualityMediaPage(store, input, 1);
+            var values = qualityFixtureSlices(second.page().retained());
+            if (mode.equals("LEAK") || mode.equals("CHANGED")) {
+                assertThatThrownBy(() -> store.recordPagedQualityProof(input.key(), input.intent(),
+                        second.authority(), 1, values, input.now()))
+                        .hasStackTraceContaining("CROSS_SPLIT_OR_CHANGED_COHORT");
+                assertThat(store.mediaDeclarationProgress(input.key(), "owner", input.now()).qualityProofPages())
+                        .isOne();
+                continue;
+            }
+            store.recordPagedQualityProof(input.key(), input.intent(), second.authority(), 1, values, input.now());
+            assertThat(store.advancePagedQualityScan(input.key(), input.intent(), second.authority(), input.now()))
+                    .isTrue();
+            if (mode.equals("SINGLE")) {
+                assertThatThrownBy(() -> store.markPagedSnapshotPublished(input.key(), input.publication(),
+                        input.intent(), second.authority(), input.now()))
+                        .hasStackTraceContaining("INCOMPLETE_REVIEWED_COHORT");
+                continue;
+            }
+            store.markPagedSnapshotPublished(input.key(), input.publication(), input.intent(),
+                    second.authority(), input.now());
+            assertThat(store.externalMediaQuality(input.key())).isPresent();
+            try (var c = db.getConnection(); var q = c.createStatement(); var rows = q.executeQuery("""
+                    SELECT count(*),sum(member_count) FROM training_dataset_paged_quality_cohorts
+                    WHERE dataset_name='cohortpass'
+                    """)) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isEqualTo(2);
+                assertThat(rows.getInt(2)).isEqualTo(4);
+                assertThatThrownBy(() -> q.executeUpdate("""
+                        UPDATE training_dataset_paged_quality_cohorts SET member_count=3
+                        WHERE dataset_name='cohortpass'
+                        """)).hasMessageContaining("derived only from its exact quality page receipt");
+            }
+        }
+    }
+
     private static DatasetMediaPageDeclaration.AuthorityCheck recheckQualityAuthorityAfterMutation(
             DataSource db, JdbcTrainingDatasetLifecycleStore store, QualityInput good, QualityObservation observed,
             Map<String, String> actualSlices) throws Exception {
@@ -910,9 +1011,14 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
 
     private static QualityInput prepareQualityProof(JdbcTrainingDatasetLifecycleStore store, String name, int count,
             boolean copiedSlice, boolean splitGroup, boolean overlap) {
+        return prepareQualityProof(store, name, count, copiedSlice, splitGroup, overlap, "NONE");
+    }
+
+    private static QualityInput prepareQualityProof(JdbcTrainingDatasetLifecycleStore store, String name, int count,
+            boolean copiedSlice, boolean splitGroup, boolean overlap, String cohortMode) {
         var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", name), 1);
         var media = pages(count, false, true, copiedSlice, overlap);
-        var quality = qualityPages(media, splitGroup, overlap);
+        var quality = qualityPages(media, splitGroup, overlap, cohortMode);
         var logical = enroll(store, key, media.header(), quality.header());
         var now = logical.createdAt();
         for (var page : media.pages()) {

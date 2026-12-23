@@ -172,11 +172,25 @@ def canonical_quality_declaration(value: dict) -> bytes:
             or not 1 <= len(value["assignments"]) <= _PAGE_MEMBERS):
         raise ValueError("Invalid bounded original quality assignment page")
     assignments = value["assignments"]
-    if any(type(item) is not dict or set(item) != {"memberId", "groupId", "split"}
+    if any(type(item) is not dict or set(item) not in ({"memberId", "groupId", "split"}, {"memberId", "groupId", "split", "cohorts"})
            or not _bounded_text(item["memberId"], 128) or not _bounded_text(item["groupId"], 128)
            or item["split"] not in ("TRAIN", "VALIDATION", "TEST") for item in assignments):
         raise ValueError("Invalid frozen original media quality assignment")
-    ordered = sorted(assignments, key=lambda item: item["memberId"].encode("utf-8"))
+    canonical = []
+    for item in assignments:
+        if "cohorts" not in item:
+            canonical.append(item)
+            continue
+        cohorts = item["cohorts"]
+        if (type(cohorts) is not list or not 1 <= len(cohorts) <= 16
+                or any(type(cohort) is not dict or set(cohort) != {"id", "kind", "evidenceSha256"}
+                       or not _bounded_text(cohort["id"], 128)
+                       or cohort["kind"] not in ("DOCUMENT", "EPISODE", "DRIVE", "REVIEWED_NEAR_DUPLICATE")
+                       or not _digest(cohort["evidenceSha256"]) for cohort in cohorts)
+                or len({cohort["id"] for cohort in cohorts}) != len(cohorts)):
+            raise ValueError("Invalid bounded original overlapping cohorts")
+        canonical.append({**item, "cohorts": sorted(cohorts, key=lambda cohort: cohort["id"].encode("utf-8"))})
+    ordered = sorted(canonical, key=lambda item: item["memberId"].encode("utf-8"))
     if len({item["memberId"] for item in ordered}) != len(ordered):
         raise ValueError("Duplicate original media quality assignment")
     return _canonical_java_json({"assignments": ordered})

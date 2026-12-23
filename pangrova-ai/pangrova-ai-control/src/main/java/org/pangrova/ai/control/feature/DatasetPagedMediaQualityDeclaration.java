@@ -64,10 +64,37 @@ public final class DatasetPagedMediaQualityDeclaration {
         }
     }
 
-    public record Assignment(String memberId, String groupId, String split) {
+    private static final int MAX_COHORTS_PER_MEMBER = 16;
+    private static final Set<String> COHORT_KINDS = Set.of("DOCUMENT", "EPISODE", "DRIVE", "REVIEWED_NEAR_DUPLICATE");
+
+    /** Producer-attested cohort identity; review digest is not a computed ANN result. */
+    public record Cohort(String id, String kind, String evidenceSha256) {
+        public Cohort {
+            requireIdentifier(id);
+            if (kind == null || !COHORT_KINDS.contains(kind) || !Sha256Digests.isSha256Hex(evidenceSha256)) {
+                throw new IllegalArgumentException("Invalid original reviewed cohort identity");
+            }
+        }
+    }
+
+    public record Assignment(String memberId, String groupId, String split,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
+            List<Cohort> cohorts) {
+        public Assignment(String memberId, String groupId, String split) {
+            this(memberId, groupId, split, List.of());
+        }
+
+        @Override public List<Cohort> cohorts() { return List.copyOf(cohorts); }
+
         public Assignment {
             requireIdentifier(memberId);
             requireIdentifier(groupId);
+            cohorts = List.copyOf(cohorts).stream()
+                    .sorted((left, right) -> Utf8Order.compareUnsigned(left.id(), right.id())).toList();
+            if (cohorts.size() > MAX_COHORTS_PER_MEMBER
+                    || cohorts.stream().map(Cohort::id).distinct().count() != cohorts.size()) {
+                throw new IllegalArgumentException("Duplicate or oversized original overlapping cohort memberships");
+            }
             if (split == null || !SPLITS.contains(split)) {
                 throw new IllegalArgumentException("Invalid original media quality split");
             }
@@ -220,7 +247,19 @@ public final class DatasetPagedMediaQualityDeclaration {
                 || node.path("siblings").size() > DatasetMediaPageDeclaration.MAX_PROOF_DEPTH) {
             throw new IllegalArgumentException("Invalid bounded paged quality request");
         }
-        return CanonicalJsonMapper.readExactValueUnchecked(node.toString(), Page.class);
+        var decoded = node.deepCopy();
+        for (var value : decoded.path("assignments")) {
+            if (!(value instanceof com.fasterxml.jackson.databind.node.ObjectNode assignment)) {
+                throw new IllegalArgumentException("Invalid original paged quality assignment");
+            }
+            if (!assignment.has("cohorts")) {
+                assignment.putArray("cohorts");
+            } else if (!assignment.path("cohorts").isArray() || assignment.path("cohorts").isEmpty()
+                    || assignment.path("cohorts").size() > MAX_COHORTS_PER_MEMBER) {
+                throw new IllegalArgumentException("Invalid bounded original overlapping cohorts");
+            }
+        }
+        return CanonicalJsonMapper.readExactValueUnchecked(decoded.toString(), Page.class);
     }
 
     /** Domain-separated canonical quality leaf, never an original media proof leaf. */

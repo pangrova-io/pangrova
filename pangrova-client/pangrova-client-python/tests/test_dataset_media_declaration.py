@@ -207,6 +207,19 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
                                          quality_siblings=wrong_siblings)
             self.assertEqual(client._request_json.call_count, 3)
 
+    def test_original_overlapping_cohort_commitment_is_bounded_and_order_independent(self):
+        from pangrova.dataset_media_declaration import canonical_quality_declaration
+        document = {"id": "document", "kind": "DOCUMENT", "evidenceSha256": "a" * 64}
+        episode = {"id": "episode", "kind": "EPISODE", "evidenceSha256": "b" * 64}
+        assignment = {"memberId": "sample-000000", "groupId": "group", "split": "TRAIN"}
+        first = {"assignments": [{**assignment, "cohorts": [episode, document]}]}
+        second = {"assignments": [{**assignment, "cohorts": [document, episode]}]}
+        self.assertEqual(canonical_quality_declaration(first), canonical_quality_declaration(second))
+        self.assertNotEqual(canonical_quality_declaration(first), canonical_quality_declaration({"assignments": [assignment]}))
+        for cohorts in ([document, document], [], [{**document, "kind": "FAKE"}]):
+            with self.assertRaises(ValueError):
+                canonical_quality_declaration({"assignments": [{**assignment, "cohorts": cohorts}]})
+
     def test_disk_backed_builder_produces_33_independently_admissible_ordered_pages(self):
         def member(index):
             return {"memberId": f"sample-{index:06d}",
