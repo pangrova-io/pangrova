@@ -121,7 +121,7 @@ class PaimonPublicDatasetLifecycleIntegrationTest {
     void privateOssSnapshotKeepsItsOriginalMemberUntilRetirementAcknowledgement() throws Exception {
         var db = MigratedPostgres.create();
         OssSdkWireFixture.exerciseDefaultTrust(directory, "paimon-dataset-oss", fixture -> {
-            verifyPrivateOss(db, directory, fixture.wire().endpoint());
+            verifyPrivateOss(db, directory, fixture);
             assertThat(fixture.wire().requests()).anyMatch(request -> "PUT".equals(request.method()));
             assertThat(fixture.wire().requests()).anyMatch(request ->
                     "GET".equals(request.method()) && request.query() != null
@@ -129,8 +129,9 @@ class PaimonPublicDatasetLifecycleIntegrationTest {
         });
     }
 
-    static void verifyPrivateOss(DataSource db, Path directory, String endpoint) throws Exception {
-        var paimon = descriptor(endpoint, StorageType.OSS, CatalogDeploymentUse.PRIVATE_RETAINED_METADATA);
+    static void verifyPrivateOss(DataSource db, Path directory, OssSdkWireFixture.Session fixture) throws Exception {
+        var paimon = descriptor(fixture.wire().endpoint(), StorageType.OSS,
+                CatalogDeploymentUse.PRIVATE_RETAINED_METADATA);
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(paimon);
         var published = publishPaimon(db, directory, paimon);
         var proof = published.publication();
@@ -188,10 +189,57 @@ class PaimonPublicDatasetLifecycleIntegrationTest {
                 .hasMessageContaining("terminally revoked");
         assertThatThrownBy(() -> retained.pin(proof, owner)).hasMessageContaining("terminally revoked");
         assertThat(retained.restore(proof.reference(), independentOwner)).isEqualTo(proof);
-        assertThat(published.sdkRows(db, independentOwner)).containsExactly(7L);
+        verifyOriginalOssMemberAfterOtherOwnerRelease(db, fixture, published, owner, independentOwner);
         retained.revoke(proof, independentOwner);
         assertThat(recovered.sourceHolds(key)).containsExactly(new SourceHoldStatus(hold, TrainingDatasetPinState.RELEASED));
         assertThat(recovered.claimSourceReleases(key, retention.plusSeconds(2))).isEmpty();
+    }
+
+    private static void verifyOriginalOssMemberAfterOtherOwnerRelease(DataSource db,
+            OssSdkWireFixture.Session fixture, PaimonIssuedWorkerIntegrationTest.Published accepted,
+            SnapshotPinOwner retiredOwner, SnapshotPinOwner liveOwner) throws Exception {
+        var proof = accepted.publication();
+        String root = proof.root().scope().tableRoot();
+        var location = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                org.pangrova.protocol.source.ExactSourceReadContract.PAIMON_REVISION_PROFILE,
+                StorageType.OSS, root, fixture.wire().endpoint(), "cn-hangzhou",
+                Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
+                Map.of("path-style-access", "true"));
+        var members = new JdbcPaimonRetainedPublications(db).members(proof, liveOwner, 0, 256);
+        String key = accepted.key();
+        var historical = members.stream()
+                .filter(member -> java.net.URI.create(member.uri()).getRawPath().equals("/" + key))
+                .findFirst().orElseThrow();
+        var revision = new org.pangrova.common.file.ExactObjectRevision(StorageType.OSS,
+                location.revisionScopeSha256(), key, historical.version(), historical.bytes());
+        var replacement = new byte[Math.toIntExact(historical.bytes())];
+        var path = "/" + location.profile().bucket() + "/" + key;
+        String currentVersion;
+        try (var provider = fixture.provider()) {
+            var store = provider.accessor(location.profile());
+            currentVersion = store.put(location, location.requireRevisionPath(StorageType.OSS, revision),
+                    new java.io.ByteArrayInputStream(replacement), replacement.length, "application/octet-stream")
+                    .immutableVersionId();
+        }
+        assertThat(currentVersion).isNotBlank().isNotEqualTo(historical.version());
+        assertThat(fixture.wire().currentObjects()).anySatisfy(row -> {
+            assertThat(row.path()).isEqualTo(path);
+            assertThat(row.version()).isEqualTo(currentVersion);
+        });
+        var before = fixture.wire().requests().size();
+        assertThatThrownBy(() -> accepted.sdkRows(db, retiredOwner)).hasMessageContaining("terminally revoked");
+        assertThat(fixture.wire().requests()).hasSize(before);
+        assertThat(accepted.sdkRows(db, liveOwner)).containsExactly(7L);
+        var reads = fixture.wire().requests().subList(before, fixture.wire().requests().size());
+        assertThat(reads).anySatisfy(request -> {
+            assertThat(request.path()).isEqualTo(path);
+            assertThat(request.method()).isEqualTo("GET");
+            assertThat(request.query()).isEqualTo("versionId=" + historical.version());
+        });
+        assertThat(reads).allSatisfy(request -> {
+            assertThat(request.method()).isIn("HEAD", "GET");
+            assertThat(request.query()).startsWith("versionId=").isNotEqualTo("versionId=" + currentVersion);
+        });
     }
 
     private static CatalogDescriptor descriptor(String endpoint, StorageType storageType, CatalogDeploymentUse use) {
