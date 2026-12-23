@@ -710,6 +710,39 @@ jobs:
             --harnesses "$RUNNER_TEMP/jmh-executables/candidate.jar" \
                         "$RUNNER_TEMP/jmh-executables/base.jar"
 
+      - name: Record post-measurement JMH input identity (diagnostic only)
+        if: ${{ !cancelled() }}
+        run: |
+          executables="$RUNNER_TEMP/jmh-executables"
+          if [[ ! -f "$executables/base.jar" || ! -f "$executables/candidate.jar" || ! -f target/jmh/sampling.txt ]]; then
+            echo "::notice::JMH input identity unavailable: the harness build or measurement did not start."
+            exit 0
+          fi
+          cpu="$(sed -n 's/^cpu=//p' target/jmh/sampling.txt)"
+          receipt="$RUNNER_TEMP/jmh-input-identity.json"
+          if timeout 30s python3 pangrova-testing/pangrova-testing-benchmark/scripts/record-jmh-inputs.py \
+              --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
+              --java-home "$JAVA_HOME" --cpu "$cpu" --output "$receipt"; then
+            mv "$receipt" target/jmh/input-identity.json
+          else
+            echo "::warning::JMH input identity recording failed or timed out; benchmark result is unchanged."
+          fi
+
+      - name: Qualify independent JMH forks without changing the 10% comparison
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p target/jmh
+          status=0
+          python3 pangrova-testing/pangrova-testing-benchmark/scripts/jmh-fork-qualification.py \
+            target/jmh/base.json target/jmh/candidate.json --evidence-dir target/jmh \
+            > target/jmh/fork-qualification.json 2> target/jmh/fork-qualification-error.txt || status=$?
+          if [[ -s target/jmh/fork-qualification.json ]]; then
+            python3 -c 'import json; from pathlib import Path; r=json.loads(Path("target/jmh/fork-qualification.json").read_text()); print("JMH:", r["outcome"], "qualification:", r["qualification"], "cases:", r["compared"], "regressions:", r["regressions"], "unqualified:", r["unqualified"], "review required:", r["review_required"])'
+          else
+            cat target/jmh/fork-qualification-error.txt
+          fi
+          exit "$status"
+
       - name: Upload JMH results
         if: always()
         uses: actions/upload-artifact@v7
