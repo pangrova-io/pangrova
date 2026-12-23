@@ -228,22 +228,79 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
 
     /** Root identity normalizes member order and binds the exact immutable storage and policy inputs. */
     public String sha256() {
-        var digest = Sha256Digests.sha256();
-        frame(digest, "dataset-proof-external-s3-v1");
-        frame(digest, definitionSha256);
-        frame(digest, retainThrough.toString());
-        frame(digest, Integer.toString(members.size()));
-        for (var member : members) {
-            var object = member.object();
-            for (var field : List.of(member.memberId(), member.stageId().toString(), member.stageRevision().toString(),
-                    member.profileIncarnation().toString(), Long.toString(member.profileRevision()), member.path(),
-                    object.scopeSha256(), object.objectKey(), object.versionId(), Long.toString(object.sizeBytes()),
-                    member.objectSha256(), Long.toString(member.offset()), Long.toString(member.length()),
-                    member.retainedUntil().toString())) {
-                frame(digest, field);
-            }
+        var root = new RootAccumulator(definitionSha256, retainThrough, members.size());
+        for (int start = 0; start < members.size(); start += MAX_PAGE_MEMBERS) {
+            root.appendPage(members.subList(start, Math.min(members.size(), start + MAX_PAGE_MEMBERS)));
         }
-        return HexFormat.of().formatHex(digest.digest());
+        return root.finish();
+    }
+
+    /**
+     * Bounded ordered root verification using the original v1 byte framing. This validates the
+     * page sequence, not the cross-page physical byte-identity index or publication authority.
+     */
+    public static final class RootAccumulator {
+        private final MessageDigest digest = Sha256Digests.sha256();
+        private final Instant retainThrough;
+        private final int memberCount;
+        private int processed;
+        private String previous;
+        private boolean finalized;
+
+        /** Start a root using its immutable definition, horizon and exact cardinality. */
+        public RootAccumulator(String definitionSha256, Instant retainThrough, int memberCount) {
+            Sha256Digests.requireSha256(definitionSha256, "Dataset external-media definition SHA-256");
+            this.retainThrough = Objects.requireNonNull(retainThrough);
+            if (memberCount <= 0) throw new IllegalArgumentException("Expected a nonempty media root");
+            this.memberCount = memberCount;
+            frame(digest, "dataset-proof-external-s3-v1");
+            frame(digest, definitionSha256);
+            frame(digest, retainThrough.toString());
+            frame(digest, Integer.toString(memberCount));
+        }
+
+        /** Add the next independently verified page; no prior member list is retained. */
+        public void appendPage(List<Member> page) {
+            int remaining = memberCount - processed;
+            if (finalized || remaining <= 0 || page.size() != Math.min(MAX_PAGE_MEMBERS, remaining)) {
+                throw new IllegalArgumentException("Invalid ordered media root page length");
+            }
+            page = List.copyOf(page);
+            // Validate a complete page before mutating the digest: a failed append is retryable.
+            String last = previous;
+            for (var member : page) {
+                if ((last != null && Utf8Order.compareUnsigned(last, member.memberId()) >= 0)
+                        || member.retainedUntil().isBefore(retainThrough)) {
+                    throw new IllegalArgumentException("Duplicate, unordered or insufficiently retained media member");
+                }
+                last = member.memberId();
+            }
+            for (var member : page) {
+                appendMember(digest, member);
+            }
+            previous = last;
+            processed += page.size();
+        }
+
+        /** Finalize once and only after the original exact cardinality is present. */
+        public String finish() {
+            if (finalized || processed != memberCount) {
+                throw new IllegalStateException("Media root requires the complete original ordered page sequence");
+            }
+            finalized = true;
+            return HexFormat.of().formatHex(digest.digest());
+        }
+    }
+
+    private static void appendMember(MessageDigest digest, Member member) {
+        var object = member.object();
+        for (var field : List.of(member.memberId(), member.stageId().toString(), member.stageRevision().toString(),
+                member.profileIncarnation().toString(), Long.toString(member.profileRevision()), member.path(),
+                object.scopeSha256(), object.objectKey(), object.versionId(), Long.toString(object.sizeBytes()),
+                member.objectSha256(), Long.toString(member.offset()), Long.toString(member.length()),
+                member.retainedUntil().toString())) {
+            frame(digest, field);
+        }
     }
 
     private static void frame(MessageDigest digest, String value) {

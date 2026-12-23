@@ -9,7 +9,6 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.common.connector.SnapshotPinTags;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
-import org.pangrova.common.text.Utf8Order;
 import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
 
 import java.sql.Connection;
@@ -82,7 +81,8 @@ final class JdbcDatasetExternalMediaRoots {
         var original = stored.orElseThrow();
         var header = original.header();
         var members = new ArrayList<DatasetExternalMediaManifest.Member>(header.memberCount());
-        String previous = "";
+        var root = new DatasetExternalMediaManifest.RootAccumulator(
+                header.definitionSha256(), header.retainThrough(), header.memberCount());
         try (var query = connection.prepareStatement(
                 "SELECT ordinal,members,page_sha256 FROM " + PAGES + WHERE_KEY + " ORDER BY ordinal")) {
             bindKey(query, key, 1);
@@ -90,18 +90,20 @@ final class JdbcDatasetExternalMediaRoots {
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     var page = checkedPage(original, ordinal++, rows.getInt(1), rows.getString(2), rows.getString(3));
-                    for (var member : page.members()) {
-                        if (Utf8Order.compareUnsigned(previous, member.memberId()) >= 0) throw invalidPages();
-                        previous = member.memberId();
-                        members.add(member);
+                    try {
+                        root.appendPage(page.members());
+                    } catch (IllegalArgumentException failure) {
+                        throw invalidPages();
                     }
+                    members.addAll(page.members());
                 }
             }
         }
         if (members.size() != header.memberCount()) throw invalidPages();
-        var manifest = new DatasetExternalMediaManifest(header.definitionSha256(), header.retainThrough(), members);
-        if (!Sha256Digests.equalSha256(manifest.sha256(), original.root())) throw invalidPages();
-        return Optional.of(manifest);
+        if (!Sha256Digests.equalSha256(root.finish(), original.root())) throw invalidPages();
+        // The bounded legacy/full-roster caller still checks shared-object byte identity in the original constructor.
+        return Optional.of(new DatasetExternalMediaManifest(
+                header.definitionSha256(), header.retainThrough(), members));
     }
 
     static Optional<DatasetExternalMediaManifest.Page> findPage(Connection connection, Key key, int ordinal)
