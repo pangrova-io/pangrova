@@ -244,6 +244,12 @@ class FileClientTest(unittest.TestCase):
                                  ["list", "list", "list", "list", "head", "write", "delete"])
 
     def test_single_put_rejects_a_late_tls_ack_and_does_not_replay(self):
+        self._late_single_put_ack(False)
+
+    def test_single_put_timeout_when_tls_read_surfaces_as_short_eof(self):
+        self._late_single_put_ack(True)
+
+    def _late_single_put_ack(self, short_eof):
         import io
         import time
         from pathlib import Path
@@ -267,6 +273,27 @@ class FileClientTest(unittest.TestCase):
             coord.override = grant
             with coordinator(coord, tls) as url, Client(url, ca_file=tls[0]) as client:
                 files = FileClient(client, worker_origins=[origin], ca_file=tls[0], timeout=3)
+                if short_eof:
+                    # CPython TLS shutdown can return a short body instead of raising
+                    # an OSError. Normalize the real timed-out socket's exception to
+                    # that alternative read result, without mocking the deadline or I/O.
+                    transport_request = files._worker_http.request
+
+                    @contextmanager
+                    def eof_request(*args, **kwargs):
+                        with transport_request(*args, **kwargs) as response:
+                            read = response.read
+
+                            def read_as_eof(*read_args, **read_kwargs):
+                                try:
+                                    return read(*read_args, **read_kwargs)
+                                except OSError:
+                                    return b""
+
+                            response.read = read_as_eof
+                            yield response
+
+                    files._worker_http.request = eof_request
                 fixture.response_mode = "slow-put-ack"
                 start = time.monotonic()
                 with self.assertRaises(TimeoutError):
