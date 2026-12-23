@@ -1216,8 +1216,18 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('-am -DskipTests)', job)
         self.assertIn('python3 "$canonicalizer" "jmh-base/$jar" "$executables/base.jar"', job)
         self.assertIn('python3 "$canonicalizer" "$jar" "$executables/candidate.jar"', job)
-        self.assertIn('measure "$executables/base.jar" base', job)
-        self.assertIn('measure "$executables/candidate.jar" candidate', job)
+        sweeps = (
+            'measure "$executables/base.jar" phase1-base',
+            'measure "$executables/candidate.jar" phase2-candidate',
+            'measure "$executables/candidate.jar" phase3-candidate',
+            'measure "$executables/base.jar" phase4-base',
+        )
+        self.assertEqual([line.strip() for line in job.splitlines()
+                          if line.strip().startswith('measure "$executables/')], list(sweeps))
+        self.assertIn('taskset --cpu-list "$cpu"', job)
+        self.assertIn('-f 1 -wi 2 -i 3', job)
+        self.assertIn('target/jmh/phase1-base.json target/jmh/phase4-base.json target/jmh/base.json', job)
+        self.assertIn('target/jmh/phase2-candidate.json target/jmh/phase3-candidate.json target/jmh/candidate.json', job)
         self.assertIn('-foe true', job)
         self.assertIn('target/jmh/candidate.json target/jmh/base.json 0.10', job)
         self.assertIn('sha256sum "jmh-base/$jar" "$jar"', job)
