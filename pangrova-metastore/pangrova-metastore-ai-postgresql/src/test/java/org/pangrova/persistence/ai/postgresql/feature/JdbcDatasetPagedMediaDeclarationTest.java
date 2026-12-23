@@ -218,6 +218,11 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 .isEqualTo(TrainingDatasetState.PUBLISHED);
         assertThat(store.mediaDeclarationProgress(key, "owner", now).verifiedPages()).isEqualTo(33);
         assertThat(store.mediaDeclarationProgress(key, "owner", now).state()).isEqualTo("PUBLISHED");
+        try (var c = db.getConnection(); var q = c.createStatement()) {
+            assertThatThrownBy(() -> q.executeUpdate("""
+                    DELETE FROM training_dataset_external_media_pages WHERE dataset_name='verified' AND ordinal=0
+                    """)).hasMessageContaining("page is immutable");
+        }
         var first = store.externalMediaPage(key, 0).orElseThrow();
         var last = store.externalMediaPage(key, 32).orElseThrow();
         assertThat(first.rootSha256()).isEqualTo(last.rootSha256());
@@ -274,6 +279,139 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                         .hasMessageContaining("cannot be reopened exactly");
             } finally {
                 c.rollback();
+            }
+        }
+    }
+
+    @Test
+    void retiredUnprovedDeclarationsShareBoundedMetadataMaintenance() throws Exception {
+        verifyRetiredDeclarations(SharedPostgresContainer.migratedDataSource("media_declaration_reclaim"), false);
+    }
+
+    @Test
+    void historicalRetiredIntakeRemainsAuditableAfterUpgrade() throws Exception {
+        verifyRetiredDeclarations(SharedPostgresContainer.isolatedDataSource("media_declaration_reclaim_upgrade"), true);
+    }
+
+    static void verifyRetiredDeclarations(DataSource db, boolean upgrade) throws Exception {
+        if (upgrade) {
+            Flyway.configure().dataSource(db).locations("classpath:db/migration").target("413").load().migrate();
+        }
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        var committed = pages(9, false);
+        var retired = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "retired"), 1);
+        var active = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "active"), 1);
+        var partial = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "partial"), 1);
+        for (var key : List.of(retired, active, partial)) {
+            var logical = enroll(store, key, committed.header());
+            for (var page : committed.pages()) {
+                store.appendMediaDeclarationPage(key, logical.definitionSha256(), "owner", page, logical.createdAt());
+            }
+        }
+        assertThat(store.retire(retired, Instant.parse("2026-09-19T00:00:00Z")).state()).isEqualTo(TrainingDatasetState.RETIRED);
+        var partialDefinition = store.find(partial).orElseThrow().definition();
+        var now = partialDefinition.retentionUntil().minusSeconds(30);
+        var scope = new DeferredAuthorizationScope(List.of(new TablePermission(
+                new QualifiedTableName("lake", "raw", "source"), Set.of("label"), Privilege.SELECT,
+                AuthorizedReadMode.SECURITY_TRANSFORMED, new PolicySnapshot(Optional.empty(),
+                Map.of("label", Optional.empty()))), new TablePermission(
+                    new QualifiedTableName("lake", "ml", "partial"), Set.of(), Privilege.ALTER,
+                    AuthorizedReadMode.NONE, PolicySnapshot.empty())), Optional.empty());
+        var intent = new Intent("owner", scope);
+        store.reservePublication(partial, intent, now);
+        var hold = store.sourceHolds(partial).get(0).hold();
+        store.confirmSourceHold(partial, intent, hold, ignored -> {}, now);
+        var declaration = store.nextPagedMediaProof(partial, intent, now).orElseThrow();
+        String definitionSha;
+        try (var c = db.getConnection()) {
+            definitionSha = JdbcDatasetDefinitions.requireLogical(c, partial).definitionSha256();
+        }
+        var proof = new DatasetExternalMediaManifest(definitionSha, partialDefinition.retentionUntil(),
+                declaration.declaration().members().stream().map(member -> member.prove(
+                        member.object(), member.objectSha256(), partialDefinition.retentionUntil())).toList());
+        store.recordPagedMediaProof(partial, intent, 0, proof, now);
+        assertThat(store.retire(partial, now).state()).isEqualTo(TrainingDatasetState.RETIRING);
+        if (upgrade) {
+            try (var c = db.getConnection(); var q = c.createStatement()) {
+                assertThat(JdbcRetiredDatasetManifestReclamation.reclaim(c, 1)).isZero();
+                assertThatThrownBy(() -> q.executeUpdate("""
+                        DELETE FROM training_dataset_external_media_pages WHERE dataset_name='retired' AND ordinal=0
+                        """)).hasMessageContaining("page is immutable");
+            }
+            Flyway.configure().dataSource(db).locations("classpath:db/migration").target("415").load().migrate();
+        }
+        try (var c = db.getConnection(); var q = c.createStatement()) {
+            assertThatThrownBy(() -> q.executeUpdate("""
+                    DELETE FROM training_dataset_external_media_pages WHERE dataset_name='active' AND ordinal=0
+                    """)).hasMessageContaining("page is immutable");
+            assertThatThrownBy(() -> q.executeUpdate("""
+                    DELETE FROM training_dataset_external_media_pages WHERE dataset_name='partial' AND ordinal=1
+                    """)).hasMessageContaining("page is immutable");
+            assertThatThrownBy(() -> q.executeUpdate("""
+                    UPDATE training_dataset_lifecycle SET media_discarded_declaration_pages=1,
+                        media_declaration_discarded_at=clock_timestamp() WHERE dataset_name='retired'
+                    """)).hasMessageContaining("Discard audit");
+        }
+        try (var c = db.getConnection(); var q = c.createStatement()) {
+            c.setAutoCommit(false);
+            try (var locked = q.executeQuery("""
+                    SELECT 1 FROM training_dataset_lifecycle WHERE dataset_name='retired' FOR UPDATE
+                    """)) {
+                assertThat(locked.next()).isTrue();
+                assertThat(store.reclaimRetiredPhysicalManifests(1)).isZero();
+            } finally {
+                c.rollback();
+            }
+        }
+        assertThat(store.reclaimRetiredPhysicalManifests(1)).isEqualTo(1);
+        assertThat(store.reclaimRetiredPhysicalManifests(1)).isEqualTo(1);
+        assertThat(store.reclaimRetiredPhysicalManifests(1)).isZero();
+        var releaseTime = partialDefinition.retentionUntil().plusSeconds(1);
+        var claims = store.claimSourceReleases(partial, releaseTime);
+        assertThat(claims).hasSize(1);
+        assertThat(store.reclaimRetiredPhysicalManifests(1)).isZero();
+        assertThat(store.acknowledgeSourceRelease(claims.get(0), releaseTime).state())
+                .isEqualTo(TrainingDatasetState.RETIRED);
+        assertThat(store.reclaimRetiredPhysicalManifests(1)).isEqualTo(1);
+        assertThat(store.reclaimRetiredPhysicalManifests(1)).isZero();
+        assertDiscardAudit(db);
+    }
+
+    private static void assertDiscardAudit(DataSource db) throws Exception {
+        try (var c = db.getConnection(); var q = c.createStatement()) {
+            assertThatThrownBy(() -> q.executeUpdate("""
+                    DELETE FROM training_dataset_external_media_pages WHERE dataset_name='partial' AND ordinal=0
+                    """)).hasMessageContaining("page is immutable");
+            try (var rows = q.executeQuery("""
+                    SELECT l.dataset_name,l.media_declared_pages,l.media_proved_pages,
+                        l.media_discarded_declaration_pages,(l.media_declaration_discarded_at IS NOT NULL),
+                        (SELECT count(*) FROM training_dataset_external_media_pages p
+                            WHERE p.dataset_name=l.dataset_name),
+                        (SELECT count(*) FROM training_dataset_external_media_proof_nodes n
+                            WHERE n.dataset_name=l.dataset_name)
+                    FROM training_dataset_lifecycle l ORDER BY l.dataset_name
+                    """)) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("active");
+                assertThat(rows.getInt(4)).isZero();
+                assertThat(rows.getLong(6)).isEqualTo(2);
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("partial");
+                assertThat(rows.getInt(2)).isEqualTo(2);
+                assertThat(rows.getInt(3)).isEqualTo(1);
+                assertThat(rows.getInt(4)).isEqualTo(1);
+                assertThat(rows.getBoolean(5)).isTrue();
+                assertThat(rows.getLong(6)).isEqualTo(1);
+                assertThat(rows.getLong(7)).isEqualTo(1);
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("retired");
+                assertThat(rows.getInt(2)).isEqualTo(2);
+                assertThat(rows.getInt(3)).isZero();
+                assertThat(rows.getInt(4)).isEqualTo(2);
+                assertThat(rows.getBoolean(5)).isTrue();
+                assertThat(rows.getLong(6)).isZero();
+                assertThat(rows.getLong(7)).isZero();
+                assertThat(rows.next()).isFalse();
             }
         }
     }

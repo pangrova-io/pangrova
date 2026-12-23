@@ -45,6 +45,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
@@ -67,6 +68,7 @@ public final class JdbcTrainingDatasetLifecycleStore
             """;
     private static final String SELECT_VERSION = "SELECT d.*," + HAS_PRIMARY_HOLD
             + " AS has_primary_hold FROM training_dataset_lifecycle d";
+    private final AtomicInteger metadataReclaimTurn = new AtomicInteger();
     private final ConnectionSource connections;
     private final GenerationJobSubmissionTransactions jobs;
     private final GenerationTransactionAuthority authority;
@@ -783,7 +785,14 @@ public final class JdbcTrainingDatasetLifecycleStore
     @Override
     public int reclaimRetiredPhysicalManifests(int limit) {
         if (limit <= 0 || limit > 32) throw new IllegalArgumentException("Invalid retired physical reclaim limit");
-        return transaction(connection -> JdbcRetiredDatasetManifestReclamation.reclaim(connection, limit));
+        return transaction(connection -> {
+            boolean mediaFirst = (metadataReclaimTurn.getAndIncrement() & 1) == 0;
+            int reclaimed = mediaFirst ? JdbcRetiredDatasetManifestReclamation.reclaimUnprovedMedia(connection, limit)
+                    : JdbcRetiredDatasetManifestReclamation.reclaim(connection, limit);
+            if (reclaimed != 0) return reclaimed;
+            return mediaFirst ? JdbcRetiredDatasetManifestReclamation.reclaim(connection, limit)
+                    : JdbcRetiredDatasetManifestReclamation.reclaimUnprovedMedia(connection, limit);
+        });
     }
 
     private record HistoryOwner(DatasetRealtimeHistorySelector selector, DatasetSourceHold hold) {}

@@ -1202,3 +1202,11 @@ throughput or storage-scale qualification. A paged quality/derived-output
 cohort is not implicitly approved by page verification: declarations that
 require the inline review or derivation contract must fail closed until the
 corresponding independently verified paged cohort contract is available.
+
+Retired, never-published declaration intake shares the existing bounded retired-manifest
+maintenance budget. Only an unverified declaration row without proof is reclaimable, after
+the original snapshot owner is terminal, all enrolled source holds were never acquired or
+carry exact release acknowledgements, and no active read lease/root exists. Verified pages,
+their proof nodes, historical roots and provider objects are never reclaimed by this step.
+The original owner retains declared/proved/discarded counts and the discard audit timestamp.
+This is metadata-only reclamation; it does not authorize storage object deletion.
