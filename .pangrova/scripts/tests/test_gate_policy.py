@@ -1279,6 +1279,36 @@ class WorkflowPolicyTest(unittest.TestCase):
     def setUp(self):
         self.workflow = (ROOT / '.github/workflows/ci.yml').read_text()
 
+    def test_owner_mixed_dataset_methods_run_once_on_the_frozen_image(self):
+        # Surefire rewrites TEST-<suite>.xml for each Maven invocation. Keep
+        # independent mapped methods in a single class selector, not four runs.
+        section = self.workflow.split("      - name: Run isolated Native runtime owner E2E", 1)[1]
+        section = section.split("      - name: Record owner image feature evidence", 1)[0]
+        suite = "IndependentMixedPhysicalDatasetE2ETest"
+        methods = (
+            "exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses",
+            "exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses",
+            "threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs",
+            "threeFormatMaterializationRetainsTheOriginalSelections",
+        )
+        selectors = re.findall(r"'(IndependentMixedPhysicalDatasetE2ETest#[^']+)'", section)
+        self.assertEqual(len(selectors), 1)
+        self.assertCountEqual(selectors[0].split("#", 1)[1].split("+"), methods)
+        self.assertEqual(section.count(suite), 1)
+        for flag in ('-Dtest="$suite"', '-DfailIfNoTests=true', '-Dsurefire.failIfNoSpecifiedTests=true',
+                     '-Dpangrova.e2e.local.source-commit="$GITHUB_SHA"',
+                     '-Dpangrova.e2e.local.image-provenance="$PANGROVA_LOCAL_STAGE/image-provenance.properties"',
+                     '-Dpangrova.e2e.dataset.python="$PANGROVA_TESTED_PYTHON"',
+                     '-Dpangrova.acceptance.run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-image-owner"'):
+            self.assertIn(flag, section)
+        source = (ROOT / "pangrova-testing/pangrova-testing-integration-tests/src/test/java/"
+                  "org/pangrova/testing/integration/e2e/speculation" / (suite + ".java")).read_text()
+        for method in methods:
+            self.assertRegex(source, r"@Test\s+void " + re.escape(method) + r"\(")
+        ledger = (SCRIPTS / "record-feature-acceptance.py").read_text()
+        for method in methods:
+            self.assertIn('"' + method + '"', ledger)
+
     def test_golden_and_wiring_tests_stay_in_selected_maven_suites(self):
         pom = ET.parse(ROOT / 'pom.xml')
         ns = {'m': 'http://maven.apache.org/POM/4.0.0'}

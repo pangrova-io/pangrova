@@ -500,6 +500,7 @@ jobs:
                        'CopySourceReadHttpE2ETest#privateTicketStagesExactVersionAndRestartsFromManagedBytes' \
                        IndependentDatasetSnapshotE2ETest IndependentPhysicalDatasetE2ETest \
                        IndependentLancePartitionDatasetE2ETest IndependentMaterializedDatasetE2ETest \
+                       'IndependentMixedPhysicalDatasetE2ETest#exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses+exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses+threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs+threeFormatMaterializationRetainsTheOriginalSelections' \
                        IndependentManagedBlobPublicationE2ETest \
                        'IndependentPaimonDatasetSnapshotE2ETest#qualifiedS3SnapshotHistoryMatchesOriginalSdkReceiptsAcrossPackagedProcesses' \
                        'IndependentPaimonDatasetSnapshotE2ETest#independentlySignedManifestRelationsReopenOriginalS3VersionsThroughJdbcAndFlight' \
@@ -511,7 +512,8 @@ jobs:
             if [[ "$suite" == LocalGovernedFileSqlE2ETest ]]; then file_backend=local; fi
             mvn -B -Pnative-runtime,full-regression \
               -pl pangrova-testing/pangrova-testing-integration-tests \
-              -Dpangrova.e2e.excludedGroups=none -Dtest="$suite" -DfailIfNoTests=true test \
+              -Dpangrova.e2e.excludedGroups=none -Dtest="$suite" -DfailIfNoTests=true \
+              -Dsurefire.failIfNoSpecifiedTests=true test \
               -Dpangrova.lance.fixture.tool="$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/pangrova_lance_fixture_tool" \
               -Dpangrova.e2e.dataset.python="$PANGROVA_TESTED_PYTHON" \
               -Dpangrova.e2e.file.backend="$file_backend" \

@@ -94,6 +94,44 @@ class FeatureAcceptanceTest(unittest.TestCase):
             self.write()
             self.assertEqual(status(), "observed-local")
 
+    def test_four_mixed_dataset_methods_have_independent_evidence(self):
+        self.suite = "IndependentMixedPhysicalDatasetE2ETest"
+        self.name = capture.PACKAGE + self.suite
+        self.path = self.root / f"TEST-{self.name}.xml"
+        expected = {
+            "Iceberg and Lance on S3": "exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses",
+            "Paimon on S3": "exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses",
+            "Three-format snapshot Dataset on S3": "threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs",
+            "Three-format materialized Dataset on S3": "threeFormatMaterializationRetainsTheOriginalSelections",
+        }
+
+        def statuses():
+            return {row["feature"]: row["status"] for row in capture.matrix(self.args)["features"]
+                    if row["feature"] in expected}
+
+        self.assertEqual(statuses(), dict.fromkeys(expected, "not-run"))
+        for feature, method in expected.items():
+            with self.subTest(feature=feature):
+                self.method = method
+                self.write()
+                wanted = dict.fromkeys(expected, "not-run")
+                wanted[feature] = "observed-local"
+                self.assertEqual(statuses(), wanted)
+                self.write(outcome="skipped")
+                wanted[feature] = "skipped"
+                self.assertEqual(statuses(), wanted)
+
+        # Same report must preserve every selected method, including a red case.
+        combined = ET.Element("testsuite", name=self.name, tests="4", failures="1", errors="0", skipped="0")
+        for index, method in enumerate(expected.values()):
+            self.method = method
+            self.write(outcome="failure" if index == 3 else None)
+            combined.append(ET.parse(self.path).getroot().find("testcase"))
+        ET.ElementTree(combined).write(self.path)
+        wanted = dict.fromkeys(expected, "observed-local")
+        wanted["Three-format materialized Dataset on S3"] = "failed"
+        self.assertEqual(statuses(), wanted)
+
     def test_exact_stage_replay_has_its_own_evidence_row(self):
         feature = "Exact Stage FILE publication and replay"
         self.suite = "IndependentStageStoragePilotE2ETest"
