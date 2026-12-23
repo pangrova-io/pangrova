@@ -68,6 +68,51 @@ class GovernedBlobStoreTest {
     }
 
     @Test
+    void inlineReadsPreserveEmptyAndMultiChunkContentAcrossTheExactBoundary() {
+        var store = store(256 * 1024);
+        for (int size : new int[] {0, 64 * 1024 - 1, 64 * 1024, 64 * 1024 + 1}) {
+            byte[] content = new byte[size];
+            new java.util.Random(size).nextBytes(content);
+            var reference = as("tenant-a", "alice", 256 * 1024,
+                    () -> store.persist(content, "image/png"));
+            assertThat(as("tenant-a", "alice", 256 * 1024, () -> store.read(reference)))
+                    .isEqualTo(content);
+        }
+    }
+
+    @Test
+    void inlineReadRejectsTruncatedAndOversizedProviderBodiesAndClosesEach() {
+        var providerBytes = new java.util.concurrent.atomic.AtomicReference<byte[]>();
+        var closes = new java.util.concurrent.atomic.AtomicInteger();
+        BlobStorage provider = new BlobStorage() {
+            @Override
+            public void publish(BlobObjectId object, Path stagedContent) throws IOException {
+                providerBytes.set(Files.readAllBytes(stagedContent));
+            }
+
+            @Override
+            public InputStream open(BlobObjectId object) {
+                return new java.io.ByteArrayInputStream(providerBytes.get()) {
+                    @Override
+                    public void close() {
+                        closes.incrementAndGet();
+                    }
+                };
+            }
+        };
+        var store = new GovernedBlobStore(provider, temporaryDirectory.resolve("staging"),
+                BlobTestStores.capabilityKey(), 1024, MIME_TYPES);
+        var reference = as("tenant-a", "alice", 1024,
+                () -> store.persist(new byte[] {1, 2, 3}, "image/png"));
+        for (byte[] invalid : new byte[][] {{1, 2}, {1, 2, 3, 4}}) {
+            providerBytes.set(invalid);
+            assertThatThrownBy(() -> as("tenant-a", "alice", 1024, () -> store.read(reference)))
+                    .isInstanceOf(PangrovaException.class);
+        }
+        assertThat(closes).hasValue(2);
+    }
+
+    @Test
     void cumulativeFileWritesCannotExceedTheAdmittedTaskMediaGrant() {
         GovernedBlobStore store = store(1024);
         String taskId = "task-" + UUID.randomUUID();
@@ -75,7 +120,7 @@ class GovernedBlobStoreTest {
                 new AiTestTaskAuthority.Identity("tenant-a", "alice", "query-1", taskId,
                         "trace-1", Instant.now().plus(Duration.ofHours(1)).toEpochMilli()),
                 StageResourceGrant.newBuilder().setGrantId(taskId + ":grant")
-                        .setCpuSlots(1).setNativeMemoryBytes(1048576)
+                        .setCpuSlots(1).setNativeMemoryBytes(1024 * 1024)
                         .setMediaBytes(5).build());
         AiExecutionContext context = AiTestTaskAuthority.register(request);
         try {

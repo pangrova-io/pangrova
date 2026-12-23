@@ -11,7 +11,6 @@ import org.pangrova.ai.worker.context.AiExecutionContext;
 import org.pangrova.ai.worker.invocation.AiInvocationService;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -155,11 +154,21 @@ public final class GovernedBlobStore implements AutoCloseable {
         if (reference.size() > MAX_ARRAY_BYTES) {
             throw sizeFailure(reference.size(), MAX_ARRAY_BYTES);
         }
-        try (InputStream input = open(reference);
-                ByteArrayOutputStream output = new ByteArrayOutputStream(
-                        Math.toIntExact(reference.size()))) {
-            transfer(input, output, reference.size());
-            return output.toByteArray();
+        try (InputStream input = open(reference)) {
+            byte[] output = new byte[Math.toIntExact(reference.size())];
+            byte[] buffer = new byte[BUFFER_BYTES];
+            int offset = 0;
+            for (int count; (count = input.read(buffer)) >= 0; ) {
+                if (count > output.length - offset) {
+                    throw new IOException("Governed FILE content exceeded declared size");
+                }
+                System.arraycopy(buffer, 0, output, offset, count);
+                offset += count;
+            }
+            if (offset != output.length) {
+                throw new IOException("Governed FILE content ended before declared size");
+            }
+            return output;
         } catch (IOException failure) {
             throw readFailure(reference, failure);
         }
@@ -307,22 +316,6 @@ public final class GovernedBlobStore implements AutoCloseable {
         MessageDigest digest = Sha256Digests.sha256();
         digest.update(context.tenantId().getBytes(StandardCharsets.UTF_8));
         return HexFormat.of().formatHex(digest.digest());
-    }
-
-    private static void transfer(
-            InputStream input, ByteArrayOutputStream output, long expected) throws IOException {
-        byte[] buffer = new byte[BUFFER_BYTES];
-        long size = 0;
-        int count;
-        while ((count = input.read(buffer)) >= 0) {
-            if (count > 0) {
-                size += count;
-                if (size > expected) {
-                    throw new IOException("Governed FILE content exceeded declared size");
-                }
-                output.write(buffer, 0, count);
-            }
-        }
     }
 
     private void createStagingDirectory() {
