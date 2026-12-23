@@ -8,6 +8,7 @@
 #include <limits>
 #include <iterator>
 #include <arrow/record_batch.h>
+#include <arrow/type.h>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
