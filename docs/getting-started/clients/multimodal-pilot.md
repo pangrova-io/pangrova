@@ -1217,6 +1217,66 @@ zero. The oracle emits expected rows if `--observed` is omitted. Compare actual
 engine output across input ordering, partitioning, spill and restart once the
 Native operator is available. The oracle is **not** a production SQL ASOF path.
 
+### Verify a real source through actual ASOF SQL and Flight
+
+For the original validated event lists above, the live driver prepares two
+isolated Iceberg tables using their exact source roster. The current Native
+ASOF contract requires BIGINT equality and stable tie fields. It uses a
+reversible dense rank of the UTF-8 sorted source identifiers, not a hash:
+the same episode, group, aligned clock and calibration revision map to the
+same respective value, different identifiers never alias, and the
+observation ID tie order remains unchanged. Both the mappings and the
+complete original encoded rows are bound to the reported digest. The driver
+does not estimate a clock or replace producer calibration.
+
+With the installed SDK and the existing authenticated live deployment
+evidence, choose a new isolated reference/observation table pair:
+
+```bash
+# Use the installed same-source SDK from a clean checkout and qualified deployment.
+export PANGROVA_ACCEPTANCE_REVISION="$(git rev-parse HEAD)"
+python pangrova-client/pangrova-client-python/acceptance/multimodal_temporal_live.py prepare \
+  --reference reference.json --observations observations.json \
+  --reference-table lake.training.temporal_reference \
+  --observation-table lake.training.temporal_observations \
+  --deployment-evidence deployment.json
+```
+
+Save the emitted source-mapping digest and inspect the actual committed
+snapshot IDs from this run. Then use the same exact source files and table
+names:
+
+```bash
+python pangrova-client/pangrova-client-python/acceptance/multimodal_temporal_live.py verify \
+  --reference reference.json --observations observations.json \
+  --reference-table lake.training.temporal_reference \
+  --observation-table lake.training.temporal_observations \
+  --reference-snapshot "$REFERENCE_SNAPSHOT" \
+  --observation-snapshot "$OBSERVATION_SNAPSHOT" \
+  --expected-mapping-sha256 "$SOURCE_MAPPING_SHA256" \
+  --deployment-evidence deployment.json --tolerance-ns 10000000 \
+  --bucket-ns 100000000 --report private-temporal-evidence.json
+```
+
+The original snapshot rosters are verified before any join. The actual SQL
+uses all four equality keys, inclusive tolerance, the exact source time
+comparison and stable observation sequence/ID. Both past and explicitly
+nearest queries are compared to the independent oracle; if a time bucket is
+specified, both variants are also run with the original V2 halo plan.
+The bucket must exceed the tolerance and meet that original size contract.
+The driver needs the original explicit resource/spill admission and requires
+successful Flight EOF, physical drain and actual qualified Worker query
+profiles. It records the distinct observed Worker identities rather than
+assuming that two deployed Workers both participated. Use the same original
+data and compare the mapping digest for an independent process replay.
+Inspect the original tables before recovery; preparation never replaces a
+table and verification never writes new tables.
+
+The local fixture tests check the exact SQL, source roster, reversible mapping,
+terminal/drain boundary and oracle comparison. Their passing results do not
+qualify a real deployed Native operator, multi-Worker halo execution,
+physical clock accuracy or source license.
+
 ## Qualify an Iceberg index and its materialized Dataset
 
 After one of the cases passes FILE replay, a separately provisioned cluster
