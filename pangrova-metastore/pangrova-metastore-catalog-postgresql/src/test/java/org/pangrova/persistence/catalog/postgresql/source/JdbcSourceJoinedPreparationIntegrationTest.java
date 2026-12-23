@@ -19,6 +19,7 @@ import org.pangrova.protocol.v2.ArtifactObject;
 import org.pangrova.protocol.v2.ArtifactObjectScope;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.ExactObjectRevisionRef;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.LanceOriginalArrowInputFragment;
@@ -322,12 +323,13 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     private static void verifyHistoricalBlobRead(DataSource source, QualifiedTableName name, SourceSnapshot first,
             SourceSnapshot second) throws Exception {
         String read = "fixture-historical-oss-blob-read";
-        var anchor = new JdbcExecutionAnchorStore(source).tryAcquire(read, "coordinator", "reader",
-                Duration.ofMinutes(10)).orElseThrow();
-        var authority = new JdbcManagedSourceCatalog(source, DEPLOYMENT, execution -> {
-            assertThat(execution).isEqualTo(read);
-            return anchor;
-        }, new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
+        String otherRead = "fixture-independent-oss-blob-read";
+        var anchors = new JdbcExecutionAnchorStore(source);
+        var anchor = anchors.tryAcquire(read, "coordinator", "reader", Duration.ofMinutes(10)).orElseThrow();
+        var otherAnchor = anchors.tryAcquire(otherRead, "coordinator", "reader", Duration.ofMinutes(10)).orElseThrow();
+        var independentlyOwned = Map.of(read, anchor, otherRead, otherAnchor);
+        var authority = new JdbcManagedSourceCatalog(source, DEPLOYMENT, independentlyOwned::get,
+                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
             @Override public List<ModelSnapshot> observe(Connection connection, String principal, Set<String> names) {
                 throw new AssertionError("Blob read must not acquire model authority");
             }
@@ -352,8 +354,32 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(field.rows()).isEqualTo(first.table().rows());
         assertThat(authority.validateOriginalOssBlobMedia(scope, identity, window).reference().membershipId())
                 .isEqualTo(first.reference().membershipId());
+        var datasetOwner = org.pangrova.connector.api.index.SnapshotPinOwner.forTrainingDataset("f".repeat(64));
+        assertThatThrownBy(() -> authority.pinRetainedSnapshot(KEY, identity, datasetOwner))
+                .isInstanceOf(SecurityException.class).hasMessageContaining("exact ordinary OSS publication");
+        var otherScope = new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(otherRead, TENANT, name);
+        var otherWindow = org.pangrova.connector.api.index.SnapshotPinOwner.forBlobRead(otherRead);
+        assertThat(authority.pinOriginalOssBlobWindow(otherScope, identity)).isEqualTo(field);
+        assertThatThrownBy(() -> authority.validateOriginalOssBlobMedia(scope, identity, otherWindow))
+                .hasMessageContaining("current query owner");
+        var historical = authority.validateOriginalOssBlobMedia(otherScope, identity, otherWindow).reference();
+        var originalObjects = new java.util.ArrayList<CatalogObjectMembership.ExactReceipt>();
+        authority.visitAcceptedExactMembers(historical, originalObjects::add);
+        assertThat(originalObjects).hasSize(2);
         authority.unpinRetainedSnapshot(KEY, identity, window);
         assertThatThrownBy(() -> authority.validateOriginalOssBlobMedia(scope, identity, window))
+                .hasMessageContaining("no active pin");
+
+        // Closing one exact query window must not release the independent surviving hold
+        // or rebind it to the newer head. A terminal owner cannot reacquire its old hold.
+        var surviving = authority.validateOriginalOssBlobMedia(otherScope, identity, otherWindow).reference();
+        var survivingObjects = new java.util.ArrayList<CatalogObjectMembership.ExactReceipt>();
+        authority.visitAcceptedExactMembers(surviving, survivingObjects::add);
+        assertThat(survivingObjects).containsExactlyElementsOf(originalObjects);
+        assertThatThrownBy(() -> authority.pinOriginalOssBlobWindow(scope, identity))
+                .hasMessageContaining("no active pin");
+        authority.unpinRetainedSnapshot(KEY, identity, otherWindow);
+        assertThatThrownBy(() -> authority.validateOriginalOssBlobMedia(otherScope, identity, otherWindow))
                 .hasMessageContaining("no active pin");
     }
 
