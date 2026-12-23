@@ -4,8 +4,8 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 
 from ._input import InputSelection, InputShard, PhysicalInputShard, WorkerClientFactory
-from ..dataset import DatasetReadError
-from ..dataset_client import _dataset_deadline, _remaining_timeout, iter_dataset_batches
+from ..dataset import DatasetRangeCheckpoint, DatasetReadError
+from ..dataset_client import _dataset_deadline, _remaining_timeout, get_dataset_manifest, iter_dataset_batches
 from .._dataset_locator import MAX_PAGE_BYTES
 from ..dataset_physical import (PhysicalDatasetCheckpoint, consume_physical_dataset_member,
                                 iter_physical_dataset_members)
@@ -30,8 +30,18 @@ def _require_factory(factory):
         raise ValueError("Use an explicit worker-local factory; do not serialize a client or credentials")
 
 
+def _verify_publication(factory, selection, deadline):
+    manifest = selection.manifest
+    with factory() as client:
+        published = get_dataset_manifest(client, manifest.catalog, manifest.schema, manifest.name,
+                                         manifest.version, timeout=_remaining_timeout(deadline))
+    if published != manifest:
+        raise DatasetReadError("Task manifest differs from the exact original publication")
+    _remaining_timeout(deadline)
+
+
 @contextmanager
-def open_shard_batches(factory: WorkerClientFactory, shard: InputShard):
+def open_shard_batches(factory: WorkerClientFactory, shard: InputShard, *, checkpoint: DatasetRangeCheckpoint | None = None):
     """Yield original verified batches; neither arrival nor EOF confirms application work.
 
     Each task opens one stream at a time; external framework owns inter-task
@@ -43,10 +53,20 @@ def open_shard_batches(factory: WorkerClientFactory, shard: InputShard):
     if not isinstance(shard, InputShard):
         raise ValueError("An exact logical shard is required")
     budget = shard.selection.budget
-    if shard.request is not None and shard.request.stop - shard.request.start > budget.max_rows:
+    original = shard.original
+    if checkpoint is not None:
+        if shard.request is None or not isinstance(checkpoint, DatasetRangeCheckpoint):
+            raise ValueError("Only an original ordered shard can resume an ordinal checkpoint")
+        original = checkpoint.remaining_request(shard.request)
+        if original is None:
+            yield iter(())
+            return
+    if shard.request is not None and original.stop - original.start > budget.max_rows:
         raise DatasetReadError("Dataset shard exceeds task row budget")
     remaining = _ConsumptionBudget(budget)
-    with iter_dataset_batches(factory, shard.original, timeout=budget.timeout_seconds,
+    deadline = _dataset_deadline(budget.timeout_seconds)
+    _verify_publication(factory, shard.selection, deadline)
+    with iter_dataset_batches(factory, original, timeout=_remaining_timeout(deadline),
                               max_pages=budget.max_pages) as source:
         def bounded():
             for start, stop, batch in source:
@@ -68,8 +88,10 @@ def discover_physical_shards(factory: WorkerClientFactory, selection: InputSelec
     _require_factory(factory)
     if selection.mode != "PHYSICAL":
         raise ValueError("Qualified physical mode is required")
+    deadline = _dataset_deadline(selection.budget.timeout_seconds)
+    _verify_publication(factory, selection, deadline)
     with closing(iter_physical_dataset_members(factory, selection.manifest, after, limit=limit,
-                                               timeout=selection.budget.timeout_seconds)) as pages:
+                                               timeout=_remaining_timeout(deadline))) as pages:
         for index, page in enumerate(pages, 1):
             yield page.next, tuple(PhysicalInputShard(selection, checkpoint) for checkpoint in page.starts)
             if page.next is None or index == selection.budget.max_pages:
@@ -98,6 +120,9 @@ def consume_physical_shard(factory: WorkerClientFactory, shard: PhysicalInputSha
     # Each admitted page is bounded by the remaining budget; never overfetch a
     # known exhausted budget. The next task resumes the caller's committed cursor.
     deadline = _dataset_deadline(budget.timeout_seconds)
+    if checkpoint.exhausted:
+        return checkpoint
+    _verify_publication(factory, shard.selection, deadline)
     for _ in range(budget.max_pages):
         if checkpoint.exhausted or not remaining.rows or not remaining.bytes:
             break
@@ -140,6 +165,9 @@ def open_physical_shard_pages(factory: WorkerClientFactory, shard: PhysicalInput
 
     def pages():
         previous = checkpoint
+        if previous.exhausted:
+            return
+        _verify_publication(factory, shard.selection, deadline)
         for _ in range(budget.max_pages):
             if previous.exhausted or not remaining.rows or not remaining.bytes:
                 return

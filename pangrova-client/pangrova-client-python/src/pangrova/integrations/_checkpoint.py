@@ -1,0 +1,199 @@
+"""Application-confirmed progress on the original exact ordered/physical cursor.
+
+An application storage transaction is the commit authority, not the SDK, Ray,
+Flight EOF or a training worker. This small SQLite reference is intended for
+local applications/testing; distributed deployments implement the same CAS
+and co-commit with their own authoritative store. It is not a server ledger.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import dataclass, replace
+from pathlib import Path
+import json
+import re
+import sqlite3
+from typing import Callable
+
+from ..dataset import DatasetRangeCheckpoint, DatasetReadError
+from ..dataset_physical import PhysicalDatasetCheckpoint
+from ._input import InputShard, PhysicalInputShard, _identity
+
+Cursor = DatasetRangeCheckpoint | PhysicalDatasetCheckpoint
+
+
+def _sha(value):
+    return type(value) is str and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def _encode(cursor):
+    if isinstance(cursor, DatasetRangeCheckpoint):
+        return {"mode": "MATERIALIZED", "value": cursor.to_dict()}
+    if isinstance(cursor, PhysicalDatasetCheckpoint):
+        return {"mode": "PHYSICAL", "value": cursor.to_token()}
+    raise ValueError("Only original ordered or qualified physical checkpoints can be persisted")
+
+
+def _decode(payload):
+    if type(payload) is not dict or set(payload) != {"mode", "value"}:
+        raise ValueError("Malformed original checkpoint")
+    if payload["mode"] == "MATERIALIZED":
+        return DatasetRangeCheckpoint.from_dict(payload["value"])
+    if payload["mode"] == "PHYSICAL":
+        return PhysicalDatasetCheckpoint.from_token(payload["value"])
+    raise ValueError("Unknown original checkpoint mode")
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationCheckpoint:
+    selection_digest: str
+    shard_id: str
+    owner: str
+    generation: int
+    cursor: Cursor
+    epoch: int
+    model_state_sha256: str | None = None
+    random_state_sha256: str | None = None
+    output_key: str | None = None
+
+    def __post_init__(self):
+        if (not _sha(self.selection_digest) or not _sha(self.shard_id)
+                or type(self.owner) is not str or not self.owner or len(self.owner.encode("utf-8")) > 256
+                or any(ord(c) < 32 for c in self.owner)
+                or type(self.generation) is not int or not 0 <= self.generation < (1 << 63)
+                or type(self.epoch) is not int or not 0 <= self.epoch < (1 << 63)):
+            raise ValueError("Invalid exact application checkpoint identity")
+        _encode(self.cursor)
+        for value in (self.model_state_sha256, self.random_state_sha256, self.output_key):
+            if value is not None and not _sha(value):
+                raise ValueError("Application receipt references must be canonical digests")
+
+    @classmethod
+    def begin(cls, shard, owner: str, *, epoch=0):
+        if isinstance(shard, InputShard) and shard.request is not None:
+            cursor = DatasetRangeCheckpoint.begin(shard.request)
+        elif isinstance(shard, PhysicalInputShard):
+            cursor = shard.start
+        else:
+            raise ValueError("Unordered snapshot cannot claim resumable application ordinals")
+        return cls(shard.selection.selection_digest, shard.shard_id, owner, 0, cursor, epoch)
+
+    def require_shard(self, shard):
+        if (self.selection_digest != shard.selection.selection_digest or self.shard_id != shard.shard_id):
+            raise DatasetReadError("Checkpoint differs from the exact application shard")
+        if isinstance(self.cursor, DatasetRangeCheckpoint):
+            self.cursor.remaining_request(shard.request)
+        elif (not isinstance(shard, PhysicalInputShard) or self.cursor.plan_sha256 != shard.start.plan_sha256
+              or self.cursor.member_id != shard.start.member_id):
+            raise DatasetReadError("Checkpoint differs from the exact physical member")
+
+    def next(self, cursor: Cursor, *, model_state_sha256=None, random_state_sha256=None):
+        """Construct a candidate after application work; does not itself acknowledge anything."""
+        prior = self.cursor
+        if isinstance(prior, DatasetRangeCheckpoint):
+            if not isinstance(cursor, DatasetRangeCheckpoint) or prior.request != cursor.request:
+                raise DatasetReadError("Candidate differs from the original range")
+            prior.advance(prior.next_position, cursor.next_position)
+        elif (not isinstance(cursor, PhysicalDatasetCheckpoint) or prior.exhausted
+              or prior.plan_sha256 != cursor.plan_sha256 or prior.member_id != cursor.member_id
+              or cursor.confirmed_position < prior.confirmed_position
+              or (cursor.confirmed_position == prior.confirmed_position and not cursor.exhausted)):
+            raise DatasetReadError("Candidate differs from the original physical progression")
+        # Exclude worker/generation so a fenced replacement can use the same
+        # idempotence key for the same input interval and epoch.
+        key = _identity("pangrova.application-output.v1", self.selection_digest, self.shard_id, self.epoch,
+                        _encode(prior), _encode(cursor))
+        return replace(self, cursor=cursor, output_key=key, model_state_sha256=model_state_sha256,
+                       random_state_sha256=random_state_sha256)
+
+    def wire(self) -> str:
+        return json.dumps({"version": 1, "selection_digest": self.selection_digest, "shard_id": self.shard_id,
+                           "owner": self.owner, "generation": self.generation, "epoch": self.epoch,
+                           "cursor": _encode(self.cursor), "model_state_sha256": self.model_state_sha256,
+                           "random_state_sha256": self.random_state_sha256, "output_key": self.output_key},
+                          ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    @classmethod
+    def from_wire(cls, wire: str):
+        payload = json.loads(wire)
+        expected = {"version", "selection_digest", "shard_id", "owner", "generation", "epoch",
+                    "cursor", "model_state_sha256", "random_state_sha256", "output_key"}
+        if (type(payload) is not dict or set(payload) != expected or type(payload["version"]) is not int
+                or payload["version"] != 1):
+            raise ValueError("Unknown application checkpoint format")
+        del payload["version"]
+        payload["cursor"] = _decode(payload["cursor"])
+        value = cls(**payload)
+        if value.wire() != wire:
+            raise ValueError("Application checkpoint must be canonical")
+        return value
+
+
+class LocalCheckpointStore:
+    """Reference same-transaction application output/position CAS and fencing.
+
+    Caller exclusively owns the database path and schema of its output.
+    Callback must not commit/rollback, start a second transaction or perform
+    irreversible external side effects. A distributed implementation uses
+    the application's durable transactional authority instead of local SQLite.
+    """
+    def __init__(self, database: Path):
+        if not isinstance(database, Path):
+            raise TypeError("Application checkpoint database must be a local Path")
+        self.database = database
+        with closing(sqlite3.connect(database)) as con, con:
+            con.execute("""CREATE TABLE IF NOT EXISTS pangrova_application_checkpoint (
+                        selection TEXT NOT NULL, shard TEXT NOT NULL, epoch INTEGER NOT NULL, wire TEXT NOT NULL,
+                        PRIMARY KEY(selection, shard, epoch))""")
+
+    @staticmethod
+    def _key(checkpoint):
+        return checkpoint.selection_digest, checkpoint.shard_id, checkpoint.epoch
+
+    def enroll(self, initial: ApplicationCheckpoint):
+        if initial.generation != 0 or initial.output_key is not None:
+            raise ValueError("Enrollment requires original generation-zero start")
+        if isinstance(initial.cursor, DatasetRangeCheckpoint):
+            at_start = initial.cursor.next_position == initial.cursor.request.start
+        else:
+            at_start = initial.cursor.confirmed_position == -1 and not initial.cursor.exhausted
+        if not at_start:
+            raise ValueError("Enrollment cannot invent confirmed progress")
+        with closing(sqlite3.connect(self.database)) as con, con:
+            con.execute("INSERT INTO pangrova_application_checkpoint VALUES (?, ?, ?, ?)",
+                        (*self._key(initial), initial.wire()))
+
+    def read(self, key: ApplicationCheckpoint) -> ApplicationCheckpoint:
+        with closing(sqlite3.connect(self.database)) as con:
+            row = con.execute("SELECT wire FROM pangrova_application_checkpoint WHERE selection=? AND shard=? AND epoch=?",
+                              self._key(key)).fetchone()
+        if row is None:
+            raise DatasetReadError("Unknown application checkpoint")
+        return ApplicationCheckpoint.from_wire(row[0])
+
+    def _change(self, previous, candidate, write):
+        with closing(sqlite3.connect(self.database)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute("SELECT wire FROM pangrova_application_checkpoint WHERE selection=? AND shard=? AND epoch=?",
+                              self._key(previous)).fetchone()
+            if row is None or row[0] != previous.wire():
+                raise DatasetReadError("Application progress changed or original owner was fenced")
+            if write is not None:
+                write(con, candidate.output_key)
+                if not con.in_transaction:
+                    raise DatasetReadError("Application callback must preserve its original transaction")
+            con.execute("UPDATE pangrova_application_checkpoint SET wire=? WHERE selection=? AND shard=? AND epoch=?",
+                        (candidate.wire(), *self._key(previous)))
+        return candidate
+
+    def handoff(self, previous: ApplicationCheckpoint, new_owner: str):
+        if new_owner == previous.owner:
+            raise ValueError("Handoff needs a distinct new owner")
+        return self._change(previous, replace(previous, owner=new_owner, generation=previous.generation + 1), None)
+
+    def acknowledge(self, previous: ApplicationCheckpoint, candidate: ApplicationCheckpoint,
+                    write: Callable[[sqlite3.Connection, str], None]):
+        if not callable(write) or candidate != previous.next(candidate.cursor,
+                model_state_sha256=candidate.model_state_sha256, random_state_sha256=candidate.random_state_sha256):
+            raise ValueError("Candidate must be exact application-confirmed original progress")
+        return self._change(previous, candidate, write)

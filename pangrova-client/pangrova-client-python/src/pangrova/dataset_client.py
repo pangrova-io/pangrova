@@ -198,13 +198,23 @@ def _materialized_manifest(status: DatasetVersionStatus) -> MaterializedDatasetM
 
 
 def get_dataset_manifest(client: Client, catalog: str, schema: str, name: str,
-                         version: int) -> SnapshotDatasetManifest | MaterializedDatasetManifest:
+                         version: int, *, timeout: float | None = None
+                         ) -> SnapshotDatasetManifest | MaterializedDatasetManifest:
     """Discover the exact immutable publication, including its canonical source version vector.
 
     Returns the actual operation-specific manifest; it never interprets snapshot SQL as an
     ordered range or fabricates a row count.
     """
-    status = _published(client, catalog, schema, name, version)
+    if timeout is None:
+        status = _published(client, catalog, schema, name, version)
+    else:
+        deadline = _dataset_deadline(timeout)
+        _, response = client._request_json("GET", _version_path(catalog, schema, name, version),
+                                           timeout=_remaining_timeout(deadline))
+        status = _version_status(catalog, schema, name, version, response)
+        if status.state != "PUBLISHED":
+            raise ProtocolError("Dataset version is not published")
+        _remaining_timeout(deadline)
     if status.read_strategy == "SNAPSHOT":
         return _snapshot_manifest(status)
     return _materialized_manifest(status)

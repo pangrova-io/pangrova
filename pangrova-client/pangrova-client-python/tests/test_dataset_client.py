@@ -331,10 +331,22 @@ class DatasetClientTest(unittest.TestCase):
                 with open_shard_batches(factory, row_limited.shard(0, 1)):
                     self.fail("oversized shard opened")
             self.assertEqual(self.flight_server.calls, 4)
+            forged = replace(selection, manifest=replace(selection.manifest, schema_sha256="f" * 64))
+            with self.assertRaisesRegex(DatasetReadError, "exact original publication"):
+                with open_shard_batches(factory, forged.shard(0, 1)):
+                    self.fail("forged manifest opened")
+            self.assertEqual(self.flight_server.calls, 4)
             with open_shard_batches(factory, shard) as stream:
                 next(stream)
             self.assertEqual(self.flight_server.calls, 5)
             self.assertEqual(len([event for event in self.rest.events if event[0] == "DELETE"]), 5)
+            confirmed = DatasetRangeCheckpoint.begin(shard.request).advance(0, 2)
+            with open_shard_batches(factory, shard, checkpoint=confirmed) as stream:
+                self.assertEqual([x for _, _, b in stream for x in b.column("id").to_pylist()], [2, 3, 4])
+            self.assertEqual(self.flight_server.calls, 6)
+            with open_shard_batches(factory, shard, checkpoint=confirmed.advance(2, 5)) as stream:
+                self.assertEqual(list(stream), [])
+            self.assertEqual(self.flight_server.calls, 6)
         finally:
             _integration_rest = None
 

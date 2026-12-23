@@ -121,6 +121,15 @@ class LocatorPageTest(unittest.TestCase):
                                                "c" * 64, ("body",), rest.retention,
                                                (DatasetSourceVersion("lake.raw.samples", "ICEBERG", "1"),),
                                                DatasetPhysicalRead("source-occurrence-locator-v1", INITIAL.plan_sha256, 2))
+            rest.manifest.update(readStrategy="SNAPSHOT", readCapability="SNAPSHOT_SQL",
+                                 manifestSha256=manifest.manifest_sha256, schemaSha256=manifest.schema_sha256,
+                                 columns=list(manifest.columns), retentionUntilEpochMs=manifest.retention_until_epoch_ms,
+                                 sourceVersions=[{"sourceId": "lake.raw.samples", "format": "ICEBERG", "snapshot": "1"}],
+                                 physicalRead={"contractVersion": manifest.physical_read.contract_version,
+                                               "planSha256": INITIAL.plan_sha256, "maxPageRows": 2})
+            rest.manifest.pop("splitRowCounts", None)
+            rest.manifest.pop("orderVersion", None)
+            rest.manifest.update(epoch=None, generation=None, jobId=None)
             selected = InputSelection(manifest, "PHYSICAL", manifest.columns, ReadBudget(2, 4096, 1, 1, 5))
             factory = WorkerClientFactory(__name__, "integration_locator_factory")
             rest.physical_member_pages = [
