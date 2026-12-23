@@ -1,229 +1,232 @@
 #include "engine/velox/plan/TemporalMatchOperator.h"
-
-#include <algorithm>
-#include <optional>
-#include <stdexcept>
-#include <utility>
-
-#include "capabilities/temporal/TemporalObservationIndex.h"
-#include "velox/common/base/Exceptions.h"
+#include "capabilities/temporal/CanonicalObservationIntervals.h"
+#include "capabilities/temporal/TemporalInputBudget.h"
+#include "velox/exec/JoinBridge.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/Task.h"
 #include "velox/vector/DecodedVector.h"
+#include "velox/vector/FlatVector.h"
 #include "velox/vector/LazyVector.h"
 #include "velox/vector/SelectivityVector.h"
-
+#include <algorithm>
+#include <utility>
+#include <stdexcept>
+#include <optional>
 namespace pangrova::velox {
 namespace {
-namespace vx = facebook::velox;
-
-struct MatchedRow {
-  size_t batch;
-  vx::vector_size_t index;
-};
-
-struct Reference {
-  MatchedRow row;
-  std::optional<temporal::TemporalEventKey> key;
-};
-
-class TemporalMatchOperator final : public vx::exec::Operator {
+using namespace temporal;
+using namespace temporal::detail;
+using Node=std::shared_ptr<const TemporalMatchNode>;
+class TemporalBudgetBridge final: public vx::exec::JoinBridge {
  public:
-  TemporalMatchOperator(int32_t id, vx::exec::DriverCtx* ctx, std::shared_ptr<const TemporalMatchNode> node)
-      : Operator(ctx, node->outputType(), id, node->id(), "TemporalMatch"), node_(std::move(node)) {}
-
-  bool needsInput() const override { return !noMoreInput_; }
-  bool isFinished() override { return noMoreInput_ && next_reference_ == references_.size(); }
-  vx::exec::BlockingReason isBlocked(vx::ContinueFuture*) override {
-    return vx::exec::BlockingReason::kNotBlocked;
+  explicit TemporalBudgetBridge(const Node& n): budget(n->config().max_input_rows(),n->config().max_input_bytes()) {}
+  TemporalInputBudget budget;
+};
+class UnaryTemporal : public vx::exec::Operator {
+ public:
+  UnaryTemporal(int32_t id,vx::exec::DriverCtx* ctx,Node n)
+      : Operator(ctx,n->outputType(),id,n->id(),"TemporalMatch"), node(std::move(n)) {}
+  bool needsInput() const override {return !noMoreInput_ && !batch;}
+  bool isFinished() override {return noMoreInput_ && !batch;}
+  vx::exec::BlockingReason isBlocked(vx::ContinueFuture*) override {return vx::exec::BlockingReason::kNotBlocked;}
+  void addInput(vx::RowVectorPtr in) override {
+    VELOX_CHECK(!batch && !noMoreInput_);
+    if(in && in->size()) {check();vx::LazyVector::ensureLoadedRows(in,vx::SelectivityVector(in->size()));batch=std::move(in);pos=0;decoded_.resize(batch->childrenSize());}
   }
-
-  void addInput(vx::RowVectorPtr input) override {
-    VELOX_USER_CHECK(!noMoreInput_, "TemporalMatch cannot accept a batch after end-of-stream");
-    if (!input || input->size() == 0) {
-      return;
-    }
-    checkpoint();
-    const auto rows = static_cast<uint64_t>(input->size());
-    const auto& config = node_->config();
-    VELOX_USER_CHECK_LE(rows, config.max_input_rows() - input_rows_, "TemporalMatch input row limit exceeded");
-    vx::LazyVector::ensureLoadedRows(input, vx::SelectivityVector(input->size()));
-    const auto bytes = std::max(input->estimateFlatSize(), input->retainedSize());
-    // Account for both physical buffers and the bounded correlation metadata.
-    const auto keyBudget = rows * 256;
-    VELOX_USER_CHECK_LE(bytes, config.max_input_bytes() - input_bytes_, "TemporalMatch input byte limit exceeded");
-    VELOX_USER_CHECK_LE(keyBudget, config.max_input_bytes() - input_bytes_ - bytes,
-                       "TemporalMatch correlation byte limit exceeded");
-    input_rows_ += rows;
-    input_bytes_ += bytes + keyBudget;
-    addRows(input);
-    input_batch_bytes_.push_back(bytes);
-    inputs_.push_back(std::move(input));
+  void close() override {decoded_.clear();batch.reset();Operator::close();}
+ protected:
+  void check() const {if(operatorCtx_->task()->isCancelled()) throw std::runtime_error("TemporalMatch task cancelled");}
+  void advance(){if(++pos==batch->size()){decoded_.clear();batch.reset();pos=0;}}
+  uint64_t bytes(const vx::RowVectorPtr& r) const {return std::max(r->estimateFlatSize(),r->retainedSize());}
+  std::shared_ptr<TemporalBudgetBridge> bridge() const {
+    VELOX_USER_CHECK_EQ(operatorCtx_->driverCtx()->splitGroupId,vx::exec::kUngroupedGroupId, "TemporalMatch requires ungrouped worker execution");
+    auto value=operatorCtx_->task()->getCustomJoinBridge(operatorCtx_->driverCtx()->splitGroupId,node->bridgeId());
+    auto b=std::dynamic_pointer_cast<TemporalBudgetBridge>(value);
+    VELOX_CHECK(b,"TemporalMatch budget bridge missing");
+    return b;
   }
-
-  void noMoreInput() override {
-    Operator::noMoreInput();
-    checkpoint();
-    index_.emplace(std::move(observations_), node_->config().group_keys_size(),
-                   node_->config().max_input_rows(), [this] { checkpoint(); });
-    if (references_.empty()) {
-      releaseInput();
+  vx::RowVectorPtr copyPayload(const vx::RowVectorPtr& row,vx::vector_size_t offset,size_t count) {
+    std::vector<vx::VectorPtr> out;std::vector<std::string> names;std::vector<vx::TypePtr> types;
+    for(size_t i=0;i<count;++i){
+      auto child=row->childAt(i);auto v=vx::BaseVector::create(child->type(),1,pool());
+      v->copy(child.get(),0,offset,1);out.emplace_back(std::move(v));names.push_back(row->type()->asRow().nameOf(i));types.push_back(child->type());
     }
+    return std::make_shared<vx::RowVector>(pool(),vx::ROW(names,types),vx::BufferPtr(nullptr),1,std::move(out));
   }
-
-  vx::RowVectorPtr getOutput() override {
-    if (!noMoreInput_ || next_reference_ >= references_.size()) {
-      return nullptr;
-    }
-    const auto& config = node_->config();
-    const auto mode = config.mode() == protocol::v2::TEMPORAL_MATCH_MODE_AT_OR_BEFORE
-        ? temporal::TemporalLookupMode::kAtOrBefore : temporal::TemporalLookupMode::kNearest;
-    std::vector<std::pair<MatchedRow, std::optional<MatchedRow>>> output;
-    const auto limit = std::max<size_t>(1, std::min<size_t>(outputBatchRows(), 256));
-    output.reserve(limit);
-    uint64_t outputEstimate = 0;
-    while (next_reference_ < references_.size() && output.size() < limit) {
-      if (next_reference_ % 128 == 0) checkpoint();
-      const auto& reference = references_[next_reference_];
-      auto match = reference.key ? index_->find(*reference.key, mode, config.tolerance_ns()) : std::nullopt;
-      if (match || config.left_outer()) {
-        auto observation = match ? std::optional<MatchedRow>{observation_rows_.at(*match)} : std::nullopt;
-        // A selected row is at most its entire retained physical batch. Use
-        // that conservative bound, not the input's average row width: one
-        // observation may otherwise be copied to hundreds of output rows.
-        auto rowEstimate = input_batch_bytes_.at(reference.row.batch);
-        if (observation && observation->batch != reference.row.batch) {
-          rowEstimate += input_batch_bytes_.at(observation->batch);
-        }
-        if (rowEstimate > config.max_input_bytes() - outputEstimate) {
-          VELOX_CHECK(!output.empty(), "TemporalMatch single row exceeds charged input bytes");
-          break;
-        }
-        outputEstimate += rowEstimate;
-        output.emplace_back(reference.row, observation);
-      }
-      ++next_reference_;
-    }
-
-    auto rows = output.empty() ? nullptr : buildOutput(output);
-    if (next_reference_ == references_.size()) {
-      releaseInput();
-      next_reference_ = 0;
-    }
-    return rows;
+  vx::DecodedVector& decoder(size_t i){
+    auto& x=decoded_.at(i);if(!x)x=std::make_unique<vx::DecodedVector>(*batch->childAt(i));return *x;
   }
-
-  void close() override {
-    releaseInput();
-    next_reference_ = 0;
-    Operator::close();
+  std::optional<int64_t> value(const vx::RowVectorPtr&,size_t i,vx::vector_size_t pos) {
+    auto& x=decoder(i);if(x.isNullAt(pos))return std::nullopt;return x.valueAt<int64_t>(pos);
   }
-
+  std::vector<std::unique_ptr<vx::DecodedVector>> decoded_;
+  const Node node;
+  vx::RowVectorPtr batch;
+  vx::vector_size_t pos{0};
+};
+class BudgetOperator final:public UnaryTemporal {
+ public:
+  BudgetOperator(int32_t id,vx::exec::DriverCtx* c,Node n):UnaryTemporal(id,c,n),
+    side_(n->stage()==TemporalStage::kReferenceBudget?TemporalInputBudget::Side::kReference:TemporalInputBudget::Side::kObservation){}
+  void addInput(vx::RowVectorPtr in) override {
+    UnaryTemporal::addInput(std::move(in));if(batch)bridge()->budget.admit(side_,batch->size(),bytes(batch));
+  }
+  vx::RowVectorPtr getOutput() override {decoded_.clear();return std::exchange(batch,nullptr);}
+  void noMoreInput() override {bridge()->budget.end(side_);Operator::noMoreInput();}
  private:
-  void addRows(const vx::RowVectorPtr& input) {
-    const auto& config = node_->config();
-    const auto left = node_->referenceWidth();
-    const auto referenceTime = vx::DecodedVector(*input->childAt(config.reference_time_ordinal()));
-    const auto observationTime = vx::DecodedVector(*input->childAt(left + config.observation_time_ordinal()));
-    const auto sequence = vx::DecodedVector(*input->childAt(left + config.observation_sequence_ordinal()));
-    const auto id = vx::DecodedVector(*input->childAt(left + config.observation_id_ordinal()));
-    const auto side = vx::DecodedVector(*input->childAt(node_->outputType()->size()));
-    std::vector<std::unique_ptr<vx::DecodedVector>> referenceKeys, observationKeys;
-    for (const auto& group : config.group_keys()) {
-      referenceKeys.emplace_back(std::make_unique<vx::DecodedVector>(*input->childAt(group.reference_ordinal())));
-      observationKeys.emplace_back(
-          std::make_unique<vx::DecodedVector>(*input->childAt(left + group.observation_ordinal())));
-    }
-    for (vx::vector_size_t row = 0; row < input->size(); ++row) {
-      if (row % 128 == 0) checkpoint();
-      VELOX_CHECK(!side.isNullAt(row), "TemporalMatch internal side marker cannot be null");
-      const MatchedRow source{inputs_.size(), row};
-      if (!side.valueAt<bool>(row)) {
-        references_.push_back({source, eventKey(referenceKeys, referenceTime, row)});
-        continue;
+  TemporalInputBudget::Side side_;
+};
+TemporalLookupMode mode(const Node& n){
+  return n->config().mode()==protocol::v2::TEMPORAL_MATCH_MODE_AT_OR_BEFORE?
+      TemporalLookupMode::kAtOrBefore:TemporalLookupMode::kNearest;
+}
+class IntervalOperator final: public UnaryTemporal {
+ public:
+  IntervalOperator(int32_t id,vx::exec::DriverCtx* c,Node n):UnaryTemporal(id,c,n),
+    generator_(n->config().group_keys_size(),mode(n),n->config().tolerance_ns()){}
+  bool isFinished() override {return UnaryTemporal::isFinished()&&flushed_&&!pending_;}
+  bool needsInput() const override {return UnaryTemporal::needsInput()&&!pending_;}
+  void close() override {
+    pending_.reset();
+    current_.reset();
+    UnaryTemporal::close();
+  }
+  vx::RowVectorPtr getOutput() override {
+    using Entry=std::pair<ObservationInterval,vx::RowVectorPtr>;
+    std::vector<Entry> output;
+    uint64_t used=0;
+    const auto limit=std::max<size_t>(1,std::min<size_t>(outputBatchRows(),256));
+    auto accept=[&](Entry entry){
+      auto charge=bytes(entry.second);
+      if(!output.empty()&&charge>node->config().max_input_bytes()-used){pending_.emplace(std::move(entry));return;}
+      VELOX_USER_CHECK_LE(charge,node->config().max_input_bytes(),"Temporal interval row exceeds input limit");
+      used+=charge;output.emplace_back(std::move(entry));
+    };
+    if(pending_){auto entry=std::move(*pending_);pending_.reset();accept(std::move(entry));}
+    auto emit=[&](ObservationInterval interval){
+      VELOX_CHECK(current_);
+      accept({std::move(interval),std::move(current_)});
+    };
+    while(batch && !pending_ && output.size()<limit){
+      if(pos%128==0)check();
+      const auto left=node->referenceWidth();auto& cfg=node->config();
+      auto time=value(batch,left+cfg.observation_time_ordinal(),pos);
+      std::vector<int64_t> groups;
+      for(auto& g:cfg.group_keys()){auto x=value(batch,left+g.observation_ordinal(),pos);if(!x)break;groups.push_back(*x);}
+      if(time && groups.size()==static_cast<size_t>(cfg.group_keys_size())){
+        auto seq=value(batch,left+cfg.observation_sequence_ordinal(),pos);
+        auto ident=value(batch,left+cfg.observation_id_ordinal(),pos);
+        VELOX_USER_CHECK(seq&&ident,"TemporalMatch observation requires stable sequence and ID");
+        if(generator_.add({{std::move(groups),*time},*seq,*ident,ordinal_++},emit))
+          current_=copyPayload(batch,pos,node->payloadWidth()+1);
       }
-      auto key = eventKey(observationKeys, observationTime, row);
-      if (!key) continue;
-      VELOX_USER_CHECK(!sequence.isNullAt(row) && !id.isNullAt(row),
-                       "TemporalMatch observation requires stable sequence and ID");
-      observations_.push_back({std::move(*key), sequence.valueAt<int64_t>(row), id.valueAt<int64_t>(row),
-          observation_rows_.size()});
-      observation_rows_.push_back(source);
+      advance();
     }
-  }
-
-  static std::optional<temporal::TemporalEventKey> eventKey(
-      const std::vector<std::unique_ptr<vx::DecodedVector>>& groups, const vx::DecodedVector& time,
-      vx::vector_size_t row) {
-    if (time.isNullAt(row)) return std::nullopt;
-    std::vector<int64_t> key;
-    key.reserve(groups.size());
-    for (const auto& group : groups) {
-      if (group->isNullAt(row)) return std::nullopt;
-      key.push_back(group->valueAt<int64_t>(row));
-    }
-    return temporal::TemporalEventKey{std::move(key), time.valueAt<int64_t>(row)};
-  }
-
-  vx::RowVectorPtr buildOutput(const std::vector<std::pair<MatchedRow, std::optional<MatchedRow>>>& rows) {
-    auto size = static_cast<vx::vector_size_t>(rows.size());
-    auto type = node_->outputType();
+    if(noMoreInput_&&!batch&&!flushed_&&!pending_&&output.size()<limit){generator_.finish(emit);flushed_=true;}
+    if(output.empty())return nullptr;
+    auto size=static_cast<vx::vector_size_t>(output.size());auto type=node->outputType();
     std::vector<vx::VectorPtr> children;
-    children.reserve(type->size());
-    for (size_t channel = 0; channel < type->size(); ++channel) {
-      auto values = vx::BaseVector::create(type->childAt(channel), size, pool());
-      for (vx::vector_size_t output = 0; output < size; ++output) {
-        const auto& [reference, observation] = rows[output];
-        if (channel >= node_->referenceWidth() && !observation) {
-          values->setNull(output, true);
-          continue;
+    for(size_t ch=0;ch<type->size();++ch){
+      auto values=vx::BaseVector::create(type->childAt(ch),size,pool());
+      for(vx::vector_size_t row=0;row<size;++row){
+        auto& [interval,payload]=output[row];
+        if(ch<=node->payloadWidth()) values->copy(payload->childAt(ch).get(),row,0,1);
+        else {
+          const auto extra=ch-node->payloadWidth()-1;
+          const auto g=interval.row.event.group.size();
+          values->asFlatVector<int64_t>()->set(row,extra<g?interval.row.event.group[extra]:extra==g?interval.begin:interval.end);
         }
-        const auto& source = channel < node_->referenceWidth() ? reference : *observation;
-        values->copy(inputs_[source.batch]->childAt(channel).get(), output, source.index, 1);
       }
       children.emplace_back(std::move(values));
     }
-    return std::make_shared<vx::RowVector>(pool(), type, vx::BufferPtr(nullptr), size, std::move(children));
+    return std::make_shared<vx::RowVector>(pool(),type,vx::BufferPtr(nullptr),size,std::move(children));
   }
-
-  void releaseInput() {
-    index_.reset();
-    decltype(observations_)().swap(observations_);
-    decltype(observation_rows_)().swap(observation_rows_);
-    decltype(references_)().swap(references_);
-    decltype(inputs_)().swap(inputs_);
-    decltype(input_batch_bytes_)().swap(input_batch_bytes_);
-  }
-
-  void checkpoint() const {
-    if (operatorCtx_->task()->isCancelled()) throw std::runtime_error("TemporalMatch task cancelled");
-  }
-
-  const std::shared_ptr<const TemporalMatchNode> node_;
-  std::vector<vx::RowVectorPtr> inputs_;
-  std::vector<uint64_t> input_batch_bytes_;
-  std::vector<Reference> references_;
-  std::vector<temporal::TemporalObservation> observations_;
-  std::vector<MatchedRow> observation_rows_;
-  std::optional<temporal::TemporalObservationIndex> index_;
-  uint64_t input_rows_{0};
-  uint64_t input_bytes_{0};
-  size_t next_reference_{0};
+  void close() override {pending_.reset();current_.reset();UnaryTemporal::close();}
+ private:
+  CanonicalObservationIntervals generator_;
+  vx::RowVectorPtr current_;
+  std::optional<std::pair<ObservationInterval,vx::RowVectorPtr>> pending_;
+  uint64_t ordinal_{0};bool flushed_{false};
 };
-
-class TemporalMatchTranslator final : public vx::exec::Operator::PlanNodeTranslator {
+class SweepOperator final: public UnaryTemporal {
  public:
-  std::unique_ptr<vx::exec::Operator> toOperator(
-      vx::exec::DriverCtx* ctx, int32_t id, const vx::core::PlanNodePtr& node) override {
-    auto match = std::dynamic_pointer_cast<const TemporalMatchNode>(node);
-    return match ? std::make_unique<TemporalMatchOperator>(id, ctx, std::move(match)) : nullptr;
+  SweepOperator(int32_t id,vx::exec::DriverCtx* c,Node n):UnaryTemporal(id,c,n),sweep_(n->config().group_keys_size()){}
+  void close() override {
+    active_.reset();
+    UnaryTemporal::close();
+  }
+  vx::RowVectorPtr getOutput() override {
+    if(!batch)return nullptr;
+    // Both final producer sorts are blocking. No output before all original input was charged.
+    VELOX_CHECK(bridge()->budget.ready(),"TemporalMatch original input was not verified before output");
+    const auto width=node->payloadWidth(), groupCount=static_cast<size_t>(node->config().group_keys_size());
+    const auto limit=std::max<size_t>(1,std::min<size_t>(outputBatchRows(),256));
+    std::vector<std::pair<vx::RowVectorPtr,vx::RowVectorPtr>> output;
+    uint64_t used=0;
+    while(batch&&output.size()<limit){
+      if(pos%128==0)check();
+      auto& side=decoder(width);VELOX_CHECK(!side.isNullAt(pos));
+      const bool isInterval=side.valueAt<bool>(pos);
+      std::vector<int64_t> group;
+      for(size_t g=0;g<groupCount;++g){auto x=value(batch,width+1+g,pos);if(!x)break;group.push_back(*x);}
+      auto event=value(batch,width+1+groupCount,pos);
+      if(isInterval){
+        auto end=value(batch,width+2+groupCount,pos);
+        auto center=value(batch,node->referenceWidth()+node->config().observation_time_ordinal(),pos);
+        VELOX_CHECK(event&&end&&center&&group.size()==groupCount);
+        sweep_.admit({{{group,*center},0,0,ordinal_++},*event,*end});
+        active_=copyPayload(batch,pos,width);
+      } else {
+        bool match=event&&group.size()==groupCount&&sweep_.match({std::move(group),*event}).has_value();
+        if (match || node->config().left_outer()) {
+          // Charge only the projected output payload. New internal sort keys and
+          // an unrelated active observation must not change the V1 row budget.
+          auto ref=copyPayload(batch,pos,node->referenceWidth());
+          auto obs=match?active_:nullptr;
+          const auto charge=bytes(ref)+(obs?bytes(obs):0);
+          VELOX_USER_CHECK_LE(charge,node->config().max_input_bytes(),"Temporal output row exceeds input limit");
+          if(!output.empty()&&charge>node->config().max_input_bytes()-used)break;
+          used+=charge;
+          output.emplace_back(std::move(ref),std::move(obs));
+        }
+      }
+      advance();
+    }
+    if(output.empty())return nullptr;
+    const auto size=static_cast<vx::vector_size_t>(output.size());auto type=node->outputType();
+    std::vector<vx::VectorPtr> children;
+    for(size_t ch=0;ch<type->size();++ch){
+      auto values=vx::BaseVector::create(type->childAt(ch),size,pool());
+      for(vx::vector_size_t row=0;row<size;++row){
+        auto& [ref,obs]=output[row];
+        if(ch<node->referenceWidth())values->copy(ref->childAt(ch).get(),row,0,1);
+        else if(obs)values->copy(obs->childAt(ch).get(),row,0,1);
+        else values->setNull(row,true);
+      }
+      children.emplace_back(std::move(values));
+    }
+    return std::make_shared<vx::RowVector>(pool(),type,vx::BufferPtr(nullptr),size,std::move(children));
+  }
+  void close() override {active_.reset();UnaryTemporal::close();}
+ private:
+  CanonicalIntervalSweep sweep_;
+  vx::RowVectorPtr active_;uint64_t ordinal_{0};
+};
+class Translator final:public vx::exec::Operator::PlanNodeTranslator {
+ public:
+  std::unique_ptr<vx::exec::JoinBridge> toJoinBridge(const vx::core::PlanNodePtr& n) override{
+    auto node=std::dynamic_pointer_cast<const TemporalMatchNode>(n);
+    return node&&node->stage()==TemporalStage::kSweep?std::make_unique<TemporalBudgetBridge>(node):nullptr;
+  }
+  std::unique_ptr<vx::exec::Operator> toOperator(vx::exec::DriverCtx* c,int32_t id,const vx::core::PlanNodePtr& n) override{
+    auto node=std::dynamic_pointer_cast<const TemporalMatchNode>(n);if(!node)return nullptr;
+    switch(node->stage()){
+      case TemporalStage::kReferenceBudget:case TemporalStage::kObservationBudget:return std::make_unique<BudgetOperator>(id,c,node);
+      case TemporalStage::kIntervals:return std::make_unique<IntervalOperator>(id,c,node);
+      case TemporalStage::kSweep:return std::make_unique<SweepOperator>(id,c,node);
+    }return nullptr;
   }
 };
-
-} // namespace
-
-void registerTemporalMatchOperator() {
-  vx::exec::Operator::registerOperator(std::make_unique<TemporalMatchTranslator>());
 }
-
-} // namespace pangrova::velox
+void registerTemporalMatchOperator(){vx::exec::Operator::registerOperator(std::make_unique<Translator>());}
+}

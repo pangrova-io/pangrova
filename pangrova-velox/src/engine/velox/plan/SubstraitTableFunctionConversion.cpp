@@ -55,9 +55,70 @@ VeloxPlanConverter::convertExtensionMultiRel(
     values.push_back(std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), variant(observation)));
     return std::make_shared<core::ProjectNode>(nextNodeId(), names, std::move(values), input);
   };
-  auto gathered = core::LocalPartitionNode::gather(nextNodeId(), {tag(reference, false), tag(observations, true)});
-  return std::make_shared<TemporalMatchNode>(nextNodeId(), envelope.temporal_match(), leftWidth,
-      std::move(output), std::move(gathered));
+  const auto config = envelope.temporal_match();
+  const auto bridgeId = nextNodeId();
+  auto budget = [&](const core::PlanNodePtr& input, bool observation) {
+    auto tagged = tag(input, observation);
+    return std::make_shared<TemporalMatchNode>(nextNodeId(), config, leftWidth, width,
+        tagged->outputType(), tagged, observation ? TemporalStage::kObservationBudget
+                                                : TemporalStage::kReferenceBudget, bridgeId);
+  };
+  auto ref = budget(reference, false);
+  auto obs = budget(observations, true);
+  // Original side tagged payload is charged before adding internal fields.
+  auto commonNames = names;
+  auto commonTypes = types;
+  commonTypes.push_back(BOOLEAN());
+  for (int i = 0; i < config.group_keys_size() + 2; ++i) {
+    commonNames.push_back(physicalFieldAlias(width + 1 + i));
+    commonTypes.push_back(BIGINT());
+  }
+  auto commonType = ROW(commonNames, commonTypes);
+  std::vector<core::TypedExprPtr> referenceExprs;
+  for (size_t i=0;i<width+1;++i) {
+    referenceExprs.emplace_back(std::make_shared<core::FieldAccessTypedExpr>(
+        commonTypes[i], names[i]));
+  }
+  for (const auto& group : config.group_keys()) {
+    referenceExprs.emplace_back(std::make_shared<core::FieldAccessTypedExpr>(
+        BIGINT(), names[group.reference_ordinal()]));
+  }
+  referenceExprs.emplace_back(std::make_shared<core::FieldAccessTypedExpr>(
+      BIGINT(), names[config.reference_time_ordinal()]));
+  referenceExprs.emplace_back(std::make_shared<core::ConstantTypedExpr>(
+      BIGINT(), variant::null(TypeKind::BIGINT)));
+  auto projectedRef = std::make_shared<core::ProjectNode>(
+      nextNodeId(), commonNames, std::move(referenceExprs), ref);
+  std::vector<core::FieldAccessTypedExprPtr> commonKeys, observationKeys;
+  std::vector<core::SortOrder> commonOrders, observationOrders;
+  for (int i=0;i<config.group_keys_size()+1;++i) {
+    commonKeys.emplace_back(std::make_shared<core::FieldAccessTypedExpr>(
+        BIGINT(), commonNames[width+1+i]));
+    commonOrders.emplace_back(true,true);
+  }
+  // At equal start/reference timestamp, interval must be visible first.
+  commonKeys.emplace_back(std::make_shared<core::FieldAccessTypedExpr>(BOOLEAN(),names[width]));
+  commonOrders.emplace_back(false,true);
+  auto observationKey = [&](int ordinal) {
+    observationKeys.emplace_back(std::make_shared<core::FieldAccessTypedExpr>(
+        BIGINT(), names[leftWidth+ordinal]));
+    observationOrders.emplace_back(true,true);
+  };
+  for (const auto& group: config.group_keys()) observationKey(group.observation_ordinal());
+  observationKey(config.observation_time_ordinal());
+  observationKey(config.observation_sequence_ordinal());
+  observationKey(config.observation_id_ordinal());
+  auto sortedRef = std::make_shared<core::OrderByNode>(nextNodeId(), commonKeys, commonOrders, false, projectedRef);
+  auto sortedObs = std::make_shared<core::OrderByNode>(nextNodeId(),observationKeys,observationOrders,false,obs);
+  auto intervals = std::make_shared<TemporalMatchNode>(nextNodeId(),config,leftWidth,width,
+      commonType,sortedObs,TemporalStage::kIntervals,bridgeId);
+  // V1 preflight: duplicate or malformed observations must fail before any output.
+  // A blocking final sort forces complete validation and spills with the task grant.
+  auto verifiedIntervals = std::make_shared<core::OrderByNode>(nextNodeId(),commonKeys,commonOrders,false,intervals);
+  auto merged = std::make_shared<core::LocalMergeNode>(nextNodeId(),commonKeys,commonOrders,
+      std::vector<core::PlanNodePtr>{sortedRef,verifiedIntervals});
+  return std::make_shared<TemporalMatchNode>(bridgeId, config, leftWidth, width,
+      std::move(output), merged,TemporalStage::kSweep,bridgeId);
 }
 
 std::shared_ptr<const facebook::velox::core::PlanNode>
@@ -143,4 +204,3 @@ VeloxPlanConverter::convertTableFunctionDetail(
       std::move(arguments), std::move(physical));
 }
 }  // namespace pangrova::velox
-
