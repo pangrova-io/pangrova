@@ -43,10 +43,26 @@ public interface StageImportJobStore {
     Job owned(UUID importId, ExecutionAnchor anchor);
     /** Persist a single exact HEAD result without replacing an earlier checkpoint. */
     Job discover(UUID importId, StageImportManifest.Source source, ExecutionAnchor anchor);
+    /** Enrollment-time authorization evaluated inside the PostgreSQL checkpoint fence. */
+    default Job discover(UUID importId, StageImportManifest.Source source, ExecutionAnchor anchor,
+            Runnable reauthorize) {
+        reauthorize.run();
+        return discover(importId, source, anchor);
+    }
     /** Retains a successful HEAD that cannot satisfy immutable source discovery before any physical work. */
     Job rejectDiscovery(UUID importId, FileStat observed, ExecutionAnchor anchor);
+    /** Rejects an observed candidate only while the same original subject is authorized. */
+    default Job rejectDiscovery(UUID importId, FileStat observed, ExecutionAnchor anchor, Runnable reauthorize) {
+        reauthorize.run();
+        return rejectDiscovery(importId, observed, anchor);
+    }
     /** Freeze discovery time and immutable manifest before V160 seal. */
     Job sealDiscovery(UUID importId, ExecutionAnchor anchor);
+    /** Freezes the root only under original checkpoint ownership and current authority. */
+    default Job sealDiscovery(UUID importId, ExecutionAnchor anchor, Runnable reauthorize) {
+        reauthorize.run();
+        return sealDiscovery(importId, anchor);
+    }
     /** Durably reserves exact bound child submission only while cancellation is absent. */
     boolean allowChildSubmission(UUID importId, ExecutionAnchor anchor);
     /** Records an authoritative terminal barrier, not a caller's success guess. */

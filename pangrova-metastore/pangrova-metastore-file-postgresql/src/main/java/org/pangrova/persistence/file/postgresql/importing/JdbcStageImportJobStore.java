@@ -158,7 +158,14 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
 
     @Override
     public Job discover(UUID id, StageImportManifest.Source discovered, ExecutionAnchor anchor) {
+        return discover(id, discovered, anchor, () -> {});
+    }
+
+    @Override
+    public Job discover(UUID id, StageImportManifest.Source discovered, ExecutionAnchor anchor,
+            Runnable reauthorize) {
         return transaction(anchor, connection -> {
+            reauthorize.run();
             Job job = requireOwned(connection, id, anchor);
             requireOpen(job);
             if (!job.submission().relativePaths().contains(discovered.relativePath())
@@ -185,7 +192,14 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
 
     @Override
     public Job rejectDiscovery(UUID id, FileStat observed, ExecutionAnchor anchor) {
+        return rejectDiscovery(id, observed, anchor, () -> {});
+    }
+
+    @Override
+    public Job rejectDiscovery(UUID id, FileStat observed, ExecutionAnchor anchor,
+            Runnable reauthorize) {
         return transaction(anchor, connection -> {
+            reauthorize.run();
             var job = requireOwned(connection, id, anchor);
             var rejection = JdbcStageDiscoveryRejections.rejection(job.submission(), observed);
             if (job.manifest().isPresent() || job.childSubmissionStarted() || job.cancelRequested()
@@ -208,7 +222,14 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
 
     @Override
     public Job sealDiscovery(UUID id, ExecutionAnchor anchor) {
+        return sealDiscovery(id, anchor, () -> {});
+    }
+
+    @Override
+    public Job sealDiscovery(UUID id, ExecutionAnchor anchor,
+            Runnable reauthorize) {
         return transaction(anchor, connection -> {
+            reauthorize.run();
             var job = requireOwned(connection, id, anchor);
             requireOpen(job);
             if (job.manifest().isPresent()) return job;

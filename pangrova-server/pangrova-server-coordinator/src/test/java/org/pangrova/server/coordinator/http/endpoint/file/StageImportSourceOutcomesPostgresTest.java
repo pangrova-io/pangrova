@@ -21,6 +21,7 @@ import org.pangrova.file.api.enums.FileSpaceType;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.file.api.space.FileSpaceDefinition;
+import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.api.catalog.CatalogReadAccess;
@@ -30,6 +31,7 @@ import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportStore;
 import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
 import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority;
 import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
@@ -163,6 +165,89 @@ class StageImportSourceOutcomesPostgresTest {
         assertThat(anchors.yield(owner)).isTrue();
     }
 
+    @Test
+    void discoverySkipsRevokedHeadAndResumesItsOriginalRootAcrossOwners() throws Exception {
+        discoverySkipsRevokedHeadAndResumesItsOriginalRootAcrossOwners(MigratedPostgres.create());
+    }
+
+    void discoverySkipsRevokedHeadAndResumesItsOriginalRootAcrossOwners(DataSource db) throws Exception {
+        var fixture = new Fixture(db);
+        var anchors = new JdbcExecutionAnchorStore(db);
+        var submission = fixture.submission;
+        var id = submission.importId();
+        var first = acquireDiscovery(anchors, submission, "first");
+        String original = fixture.source.sha256();
+        try (var service = fixture.service(discoveryOwnership(anchors, first), (request, path, actor) -> {
+            assertThat(path).isEqualTo("b.pdf");
+            fixture.tenants.removeUserFromTenant(TENANT, ALICE.principal());
+            return new FileStat(path, 7, Instant.EPOCH, "uncertain", "application/pdf", "denied-v1", null, "denied-v1");
+        })) {
+            assertThat(service.pollOnce()).isZero();
+            var durable = fixture.jobs.find(id, TENANT, ALICE.principal()).orElseThrow();
+            assertThat(durable.discovered()).containsExactly(fixture.source);
+            assertThat(durable.manifest()).isEmpty();
+            var resource = new StageImportsResource(service, new TenantResolver(fixture.tenants));
+            assertThatThrownBy(() -> resource.describeSources(id.toString(), 1, 1, context(ALICE)))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+        }
+        assertThat(anchors.yield(first)).isTrue();
+        fixture.tenants.addUserToTenant(TENANT, ALICE.principal(), TenantRole.MEMBER);
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement(
+                "UPDATE stage_import_jobs SET next_poll_at=clock_timestamp() WHERE import_id=?")) {
+            statement.setObject(1, id);
+            assertThat(statement.executeUpdate()).isOne();
+        }
+        var resumed = acquireDiscovery(anchors, submission, "resumed");
+        var count = new java.util.concurrent.atomic.AtomicInteger();
+        try (var service = fixture.service(discoveryOwnership(anchors, resumed), (request, path, actor) -> {
+            assertThat(path).isEqualTo("b.pdf");
+            count.incrementAndGet();
+            return new FileStat(path, 8, Instant.EPOCH, "current", "application/pdf", "admitted-v2", null, "admitted-v2");
+        })) {
+            assertThat(service.pollOnce()).isOne();
+            assertThat(service.pollOnce()).isOne();
+            var resource = new StageImportsResource(service, new TenantResolver(fixture.tenants));
+            var manifest = fixture.jobs.find(id, TENANT, ALICE.principal()).orElseThrow().manifest().orElseThrow();
+            try (var response = resource.describeSources(id.toString(), 0, 1, context(ALICE))) {
+                var page = (StageImportJobService.SourcePage) response.getEntity();
+                assertThat(page.sources()).singleElement().satisfies(entry -> assertThat(entry.sourceSha256())
+                        .isEqualTo(original));
+            }
+            try (var response = resource.describeSources(id.toString(), 1, 1, context(ALICE));
+                    var replay = resource.describeSources(id.toString(), 1, 1, context(ALICE))) {
+                assertThat(response.getEntity()).isEqualTo(replay.getEntity());
+                assertThat(response.getEntity().toString()).doesNotContain("denied-v1", "admitted-v2");
+            }
+            assertThat(manifest.requireSource(original)).isEqualTo(fixture.source);
+            assertThat(manifest.sources()).anyMatch(source -> "admitted-v2".equals(source.immutableVersion()));
+            assertThat(fixture.jobs.sealDiscovery(id, resumed).manifest()).contains(manifest);
+            assertThat(count.get()).isOne();
+        }
+        assertThat(anchors.yield(resumed)).isTrue();
+    }
+
+    private static ExecutionAnchor acquireDiscovery(JdbcExecutionAnchorStore anchors,
+            StageImportJobStore.Submission submission, String coordinator) {
+        return anchors.tryAcquire(submission.executionId(), coordinator, "incarnation", Duration.ofMinutes(2))
+                .orElseThrow();
+    }
+
+    private static StageImportJobService.Ownership discoveryOwnership(JdbcExecutionAnchorStore anchors,
+            ExecutionAnchor anchor) {
+        return new StageImportJobService.Ownership() {
+            @Override
+            public Optional<ExecutionAnchor> acquire(String executionId) {
+                assertThat(executionId).isEqualTo(anchor.executionId());
+                return Optional.of(anchor);
+            }
+
+            @Override
+            public boolean release(ExecutionAnchor owner) {
+                return anchors.yield(owner);
+            }
+        };
+    }
+
     private static final class Fixture {
         private final DataSource db;
         private final JdbcTenantStore tenants;
@@ -221,10 +306,14 @@ class StageImportSourceOutcomesPostgresTest {
         }
 
         StageImportJobService service() {
+            return service(fixturePort(StageImportJobService.Ownership.class, "never", null),
+                    (intent, path, actor) -> { throw new AssertionError("Metadata observation entered discovery"); });
+        }
+
+        StageImportJobService service(StageImportJobService.Ownership ownership, StageImportJobService.Discovery head) {
             return new StageImportJobService(new StageImportJobService.Dependencies(jobs,
                     new JdbcStageImportStore(db, fence, new JdbcStageImportAuthority(authority)),
-                    fixturePort(StageImportJobService.Ownership.class, "never", null), authority,
-                    (intent, path, actor) -> { throw new AssertionError("Metadata observation entered discovery"); },
+                    ownership, authority, head,
                     fixturePort(StageImportJobService.Preparation.class, "never", null),
                     fixturePort(StageImportJobService.ChildWriter.class, "never", null)),
                     1, StagePublicationMode.GOVERNED_CONTENT, null);

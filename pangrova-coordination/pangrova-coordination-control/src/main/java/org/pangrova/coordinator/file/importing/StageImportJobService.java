@@ -47,6 +47,15 @@ public final class StageImportJobService implements AutoCloseable {
     public interface Authority {
         StageImportJobStore.Submission resolve(String tenantId, UserIdentity authenticated, StageImportRequest request);
         UserIdentity current(StageImportJobStore.Submission submission);
+        /**
+         * Rechecks current durable authority while the original Stage store holds its publication gate.
+         *
+         * @param submission original import owner and frozen authority identities
+         * @return authorized durable actor, without opening a second publication lock
+         */
+        default UserIdentity currentDiscovery(StageImportJobStore.Submission submission) {
+            return current(submission);
+        }
         long currentBaseVersion(StageImportJobStore.Submission submission);
     }
 
@@ -454,8 +463,9 @@ public final class StageImportJobService implements AutoCloseable {
         var seen = new HashSet<String>();
         job.discovered().forEach(source -> seen.add(source.relativePath()));
         var missing = job.submission().relativePaths().stream().filter(path -> !seen.contains(path)).findFirst();
+        Runnable reauthorize = () -> requireDiscoveryActor(identity, authority.currentDiscovery(job.submission()));
         if (missing.isEmpty()) {
-            jobs.sealDiscovery(id, owner);
+            jobs.sealDiscovery(id, owner, reauthorize);
             return;
         }
         String path = missing.orElseThrow();
@@ -465,15 +475,20 @@ public final class StageImportJobService implements AutoCloseable {
         }
         var observed = stat.immutableVersionId() == null ? null
                 : new StageImportManifest.Source(path, stat.immutableVersionId(), stat.etag(), stat.size());
-        if (observed == null || !job.submission().matchesExpectedSource(observed)) {
-            // A successful scoped HEAD may lack immutable identity. Retain that
-            // observation separately from an exact version/size mismatch; neither
-            // denotes absence, cancellation or physical retirement.
-            jobs.rejectDiscovery(id, stat, owner);
+        boolean rejected = observed == null || !job.submission().matchesExpectedSource(observed);
+        // A blocked or in-flight Worker HEAD is not authorization to enroll its outcome.
+        if (rejected) {
+            jobs.rejectDiscovery(id, stat, owner, reauthorize);
             ownership.release(owner);
-            return;
+        } else {
+            jobs.discover(id, observed, owner, reauthorize);
         }
-        jobs.discover(id, observed, owner);
+    }
+
+    private static void requireDiscoveryActor(UserIdentity issued, UserIdentity current) {
+        if (current == null || !issued.principal().equals(current.principal()) || !current.groups().isEmpty()) {
+            throw new AccessDeniedException("Stage discovery lost its original durable principal");
+        }
     }
 
     private void advanceChild(StageImportJobStore.Job job, StageImportStore.State state, UserIdentity identity,
