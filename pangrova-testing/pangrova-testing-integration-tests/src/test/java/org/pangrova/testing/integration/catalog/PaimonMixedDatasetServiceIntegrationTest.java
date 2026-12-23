@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
@@ -694,6 +695,22 @@ class PaimonMixedDatasetServiceIntegrationTest {
                     assertThat(store.externalMedia(failed)).isEmpty();
 
                     input.put("mediaRootSha256", sourceRoot.sha256());
+                    var approvalTime = Instant.now();
+                    var annotationId = java.util.UUID.randomUUID();
+                    var targetMedia = new DatasetExternalMediaAnnotation.Target(
+                            source.readManifestSha256().orElseThrow(), sourceRoot.sha256(), original.memberId(),
+                            original.offset(), original.length(), "8".repeat(64));
+                    var submission = new DatasetExternalMediaAnnotation.Command(java.util.UUID.randomUUID(),
+                            annotationId, null, DatasetExternalMediaAnnotation.Action.SUBMIT, targetMedia,
+                            "9".repeat(64));
+                    store.appendExternalMediaAnnotation(sourceKey, submission, "stage-fixture-annotator", approvalTime);
+                    var approval = new DatasetExternalMediaAnnotation.Command(java.util.UUID.randomUUID(),
+                            annotationId, submission.eventId(), DatasetExternalMediaAnnotation.Action.APPROVE,
+                            targetMedia, submission.annotationSha256());
+                    store.appendExternalMediaAnnotation(sourceKey, approval, "stage-fixture-reviewer", approvalTime);
+                    recipe.putArray("annotationApprovals").addObject().put("annotationId", annotationId.toString())
+                            .put("eventId", approval.eventId().toString())
+                            .put("annotationSha256", approval.annotationSha256());
                     service.create(new CreateTrainingDatasetStatement(targetName, 2, false, target.toString()), caller);
                     var result = service.publish(new PublishTrainingDatasetStatement(targetName, 2), caller);
                     var resultKey = result.definition().key();
@@ -716,6 +733,20 @@ class PaimonMixedDatasetServiceIntegrationTest {
                             caller)).hasMessageContaining("READ_STORAGE_PROFILE");
                     assertThat(store.externalMedia(TrainingDatasetStatementService.key(targetName, 3, caller))).isEmpty();
                     assertThat(store.externalMedia(sourceKey)).contains(sourceRoot);
+                    assertThatThrownBy(() -> service.publish(new PublishTrainingDatasetStatement(targetName, 2),
+                            caller)).hasMessageContaining("READ_STORAGE_PROFILE");
+                    grants.addGrant(PrivilegeGrant.of("mixed-dataset-service", Privilege.READ_STORAGE_PROFILE,
+                            "STORAGE_PROFILE", DatasetStageDerivationFixture.PROFILE, null, null, null));
+                    assertThat(service.publish(new PublishTrainingDatasetStatement(targetName, 2), caller))
+                            .isEqualTo(result);
+                    var withdrawal = new DatasetExternalMediaAnnotation.Command(java.util.UUID.randomUUID(),
+                            annotationId, approval.eventId(), DatasetExternalMediaAnnotation.Action.WITHDRAW,
+                            targetMedia, approval.annotationSha256());
+                    store.appendExternalMediaAnnotation(sourceKey, withdrawal, "stage-fixture-reviewer", Instant.now());
+                    assertThatThrownBy(() -> service.publish(new PublishTrainingDatasetStatement(targetName, 2),
+                            caller)).hasMessageContaining("original retained media lineage and approvals");
+                    assertThat(service.publish(new PublishTrainingDatasetStatement(sourceName, 1), caller))
+                            .isEqualTo(source);
                     assertThat(store.externalMedia(resultKey)).contains(targetRoot);
                 });
     }

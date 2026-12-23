@@ -149,6 +149,10 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         lifecycle.appendExternalMediaAnnotation(sourceKey, nextApproval, "independent-reviewer", NOW);
         assertThat(mediaApprovalAvailable(lifecycle, allowed)).isTrue();
         assertThat(mediaApprovalAvailable(lifecycle, downstream)).isTrue();
+        // Exact acknowledgement retries are valid while the original and ancestor receipts remain usable.
+        assertThat(publishMedia(store(db), allowed, member)).isEqualTo(derived);
+        assertThat(publishMedia(store(db), downstream, member).definitionSha256())
+                .isEqualTo(downstream.logical().definitionSha256());
 
         var wrong = new Command(UUID.randomUUID(), stream, nextApproval.eventId(), Action.WITHDRAW, target,
                 next.annotationSha256(), approve.eventId());
@@ -166,6 +170,13 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         assertThat(mediaApprovalAvailable(lifecycle, source)).isTrue();
         assertThat(mediaApprovalAvailable(lifecycle, allowed)).isFalse();
         assertThat(mediaApprovalAvailable(lifecycle, downstream)).isFalse();
+        var afterWithdrawal = store(db);
+        assertThatThrownBy(() -> publishMedia(afterWithdrawal, allowed, member))
+                .hasMessageContaining("cannot satisfy its retained media lineage");
+        assertThatThrownBy(() -> publishMedia(afterWithdrawal, downstream, member))
+                .hasMessageContaining("cannot satisfy its retained media lineage");
+        assertThat(afterWithdrawal.externalMedia(allowed.cohort().definition().key())).contains(derived);
+        assertThat(publishMedia(afterWithdrawal, source, member)).isEqualTo(root);
 
         var correctedRecipe = approvedRecipe.deepCopy();
         correctedRecipe.set("supersedes", mediaInput(allowed, derived.sha256()));
@@ -176,6 +187,8 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                 Optional.empty(), Optional.of(correctedRecipe));
         publishMedia(lifecycle, corrected, member);
         assertThat(mediaApprovalAvailable(lifecycle, corrected)).isTrue();
+        assertThat(publishMedia(store(db), corrected, member).definitionSha256())
+                .isEqualTo(corrected.logical().definitionSha256());
         var withdrawNew = new Command(UUID.randomUUID(), stream, nextApproval.eventId(), Action.WITHDRAW, target,
                 nextApproval.annotationSha256());
         lifecycle.appendExternalMediaAnnotation(sourceKey, withdrawNew, "independent-reviewer", NOW);

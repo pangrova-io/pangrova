@@ -664,17 +664,23 @@ public final class TrainingDatasetStatementService {
             // A logical publication has no physical export to refresh.
             validateRetainedSource(version);
             if (hasExternalMedia(candidate)) {
-                requireExternalMediaRole();
+                var mediaRole = requireExternalMediaRole();
                 var root = lifecycle.externalMedia(key).orElseThrow();
                 if (!root.definitionSha256().equals(candidate.definitionSha256())
                         || !root.retainThrough().equals(version.definition().retentionUntil())) {
                     throw invalid("Original Dataset external-media proof no longer matches its publication");
                 }
                 var definition = validator.validatePublic(candidate.definitionJson(), false);
+                requireDerivedPublicationAvailable(key, version.readManifestSha256().orElseThrow(), definition);
+                TrainingDatasetDefinitionValidator.externalMediaDerivation(definition).ifPresent(input ->
+                        requireDerivedMediaInput(key, session, definition.retentionUntil(), input));
                 var observed = DatasetExternalMediaQualityPolicy.requirePublication(definition, root);
                 if (!lifecycle.externalMediaQuality(key).equals(observed)) {
                     throw invalid("Original Dataset external-media quality decision no longer matches its publication");
                 }
+                var originals = TrainingDatasetDefinitionValidator.externalMedia(definition).orElseThrow().members();
+                mediaRole.requireCurrentStages(session.userIdentity(), key.id().tenantId(), originals);
+                checkOwner.run();
             }
             return version;
         }
@@ -779,6 +785,14 @@ public final class TrainingDatasetStatementService {
         });
     }
 
+    private void requireDerivedPublicationAvailable(Key key, String manifest,
+            TrainingDatasetDefinitionValidator.Definition definition) {
+        if (TrainingDatasetDefinitionValidator.externalMediaDerivation(definition).isPresent()
+                && !lifecycle.externalMediaApprovalChainAvailable(key, manifest, clock.instant())) {
+            throw invalid("Derived Dataset publication requires its original retained media lineage and approvals");
+        }
+    }
+
     /** Authenticates only the original Dataset source owner and independently scoped logical media declaration. */
     private ExternalMediaAuthority externalMediaAuthority(Key key, QuerySession caller, String manifestSha256) {
         return retainedExternalMediaAuthority(key, caller, manifestSha256, true);
@@ -798,9 +812,8 @@ public final class TrainingDatasetStatementService {
         }
         var hold = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
         read.validateOwner().accept(hold);
-        if (deliveringData && TrainingDatasetDefinitionValidator.externalMediaDerivation(definition).isPresent()
-                && !lifecycle.externalMediaApprovalChainAvailable(key, manifestSha256, clock.instant())) {
-            throw invalid("Derived Dataset media requires its original retained annotation approvals");
+        if (deliveringData) {
+            requireDerivedPublicationAvailable(key, manifestSha256, definition);
         }
         return new ExternalMediaAuthority(read.logical().definitionSha256(), through, declaration);
     }

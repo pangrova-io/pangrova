@@ -1070,6 +1070,7 @@ public final class JdbcTrainingDatasetLifecycleStore
                                 .equals(publication.sourceReadIdentity())) {
                     throw new IllegalStateException("Published snapshot Dataset identity changed");
                 }
+                requireOriginalMediaApprovalChain(connection, key, publication, derivation, now);
                 return version;
             }
             if (version.state() != TrainingDatasetState.PUBLISHING) {
@@ -1087,13 +1088,19 @@ public final class JdbcTrainingDatasetLifecycleStore
                 bindKey(statement, key, 5);
                 one(statement, "publish retained snapshot Dataset");
             }
-            if (derivation.isPresent()
-                    && !externalMediaApprovalChainAvailable(connection, key, publication.manifestSha256(), now)) {
-                throw new IllegalStateException(
-                        "Derived Dataset publication cannot satisfy its retained media lineage and approval contract");
-            }
+            requireOriginalMediaApprovalChain(connection, key, publication, derivation, now);
             return require(connection, key, false);
         });
+    }
+
+    private static void requireOriginalMediaApprovalChain(Connection connection, Key key,
+            SnapshotPublication publication, Optional<JdbcDatasetExternalMediaRoots.DerivationReceipt> derivation,
+            Instant now) throws SQLException {
+        if (derivation.isPresent()
+                && !externalMediaApprovalChainAvailable(connection, key, publication.manifestSha256(), now)) {
+            throw new IllegalStateException(
+                    "Derived Dataset publication cannot satisfy its retained media lineage and approval contract");
+        }
     }
 
     @Override
