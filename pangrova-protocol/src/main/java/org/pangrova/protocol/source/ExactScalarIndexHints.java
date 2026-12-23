@@ -21,7 +21,8 @@ final class ExactScalarIndexHints {
     private static final int MIN_ENVELOPE_BYTES = 20;
     private static final long MAX_ARTIFACT_BYTES = 50L * 1024 * 1024;
     private static final int UUID_LENGTH = 36;
-    private static final Set<String> TYPES = Set.of("BLOOM_FILTER", "BTREE", "NGRAM_BLOOM_FILTER", "BITMAP", "HASH", "R_TREE");
+    private static final Set<String> TYPES = Set.of(
+            "BLOOM_FILTER", "BTREE", "NGRAM_BLOOM_FILTER", "BITMAP", "HASH", "R_TREE");
 
     private ExactScalarIndexHints() {}
 
