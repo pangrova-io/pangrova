@@ -405,6 +405,25 @@ public class IcebergJdbcPublicationIntegrationTest {
                     first.plan().tenant(), first.plan().controlTableId(), first.plan().tableUuid(), one.publishedVersion());
             connection.commit();
         }
+        // A later table snapshot alone leaves this historical object key untouched. Put different valid Parquet
+        // bytes at the same key, under a new provider version, so an accidental latest-object read cannot pass.
+        var other = draft(root, spool, 77L);
+        var location = java.net.URI.create(a.file().location());
+        var key = location.getRawPath().substring(1);
+        var prefix = java.net.URI.create(root).getRawPath().substring(1) + "/";
+        assertThat(key).startsWith(prefix);
+        String laterVersion;
+        try (var provider = stores.get(); var changed = Files.newInputStream(other.path())) {
+            var stat = provider.accessor(first.location().profile()).put(first.location(),
+                    key.substring(prefix.length()), changed, Files.size(other.path()), "application/octet-stream");
+            laterVersion = stat.immutableVersionId();
+        }
+        assertThat(laterVersion).isNotBlank().isNotEqualTo(original.get(a.file().location()).version());
+        assertThat(fixture.wire().currentObjects()).anySatisfy(row -> {
+            assertThat(row.path()).isEqualTo("/" + location.getHost() + "/" + key);
+            assertThat(row.version()).isEqualTo(laterVersion);
+        });
+
         var before = fixture.wire().requests().size();
         var expected = IcebergRetainedFileScan.plan(retained, first.declaration(), stores);
         var observed = IcebergServingReadFixture.acceptedRetainedSplits(db, first, retained.snapshot());
@@ -425,7 +444,7 @@ public class IcebergJdbcPublicationIntegrationTest {
         var reads = fixture.wire().requests().subList(before, fixture.wire().requests().size());
         assertThat(reads).isNotEmpty().allSatisfy(request -> {
             assertThat(request.method()).isIn("GET", "HEAD");
-            assertThat(request.query()).startsWith("versionId=v");
+            assertThat(request.query()).startsWith("versionId=v").isNotEqualTo("versionId=" + laterVersion);
         });
     }
 
