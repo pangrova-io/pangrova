@@ -7,6 +7,7 @@ import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetMediaPagedProof;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
+import org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
@@ -573,8 +574,161 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void originalPagedQualityAssignmentsAreAtomicAndCannotQualifyPublicationAlone() throws Exception {
+        verifyPagedQualityIntake(SharedPostgresContainer.migratedDataSource("media_quality_paged_intake"));
+    }
+
+    static void verifyPagedQualityIntake(DataSource db) throws Exception {
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "qualitypages"), 1);
+        var media = pages(17, false);
+        var quality = qualityPages(media);
+        var logical = enroll(store, key, media.header(), quality.header());
+        var now = logical.createdAt();
+        var original = media.pages().get(0);
+        assertThatThrownBy(() -> store.appendMediaDeclarationPage(key, logical.definitionSha256(), "owner", original, now))
+                .hasMessageContaining("Quality declaration requires");
+        try (var c = db.getConnection()) {
+            c.setAutoCommit(false);
+            assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.appendPagedDeclaration(
+                    c, key, media.header(), original, null)).hasMessageContaining("matching unsealed media declaration");
+            c.rollback();
+        }
+        var other = quality.pages().get(1);
+        var foreign = new DatasetMediaPageDeclaration.Page(0, original.declaration(), original.siblings(), other);
+        assertThatThrownBy(() -> store.appendMediaDeclarationPage(key, logical.definitionSha256(), "owner", foreign, now))
+                .hasMessageContaining("exact original media page");
+        var assignments = new ArrayList<>(quality.pages().get(0).assignments());
+        var first = assignments.get(0);
+        assignments.set(0, new DatasetPagedMediaQualityDeclaration.Assignment(first.memberId(), "substituted", first.split()));
+        var changed = new DatasetMediaPageDeclaration.Page(0, original.declaration(), original.siblings(),
+                new DatasetPagedMediaQualityDeclaration.Page(assignments, quality.pages().get(0).siblings()));
+        assertThatThrownBy(() -> store.appendMediaDeclarationPage(key, logical.definitionSha256(), "owner", changed, now))
+                .hasMessageContaining("original policy root");
+        // Bypass the Java admission to prove the authoritative PostgreSQL guard independently.
+        assertRawQualityPageRejected(db, key, media.header(), foreign, "exact original media page");
+        assertRawQualityPageRejected(db, key, media.header(), changed, "original policy root");
+        for (var page : media.pages()) {
+            var qualified = new DatasetMediaPageDeclaration.Page(page.ordinal(), page.declaration(), page.siblings(),
+                    quality.pages().get(page.ordinal()));
+            store.appendMediaDeclarationPage(key, logical.definitionSha256(), "owner", qualified, now);
+            JdbcDatasetReadBatchLookupTest.store(db).appendMediaDeclarationPage(
+                    key, logical.definitionSha256(), "owner", qualified, now);
+        }
+        assertThat(store.mediaDeclarationProgress(key, "owner", now).declaredPages()).isEqualTo(3);
+        assertThat(store.mediaDeclarationProgress(key, "owner", now).verifiedPages()).isZero();
+        assertThat(store.externalMedia(key)).isEmpty();
+        try (var c = db.getConnection(); var q = c.createStatement()) {
+            try (var rows = q.executeQuery("""
+                    SELECT ordinal,quality_wire,quality_leaf_sha256 FROM training_dataset_external_media_pages
+                    WHERE dataset_name='qualitypages' ORDER BY ordinal
+                    """)) {
+                for (int ordinal = 0; ordinal < 3; ordinal++) {
+                    var declared = quality.pages().get(ordinal);
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getInt(1)).isEqualTo(ordinal);
+                    assertThat(rows.getString(2)).isEqualTo(declared.canonicalWire());
+                    assertThat(rows.getString(3)).isEqualTo(DatasetPagedMediaQualityDeclaration.leafSha256(
+                            ordinal, declared.assignments().size(), declared.canonicalWire()));
+                }
+                assertThat(rows.next()).isFalse();
+            }
+            assertThatThrownBy(() -> q.executeUpdate("""
+                    UPDATE training_dataset_external_media_pages SET quality_leaf_sha256=repeat('0',64)
+                    WHERE dataset_name='qualitypages' AND ordinal=0
+                    """)).hasMessageContaining("immutable");
+            assertThatThrownBy(() -> q.executeUpdate("""
+                    UPDATE training_dataset_lifecycle SET state='PUBLISHING' WHERE dataset_name='qualitypages'
+                    """)).hasMessageContaining("complete independent verified publication");
+        }
+        assertThat(store.retire(key, now).state()).isEqualTo(TrainingDatasetState.RETIRED);
+        assertThat(store.reclaimRetiredPhysicalManifests(1)).isOne();
+        assertThat(store.reclaimRetiredPhysicalManifests(2)).isEqualTo(2);
+        assertThat(store.reclaimRetiredPhysicalManifests(1)).isZero();
+    }
+
+    private static void assertRawQualityPageRejected(DataSource db, Key key,
+            DatasetMediaPageDeclaration.Header media, DatasetMediaPageDeclaration.Page page, String error)
+            throws Exception {
+        try (var c = db.getConnection()) {
+            c.setAutoCommit(false);
+            var mediaSiblings = c.createArrayOf("text", page.siblings().toArray(String[]::new));
+            var qualitySiblings = c.createArrayOf("text", page.quality().siblings().toArray(String[]::new));
+            try (var insert = c.prepareStatement("""
+                    INSERT INTO training_dataset_external_media_pages
+                    (tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,
+                    declaration,declaration_sha256,declaration_wire,declaration_leaf_sha256,declared_siblings,
+                    quality_wire,quality_leaf_sha256,quality_siblings)
+                    SELECT ?,?,?,?,?,?,payload,encode(sha256(convert_to(payload::text,'UTF8')),'hex'),
+                        ?,?,?,?,?,? FROM (VALUES (CAST(? AS jsonb))) AS page(payload)
+                    """)) {
+                int i = JdbcTrainingDatasetLifecycleStore.bindKey(insert, key, 1);
+                insert.setInt(i++, page.ordinal());
+                insert.setString(i++, page.canonicalWire());
+                insert.setString(i++, page.require(media));
+                insert.setArray(i++, mediaSiblings);
+                String wire = page.quality().canonicalWire();
+                insert.setString(i++, wire);
+                insert.setString(i++, DatasetPagedMediaQualityDeclaration.leafSha256(
+                        page.ordinal(), page.quality().assignments().size(), wire));
+                insert.setArray(i++, qualitySiblings);
+                insert.setString(i, page.canonicalWire());
+                assertThatThrownBy(insert::executeUpdate).hasMessageContaining(error);
+            } finally {
+                c.rollback();
+                mediaSiblings.free();
+                qualitySiblings.free();
+            }
+        }
+    }
+
+    private record CommittedQuality(DatasetPagedMediaQualityDeclaration.Header header,
+            List<DatasetPagedMediaQualityDeclaration.Page> pages) {}
+
+    private static CommittedQuality qualityPages(CommittedPages media) {
+        var assignments = media.pages().stream().map(page -> page.declaration().members().stream()
+                .map(member -> new DatasetPagedMediaQualityDeclaration.Assignment(member.memberId(),
+                        "cohort-" + member.memberId(), "TRAIN")).toList()).toList();
+        int depth = media.header().depth();
+        int width = 1 << depth;
+        var nodes = new ArrayList<List<String>>();
+        var leaves = new ArrayList<String>();
+        for (int i = 0; i < width; i++) {
+            if (i < assignments.size()) {
+                var page = new DatasetPagedMediaQualityDeclaration.Page(assignments.get(i), List.of());
+                leaves.add(DatasetPagedMediaQualityDeclaration.leafSha256(i, page.assignments().size(), page.canonicalWire()));
+            } else {
+                leaves.add(DatasetPagedMediaQualityDeclaration.emptySha256(0));
+            }
+        }
+        nodes.add(leaves);
+        for (int level = 0; level < depth; level++) {
+            var child = nodes.get(level);
+            var parent = new ArrayList<String>();
+            for (int i = 0; i < child.size(); i += 2) {
+                parent.add(DatasetPagedMediaQualityDeclaration.combine(child.get(i), child.get(i + 1)));
+            }
+            nodes.add(parent);
+        }
+        var pages = new ArrayList<DatasetPagedMediaQualityDeclaration.Page>();
+        for (int i = 0; i < assignments.size(); i++) {
+            var siblings = new ArrayList<String>();
+            for (int level = 0; level < depth; level++) siblings.add(nodes.get(level).get((i >>> level) ^ 1));
+            pages.add(new DatasetPagedMediaQualityDeclaration.Page(assignments.get(i), siblings));
+        }
+        return new CommittedQuality(new DatasetPagedMediaQualityDeclaration.Header(
+                DatasetPagedMediaQualityDeclaration.FORMAT, "quality-v2", List.of("TRAINING"), Map.of("TRAIN", 1),
+                media.header().memberCount(), nodes.get(depth).get(0)), pages);
+    }
+
     private static TrainingDatasetVersion enroll(JdbcTrainingDatasetLifecycleStore store, Key key,
             DatasetMediaPageDeclaration.Header header) {
+        return enroll(store, key, header, null);
+    }
+
+    private static TrainingDatasetVersion enroll(JdbcTrainingDatasetLifecycleStore store, Key key,
+            DatasetMediaPageDeclaration.Header header, DatasetPagedMediaQualityDeclaration.Header quality) {
         var source = JdbcTrainingDatasetLifecycleStoreTest.definition(key);
         var original = JdbcTrainingDatasetLifecycleStoreTest.catalogVersion(key.id(), key.version());
         var document = (com.fasterxml.jackson.databind.node.ObjectNode) CanonicalJsonMapper.readValueUnchecked(
@@ -582,6 +736,10 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         document.put("read_strategy", "SNAPSHOT");
         document.set("external_media", CanonicalJsonMapper.readValueUnchecked(
                 CanonicalJsonMapper.writeValueAsStringUnchecked(header), com.fasterxml.jackson.databind.JsonNode.class));
+        if (quality != null) {
+            document.set("external_media_quality", CanonicalJsonMapper.readValueUnchecked(
+                    CanonicalJsonMapper.writeValueAsStringUnchecked(quality), com.fasterxml.jackson.databind.JsonNode.class));
+        }
         String json = CanonicalJsonMapper.writeValueAsStringUnchecked(document);
         var logical = new TrainingDatasetVersion(original.id(), original.version(), original.ownerPrincipal(),
                 original.sourceSnapshots(), original.featureVersions(), original.labelColumn(),

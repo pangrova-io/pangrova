@@ -1255,3 +1255,24 @@ verified pages remain monotonic. An unchanged generation and unchanged progress 
 not authorize blind retries. A globally unrelated authority mutation may conservatively
 require metadata rechecks; it does not authorize retransferring or altering proof bytes.
 Production-scale mutation rate and recheck cost require separate measurement.
+
+
+### Bounded frozen quality assignment declarations
+
+A paged media definition may admit an independently committed
+`dataset-media-quality-declarations-v2` header with equal member count, explicit
+revision, allowed uses, split minima and a separate ordered assignment Merkle
+root. The original media declaration PUT atomically stores the corresponding
+quality assignment page on the same original Dataset page; every member identity
+and ordinal must match. The commitment has separate hash domains from media,
+and an exact replay cannot change any group, split or sibling. The SDK prepares
+both commitments using the same bounded disk-backed builder. These records
+contain metadata only and do not declare any passing quality decision.
+
+**Intake-only stage:** global slice digest/duplicate/overlap checks, independent
+validator/cohort evidence and the complete current publication receipt are not
+provided by assignment declarations. This version explicitly denies transition
+to PUBLISHING/PUBLISHED for a paged quality policy; old inline quality and ordinary
+paged media paths are unchanged. A later qualified global verifier must replace
+that gate with actual complete original-owner evidence, never with a claimed
+pass supplied by a caller.

@@ -16,6 +16,7 @@ import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
+import org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetDefinitionJson;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
@@ -269,7 +270,13 @@ public final class JdbcTrainingDatasetLifecycleStore
             var definition = CanonicalJsonMapper.readValueUnchecked(logical.definitionJson(),
                     com.fasterxml.jackson.databind.JsonNode.class);
             var header = DatasetMediaPageDeclaration.readHeader(definition.get("external_media"));
-            JdbcDatasetExternalMediaRoots.appendPagedDeclaration(connection, key, header, page);
+            var qualityNode = definition.get("external_media_quality");
+            var quality = qualityNode == null ? null
+                    : DatasetPagedMediaQualityDeclaration.readHeader(qualityNode, header);
+            if ((page.quality() == null) != (quality == null)) {
+                throw new IllegalStateException("Quality declaration requires its original exact media page");
+            }
+            JdbcDatasetExternalMediaRoots.appendPagedDeclaration(connection, key, header, page, quality);
             return null;
         });
     }

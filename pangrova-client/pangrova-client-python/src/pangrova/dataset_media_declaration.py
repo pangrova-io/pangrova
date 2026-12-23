@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from .client import Client
 
 FORMAT = "dataset-media-declarations-v2"
+QUALITY_FORMAT = "dataset-media-quality-declarations-v2"
 MAX_MEMBERS = 100_000_000
 _PAGE_MEMBERS = 8
 
@@ -165,10 +166,91 @@ def empty_sha256(level: int) -> str:
     return digest
 
 
+def canonical_quality_declaration(value: dict) -> bytes:
+    """Canonical bounded assignments for the exact original media page."""
+    if (type(value) is not dict or set(value) != {"assignments"} or type(value["assignments"]) is not list
+            or not 1 <= len(value["assignments"]) <= _PAGE_MEMBERS):
+        raise ValueError("Invalid bounded original quality assignment page")
+    assignments = value["assignments"]
+    if any(type(item) is not dict or set(item) != {"memberId", "groupId", "split"}
+           or not _bounded_text(item["memberId"], 128) or not _bounded_text(item["groupId"], 128)
+           or item["split"] not in ("TRAIN", "VALIDATION", "TEST") for item in assignments):
+        raise ValueError("Invalid frozen original media quality assignment")
+    ordered = sorted(assignments, key=lambda item: item["memberId"].encode("utf-8"))
+    if len({item["memberId"] for item in ordered}) != len(ordered):
+        raise ValueError("Duplicate original media quality assignment")
+    return _canonical_java_json({"assignments": ordered})
+
+
+def quality_leaf_sha256(ordinal: int, declaration: dict) -> str:
+    if type(ordinal) is not int or not 0 <= ordinal < MAX_MEMBERS // _PAGE_MEMBERS:
+        raise ValueError("Invalid quality assignment page ordinal")
+    wire = canonical_quality_declaration(declaration)
+    return hashlib.sha256(b"\x07" + struct.pack(">II", ordinal, len(declaration["assignments"]))
+                          + hashlib.sha256(wire).digest()).hexdigest()
+
+
+def quality_combine(left: str, right: str) -> str:
+    if not _digest(left) or not _digest(right):
+        raise ValueError("Invalid original quality commitment branch")
+    return hashlib.sha256(b"\x08" + bytes.fromhex(left) + bytes.fromhex(right)).hexdigest()
+
+
+def quality_empty_sha256(level: int) -> str:
+    if type(level) is not int or not 0 <= level <= 24:
+        raise ValueError("Invalid original quality tree depth")
+    digest = hashlib.sha256(b"\x09").hexdigest()
+    for _ in range(level):
+        digest = quality_combine(digest, digest)
+    return digest
+
+
+def _validate_quality_header(header: dict) -> None:
+    if (type(header) is not dict or set(header) != {"format", "revision", "allowedUses", "minimumCounts",
+                                                    "memberCount", "rootSha256"}
+            or header["format"] != QUALITY_FORMAT or not _bounded_text(header["revision"], 128)
+            or type(header["memberCount"]) is not int or not 1 <= header["memberCount"] <= MAX_MEMBERS
+            or not _digest(header["rootSha256"]) or type(header["allowedUses"]) is not list
+            or not 1 <= len(header["allowedUses"]) <= 2
+            or any(use not in ("TRAINING", "EVALUATION") for use in header["allowedUses"])
+            or len(set(header["allowedUses"])) != len(header["allowedUses"])
+            or type(header["minimumCounts"]) is not dict or not header["minimumCounts"]
+            or any(split not in ("TRAIN", "VALIDATION", "TEST") or type(count) is not int
+                   or not 1 <= count <= header["memberCount"]
+                   for split, count in header["minimumCounts"].items())
+            or sum(header["minimumCounts"].values()) > header["memberCount"]):
+        raise ValueError("Invalid immutable paged quality policy")
+
+
+def _quality_request(header, ordinal, declaration, siblings, media_header, media_declaration):
+    _validate_quality_header(header)
+    if header["memberCount"] != media_header["memberCount"]:
+        raise ValueError("Paged quality cardinality differs from its original media root")
+    wire = canonical_quality_declaration(declaration)
+    assignments = json.loads(wire)["assignments"]
+    media = json.loads(canonical_declaration(media_declaration))["members"]
+    if [item["memberId"] for item in assignments] != [item["memberId"] for item in media]:
+        raise ValueError("Paged quality must cover its exact original media page")
+    pages = (header["memberCount"] + _PAGE_MEMBERS - 1) // _PAGE_MEMBERS
+    depth = (pages - 1).bit_length()
+    if not isinstance(siblings, tuple) or len(siblings) != depth:
+        raise ValueError("Invalid original quality membership path")
+    current = quality_leaf_sha256(ordinal, declaration)
+    for level, sibling in enumerate(siblings):
+        position = ordinal >> level
+        if ((position ^ 1) << level) >= pages and sibling != quality_empty_sha256(level):
+            raise ValueError("Noncanonical original quality padding")
+        current = quality_combine(sibling, current) if position & 1 else quality_combine(current, sibling)
+    if current != header["rootSha256"]:
+        raise ValueError("Paged quality declaration differs from its original root")
+    return {"assignments": assignments, "siblings": list(siblings)}
+
+
 def append_media_declaration(client: Client, catalog: str, schema: str, name: str, version: int,
                              header: dict, ordinal: int, declaration: dict, siblings: tuple[str, ...],
-                             *, timeout: float | None = None) -> dict:
-    """Append one page, never upload media bytes or mutate an already verified root."""
+                             *, quality_header: dict | None = None, quality_page: dict | None = None,
+                             quality_siblings: tuple[str, ...] | None = None, timeout: float | None = None) -> dict:
+    """Append one media page and its optional exact frozen quality assignments atomically."""
     if (type(header) is not dict or set(header) != {"format", "memberCount", "rootSha256"}
             or header["format"] != FORMAT or type(header["memberCount"]) is not int
             or not 1 <= header["memberCount"] <= MAX_MEMBERS or not _digest(header["rootSha256"])):
@@ -190,9 +272,12 @@ def append_media_declaration(client: Client, catalog: str, schema: str, name: st
         raise ValueError("Declaration differs from its original root")
     deadline = _dataset_deadline(timeout)
     path = _version_path(catalog, schema, name, version) + f"/external-media/declaration/{ordinal}"
-    _, result = client._request_json("PUT", path,
-                                     body={"declaration": json.loads(canonical_declaration(declaration)),
-                                           "siblings": list(siblings)},
+    body = {"declaration": json.loads(canonical_declaration(declaration)), "siblings": list(siblings)}
+    if any(value is not None for value in (quality_header, quality_page, quality_siblings)):
+        if any(value is None for value in (quality_header, quality_page, quality_siblings)):
+            raise ValueError("Original quality assignment declaration requires all commitment fields")
+        body["quality"] = _quality_request(quality_header, ordinal, quality_page, quality_siblings, header, declaration)
+    _, result = client._request_json("PUT", path, body=body,
                                      timeout=_remaining_timeout(deadline), response_limit=8192)
     if result != header:
         raise ProtocolError("Declaration response differs from its original immutable root")
@@ -202,9 +287,10 @@ def append_media_declaration(client: Client, catalog: str, schema: str, name: st
 class BuiltMediaDeclaration:
     """A caller-local, disk-backed preparation, never a server catalog or a retained media grant."""
 
-    def __init__(self, database: sqlite3.Connection, header: dict):
+    def __init__(self, database: sqlite3.Connection, header: dict, empty_digest=empty_sha256):
         self._database = database
         self._header = dict(header)
+        self._empty_digest = empty_digest
 
     @property
     def header(self) -> dict:
@@ -218,7 +304,7 @@ class BuiltMediaDeclaration:
             for level in range(depth):
                 sibling = (ordinal >> level) ^ 1
                 if (sibling << level) >= count:
-                    siblings.append(empty_sha256(level))
+                    siblings.append(self._empty_digest(level))
                 else:
                     row = self._database.execute("SELECT digest FROM nodes WHERE level=? AND ordinal=?",
                                                  (level, sibling)).fetchone()
@@ -229,9 +315,9 @@ class BuiltMediaDeclaration:
 
 
 @contextmanager
-def build_media_declaration(pages: Iterable[dict], *, scratch_directory: Path | None = None
-                            ) -> Iterator[BuiltMediaDeclaration]:
-    """Prepare arbitrarily many ordered pages with bounded memory and caller-owned temporary metadata."""
+def _build_declaration(pages, member_field, normalize, leaf_hash, branch_hash, empty_digest, make_header,
+                       scratch_directory) -> Iterator[BuiltMediaDeclaration]:
+    """One disk-backed ordered page preparation, with independent commitment domains."""
     with TemporaryDirectory(prefix="pangrova-media-declaration-", dir=scratch_directory) as scratch:
         with closing(sqlite3.connect(Path(scratch) / "declaration.sqlite")) as database:
             database.execute("CREATE TABLE pages(ordinal INTEGER PRIMARY KEY, wire TEXT NOT NULL)")
@@ -244,9 +330,9 @@ def build_media_declaration(pages: Iterable[dict], *, scratch_directory: Path | 
             for declaration in pages:
                 if last_width != _PAGE_MEMBERS:
                     raise ValueError("Only the terminal declaration page may be short")
-                wire = canonical_declaration(declaration)
+                wire = normalize(declaration)
                 normalized = json.loads(wire)
-                members = normalized["members"]
+                members = normalized[member_field]
                 for member in members:
                     identity = member["memberId"].encode("utf-8")
                     if previous >= identity:
@@ -256,7 +342,7 @@ def build_media_declaration(pages: Iterable[dict], *, scratch_directory: Path | 
                 count += last_width
                 if count > MAX_MEMBERS:
                     raise ValueError("Original declaration exceeds the admitted member count")
-                leaf = leaf_sha256(page_count, normalized)
+                leaf = leaf_hash(page_count, normalized)
                 database.execute("INSERT INTO pages VALUES(?,?)", (page_count, wire.decode("utf-8")))
                 database.execute("INSERT INTO nodes VALUES(0,?,?)", (page_count, leaf))
                 page_count += 1
@@ -275,16 +361,42 @@ def build_media_declaration(pages: Iterable[dict], *, scratch_directory: Path | 
                         raise ProtocolError("Local prepared declaration commitment is incomplete")
                     for index in range(0, len(block), 2):
                         ordinal, left = block[index]
-                        right = block[index + 1][1] if index + 1 < len(block) else empty_sha256(level)
+                        right = block[index + 1][1] if index + 1 < len(block) else empty_digest(level)
                         database.execute("INSERT INTO nodes VALUES(?,?,?)",
-                                         (level + 1, ordinal // 2, combine(left, right)))
+                                         (level + 1, ordinal // 2, branch_hash(left, right)))
                     database.commit()
                 width = (width + 1) // 2
                 level += 1
             root = database.execute("SELECT digest FROM nodes WHERE level=? AND ordinal=0", (level,)).fetchone()
             if root is None:
                 raise ProtocolError("Local prepared declaration has no commitment root")
-            yield BuiltMediaDeclaration(database, {"format": FORMAT, "memberCount": count, "rootSha256": root[0]})
+            yield BuiltMediaDeclaration(database, make_header(count, root[0]), empty_digest)
+
+
+
+@contextmanager
+def build_media_declaration(pages: Iterable[dict], *, scratch_directory: Path | None = None
+                            ) -> Iterator[BuiltMediaDeclaration]:
+    """Prepare arbitrarily many ordered pages with bounded memory and caller-owned temporary metadata."""
+    with _build_declaration(pages, "members", canonical_declaration, leaf_sha256, combine, empty_sha256,
+                            lambda count, root: {"format": FORMAT, "memberCount": count, "rootSha256": root},
+                            scratch_directory) as prepared:
+        yield prepared
+
+
+@contextmanager
+def build_quality_declaration(pages: Iterable[dict], *, revision: str, allowed_uses: list[str],
+                              minimum_counts: dict[str, int], scratch_directory: Path | None = None
+                              ) -> Iterator[BuiltMediaDeclaration]:
+    """Prepare the immutable original quality assignment commitment, not a passing quality decision."""
+    def make_header(count, root):
+        header = {"format": QUALITY_FORMAT, "revision": revision, "allowedUses": sorted(allowed_uses),
+                  "minimumCounts": dict(minimum_counts), "memberCount": count, "rootSha256": root}
+        _validate_quality_header(header)
+        return header
+    with _build_declaration(pages, "assignments", canonical_quality_declaration, quality_leaf_sha256,
+                            quality_combine, quality_empty_sha256, make_header, scratch_directory) as prepared:
+        yield prepared
 
 
 def publish_paged_media(client: Client, catalog: str, schema: str, name: str, version: int,

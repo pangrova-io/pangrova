@@ -23,6 +23,7 @@ import jakarta.ws.rs.core.Response;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
+import org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
@@ -676,7 +677,8 @@ public final class TrainingDatasetsResource {
     }
 
     static DatasetMediaPageDeclaration.Page parseMediaDeclaration(int ordinal, JsonNode request) {
-        if (request == null || !request.isObject() || request.size() != 2
+        if (request == null || !request.isObject()
+                || !(request.size() == 2 || (request.size() == 3 && request.has("quality")))
                 || !request.path("declaration").isObject()
                 || !request.path("declaration").path("members").isArray()
                 || request.path("declaration").path("members").size() > DatasetExternalMediaManifest.MAX_PAGE_MEMBERS
@@ -690,7 +692,9 @@ public final class TrainingDatasetsResource {
             siblings.add(item.textValue());
         });
         var declaration = DatasetExternalMediaManifest.Declaration.readExact(request.path("declaration").toString());
-        return new DatasetMediaPageDeclaration.Page(ordinal, declaration, siblings);
+        var quality = request.has("quality") ? DatasetPagedMediaQualityDeclaration.readPage(request.get("quality"))
+                : null;
+        return new DatasetMediaPageDeclaration.Page(ordinal, declaration, siblings, quality);
     }
 
     /** Discover authorized external Dataset members without storage coordinates or a bearer capability. */

@@ -9,6 +9,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetDefinitionJson;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
+import org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration;
 import org.pangrova.ai.control.feature.DatasetSourceConsistencyEvidence;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
@@ -241,12 +242,20 @@ final class TrainingDatasetDefinitionValidator {
                 throw invalid("External media requires the original singleton SNAPSHOT Dataset cohort");
             }
             if (externalMedia && DatasetMediaPageDeclaration.isPaged(root.get(EXTERNAL_MEDIA))) {
-                if (mediaQuality || mediaDerivation) {
-                    throw invalid("Paged media review and derivation require their complete independent admission");
+                if (mediaDerivation) {
+                    throw invalid("Paged media derivation requires its complete independent admission");
                 }
                 var header = DatasetMediaPageDeclaration.readHeader(root.get(EXTERNAL_MEDIA));
-                ((com.fasterxml.jackson.databind.node.ObjectNode) root).set(EXTERNAL_MEDIA,
-                        STRICT.readTree(CanonicalJsonMapper.writeValueAsString(header)));
+                var mutable = (com.fasterxml.jackson.databind.node.ObjectNode) root;
+                mutable.set(EXTERNAL_MEDIA, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(header)));
+                if (mediaQuality) {
+                    try {
+                        var quality = DatasetPagedMediaQualityDeclaration.readHeader(root.get(MEDIA_QUALITY), header);
+                        mutable.set(MEDIA_QUALITY, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(quality)));
+                    } catch (IllegalArgumentException malformed) {
+                        throw invalid(malformed.getMessage());
+                    }
+                }
             } else if (externalMedia) {
                 var declaration = readExternalMedia(root.get(EXTERNAL_MEDIA));
                 var mutable = (com.fasterxml.jackson.databind.node.ObjectNode) root;
@@ -344,11 +353,22 @@ final class TrainingDatasetDefinitionValidator {
             externalMediaQuality(Definition definition) {
         try {
             var node = STRICT.readTree(definition.canonicalJson()).get(MEDIA_QUALITY);
-            return node == null ? java.util.Optional.empty()
+            return node == null || DatasetPagedMediaQualityDeclaration.isPaged(node) ? java.util.Optional.empty()
                     : java.util.Optional.of(DatasetExternalMediaQualityPolicy.read(node, externalMedia(definition)
                             .orElseThrow(() -> invalid("Media quality lacks its original declaration"))));
         } catch (JsonProcessingException failure) {
             throw invalid("Invalid immutable external-media quality declaration");
+        }
+    }
+
+    static java.util.Optional<DatasetPagedMediaQualityDeclaration.Header> pagedMediaQuality(Definition definition) {
+        try {
+            var node = STRICT.readTree(definition.canonicalJson()).get(MEDIA_QUALITY);
+            return !DatasetPagedMediaQualityDeclaration.isPaged(node) ? java.util.Optional.empty()
+                    : java.util.Optional.of(DatasetPagedMediaQualityDeclaration.readHeader(node,
+                            pagedExternalMedia(definition).orElseThrow()));
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid immutable paged quality declaration");
         }
     }
 

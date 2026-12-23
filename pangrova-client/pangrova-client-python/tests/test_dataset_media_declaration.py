@@ -3,7 +3,10 @@ import unittest
 from unittest.mock import Mock
 
 from pangrova.errors import ProtocolError
-from pangrova.dataset_media_declaration import FORMAT, append_media_declaration, build_media_declaration, canonical_declaration, leaf_sha256, publish_paged_media
+from pangrova.dataset_media_declaration import (
+    FORMAT, QUALITY_FORMAT, append_media_declaration, build_media_declaration, build_quality_declaration,
+    canonical_declaration, leaf_sha256, publish_paged_media, quality_leaf_sha256,
+)
 
 
 class DatasetMediaDeclarationTest(unittest.TestCase):
@@ -35,6 +38,7 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
             append_media_declaration(client, "lake", "ml", "large", 1,
                                      dict(header, rootSha256="0" * 64), 0, declaration, ())
         self.assertEqual(client._request_json.call_count, 1)
+
 
 
     def test_java_instant_utc_precision_is_preserved_and_calendar_stays_strict(self):
@@ -117,6 +121,46 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             publish_paged_media(client, "lake", "ml", "large", 1, header)
         self.assertEqual(client.execute_update.call_count, 1)
+
+    def test_original_quality_commitment_is_atomic_aligned_and_not_a_media_proof(self):
+        self.assertEqual(quality_leaf_sha256(0, {"assignments": [
+            {"memberId": "clip-a", "groupId": "scene", "split": "TRAIN"}]}),
+            "20035685310d198521835a5ec72c02aaa5d79838e3fc7587e22d6d78d43cd262")
+        def member(index):
+            return {"memberId": f"sample-{index:06d}", "stageId": "58970be2-1392-412c-86a1-3d6d3d961a24",
+                    "stageRevision": "2031-01-01T00:00:00Z", "profileName": "media",
+                    "profileIncarnation": "9b4efa82-b028-4acc-872a-2f7a4ad35e8c", "profileRevision": 7,
+                    "path": "media.bin", "object": {"provider": "S3", "scopeSha256": "b" * 64,
+                    "objectKey": "stage/media.bin", "versionId": "old", "sizeBytes": 100},
+                    "objectSha256": "a" * 64, "offset": 11, "length": 31}
+        media_pages = [{"members": [member(index) for index in range(start, min(start + 8, 17))]}
+                       for start in range(0, 17, 8)]
+        quality_pages = [{"assignments": [{"memberId": item["memberId"], "groupId": item["memberId"],
+                                           "split": "TRAIN"} for item in page["members"]]}
+                         for page in media_pages]
+        with build_media_declaration(media_pages) as media, build_quality_declaration(
+                quality_pages, revision="original", allowed_uses=["TRAINING"], minimum_counts={"TRAIN": 1}
+        ) as quality:
+            self.assertEqual(quality.header["format"], QUALITY_FORMAT)
+            self.assertEqual(quality.header["memberCount"], media.header["memberCount"])
+            client = Mock()
+            client._request_json.return_value = (200, media.header)
+            quality_rows = list(quality.pages())
+            for ordinal, page, siblings in media.pages():
+                qordinal, qpage, qsiblings = quality_rows[ordinal]
+                self.assertEqual(ordinal, qordinal)
+                append_media_declaration(client, "lake", "ml", "qualitypages", 1, media.header, ordinal,
+                                         page, siblings, quality_header=quality.header, quality_page=qpage,
+                                         quality_siblings=qsiblings)
+                self.assertEqual(client._request_json.call_args.kwargs["body"]["quality"]["assignments"],
+                                 qpage["assignments"])
+            ordinal, page, siblings = next(media.pages())
+            _, foreign, wrong_siblings = quality_rows[1]
+            with self.assertRaisesRegex(ValueError, "exact original media page"):
+                append_media_declaration(client, "lake", "ml", "qualitypages", 1, media.header, ordinal,
+                                         page, siblings, quality_header=quality.header, quality_page=foreign,
+                                         quality_siblings=wrong_siblings)
+            self.assertEqual(client._request_json.call_count, 3)
 
     def test_disk_backed_builder_produces_33_independently_admissible_ordered_pages(self):
         def member(index):

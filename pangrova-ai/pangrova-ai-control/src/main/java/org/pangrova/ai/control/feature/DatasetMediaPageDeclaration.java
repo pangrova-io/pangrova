@@ -81,7 +81,13 @@ public final class DatasetMediaPageDeclaration {
     }
 
     /** The submitted immutable page, normalized exactly as its historical inline declaration. */
-    public record Page(int ordinal, DatasetExternalMediaManifest.Declaration declaration, List<String> siblings) {
+    public record Page(int ordinal, DatasetExternalMediaManifest.Declaration declaration, List<String> siblings,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            DatasetPagedMediaQualityDeclaration.Page quality) {
+        public Page(int ordinal, DatasetExternalMediaManifest.Declaration declaration, List<String> siblings) {
+            this(ordinal, declaration, siblings, null);
+        }
+
         public Page {
             if (ordinal < 0 || declaration == null || declaration.members().size() > MAX_PAGE_MEMBERS) {
                 throw new IllegalArgumentException("Invalid bounded Dataset declaration page");

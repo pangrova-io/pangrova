@@ -733,6 +733,12 @@ public final class TrainingDatasetStatementService {
     private Version publishVersion(Key key, TrainingDatasetVersion candidate, Version version,
             List<SourceHoldStatus> stored, QuerySession session, Runnable checkOwner) {
         checkOwner.run();
+        if (org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration.isPaged(
+                CanonicalJsonMapper.readValueUnchecked(
+                        candidate.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class)
+                        .get("external_media_quality"))) {
+            throw invalid("Paged quality declaration requires its complete independent verified publication");
+        }
         requireSourceDeployment(version);
         boolean oss = isPublicOssBlobPublication(version, stored);
         if (!oss && version.definition().strategy() == TrainingDatasetReadStrategy.SNAPSHOT

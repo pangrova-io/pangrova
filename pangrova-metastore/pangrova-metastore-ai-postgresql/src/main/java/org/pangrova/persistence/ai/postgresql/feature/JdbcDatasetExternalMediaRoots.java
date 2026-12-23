@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import org.pangrova.ai.control.feature.DatasetDefinitionJson;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
+import org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration;
 import org.pangrova.ai.control.feature.DatasetMediaPagedProof;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
@@ -500,11 +501,19 @@ final class JdbcDatasetExternalMediaRoots {
     }
 
     static void appendPagedDeclaration(Connection connection, Key key, DatasetMediaPageDeclaration.Header header,
-            DatasetMediaPageDeclaration.Page page) throws SQLException {
+            DatasetMediaPageDeclaration.Page page, DatasetPagedMediaQualityDeclaration.Header quality)
+            throws SQLException {
         String leaf = page.require(header);
         String wire = page.canonicalWire();
-        try (var query = connection.prepareStatement("SELECT declaration_wire,declaration_leaf_sha256,declared_siblings"
-                + " FROM " + PAGES + WHERE_KEY + " AND ordinal=?")) {
+        boolean qualified = quality != null;
+        String qualityLeaf = qualified ? page.quality().require(quality, page) : null;
+        String qualityWire = qualified ? page.quality().canonicalWire() : null;
+        try (var query = qualified
+                ? connection.prepareStatement("SELECT declaration_wire,declaration_leaf_sha256,declared_siblings,"
+                        + "quality_wire,quality_leaf_sha256,quality_siblings FROM " + PAGES + WHERE_KEY
+                        + " AND ordinal=?")
+                : connection.prepareStatement("SELECT declaration_wire,declaration_leaf_sha256,declared_siblings FROM "
+                        + PAGES + WHERE_KEY + " AND ordinal=?")) {
             query.setInt(bindKey(query, key, 1), page.ordinal());
             try (var rows = query.executeQuery()) {
                 if (rows.next()) {
@@ -514,6 +523,7 @@ final class JdbcDatasetExternalMediaRoots {
                                 || encoded == null || !page.siblings().equals(List.of((String[]) encoded.getArray()))) {
                             throw new IllegalStateException("Original media declaration page cannot change on replay");
                         }
+                        if (qualified) requireQualityReplay(rows, page.quality(), qualityWire, qualityLeaf);
                         return;
                     } finally {
                         if (encoded != null) encoded.free();
@@ -522,20 +532,52 @@ final class JdbcDatasetExternalMediaRoots {
             }
         }
         var siblings = connection.createArrayOf("text", page.siblings().toArray(String[]::new));
-        try (var insert = connection.prepareStatement("INSERT INTO " + PAGES
-                + " (tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,declaration,declaration_sha256,"
-                + " declaration_wire,declaration_leaf_sha256,declared_siblings)"
-                + " SELECT ?,?,?,?,?,?,payload,encode(sha256(convert_to(payload::text,'UTF8')),'hex'),?,?,?"
-                + " FROM (VALUES (CAST(? AS jsonb))) AS page(payload)")) {
-            int i = bindKey(insert, key, 1);
-            insert.setInt(i++, page.ordinal());
-            insert.setString(i++, wire);
-            insert.setString(i++, leaf);
-            insert.setArray(i++, siblings);
-            insert.setString(i, wire);
-            one(insert, "append original paged media declaration");
+        java.sql.Array qualitySiblings = null;
+        try {
+            if (qualified) {
+                qualitySiblings = connection.createArrayOf("text", page.quality().siblings().toArray(String[]::new));
+            }
+            try (var insert = qualified
+                    ? connection.prepareStatement("INSERT INTO " + PAGES
+                            + " (tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,declaration,"
+                            + " declaration_sha256,declaration_wire,declaration_leaf_sha256,declared_siblings,"
+                            + " quality_wire,quality_leaf_sha256,quality_siblings)"
+                            + " SELECT ?,?,?,?,?,?,payload,encode(sha256(convert_to(payload::text,'UTF8')),'hex'),"
+                            + " ?,?,?,?,?,? FROM (VALUES (CAST(? AS jsonb))) AS page(payload)")
+                    : connection.prepareStatement("INSERT INTO " + PAGES
+                            + " (tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,declaration,"
+                            + " declaration_sha256,declaration_wire,declaration_leaf_sha256,declared_siblings)"
+                            + " SELECT ?,?,?,?,?,?,payload,encode(sha256(convert_to(payload::text,'UTF8')),'hex'),"
+                            + " ?,?,? FROM (VALUES (CAST(? AS jsonb))) AS page(payload)")) {
+                int i = bindKey(insert, key, 1);
+                insert.setInt(i++, page.ordinal());
+                insert.setString(i++, wire);
+                insert.setString(i++, leaf);
+                insert.setArray(i++, siblings);
+                if (qualified) {
+                    insert.setString(i++, qualityWire);
+                    insert.setString(i++, qualityLeaf);
+                    insert.setArray(i++, qualitySiblings);
+                }
+                insert.setString(i, wire);
+                one(insert, "append original paged media and optional quality declaration");
+            }
         } finally {
             siblings.free();
+            if (qualitySiblings != null) qualitySiblings.free();
+        }
+    }
+
+    private static void requireQualityReplay(java.sql.ResultSet rows, DatasetPagedMediaQualityDeclaration.Page quality,
+            String wire, String leaf) throws SQLException {
+        var siblings = rows.getArray(6);
+        try {
+            if (!wire.equals(rows.getString(4)) || !Sha256Digests.equalSha256(leaf, rows.getString(5))
+                    || siblings == null || !quality.siblings().equals(List.of((String[]) siblings.getArray()))) {
+                throw new IllegalStateException("Original paged quality declaration cannot change on replay");
+            }
+        } finally {
+            if (siblings != null) siblings.free();
         }
     }
 
