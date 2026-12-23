@@ -180,7 +180,7 @@ public final class ConfigurableAiInvocationAuthorizer implements AiInvocationAut
             } else if (part instanceof ContentPart.FileRef file) {
                 partBytes = file.reference().size();
             } else {
-                partBytes = ((ContentPart.InlineImage) part).data().length;
+                partBytes = ((ContentPart.InlineImage) part).byteSize();
             }
             bytes = Math.addExact(bytes, partBytes);
         }

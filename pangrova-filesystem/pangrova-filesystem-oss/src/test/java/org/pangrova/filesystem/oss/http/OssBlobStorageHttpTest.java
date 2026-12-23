@@ -8,7 +8,10 @@ import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.HexFormat;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import org.junit.jupiter.api.AfterAll;
@@ -77,6 +80,46 @@ class OssBlobStorageHttpTest {
         assertThatThrownBy(() -> storage.open(object)).isInstanceOf(IOException.class);
         try (var independent = storage(AES); var input = independent.open(object)) {
             assertThat(input.readAllBytes()).containsExactly(bytes);
+        }
+    }
+
+    @Test
+    void scopedOpeningAbortCancelsOnlyTheOriginalHttpsGetBeforeHeaders() throws Exception {
+        byte[] one = {1, 3, 5};
+        byte[] two = {2, 4, 6};
+        var first = object(one);
+        var independent = object(two);
+        var sender = Executors.newSingleThreadExecutor();
+        try (var storage = storage(AES); var pause = new OssHttpFixture.BodyBlock()) {
+            storage.publish(first, Files.write(directory.resolve("abort-first"), one));
+            storage.publish(independent, Files.write(directory.resolve("abort-independent"), two));
+            http.headerBlockPath = key(first);
+            http.headerBlock = pause;
+            var signal = new AtomicReference<Runnable>();
+            var waiting = sender.submit(() -> {
+                try (var response = storage.openCancellable(first, signal::set)) {
+                    return response.readAllBytes();
+                }
+            });
+            assertThat(pause.entered.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(signal.get()).isNotNull();
+            try (var response = storage.open(independent)) {
+                assertThat(response.readAllBytes()).containsExactly(two);
+            }
+            assertThat(waiting).isNotDone();
+            signal.get().run();
+            assertThatThrownBy(() -> waiting.get(2, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class).hasCauseInstanceOf(IOException.class);
+            assertThat(http.gets).hasValue(2);
+            pause.close();
+            http.headerBlock = null;
+            try (var response = storage.open(first)) {
+                assertThat(response.readAllBytes()).containsExactly(one);
+            }
+            assertThat(http.gets).hasValue(3);
+        } finally {
+            sender.shutdownNow();
+            assertThat(sender.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
         }
     }
 

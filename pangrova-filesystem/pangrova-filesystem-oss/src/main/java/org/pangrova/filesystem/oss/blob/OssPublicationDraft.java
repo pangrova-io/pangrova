@@ -15,7 +15,7 @@ import org.pangrova.filesystem.api.blob.BlobObjectId;
 
 /** Private upload snapshot; SHA-256 binds identity, MD5 is only the OSS Content-MD5 transport checksum. */
 record OssPublicationDraft(Path path, List<String> partChecksums) implements AutoCloseable {
-    private static final int BUFFER_SIZE = 8192;
+    private static final int BUFFER_SIZE = 64 * 1024;
 
     static OssPublicationDraft copy(BlobObjectId object, Path source, OssBlobPartPlan plan) throws IOException {
         if (plan.length() != object.size()) throw new IllegalArgumentException("OSS draft length differs from plan");
@@ -25,7 +25,7 @@ record OssPublicationDraft(Path path, List<String> partChecksums) implements Aut
             var checksums = new ArrayList<String>(plan.partCount());
             try (var input = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS);
                  var output = Files.newOutputStream(draft, LinkOption.NOFOLLOW_LINKS)) {
-                byte[] buffer = new byte[BUFFER_SIZE];
+                byte[] buffer = new byte[(int) Math.min(BUFFER_SIZE, object.size())];
                 for (int part = 0; part < plan.partCount(); part++) {
                     long remaining = plan.partLength(part);
                     MessageDigest md5 = digest("MD5");

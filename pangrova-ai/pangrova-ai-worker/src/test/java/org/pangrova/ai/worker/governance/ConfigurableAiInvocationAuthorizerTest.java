@@ -21,7 +21,9 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.ai.api.capability.AiCapabilityDescriptor;
 import org.pangrova.ai.api.exception.AiInvocationException;
 import org.pangrova.ai.api.invocation.AiInvocationRequest;
+import org.pangrova.ai.api.invocation.ContentPart;
 import org.pangrova.ai.api.invocation.GenerationParameters;
+import org.pangrova.ai.api.invocation.MultimodalPrompt;
 import org.pangrova.ai.api.enums.Modality;
 
 import java.time.Duration;
@@ -30,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -117,6 +120,26 @@ class ConfigurableAiInvocationAuthorizerTest {
 
         assertThatCode(() -> authorizer.authorize(rerankRequest, rerank))
                 .doesNotThrowAnyException();
+    }
+
+    @Test
+    void chargesExactInlineImageBytesAndPreservesDefensiveCopies() {
+        byte[] bytes = {1, 2, 3, 4};
+        var image = new ContentPart.InlineImage(bytes, "image/png");
+        bytes[0] = 9;
+        image.data()[1] = 9;
+
+        assertThat(image.byteSize()).isEqualTo(4);
+        assertThat(image.data()).containsExactly(1, 2, 3, 4);
+        var prompt = new MultimodalPrompt(List.of(new ContentPart.Text("x"), image));
+        var request = request("model-a", AiOperation.MULTIMODAL_GENERATION,
+                List.of(new AiInvocationRequest.MultimodalInput(prompt)));
+        assertThatCode(() -> configured(1, 5).authorize(request, capability()))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> configured(1, 4).authorize(request, capability()))
+                .isInstanceOf(AiInvocationException.class)
+                .extracting("category")
+                .isEqualTo(AiFailureCategory.BUDGET_EXCEEDED);
     }
 
     private static ConfigurableAiInvocationAuthorizer configured(

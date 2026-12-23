@@ -12,6 +12,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class SplitBlockBloomFilterTest {
 
     @Test
+    void serializationPreservesVersionOneWireFixture() {
+        byte[] empty = java.util.HexFormat.of().parseHex(
+                "534242460000000100000001000000000000000000000000000000000000000000000000000000000000000000000000");
+        byte[] populated = java.util.HexFormat.of().parseHex(
+                "534242460000000100000001000000010004000002000000000080001000000000000002000080000000020000000400");
+        assertThat(SplitBlockBloomFilter.builder(1, 0.01).build().toByteArray()).containsExactly(empty);
+        SplitBlockBloomFilter.Builder builder = SplitBlockBloomFilter.builder(1, 0.01);
+        builder.put("key-0");
+        assertThat(builder.build().toByteArray()).containsExactly(populated);
+        assertThat(SplitBlockBloomFilter.readFrom(populated).mightContain("key-0")).isTrue();
+    }
+
+    @Test
     void insertedValues_alwaysReturnTrue() {
         SplitBlockBloomFilter sbbf = SplitBlockBloomFilter.builder(1000, 0.01)
                 .put("alpha")
