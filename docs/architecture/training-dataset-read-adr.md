@@ -1226,10 +1226,11 @@ the exact original declaration header in `outputDeclaration`, not an inline
 `outputMembers` roster. Every output member must cover its complete retained
 object; publication checks the admitted output pages, bounded current source
 and predecessor authority, ancestor approval, and the independently verified
-original quality receipt when declared. Retry the same PUBLISH to advance
-the existing durable cursors. Published root and recipe receipts remain
-immutable; current authorization is checked again on replay. Paged Native
-generated producers are not admitted by this contract.
+original quality receipt when declared. These exact owner and resume contracts
+are tested internally. Public create, publication and delivery of paged
+derivations remain disabled until delivery independently rechecks current Stage
+authority for every original ancestor. Existing inline derivations retain their
+original behavior. Paged Native generated producers are not admitted.
 
 Retired, never-published declaration intake shares the existing bounded retired-manifest
 maintenance budget. Only an unverified declaration row without proof is reclaimable, after

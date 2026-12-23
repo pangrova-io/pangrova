@@ -535,6 +535,9 @@ public final class TrainingDatasetStatementService {
         }
         var externalMedia = TrainingDatasetDefinitionValidator.externalMedia(definition);
         boolean pagedMedia = TrainingDatasetDefinitionValidator.pagedExternalMedia(definition).isPresent();
+        if (pagedMedia && TrainingDatasetDefinitionValidator.externalMediaDerivation(definition).isPresent()) {
+            throw invalid("Paged derived Dataset publication is not qualified for public access");
+        }
         if ((externalMedia.isPresent() || pagedMedia)
                 && (mode != DatasetCreationMode.PUBLIC || externalMediaProofs.isEmpty())) {
             throw invalid("External Dataset media is unavailable without its authorized proof role");
@@ -722,10 +725,15 @@ public final class TrainingDatasetStatementService {
     public Version publish(PublishTrainingDatasetStatement statement, QuerySession session) {
         Key key = key(statement.datasetName(), statement.version(), session);
         var candidate = requireOwner(key, session);
+        var document = org.pangrova.common.json.CanonicalJsonMapper.readValueUnchecked(
+                candidate.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+        if (isUnqualifiedPagedDerivation(document)) {
+            throw invalid("Paged derived Dataset publication is not qualified for public access");
+        }
         Version version = requireVersion(key);
         var stored = authorizePublicSources(version, candidate, session);
         if (version.definition().publicMaterializedVector(stored.size())
-                || isPublicOssBlobPublication(version, stored) || hasExternalMedia(candidate)) {
+                || isPublicOssBlobPublication(version, stored) || document.has("external_media")) {
             return withPublicMaterializedOwner(session, checkOwner ->
                     publishVersion(key, candidate, version, stored, session, checkOwner));
         }
@@ -1083,11 +1091,19 @@ public final class TrainingDatasetStatementService {
     private void requireDerivedReadAvailable(Key key, String manifest, TrainingDatasetVersion logical) {
         var document = org.pangrova.common.json.CanonicalJsonMapper.readValueUnchecked(
                 logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+        if (isUnqualifiedPagedDerivation(document)) {
+            throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                    "Paged derived Dataset delivery requires its current original Stage ancestry qualification");
+        }
         if (document.has("external_media_derivation")
                 && !lifecycle.externalMediaApprovalChainAvailable(key, manifest, clock.instant())) {
             throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
                     "Derived Dataset access requires its original retained media lineage and approvals");
         }
+    }
+
+    private static boolean isUnqualifiedPagedDerivation(com.fasterxml.jackson.databind.JsonNode document) {
+        return document.path("external_media_derivation").has("outputDeclaration");
     }
 
     /** Authenticates only the original Dataset source owner and independently scoped logical media declaration. */

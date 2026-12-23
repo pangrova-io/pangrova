@@ -132,6 +132,7 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
         if (request.strategy() != TrainingDatasetReadStrategy.SNAPSHOT) return;
         var key = request.key();
         if (!JdbcDatasetMediaApprovalChain.hasDerivation(connection, key)) return;
+        JdbcDatasetMediaApprovalChain.requireSupportedDelivery(connection, key);
         if (closingProbe) {
             // Target first, preserving the original prepare/activate/close order.
             require(connection, key, true);

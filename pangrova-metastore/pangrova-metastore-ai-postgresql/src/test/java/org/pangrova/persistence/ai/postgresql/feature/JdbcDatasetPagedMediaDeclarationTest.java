@@ -1273,6 +1273,12 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 sourceWitness, first.now());
         var firstRoot = store.externalMediaPage(firstKey, 2).orElseThrow().rootSha256();
         assertThat(store.externalMediaQuality(firstKey)).isPresent();
+        try (var connection = db.getConnection()) {
+            JdbcDatasetMediaApprovalChain.requireSupportedDelivery(connection, baseKey);
+            assertThatThrownBy(() -> JdbcDatasetMediaApprovalChain.requireSupportedDelivery(connection, firstKey))
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class)
+                    .hasMessageContaining("current original Stage ancestry qualification");
+        }
         var secondKey = new Key(firstKey.id(), 2);
         var secondRecipe = pagedDerivedRecipe(store, first, firstRoot, outputPages.header());
         secondRecipe.set("supersedes", secondRecipe.required("original").deepCopy());

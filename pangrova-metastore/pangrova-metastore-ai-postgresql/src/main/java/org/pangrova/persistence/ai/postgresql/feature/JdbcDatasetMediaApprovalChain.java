@@ -26,6 +26,23 @@ final class JdbcDatasetMediaApprovalChain {
         }
     }
 
+    static void requireSupportedDelivery(Connection connection, Key key) throws SQLException {
+        try (var check = connection.prepareStatement("""
+                SELECT jsonb_exists(definition_json->'external_media_derivation','outputDeclaration')
+                FROM training_dataset_versions
+                WHERE tenant_id=? AND catalog_name=? AND schema_name=? AND dataset_name=? AND version=?
+                """)) {
+            JdbcTrainingDatasetLifecycleStore.bindKey(check, key, 1);
+            try (var rows = check.executeQuery()) {
+                if (!rows.next() || rows.getBoolean(1)) {
+                    throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                            "Paged derived Dataset delivery requires its current original Stage ancestry"
+                                    + " qualification");
+                }
+            }
+        }
+    }
+
     /**
      * Call with the target's existing lock held. Lock its bounded data ancestry in canonical
      * order, before acquiring the underlying object custody fences. Use a separate statement
