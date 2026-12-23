@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -29,13 +30,24 @@ struct GeneratedValueSegmentData final {
   std::vector<uint8_t> validity;
 };
 
+/** Input evidence from the same model argument, in the original physical row order.
+ * The digest is SHA-256 of exact UTF-8 logical model input bytes, before any
+ * provider-specific prefix. NULL carries no digest and is distinct from empty text.
+ * This describes observed bytes, not a Stage identity or a successful model call. */
+struct GeneratedValueInputWitness final {
+  uint8_t present{0};
+  std::array<uint8_t, 32> sha256{};
+  bool operator==(const GeneratedValueInputWitness&) const = default;
+};
+
 // Driver-local, seekable access to a checksum-pinned local companion.
 // No full vector payload or validity bitmap is retained. Validation and
 // each selected read use the existing exact layout and bounded scratch.
 class GeneratedValueSegmentReader final : public resource::SelectedFloatVectorReader {
  public:
   GeneratedValueSegmentReader(const std::string& path, uint64_t expected_rows,
-      uint32_t expected_dimension, uint64_t max_bytes);
+      uint32_t expected_dimension, uint64_t max_bytes,
+      uint32_t expected_schema_version = 2);
 
   uint32_t dimension() const noexcept override { return dimension_; }
   uint64_t rowCount() const noexcept { return rows_; }
@@ -47,6 +59,10 @@ class GeneratedValueSegmentReader final : public resource::SelectedFloatVectorRe
   // The caller supplies exactly one admitted output row. NULL still fills
   // its canonical positive-zero payload and returns false.
   bool readRow(uint64_t ordinal, std::span<float> destination,
+      const std::function<void()>& checkpoint = {});
+
+  // Only an explicitly admitted v3 file can expose its original input witness.
+  GeneratedValueInputWitness readInputWitness(uint64_t ordinal,
       const std::function<void()>& checkpoint = {});
 
   // A single adjacent run uses at most 64 KiB (or one naturally wider
@@ -61,17 +77,26 @@ class GeneratedValueSegmentReader final : public resource::SelectedFloatVectorRe
   uint32_t dimension_{0};
   uint64_t rows_{0};
   uint64_t bitmap_bytes_{0};
+  uint64_t witness_offset_{0};
 };
 
 class GeneratedValueSegment final {
  public:
   static constexpr uint32_t kSchemaVersion = 2;
+  static constexpr uint32_t kInputWitnessSchemaVersion = 3;
   static constexpr uint32_t kFloatVectorKind = 1;
   static constexpr uint32_t kMaxDimension = 65'536;
 
   static void write(const std::string& path, std::span<const float> values,
                     std::span<const uint8_t> validity, uint64_t row_count,
                     uint32_t dimension,
+                    const std::function<void()>& checkpoint = {});
+
+  // Explicit v3 writer. The old writer and its existing immutable v2 ABI
+  // remain unchanged; callers must authorize the v3 format before using it.
+  static void writeWithInputWitnesses(const std::string& path, std::span<const float> values,
+                    std::span<const uint8_t> validity, uint64_t row_count,
+                    uint32_t dimension, std::span<const GeneratedValueInputWitness> input_witnesses,
                     const std::function<void()>& checkpoint = {});
 
   static GeneratedValueSegmentData read(const std::string& path,
