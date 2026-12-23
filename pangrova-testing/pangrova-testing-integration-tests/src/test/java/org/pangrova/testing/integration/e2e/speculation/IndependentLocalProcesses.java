@@ -110,6 +110,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private boolean originalSdkWrites;
     private String compactionProvider;
     private String artifactRoot;
+    private GeneratedValuesS3Fixture remoteGeneratedValues;
+    private int generatedWitnessCacheEpoch;
     private boolean automaticIndexRefresh;
     private boolean enforceExternalOwnership;
     private boolean exactParquetCheckpoints;
@@ -1361,8 +1363,51 @@ final class IndependentLocalProcesses implements AutoCloseable {
         startSecondWorker();
     }
 
+    /** Configure the original remote generated output destination before starting the existing processes. */
+    void configureGeneratedValuesS3(IndependentStageStorage storage) throws Exception {
+        configureVersionedArtifacts(storage, GeneratedValuesS3Fixture.PREFIX);
+        allowCatalog(GeneratedValuesS3Fixture.CATALOG);
+    }
+
+    /** Independently sign actual versioned writer/ordinary reader probes, then enroll their exact live Worker. */
+    void enrollGeneratedValuesS3(IndependentStageStorage storage) throws Exception {
+        String id = workerId(1);
+        var registration = acceptedWorkers.get(id).request();
+        byte[] inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
+        remoteGeneratedValues = GeneratedValuesS3Fixture.qualify(storage, this, id,
+                Files.createDirectory(workspace.resolve("generated-versioned-roles")), artifacts, inventory);
+        restartGeneratedValuesS3Worker(null);
+    }
+
+    /** The same original process owner is re-enrolled, with a new cold artifact cache for the private proof. */
+    private void restartGeneratedValuesS3Worker(Path observedReport) throws Exception {
+        String id = workerId(1);
+        var before = acceptedWorkers.get(id).request();
+        byte[] inventory = CapabilityInventoryCodec.decode(before.capabilityInventory()).toByteArray();
+        if (observedReport != null) {
+            remoteGeneratedValues.qualifyPrivate(artifacts, inventory, observedReport);
+            generatedWitnessCacheEpoch++;
+        }
+        stopWorkers();
+        ordinaryReceiptPort = availablePort();
+        workerReleaseArguments = remoteGeneratedValues.workerArguments();
+        startWorker(id);
+        var replacement = acceptedWorkers.get(id).request();
+        if (!Arrays.equals(CapabilityInventoryCodec.decode(replacement.capabilityInventory()).toByteArray(), inventory)
+                || before.workerExecutionIdentity().equals(replacement.workerExecutionIdentity())) {
+            throw new IllegalStateException("Unexpected remote generated Worker identity or inventory");
+        }
+        coordinatorReleaseArguments = remoteGeneratedValues.coordinatorArguments(replacement.workerExecutionIdentity());
+        coordinatorQualification = null;
+        enrollOrdinaryWorkers();
+    }
+
     /** Test-only private witness signer after independently checked actual model/source/object observations. */
     void restartWithGeneratedInputWitnessFixture(Path observedReport) throws Exception {
+        if (remoteGeneratedValues != null) {
+            restartGeneratedValuesS3Worker(observedReport);
+            return;
+        }
         String id = workerId(1);
         var registration = acceptedWorkers.get(id).request();
         var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
@@ -2699,6 +2744,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
         if (nativeOssTrust != null && name.startsWith(nodeName + "-worker-")) {
             builder.environment().put("PANGROVA_NATIVE_OSS_CA_BUNDLE", nativeOssTrust.toString());
         }
+        if (remoteGeneratedValues != null && name.startsWith(nodeName + "-worker-")) {
+            builder.environment().putAll(remoteGeneratedValues.readerEnvironment());
+        }
         if (durableLineage) {
             builder.environment().put("OPENLINEAGE_URL", lineageCollector.toASCIIString());
             builder.environment().remove("OPENLINEAGE_API_KEY");
@@ -2867,7 +2915,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                         : 1280L << 20,
                 artifactRoot == null ? 1024L << 20 : 1280L << 20,
                 spill, shuffleMode, shuffleSpill, indexing,
-                workspace.resolve(id + "-artifact-cache"), artifactTenantBytes, cdcKafkaBootstrap != null)
+                workspace.resolve(id + "-artifact-cache" + (generatedWitnessCacheEpoch == 0 ? ""
+                        : "-" + generatedWitnessCacheEpoch)), artifactTenantBytes, cdcKafkaBootstrap != null)
                 + (exactParquetCheckpoints ? """
                         worker.native.cache.ssd-path: %s
                         worker.native.cache.ssd-bytes: 67108864

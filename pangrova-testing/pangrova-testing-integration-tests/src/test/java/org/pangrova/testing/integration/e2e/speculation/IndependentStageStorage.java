@@ -293,6 +293,9 @@ final class IndependentStageStorage implements AutoCloseable {
         return Map.copyOf(config);
     }
 
+    /** Direct actual TLS MinIO endpoint, separate from the Stage retained read proxy. */
+    URI directEndpoint() { return endpoint; }
+
     S3Client objects() { return objects; }
     String sourceBucket() { return source; }
     String managedBucket() { return managed; }

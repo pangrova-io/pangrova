@@ -153,13 +153,28 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
     @Test
     @Tag("ai-provider")
     void retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows() throws Exception {
+        retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows(false);
+    }
+
+    @Test
+    void versionedS3GeneratedValuesBindTheOriginalStageInputThroughPrivateWitnessAndSdk() throws Exception {
+        retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows(true);
+    }
+
+    private void retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows(boolean remote) throws Exception {
         try (var provider = new SharedAiProvider(); var storage = IndependentStageStorage.retainedMedia()) {
             var config = provider.prepare();
             String model = config.configForPlugin("ai-inference").get("models.embedding.provider-revision-sha256");
             assertThat(Sha256Digests.isSha256Hex(model)).isTrue();
             try (var processes = IndependentLocalProcesses.indexed(config)) {
                 processes.enableRetainedExternalMediaQualification();
-                IndependentAiProcessesE2ETest.startGeneratedTables(processes, provider);
+                if (remote) {
+                    processes.configureGeneratedValuesS3(storage);
+                    IndependentAiProcessesE2ETest.startGeneratedTablesWithConfiguredArtifactRoot(processes, provider);
+                    processes.enrollGeneratedValuesS3(storage);
+                } else {
+                    IndependentAiProcessesE2ETest.startGeneratedTables(processes, provider);
+                }
                 String rawTable = "spec_catalog.default.model_input";
                 processes.command("CREATE TABLE " + rawTable + " (id BIGINT)", FLIGHT);
                 processes.command("INSERT INTO " + rawTable + " VALUES (1), (2)", FLIGHT);
@@ -234,7 +249,7 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                             db, "spec_catalog", name, "embedding", id);
                 }
                 assertThat(published).isNotNull();
-                processes.startSecondWorker();
+                if (!remote) processes.startSecondWorker();
                 long beforeRead = provider.requestCount("/v1/embeddings");
                 var outputs = new ArrayList<DatasetExternalMediaManifest.DeclaredMember>();
                 var witness = JsonMapperFactory.create().createObjectNode().put("snapshot", published.snapshot())
@@ -264,7 +279,7 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                     assertThat(rows.next()).isFalse();
                 }
                 requireExactInputWitnesses(db, processes.warehouse().resolve("dataset-artifacts"),
-                        name, published.manifestDigest(), dimension, rowWitness);
+                        name, published.manifestDigest(), dimension, rowWitness, remote ? storage : null);
                 // These exact rows came from the published generation, not a new provider call.
                 assertThat(provider.requestCount("/v1/embeddings")).isEqualTo(beforeRead);
                 var derived = JsonMapperFactory.create().createObjectNode()
@@ -413,11 +428,12 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
      * input witness to the observed Stage window and published output vector bytes.
      */
     private static void requireExactInputWitnesses(javax.sql.DataSource db, java.nio.file.Path artifactRoot,
-            String table, String manifest, int dimension, com.fasterxml.jackson.databind.node.ArrayNode expected)
-            throws Exception {
+            String table, String manifest, int dimension, com.fasterxml.jackson.databind.node.ArrayNode expected,
+            IndependentStageStorage remote) throws Exception {
         var pairs = new java.util.HashMap<String, java.util.Map<String, byte[]>>();
         try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
-                SELECT o.source_object_id,o.object_role,o.opaque_uri,o.size_bytes,o.checksum_sha256,o.row_count
+                SELECT o.source_object_id,o.object_role,o.opaque_uri,o.size_bytes,o.checksum_sha256,o.row_count,
+                       o.exact_revision_provider,o.exact_revision_key,o.exact_revision_version
                 FROM generated_value_artifacts g
                 JOIN generated_value_generation_manifests m ON m.tenant_id=g.tenant_id
                   AND m.artifact_id=g.artifact_id AND m.generation=g.active_generation
@@ -438,8 +454,15 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                             .isEqualTo(1);
                     var pair = pairs.computeIfAbsent(rows.getString(1), ignored -> new java.util.HashMap<>());
                     assertThat(pair).doesNotContainKey(rows.getString(2));
-                    pair.put(rows.getString(2), readExactArtifact(artifactRoot, rows.getString(3),
-                            rows.getLong(4), rows.getString(5)));
+                    byte[] content;
+                    if (remote == null) {
+                        assertThat(rows.getString(7)).isNull();
+                        content = readExactArtifact(artifactRoot, rows.getString(3), rows.getLong(4), rows.getString(5));
+                    } else {
+                        content = GeneratedValuesS3Fixture.readOriginalThenReplaceLatest(remote, rows.getString(3),
+                                rows.getLong(4), rows.getString(5), rows.getString(7), rows.getString(8), rows.getString(9));
+                    }
+                    pair.put(rows.getString(2), content);
                 }
             }
         }
