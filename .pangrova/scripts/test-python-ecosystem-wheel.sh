@@ -36,6 +36,17 @@ run_pip install --index-url "$pypi" --only-binary=:all: \
 run_pip check
 mkdir "$work/contracts"
 cp -a "$work/$sibling/tests/." "$work/contracts/"
+if [[ "$adapter" == ray ]]; then
+    # Preserve original protocol fixture without importing source SDK or
+    # discovering unrelated core unittest methods in the sibling lane.
+    tls='pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls'
+    git -C "$root" archive HEAD "$tls/localhost-cert.pem" "$tls/localhost-key.pem" |
+        tar -xf - -C "$work"
+    mkdir -p "$work/ray-fixture/tls"
+    cp "$work/$sdk/tests/test_dataset_client.py" "$work/ray-fixture/"
+    cp "$work/$tls/localhost-cert.pem" "$work/$tls/localhost-key.pem" "$work/ray-fixture/tls/"
+    export PANGROVA_RAY_TLS_FIXTURE_DIR="$work/ray-fixture"
+fi
 # Do not leave any adapter source tree beside the actual executed tests.
 cd "$work"
 PANGROVA_INSTALLED_WHEEL_TEST=1 "$env_python" -I \

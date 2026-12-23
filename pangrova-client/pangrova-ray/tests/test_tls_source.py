@@ -1,0 +1,116 @@
+"""Moved original TLS REST/Flight regressions, not live-server acceptance.
+
+The installed wheel CI copies only the original core test fixture and public
+test certificates, not the SDK source; discover the two Ray methods here.
+"""
+import importlib.util
+import os
+from pathlib import Path
+from threading import Thread
+from unittest.mock import patch
+import unittest
+
+from pangrova.dataset_client import get_materialized_dataset_manifest
+
+
+def _fixture_dir():
+    value = os.environ.get("PANGROVA_RAY_TLS_FIXTURE_DIR")
+    if not value:
+        raise RuntimeError("Required Ray TLS fixture directory was not provisioned")
+    path = Path(value).resolve()
+    # In installed mode the fixture must be outside Git checkout.
+    return path
+
+
+def _load_fixture():
+    spec = importlib.util.spec_from_file_location(
+        "_pangrova_ray_tls_protocol_fixture", _fixture_dir() / "test_dataset_client.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.FixtureFlight, module.FixtureRest
+
+
+FixtureFlight, FixtureRest = _load_fixture()
+
+
+def _ray_fixture_connect():
+    """Importable named test-only factory; the TLS fixture supplies its Client."""
+    raise AssertionError("Ray fixture factory must be bound by the current test")
+
+
+class RayTlsSourceTest(unittest.TestCase):
+    def setUp(self):
+        tls = _fixture_dir() / "tls"
+        cert, key = tls / "localhost-cert.pem", tls / "localhost-key.pem"
+        self.flight = FixtureFlight((cert.read_bytes(), key.read_bytes()))
+        self.flight.rows = [(1 << 53) + 1 + offset for offset in range(7)]
+        thread = Thread(target=self.flight.serve)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.flight.shutdown)
+        self.rest = FixtureRest(self.flight, tls=(str(cert), str(key)))
+        self.addCleanup(self.rest.close)
+        self.rest.manifest.update(columns=["id"], splitRowCounts={"all": 7},
+                                  sourceVersions=[
+                                      {"sourceId": "lake.raw.events", "format": "PAIMON", "snapshot": "8"},
+                                      {"sourceId": "media.raw.frames", "format": "LANCE", "snapshot": "7"},
+                                  ])
+        self.rest.segments = [(0, 4, 48 << 20), (4, 7, 48 << 20)]
+        with self.rest.client("framework-token") as client:
+            self.manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+
+    def exact_reads_closed(self):
+        opened = self.rest.opened
+        closed = sum(1 for event in self.rest.events if event[0] == "DELETE"
+                     and event[1].startswith("/v1/training-datasets/reads/"))
+        self.assertEqual(closed, opened)
+        self.assertGreater(opened, 0)
+
+    def test_ray_read_task_ranges_preserve_global_positions_and_replay(self):
+        import pyarrow as pa
+        from pangrova.integrations._input import InputSelection, ReadBudget, WorkerClientFactory
+        from pangrova_ray import ORDINAL, RayReadPlan
+        from pangrova_ray.source import _blocks, _task
+
+        selected = InputSelection(self.manifest, "MATERIALIZED", ("id",),
+                                  ReadBudget(7, 1024 * 1024, 8, 2, 15), 1, 7)
+        schema = pa.schema([("id", pa.int64())])
+        factory = WorkerClientFactory(__name__, "_ray_fixture_connect")
+        plan = RayReadPlan(selected, factory, schema, 2, 1024)
+        parts = plan.shards
+        self.assertEqual([(p.request.start, p.request.stop) for p in parts], [(1, 4), (4, 7)])
+        self.assertEqual(len(RayReadPlan(selected, factory, schema, 20, 1024).shards), 6)
+        with patch(__name__ + "._ray_fixture_connect", side_effect=lambda: self.rest.client("framework-token")):
+            for part in (*reversed(parts), parts[0]):
+                rows = []
+                for block in _blocks(_task(plan, part)):
+                    self.assertEqual(block.column_names, ["id", ORDINAL])
+                    rows.extend(zip(block["id"].to_pylist(), block[ORDINAL].to_pylist()))
+                self.assertEqual(rows, [(self.flight.rows[i], i) for i in range(part.request.start, part.request.stop)])
+        self.exact_reads_closed()
+
+    def test_ray_blocks_enforce_task_and_buffer_limits_before_returning_rows(self):
+        import pyarrow as pa
+        from pangrova.dataset import DatasetReadError
+        from pangrova.integrations._input import InputSelection, ReadBudget, WorkerClientFactory
+        from pangrova_ray import RayReadPlan
+        from pangrova_ray.source import _blocks, _task
+
+        selected = InputSelection(self.manifest, "MATERIALIZED", ("id",),
+                                  ReadBudget(7, 1024 * 1024, 8, 2, 15), 0, 7)
+        schema = pa.schema([("id", pa.int64())])
+        factory = WorkerClientFactory(__name__, "_ray_fixture_connect")
+        for count in (0, -1, 4097, True):
+            with self.assertRaises(ValueError):
+                RayReadPlan(selected, factory, schema, count, 1024)
+        with self.assertRaises(ValueError):
+            ReadBudget(7, 1024, 8, 2, float("nan"))
+        with self.assertRaises(ValueError):
+            RayReadPlan(selected, factory, schema, 1, 0)
+        plan = RayReadPlan(selected, factory, schema, 1, 8)
+        with patch(__name__ + "._ray_fixture_connect", side_effect=lambda: self.rest.client("framework-token")):
+            with self.assertRaisesRegex(DatasetReadError, "byte budget"):
+                next(_blocks(_task(plan, plan.shards[0])))
+        self.exact_reads_closed()
+
+
