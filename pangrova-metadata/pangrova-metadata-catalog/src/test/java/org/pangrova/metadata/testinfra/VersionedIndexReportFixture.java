@@ -58,6 +58,28 @@ public final class VersionedIndexReportFixture implements AutoCloseable {
         }
     }
 
+    /** Freeze the real versioned test authority into the job's original stage binding. */
+    public static org.pangrova.protocol.v2.ArtifactWriteBinding outputTemplate(GenerationJob job) {
+        var checksum = org.pangrova.protocol.v2.Checksum.newBuilder()
+                .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
+                .setDigest(com.google.protobuf.ByteString.copyFrom(new byte[32]));
+        var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
+                .setCatalogName("catalog").setCatalogIncarnationId("instance-a").setCatalogRevision(7)
+                .setConnectorProvider("iceberg").setConfigurationFingerprint(checksum);
+        var authority = org.pangrova.protocol.v2.ArtifactStorageAuthority.newBuilder().setCatalog(catalog)
+                .setRootUri(job.stagingUri()).setRequireS3Version(true)
+                .setExactRevisionScopeSha256(com.google.protobuf.ByteString.copyFrom(
+                        java.util.HexFormat.of().parseHex(SCOPE))).build();
+        var original = org.pangrova.protocol.v2.ArtifactWriteBinding.newBuilder()
+                .setArtifactId(job.artifactId()).setArtifactType(job.artifactType())
+                .setGeneration(job.stagingGeneration()).setSourceId(job.sourceId())
+                .setSourceSnapshot(job.sourceSnapshot()).setStagingUri(job.stagingUri())
+                .setExecutionKind(org.pangrova.protocol.v2.ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_BUILD)
+                .build();
+        return org.pangrova.protocol.storage.NativeIndexOutputStorageContract.freezeOriginalTemplate(
+                job.tenantId(), job.stagingUri(), authority, original);
+    }
+
     public GenerationPageCompletion publish(GenerationJob job, GenerationLease lease,
             List<GenerationOutput> descriptions, Instant now) {
         URI root = URI.create(job.stagingUri());

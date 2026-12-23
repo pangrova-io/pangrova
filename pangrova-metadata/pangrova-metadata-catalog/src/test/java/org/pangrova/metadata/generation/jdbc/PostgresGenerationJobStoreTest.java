@@ -11,7 +11,9 @@ import static org.pangrova.metadata.generation.jdbc.GenerationTransactionFailure
 import static org.pangrova.metadata.generation.jdbc.GenerationTransactionFailureAssertions.snapshot;
 
 import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
-import org.pangrova.metadata.testinfra.GenerationArtifactReportFixture;
+import org.pangrova.metadata.testinfra.VersionedIndexReportFixture;
+import org.junit.jupiter.api.io.TempDir;
+import java.nio.file.Path;
 import org.pangrova.generation.api.page.GenerationLease;
 
 import org.pangrova.persistence.generation.postgresql.execution.PostgresCurrentGenerationAuthority;
@@ -56,6 +58,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PostgresGenerationJobStoreTest {
+    @TempDir
+    private Path indexStorage;
 
     private org.pangrova.metadata.testinfra.GenerationExecutionFixtures executions;
 
@@ -330,9 +334,9 @@ class PostgresGenerationJobStoreTest {
         assertThat(current.fencingToken()).isGreaterThan(stale.fencingToken());
         assertThat(completePage(stale, outputs(0), START.plusSeconds(12)))
                 .isFalse();
-        assertThat(completePage(current, outputs(0), START.plusSeconds(12)))
-                .isTrue();
-        assertThat(completePage(current, outputs(0), START.plusSeconds(13)))
+        var completion = completion(current, outputs(0), START.plusSeconds(12));
+        assertThat(store.completePage(completion)).isTrue();
+        assertThat(store.completePage(withOwnerAt(completion, completion.executionOwner(), START.plusSeconds(13))))
                 .isTrue();
         assertThat(store.findJob(TENANT, "job-1").orElseThrow().completedPages()).isOne();
     }
@@ -358,15 +362,12 @@ class PostgresGenerationJobStoreTest {
                 .isInstanceOf(GenerationExecutionOwnerLostException.class).hasMessageContaining("owner fence was lost");
         var current = restarted.claimNextPage(TENANT, key.jobId(), replacement, 1,
                 Duration.ofSeconds(30), START.plusSeconds(11)).orElseThrow();
-        byte[] report = GenerationArtifactReportFixture.report(restarted.findJob(TENANT, key.jobId()).orElseThrow(),
-                current, outputs(0));
+        var completion = completion(current, outputs(0), START.plusSeconds(12));
         // Copying the new page fence does not upgrade old immutable process evidence.
-        assertThat(restarted.completePage(new GenerationPageCompletion(TENANT, key.jobId(), current.pageId(),
-                current.fencingToken(), current.ownerEpoch(), report, sha256(report), outputs(0), START.plusSeconds(12),
-                org.pangrova.generation.api.execution.GenerationExecutionOwner.from(first)))).isFalse();
-        assertThat(restarted.completePage(new GenerationPageCompletion(TENANT, key.jobId(), current.pageId(),
-                current.fencingToken(), current.ownerEpoch(), report, sha256(report), outputs(0), START.plusSeconds(12),
-                org.pangrova.generation.api.execution.GenerationExecutionOwner.from(replacement)))).isTrue();
+        assertThat(restarted.completePage(withOwnerAt(completion,
+                org.pangrova.generation.api.execution.GenerationExecutionOwner.from(first),
+                completion.completedAt()))).isFalse();
+        assertThat(restarted.completePage(completion)).isTrue();
         var publication = restarted.claimReadyForPublication(TENANT, key.jobId(), replacement, 1,
                 Duration.ofSeconds(30), START.plusSeconds(13)).orElseThrow();
         assertThat(recoveredAnchors.yield(replacement)).isTrue();
@@ -583,7 +584,7 @@ class PostgresGenerationJobStoreTest {
     @Test
     void releasesBoundedReductionDagOnlyAfterEveryDependencySucceeds() {
         List<GenerationPage> dag = bm25Pages();
-        store.createJob(bm25Job(dag.size()), dispatchSpec(TENANT, dag), dag);
+        store.createJob(bm25Job(dag.size()), dispatchSpec(bm25Job(dag.size()), dag), dag);
 
         var first = store.claimNextPage(
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "coordinator", 10), 10, Duration.ofMinutes(1), START)
@@ -633,8 +634,8 @@ class PostgresGenerationJobStoreTest {
                 org.pangrova.generation.api.dependency.GenerationDependencySet.sourceSnapshot(
                         "catalog.schema.items", "snapshot-1"),
                 org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy.FORBID,
-                "s3://bucket/staging/job-1", "pangrova.diskann", 1, 0,
-                "a".repeat(64), "writer-1", "kms/key", "request-1",
+                "s3://warehouse/staging/job-1", "pangrova.diskann", 1, 0,
+                "a".repeat(64), "writer-1", "", "request-1",
                 1, 0, GenerationJobState.QUEUED, 0, START, START, START);
         assertThatThrownBy(() -> store.createJob(changed, dispatchSpec(TENANT, pages(1)), pages(1)))
                 .isInstanceOf(IllegalStateException.class)
@@ -644,9 +645,9 @@ class PostgresGenerationJobStoreTest {
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "coordinator", 1), 1, Duration.ofMinutes(1), START)
                 .orElseThrow();
         assertThatThrownBy(() -> completePage(lease, List.of(new GenerationOutput(
-                        "object", "s3://bucket/staging/job-1/object", "DISKANN_GRAPH",
+                        "object", "s3://warehouse/staging/job-1/object", "DISKANN_GRAPH",
                         "wrong-source", 0, GenerationOutputScope.SOURCE_OBJECT,
-                        64, 1, "b".repeat(64), "kms/key")),
+                        64, 1, "b".repeat(64), "")),
                 START.plusSeconds(1)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("work-page role contract");
@@ -664,8 +665,8 @@ class PostgresGenerationJobStoreTest {
                 org.pangrova.generation.api.dependency.GenerationDependencySet.sourceSnapshot(
                         "catalog.schema.items", "snapshot-1"),
                 org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy.FORBID,
-                "s3://bucket/staging/job-1", "pangrova.diskann.segment", 1, 0,
-                "a".repeat(64), "writer-1", "kms/key", "request-1",
+                "s3://warehouse/staging/job-1", "pangrova.diskann.segment", 1, 0,
+                "a".repeat(64), "writer-1", "", "request-1",
                 pages, 0, GenerationJobState.QUEUED, 0, START, START, START);
     }
 
@@ -677,8 +678,8 @@ class PostgresGenerationJobStoreTest {
                 org.pangrova.generation.api.dependency.GenerationDependencySet.sourceSnapshot(
                         "catalog.schema.items", "snapshot-1"),
                 org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy.FORBID,
-                "s3://bucket/staging/job-1", "pangrova.bm25.segment", 1, 0,
-                "a".repeat(64), "writer-1", "kms/key", "request-1",
+                "s3://warehouse/staging/job-1", "pangrova.bm25.segment", 1, 0,
+                "a".repeat(64), "writer-1", "", "request-1",
                 pages, 0, GenerationJobState.QUEUED, 0, START, START, START);
     }
 
@@ -722,9 +723,9 @@ class PostgresGenerationJobStoreTest {
             GenerationOutputScope scope, long rows) {
         return new GenerationOutput(
                 scopeId + "-" + role,
-                "s3://bucket/staging/job-1/" + scopeId + "/" + role,
+                "s3://warehouse/staging/job-1/" + scopeId + "/" + role,
                 role, scopeId, ordinal, scope, 256, rows,
-                "b".repeat(64), "kms/key");
+                "b".repeat(64), "");
     }
 
     private void complete(
@@ -752,9 +753,18 @@ class PostgresGenerationJobStoreTest {
     }
 
     private static GenerationDispatchSpec dispatchSpec(String tenantId, List<GenerationPage> pages) {
+        return dispatchSpec(job(tenantId, Math.max(1, pages.size())), pages);
+    }
+
+    private static GenerationDispatchSpec dispatchSpec(GenerationJob job, List<GenerationPage> pages) {
+        var bindings = org.pangrova.protocol.v2.OperatorBindingSet.newBuilder()
+                .addBindings(org.pangrova.protocol.v2.OperatorBinding.newBuilder()
+                        .setOutputArtifact(VersionedIndexReportFixture.outputTemplate(job)))
+                .build();
+        String tenantId = job.tenantId();
         return GenerationDispatchSpecFactory.create(
-                "job-1", org.pangrova.generation.submission.GenerationStageGraphFactory.forArtifactPages(
-                        "canonical-plan".getBytes(StandardCharsets.UTF_8), "binding-template".getBytes(StandardCharsets.UTF_8), pages, java.util.List.of()),
+                job.jobId(), org.pangrova.generation.submission.GenerationStageGraphFactory.forArtifactPages(
+                        "canonical-plan".getBytes(StandardCharsets.UTF_8), bindings.toByteArray(), pages, List.of()),
                 tenantId, "principal-" + tenantId,
                 org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(
                         new org.pangrova.connector.api.metadata.table.QualifiedTableName("catalog", "schema", "items"),
@@ -774,14 +784,25 @@ class PostgresGenerationJobStoreTest {
     private static GenerationOutput output(String source, String role, int ordinal) {
         return new GenerationOutput(
                 source + "-" + role,
-                "s3://bucket/staging/job-1/" + source + "/" + role,
+                "s3://warehouse/staging/job-1/" + source + "/" + role,
                 role, source, ordinal, GenerationOutputScope.SOURCE_OBJECT,
-                256, 10, "b".repeat(64), "kms/key");
+                256, 10, "b".repeat(64), "");
     }
 
     private boolean completePage(GenerationLease lease, List<GenerationOutput> outputs, Instant now) {
-        return store.completePage(GenerationArtifactReportFixture.completion(
-                store.findJob(lease.tenantId(), lease.jobId()).orElseThrow(), lease, outputs, now));
+        return store.completePage(completion(lease, outputs, now));
+    }
+
+    private GenerationPageCompletion completion(GenerationLease lease, List<GenerationOutput> outputs, Instant now) {
+        return VersionedIndexReportFixture.completion(indexStorage,
+                store.findJob(lease.tenantId(), lease.jobId()).orElseThrow(), lease, outputs, now);
+    }
+
+    private static GenerationPageCompletion withOwnerAt(GenerationPageCompletion completion,
+            org.pangrova.generation.api.execution.GenerationExecutionOwner owner, Instant now) {
+        return new GenerationPageCompletion(completion.tenantId(), completion.jobId(), completion.pageId(),
+                completion.fencingToken(), completion.ownerEpoch(), completion.reportBytes(),
+                completion.reportSha256(), completion.outputs(), now, owner);
     }
 
     private static String sha256(byte[] value) {

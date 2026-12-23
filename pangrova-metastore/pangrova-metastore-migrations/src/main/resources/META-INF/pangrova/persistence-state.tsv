@@ -134,6 +134,10 @@ public	managed_file_verified_write_inventories	table	file	control
 public	managed_file_write_admissions	table	file	control
 public	managed_file_write_blob_roots	table	file	object-manifest
 public	managed_file_write_coverage	view	file	derived-view
+public	managed_lance_blob_absences	table	catalog	control
+public	managed_lance_blob_expirable_members	view	catalog	derived-view
+public	managed_lance_blob_retention	table	catalog	control
+public	managed_lance_blob_retirable	view	catalog	derived-view
 public	managed_lance_blob_stage_members	table	catalog	object-manifest
 public	managed_lance_blob_stages	table	catalog	control
 public	managed_lance_btree_invalidations	view	catalog	derived-view
@@ -206,6 +210,7 @@ public	query_state_journal	table	query-execution	control
 public	retired_physical_write_issuance	table	query-execution	control
 public	row_policy	table	security	control
 public	scalar_index_artifact_intents	table	indexing	control
+public	scalar_index_object_revisions	table	indexing	object-manifest
 public	schema_metadata	table	catalog	rebuildable
 public	security_grants	table	security	control
 public	security_privilege_mutations	table	security	control
