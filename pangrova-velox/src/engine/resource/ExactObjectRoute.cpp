@@ -464,7 +464,8 @@ ExactObjectRoute requireExternalLanceReadRoute(const protocol::v2::ExternalLance
       || storage.has_qualified_paimon_oss_logical_read() || storage.has_qualified_lance_scalar_read()
       || storage.has_qualified_lance_official_index_read() || storage.has_qualified_lance_realtime_history_read()
       || storage.has_qualified_external_paimon_read() || storage.has_qualified_iceberg_equality_read()
-      || storage.has_qualified_native_index_output() || storage.qualified_native_index_reads_size() != 0
+      || storage.has_qualified_generated_value_output() || storage.has_qualified_native_index_output()
+      || storage.qualified_native_index_reads_size() != 0
       || storage.has_qualified_lance_retained_blob_result() || !storage.oss().tls_enabled()
       || !known(marker) || !known(observed) || admission.size() != 32 || marker.task_sha256() != admission
       || !observed.has_catalog() || !known(observed.catalog()) || observed.catalog().connector_provider() != "lance"

@@ -54,16 +54,23 @@ public final class GeneratedValueOutputStorageContract {
     /** Check two original physical roles from the already retained bound source-map attempt. */
     public static void requireOriginalReceipts(String tenant, ArtifactWriteBinding original, String workerTenant,
             ArtifactWriteBinding bound, List<ArtifactObject> objects) {
+        requireOriginalBinding(tenant, original, workerTenant, bound);
+        requirePair(bound, bound.getWorkUnitId(), bound.getPublicationFencingToken(), objects);
+        if (!bound.getExpectedSourceObjectIds(0).equals(objects.get(0).getSourceObjectId())) {
+            throw invalid("Generated remote output differs from its original source object");
+        }
+    }
+
+    /** Check the exact independent original task before any Worker-local provider credentials are projected. */
+    public static void requireOriginalBinding(String tenant, ArtifactWriteBinding original, String workerTenant,
+            ArtifactWriteBinding bound) {
+        requireStorage(bound);
         if (tenant == null || tenant.isBlank() || !tenant.equals(workerTenant) || !original.equals(bound)
                 || bound.getWorkKind() != ArtifactWorkKind.ARTIFACT_WORK_KIND_SOURCE_MAP
                 || bound.getExpectedSourceObjectIdsCount() != 1 || bound.getWorkUnitId().isBlank()
                 || bound.getPublicationFencingToken() <= 0 || bound.getIdempotencyKey().isBlank()
                 || !bound.getOutputScopeId().isEmpty()) {
             throw invalid("Generated remote output differs from its original source-map page owner");
-        }
-        requirePair(bound, bound.getWorkUnitId(), bound.getPublicationFencingToken(), objects);
-        if (!bound.getExpectedSourceObjectIds(0).equals(objects.get(0).getSourceObjectId())) {
-            throw invalid("Generated remote output differs from its original source object");
         }
         String suffix = "/v2/tenants/" + Sha256Digests.sha256Hex(tenant).substring(0, 32)
                 + "/artifacts/" + bound.getArtifactId() + "/generation-" + bound.getGeneration();

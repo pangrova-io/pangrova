@@ -3452,6 +3452,7 @@ file {
     field { name: "qualified_external_paimon_read" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedExternalPaimonRead" json_name: "qualifiedExternalPaimonRead" }
     field { name: "qualified_external_lance_read" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedExternalLanceRead" json_name: "qualifiedExternalLanceRead" }
     field { name: "qualified_managed_oss_parquet_read" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedManagedOssParquetRead" json_name: "qualifiedManagedOssParquetRead" }
+    field { name: "qualified_generated_value_output" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedGeneratedValueOutput" json_name: "qualifiedGeneratedValueOutput" }
   }
   message_type {
     name: "QualifiedManagedOssParquetRead"
@@ -3495,6 +3496,12 @@ file {
     field { name: "task_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
     field { name: "scope_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
     field { name: "object_store_read_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "objectStoreReadBytes" }
+  }
+  message_type {
+    name: "QualifiedGeneratedValueOutput"
+    field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
+    field { name: "scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
+    field { name: "object_store_write_bytes" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "objectStoreWriteBytes" }
   }
   message_type {
     name: "QualifiedNativeIndexOutput"

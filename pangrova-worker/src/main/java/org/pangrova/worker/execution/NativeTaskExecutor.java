@@ -55,6 +55,15 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private final NativeOperationLifetime globalOperations = new NativeOperationLifetime();
 
     private volatile org.pangrova.worker.catalog.NativeIndexWriteQualification nativeIndexWrite;
+    private volatile org.pangrova.worker.catalog.NativeGeneratedValueWriteQualification generatedValueWrite;
+
+    /** Installs the separately signed generated value storage writer, never an index role. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installGeneratedValueWrite(
+            org.pangrova.worker.catalog.NativeGeneratedValueWriteQualification qualification) {
+        if (generatedValueWrite != null) throw new IllegalStateException("Generated value writer already installed");
+        generatedValueWrite = java.util.Objects.requireNonNull(qualification);
+    }
     private volatile org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner managedOssReadOwner;
 
     /** Borrow the same live execution fences as the task manager that admits this Worker. */
@@ -391,6 +400,11 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             return java.util.Optional.ofNullable(prepareNativeIndexRead).orElseThrow(() ->
                     new IllegalStateException("No independently qualified Native index reader"))
                     .apply(request, catalogRuntime);
+        }
+        if (org.pangrova.worker.catalog.NativeGeneratedValueWriteQualification.containsVersionedWrite(request)) {
+            return java.util.Optional.ofNullable(generatedValueWrite).orElseThrow(() ->
+                    new IllegalStateException("No independently qualified generated value writer"))
+                    .prepare(request, catalogRuntime);
         }
         if (org.pangrova.worker.catalog.NativeIndexWriteQualification.containsIndexWrite(request)) {
             return java.util.Optional.ofNullable(nativeIndexWrite).orElseThrow(() ->

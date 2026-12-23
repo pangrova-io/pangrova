@@ -947,11 +947,21 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     /** Resolve only the original route already admitted by the independently installed index writer. */
     CatalogControlLease leaseNativeIndexOutput(ArtifactStorageAuthority authority, SecurityContext security) {
+        return leaseVersionedArtifactOutput(authority, security);
+    }
+
+    /** Resolve only the route authorized by the independently installed generated value writer. */
+    CatalogControlLease leaseGeneratedValueOutput(ArtifactStorageAuthority authority, SecurityContext security) {
+        return leaseVersionedArtifactOutput(authority, security);
+    }
+
+    private CatalogControlLease leaseVersionedArtifactOutput(ArtifactStorageAuthority authority,
+            SecurityContext security) {
         var tenant = security.getTenantId();
         var provider = ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority)
-                .orElseThrow(() -> new IllegalArgumentException("Native index needs its versioned object store"));
+                .orElseThrow(() -> new IllegalArgumentException("Artifact output needs its versioned object store"));
         if (tenant.isBlank() || security.getPrincipal().isBlank()) {
-            throw new IllegalArgumentException("Native index output requires the original authenticated tenant");
+            throw new IllegalArgumentException("Artifact output requires the original authenticated tenant");
         }
         var lease = catalogs.acquirePrivateDeclaration(authority.getCatalog(), tenant);
         try {
@@ -959,7 +969,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             var storage = provider == org.pangrova.common.enums.StorageType.OSS
                     ? NativeStorageScopeResolver.createOssCandidate(authority.getCatalog(), tenant, resolved)
                     : NativeStorageScopeResolver.create(authority.getCatalog(), tenant, resolved);
-            WorkerStorageRevisionScope.requireNativeIndexStorage(tenant, authority, storage);
+            WorkerStorageRevisionScope.requireVersionedArtifactOutput(tenant, authority, storage);
             return new CatalogControlLease(lease::close, storage);
         } catch (RuntimeException | Error failure) {
             lease.close();

@@ -333,6 +333,9 @@ message ObjectStoreExecutionBinding {
   QualifiedExternalLanceRead qualified_external_lance_read = 19;
   // Worker-local only. Never authorizes an external registration, write, or retained export.
   QualifiedManagedOssParquetRead qualified_managed_oss_parquet_read = 20;
+  // Worker-local only, from the independently enrolled original generated-value output role.
+  // Never grants Native index, source data or ordinary write permissions.
+  QualifiedGeneratedValueOutput qualified_generated_value_output = 21;
 }
 
 // Original managed Iceberg or append-only Paimon file admission. The data
@@ -379,6 +382,12 @@ message QualifiedNativeIndexRead {
   bytes task_sha256 = 2;
   bytes scope_sha256 = 3;
   uint64 object_store_read_bytes = 4;
+}
+
+message QualifiedGeneratedValueOutput {
+  bytes task_sha256 = 1;
+  bytes scope_sha256 = 2;
+  uint64 object_store_write_bytes = 3;
 }
 
 message QualifiedNativeIndexOutput {

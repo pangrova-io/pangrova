@@ -51,7 +51,7 @@ public final class WorkerNativeStorageTasks {
 
     /** The authenticated index writer supplies its one already validated private output binding. */
     static TaskRequest prepare(TaskRequest request, WorkerCatalogRuntime catalogs,
-            Optional<org.pangrova.protocol.v2.ObjectStoreExecutionBinding> originalIndexOutput) {
+            Optional<org.pangrova.protocol.v2.ObjectStoreExecutionBinding> originalArtifactOutput) {
         requireOrdinaryReaders(request);
         if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()
                 || request.hasWorkerLocalRetainedFile()) {
@@ -68,20 +68,24 @@ public final class WorkerNativeStorageTasks {
         CanonicalTaskRequests.requireTaskReadersSupported(request);
         boolean qualification = catalogs != null && catalogs.trainingArtifactQualification();
         var trainingRead = directTrainingRead(request, qualification);
-        var candidates = qualifiedArtifactBindings(request, trainingRead, qualification, originalIndexOutput);
+        var candidates = qualifiedArtifactBindings(request, trainingRead, qualification, originalArtifactOutput);
         var bindings = connectorBindings(request);
         var connectorCatalogs = java.util.Set.copyOf(bindings.keySet());
         var localArtifacts = new LinkedHashMap<CatalogExecutionBinding, ArtifactStorageAuthority>();
         for (var operator : request.getOperatorBindingsList()) {
             var artifact = operator.getOutputArtifact();
-            if (artifact.hasStorageAuthority() && !isIndependentIndexOutput(artifact, originalIndexOutput)) {
+            if (org.pangrova.protocol.storage.GeneratedValueOutputStorageContract.requiresVersionedOutput(artifact)
+                    && !isIndependentArtifactOutput(artifact, originalArtifactOutput)) {
+                throw new SecurityException("Remote generated output needs its own independently qualified Worker");
+            }
+            if (artifact.hasStorageAuthority() && !isIndependentArtifactOutput(artifact, originalArtifactOutput)) {
                 addArtifactBinding(artifact.getStorageAuthority(), qualification, bindings, localArtifacts);
             }
         }
         trainingRead.filter(TrainingReadDetail::hasStorageAuthority).ifPresent(read ->
                 addArtifactBinding(read.getStorageAuthority(), qualification, bindings, localArtifacts));
         localArtifacts.keySet().removeAll(connectorCatalogs);
-        if (bindings.isEmpty() && originalIndexOutput.isEmpty()) return request;
+        if (bindings.isEmpty() && originalArtifactOutput.isEmpty()) return request;
         if (catalogs == null) throw new IllegalStateException("Native dataset task requires Worker catalog runtime");
         var local = request.toBuilder();
         boolean retainedExport = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
@@ -108,18 +112,24 @@ public final class WorkerNativeStorageTasks {
                 local.addWorkerLocalStorageBindings(lease.storageBinding());
             }
         }
-        originalIndexOutput.ifPresent(output -> {
+        originalArtifactOutput.ifPresent(output -> {
             if (bindings.containsKey(output.getCatalog())) {
-                throw new IllegalArgumentException("Native index output cannot also authorize its source catalog");
+                throw new IllegalArgumentException("Private artifact output cannot also authorize its source catalog");
             }
             local.addWorkerLocalStorageBindings(output);
         });
         return local.build();
     }
 
-    private static boolean isIndependentIndexOutput(org.pangrova.protocol.v2.ArtifactWriteBinding artifact,
+    private static boolean isIndependentArtifactOutput(org.pangrova.protocol.v2.ArtifactWriteBinding artifact,
             Optional<org.pangrova.protocol.v2.ObjectStoreExecutionBinding> output) {
-        return output.filter(value -> value.hasQualifiedNativeIndexOutput()
+        boolean generated = org.pangrova.protocol.storage.GeneratedValueOutputStorageContract
+                .requiresVersionedOutput(artifact);
+        boolean index = artifact.getArtifactType().equals("TEXT_INDEX")
+                || artifact.getArtifactType().equals("VECTOR_INDEX");
+        return output.filter(value -> (generated ? value.hasQualifiedGeneratedValueOutput()
+                && !value.hasQualifiedNativeIndexOutput()
+                : index && value.hasQualifiedNativeIndexOutput() && !value.hasQualifiedGeneratedValueOutput())
                 && value.getCatalog().equals(artifact.getStorageAuthority().getCatalog())).isPresent();
     }
 
@@ -162,12 +172,12 @@ public final class WorkerNativeStorageTasks {
 
     private static LinkedHashMap<CatalogExecutionBinding, ArtifactStorageAuthority> qualifiedArtifactBindings(
             TaskRequest request, Optional<TrainingReadDetail> trainingRead, boolean qualification,
-            Optional<org.pangrova.protocol.v2.ObjectStoreExecutionBinding> originalIndexOutput) {
+            Optional<org.pangrova.protocol.v2.ObjectStoreExecutionBinding> originalArtifactOutput) {
         var qualified = new LinkedHashMap<CatalogExecutionBinding, ArtifactStorageAuthority>();
         if (!qualification) return qualified;
         for (var operator : request.getOperatorBindingsList()) {
             var artifact = operator.getOutputArtifact();
-            if (artifact.hasStorageAuthority() && !isIndependentIndexOutput(artifact, originalIndexOutput)
+            if (artifact.hasStorageAuthority() && !isIndependentArtifactOutput(artifact, originalArtifactOutput)
                     && ArtifactStorageAuthorityContract.isOssCandidate(artifact.getStorageAuthority())) {
                 if (request.getTaskKind() != TaskKind.TASK_KIND_BACKGROUND_EXPORT
                         || !artifact.getArtifactType().equals("TABULAR_EXPORT")
