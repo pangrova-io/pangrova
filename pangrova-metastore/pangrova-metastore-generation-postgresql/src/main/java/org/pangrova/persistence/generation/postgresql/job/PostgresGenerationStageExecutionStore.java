@@ -275,7 +275,7 @@ public final class PostgresGenerationStageExecutionStore extends PostgresGenerat
                 ? java.util.Collections.nCopies(pages.size(), new PageInputs(List.of(), List.of()))
                 : INPUTS.loadPageInputs(connection, key.tenantId(), key.jobId(),
                         pages.stream().map(PageRow::pageId).toList(), stage.pageKind());
-        var publications = PostgresGenerationPublishedInputs.load(connection, key.tenantId(),
+        var publications = PostgresGenerationPublishedInputs.load(connection, job, authority.dispatchSpec(),
                 authority.executionAnchor().executionId(), stage.template().publicationReads(),
                 inputs.stream().map(PageInputs::splits).toList());
         var result = new ArrayList<T>(pages.size());
@@ -336,7 +336,7 @@ public final class PostgresGenerationStageExecutionStore extends PostgresGenerat
                 throw new IllegalStateException("Issued durable partition inputs differ from immutable PG allocations");
             }
             var template = authority.dispatchSpec().stageGraph().requireStage(lease.stageId()).template();
-            var publications = PostgresGenerationPublishedInputs.load(connection, lease.tenantId(),
+            var publications = PostgresGenerationPublishedInputs.load(connection, job, authority.dispatchSpec(),
                     authority.executionAnchor().executionId(), template.publicationReads(), List.of(inputs.splits()));
             var evidence = prepareEvidence(connection, authority, job, lease, exchanges, publications.get(0), page);
             return Objects.requireNonNull(

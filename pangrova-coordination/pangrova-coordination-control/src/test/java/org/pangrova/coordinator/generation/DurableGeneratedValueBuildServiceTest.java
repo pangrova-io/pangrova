@@ -431,6 +431,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                     Duration.ofMinutes(1), TENANT).orElseThrow().anchor();
             var resolver = new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
                     publications, jobs, validator::validate);
+            if (vectorFixture) grantGeneratedMaintenance(db);
             verifyUnsignedDurableTemplate(db, resolver, selectedJob, column, actualSplits, selected,
                     read.executionId(), catalogWire, vectorFixture);
             assertThat(resolver.resolveRetainedTemplate(TENANT, selectedJob.sourceId(), column, SNAPSHOT,
@@ -439,7 +440,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
             assertThat(anchors.releaseLocallyDrainedQuery(read)).isTrue();
             assertThat(readReferences(db, read.executionId())).isZero();
         }
-        grantGeneratedMaintenance(db);
+        if (!vectorFixture) grantGeneratedMaintenance(db);
         var target = new GeneratedValueMaintenanceTarget(TENANT, "alice", TABLE.catalog(), TABLE.schema(),
                 TABLE.table());
         assertThat(jobs.listOwnedGeneratedValueBuilds(target)).hasSize(2)
@@ -596,7 +597,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         assertThat(readReferences(db, executionId)).isZero();
         if (vectorFixture) {
             org.pangrova.coordinator.feature.GeneratedExportTemplateFixture.verify(
-                    resolver, selected, actualSplits, TENANT, selectedJob.sourceId(), column, durable);
+                    db, resolver, selected, actualSplits, TENANT, selectedJob.sourceId(), column, durable);
             assertThat(readReferences(db, executionId)).isZero();
         }
         assertThatThrownBy(() -> resolver.prepareDurableTemplate(TENANT, selectedJob.sourceId(), column,

@@ -11,6 +11,32 @@ import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver;
 import org.pangrova.generation.execution.template.GenerationStageTemplateCodec;
+import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
+import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
+import org.pangrova.generation.api.enums.GenerationExecutionKind;
+import org.pangrova.generation.api.enums.GenerationGraphPurpose;
+import org.pangrova.generation.api.enums.GenerationJobState;
+import org.pangrova.generation.api.enums.GenerationPageKind;
+import org.pangrova.generation.api.graph.GenerationStageGraph;
+import org.pangrova.generation.api.identity.GenerationJobKey;
+import org.pangrova.generation.api.job.GenerationDispatchSpec;
+import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.generation.api.page.GenerationPage;
+import org.pangrova.generation.api.page.GenerationSplit;
+import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
+import org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures;
+import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PartitionClaim;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.protocol.execution.BoundExecutionPlan;
+import javax.sql.DataSource;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Set;
+import java.util.HexFormat;
 import org.pangrova.planner.analysis.AuthorizedStageGraph;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
 import org.pangrova.planner.api.fragment.SerializedPlanFragment;
@@ -34,7 +60,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public final class GeneratedExportTemplateFixture {
     private GeneratedExportTemplateFixture() {}
 
-    public static void verify(GeneratedValueGenerationBindingResolver resolver, ConnectorReadSelection selected,
+    public static void verify(DataSource db, GeneratedValueGenerationBindingResolver resolver,
+            ConnectorReadSelection selected,
             List<DataSplit> splits, String tenant, String source, String column,
             GeneratedValueGenerationBindingResolver.ResolvedRead original) throws Exception {
         var table = QualifiedTableName.resolve(List.of(source.split("\\.")));
@@ -72,5 +99,132 @@ public final class GeneratedExportTemplateFixture {
         assertThatThrownBy(() -> FeatureExportStageGraph.prepareUnsignedGeneratedStage(
                 stage, sink, tenant, Map.of(source, splits.subList(0, 1)), resolver))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("exactly cover");
+        verifyClaim(db, table, tenant, column, splits, prepared);
+        var physical = plan.toBuilder().setRelations(0, plan.getRelations(0).toBuilder().setRoot(
+                plan.getRelations(0).getRoot().toBuilder().clearNames().addNames("title").setInput(
+                        Rel.newBuilder().setRead(read.setCommon(RelCommon.newBuilder().setEmit(
+                                RelCommon.Emit.newBuilder().addOutputMapping(declaration.columns().indexOf("title"))))))))
+                .build();
+        var ordinary = new BoundExecutionPlan(TabularExportPlanBuilder.build(physical.toByteArray()).planBytes(),
+                List.of(sink));
+        verifyOrdinaryClaim(db, table, tenant, splits, ordinary);
     }
+
+    private static void verifyOrdinaryClaim(DataSource db, QualifiedTableName table, String tenant,
+            List<DataSplit> splits, BoundExecutionPlan prepared) throws Exception {
+        try (var owners = new CoordinatorGenerationExecutionFixtures(db)) {
+            var key = createConsumer(db, table, tenant, "title", "title", splits, prepared, "export-ordinary-column");
+            var anchor = owners.takeOwnership(tenant, key.jobId(), "ordinary-export-coordinator", 7);
+            var claim = new PartitionClaim(key, anchor, 0, 0, 0, 7, Duration.ofMinutes(1), Instant.now());
+            assertThat(ModelAuthorityFixtures.artifacts().stages(db).preparePartition(claim,
+                    evidence -> evidence).orElseThrow().publications()).isEmpty();
+            assertThat(references(db, anchor.executionId())).isZero();
+            assertThat(ModelAuthorityFixtures.artifacts().builds(db).cancelJob(
+                    tenant, key.jobId(), "fixture no Worker dispatched", Instant.now())).isTrue();
+            owners.ownership("ordinary-export-coordinator").release(key);
+        }
+    }
+
+    private static void verifyClaim(DataSource db, QualifiedTableName table, String tenant, String column,
+            List<DataSplit> splits, BoundExecutionPlan prepared) throws Exception {
+        var jobs = ModelAuthorityFixtures.artifacts().builds(db);
+        var stages = ModelAuthorityFixtures.artifacts().stages(db);
+        var anchors = new JdbcExecutionAnchorStore(db);
+        try (var owners = new CoordinatorGenerationExecutionFixtures(db)) {
+            var key = createConsumer(db, table, tenant, column, column, splits, prepared, "export-generated-sidecar");
+            var anchor = owners.takeOwnership(tenant, key.jobId(), "generated-export-coordinator", 7);
+            var claim = new PartitionClaim(key, anchor, 0, 0, 0, 7, Duration.ofMinutes(1), Instant.now());
+            assertThatThrownBy(() -> stages.preparePartition(claim, evidence -> {
+                throw new IllegalStateException("deliberate local preparation rollback");
+            })).hasMessageContaining("deliberate local preparation rollback");
+            assertThat(references(db, anchor.executionId())).isZero();
+            var issued = stages.preparePartition(claim, evidence -> evidence).orElseThrow();
+            assertThat(issued.publications()).hasSize(1);
+            var publication = issued.publications().values().iterator().next();
+            assertThat(publication.sourceObjectIds()).containsExactlyInAnyOrderElementsOf(
+                    splits.stream().map(DataSplit::getDataObjectId).toList());
+            assertThat(publication.outputs()).hasSize(2 * splits.size());
+            assertThat(references(db, anchor.executionId())).isOne();
+            assertThat(stages.prepareLeasedPartition(issued.lease(), Instant.now(), evidence -> evidence)
+                    .publications()).isEqualTo(issued.publications());
+            assertThat(references(db, anchor.executionId())).isOne();
+            assertThat(jobs.cancelJob(tenant, key.jobId(), "fixture no Worker dispatched", Instant.now())).isTrue();
+            owners.ownership("generated-export-coordinator").release(key);
+            assertThat(anchors.current(anchor.executionId())).isEmpty();
+            assertThat(references(db, anchor.executionId())).isZero();
+
+            rejectClaim(db, owners, table, tenant, "title", column, splits, prepared,
+                    "export-ungranted-column", "authorized target column");
+            var wrongSplits = splits.stream().map(split -> split.toBuilder().addPartitionValues(
+                    org.pangrova.protocol.v2.PartitionValue.newBuilder().setColumnName("tampered")).build()).toList();
+            rejectClaim(db, owners, table, tenant, column, column, wrongSplits, prepared,
+                    "export-mismatched-canonical-split", "source allocation differs");
+            var wrongCatalog = splits.stream().map(split -> split.toBuilder().setCatalog(split.getCatalog().toBuilder()
+                    .setCatalogRevision(split.getCatalog().getCatalogRevision() + 1)).build()).toList();
+            rejectClaim(db, owners, table, tenant, column, column, wrongCatalog, prepared,
+                    "export-wrong-catalog-deployment", "original fixed source hold");
+        }
+    }
+
+    private static void rejectClaim(DataSource db, CoordinatorGenerationExecutionFixtures owners,
+            QualifiedTableName table, String tenant, String authorizedColumn, String outputColumn,
+            List<DataSplit> splits, BoundExecutionPlan prepared, String jobId, String expected) throws Exception {
+        var key = createConsumer(db, table, tenant, authorizedColumn, outputColumn, splits, prepared, jobId);
+        var anchor = owners.takeOwnership(tenant, key.jobId(), "generated-export-coordinator", 7);
+        var claim = new PartitionClaim(key, anchor, 0, 0, 0, 7, Duration.ofMinutes(1), Instant.now());
+        assertThatThrownBy(() -> ModelAuthorityFixtures.artifacts().stages(db).preparePartition(claim,
+                evidence -> evidence)).isInstanceOf(IllegalStateException.class).hasMessageContaining(expected);
+        assertThat(references(db, anchor.executionId())).isZero();
+        assertThat(ModelAuthorityFixtures.artifacts().builds(db).findJob(tenant, jobId).orElseThrow().state())
+                .isEqualTo(GenerationJobState.QUEUED);
+        assertThat(ModelAuthorityFixtures.artifacts().builds(db).cancelJob(
+                tenant, key.jobId(), "fixture no Worker dispatched", Instant.now())).isTrue();
+        owners.ownership("generated-export-coordinator").release(key);
+    }
+
+    private static GenerationJobKey createConsumer(DataSource db, QualifiedTableName table, String tenant,
+            String authorizedColumn, String outputColumn, List<DataSplit> splits, BoundExecutionPlan prepared,
+            String jobId) {
+        var format = BuiltInCapabilityCatalog.tabularExportFormat();
+        var now = Instant.now();
+        var source = table.toString();
+        String snapshot = splits.get(0).getSourceSnapshot();
+        var job = new GenerationJob(tenant, jobId, "fixture/" + jobId, GenerationOutputTypeIds.TABULAR_EXPORT,
+                "1", source, snapshot, GenerationExecutionKind.EXPORT,
+                GenerationDependencySet.sourceSnapshot(source, snapshot), GenerationEmptyPartitionPolicy.FORBID,
+                "s3://warehouse/system/" + jobId, format.getFormatId(), format.getMajorVersion(),
+                format.getMinorVersion(), HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()),
+                format.getWriterBuildId(), "", jobId, 1, 0, GenerationJobState.QUEUED, 0, now, now, now);
+        var template = GenerationStageTemplateCodec.freeze(prepared, List.of());
+        var stage = GenerationStageGraph.StagePlan.of(0, 1, GenerationPageKind.RELATIONAL_PARTITION,
+                prepared.planBytes(), template, List.of(source), List.of(outputColumn), true);
+        var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
+                GenerationGraphPurpose.RELATIONAL_EXPORT, List.of(stage), List.of(), List.of());
+        var scope = new DeferredAuthorizationScope(List.of(new DeferredAuthorizationScope.TablePermission(
+                table, Set.of(authorizedColumn), Privilege.SELECT, AuthorizedReadMode.SECURITY_TRANSFORMED,
+                new DeferredAuthorizationScope.PolicySnapshot(Optional.empty(),
+                        Map.of(authorizedColumn, Optional.empty()))), new DeferredAuthorizationScope.TablePermission(
+                        table, Set.of(), Privilege.ALTER, AuthorizedReadMode.NONE,
+                        DeferredAuthorizationScope.PolicySnapshot.empty())), Optional.empty());
+        var dispatch = new GenerationDispatchSpec(jobId, graph, tenant, "alice", scope,
+                1024 * 1024, 1, 1024 * 1024, 60000);
+        var stored = splits.stream().map(split -> GenerationSplit.of(
+                split.getDataObjectId(), split.toByteArray())).toList();
+        var page = new GenerationPage(jobId, jobId + ":0", 0, 0, 0,
+                GenerationPageKind.RELATIONAL_PARTITION, stored, List.of(), 2);
+        ModelAuthorityFixtures.artifacts().builds(db).createJob(job, dispatch, List.of(page));
+        return new GenerationJobKey(tenant, jobId);
+    }
+
+    private static long references(DataSource db, String executionId) throws Exception {
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement(
+                "SELECT COUNT(*) FROM artifact_snapshot_pin_references WHERE execution_id=?")) {
+            statement.setString(1, executionId);
+            try (var rows = statement.executeQuery()) {
+                rows.next();
+                return rows.getLong(1);
+            }
+        }
+    }
+
 }

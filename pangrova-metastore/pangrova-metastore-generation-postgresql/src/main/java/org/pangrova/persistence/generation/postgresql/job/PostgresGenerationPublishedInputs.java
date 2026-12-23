@@ -5,6 +5,11 @@ import org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQu
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PublishedInput;
 
 import org.pangrova.generation.api.publication.GenerationManifest;
+import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.generation.api.job.GenerationDispatchSpec;
+import org.pangrova.generation.api.identity.GenerationJobKey;
+import org.pangrova.generation.codec.execution.GenerationSourceAllocation;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.generation.api.graph.template.GenerationStageTemplate.PublicationRead;
@@ -27,6 +32,8 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.pangrova.generation.api.constants.GenerationOutputTypeIds.TEXT_INDEX;
+import static org.pangrova.generation.api.constants.GenerationOutputTypeIds.GENERATED_COLUMN_VALUES;
+import static org.pangrova.generation.api.constants.GenerationOutputTypeIds.TABULAR_EXPORT;
 import static org.pangrova.generation.api.constants.GenerationOutputTypeIds.VECTOR_INDEX;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
 
@@ -84,10 +91,12 @@ final class PostgresGenerationPublishedInputs {
     }
 
     /** Reads publication evidence once for the union of requested sources, then verifies each page separately. */
-    static List<Map<PublicationRead, PublishedInput>> load(Connection connection, String tenantId,
-            String executionId, List<PublicationRead> reads, List<List<GenerationSplit>> partitionSplits)
+    static List<Map<PublicationRead, PublishedInput>> load(Connection connection, GenerationJob consumer,
+            GenerationDispatchSpec dispatch, String executionId, List<PublicationRead> reads,
+            List<List<GenerationSplit>> partitionSplits)
             throws SQLException {
         if (reads.isEmpty()) return Collections.nCopies(partitionSplits.size(), Map.of());
+        String tenantId = consumer.tenantId();
         var requested = partitionSplits.stream().flatMap(List::stream).map(GenerationSplit::dataObjectId)
                 .distinct().sorted().toList();
         var result = new ArrayList<Map<PublicationRead, PublishedInput>>(partitionSplits.size());
@@ -109,9 +118,61 @@ final class PostgresGenerationPublishedInputs {
                 PostgresSnapshotPinLedger.retainForExecution(connection, tenantId, read.artifactId(),
                         read.generation(), read.sourceSnapshot(), executionId);
             }
+            if (GENERATED_COLUMN_VALUES.equals(manifest.artifactType())) {
+                retainGeneratedExport(connection, consumer, dispatch, executionId, manifest, partitionSplits);
+            }
             loadPublicationWindow(connection, tenantId, manifest, read, requested, partitionSplits, result);
         }
         return result.stream().map(Map::copyOf).toList();
+    }
+
+    /** Only one exact relational source may consume a generated publication through this initial boundary. */
+    private static void retainGeneratedExport(Connection connection, GenerationJob consumer,
+            GenerationDispatchSpec dispatch, String executionId, GenerationManifest manifest,
+            List<List<GenerationSplit>> partitionSplits) throws SQLException {
+        var allocation = GenerationSourceAllocation.of(consumer);
+        if (!TABULAR_EXPORT.equals(consumer.artifactType())
+                || consumer.executionKind() != GenerationExecutionKind.EXPORT
+                || !consumer.sourceId().equals(manifest.sourceId())
+                || !consumer.sourceSnapshot().equals(manifest.sourceSnapshot()) || allocation.isVector()
+                || !consumer.jobId().equals(dispatch.jobId()) || !consumer.tenantId().equals(dispatch.tenantId())
+                || !new GenerationJobKey(consumer.tenantId(), consumer.jobId()).executionId().equals(executionId)) {
+            throw new IllegalStateException("Generated stage read lacks its exact retained export consumer");
+        }
+        String deployment = null;
+        for (var partition : partitionSplits) {
+            var splits = allocation.decode(partition, List.of(manifest.sourceId()), true);
+            for (var split : splits) {
+                if (!split.hasCatalog()) {
+                    throw new IllegalStateException("Generated export input lacks its exact catalog deployment");
+                }
+                String actual = Sha256Digests.sha256Hex(split.getCatalog().toByteArray());
+                if (deployment != null && !deployment.equals(actual)) {
+                    throw new IllegalStateException("Generated export input spans different catalog deployments");
+                }
+                deployment = actual;
+            }
+        }
+        if (deployment == null) {
+            throw new IllegalStateException("Generated export input lacks its original source coverage");
+        }
+        GeneratedValueSnapshotPinLedger.retainForDurableExport(connection, manifest, dispatch, deployment, executionId);
+    }
+
+    /** The already-fenced current catalog decoration is the only permitted historical split difference. */
+    private static boolean sameGeneratedPhysicalSplit(GenerationSplit actual, GenerationSplit original) {
+        if (original == null) return false;
+        try {
+            var selected = org.pangrova.protocol.v2.DataSplit.parseFrom(actual.canonicalSplitBytes());
+            var published = org.pangrova.protocol.v2.DataSplit.parseFrom(original.canonicalSplitBytes());
+            return selected.hasCatalog() && (!published.hasCatalog()
+                    || published.getCatalog().equals(selected.getCatalog()))
+                    && selected.toBuilder().clearCatalog().build().equals(published.toBuilder().clearCatalog().build())
+                    && org.pangrova.protocol.source.DataSplitProtoCodec.requireStableSplitId(selected)
+                            .equals(org.pangrova.protocol.source.DataSplitProtoCodec.requireStableSplitId(published));
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalStateException("Durable generated publication has malformed canonical split", malformed);
+        }
     }
 
     private static void loadPublicationWindow(Connection connection, String tenantId, GenerationManifest manifest,
@@ -133,8 +194,13 @@ final class PostgresGenerationPublishedInputs {
                 generationOutputs.add(output);
             }
         }
-        var checksums = PostgresGenerationOutputQueries.loadLockedPublishedSplitChecksums(
-                connection, tenantId, manifest.jobId(), bySource.keySet().stream().sorted().toList());
+        boolean generated = GENERATED_COLUMN_VALUES.equals(manifest.artifactType());
+        var sourceIds = bySource.keySet().stream().sorted().toList();
+        var checksums = generated ? Map.<String, String>of()
+                : PostgresGenerationOutputQueries.loadLockedPublishedSplitChecksums(
+                        connection, tenantId, manifest.jobId(), sourceIds);
+        var generatedSplits = generated ? PostgresGenerationOutputQueries.loadPublishedSourceSplits(
+                connection, tenantId, manifest.jobId(), sourceIds) : Map.<String, GenerationSplit>of();
         for (int i = 0; i < partitionSplits.size(); i++) {
             var covered = new LinkedHashSet<String>();
             var outputs = new ArrayList<>(generationOutputs);
@@ -144,11 +210,16 @@ final class PostgresGenerationPublishedInputs {
                 if (!covered.add(split.dataObjectId())) {
                     throw new IllegalStateException("Durable publication inputs repeat a physical source object");
                 }
-                if (!split.splitSha256().equalsIgnoreCase(checksums.get(split.dataObjectId()))) {
+                boolean exact = generated ? sameGeneratedPhysicalSplit(split, generatedSplits.get(split.dataObjectId()))
+                        : split.splitSha256().equalsIgnoreCase(checksums.get(split.dataObjectId()));
+                if (!exact) {
                     throw new IllegalStateException(
                             "Pinned artifact source allocation differs from durable task inputs");
                 }
                 outputs.addAll(scoped);
+            }
+            if (generated && covered.size() != partitionSplits.get(i).size()) {
+                throw new IllegalStateException("Generated export publication does not cover its exact source page");
             }
             result.get(i).put(read, new PublishedInput(manifest, outputs, covered, originalDispatch));
         }
