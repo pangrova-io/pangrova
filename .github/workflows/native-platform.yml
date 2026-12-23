@@ -655,6 +655,17 @@ jobs:
             cmake --preset dev-release -DPANGROVA_LINK_OSS_READER=ON
             cmake --build build --target pangrova_native
 
+      - name: Seal actual Native OSS qualification artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact="$NATIVE_LIB_DIR/oss-range-qualification/artifact"
+          cp "$RUNNER_TEMP/native-oss-sdk.log" "$artifact/qualification.log"
+          cd "$artifact"
+          sha256sum official-source.tar sdk-headers.tar.gz libalibabacloud-oss-cpp-sdk.a \
+            oss-range-probe probe-link.map sdk-compile-commands.json provenance.txt qualification.log > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
       - name: Seal independently linked Native OSS qualification
         run: |
           set -euo pipefail
