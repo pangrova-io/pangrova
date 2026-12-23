@@ -153,15 +153,25 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
     @Test
     @Tag("ai-provider")
     void retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows() throws Exception {
-        retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows(false);
+        retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows(false, null);
     }
 
     @Test
     void versionedS3GeneratedValuesBindTheOriginalStageInputThroughPrivateWitnessAndSdk() throws Exception {
-        retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows(true);
+        retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows(true, null);
     }
 
-    private void retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows(boolean remote) throws Exception {
+    @Test
+    void versionedOssGeneratedValuesReadOriginalInputThroughNativeSdkWireAndInstalledSdk(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path scratch) throws Exception {
+        try (var oss = new GeneratedValuesOssObjects(scratch)) {
+            retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows(true, oss);
+            oss.requireOriginalNativeReads();
+        }
+    }
+
+    private void retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows(boolean remote,
+            GeneratedValuesOssObjects oss) throws Exception {
         try (var provider = new SharedAiProvider(); var storage = IndependentStageStorage.retainedMedia()) {
             var config = provider.prepare();
             String model = config.configForPlugin("ai-inference").get("models.embedding.provider-revision-sha256");
@@ -169,9 +179,11 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
             try (var processes = IndependentLocalProcesses.indexed(config)) {
                 processes.enableRetainedExternalMediaQualification();
                 if (remote) {
-                    processes.configureGeneratedValuesS3(storage);
+                    if (oss == null) processes.configureGeneratedValuesS3(storage);
+                    else processes.configureGeneratedValuesOss(storage, oss);
                     IndependentAiProcessesE2ETest.startGeneratedTablesWithConfiguredArtifactRoot(processes, provider);
-                    processes.enrollGeneratedValuesS3(storage);
+                    if (oss == null) processes.enrollGeneratedValuesS3(storage);
+                    else processes.enrollGeneratedValuesOss(oss);
                 } else {
                     IndependentAiProcessesE2ETest.startGeneratedTables(processes, provider);
                 }
@@ -279,7 +291,8 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                     assertThat(rows.next()).isFalse();
                 }
                 requireExactInputWitnesses(db, processes.warehouse().resolve("dataset-artifacts"),
-                        name, published.manifestDigest(), dimension, rowWitness, remote ? storage : null);
+                        name, published.manifestDigest(), dimension, rowWitness, remote ? storage : null, oss);
+                if (oss != null) oss.clearRequestsAfterReplacement();
                 // These exact rows came from the published generation, not a new provider call.
                 assertThat(provider.requestCount("/v1/embeddings")).isEqualTo(beforeRead);
                 var derived = JsonMapperFactory.create().createObjectNode()
@@ -429,7 +442,7 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
      */
     private static void requireExactInputWitnesses(javax.sql.DataSource db, java.nio.file.Path artifactRoot,
             String table, String manifest, int dimension, com.fasterxml.jackson.databind.node.ArrayNode expected,
-            IndependentStageStorage remote) throws Exception {
+            IndependentStageStorage remote, GeneratedValuesOssObjects oss) throws Exception {
         var pairs = new java.util.HashMap<String, java.util.Map<String, byte[]>>();
         try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
                 SELECT o.source_object_id,o.object_role,o.opaque_uri,o.size_bytes,o.checksum_sha256,o.row_count,
@@ -458,8 +471,11 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                     if (remote == null) {
                         assertThat(rows.getString(7)).isNull();
                         content = readExactArtifact(artifactRoot, rows.getString(3), rows.getLong(4), rows.getString(5));
+                    } else if (oss != null) {
+                        content = oss.readOriginalThenReplaceLatest(rows.getString(3), rows.getLong(4),
+                                rows.getString(5), rows.getString(7), rows.getString(8), rows.getString(9));
                     } else {
-                        content = GeneratedValuesS3Fixture.readOriginalThenReplaceLatest(remote, rows.getString(3),
+                        content = GeneratedValuesVersionedFixture.readOriginalThenReplaceLatest(remote, rows.getString(3),
                                 rows.getLong(4), rows.getString(5), rows.getString(7), rows.getString(8), rows.getString(9));
                     }
                     pair.put(rows.getString(2), content);

@@ -27,8 +27,8 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Test-only independently scoped versioned generated writer, ordinary reader, and private held reader. */
-final class GeneratedValuesS3Fixture {
+/** Test-only same original signed writer/ordinary/private roles for TLS MinIO or OSS SDK wire. */
+final class GeneratedValuesVersionedFixture {
     static final String PREFIX = "warehouse/generated-values";
     static final String CATALOG = "generated_store";
     private static final String ORDINARY = "PANGROVA_GENERATED_ORDINARY_FIXTURE";
@@ -46,7 +46,7 @@ final class GeneratedValuesS3Fixture {
     private final Path privateProbe;
     private List<String> privateArgs = List.of();
 
-    private GeneratedValuesS3Fixture(Path directory, Path coordinator, GeneratedValuesOutputConfiguration.Settings output,
+    private GeneratedValuesVersionedFixture(Path directory, Path coordinator, GeneratedValuesOutputConfiguration.Settings output,
             GeneratedValuesReadConfiguration.Settings ordinary, GeneratedValuesReadConfiguration.Settings witness,
             List<String> writerArgs, List<String> readerArgs, Map<String, String> environment, Path privateProbe) {
         this.directory = directory;
@@ -60,7 +60,7 @@ final class GeneratedValuesS3Fixture {
         this.privateProbe = privateProbe;
     }
 
-    static GeneratedValuesS3Fixture qualify(IndependentStageStorage storage, IndependentLocalProcesses processes,
+    static GeneratedValuesVersionedFixture qualifyS3(IndependentStageStorage storage, IndependentLocalProcesses processes,
             String worker, Path root, LocalRuntimeArtifacts artifacts, byte[] inventory) throws Exception {
         String bucket = storage.sourceBucket();
         String uri = "s3://" + bucket + "/" + PREFIX;
@@ -101,36 +101,63 @@ final class GeneratedValuesS3Fixture {
                         + writer.accessKeyId() + "','native.storage.s3.secret-key'='" + writer.secretAccessKey()
                         + "','native.storage.s3.security-token'='" + writer.sessionToken() + "')");
             }
-            var descriptor = new PostgresCatalogDeploymentRepository(processes.metadataDataSource())
-                    .getCatalogDescriptor(CATALOG).orElseThrow();
-            var catalog = CatalogExecutionBindingFactory.from(descriptor);
-            var output = new GeneratedValuesOutputConfiguration.Settings(worker, ProcessSecurityAuthority.TENANT,
-                    uri, StorageType.S3, endpoint, "us-east-1", routing, catalog.toByteArray(), MAX);
-            var writeGeometry = new GeneratedValuesOutputConfiguration(worker, ProcessSecurityAuthority.TENANT,
-                    uri, StorageType.S3, endpoint, "us-east-1", routing, catalog, MAX);
-            var ordinary = new GeneratedValuesReadConfiguration.Settings(worker, ProcessSecurityAuthority.TENANT,
-                    uri, StorageType.S3, endpoint, "us-east-1", routing, catalog.toByteArray(), MAX, "env://" + ORDINARY);
-            var privateSettings = new GeneratedValuesReadConfiguration.Settings(worker, ProcessSecurityAuthority.TENANT,
-                    uri, StorageType.S3, endpoint, "us-east-1", routing, catalog.toByteArray(), MAX, "env://" + PRIVATE);
-            Path writerReport = Files.writeString(root.resolve("actual-versioned-generated-write"),
-                    "actual scoped versioned overwrite and foreign write denied; original=" + version);
-            Path ordinaryReport = Files.writeString(root.resolve("actual-versioned-generated-read"),
-                    "actual independent exact original version read; latest and writes denied; original=" + version);
-            Path privateProbe = Files.writeString(root.resolve("actual-private-reader-probe"),
+            return signRoles(processes, worker, root, artifacts, inventory, uri, StorageType.S3, endpoint,
+                    "us-east-1", routing, Map.of(ORDINARY, jsonCredential(reader), PRIVATE, jsonCredential(witness)),
+                    "actual scoped versioned overwrite and foreign write denied; original=" + version,
+                    "actual independent exact original version read; latest and writes denied; original=" + version,
                     "independent exact version reader; latest and writes denied; original=" + version);
-            var source = LocalRuntimeArtifacts.fixtureReleaseSourceCommit();
-            var writerArgs = LocalReleaseEvidence.GENERATED_VALUES_OUTPUT.signedArguments(
-                    Files.createDirectory(root.resolve("writer")), artifacts, source,
-                    "GENERATED_VALUES:VERSIONED_OUTPUT_V1:" + writeGeometry.sha256(),
-                    Map.of(TrustedReleaseRole.GENERATED_VALUES_VERSIONED_OUTPUT, writerReport), inventory);
-            var readerArgs = LocalReleaseEvidence.GENERATED_VALUES_READ.signedArguments(
-                    Files.createDirectory(root.resolve("ordinary")), artifacts, source,
-                    "GENERATED_VALUES:VERSIONED_READ_V1:" + ordinary.geometry().sha256(),
-                    Map.of(TrustedReleaseRole.GENERATED_VALUES_VERSIONED_READ, ordinaryReport), inventory);
-            return new GeneratedValuesS3Fixture(root, artifacts.roleArtifact("coordinator"), output, ordinary,
-                    privateSettings, writerArgs, readerArgs,
-                    Map.of(ORDINARY, jsonCredential(reader), PRIVATE, jsonCredential(witness)), privateProbe);
         }
+    }
+
+    /** OSS is the official SDK against the existing local protocol fixture, not independent cloud IAM. */
+    static GeneratedValuesVersionedFixture qualifyOss(GeneratedValuesOssObjects oss,
+            IndependentLocalProcesses processes, String worker, Path root, LocalRuntimeArtifacts artifacts,
+            byte[] inventory) throws Exception {
+        String version = oss.probeOriginal();
+        processes.command("CREATE CATALOG " + CATALOG + " WITH ('connector'='lance','warehouse'='"
+                + oss.root() + "','native.storage.oss.endpoint'='" + oss.endpoint()
+                + "','native.storage.oss.region'='cn-hangzhou','native.storage.oss.path-style-access'='true',"
+                + "'native.storage.oss.tls-enabled'='true','native.storage.oss.access-key'='"
+                + GeneratedValuesOssObjects.WRITE + "','native.storage.oss.secret-key'='"
+                + GeneratedValuesOssObjects.WRITE_SECRET + "')",
+                org.pangrova.common.client.enums.ResultProtocol.GRPC_TLS);
+        return signRoles(processes, worker, root, artifacts, inventory, oss.root(), StorageType.OSS, oss.endpoint(),
+                "cn-hangzhou", Map.of("path-style-access", "true"),
+                Map.of(ORDINARY, oss.ordinaryCredential(), PRIVATE, oss.privateCredential()),
+                "official OSS SDK wire versioned overwrite; no cloud authorization claim; original=" + version,
+                "official OSS SDK wire exact version; no cloud authorization claim; original=" + version,
+                "distinct private SDK wire exact original; no cloud authorization claim; original=" + version);
+    }
+
+    private static GeneratedValuesVersionedFixture signRoles(IndependentLocalProcesses processes, String worker, Path root,
+            LocalRuntimeArtifacts artifacts, byte[] inventory, String uri, StorageType provider, String endpoint,
+            String region, Map<String, String> routing, Map<String, String> environment, String writeProof,
+            String readProof, String privateProof) throws Exception {
+        var descriptor = new PostgresCatalogDeploymentRepository(processes.metadataDataSource())
+                .getCatalogDescriptor(CATALOG).orElseThrow();
+        var catalog = CatalogExecutionBindingFactory.from(descriptor);
+        var output = new GeneratedValuesOutputConfiguration.Settings(worker, ProcessSecurityAuthority.TENANT,
+                uri, provider, endpoint, region, routing, catalog.toByteArray(), MAX);
+        var writeGeometry = new GeneratedValuesOutputConfiguration(worker, ProcessSecurityAuthority.TENANT,
+                uri, provider, endpoint, region, routing, catalog, MAX);
+        var ordinary = new GeneratedValuesReadConfiguration.Settings(worker, ProcessSecurityAuthority.TENANT,
+                uri, provider, endpoint, region, routing, catalog.toByteArray(), MAX, "env://" + ORDINARY);
+        var privateSettings = new GeneratedValuesReadConfiguration.Settings(worker, ProcessSecurityAuthority.TENANT,
+                uri, provider, endpoint, region, routing, catalog.toByteArray(), MAX, "env://" + PRIVATE);
+        Path writerReport = Files.writeString(root.resolve("actual-versioned-generated-write"), writeProof);
+        Path ordinaryReport = Files.writeString(root.resolve("actual-versioned-generated-read"), readProof);
+        Path privateProbe = Files.writeString(root.resolve("actual-private-reader-probe"), privateProof);
+        var source = LocalRuntimeArtifacts.fixtureReleaseSourceCommit();
+        var writerArgs = LocalReleaseEvidence.GENERATED_VALUES_OUTPUT.signedArguments(
+                Files.createDirectory(root.resolve("writer")), artifacts, source,
+                "GENERATED_VALUES:VERSIONED_OUTPUT_V1:" + writeGeometry.sha256(),
+                Map.of(TrustedReleaseRole.GENERATED_VALUES_VERSIONED_OUTPUT, writerReport), inventory);
+        var readerArgs = LocalReleaseEvidence.GENERATED_VALUES_READ.signedArguments(
+                Files.createDirectory(root.resolve("ordinary")), artifacts, source,
+                "GENERATED_VALUES:VERSIONED_READ_V1:" + ordinary.geometry().sha256(),
+                Map.of(TrustedReleaseRole.GENERATED_VALUES_VERSIONED_READ, ordinaryReport), inventory);
+        return new GeneratedValuesVersionedFixture(root, artifacts.roleArtifact("coordinator"), output, ordinary,
+                privateSettings, writerArgs, readerArgs, environment, privateProbe);
     }
 
     private static software.amazon.awssdk.services.sts.model.Credentials session(StsClient sts, String bucket,

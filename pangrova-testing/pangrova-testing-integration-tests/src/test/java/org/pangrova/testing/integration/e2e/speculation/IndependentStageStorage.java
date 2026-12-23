@@ -244,6 +244,11 @@ final class IndependentStageStorage implements AutoCloseable {
                 "us-east-1", Map.of(), Map.of("path-style-access", "true"));
     }
 
+    /** Trust an additional isolated test-only OSS issuer in the same process truststore. */
+    void trustGeneratedFixture(Path root) throws Exception {
+        trust("generated-oss", root);
+    }
+
     void trustCoordinator(Path root) throws Exception {
         trust("coordinator-ca", root);
     }

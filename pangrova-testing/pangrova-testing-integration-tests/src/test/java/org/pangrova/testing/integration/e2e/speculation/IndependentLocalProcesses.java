@@ -110,7 +110,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private boolean originalSdkWrites;
     private String compactionProvider;
     private String artifactRoot;
-    private GeneratedValuesS3Fixture remoteGeneratedValues;
+    private GeneratedValuesVersionedFixture remoteGeneratedValues;
+    private Path generatedOssTrustCa;
     private int generatedWitnessCacheEpoch;
     private boolean automaticIndexRefresh;
     private boolean enforceExternalOwnership;
@@ -1365,8 +1366,27 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     /** Configure the original remote generated output destination before starting the existing processes. */
     void configureGeneratedValuesS3(IndependentStageStorage storage) throws Exception {
-        configureVersionedArtifacts(storage, GeneratedValuesS3Fixture.PREFIX);
-        allowCatalog(GeneratedValuesS3Fixture.CATALOG);
+        configureVersionedArtifacts(storage, GeneratedValuesVersionedFixture.PREFIX);
+        allowCatalog(GeneratedValuesVersionedFixture.CATALOG);
+    }
+
+    /** Keep the same ordinary process launcher; OSS is an actual SDK wire fixture, not a cloud IAM oracle. */
+    void configureGeneratedValuesOss(IndependentStageStorage storage, GeneratedValuesOssObjects oss) throws Exception {
+        configureStageStorage(storage);
+        storage.trustGeneratedFixture(oss.ca());
+        generatedOssTrustCa = oss.ca().toRealPath();
+        configureScalarArtifacts(oss.root());
+        enableOrdinaryWriteReceipts();
+        allowCatalog(GeneratedValuesVersionedFixture.CATALOG);
+    }
+
+    void enrollGeneratedValuesOss(GeneratedValuesOssObjects oss) throws Exception {
+        String id = workerId(1);
+        var registration = acceptedWorkers.get(id).request();
+        byte[] inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
+        remoteGeneratedValues = GeneratedValuesVersionedFixture.qualifyOss(oss, this, id,
+                Files.createDirectory(workspace.resolve("generated-versioned-roles")), artifacts, inventory);
+        restartGeneratedValuesVersionedWorker(null);
     }
 
     /** Independently sign actual versioned writer/ordinary reader probes, then enroll their exact live Worker. */
@@ -1374,13 +1394,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
         String id = workerId(1);
         var registration = acceptedWorkers.get(id).request();
         byte[] inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
-        remoteGeneratedValues = GeneratedValuesS3Fixture.qualify(storage, this, id,
+        remoteGeneratedValues = GeneratedValuesVersionedFixture.qualifyS3(storage, this, id,
                 Files.createDirectory(workspace.resolve("generated-versioned-roles")), artifacts, inventory);
-        restartGeneratedValuesS3Worker(null);
+        restartGeneratedValuesVersionedWorker(null);
     }
 
     /** The same original process owner is re-enrolled, with a new cold artifact cache for the private proof. */
-    private void restartGeneratedValuesS3Worker(Path observedReport) throws Exception {
+    private void restartGeneratedValuesVersionedWorker(Path observedReport) throws Exception {
         String id = workerId(1);
         var before = acceptedWorkers.get(id).request();
         byte[] inventory = CapabilityInventoryCodec.decode(before.capabilityInventory()).toByteArray();
@@ -1405,7 +1425,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     /** Test-only private witness signer after independently checked actual model/source/object observations. */
     void restartWithGeneratedInputWitnessFixture(Path observedReport) throws Exception {
         if (remoteGeneratedValues != null) {
-            restartGeneratedValuesS3Worker(observedReport);
+            restartGeneratedValuesVersionedWorker(observedReport);
             return;
         }
         String id = workerId(1);
@@ -2739,6 +2759,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             }
         }
         Path nativeOssTrust = originalOssBlobTrustCa != null ? originalOssBlobTrustCa : ossQualificationCa;
+        if (nativeOssTrust == null) nativeOssTrust = generatedOssTrustCa;
         if (nativeOssTrust == null) nativeOssTrust = ordinaryOssCompactionCa;
         if (nativeOssTrust == null && name.equals(workerId(1))) nativeOssTrust = externalReaderCa;
         if (nativeOssTrust != null && name.startsWith(nodeName + "-worker-")) {
