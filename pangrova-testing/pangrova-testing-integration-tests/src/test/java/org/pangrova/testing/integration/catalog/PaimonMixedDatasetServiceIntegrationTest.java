@@ -23,6 +23,7 @@ import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.common.connector.SnapshotPinTags;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
@@ -661,7 +662,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
             QueryDispatcher dispatch, QuerySession caller, Instant horizon, String snapshot,
             S3SdkWireFixture.Session storage) throws Exception {
         DatasetStageDerivationFixture.exercise(db, storage, access, TENANT, horizon.plusSeconds(30),
-                (proofs, original, derived, grants) -> {
+                (proofs, original, outputs, grants) -> {
                     var config = new TrainingDatasetStatementService.ExportStorage("file:/unused-export",
                             ignored -> Optional.empty(),
                             org.pangrova.coordinator.feature.DatasetPhysicalServingPolicy.unavailable(),
@@ -678,6 +679,28 @@ class PaimonMixedDatasetServiceIntegrationTest {
                     var source = service.publish(new PublishTrainingDatasetStatement(sourceName, 1), caller);
                     var sourceKey = source.definition().key();
                     var sourceRoot = store.externalMedia(sourceKey).orElseThrow();
+                    var sourceBytes = DatasetSnapshotReadAssertions.externalMediaWindow(service, sourceKey, caller,
+                            source.readManifestSha256().orElseThrow(), sourceRoot.sha256(), original.memberId(),
+                            original.offset(), Math.toIntExact(original.length()));
+                    assertThat(new String(sourceBytes, java.nio.charset.StandardCharsets.UTF_8)).isEqualTo("raw-labels");
+                    String feedback = "adjusted";
+                    var approvalTime = Instant.now();
+                    var annotationId = java.util.UUID.randomUUID();
+                    var targetMedia = new DatasetExternalMediaAnnotation.Target(
+                            source.readManifestSha256().orElseThrow(), sourceRoot.sha256(), original.memberId(),
+                            original.offset(), original.length(), "8".repeat(64));
+                    var submission = new DatasetExternalMediaAnnotation.Command(java.util.UUID.randomUUID(),
+                            annotationId, null, DatasetExternalMediaAnnotation.Action.SUBMIT, targetMedia,
+                            Sha256Digests.sha256Hex(feedback));
+                    store.appendExternalMediaAnnotation(sourceKey, submission, "stage-fixture-annotator", approvalTime);
+                    var approval = new DatasetExternalMediaAnnotation.Command(java.util.UUID.randomUUID(),
+                            annotationId, submission.eventId(), DatasetExternalMediaAnnotation.Action.APPROVE,
+                            targetMedia, submission.annotationSha256());
+                    var approvedEvent = store.appendExternalMediaAnnotation(
+                            sourceKey, approval, "stage-fixture-reviewer", approvalTime);
+                    assertThat(approvedEvent.command().annotationSha256()).isEqualTo(Sha256Digests.sha256Hex(feedback));
+                    String originalLabels = new String(sourceBytes, java.nio.charset.StandardCharsets.UTF_8);
+                    var derived = outputs.write("derived", feedback + originalLabels.substring("raw".length()));
                     var target = mediaDatasetDefinition(horizon, snapshot, derived);
                     var recipe = target.putObject("external_media_derivation").put("programVersion", "labels-v1")
                             .put("programSha256", "1".repeat(64)).put("parametersSha256", "2".repeat(64))
@@ -695,19 +718,6 @@ class PaimonMixedDatasetServiceIntegrationTest {
                     assertThat(store.externalMedia(failed)).isEmpty();
 
                     input.put("mediaRootSha256", sourceRoot.sha256());
-                    var approvalTime = Instant.now();
-                    var annotationId = java.util.UUID.randomUUID();
-                    var targetMedia = new DatasetExternalMediaAnnotation.Target(
-                            source.readManifestSha256().orElseThrow(), sourceRoot.sha256(), original.memberId(),
-                            original.offset(), original.length(), "8".repeat(64));
-                    var submission = new DatasetExternalMediaAnnotation.Command(java.util.UUID.randomUUID(),
-                            annotationId, null, DatasetExternalMediaAnnotation.Action.SUBMIT, targetMedia,
-                            "9".repeat(64));
-                    store.appendExternalMediaAnnotation(sourceKey, submission, "stage-fixture-annotator", approvalTime);
-                    var approval = new DatasetExternalMediaAnnotation.Command(java.util.UUID.randomUUID(),
-                            annotationId, submission.eventId(), DatasetExternalMediaAnnotation.Action.APPROVE,
-                            targetMedia, submission.annotationSha256());
-                    store.appendExternalMediaAnnotation(sourceKey, approval, "stage-fixture-reviewer", approvalTime);
                     recipe.putArray("annotationApprovals").addObject().put("annotationId", annotationId.toString())
                             .put("eventId", approval.eventId().toString())
                             .put("annotationSha256", approval.annotationSha256());
@@ -715,6 +725,17 @@ class PaimonMixedDatasetServiceIntegrationTest {
                     var result = service.publish(new PublishTrainingDatasetStatement(targetName, 2), caller);
                     var resultKey = result.definition().key();
                     var targetRoot = store.externalMedia(resultKey).orElseThrow();
+                    String manifest = result.readManifestSha256().orElseThrow();
+                    var targetBytes = DatasetSnapshotReadAssertions.externalMediaWindow(service, resultKey, caller,
+                            manifest, targetRoot.sha256(), derived.memberId(), derived.offset(),
+                            Math.toIntExact(derived.length()));
+                    assertThat(new String(targetBytes, java.nio.charset.StandardCharsets.UTF_8))
+                            .isEqualTo("adjusted-labels");
+                    int beforeWrongRoot = storage.wire().requests().size();
+                    assertThatThrownBy(() -> DatasetSnapshotReadAssertions.externalMediaWindow(
+                            service, resultKey, caller, manifest, sourceRoot.sha256(), derived.memberId(),
+                            derived.offset(), 1)).hasMessageContaining("original verified root");
+                    assertThat(storage.wire().requests()).hasSize(beforeWrongRoot);
                     assertThat(targetRoot.members()).singleElement()
                             .satisfies(member -> assertThat(member.object()).isEqualTo(derived.object()));
                     assertThat(store.externalMediaApprovalChainAvailable(resultKey,
@@ -743,6 +764,14 @@ class PaimonMixedDatasetServiceIntegrationTest {
                             annotationId, approval.eventId(), DatasetExternalMediaAnnotation.Action.WITHDRAW,
                             targetMedia, approval.annotationSha256());
                     store.appendExternalMediaAnnotation(sourceKey, withdrawal, "stage-fixture-reviewer", Instant.now());
+                    int beforeWithdrawn = storage.wire().requests().size();
+                    assertThatThrownBy(() -> DatasetSnapshotReadAssertions.externalMediaWindow(
+                            service, resultKey, caller, manifest, targetRoot.sha256(), derived.memberId(),
+                            derived.offset(), 1)).hasMessageContaining("original retained media lineage and approvals");
+                    assertThat(storage.wire().requests()).hasSize(beforeWithdrawn);
+                    assertThat(DatasetSnapshotReadAssertions.externalMediaWindow(service, sourceKey, caller,
+                            source.readManifestSha256().orElseThrow(), sourceRoot.sha256(), original.memberId(),
+                            original.offset(), Math.toIntExact(original.length()))).isEqualTo(sourceBytes);
                     assertThatThrownBy(() -> service.publish(new PublishTrainingDatasetStatement(targetName, 2),
                             caller)).hasMessageContaining("original retained media lineage and approvals");
                     assertThat(service.publish(new PublishTrainingDatasetStatement(sourceName, 1), caller))

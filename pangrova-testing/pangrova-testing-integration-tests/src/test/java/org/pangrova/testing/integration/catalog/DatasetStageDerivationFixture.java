@@ -38,6 +38,7 @@ import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -55,7 +56,12 @@ final class DatasetStageDerivationFixture {
     @FunctionalInterface
     interface Exercise {
         void verify(DatasetExternalMediaProofs proof, DatasetExternalMediaManifest.DeclaredMember source,
-                DatasetExternalMediaManifest.DeclaredMember derived, JdbcGrantStore grants) throws Exception;
+                OutputStage output, JdbcGrantStore grants) throws Exception;
+    }
+
+    @FunctionalInterface
+    interface OutputStage {
+        DatasetExternalMediaManifest.DeclaredMember write(String name, String content) throws Exception;
     }
 
     static void exercise(DataSource db, S3SdkWireFixture.Session session, DynamicRbacAccessControl access,
@@ -82,8 +88,7 @@ final class DatasetStageDerivationFixture {
             var location = new ObjectLocation(profile, "retained-labels");
             var source = retained(session, provider.accessor(profile), location, stage, revision,
                     "source", "raw-labels", through);
-            var derived = retained(session, provider.accessor(profile), location, stage, revision,
-                    "derived", "adjusted-labels", through);
+
             var config = new ResourceConfig().register(worker).register(new InternalAuthFilter(SECRET))
                     .register(WorkerExceptionMapper.class).register(JacksonFeature.class);
             var context = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
@@ -99,10 +104,18 @@ final class DatasetStageDerivationFixture {
                                 SECRET, new JdbcFileSpaceAuthority(db, tenants)));
                 var client = new WorkerFileClient(HttpClient.newBuilder().proxy(ProxySelector.of(null)).build(), SECRET);
                 int beforePublication = session.wire().requests().size();
-                action.verify(new DatasetExternalMediaProofs(fileAccess, client), source, derived, grants);
+                var derived = new LinkedHashMap<DatasetExternalMediaManifest.DeclaredMember, Integer>();
+                action.verify(new DatasetExternalMediaProofs(fileAccess, client), source, (name, content) -> {
+                    var member = retained(session, provider.accessor(profile), location, stage, revision,
+                            name, content, through);
+                    derived.put(member, session.wire().requests().size());
+                    return member;
+                }, grants);
                 var requests = session.wire().requests().stream().skip(beforePublication).toList();
                 requireExactProviderReads(requests, source);
-                requireExactProviderReads(requests, derived);
+                assertThat(derived).isNotEmpty();
+                derived.forEach((member, offset) -> requireExactProviderReads(
+                        session.wire().requests().stream().skip(offset).toList(), member));
             } finally {
                 server.stop();
             }

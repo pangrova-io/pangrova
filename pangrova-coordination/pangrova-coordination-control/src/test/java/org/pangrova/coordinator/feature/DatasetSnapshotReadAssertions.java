@@ -2,10 +2,13 @@ package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.file.api.access.StageObjectRetention.Window;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
 import org.pangrova.query.api.session.QuerySession;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -35,5 +38,22 @@ public final class DatasetSnapshotReadAssertions {
         var lease = lifecycle.prepareRead(request, read.intent(), now);
         assertThat(lease.state()).isEqualTo(TrainingDatasetReadState.PREPARING);
         assertThat(lifecycle.prepareRead(request, read.intent(), now)).isEqualTo(lease);
+    }
+
+    /** Exercises the exact Stage authorization, immutable media selection and Worker read used by public delivery. */
+    public static byte[] externalMediaWindow(TrainingDatasetStatementService statements, Key key,
+            QuerySession reader, String manifest, String root, String member, long offset, int length) {
+        var page = statements.externalMediaDescription(key, reader, manifest, 0, root);
+        assertThat(page.members()).anyMatch(value -> value.memberId().equals(member));
+        var selection = new DatasetExternalMediaWindowBatch.SelectedRequest(member,
+                new DatasetExternalMediaWindowBatch.Request("fixture-window", new Window(offset, length)));
+        var parts = statements.readExternalMediaWindows(key, reader, manifest, root, List.of(selection),
+                () -> assertThat(reader.queryAuthority().orElseThrow().isClosed()).isFalse());
+        assertThat(parts).singleElement().satisfies(part -> {
+            assertThat(part.memberId()).isEqualTo(member);
+            assertThat(part.part().offset()).isEqualTo(offset);
+            assertThat(part.part().length()).isEqualTo(length);
+        });
+        return parts.get(0).part().data();
     }
 }
