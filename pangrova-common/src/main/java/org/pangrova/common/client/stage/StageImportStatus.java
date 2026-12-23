@@ -3,6 +3,7 @@ package org.pangrova.common.client.stage;
 import org.pangrova.common.enums.StageImportState;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StageDiscoveryFailureCode;
@@ -19,9 +20,16 @@ public record StageImportStatus(
         @JsonProperty("requestedSources") int requestedSources,
         @JsonProperty("discoveredSources") int discoveredSources,
         @JsonProperty("manifestSha256") String manifestSha256,
-        @JsonProperty("failureCode") String failureCode) {
+        @JsonProperty("failureCode") String failureCode,
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        @JsonProperty("requestSha256") String requestSha256) {
     private static final int MAX_FAILURE_CODE_CHARS = 128;
 
+
+    public StageImportStatus(UUID importId, StageImportState state, int requestedSources, int discoveredSources,
+            String manifestSha256, String failureCode) {
+        this(importId, state, requestedSources, discoveredSources, manifestSha256, failureCode, null);
+    }
 
     public StageImportStatus {
         Objects.requireNonNull(importId, "import ID");
@@ -29,6 +37,9 @@ public record StageImportStatus(
         requireCounts(requestedSources, discoveredSources);
         requireManifest(state, requestedSources, discoveredSources, manifestSha256);
         requireFailure(state, failureCode);
+        if (requestSha256 != null && !Sha256Digests.isSha256Hex(requestSha256)) {
+            throw StageImportWire.invalid();
+        }
         if (StageDiscoveryFailureCode.matches(failureCode)
                 && (state != StageImportState.FAILED || manifestSha256 != null
                     || discoveredSources == requestedSources)) {
@@ -73,7 +84,8 @@ public record StageImportStatus(
                 StageImportWire.exactInt(fields.get("requestedSources")),
                 StageImportWire.exactInt(fields.get("discoveredSources")),
                 StageImportWire.optionalText(fields.get("manifestSha256")),
-                StageImportWire.optionalText(fields.get("failureCode")));
+                StageImportWire.optionalText(fields.get("failureCode")),
+                StageImportWire.optionalText(fields.get("requestSha256")));
     }
 
     @JsonIgnore
