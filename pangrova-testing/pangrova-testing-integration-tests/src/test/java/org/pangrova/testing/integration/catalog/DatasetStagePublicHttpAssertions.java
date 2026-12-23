@@ -191,6 +191,14 @@ final class DatasetStagePublicHttpAssertions {
                 .isEqualTo(403);
         assertThat(rejected.body()).contains("original retained media lineage and approvals")
                 .doesNotContain("providerVersion", "versionId", "objectKey", "scopeSha256");
+        String snapshotPath = withdrawn.path().replace("/external-media", "/open-snapshot");
+        var snapshot = HttpRequest.newBuilder(base.resolve(snapshotPath)).timeout(TIMEOUT)
+                .header("Authorization", "Bearer " + TOKEN).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(JsonMapperFactory.create().createObjectNode()
+                        .put("manifestSha256", withdrawn.manifest()).toString())).build();
+        var deniedSnapshot = CLIENT.send(snapshot, HttpResponse.BodyHandlers.ofString());
+        assertThat(deniedSnapshot.statusCode()).as(deniedSnapshot.body()).isEqualTo(403);
+        assertThat(deniedSnapshot.body()).doesNotContain("resultEndpoint");
         assertThat(storage.wire().requests()).hasSize(beforeRejected);
         var metadata = get(base, discover, true);
         assertThat(metadata.statusCode()).as(metadata.body()).isEqualTo(200);

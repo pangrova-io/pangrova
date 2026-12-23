@@ -763,10 +763,51 @@ class PaimonMixedDatasetServiceIntegrationTest {
                             "STORAGE_PROFILE", DatasetStageDerivationFixture.PROFILE, null, null, null));
                     assertThat(service.publish(new PublishTrainingDatasetStatement(targetName, 2), caller))
                             .isEqualTo(result);
+                    var anchorStore = new JdbcExecutionAnchorStore(db);
+                    var activeAnchor = anchorStore.tryAcquire("derived-active", "coordinator", "derived",
+                            Duration.ofMinutes(2)).orElseThrow();
+                    var preparingAnchor = anchorStore.tryAcquire("derived-preparing", "coordinator", "derived",
+                            Duration.ofMinutes(2)).orElseThrow();
+                    var forbiddenAnchor = anchorStore.tryAcquire("derived-forbidden", "coordinator", "derived",
+                            Duration.ofMinutes(2)).orElseThrow();
+                    var active = ReadRequest.snapshot(resultKey, manifest, "alice", activeAnchor.executionId(),
+                            result.definition().columns(), activeAnchor.ownerId(), activeAnchor.ownerIncarnation(),
+                            activeAnchor.fencingToken(), Instant.now().plusSeconds(60));
+                    var preparing = ReadRequest.snapshot(resultKey, manifest, "alice", preparingAnchor.executionId(),
+                            result.definition().columns(), preparingAnchor.ownerId(),
+                            preparingAnchor.ownerIncarnation(), preparingAnchor.fencingToken(),
+                            Instant.now().plusSeconds(60));
+                    var forbidden = ReadRequest.snapshot(resultKey, manifest, "alice", forbiddenAnchor.executionId(),
+                            result.definition().columns(), forbiddenAnchor.ownerId(),
+                            forbiddenAnchor.ownerIncarnation(), forbiddenAnchor.fencingToken(),
+                            Instant.now().plusSeconds(60));
+                    var intent = result.intent().orElseThrow();
+                    assertThat(store.prepareRead(active, intent, Instant.now()).state())
+                            .isEqualTo(TrainingDatasetReadState.PREPARING);
+                    assertThat(store.activateRead(active, Instant.now())).isTrue();
+                    assertThat(store.requireCurrentSnapshotRead(active, Instant.now()).state())
+                            .isEqualTo(TrainingDatasetReadState.ACTIVE);
+                    assertThat(store.prepareRead(preparing, intent, Instant.now()).state())
+                            .isEqualTo(TrainingDatasetReadState.PREPARING);
+                    assertThat(store.requestCloseIfAuthorizationRevoked(active, Instant.now())).isEmpty();
                     var withdrawal = new DatasetExternalMediaAnnotation.Command(java.util.UUID.randomUUID(),
                             annotationId, approval.eventId(), DatasetExternalMediaAnnotation.Action.WITHDRAW,
                             targetMedia, approval.annotationSha256());
-                    store.appendExternalMediaAnnotation(sourceKey, withdrawal, "alice", Instant.now());
+                    verifyWithdrawalFencesWaiter(db, store, sourceKey, withdrawal, forbidden, intent);
+                    var denial = org.pangrova.security.api.exception.AuthorizationDeniedException.class;
+                    assertThatThrownBy(() -> store.prepareRead(forbidden, intent, Instant.now()))
+                            .isInstanceOf(denial);
+                    assertThat(store.findRead(TENANT, forbidden.readId())).isEmpty();
+                    assertThatThrownBy(() -> store.activateRead(preparing, Instant.now())).isInstanceOf(denial);
+                    assertThatThrownBy(() -> store.requireCurrentSnapshotRead(active, Instant.now()))
+                            .isInstanceOf(denial);
+                    assertThat(store.requestCloseIfAuthorizationRevoked(active, Instant.now()).orElseThrow().state())
+                            .isEqualTo(TrainingDatasetReadState.CLOSING);
+                    assertThat(store.requestClose(TENANT, preparing.readId(), "alice", Instant.now())
+                            .orElseThrow().state()).isEqualTo(TrainingDatasetReadState.CLOSING);
+                    assertThat(anchorStore.releaseLocallyDrainedQuery(activeAnchor)).isTrue();
+                    assertThat(anchorStore.releaseLocallyDrainedQuery(preparingAnchor)).isTrue();
+                    assertThat(anchorStore.releaseLocallyDrainedQuery(forbiddenAnchor)).isTrue();
                     int beforeWithdrawn = storage.wire().requests().size();
                     assertThatThrownBy(() -> DatasetSnapshotReadAssertions.externalMediaWindow(
                             service, resultKey, caller, manifest, targetRoot.sha256(), derived.memberId(),
@@ -794,6 +835,65 @@ class PaimonMixedDatasetServiceIntegrationTest {
                             new DatasetStagePublicHttpAssertions.PublishedMedia(result, targetRoot),
                             new DatasetStagePublicHttpAssertions.PublishedMedia(source, sourceRoot));
                 });
+    }
+
+    private static void verifyWithdrawalFencesWaiter(DataSource db, JdbcTrainingDatasetLifecycleStore store,
+            Key source, DatasetExternalMediaAnnotation.Command withdrawal, ReadRequest waiting,
+            org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent intent) throws Exception {
+        // A transaction which already inserted WITHDRAW holds the original source version lock.
+        // Force the new public read to wait on that lock, then commit the withdrawal.
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try (var barrier = db.getConnection(); var ddl = barrier.createStatement()) {
+            ddl.execute("""
+                    CREATE FUNCTION fixture_hold_media_withdrawal() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF NEW.action = 'WITHDRAW' THEN PERFORM pg_advisory_xact_lock(94822871); END IF;
+                        RETURN NEW;
+                    END;
+                    $$;
+                    CREATE TRIGGER fixture_hold_media_withdrawal AFTER INSERT ON
+                        training_dataset_external_media_annotation_events
+                        FOR EACH ROW EXECUTE FUNCTION fixture_hold_media_withdrawal();
+                    """);
+            ddl.execute("SELECT pg_advisory_lock(94822871)");
+            var writer = pool.submit(() -> store.appendExternalMediaAnnotation(source, withdrawal,
+                    "alice", Instant.now()));
+            java.util.concurrent.Future<?> reader = null;
+            try {
+                org.awaitility.Awaitility.await("withdrawal inserted and waiting before commit")
+                        .atMost(Duration.ofSeconds(15)).until(() -> {
+                            try (var rows = ddl.executeQuery("""
+                                    SELECT EXISTS(SELECT 1 FROM pg_locks
+                                    WHERE locktype='advisory' AND objid=94822871 AND NOT granted)
+                                    """)) {
+                                return rows.next() && rows.getBoolean(1);
+                            }
+                        });
+                reader = pool.submit(() -> store.prepareRead(waiting, intent, Instant.now()));
+                org.awaitility.Awaitility.await("public read waiting on the original media ancestor")
+                        .atMost(Duration.ofSeconds(15)).until(() -> {
+                            try (var rows = ddl.executeQuery("""
+                                    SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                                    WHERE datname=current_database() AND wait_event_type='Lock'
+                                      AND query LIKE '%WITH RECURSIVE lineage(catalog_name,schema_name,%'
+                                      AND pid<>pg_backend_pid())
+                                    """)) {
+                                return rows.next() && rows.getBoolean(1);
+                            }
+                        });
+            } finally {
+                ddl.execute("SELECT pg_advisory_unlock(94822871)");
+            }
+            writer.get(15, java.util.concurrent.TimeUnit.SECONDS);
+            var blocked = reader;
+            assertThatThrownBy(() -> blocked.get(15, java.util.concurrent.TimeUnit.SECONDS))
+                    .isInstanceOf(java.util.concurrent.ExecutionException.class)
+                    .hasCauseInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+            ddl.execute("DROP TRIGGER fixture_hold_media_withdrawal ON training_dataset_external_media_annotation_events");
+            ddl.execute("DROP FUNCTION fixture_hold_media_withdrawal()");
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     private static com.fasterxml.jackson.databind.node.ObjectNode mediaDatasetDefinition(Instant horizon,

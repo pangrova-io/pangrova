@@ -90,6 +90,7 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
                     || !matchesReadShape(version, request)) {
                 throw new IllegalStateException("Training Dataset read does not match a live published range");
             }
+            requireDerivedMediaApproval(connection, request, now);
             if (purpose == TrainingReadLeasePurpose.MATERIALIZED_QUALIFICATION) {
                 requireMaterializedQualification(connection, version, request.key());
             } else if (definition.publicSourceVector()
@@ -115,6 +116,83 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
             insert(connection, request, generation, now, purpose);
             return new ReadLease(request, generation, TrainingDatasetReadState.PREPARING);
         });
+    }
+
+    /** Use the original recursive media authority, including withdrawals on any data ancestor.
+     * Lock the live ancestor rows first, then use a fresh READ COMMITTED statement: a writer that
+     * held a source version lock may have committed a withdrawal while this read was waiting.
+     */
+    private static void requireDerivedMediaApproval(Connection connection, ReadRequest request, Instant now)
+            throws SQLException {
+        requireDerivedMediaApproval(connection, request, now, false);
+    }
+
+    private static void requireDerivedMediaApproval(Connection connection, ReadRequest request, Instant now,
+            boolean closingProbe) throws SQLException {
+        if (request.strategy() != TrainingDatasetReadStrategy.SNAPSHOT) return;
+        var key = request.key();
+        // Avoid loading large definitions or locking unrelated ordinary Dataset reads.
+        try (var derived = connection.prepareStatement("""
+                SELECT jsonb_exists(definition_json,'external_media_derivation') FROM training_dataset_versions
+                WHERE tenant_id=? AND catalog_name=? AND schema_name=? AND dataset_name=? AND version=?
+                """)) {
+            JdbcTrainingDatasetLifecycleStore.bindKey(derived, key, 1);
+            try (var rows = derived.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("Original Dataset definition is missing");
+                if (!rows.getBoolean(1)) return;
+            }
+        }
+        if (closingProbe) {
+            // Acquire the target's exclusive lock before its ancestors to keep the prepare/activate/close order.
+            require(connection, key, true);
+        }
+        try (var locks = connection.prepareStatement("""
+                WITH RECURSIVE lineage(catalog_name,schema_name,dataset_name,version,depth) AS (
+                    SELECT ?::text,?::text,?::text,?::bigint,0
+                    UNION ALL
+                    SELECT recipe.original->>'catalog',recipe.original->>'schema',recipe.original->>'dataset',
+                           (recipe.original->>'version')::bigint,lineage.depth+1
+                    FROM lineage
+                    JOIN training_dataset_versions v
+                        ON (v.tenant_id,v.catalog_name,v.schema_name,v.dataset_name,v.version)
+                         = (?,lineage.catalog_name,lineage.schema_name,lineage.dataset_name,lineage.version)
+                    CROSS JOIN LATERAL (SELECT v.definition_json->'external_media_derivation'->'original'
+                                        AS original) recipe
+                    WHERE recipe.original IS NOT NULL AND lineage.depth < 16
+                )
+                SELECT l.version FROM lineage
+                JOIN training_dataset_lifecycle l
+                    ON (l.tenant_id,l.catalog_name,l.schema_name,l.dataset_name,l.version)
+                     = (?,lineage.catalog_name,lineage.schema_name,lineage.dataset_name,lineage.version)
+                JOIN training_dataset_external_media_roots r
+                    ON (r.tenant_id,r.catalog_name,r.schema_name,r.dataset_name,r.version)
+                     = (l.tenant_id,l.catalog_name,l.schema_name,l.dataset_name,l.version)
+                ORDER BY l.catalog_name,l.schema_name,l.dataset_name,l.version
+                FOR SHARE OF l,r
+                """)) {
+            locks.setString(1, key.id().catalogName());
+            locks.setString(2, key.id().schemaName());
+            locks.setString(3, key.id().datasetName());
+            locks.setLong(4, key.version());
+            locks.setString(5, key.id().tenantId());
+            locks.setString(6, key.id().tenantId());
+            try (var rows = locks.executeQuery()) {
+                while (rows.next()) {
+                    // Exhaust the bounded lock roster before evaluating the current approval snapshot.
+                }
+            }
+        }
+        try (var check = connection.prepareStatement(
+                "SELECT dataset_external_media_approval_chain_available(?,?,?,?,?,?,?)")) {
+            int i = JdbcTrainingDatasetLifecycleStore.bindKey(check, key, 1);
+            check.setString(i++, request.manifestSha256());
+            setInstant(check, i, now);
+            try (var rows = check.executeQuery()) {
+                if (rows.next() && rows.getBoolean(1)) return;
+            }
+        }
+        throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                "Derived Dataset access requires its original retained media lineage and approvals");
     }
 
     private static void requireMaterializedQualification(Connection connection,
@@ -387,6 +465,7 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
                     || !matchesReadShape(version, request)) {
                 throw new IllegalStateException("Original snapshot read no longer has its live published owner");
             }
+            requireDerivedMediaApproval(connection, request, now);
             var held = find(connection, request.key().id().tenantId(), request.readId(), false,
                     TrainingReadLeasePurpose.PUBLIC).orElseThrow();
             requireExact(held, request);
@@ -413,6 +492,7 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
             }
             try {
                 authorize(connection, request.key(), intent);
+                requireDerivedMediaApproval(connection, request, now, true);
                 return Optional.empty();
             } catch (org.pangrova.security.api.exception.AuthorizationDeniedException revoked) {
                 // A definitive policy denial is not an IO/transaction failure. Leave a durable close
@@ -442,6 +522,7 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
                     || !version.definition().retentionUntil().isAfter(now)) {
                 return false;
             }
+            requireDerivedMediaApproval(connection, request, now);
             var lease = find(connection, request.key().id().tenantId(), request.readId(), true).orElseThrow();
             requireExact(lease, request);
             if (lease.state() == TrainingDatasetReadState.ACTIVE) {

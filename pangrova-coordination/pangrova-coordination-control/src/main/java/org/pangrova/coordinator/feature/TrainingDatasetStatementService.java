@@ -809,6 +809,16 @@ public final class TrainingDatasetStatementService {
                 || lifecycle.externalMediaApprovalChainAvailable(key, manifest, clock.instant());
     }
 
+    private void requireDerivedReadAvailable(Key key, String manifest, TrainingDatasetVersion logical) {
+        var document = org.pangrova.common.json.CanonicalJsonMapper.readValueUnchecked(
+                logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+        if (document.has("external_media_derivation")
+                && !lifecycle.externalMediaApprovalChainAvailable(key, manifest, clock.instant())) {
+            throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                    "Derived Dataset access requires its original retained media lineage and approvals");
+        }
+    }
+
     /** Authenticates only the original Dataset source owner and independently scoped logical media declaration. */
     private ExternalMediaAuthority externalMediaAuthority(Key key, QuerySession caller, String manifestSha256) {
         return retainedExternalMediaAuthority(key, caller, manifestSha256, true);
@@ -817,7 +827,7 @@ public final class TrainingDatasetStatementService {
     private ExternalMediaAuthority retainedExternalMediaAuthority(Key key, QuerySession caller,
             String manifestSha256, boolean deliveringData) {
         requireExternalMediaRole();
-        var read = snapshotRead(key, caller, manifestSha256);
+        var read = snapshotRead(key, caller, manifestSha256, false, false, deliveringData);
         requireUntransformedExternalMedia(read.relation().requireReadPermissions());
         var definition = validator.validatePublic(read.logical().definitionJson(), false);
         var declaration = TrainingDatasetDefinitionValidator.externalMedia(definition).orElseThrow(
@@ -828,10 +838,6 @@ public final class TrainingDatasetStatementService {
         }
         var hold = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
         read.validateOwner().accept(hold);
-        if (deliveringData && !derivedMediaAvailable(key, manifestSha256, definition)) {
-            throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
-                    "Derived Dataset access requires its original retained media lineage and approvals");
-        }
         return new ExternalMediaAuthority(read.logical().definitionSha256(), through, declaration);
     }
 
@@ -2118,6 +2124,12 @@ public final class TrainingDatasetStatementService {
 
     private SnapshotRead snapshotRead(Key key, QuerySession caller, String manifestSha256,
             boolean privatePhysical, boolean reopenHeldOss) {
+        return snapshotRead(key, caller, manifestSha256, privatePhysical, reopenHeldOss, true);
+    }
+
+    /** Only the private supersedes audit lookup may inspect a previously withdrawn release. */
+    private SnapshotRead snapshotRead(Key key, QuerySession caller, String manifestSha256,
+            boolean privatePhysical, boolean reopenHeldOss, boolean deliveringData) {
         var candidate = requireOwner(key, caller);
         var version = requireVersion(key);
         if (privatePhysical && TrainingDatasetDefinitionValidator.isDeclaredPartition(candidate)) {
@@ -2130,6 +2142,9 @@ public final class TrainingDatasetStatementService {
                 || version.readManifestSha256()
                         .filter(value -> Sha256Digests.equalSha256(value, manifestSha256)).isEmpty()) {
             throw invalid("Dataset snapshot publication is not readable");
+        }
+        if (deliveringData) {
+            requireDerivedReadAvailable(key, manifestSha256, candidate);
         }
         var source = version.definition().source();
         boolean heldOss = reopenHeldOss && members.size() == 1
@@ -2162,6 +2177,9 @@ public final class TrainingDatasetStatementService {
         }
         var fence = DatasetRetainedSourceAuthority.pinnedFence(version, candidate, members, compiled.relation(),
                 validateOwner);
+        if (deliveringData) {
+            requireDerivedReadAvailable(key, manifestSha256, candidate);
+        }
         return new SnapshotRead(version, compiled.selectedSession().withSnapshotReadFence(fence),
                 compiled.definition().query(), intent, compiled.relation(), members, validateOwner, candidate);
     }
