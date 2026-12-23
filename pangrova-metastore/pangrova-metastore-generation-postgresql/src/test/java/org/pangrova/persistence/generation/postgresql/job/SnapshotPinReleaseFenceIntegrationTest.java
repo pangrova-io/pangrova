@@ -64,6 +64,7 @@ class SnapshotPinReleaseFenceIntegrationTest extends ContainerTestBase {
     void liveExecutionReferencePreventsReleaseUntilTheAnchorIsDeleted() throws Exception {
         try (var connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
+            publishActiveSnapshot(connection);
             PostgresSnapshotPinLedger.retainForExecution(
                     connection, TENANT, INDEX, "0", "snapshot-a", EXECUTION);
             connection.commit();
@@ -125,12 +126,11 @@ class SnapshotPinReleaseFenceIntegrationTest extends ContainerTestBase {
     void retiredDriftedPublicationRespectsGraceAndLiveReferences() throws Exception {
         Instant retiredAt = NOW.plusSeconds(20);
         try (var connection = dataSource.getConnection()) {
-            execute(connection, "INSERT INTO index_generation_manifests (index_id,generation,source_id,"
-                    + "source_snapshot,artifact_type,format_id,format_major,format_minor,schema_sha256,"
-                    + "writer_build_id,object_count,row_count,total_bytes,manifest_sha256,publication_epoch,"
-                    + "state,published_at) VALUES (?,0,'lake.raw.items','snapshot-a','TEXT_INDEX',"
-                    + "'format',1,0,?,'writer',1,1,1,?,1,'ACTIVE',?)",
-                    INDEX, "a".repeat(64), "b".repeat(64), NOW);
+            connection.setAutoCommit(false);
+            publishActiveSnapshot(connection);
+            PostgresSnapshotPinLedger.retainForExecution(
+                    connection, TENANT, INDEX, "0", "snapshot-a", EXECUTION);
+            connection.commit();
             execute(connection, "UPDATE index_descriptors SET state='STALE',"
                     + "stale_reason='native_source_snapshot_changed',updated_at=? WHERE index_id=?",
                     retiredAt, INDEX);
@@ -143,10 +143,14 @@ class SnapshotPinReleaseFenceIntegrationTest extends ContainerTestBase {
             execute(connection, "UPDATE index_descriptors SET stale_reason='schema_changed',updated_at=? "
                     + "WHERE index_id=?", retiredAt.plus(Duration.ofDays(2)), INDEX);
             assertThat(PostgresSnapshotPinLedger.cleanupCandidates(connection, 10, NOW, NOW)).isEmpty();
-            connection.setAutoCommit(false);
-            PostgresSnapshotPinLedger.retainForExecution(
-                    connection, TENANT, INDEX, "0", "snapshot-a", EXECUTION);
-            connection.commit();
+            String lateExecution = "late-execution";
+            execute(connection, "INSERT INTO execution_anchor (execution_id,owner_id,owner_incarnation,"
+                    + "fencing_token,acquired_at,expires_at) VALUES (?,'coordinator-a','incarnation-a',1,?,?)",
+                    lateExecution, NOW, NOW.plus(Duration.ofHours(1)));
+            assertThatThrownBy(() -> PostgresSnapshotPinLedger.retainForExecution(
+                    connection, TENANT, INDEX, "0", "snapshot-a", lateExecution))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("Retired Native index cannot admit a new snapshot holder");
             assertThat(PostgresSnapshotPinLedger.cleanupCandidates(connection, 10, retiredAt, retiredAt))
                     .isEmpty();
             assertThat(PostgresSnapshotPinLedger.claimCleanup(
@@ -415,6 +419,22 @@ class SnapshotPinReleaseFenceIntegrationTest extends ContainerTestBase {
             executor.shutdownNow();
             assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
         }
+    }
+
+    private static void publishActiveSnapshot(Connection connection) throws Exception {
+        // Isolate snapshot-holder fencing from physical-output reclaim obligations.
+        // The non-empty retired-output case above separately exercises that fence.
+        String manifestDigest = "b".repeat(64);
+        execute(connection, "UPDATE artifact_build_jobs SET manifest_sha256=? WHERE tenant_id=? AND job_id=?",
+                manifestDigest, TENANT, JOB);
+        execute(connection, """
+                INSERT INTO index_generation_manifests
+                (index_id,generation,source_id,source_snapshot,artifact_type,format_id,format_major,
+                 format_minor,schema_sha256,writer_build_id,object_count,row_count,total_bytes,
+                 manifest_sha256,publication_epoch,state,published_at)
+                VALUES (?,0,'lake.raw.items','snapshot-a','TEXT_INDEX','pangrova.bm25.segment',1,0,?,
+                        'writer-a',0,0,0,?,1,'ACTIVE',?)
+                """, INDEX, "a".repeat(64), manifestDigest, NOW);
     }
 
     private void insertJob() throws Exception {

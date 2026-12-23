@@ -416,15 +416,36 @@ class StructuralPolicyTest(unittest.TestCase):
         # The same-run preparation action retains the original diagnostic
         # commands. Normalize its step indentation for one exact inventory.
         macos = (ROOT / '.github/actions/prepare-macos-native-sdk/action.yml').read_text()
-        platform_steps = platform + '\n' + textwrap.indent(macos, '  ')
+        canonical, independent = platform.split('\n  native-oss-linked:\n', 1)
+        independent = independent.split('\n  native-validation:\n', 1)[0]
+        independent_names = {
+            'Setup native build environment', 'Build required Lance C FFI', 'CMake configure',
+            'Qualify pinned Native OSS SDK component', 'Build independently linked Native OSS qualification',
+        }
+        linked_name = 'Build independently linked Native OSS qualification'
+        platform_steps = canonical + '\n' + textwrap.indent(macos, '  ')
         diagnostics = {}
         for step in re.split(r'(?m)^      - name: ', platform_steps)[1:]:
             name, body = step.split('\n', 1)
             if 'uses: ./.github/actions/run-native-step' in body:
                 self.assertNotIn(name, diagnostics)
                 diagnostics[name] = body
-        self.assertEqual(set(diagnostics), set(expected))
-        self.assertEqual(platform_steps.count('uses: ./.github/actions/run-native-step'), len(expected))
+        self.assertEqual(set(diagnostics), set(expected) - {linked_name})
+        self.assertEqual(platform_steps.count('uses: ./.github/actions/run-native-step'), len(expected) - 1)
+        independent_steps = {}
+        for step in re.split(r'(?m)^      - name: ', independent)[1:]:
+            name, body = step.split('\n', 1)
+            if 'uses: ./.github/actions/run-native-step' in body:
+                self.assertNotIn(name, independent_steps)
+                independent_steps[name] = body
+        self.assertEqual(set(independent_steps), independent_names)
+        self.assertEqual(independent.count('uses: ./.github/actions/run-native-step'), len(independent_names))
+        for name, body in independent_steps.items():
+            if name != linked_name:
+                for field in ("log", "title", "command"):
+                    pattern = rf'(?m)^          {field}: (?:\|\n(?:            .*\n)+|[^\n]+)'
+                    self.assertEqual(re.search(pattern, body)[0], re.search(pattern, diagnostics[name])[0])
+        diagnostics[linked_name] = independent_steps[linked_name]
         for name, (log, title, command) in expected.items():
             with self.subTest(step=name):
                 body = diagnostics[name]
@@ -452,10 +473,10 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertNotRegex(oss_upload, r'(?m)^\s*continue-on-error:')
         self.assertIn('if-no-files-found: error', oss_upload)
         self.assertIn('path: pangrova-velox/build/oss-range-qualification/artifact/', oss_upload)
-        self.assertLess(platform.index('name: Upload classifier JAR'), platform.index(
-            'name: Build independently linked Native OSS qualification'))
-        linked = diagnostics['Build independently linked Native OSS qualification']
-        self.assertIn("if: fromJSON(inputs.platform).name == 'linux-x86_64'", linked)
+        self.assertNotIn(linked_name, canonical)
+        self.assertIn("!inputs.sdk-only && fromJSON(inputs.platform).name == 'linux-x86_64'", independent)
+        self.assertLess(independent.index('name: Qualify pinned Native OSS SDK component'),
+                        independent.index('name: Build independently linked Native OSS qualification'))
         linked_upload = platform.split('name: Upload independently linked Native OSS qualification', 1)[1].split(
             '  native-validation:', 1)[0]
         self.assertIn('if-no-files-found: error', linked_upload)
@@ -757,6 +778,7 @@ class RuntimeScopeTest(unittest.TestCase):
         positions = [action.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
         native = (WORKFLOWS / 'native-platform.yml').read_text().split('  native-build:\n', 1)[1]
+        native = native.split('\n  native-oss-linked:\n', 1)[0]
         sanitizer = SANITIZER_WORKFLOW.read_text().split('  native-tests:\n', 1)[1]
         for start, job in (('native-build', native), ('native-sanitizers', sanitizer)):
             with self.subTest(job=start):
@@ -1098,7 +1120,7 @@ class RuntimeScopeTest(unittest.TestCase):
                         action.index('Build canonical prerequisite packages'))
 
         platform_gate = workflow.split('  native-validation:\n', 1)[1]
-        self.assertIn('needs: native-build', platform_gate)
+        self.assertIn('needs: [native-build, native-oss-linked]', platform_gate)
         self.assertIn('!cancelled() && !inputs.sdk-only', platform_gate)
         self.assertIn('[[ "$NATIVE_RESULT" != success ]]', platform_gate)
 
@@ -1194,8 +1216,20 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('-am -DskipTests)', job)
         self.assertIn('python3 "$canonicalizer" "jmh-base/$jar" "$executables/base.jar"', job)
         self.assertIn('python3 "$canonicalizer" "$jar" "$executables/candidate.jar"', job)
-        self.assertIn('measure "$executables/base.jar" base', job)
-        self.assertIn('measure "$executables/candidate.jar" candidate', job)
+        sweeps = (
+            'measure "$executables/base.jar" phase1-base',
+            'measure "$executables/candidate.jar" phase2-candidate',
+            'measure "$executables/candidate.jar" phase3-candidate',
+            'measure "$executables/base.jar" phase4-base',
+        )
+        self.assertEqual([line.strip() for line in job.splitlines()
+                          if line.strip().startswith('measure "$executables/')], list(sweeps))
+        self.assertIn('record-jmh-resources.py', job)
+        self.assertIn('--phase "$2" --cpu "$cpu" --jar "$1" --receipt "target/jmh/$2.resources.jsonl"', job)
+        self.assertIn('java --add-opens=java.base/java.nio=ALL-UNNAMED -jar "$1"', job)
+        self.assertIn('-f 1 -wi 2 -i 3', job)
+        self.assertIn('target/jmh/phase1-base.json target/jmh/phase4-base.json target/jmh/base.json', job)
+        self.assertIn('target/jmh/phase2-candidate.json target/jmh/phase3-candidate.json target/jmh/candidate.json', job)
         self.assertIn('-foe true', job)
         self.assertIn('target/jmh/candidate.json target/jmh/base.json 0.10', job)
         self.assertIn('sha256sum "jmh-base/$jar" "$jar"', job)
