@@ -24,8 +24,8 @@ public record LanceOssTensorReadQualification(Set<String> cohorts, String accept
         if (cohorts.isEmpty() || cohorts.size() > LanceOssSelectedReadQualification.MAX_COHORTS
                 || cohorts.stream().anyMatch(value -> !value.startsWith(PREFIX)
                         || !Sha256Digests.isSha256Hex(value.substring(PREFIX.length())))
-                || !selected.nativeInventorySha256().equals(nativeInventorySha256)
-                || selected.acceptanceSha256().equals(acceptanceSha256)
+                || !Sha256Digests.equalSha256(selected.nativeInventorySha256(), nativeInventorySha256)
+                || Sha256Digests.equalSha256(selected.acceptanceSha256(), acceptanceSha256)
                 || !cohorts.stream().map(value -> SELECTED_PREFIX + value.substring(PREFIX.length()))
                         .allMatch(selected.cohorts()::contains)) {
             throw new IllegalArgumentException("Public tensor requires independent original selected OSS evidence");
@@ -44,7 +44,7 @@ public record LanceOssTensorReadQualification(Set<String> cohorts, String accept
             RetainedReadWorker worker) {
         java.util.Objects.requireNonNull(worker);
         var identity = new WorkerExecutionIdentity(worker.admissionDomainId(), worker.incarnationId());
-        if (!nativeInventorySha256.equals(worker.inventorySha256())
+        if (!Sha256Digests.equalSha256(nativeInventorySha256, worker.inventorySha256())
                 || !selected.cohorts().contains(LanceOssSelectedReadQualification.cohort(source, catalog, identity))
                 || !cohorts.contains(cohort(source, catalog, identity))) {
             throw new SecurityException("Lance OSS tensor does not own this original source and Worker");
