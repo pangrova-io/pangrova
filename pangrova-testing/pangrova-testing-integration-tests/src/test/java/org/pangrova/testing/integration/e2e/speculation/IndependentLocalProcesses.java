@@ -1048,6 +1048,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 mode, sourceManifest, sourceRoot, derivedManifest, derivedRoot);
     }
 
+    void verifyInstalledManagedStageMedia(String mode, String name, String manifest, String mediaRoot) throws Exception {
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python == null || python.isBlank()) throw new IllegalStateException("Installed Python wheel required");
+        verifyInstalledClient(Path.of(python), "managed_stage_media.py",
+                "Managed Stage Dataset media=" + manifest + " root=" + mediaRoot + " mode=" + mode,
+                mode, name, manifest, mediaRoot);
+    }
+
     void configureStageStorage(IndependentStageStorage storage) throws Exception {
         if (coordinator != null || stageStorage != null) {
             throw new IllegalStateException("Configure Stage storage before starting Coordinator");

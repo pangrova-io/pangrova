@@ -51,6 +51,12 @@ final class IndependentFrozenStageNativePublication {
 
     static void exercise(Path root, IndependentStageStorage storage, IndependentLocalProcesses processes)
             throws Exception {
+        exercise(root, storage, processes, false);
+    }
+
+    static void exercise(Path root, IndependentStageStorage storage, IndependentLocalProcesses processes,
+            boolean managedDataset) throws Exception {
+        if (managedDataset) processes.enableRetainedExternalMediaQualification();
         processes.enableSecondTenant();
         processes.enableInsertOnlyWriter(CATALOG, "records");
         processes.allowCatalog(CATALOG, "default");
@@ -210,6 +216,10 @@ final class IndependentFrozenStageNativePublication {
         var reference = PublishedLanceSchemaOracle.verifyStageFile(db, CATALOG, TABLE, COLUMN, storage,
                 root.resolve("reopened-stage-snapshot"), replay);
         assertThat(observeOutputObjects(storage)).isEqualTo(objectsBeforeRestart);
+        if (managedDataset) {
+            IndependentManagedStageDatasetAssertion.verify(root, storage, processes, CATALOG, TABLE, replay, reference);
+            return;
+        }
         FrozenStageRetirementAssertions.exercise(storage, processes, request, reference.publicationId(),
                 input, updatedInput);
         requireExactBytes(storage, scope, input, replay);

@@ -60,23 +60,27 @@ final class IndependentStageStorage implements AutoCloseable {
     private FrozenStageS3Route retainedMedia;
 
     IndependentStageStorage() throws Exception {
-        this(false, false);
+        this(false, false, false);
     }
 
     static IndependentStageStorage frozenStage() throws Exception {
-        return new IndependentStageStorage(true, false);
+        return new IndependentStageStorage(true, false, false);
     }
 
     static IndependentStageStorage retainedMedia() throws Exception {
-        return new IndependentStageStorage(false, true);
+        return new IndependentStageStorage(false, true, false);
     }
 
-    private IndependentStageStorage(boolean frozen, boolean media) throws Exception {
+    static IndependentStageStorage frozenManagedDataset() throws Exception {
+        return new IndependentStageStorage(true, false, true);
+    }
+
+    private IndependentStageStorage(boolean frozen, boolean media, boolean managedObjectLock) throws Exception {
         directory = Files.createTempDirectory("pangrova-stage-storage-");
         certificate = directory.resolve("minio.pem");
         truststore = directory.resolve("minio.p12");
         try {
-            start(frozen, media);
+            start(frozen, media, managedObjectLock);
         } catch (Exception | Error failure) {
             try {
                 close();
@@ -87,7 +91,7 @@ final class IndependentStageStorage implements AutoCloseable {
         }
     }
 
-    private void start(boolean frozen, boolean media) throws Exception {
+    private void start(boolean frozen, boolean media, boolean managedObjectLock) throws Exception {
         // Trust an issuer, not a self-signed server leaf. The JVM and the scoped
         // Native exact-version reader both verify this same HTTPS endpoint.
         Path server = directory.resolve("server.pem");
@@ -123,12 +127,14 @@ final class IndependentStageStorage implements AutoCloseable {
                 .credentialsProvider(credentials())
                 .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build())
                 .httpClientBuilder(Apache5HttpClient.builder().tlsTrustManagersProvider(managers::getTrustManagers));
-        if (media) clientBuilder.addPlugin(software.amazon.awssdk.services.s3.LegacyMd5Plugin.create());
+        if (media || managedObjectLock) clientBuilder.addPlugin(software.amazon.awssdk.services.s3.LegacyMd5Plugin.create());
         objects = clientBuilder.build();
         for (String bucket : List.of(source, managed)) {
             objects.createBucket(request -> {
                 request.bucket(bucket);
-                if (media && bucket.equals(source)) request.objectLockEnabledForBucket(true);
+                if ((media && bucket.equals(source)) || (managedObjectLock && bucket.equals(managed))) {
+                    request.objectLockEnabledForBucket(true);
+                }
             });
             objects.putBucketVersioning(request -> request.bucket(bucket)
                     .versioningConfiguration(value -> value.status(BucketVersioningStatus.ENABLED)));
@@ -221,6 +227,8 @@ final class IndependentStageStorage implements AutoCloseable {
     String stageLocation() { return "s3://" + source + "/input"; }
 
     int retainedMediaRequests() { return retainedMedia.retainedMediaRequests(); }
+
+    int managedQualificationRequests() { return exact.retainedMediaRequests(); }
 
     void requireRetainedMediaTraffic() {
         retainedMedia.requireRetainedMediaTraffic();

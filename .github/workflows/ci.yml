@@ -503,6 +503,7 @@ jobs:
                        'IndependentMixedPhysicalDatasetE2ETest#exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses+exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses+threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs+threeFormatMaterializationRetainsTheOriginalSelections' \
                        'PaimonMixedDatasetServiceIntegrationTest#originalStageWorkerVersionsDriveOrdinaryDerivedDatasetPublication' \
                        'IndependentDerivedStageMediaE2ETest#approvedDerivedMediaAndItsSqlRowsReopenThenDenyWithdrawnLineage' \
+                       'IndependentManagedStageDatasetE2ETest#actualManagedStagePublicationEnablesOriginalDatasetWindowAndFlight' \
                        IndependentManagedBlobPublicationE2ETest \
                        'IndependentPaimonDatasetSnapshotE2ETest#qualifiedS3SnapshotHistoryMatchesOriginalSdkReceiptsAcrossPackagedProcesses' \
                        'IndependentPaimonDatasetSnapshotE2ETest#independentlySignedManifestRelationsReopenOriginalS3VersionsThroughJdbcAndFlight' \

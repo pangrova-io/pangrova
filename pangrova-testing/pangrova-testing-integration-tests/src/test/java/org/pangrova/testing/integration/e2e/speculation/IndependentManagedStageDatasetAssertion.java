@@ -1,0 +1,214 @@
+package org.pangrova.testing.integration.e2e.speculation;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.pangrova.common.crypto.Sha256Digests;
+import software.amazon.awssdk.core.sync.RequestBody;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.config.file.FileStorageConfig;
+import org.pangrova.file.api.enums.FileSpaceType;
+import org.pangrova.filesystem.api.blob.BlobStorageFactory;
+import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
+import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
+import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
+import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.api.policy.PrivilegeGrant;
+import org.pangrova.testing.integration.control.file.FrozenStagePublicationAssertions;
+
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.ServiceLoader;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Candidate: connect the exact winning Native Stage publication, not an authored row, to Dataset custody. */
+final class IndependentManagedStageDatasetAssertion {
+    private IndependentManagedStageDatasetAssertion() {}
+
+    static void verify(Path root, IndependentStageStorage storage, IndependentLocalProcesses processes,
+            String catalog, String table, FrozenStagePublicationAssertions.Published original,
+            ExactManagedFileReference reference) throws Exception {
+        var provider = new FileStorageConfig(storage.workerProperties(root.resolve("dataset-scope-only")));
+        var location = BlobStorageFactory.requireExactManagedLocation(provider.providerProperties(),
+                ServiceLoader.load(BlobStorageFactory.class));
+        var source = original.sources().get(0);
+        assertThat(source.scopeSha256()).isEqualTo(location.revisionScopeSha256());
+        var profile = location.profile();
+        var db = processes.metadataDataSource();
+        var profiles = new JdbcStorageProfileRegistry(db);
+        assertThat(profiles.createIfAbsent(profile)).isTrue();
+        var grants = new JdbcGrantStore(db);
+        grants.addGrant(PrivilegeGrant.of("spec_target_insert", Privilege.ALL,
+                "CATALOG", "spec_catalog", "*", "*", null));
+        grants.addGrant(PrivilegeGrant.of("spec_target_insert", Privilege.SELECT,
+                "TABLE", catalog, "default", table, null));
+        for (String role : List.of("spec_process_operator", "spec_target_insert")) {
+            for (Privilege privilege : List.of(Privilege.READ_STORAGE_PROFILE, Privilege.VIEW_STORAGE_PROFILE)) {
+                grants.addGrant(PrivilegeGrant.of(role, privilege, "STORAGE_PROFILE",
+                        profile.name(), null, null, null));
+            }
+        }
+        processes.command("CREATE EXTERNAL STAGE spec_catalog.default.managed_dataset_media URL = 's3://"
+                + profile.bucket() + "/" + location.baseKey() + "' STORAGE_PROFILE = '" + profile.name() + "'",
+                ResultProtocol.GRPC_TLS);
+        for (String role : List.of("spec_process_operator", "spec_target_insert")) {
+            grants.addGrant(PrivilegeGrant.of(role, Privilege.USAGE_STAGE, "STAGE",
+                    "spec_catalog", "default", "managed_dataset_media", null));
+        }
+        var stage = new JdbcFileSpaceRegistry(db).find(FileSpaceType.STAGE, "spec_catalog", "default",
+                "managed_dataset_media").orElseThrow();
+        var revision = profiles.getCurrentRevision(profile.name()).orElseThrow();
+        var horizon = Instant.now().plus(Duration.ofMinutes(15));
+        storage.objects().putObjectRetention(r -> r.bucket(storage.managedBucket()).key(source.key())
+                .versionId(source.version()).retention(lock -> lock.mode("COMPLIANCE")
+                        .retainUntilDate(horizon.plusSeconds(60))));
+        var locked = storage.objects().headObject(r -> r.bucket(storage.managedBucket()).key(source.key())
+                .versionId(source.version()));
+        assertThat(locked.objectLockModeAsString()).isEqualTo("COMPLIANCE");
+        assertThat(locked.objectLockRetainUntilDate()).isAfter(horizon);
+        assertThat(source.key()).startsWith(location.baseKey() + "/");
+        String path = source.key().substring(location.baseKey().length() + 1);
+        var exact = location.exactRevision(path, source.version(), source.bytes());
+        assertThat(exact.scopeSha256()).isEqualTo(source.scopeSha256());
+        var member = new DatasetExternalMediaManifest.DeclaredMember("actual-import", stage.id(), stage.updatedAt(),
+                profile.name(), UUID.fromString(revision.incarnationId()), revision.revision(), path, exact,
+                source.contentSha256(), 0, source.bytes());
+        var name = catalog + ".default." + table;
+        // A wrong publication UUID must not acquire managed custody even for identical authorized bytes.
+        create(processes, "wrong_managed_ref", definition(name, original.version(), horizon, member,
+                UUID.randomUUID()));
+        var denied = processes.executeSql("ALTER TRAINING DATASET spec_catalog.default.wrong_managed_ref"
+                + " PUBLISH VERSION 1", ResultProtocol.GRPC_TLS);
+        assertThat(denied.exitCode()).isNotZero();
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT count(*) FROM training_dataset_external_media_roots
+                WHERE tenant_id=? AND catalog_name='spec_catalog' AND schema_name='default'
+                  AND dataset_name='wrong_managed_ref' AND version=1
+                """)) {
+            query.setString(1, ProcessSecurityAuthority.TENANT);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getLong(1)).isZero();
+            }
+        }
+        create(processes, "managed_stage_dataset", definition(name, original.version(), horizon, member,
+                reference.publicationId()));
+        processes.query("ALTER TRAINING DATASET spec_catalog.default.managed_stage_dataset PUBLISH VERSION 1",
+                ResultProtocol.GRPC_TLS);
+        var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+        String route = "/v1/training-datasets/spec_catalog/default/managed_stage_dataset/versions/1";
+        var status = api.get(route);
+        String manifest = status.required("manifestSha256").asText();
+        String mediaRoot = api.get(route + "/external-media?manifestSha256=" + manifest)
+                .required("mediaRootSha256").asText();
+        processes.verifyInstalledManagedStageMedia("raw", "managed_stage_dataset", manifest, mediaRoot);
+
+        // A review is independent of the source import, and the corrected artifact remains a separately retained
+        // Stage object: only the actual original Native importer result claims the managed publication UUID.
+        UUID annotation = UUID.randomUUID();
+        UUID submission = UUID.randomUUID();
+        UUID approval = UUID.randomUUID();
+        String annotationSha = Sha256Digests.sha256Hex("correct-first-byte");
+        var target = JsonMapperFactory.create().createObjectNode().put("manifestSha256", manifest)
+                .put("mediaRootSha256", mediaRoot).put("memberId", member.memberId()).put("offset", member.offset())
+                .put("length", member.length()).put("taxonomySha256", "8".repeat(64));
+        String annotationPath = route + "/external-media/annotation-events";
+        var authored = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + processes.coordinatorPort()
+                + annotationPath)).timeout(Duration.ofSeconds(30))
+                .header("Authorization", processes.insertedFixtureAuthentication().authorizationHeader())
+                .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(
+                        annotation(annotation, submission, null, "SUBMIT", annotationSha, target).toString()))
+                .build();
+        var submitted = HttpClient.newHttpClient().send(authored, HttpResponse.BodyHandlers.ofString());
+        assertThat(submitted.statusCode()).as(submitted.body()).isEqualTo(200);
+        api.json("POST", annotationPath, annotation(annotation, approval, submission, "APPROVE", annotationSha, target));
+        var bytes = storage.objects().getObjectAsBytes(r -> r.bucket(storage.managedBucket()).key(source.key())
+                .versionId(source.version())).asByteArray();
+        assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(source.contentSha256());
+        bytes[0] ^= 1;
+        String outputPath = "derived-" + UUID.randomUUID() + ".bin";
+        var uploaded = storage.objects().putObject(r -> r.bucket(storage.managedBucket()).key(location.key(outputPath))
+                .serverSideEncryption("AES256"), RequestBody.fromBytes(bytes));
+        storage.objects().putObjectRetention(r -> r.bucket(storage.managedBucket()).key(location.key(outputPath))
+                .versionId(uploaded.versionId()).retention(lock -> lock.mode("COMPLIANCE")
+                        .retainUntilDate(horizon.plusSeconds(60))));
+        var outputHead = storage.objects().headObject(r -> r.bucket(storage.managedBucket())
+                .key(location.key(outputPath)).versionId(uploaded.versionId()));
+        assertThat(outputHead.serverSideEncryptionAsString()).isEqualTo("AES256");
+        assertThat(outputHead.objectLockModeAsString()).isEqualTo("COMPLIANCE");
+        assertThat(outputHead.objectLockRetainUntilDate()).isAfter(horizon);
+        var corrected = new DatasetExternalMediaManifest.DeclaredMember("derived-output", stage.id(),
+                stage.updatedAt(), profile.name(), UUID.fromString(revision.incarnationId()), revision.revision(),
+                outputPath, location.exactRevision(outputPath, uploaded.versionId(), bytes.length),
+                Sha256Digests.sha256Hex(bytes), 0, bytes.length);
+        var correctedDef = definition(name, original.version(), horizon, corrected, null);
+        var recipe = correctedDef.putObject("external_media_derivation").put("programVersion", "first-byte-v1")
+                .put("programSha256", "1".repeat(64)).put("parametersSha256", "2".repeat(64))
+                .putNull("modelSha256").putNull("supersedes")
+                .put("outputSchemaSha256", status.required("schemaSha256").asText());
+        recipe.putObject("outputMembers").put(corrected.memberId(), corrected.objectSha256());
+        recipe.putObject("original").put("catalog", "spec_catalog").put("schema", "default")
+                .put("dataset", "managed_stage_dataset").put("version", 1).put("manifestSha256", manifest)
+                .put("mediaRootSha256", mediaRoot);
+        recipe.putArray("annotationApprovals").addObject().put("annotationId", annotation.toString())
+                .put("eventId", approval.toString()).put("annotationSha256", annotationSha);
+        create(processes, "managed_stage_derived", correctedDef);
+        processes.query("ALTER TRAINING DATASET spec_catalog.default.managed_stage_derived PUBLISH VERSION 1",
+                ResultProtocol.GRPC_TLS);
+        String derivedRoute = "/v1/training-datasets/spec_catalog/default/managed_stage_derived/versions/1";
+        String derivedManifest = api.get(derivedRoute).required("manifestSha256").asText();
+        String derivedRoot = api.get(derivedRoute + "/external-media?manifestSha256=" + derivedManifest)
+                .required("mediaRootSha256").asText();
+        processes.verifyInstalledManagedStageMedia("derived", "managed_stage_derived", derivedManifest, derivedRoot);
+        api.json("POST", annotationPath, annotation(annotation, UUID.randomUUID(), approval, "WITHDRAW",
+                annotationSha, target));
+        int beforeDenied = storage.managedQualificationRequests();
+        processes.verifyInstalledManagedStageMedia("deny", "managed_stage_derived", derivedManifest, derivedRoot);
+        assertThat(storage.managedQualificationRequests()).isEqualTo(beforeDenied);
+        processes.verifyInstalledManagedStageMedia("raw", "managed_stage_dataset", manifest, mediaRoot);
+    }
+
+    private static ObjectNode annotation(UUID annotation, UUID event, UUID predecessor, String action,
+            String digest, JsonNode target) {
+        var value = JsonMapperFactory.create().createObjectNode().put("annotationId", annotation.toString())
+                .put("eventId", event.toString()).put("action", action).put("annotationSha256", digest);
+        if (predecessor == null) {
+            value.putNull("predecessor");
+        } else {
+            value.put("predecessor", predecessor.toString());
+        }
+        value.set("target", target);
+        return value;
+    }
+
+    private static ObjectNode definition(String table, long snapshot, Instant horizon,
+            DatasetExternalMediaManifest.DeclaredMember member, UUID actualPublicationId) {
+        var result = JsonMapperFactory.create().createObjectNode().put("source_query",
+                "SELECT CAST(1 AS BIGINT) AS id FROM " + table)
+                .put("read_strategy", "SNAPSHOT").put("retention_until_epoch_ms", horizon.toEpochMilli());
+        result.putObject("source_snapshots").put(table, Long.toString(snapshot));
+        result.putObject("schema").put("id", "BIGINT");
+        result.putArray("lineage").add(table);
+        result.set("external_media", JsonMapperFactory.create().valueToTree(
+                new DatasetExternalMediaManifest.Declaration(List.of(member),
+                        actualPublicationId == null ? Map.of() : Map.of(member.memberId(), actualPublicationId))));
+        return result;
+    }
+
+    private static void create(IndependentLocalProcesses processes, String name, ObjectNode definition)
+            throws Exception {
+        processes.query("CREATE TRAINING DATASET spec_catalog.default." + name + " VERSION 1 AS '"
+                + definition.toString().replace("'", "''") + "'", ResultProtocol.GRPC_TLS);
+    }
+}
