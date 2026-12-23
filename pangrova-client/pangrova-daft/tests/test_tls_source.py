@@ -143,3 +143,53 @@ class DaftTlsSourceTest(unittest.TestCase):
         closed = sum(event[0] == "DELETE" and event[1].startswith("/v1/training-datasets/reads/")
                      for event in rest.events)
         self.assertEqual(closed, rest.opened)
+
+    def test_actual_daft_prediction_artifact_to_original_bounded_driver_file_stage(self):
+        from tempfile import TemporaryDirectory
+        import daft
+        from ecosystem_file_driver_fixture import submit_exact_bounded_framework_payload
+        from pangrova.integrations import ApplicationCheckpoint
+        path, flight_type, rest_type = _load_fixture()
+        cert, key = path / "tls/localhost-cert.pem", path / "tls/localhost-key.pem"
+        flight = flight_type((cert.read_bytes(), key.read_bytes()))
+        flight.rows = [(1 << 53) + 1 + i for i in range(7)]
+        thread = Thread(target=flight.serve)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(flight.shutdown)
+        rest = rest_type(flight, tls=(str(cert), str(key)))
+        self.addCleanup(rest.close)
+        rest.manifest.update(columns=["id"], splitRowCounts={"all": 7})
+        rest.segments = [(0, 4, 48 << 20), (4, 7, 48 << 20)]
+        with rest.client("framework-token") as client:
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        selected = InputSelection(manifest, "MATERIALIZED", ("id",),
+                                  ReadBudget(3, 1024 * 1024, 4, 1, 30), 1, 4)
+        source = DatasetSource(selected, WorkerClientFactory(__name__, "_fixture_connect"),
+                               pa.schema([("id", pa.int64())]), partitions=1)
+        shard = selected.shard(0, 1)
+        previous = ApplicationCheckpoint.begin(shard, "actual-daft-driver")
+        candidate = previous.next(previous.cursor.advance(shard.request.start, shard.request.stop))
+        # The original immutable source contract bounds the entire fixture
+        # to three rows, not an arbitrary driver materialization or fake ordinal.
+        with patch(__name__ + "._fixture_connect", side_effect=lambda: rest.client("framework-token")):
+            result = source.read().with_column("prediction", (daft.col("id") - (1 << 53)) * 3 + 7).to_pydict()
+        rows = sorted(zip(result["id"], result["prediction"], strict=True))
+        expected = [((1 << 53)+1+i, (i+1)*3+7) for i in range(1, 4)]
+        self.assertEqual(rows, expected)
+        self.assertEqual(rest.opened, 1)
+        self.assertEqual(sum(event[0] == "DELETE" and event[1].startswith("/v1/training-datasets/reads/")
+                             for event in rest.events), 1)
+        payload = b"".join(struct.pack("<qq", value, prediction) for value, prediction in rows)
+        independent = b"".join(struct.pack("<qq", value, prediction) for value, prediction in expected)
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            with self.assertRaisesRegex(ValueError, "independent bounded artifact oracle"):
+                submit_exact_bounded_framework_payload(previous, candidate, payload + b"x", independent,
+                                                       directory, path / "tls")
+            self.assertFalse((directory / "driver.db").exists())
+            committed, state = submit_exact_bounded_framework_payload(previous, candidate, payload, independent,
+                                                                       directory, path / "tls")
+            self.assertEqual(committed, candidate)
+            self.assertEqual(state["put"], 1)
+            self.assertEqual(state["stage"], 1)

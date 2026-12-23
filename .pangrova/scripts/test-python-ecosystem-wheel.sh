@@ -54,6 +54,7 @@ cp -a "$work/$sibling/tests/." "$work/contracts/"
 cp "$work/$sdk/tests/stage_output_fixture.py" "$work/contracts/"
 cp "$work/$sdk/tests/ecosystem_tls_worker.py" "$work/contracts/"
 cp "$work/$sdk/tests/ecosystem_typed_fixture.py" "$work/contracts/"
+cp "$work/$sdk/tests/ecosystem_file_driver_fixture.py" "$work/contracts/"
 if [[ "$adapter" == ray ]]; then
     cp "$work/$sibling/acceptance/ray_train_inference.py" "$work/contracts/"
 else
@@ -67,6 +68,7 @@ if [[ "$adapter" == ray || "$adapter" == daft ]]; then
         tar -xf - -C "$work"
     mkdir -p "$work/ray-fixture/tls"
     cp "$work/$sdk/tests/test_dataset_client.py" "$work/ray-fixture/"
+    cp "$work/$sdk/tests/test_client.py" "$work/ray-fixture/"
     cp "$work/$tls/localhost-cert.pem" "$work/$tls/localhost-key.pem" "$work/ray-fixture/tls/"
     export PANGROVA_RAY_TLS_FIXTURE_DIR="$work/ray-fixture"
     export PANGROVA_DAFT_TLS_FIXTURE_DIR="$work/ray-fixture"

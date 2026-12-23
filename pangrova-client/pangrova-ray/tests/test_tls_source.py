@@ -197,3 +197,62 @@ class RayTlsSourceTest(unittest.TestCase):
         finally:
             ray.shutdown()
         self.exact_reads_closed()
+
+    def test_actual_ray_prediction_artifact_to_original_bounded_driver_file_stage(self):
+        import struct
+        from tempfile import TemporaryDirectory
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        import ray
+        from ecosystem_file_driver_fixture import submit_exact_bounded_framework_payload
+        from pangrova.integrations import ApplicationCheckpoint, InputSelection, ReadBudget, WorkerClientFactory
+        from pangrova_ray import ORDINAL, RayReadPlan, read_dataset
+
+        selection = InputSelection(self.manifest, "MATERIALIZED", ("id",),
+                                   ReadBudget(3, 1024 * 1024, 4, 1, 30), 1, 4)
+        plan = RayReadPlan(selection, WorkerClientFactory("ecosystem_tls_worker", "connect"),
+                           pa.schema([("id", pa.int64())]), 1, 1024)
+        request = plan.shards[0].request
+        previous = ApplicationCheckpoint.begin(plan.shards[0], "actual-ray-driver")
+        candidate = previous.next(previous.cursor.advance(request.start, request.stop))
+
+        driver_pid = os.getpid()
+
+        def predict(batch):
+            if os.getpid() == driver_pid:
+                raise RuntimeError("Prediction must run in the actual Ray worker")
+            values = pc.subtract(batch["id"], pa.scalar(1 << 53, type=pa.int64()))
+            return pa.table({ORDINAL: batch[ORDINAL], "id": batch["id"],
+                             "prediction": pc.add(pc.multiply(values, 3), 7)})
+
+        cert = str(_fixture_dir() / "tls/localhost-cert.pem")
+        try:
+            ray.init(num_cpus=2, include_dashboard=False, log_to_driver=False,
+                     runtime_env={"env_vars": {
+                         "PYTHONPATH": str(Path(__file__).resolve().parent),
+                         "PANGROVA_ECOSYSTEM_TEST_ENDPOINT": f"https://localhost:{self.rest.http.server_port}",
+                         "PANGROVA_ECOSYSTEM_TEST_CERT": cert,
+                         "PANGROVA_ECOSYSTEM_DRIVER_PID": str(driver_pid)}})
+            # The exact original selection admits three rows only. Explicit
+            # bounded take(4) detects unexpected extras, never a corpus collect.
+            rows = read_dataset(plan, concurrency=1).map_batches(
+                predict, batch_format="pyarrow", concurrency=1).take(4)
+            rows = sorted((row[ORDINAL], row["id"], row["prediction"]) for row in rows)
+        finally:
+            ray.shutdown()
+        expected = [(i, (1 << 53)+1+i, (i+1)*3+7) for i in range(1, 4)]
+        self.assertEqual(rows, expected)
+        self.exact_reads_closed()
+        payload = b"".join(struct.pack("<qq", value, prediction) for _, value, prediction in rows)
+        independent = b"".join(struct.pack("<qq", value, prediction) for _, value, prediction in expected)
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            with self.assertRaisesRegex(ValueError, "independent bounded artifact oracle"):
+                submit_exact_bounded_framework_payload(previous, candidate, payload + b"x", independent,
+                                                       directory, _fixture_dir() / "tls")
+            self.assertFalse((directory / "driver.db").exists())
+            committed, state = submit_exact_bounded_framework_payload(previous, candidate, payload, independent,
+                                                                       directory, _fixture_dir() / "tls")
+            self.assertEqual(committed, candidate)
+            self.assertEqual(state["put"], 1)
+            self.assertEqual(state["stage"], 1)
