@@ -106,7 +106,7 @@ def _canonical_java_json(value) -> bytes:
 def canonical_declaration(declaration: dict) -> bytes:
     """Normalize at most eight declared members exactly as the immutable server declaration."""
     if (type(declaration) is not dict or not {"members"} <= set(declaration)
-            or set(declaration) - {"members", "managedPublications"}
+            or set(declaration) - {"members", "managedPublications", "sourceAssociations"}
             or type(declaration["members"]) is not list
             or not 1 <= len(declaration["members"]) <= _PAGE_MEMBERS):
         raise ValueError("Invalid bounded Dataset media declaration")
@@ -119,6 +119,14 @@ def canonical_declaration(declaration: dict) -> bytes:
     if (len(ids) != len(members) or type(managed) is not dict or not set(managed) <= ids
             or any(not _canonical_uuid(value) for value in managed.values())):
         raise ValueError("Invalid original managed publication or duplicate member")
+    associations = declaration.get("sourceAssociations", {})
+    if (type(associations) is not dict
+            or (associations and (set(associations) != ids or managed
+                or any(type(value) is not str or not value.strip()
+                       or len(value.encode("utf-8")) > 2048
+                       or len(value.split(".")) != 3 or any(not part.strip() for part in value.split("."))
+                       for value in associations.values())))):
+        raise ValueError("Paged media source association must cover every ordinary member")
     targets = set()
     bytes_to_verify = 0
     for member in members:
@@ -135,6 +143,8 @@ def canonical_declaration(declaration: dict) -> bytes:
     canonical = {"members": members}
     if managed:
         canonical["managedPublications"] = managed
+    if associations:
+        canonical["sourceAssociations"] = associations
     wire = _canonical_java_json(canonical)
     if len(wire) > 65536:
         raise ValueError("Dataset declaration page exceeds its byte bound")

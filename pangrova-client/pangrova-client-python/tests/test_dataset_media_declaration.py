@@ -32,6 +32,19 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
                       'length': 31}]}
         header = {"format": FORMAT, "memberCount": 1, "rootSha256": "2cb318e15fe1fdeae79ad162506bf810d9b83cf7c9c2690cb18d905f5f223ffa"}
         self.assertEqual(leaf_sha256(0, declaration), header["rootSha256"])
+        # Independent canonical leaf also verified by the original Java Merkle owner.
+        mapped = dict(declaration, sourceAssociations={"clip-a": "cat.raw.a"})
+        self.assertEqual(leaf_sha256(0, mapped),
+                         "cd3be09e484db10657a3cfc09180a5d3632eccdfbe24257de10759579cb13b98")
+        changed = dict(mapped, sourceAssociations={"clip-a": "cat.raw.b"})
+        self.assertNotEqual(leaf_sha256(0, mapped), leaf_sha256(0, changed))
+        for mapping in ({"wrong": "cat.raw.a"}, {"clip-a": "cat.raw.a", "extra": "cat.raw.b"}):
+            with self.assertRaisesRegex(ValueError, "cover every ordinary member"):
+                leaf_sha256(0, dict(declaration, sourceAssociations=mapping))
+        with self.assertRaisesRegex(ValueError, "cover every ordinary member"):
+            leaf_sha256(0, dict(mapped, managedPublications={"clip-a": declaration["members"][0]["stageId"]}))
+        with build_media_declaration([mapped]) as expanded:
+            self.assertEqual(expanded.header["rootSha256"], leaf_sha256(0, mapped))
         client = Mock()
         client._request_json.return_value = (200, header)
         self.assertEqual(append_media_declaration(client, "lake", "ml", "large", 1,

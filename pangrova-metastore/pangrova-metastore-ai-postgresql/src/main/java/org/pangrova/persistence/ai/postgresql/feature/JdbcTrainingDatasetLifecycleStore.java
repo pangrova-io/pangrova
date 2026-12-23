@@ -91,10 +91,10 @@ public final class JdbcTrainingDatasetLifecycleStore
     public Version createWithSources(TrainingDatasetVersion catalogVersion, Definition definition,
             List<DatasetSourceHold> input, boolean ifNotExists, Instant now) {
         var holds = DatasetSourceHold.validate(input, definition, catalogVersion.sourceSnapshots());
-        var association = org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.require(
+        var multiMedia = org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.multi(
                 CanonicalJsonMapper.readValueUnchecked(catalogVersion.definitionJson(),
                         com.fasterxml.jackson.databind.JsonNode.class));
-        if (!association.isEmpty() && !definition.publicSnapshotVector()) {
+        if (multiMedia && !definition.publicSnapshotVector()) {
             throw new IllegalArgumentException("Multi-source external media requires its original public vector");
         }
         if (!definition.key().equals(new Key(catalogVersion.id(), catalogVersion.version()))
@@ -224,6 +224,7 @@ public final class JdbcTrainingDatasetLifecycleStore
             var version = requirePagedProofOwner(connection, key, intent, now);
             var page = JdbcDatasetExternalMediaRoots.pagedDeclaration(
                     connection, key, pagedHeader(connection, key), ordinal).orElseThrow();
+            requireOriginalPagedSourceAssociation(connection, key, page.declaration());
             JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, version.definition().source(),
                     version.definition().pinOwner(), page.declaration());
             return JdbcDatasetPagedMediaAuthorization.record(connection, key, expected, ordinal);
@@ -360,6 +361,7 @@ public final class JdbcTrainingDatasetLifecycleStore
                     || !version.definition().retentionUntil().equals(proof.retainThrough())) {
                 throw new IllegalStateException("Media proof differs from its immutable original Dataset");
             }
+            requireOriginalPagedSourceAssociation(connection, key, page.declaration());
             page.declaration().require(proof);
             JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, version.definition().source(),
                     version.definition().pinOwner(), page.declaration());
@@ -367,6 +369,14 @@ public final class JdbcTrainingDatasetLifecycleStore
             JdbcDatasetExternalMediaRoots.commitPagedProof(connection, key, ordinal, proof);
             return null;
         });
+    }
+
+    private static void requireOriginalPagedSourceAssociation(Connection connection, Key key,
+            DatasetExternalMediaManifest.Declaration declaration) throws SQLException {
+        var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+        var document = CanonicalJsonMapper.readValueUnchecked(logical.definitionJson(),
+                com.fasterxml.jackson.databind.JsonNode.class);
+        org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.requirePage(document, declaration);
     }
 
     @Override
@@ -394,6 +404,8 @@ public final class JdbcTrainingDatasetLifecycleStore
             var definition = CanonicalJsonMapper.readValueUnchecked(logical.definitionJson(),
                     com.fasterxml.jackson.databind.JsonNode.class);
             var header = DatasetMediaPageDeclaration.readHeader(definition.get("external_media"));
+            org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.requirePage(
+                    definition, page.declaration());
             var qualityNode = definition.get("external_media_quality");
             var quality = qualityNode == null ? null
                     : DatasetPagedMediaQualityDeclaration.readHeader(qualityNode, header);
@@ -1433,7 +1445,7 @@ public final class JdbcTrainingDatasetLifecycleStore
                     logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
             var declared = definition.get("external_media");
             var association = org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.require(definition);
-            if (!association.isEmpty()) {
+            if (org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.multi(definition)) {
                 if (!version.definition().publicSnapshotVector()) {
                     throw new IllegalStateException("Multi-source external media requires its original public vector");
                 }
@@ -1559,8 +1571,7 @@ public final class JdbcTrainingDatasetLifecycleStore
         var logical = JdbcDatasetDefinitions.requireLogical(connection, input);
         var sourceDefinition = CanonicalJsonMapper.readValueUnchecked(
                 logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
-        if (!org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.require(sourceDefinition)
-                .isEmpty()) {
+        if (org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.multi(sourceDefinition)) {
             throw new IllegalStateException("Derived media cannot borrow the multi-source association cohort");
         }
         var mediaDefinition = sourceDefinition.required("external_media");

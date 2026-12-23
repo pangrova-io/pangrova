@@ -32,6 +32,42 @@ class DatasetMediaPageDeclarationTest {
     }
 
     @Test
+    void exactPagedSourceAssociationChangesLeafAndMatchesIndependentPython() {
+        var stage = UUID.fromString("58970be2-1392-412c-86a1-3d6d3d961a24");
+        var profile = UUID.fromString("9b4efa82-b028-4acc-872a-2f7a4ad35e8c");
+        var object = new ExactObjectRevision(StorageType.S3, "b".repeat(64), "stage/media.bin", "old", 100);
+        var member = new DatasetExternalMediaManifest.DeclaredMember("clip-a", stage,
+                Instant.parse("2031-01-01T00:00:00Z"), "media", profile, 7, "media.bin",
+                object, "a".repeat(64), 11, 31);
+        var mapped = new DatasetExternalMediaManifest.Declaration(
+                List.of(member), Map.of(), Map.of("clip-a", "cat.raw.a"));
+        var page = new DatasetMediaPageDeclaration.Page(0, mapped, List.of());
+        var header = new DatasetMediaPageDeclaration.Header(DatasetMediaPageDeclaration.FORMAT, 1,
+                "cd3be09e484db10657a3cfc09180a5d3632eccdfbe24257de10759579cb13b98");
+        assertThat(page.require(header)).isEqualTo(header.rootSha256());
+        var sources = java.util.Set.of("cat.raw.a", "cat.raw.b");
+        DatasetExternalMediaSourceAssociation.requirePage(sources, mapped);
+        var changed = new DatasetExternalMediaManifest.Declaration(
+                List.of(member), Map.of(), Map.of("clip-a", "cat.raw.b"));
+        assertThatThrownBy(() -> new DatasetMediaPageDeclaration.Page(0, changed, List.of()).require(header))
+                .hasMessageContaining("immutable root");
+        assertThatThrownBy(() -> DatasetExternalMediaSourceAssociation.requirePage(sources,
+                new DatasetExternalMediaManifest.Declaration(List.of(member))))
+                .hasMessageContaining("every ordinary member");
+        assertThatThrownBy(() -> new DatasetExternalMediaManifest.Declaration(
+                List.of(member), Map.of(), Map.of("clip-a", "cat.raw.a", "extra", "cat.raw.b")))
+                .hasMessageContaining("cover every ordinary member");
+        assertThatThrownBy(() -> DatasetExternalMediaSourceAssociation.requirePage(sources,
+                new DatasetExternalMediaManifest.Declaration(List.of(member), Map.of(),
+                        Map.of("clip-a", "outside.raw.source")))).hasMessageContaining("exact original source vector");
+        assertThatThrownBy(() -> DatasetExternalMediaSourceAssociation.requirePage(java.util.Set.of(), mapped))
+                .hasMessageContaining("Singleton");
+        assertThatThrownBy(() -> new DatasetExternalMediaManifest.Declaration(
+                List.of(member), Map.of("clip-a", stage), Map.of("clip-a", "cat.raw.a")))
+                .hasMessageContaining("cover every ordinary member");
+    }
+
+    @Test
     void canonicalMapKeysMatchPythonUtf16AndRetainOriginalControlEscapes() {
         var stage = UUID.fromString("58970be2-1392-412c-86a1-3d6d3d961a24");
         var profile = UUID.fromString("9b4efa82-b028-4acc-872a-2f7a4ad35e8c");

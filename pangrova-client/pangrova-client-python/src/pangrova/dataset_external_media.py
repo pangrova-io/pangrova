@@ -76,8 +76,7 @@ class ExternalMediaManifest:
             raise ValueError("Invalid retained Dataset external media manifest")
         sources = {source.source_id for source in self.dataset.source_versions}
         if (len(sources) == 1 and any(member.source_id is not None for member in self.members)
-                or len(sources) > 1 and (self.proof_format is not None
-                    or any(member.source_id not in sources for member in self.members))):
+                or len(sources) > 1 and any(member.source_id not in sources for member in self.members)):
             raise ValueError("External media members differ from the original source vector")
 
 
@@ -175,8 +174,6 @@ def _iter_external_media_pages(
             observed_count = response.get("memberCount")
             fields = {"manifestSha256", "mediaRootSha256", "page", "nextPage", "members"}
             if observed_format is not None:
-                if multi:
-                    raise ValueError
                 fields |= {"proofFormat", "memberCount"}
                 if (observed_format != _PAGED_PROOF_FORMAT or type(observed_count) is not int
                         or not 1 <= observed_count <= _MAX_PAGED_MEMBERS):
