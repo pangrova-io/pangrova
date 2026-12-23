@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -21,9 +22,11 @@ import java.util.stream.Collectors;
 
 /** References an already published original input and an immutable proved derived-media output roster. */
 record DatasetExternalMediaDerivation(Input original, Input supersedes, String programVersion, String programSha256,
-        String parametersSha256, String modelSha256, String outputSchemaSha256, Map<String, String> outputMembers,
+        String parametersSha256, String modelSha256, String outputSchemaSha256,
+        @JsonInclude(JsonInclude.Include.NON_NULL) Map<String, String> outputMembers,
         @JsonInclude(JsonInclude.Include.NON_EMPTY) List<Approval> annotationApprovals,
-        @JsonInclude(JsonInclude.Include.NON_NULL) NativeGeneratedValue nativeGeneratedValue) {
+        @JsonInclude(JsonInclude.Include.NON_NULL) NativeGeneratedValue nativeGeneratedValue,
+        @JsonInclude(JsonInclude.Include.NON_NULL) DatasetMediaPageDeclaration.Header outputDeclaration) {
 
     /** Caller nominates the exact existing generated publication; this is not proof by itself. */
     record NativeGeneratedValue(String artifactId, String generation, String sourceId, String sourceSnapshot,
@@ -56,15 +59,22 @@ record DatasetExternalMediaDerivation(Input original, Input supersedes, String p
     DatasetExternalMediaDerivation(Input original, Input supersedes, String programVersion, String programSha256,
             String parametersSha256, String modelSha256, String outputSchemaSha256, Map<String, String> outputMembers) {
         this(original, supersedes, programVersion, programSha256, parametersSha256, modelSha256, outputSchemaSha256,
-                outputMembers, List.of(), null);
+                outputMembers, List.of(), null, null);
     }
 
     DatasetExternalMediaDerivation(Input original, Input supersedes, String programVersion, String programSha256,
             String parametersSha256, String modelSha256, String outputSchemaSha256, Map<String, String> outputMembers,
             List<Approval> annotationApprovals) {
         this(original, supersedes, programVersion, programSha256, parametersSha256, modelSha256, outputSchemaSha256,
-                outputMembers, annotationApprovals, null);
+                outputMembers, annotationApprovals, null, null);
     }
+    DatasetExternalMediaDerivation(Input original, Input supersedes, String programVersion, String programSha256,
+            String parametersSha256, String modelSha256, String outputSchemaSha256, Map<String, String> outputMembers,
+            List<Approval> annotationApprovals, NativeGeneratedValue nativeGeneratedValue) {
+        this(original, supersedes, programVersion, programSha256, parametersSha256, modelSha256, outputSchemaSha256,
+                outputMembers, annotationApprovals, nativeGeneratedValue, null);
+    }
+
     record Input(String catalog, String schema, String dataset, long version, String manifestSha256,
             String mediaRootSha256) {
         Input {
@@ -99,9 +109,16 @@ record DatasetExternalMediaDerivation(Input original, Input supersedes, String p
             throw invalid("Native generated media requires an exact model artifact digest");
         }
         Sha256Digests.requireSha256(outputSchemaSha256, "derivation output schema");
-        outputMembers = Map.copyOf(outputMembers);
-        if (outputMembers.isEmpty() || outputMembers.size() > DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS) {
-            throw invalid("Derived media requires the complete bounded output roster");
+        if ((outputMembers == null) == (outputDeclaration == null)) {
+            throw invalid("Derived media requires one exact output declaration format");
+        }
+        if (outputMembers != null) {
+            outputMembers = Map.copyOf(outputMembers);
+            if (outputMembers.isEmpty() || outputMembers.size() > DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS) {
+                throw invalid("Derived media requires the complete bounded output roster");
+            }
+        } else if (nativeGeneratedValue != null) {
+            throw invalid("Paged derived media requires its independent exact Native producer evidence");
         }
         annotationApprovals = List.copyOf(annotationApprovals).stream()
                 .sorted(Comparator.comparing(Approval::annotationId)).toList();
@@ -112,12 +129,50 @@ record DatasetExternalMediaDerivation(Input original, Input supersedes, String p
                         != annotationApprovals.size()) {
             throw invalid("Derived media requires bounded distinct original annotation approvals");
         }
-        for (var digest : outputMembers.values()) {
-            Sha256Digests.requireSha256(digest, "derived media output member");
+        if (outputMembers != null) {
+            for (var digest : outputMembers.values()) {
+                Sha256Digests.requireSha256(digest, "derived media output member");
+            }
         }
     }
 
-    @Override public Map<String, String> outputMembers() { return Map.copyOf(outputMembers); }
+    @Override public Map<String, String> outputMembers() {
+        return outputMembers == null ? null : Map.copyOf(outputMembers);
+    }
+
+    boolean pagedOutput() { return outputDeclaration != null; }
+
+    /** The original declaration root already commits each exact output member ID, digest and extent. */
+    static DatasetExternalMediaDerivation readPaged(JsonNode node, DatasetMediaPageDeclaration.Header header) {
+        try {
+            if (!(node instanceof ObjectNode recipe)
+                    || recipe.size() != 8 + (recipe.has("annotationApprovals") ? 1 : 0)
+                    || (recipe.has("annotationApprovals") && (!recipe.path("annotationApprovals").isArray()
+                            || recipe.path("annotationApprovals").isEmpty()))
+                    || recipe.has("outputMembers") || recipe.has("nativeGeneratedValue")
+                    || !DatasetMediaPageDeclaration.readHeader(recipe.required("outputDeclaration")).equals(header)) {
+                throw new IllegalArgumentException("Derived paged output differs from its original declaration root");
+            }
+            var normalized = recipe.deepCopy().putNull("outputMembers").putNull("nativeGeneratedValue");
+            if (!normalized.has("annotationApprovals")) {
+                normalized.putArray("annotationApprovals");
+            }
+            var bound = CanonicalJsonMapper.readExactValueUnchecked(
+                    normalized.toString(), DatasetExternalMediaDerivation.class);
+            if (!header.equals(bound.outputDeclaration())) {
+                throw new IllegalArgumentException("Derived paged output changes its exact declaration root");
+            }
+            return bound;
+        } catch (IllegalArgumentException failure) {
+            throw invalid("Invalid immutable paged derived-media recipe or output declaration commitment");
+        }
+    }
+
+    void requirePagedOutputSchema(String observedSchema) {
+        if (!pagedOutput() || !Sha256Digests.equalSha256(outputSchemaSha256, observedSchema)) {
+            throw invalid("Derived paged output schema differs from its sealed recipe");
+        }
+    }
 
     static DatasetExternalMediaDerivation read(JsonNode node, DatasetExternalMediaManifest.Declaration declaration) {
         try {
@@ -127,11 +182,11 @@ record DatasetExternalMediaDerivation(Input original, Input supersedes, String p
                     || (recipe.has("annotationApprovals") && (!recipe.path("annotationApprovals").isArray()
                             || recipe.path("annotationApprovals").isEmpty()))
                     || (recipe.has("nativeGeneratedValue") && !recipe.path("nativeGeneratedValue").isObject())
-                    || !node.path("outputMembers").isObject()
+                    || recipe.has("outputDeclaration") || !node.path("outputMembers").isObject()
                     || node.path("outputMembers").size() != declaration.members().size()) {
                 throw new IllegalArgumentException("Derived output does not cover its declaration");
             }
-            var normalized = recipe.deepCopy();
+            var normalized = recipe.deepCopy().putNull("outputDeclaration");
             if (!normalized.has("annotationApprovals")) {
                 normalized.putArray("annotationApprovals");
             }
@@ -190,7 +245,8 @@ record DatasetExternalMediaDerivation(Input original, Input supersedes, String p
                 requireCompleteOutput(member.offset(), member.length(), member.object().sizeBytes()));
         var verified = proof.members().stream().collect(Collectors.toUnmodifiableMap(
                 DatasetExternalMediaManifest.Member::memberId, DatasetExternalMediaManifest.Member::objectSha256));
-        if (!Sha256Digests.equalSha256(outputSchemaSha256, observedSchema) || !verified.equals(outputMembers)) {
+        if (pagedOutput() || !Sha256Digests.equalSha256(outputSchemaSha256, observedSchema)
+                || !verified.equals(outputMembers)) {
             throw invalid("Derived media Worker proof or output schema differs from its sealed recipe");
         }
     }

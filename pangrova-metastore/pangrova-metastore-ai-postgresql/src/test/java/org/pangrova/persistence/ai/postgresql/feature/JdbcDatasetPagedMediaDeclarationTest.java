@@ -134,7 +134,7 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         for (var page : pages.pages()) {
             store.appendMediaDeclarationPage(key, logical.definitionSha256(), "owner", page, logical.createdAt());
         }
-        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("419").load().migrate();
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("421").load().migrate();
         verifyPagedProof(db, true);
     }
 
@@ -358,7 +358,7 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         try (var c = db.getConnection()) {
             c.setAutoCommit(false);
             JdbcDatasetExternalMediaRoots.sealPaged(c, historical, committed.header(),
-                    history.logical().definitionSha256(), history.horizon(), history.now());
+                    history.logical().definitionSha256(), history.horizon(), Optional.empty(), history.now());
             try (var update = c.prepareStatement("""
                     UPDATE training_dataset_lifecycle SET state='PUBLISHED',snapshot_manifest_sha256=?,
                         snapshot_source_identity=?,snapshot_published_at=? WHERE dataset_name='historical'
@@ -371,13 +371,13 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
             c.commit();
         }
         var original = store.externalMediaPage(historical, 0).orElseThrow();
-        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("419").load().migrate();
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("421").load().migrate();
         assertThat(store.externalMediaPage(historical, 0)).contains(original);
         assertThat(store.mediaDeclarationProgress(historical, "owner", history.now()).authorityGeneration()).isZero();
         try (var c = db.getConnection()) {
             c.setAutoCommit(false);
             assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.sealPaged(c, key, committed.header(),
-                    prepared.logical().definitionSha256(), prepared.horizon(), prepared.now()))
+                    prepared.logical().definitionSha256(), prepared.horizon(), Optional.empty(), prepared.now()))
                     .hasMessageContaining("complete current original Stage authorization");
             c.rollback();
         }
@@ -1117,6 +1117,157 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 .hasMessageContaining("cannot satisfy its retained media lineage");
     }
 
+    @Test
+    void pagedDerivedOutputAndExactPagedPredecessorSealOriginalQualityAndApprovalTogether() throws Exception {
+        verifyPagedDerivedOutput(SharedPostgresContainer.migratedDataSource("derived_paged_output"));
+    }
+
+    static void verifyPagedDerivedOutput(DataSource db) throws Exception {
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        var baseKey = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "paged-base"), 1);
+        var basePages = pages(17, false);
+        var base = preparePagedDerivedFixture(store, baseKey, basePages, null, false);
+        var baseWitness = provePagedDerivedFixture(store, base, basePages, false);
+        store.markPagedSnapshotPublished(baseKey, base.publication(), base.intent(), baseWitness, base.now());
+        var original = store.externalMediaPage(baseKey, 2).orElseThrow();
+        String baseRoot = original.rootSha256();
+        var selected = original.members().get(0);
+        var annotationTarget = new DatasetExternalMediaAnnotation.Target(base.publication().manifestSha256(), baseRoot,
+                selected.memberId(), selected.offset(), selected.length(), "b".repeat(64));
+        UUID stream = UUID.randomUUID();
+        var submit = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), stream, null,
+                DatasetExternalMediaAnnotation.Action.SUBMIT, annotationTarget, "e".repeat(64));
+        store.appendExternalMediaAnnotation(baseKey, submit, "annotator", base.now());
+        var approve = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), stream, submit.eventId(),
+                DatasetExternalMediaAnnotation.Action.APPROVE, annotationTarget, submit.annotationSha256());
+        store.appendExternalMediaAnnotation(baseKey, approve, "reviewer", base.now());
+        var firstKey = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "paged-derived"), 1);
+        var outputPages = pages(17, false, false, false, false, true);
+        var recipe = pagedDerivedRecipe(store, base, baseRoot, outputPages.header());
+        recipe.putArray("annotationApprovals").addObject().put("annotationId", stream.toString())
+                .put("eventId", approve.eventId().toString()).put("annotationSha256", approve.annotationSha256());
+        var invalidKey = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "paged-derived-sliced"), 1);
+        var invalidOutput = pages(9, false);
+        var invalidRecipe = pagedDerivedRecipe(store, base, baseRoot, invalidOutput.header());
+        var invalid = enroll(store, invalidKey, invalidOutput.header(), null, invalidRecipe);
+        assertThatThrownBy(() -> store.appendMediaDeclarationPage(invalidKey, invalid.definitionSha256(), "owner",
+                invalidOutput.pages().get(0), invalid.createdAt())).hasMessageContaining("complete nonempty");
+        var first = preparePagedDerivedFixture(store, firstKey, outputPages, recipe, true);
+        var outputWitness = provePagedDerivedFixture(store, first, outputPages, true);
+        var sourceWitness = store.beginDerivedMediaAuthority(firstKey, first.intent(), "d".repeat(64), first.now());
+        assertThat(sourceWitness.inputPages()).isEqualTo(3);
+        assertThat(store.mediaDeclarationProgress(firstKey, "owner", first.now()).derivedAuthority().inputPages())
+                .isEqualTo(3);
+        var initial = sourceWitness;
+        assertThatThrownBy(() -> store.markPagedDerivedSnapshotPublished(firstKey, first.publication(), first.intent(),
+                outputWitness, initial, first.now())).hasMessageContaining("current paged source authorities");
+        assertThat(store.externalMediaPage(firstKey, 0)).isEmpty();
+        sourceWitness = completeDerivedWitness(store, first, sourceWitness);
+        store.markPagedDerivedSnapshotPublished(firstKey, first.publication(), first.intent(), outputWitness,
+                sourceWitness, first.now());
+        var firstRoot = store.externalMediaPage(firstKey, 2).orElseThrow().rootSha256();
+        assertThat(store.externalMediaQuality(firstKey)).isPresent();
+        var secondKey = new Key(firstKey.id(), 2);
+        var secondRecipe = pagedDerivedRecipe(store, first, firstRoot, outputPages.header());
+        secondRecipe.set("supersedes", secondRecipe.required("original").deepCopy());
+        var second = preparePagedDerivedFixture(store, secondKey, outputPages, secondRecipe, false);
+        var secondOutputWitness = provePagedDerivedFixture(store, second, outputPages, false);
+        var secondSourceWitness = store.beginDerivedMediaAuthority(secondKey, second.intent(), "d".repeat(64), second.now());
+        assertThat(secondSourceWitness.inputPages()).isEqualTo(3);
+        assertThat(secondSourceWitness.predecessorPages()).isEqualTo(3);
+        var beforeInput = secondSourceWitness;
+        assertThatThrownBy(() -> store.recordDerivedMediaAuthority(secondKey, second.intent(), beforeInput,
+                new DatasetDerivedMediaAuthority.Cursor(DatasetDerivedMediaAuthority.Role.PREDECESSOR, 0), second.now()))
+                .hasMessageContaining("current paged source authorities");
+        secondSourceWitness = completeDerivedWitness(store, second, secondSourceWitness);
+        assertThat(secondSourceWitness.predecessorChecked()).isEqualTo(3);
+        store.markPagedDerivedSnapshotPublished(secondKey, second.publication(), second.intent(), secondOutputWitness,
+                secondSourceWitness, second.now());
+        try (var connection = db.getConnection()) {
+            assertThat(JdbcDatasetExternalMediaRoots.derivation(connection, secondKey).orElseThrow().predecessor())
+                    .isEqualTo(1L);
+        }
+        assertThat(store.externalMediaApprovalChainAvailable(secondKey, second.publication().manifestSha256(),
+                second.now())).isTrue();
+        var withdraw = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), stream, approve.eventId(),
+                DatasetExternalMediaAnnotation.Action.WITHDRAW, annotationTarget, approve.annotationSha256());
+        store.appendExternalMediaAnnotation(baseKey, withdraw, "reviewer", base.now());
+        assertThat(store.externalMediaApprovalChainAvailable(firstKey, first.publication().manifestSha256(), first.now()))
+                .isFalse();
+        assertThat(store.externalMediaApprovalChainAvailable(secondKey, second.publication().manifestSha256(), second.now()))
+                .isFalse();
+    }
+
+    private static DatasetDerivedMediaAuthority completeDerivedWitness(JdbcTrainingDatasetLifecycleStore store,
+            QualityInput input, DatasetDerivedMediaAuthority witness) {
+        while (!witness.complete()) {
+            witness = store.recordDerivedMediaAuthority(input.key(), input.intent(), witness, witness.next(), input.now());
+        }
+        return witness;
+    }
+
+    private static com.fasterxml.jackson.databind.node.ObjectNode pagedDerivedRecipe(JdbcTrainingDatasetLifecycleStore store,
+            QualityInput input, String root, DatasetMediaPageDeclaration.Header output) {
+        var schema = store.find(input.key()).orElseThrow().definition().outputSchemaSha256();
+        var recipe = CanonicalJsonMapper.createObjectNode().put("programVersion", "paged-label-redaction")
+                .put("programSha256", "1".repeat(64)).put("parametersSha256", "2".repeat(64))
+                .putNull("modelSha256").put("outputSchemaSha256", schema).putNull("supersedes");
+        var id = input.key().id();
+        recipe.putObject("original").put("catalog", id.catalogName()).put("schema", id.schemaName())
+                .put("dataset", id.datasetName()).put("version", input.key().version())
+                .put("manifestSha256", input.publication().manifestSha256()).put("mediaRootSha256", root);
+        recipe.set("outputDeclaration", CanonicalJsonMapper.readValueUnchecked(
+                CanonicalJsonMapper.writeValueAsStringUnchecked(output), com.fasterxml.jackson.databind.JsonNode.class));
+        return recipe;
+    }
+
+    private static QualityInput preparePagedDerivedFixture(JdbcTrainingDatasetLifecycleStore store, Key key,
+            CommittedPages media, com.fasterxml.jackson.databind.JsonNode recipe, boolean qualityRequired) {
+        var quality = qualityRequired ? qualityPages(media) : null;
+        var logical = enroll(store, key, media.header(), quality == null ? null : quality.header(), recipe);
+        var now = logical.createdAt();
+        for (var page : media.pages()) {
+            var admitted = quality == null ? page : new DatasetMediaPageDeclaration.Page(page.ordinal(),
+                    page.declaration(), page.siblings(), quality.pages().get(page.ordinal()));
+            store.appendMediaDeclarationPage(key, logical.definitionSha256(), "owner", admitted, now);
+        }
+        var definition = store.find(key).orElseThrow().definition();
+        var scope = new DeferredAuthorizationScope(List.of(new TablePermission(
+                new QualifiedTableName("lake", "raw", "source"), Set.of("label"), Privilege.SELECT,
+                AuthorizedReadMode.SECURITY_TRANSFORMED, new PolicySnapshot(Optional.empty(),
+                Map.of("label", Optional.empty()))), new TablePermission(
+                    new QualifiedTableName("lake", "ml", key.id().datasetName()), Set.of(), Privilege.ALTER,
+                    AuthorizedReadMode.NONE, PolicySnapshot.empty())), Optional.empty());
+        var intent = new Intent("owner", scope);
+        store.reservePublication(key, intent, now);
+        var hold = store.sourceHolds(key).get(0).hold();
+        store.confirmSourceHold(key, intent, hold, ignored -> {}, now);
+        String manifest = TrainingDatasetLifecycleStore.snapshotManifestSha256(definition, logical,
+                intent.principal(), DeferredAuthorizationScopeCodec.sha256(scope), hold.readIdentity());
+        return new QualityInput(key, logical, intent, new SnapshotPublication(manifest, hold.readIdentity(), now),
+                definition.retentionUntil(), now);
+    }
+
+    private static DatasetMediaPageDeclaration.AuthorityCheck provePagedDerivedFixture(
+            JdbcTrainingDatasetLifecycleStore store, QualityInput input, CommittedPages media, boolean quality) {
+        var authority = store.beginPagedMediaAuthority(input.key(), input.intent(), "d".repeat(64), input.now());
+        for (int ordinal = 0; ordinal < media.header().pageCount(); ordinal++) {
+            var page = store.nextPagedMediaProof(input.key(), input.intent(), input.now()).orElseThrow();
+            var proof = new DatasetExternalMediaManifest(input.logical().definitionSha256(), input.horizon(),
+                    page.declaration().members().stream().map(member -> member.prove(member.object(),
+                            member.objectSha256(), input.horizon())).toList());
+            store.recordPagedMediaProof(input.key(), input.intent(), ordinal, proof, input.now());
+            authority = store.recordPagedMediaAuthority(input.key(), input.intent(), authority, ordinal, input.now());
+            if (quality) {
+                var verified = proof.members().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                        DatasetExternalMediaManifest.Member::memberId, DatasetExternalMediaManifest.Member::objectSha256));
+                store.recordPagedQualityProof(input.key(), input.intent(), authority, ordinal, verified, input.now());
+            }
+        }
+        if (quality) assertThat(store.advancePagedQualityScan(input.key(), input.intent(), authority, input.now())).isTrue();
+        return authority;
+    }
+
     private static TrainingDatasetVersion enroll(JdbcTrainingDatasetLifecycleStore store, Key key,
             DatasetMediaPageDeclaration.Header header) {
         return enroll(store, key, header, null);
@@ -1124,6 +1275,12 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
 
     private static TrainingDatasetVersion enroll(JdbcTrainingDatasetLifecycleStore store, Key key,
             DatasetMediaPageDeclaration.Header header, DatasetPagedMediaQualityDeclaration.Header quality) {
+        return enroll(store, key, header, quality, null);
+    }
+
+    private static TrainingDatasetVersion enroll(JdbcTrainingDatasetLifecycleStore store, Key key,
+            DatasetMediaPageDeclaration.Header header, DatasetPagedMediaQualityDeclaration.Header quality,
+            com.fasterxml.jackson.databind.JsonNode recipe) {
         var source = JdbcTrainingDatasetLifecycleStoreTest.definition(key);
         var original = JdbcTrainingDatasetLifecycleStoreTest.catalogVersion(key.id(), key.version());
         var document = (com.fasterxml.jackson.databind.node.ObjectNode) CanonicalJsonMapper.readValueUnchecked(
@@ -1135,6 +1292,7 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
             document.set("external_media_quality", CanonicalJsonMapper.readValueUnchecked(
                     CanonicalJsonMapper.writeValueAsStringUnchecked(quality), com.fasterxml.jackson.databind.JsonNode.class));
         }
+        if (recipe != null) document.set("external_media_derivation", recipe);
         String json = CanonicalJsonMapper.writeValueAsStringUnchecked(document);
         var logical = new TrainingDatasetVersion(original.id(), original.version(), original.ownerPrincipal(),
                 original.sourceSnapshots(), original.featureVersions(), original.labelColumn(),
@@ -1143,7 +1301,8 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 Sha256Digests.sha256Hex(json), original.createdAt());
         var definition = new Definition(key, source.source(), source.columns(), source.outputSchemaBase64(),
                 source.outputSchemaSha256(), source.retentionUntil(),
-                SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex(key.id().datasetName())).id(),
+                SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex(key.id().datasetName()
+                        + (key.version() == 1 ? "" : "-v" + key.version()))).id(),
                 TrainingDatasetReadStrategy.SNAPSHOT, source.sourceCatalogSha256());
         var hold = new DatasetSourceHold(definition.source(), definition.sourceCatalogSha256(),
                 "batch-selection", definition.pinOwner());
@@ -1175,6 +1334,11 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
 
     private static CommittedPages pages(int count, boolean duplicate, boolean distinctSlices, boolean copiedSlice,
             boolean overlap) {
+        return pages(count, duplicate, distinctSlices, copiedSlice, overlap, false);
+    }
+
+    private static CommittedPages pages(int count, boolean duplicate, boolean distinctSlices, boolean copiedSlice,
+            boolean overlap, boolean complete) {
         var declarations = new ArrayList<DatasetExternalMediaManifest.Declaration>();
         var members = new ArrayList<DatasetExternalMediaManifest.DeclaredMember>();
         var stage = UUID.fromString("58970be2-1392-412c-86a1-3d6d3d961a24");
@@ -1188,8 +1352,14 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
             var selected = other ? new ExactObjectRevision(StorageType.S3, "c".repeat(64),
                     "stage/other.bin", "different", size) : object;
             String digest = distinctSlices ? Sha256Digests.sha256Hex(fixtureBytes(other, size)) : "a".repeat(64);
+            if (complete) {
+                selected = new ExactObjectRevision(StorageType.S3, "c".repeat(64), "stage/" + member, "exact", size);
+                digest = Sha256Digests.sha256Hex(member);
+            }
             members.add(new DatasetExternalMediaManifest.DeclaredMember(member, stage, revision, "media", profile,
-                    1, other ? "other.bin" : "media.bin", selected, digest, overlap && i == 8 ? 7 : distinctSlices && !other ? i : 0, overlap && i == 8 ? 2 : 1));
+                    1, complete ? member : other ? "other.bin" : "media.bin", selected, digest,
+                    complete ? 0 : overlap && i == 8 ? 7 : distinctSlices && !other ? i : 0,
+                    complete ? size : overlap && i == 8 ? 2 : 1));
             if (members.size() == 8 || i == count - 1) {
                 declarations.add(new DatasetExternalMediaManifest.Declaration(members));
                 members.clear();

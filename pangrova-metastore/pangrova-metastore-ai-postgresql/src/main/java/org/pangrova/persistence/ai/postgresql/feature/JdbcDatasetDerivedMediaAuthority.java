@@ -42,6 +42,27 @@ final class JdbcDatasetDerivedMediaAuthority {
         }
     }
 
+    static DatasetMediaPageDeclaration.DerivedProgress progress(Connection connection, Key target)
+            throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT l.derived_media_authority_generation,
+                    dataset_derived_paged_count(v.tenant_id,v.definition_json->'external_media_derivation'->'original'),
+                    dataset_derived_paged_count(v.tenant_id,
+                        v.definition_json->'external_media_derivation'->'supersedes'),
+                    l.derived_media_input_checked_pages,l.derived_media_predecessor_checked_pages
+                FROM training_dataset_lifecycle l JOIN training_dataset_versions v
+                    USING(tenant_id,catalog_name,schema_name,dataset_name,version)
+                WHERE (l.tenant_id,l.catalog_name,l.schema_name,l.dataset_name,l.version)=(?,?,?,?,?)
+                """)) {
+            bindKey(query, target, 1);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw unavailable();
+                return new DatasetMediaPageDeclaration.DerivedProgress(rows.getLong(1), rows.getInt(2), rows.getInt(3),
+                        rows.getInt(4), rows.getInt(5));
+            }
+        }
+    }
+
     static boolean requires(Connection connection, Key target) throws SQLException {
         // This selects the new required witness only. Existing V395 exact original and predecessor
         // identities remain the authority for both legacy and paged recipes, including missing sources.

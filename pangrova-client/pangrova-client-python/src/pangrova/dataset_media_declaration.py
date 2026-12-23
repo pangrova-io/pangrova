@@ -414,11 +414,13 @@ def publish_paged_media(client: Client, catalog: str, schema: str, name: str, ve
     previous = None
     # One extra full metadata-only pass can recover prior proofs after an authority change.
     # Repeated mutations may require another explicitly resumable call; never an infinite loop.
-    for _ in range(3 * pages + (header["memberCount"] + 127) // 128 + 3):
+    budget = None
+    attempts = 0
+    while budget is None or attempts < budget:
         _, progress = client._request_json("GET", path, timeout=_remaining_timeout(deadline), response_limit=8192)
         if (type(progress) is not dict or set(progress) != {"header", "declaredPages", "verifiedPages", "state",
                                                                 "authorityGeneration", "authorityCheckedPages", "qualityProofPages",
-                                                                "qualityRequired", "qualityScannedMembers"}
+                                                                "qualityRequired", "qualityScannedMembers", "derivedAuthority"}
                 or progress["header"] != header or type(progress["declaredPages"]) is not int
                 or type(progress["verifiedPages"]) is not int
                 or not 0 <= progress["verifiedPages"] <= progress["declaredPages"] <= pages
@@ -435,19 +437,39 @@ def publish_paged_media(client: Client, catalog: str, schema: str, name: str, ve
                 or (progress["authorityGeneration"] == 0 and progress["authorityCheckedPages"] != 0)
                 or progress["state"] not in ("DEFINED", "PUBLISHING", "PUBLISHED")):
             raise ProtocolError("Dataset declaration progress differs from its original root")
+        derived = progress["derivedAuthority"]
+        if (type(derived) is not dict or set(derived) != {"generation", "inputPages", "predecessorPages",
+                                                        "inputCheckedPages", "predecessorCheckedPages"}
+                or any(type(value) is not int for value in derived.values())
+                or derived["generation"] < 0
+                or not 0 <= derived["inputCheckedPages"] <= derived["inputPages"] <= (MAX_MEMBERS + 7) // 8
+                or not 0 <= derived["predecessorCheckedPages"] <= derived["predecessorPages"] <= (MAX_MEMBERS + 7) // 8
+                or (derived["inputCheckedPages"] < derived["inputPages"] and derived["predecessorCheckedPages"])
+                or (derived["generation"] == 0 and (derived["inputCheckedPages"] or derived["predecessorCheckedPages"]))):
+            raise ProtocolError("Original derived source authority progress differs from its immutable recipe")
+        if budget is None:
+            budget = (3 * pages + (header["memberCount"] + 127) // 128 + 3
+                      + 2 * (derived["inputPages"] + derived["predecessorPages"]))
+        attempts += 1
         if progress["declaredPages"] != pages:
             raise ValueError("Complete the original declaration intake before publication")
         if progress["state"] == "PUBLISHED":
             if (progress["verifiedPages"] != pages
                     or (progress["qualityRequired"] and (progress["qualityProofPages"] != pages
-                        or progress["qualityScannedMembers"] != header["memberCount"]))):
+                        or progress["qualityScannedMembers"] != header["memberCount"]))
+                    or derived["inputCheckedPages"] != derived["inputPages"]
+                    or derived["predecessorCheckedPages"] != derived["predecessorPages"]):
                 raise ProtocolError("Published media root lacks its complete verified pages, Stage or quality proof")
             return progress
         current = (progress["verifiedPages"], progress["authorityGeneration"], progress["authorityCheckedPages"],
-                   progress["qualityProofPages"], progress["qualityRequired"], progress["qualityScannedMembers"])
+                   progress["qualityProofPages"], progress["qualityRequired"], progress["qualityScannedMembers"],
+                   derived["generation"], derived["inputPages"], derived["predecessorPages"],
+                   derived["inputCheckedPages"], derived["predecessorCheckedPages"])
         if previous is not None and (current[0] < previous[0] or current[1] < previous[1]
                 or current[3] < previous[3] or current[4] != previous[4] or current[5] < previous[5]
-                or (current[1] == previous[1] and (current[2] < previous[2] or current == previous))):
+                or current[6] < previous[6] or current[7:9] != previous[7:9]
+                or (current[6] == previous[6] and (current[9] < previous[9] or current[10] < previous[10]))
+                or (current[1] == previous[1] and current[2] < previous[2]) or current == previous):
             raise ProtocolError("Original Dataset media proof did not advance; inspect progress before resuming")
         previous = current
         client.execute_update(sql, timeout=_remaining_timeout(deadline))

@@ -2,6 +2,7 @@ package org.pangrova.coordinator.feature;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.common.enums.StorageType;
@@ -135,6 +136,34 @@ class DatasetExternalMediaDerivationTest {
         extended.putNull("nativeGeneratedValue");
         assertThatThrownBy(() -> DatasetExternalMediaDerivation.read(extended, declaration()))
                 .hasMessageContaining("recipe");
+    }
+
+    @Test
+    void pagedOutputBindsExactOriginalDeclarationWithoutASecondRosterOrNativeClaim() throws Exception {
+        var header = new DatasetMediaPageDeclaration.Header(DatasetMediaPageDeclaration.FORMAT, 257,
+                "a".repeat(64));
+        var node = recipe();
+        node.remove("outputMembers");
+        node.set("outputDeclaration", CanonicalJsonMapper.readTree(CanonicalJsonMapper.writeValueAsString(header)));
+        var paged = DatasetExternalMediaDerivation.readPaged(node, header);
+        assertThat(paged.pagedOutput()).isTrue();
+        assertThat(paged.outputMembers()).isNull();
+        assertThat(paged.outputDeclaration()).isEqualTo(header);
+        assertThat(CanonicalJsonMapper.readTree(CanonicalJsonMapper.writeValueAsString(paged))).isEqualTo(node);
+        paged.requirePagedOutputSchema(SCHEMA);
+        assertThatThrownBy(() -> paged.requirePagedOutputSchema("b".repeat(64))).hasMessageContaining("schema");
+        assertThatThrownBy(() -> DatasetExternalMediaDerivation.readPaged(node,
+                new DatasetMediaPageDeclaration.Header(header.format(), 258, header.rootSha256())))
+                .hasMessageContaining("commitment");
+        assertThatThrownBy(() -> DatasetExternalMediaDerivation.read(node, declaration()))
+                .hasMessageContaining("recipe");
+        node.putObject("outputMembers").put("labels", "6".repeat(64));
+        assertThatThrownBy(() -> DatasetExternalMediaDerivation.readPaged(node, header))
+                .hasMessageContaining("commitment");
+        node.remove("outputMembers");
+        node.putObject("nativeGeneratedValue").put("artifactId", "not-an-original-receipt");
+        assertThatThrownBy(() -> DatasetExternalMediaDerivation.readPaged(node, header))
+                .hasMessageContaining("commitment");
     }
 
     private static com.fasterxml.jackson.databind.node.ObjectNode recipe() throws Exception {

@@ -9,6 +9,9 @@ from pangrova.dataset_media_declaration import (
 )
 
 
+_NO_DERIVED = {"generation": 0, "inputPages": 0, "predecessorPages": 0,
+               "inputCheckedPages": 0, "predecessorCheckedPages": 0}
+
 class DatasetMediaDeclarationTest(unittest.TestCase):
     def test_java_postgres_golden_and_exact_original_put(self):
         declaration = {'members': [{'memberId': 'clip-a',
@@ -38,7 +41,6 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
             append_media_declaration(client, "lake", "ml", "large", 1,
                                      dict(header, rootSha256="0" * 64), 0, declaration, ())
         self.assertEqual(client._request_json.call_count, 1)
-
 
 
     def test_java_instant_utc_precision_is_preserved_and_calendar_stays_strict(self):
@@ -94,10 +96,10 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
         header = {"format": FORMAT, "memberCount": 17, "rootSha256": "a" * 64}
         client = Mock()
         client._request_json.side_effect = [
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 0, "state": "DEFINED", "authorityGeneration": 0, "authorityCheckedPages": 0, "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0}),
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 1, "state": "PUBLISHING", "authorityGeneration": 1, "authorityCheckedPages": 1, "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0}),
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 2, "state": "PUBLISHING", "authorityGeneration": 1, "authorityCheckedPages": 2, "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0}),
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 3, "state": "PUBLISHED", "authorityGeneration": 1, "authorityCheckedPages": 3, "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 0, "state": "DEFINED", "authorityGeneration": 0, "authorityCheckedPages": 0, "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0, "derivedAuthority": _NO_DERIVED}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 1, "state": "PUBLISHING", "authorityGeneration": 1, "authorityCheckedPages": 1, "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0, "derivedAuthority": _NO_DERIVED}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 2, "state": "PUBLISHING", "authorityGeneration": 1, "authorityCheckedPages": 2, "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0, "derivedAuthority": _NO_DERIVED}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 3, "state": "PUBLISHED", "authorityGeneration": 1, "authorityCheckedPages": 3, "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0, "derivedAuthority": _NO_DERIVED}),
         ]
         result = publish_paged_media(client, "lake", "ml", "large", 1, header)
         self.assertEqual(result["verifiedPages"], 3)
@@ -111,7 +113,7 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
         client = Mock()
         def progress(verified, generation, checked, state="PUBLISHING"):
             return 200, {"header": header, "declaredPages": 2, "verifiedPages": verified, "state": state,
-                         "authorityGeneration": generation, "authorityCheckedPages": checked, "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0}
+                         "authorityGeneration": generation, "authorityCheckedPages": checked, "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0, "derivedAuthority": _NO_DERIVED}
         client._request_json.side_effect = [progress(1, 1, 1), progress(1, 2, 0), progress(1, 2, 1),
                                             progress(2, 2, 2, "PUBLISHED")]
         self.assertEqual(publish_paged_media(client, "lake", "ml", "large", 1, header)["authorityCheckedPages"], 2)
@@ -128,7 +130,7 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
         def progress(quality, state="PUBLISHING"):
             return 200, {"header": header, "declaredPages": 2, "verifiedPages": 2, "state": state,
                          "authorityGeneration": 1, "authorityCheckedPages": 2,
-                         "qualityProofPages": quality, "qualityRequired": True, "qualityScannedMembers": header["memberCount"] if state == "PUBLISHED" else 0}
+                         "qualityProofPages": quality, "qualityRequired": True, "qualityScannedMembers": header["memberCount"] if state == "PUBLISHED" else 0, "derivedAuthority": _NO_DERIVED}
         client._request_json.side_effect = [progress(0), progress(1), progress(2, "PUBLISHED")]
         self.assertEqual(publish_paged_media(client, "lake", "ml", "quality", 1, header)["qualityProofPages"], 2)
         self.assertEqual(client.execute_update.call_count, 2)
@@ -136,6 +138,33 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
         client._request_json.side_effect = [progress(1, "PUBLISHED")]
         with self.assertRaises(ProtocolError):
             publish_paged_media(client, "lake", "ml", "quality", 1, header)
+        self.assertEqual(client.execute_update.call_count, 0)
+
+    def test_derived_input_and_predecessor_progress_can_outnumber_output_pages(self):
+        header = {"format": FORMAT, "memberCount": 1, "rootSha256": "c" * 64}
+        client = Mock()
+        def progress(input_checked, prior_checked, generation=1, state="PUBLISHING", verified=0):
+            return 200, {"header": header, "declaredPages": 1, "verifiedPages": verified, "state": state,
+                         "authorityGeneration": 1 if verified else 0, "authorityCheckedPages": verified,
+                         "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0,
+                         "derivedAuthority": {"generation": generation, "inputPages": 5, "predecessorPages": 2,
+                                              "inputCheckedPages": input_checked, "predecessorCheckedPages": prior_checked}}
+        client._request_json.side_effect = [progress(0, 0, 0), progress(1, 0), progress(2, 0), progress(0, 0, 2)]
+        client._request_json.side_effect = list(client._request_json.side_effect) + [
+            progress(i, 0, 2) for i in range(1, 6)] + [progress(5, i, 2) for i in range(1, 3)] + [
+            progress(5, 2, 2, "PUBLISHED", 1)]
+        result = publish_paged_media(client, "lake", "ml", "derived", 1, header)
+        self.assertEqual(result["derivedAuthority"]["predecessorCheckedPages"], 2)
+        self.assertEqual(client.execute_update.call_count, 11)
+        client.reset_mock()
+        client._request_json.side_effect = [progress(1, 0), progress(1, 0)]
+        with self.assertRaises(ProtocolError):
+            publish_paged_media(client, "lake", "ml", "derived", 1, header)
+        self.assertEqual(client.execute_update.call_count, 1)
+        client.reset_mock()
+        client._request_json.side_effect = [progress(3, 1)]
+        with self.assertRaises(ProtocolError):
+            publish_paged_media(client, "lake", "ml", "derived", 1, header)
         self.assertEqual(client.execute_update.call_count, 0)
 
     def test_original_quality_commitment_is_atomic_aligned_and_not_a_media_proof(self):

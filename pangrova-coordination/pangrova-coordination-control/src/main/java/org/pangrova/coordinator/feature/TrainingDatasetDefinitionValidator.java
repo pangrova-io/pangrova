@@ -185,7 +185,7 @@ final class TrainingDatasetDefinitionValidator {
 
     /** New CREATE admission only; the historical definition reader retains its original canonical extent. */
     void requireNewDerivedOutput(Definition definition) {
-        externalMediaDerivation(definition).ifPresent(recipe ->
+        externalMediaDerivation(definition).filter(recipe -> !recipe.pagedOutput()).ifPresent(recipe ->
                 recipe.requireCompleteDeclaration(externalMedia(definition).orElseThrow()));
     }
 
@@ -242,12 +242,13 @@ final class TrainingDatasetDefinitionValidator {
                 throw invalid("External media requires the original singleton SNAPSHOT Dataset cohort");
             }
             if (externalMedia && DatasetMediaPageDeclaration.isPaged(root.get(EXTERNAL_MEDIA))) {
-                if (mediaDerivation) {
-                    throw invalid("Paged media derivation requires its complete independent admission");
-                }
                 var header = DatasetMediaPageDeclaration.readHeader(root.get(EXTERNAL_MEDIA));
                 var mutable = (com.fasterxml.jackson.databind.node.ObjectNode) root;
                 mutable.set(EXTERNAL_MEDIA, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(header)));
+                if (mediaDerivation) {
+                    var recipe = DatasetExternalMediaDerivation.readPaged(root.get(MEDIA_DERIVATION), header);
+                    mutable.set(MEDIA_DERIVATION, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(recipe)));
+                }
                 if (mediaQuality) {
                     try {
                         var quality = DatasetPagedMediaQualityDeclaration.readHeader(root.get(MEDIA_QUALITY), header);
@@ -341,8 +342,11 @@ final class TrainingDatasetDefinitionValidator {
     static java.util.Optional<DatasetExternalMediaDerivation> externalMediaDerivation(Definition definition) {
         try {
             var node = STRICT.readTree(definition.canonicalJson()).get(MEDIA_DERIVATION);
-            return node == null ? java.util.Optional.empty()
-                    : java.util.Optional.of(DatasetExternalMediaDerivation.read(node, externalMedia(definition)
+            if (node == null) return java.util.Optional.empty();
+            var paged = pagedExternalMedia(definition);
+            return java.util.Optional.of(paged.isPresent()
+                    ? DatasetExternalMediaDerivation.readPaged(node, paged.orElseThrow())
+                    : DatasetExternalMediaDerivation.read(node, externalMedia(definition)
                             .orElseThrow(() -> invalid("Media derivation lacks its original declaration"))));
         } catch (JsonProcessingException failure) {
             throw invalid("Invalid immutable external-media derivation");

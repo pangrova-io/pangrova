@@ -633,6 +633,13 @@ public interface TrainingDatasetLifecycleStore {
         throw new UnsupportedOperationException("Paged media publication is unavailable");
     }
 
+    /** Same original paged publication, with the independently complete derived source authority. */
+    default Version markPagedDerivedSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck outputAuthority, DatasetDerivedMediaAuthority sourceAuthority,
+            Instant now) {
+        throw new UnsupportedOperationException("Paged derived media publication is unavailable");
+    }
+
     /** Read one original declaration page, not an access grant. */
     default Optional<DatasetMediaPageDeclaration.Page> externalMediaDeclarationPage(Key key, int ordinal) {
         throw new UnsupportedOperationException("Paged media declaration read is unavailable");

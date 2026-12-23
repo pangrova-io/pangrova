@@ -16,6 +16,7 @@ import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority;
+import org.pangrova.ai.control.feature.DatasetDerivedMediaOutput;
 import org.pangrova.ai.control.feature.DatasetMediaPagedProof;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
@@ -748,6 +749,15 @@ public final class TrainingDatasetStatementService {
                             || !page.retainThrough().equals(version.definition().retentionUntil())) {
                         throw invalid("Original paged media proof no longer matches its publication");
                     }
+                    var pagedRecipe = TrainingDatasetDefinitionValidator.externalMediaDerivation(originalDefinition);
+                    if (pagedRecipe.isPresent()) {
+                        var derived = pagedRecipe.orElseThrow();
+                        derived.requirePagedOutputSchema(version.definition().outputSchemaSha256());
+                        requireDerivedPublicationAvailable(key, version.readManifestSha256().orElseThrow(),
+                                originalDefinition);
+                        requireDerivedMediaInput(key, version.intent().orElseThrow(), session,
+                                originalDefinition.retentionUntil(), derived, checkOwner);
+                    }
                     checkOwner.run();
                     return version;
                 }
@@ -877,6 +887,15 @@ public final class TrainingDatasetStatementService {
     private Version publishPagedMedia(Key key, Version version, TrainingDatasetVersion candidate, Intent intent,
             SnapshotPublication publication, DatasetMediaPageDeclaration.Header header, QuerySession session,
             Runnable requireOwner) {
+        var definition = validator.validatePublic(candidate.definitionJson(), false);
+        var recipe = TrainingDatasetDefinitionValidator.externalMediaDerivation(definition);
+        var sourceAuthority = recipe.flatMap(derived -> {
+            derived.requirePagedOutputSchema(version.definition().outputSchemaSha256());
+            return advanceDerivedMediaInput(key, intent, session, definition.retentionUntil(), derived, requireOwner);
+        });
+        if (sourceAuthority.isPresent() && !sourceAuthority.orElseThrow().complete()) {
+            return requireVersion(key);
+        }
         var role = requireExternalMediaRole();
         var subject = session.userIdentity();
         boolean quality = org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration.isPaged(
@@ -921,6 +940,7 @@ public final class TrainingDatasetStatementService {
             var next = lifecycle.nextPagedMediaProof(key, intent, clock.instant());
             if (next.isPresent()) {
                 var page = next.orElseThrow();
+                recipe.ifPresent(derived -> DatasetDerivedMediaOutput.requireCompletePage(page.declaration()));
                 Runnable custody = () -> lifecycle.requirePagedMediaPublicationCustody(
                         key, intent, page.ordinal(), clock.instant());
                 var proof = role.prove(subject, key.id().tenantId(), page.declaration(),
@@ -940,6 +960,12 @@ public final class TrainingDatasetStatementService {
         requireOwner.run();
         if (quality && !lifecycle.advancePagedQualityScan(key, intent, witness, clock.instant())) {
             return requireVersion(key);
+        }
+        if (recipe.isPresent()) {
+            inspectDerivedMediaInput(key, session, definition.retentionUntil(), recipe.orElseThrow());
+            requireOwner.run();
+            return lifecycle.markPagedDerivedSnapshotPublished(key, publication, intent, witness,
+                    sourceAuthority.orElse(null), clock.instant());
         }
         return lifecycle.markPagedSnapshotPublished(key, publication, intent, witness, clock.instant());
     }

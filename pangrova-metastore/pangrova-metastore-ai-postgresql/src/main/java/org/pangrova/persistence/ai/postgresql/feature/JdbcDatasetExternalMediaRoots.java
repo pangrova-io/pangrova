@@ -320,7 +320,8 @@ final class JdbcDatasetExternalMediaRoots {
     }
 
     static void sealPaged(Connection connection, Key key, DatasetMediaPageDeclaration.Header declaration,
-            String definitionSha256, Instant retainThrough, Instant now) throws SQLException {
+            String definitionSha256, Instant retainThrough, Optional<DerivationReceipt> derivation, Instant now)
+            throws SQLException {
         if (provedPages(connection, key) != declaration.pageCount()) {
             throw new IllegalStateException("Original Dataset media proof tree is incomplete");
         }
@@ -328,22 +329,30 @@ final class JdbcDatasetExternalMediaRoots {
         String root = DatasetMediaPagedProof.root(definitionSha256, retainThrough, declaration.memberCount(), tree);
         var previous = readRoot(connection, key);
         if (previous.isPresent()) {
-            if (!Sha256Digests.equalSha256(root, previous.orElseThrow().root())) throw invalidPages();
+            if (!Sha256Digests.equalSha256(root, previous.orElseThrow().root())
+                    || !previous.orElseThrow().derivation().equals(derivation)) throw invalidPages();
             return;
         }
         var header = new MediaProofHeader(definitionSha256, retainThrough, declaration.memberCount());
         var quality = originalPagedQualityReceipt(connection, key, definitionSha256, root);
         try (var insert = connection.prepareStatement("INSERT INTO " + ROOTS
                 + "(tenant_id,catalog_name,schema_name,dataset_name,version,definition_sha256,root_sha256,"
-                + "proof_metadata,recorded_at,page_merkle_sha256,quality_decision) "
-                + "VALUES(?,?,?,?,?,?,?,CAST(? AS jsonb),?,?,CAST(? AS jsonb))")) {
+                + "proof_metadata,recorded_at,page_merkle_sha256,quality_decision,derivation_recipe_sha256,"
+                + "derivation_previous_version) VALUES(?,?,?,?,?,?,?,CAST(? AS jsonb),?,?,CAST(? AS jsonb),?,?)")) {
             int i = bindKey(insert, key, 1);
             insert.setString(i++, definitionSha256);
             insert.setString(i++, root);
             insert.setString(i++, CanonicalJsonMapper.writeValueAsStringUnchecked(header));
             setInstant(insert, i++, now);
             insert.setString(i++, tree);
-            insert.setString(i, quality);
+            insert.setString(i++, quality);
+            insert.setString(i++, derivation.map(DerivationReceipt::recipeSha256).orElse(null));
+            var predecessor = derivation.map(DerivationReceipt::predecessor).orElse(null);
+            if (predecessor == null) {
+                insert.setNull(i, java.sql.Types.BIGINT);
+            } else {
+                insert.setLong(i, predecessor);
+            }
             one(insert, "seal original complete Dataset media proof tree");
         }
     }

@@ -51,7 +51,13 @@ public final class DatasetMediaPageDeclaration {
     /** Owner-only durable progress, never a media read capability or proof of unverified bytes. */
     public record Progress(Header header, int declaredPages, int verifiedPages, String state,
             long authorityGeneration, int authorityCheckedPages, int qualityProofPages, boolean qualityRequired,
-            int qualityScannedMembers) {
+            int qualityScannedMembers, DerivedProgress derivedAuthority) {
+        public Progress(Header header, int declaredPages, int verifiedPages, String state, long authorityGeneration,
+                int authorityCheckedPages, int qualityProofPages, boolean qualityRequired, int qualityScannedMembers) {
+            this(header, declaredPages, verifiedPages, state, authorityGeneration, authorityCheckedPages,
+                    qualityProofPages, qualityRequired, qualityScannedMembers, new DerivedProgress(0, 0, 0, 0, 0));
+        }
+
         public Progress {
             if (header == null || declaredPages < 0 || declaredPages > header.pageCount()
                     || verifiedPages < 0 || verifiedPages > declaredPages
@@ -60,9 +66,25 @@ public final class DatasetMediaPageDeclaration {
                     || (!qualityRequired && qualityScannedMembers != 0)
                     || (qualityRequired && "PUBLISHED".equals(state) && qualityScannedMembers != header.memberCount())
                     || !validQualityProgress(qualityRequired, qualityProofPages, verifiedPages, state)
+                    || derivedAuthority == null
                     || !List.of("DEFINED", "PUBLISHING", "PUBLISHED").contains(state)
                     || ("PUBLISHED".equals(state) && verifiedPages != header.pageCount())) {
                 throw new IllegalArgumentException("Invalid original Dataset declaration progress");
+            }
+        }
+    }
+
+    /** Bounded original derived source authorization progress; not a read grant. */
+    public record DerivedProgress(long generation, int inputPages, int predecessorPages,
+            int inputCheckedPages, int predecessorCheckedPages) {
+        public DerivedProgress {
+            int limit = (MAX_MEMBERS + MAX_PAGE_MEMBERS - 1) / MAX_PAGE_MEMBERS;
+            if (generation < 0 || inputPages < 0 || inputPages > limit || predecessorPages < 0
+                    || predecessorPages > limit || inputCheckedPages < 0 || inputCheckedPages > inputPages
+                    || predecessorCheckedPages < 0 || predecessorCheckedPages > predecessorPages
+                    || (inputCheckedPages < inputPages && predecessorCheckedPages != 0)
+                    || (generation == 0 && (inputCheckedPages != 0 || predecessorCheckedPages != 0))) {
+                throw new IllegalArgumentException("Invalid original derived source authority progress");
             }
         }
     }
