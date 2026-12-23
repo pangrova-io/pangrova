@@ -179,7 +179,18 @@ class LocalCheckpointStore:
             if row is None or row[0] != previous.wire():
                 raise DatasetReadError("Application progress changed or original owner was fenced")
             if write is not None:
-                write(con, candidate.output_key)
+                # Prevent accidental transaction escape (including executescript's
+                # implicit COMMIT), not merely detection after irreversible output.
+                def preserve_transaction(action, _first, _second, _database, _trigger):
+                    return sqlite3.SQLITE_DENY if action in (
+                        sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT,
+                        sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH) else sqlite3.SQLITE_OK
+
+                con.set_authorizer(preserve_transaction)
+                try:
+                    write(con, candidate.output_key)
+                finally:
+                    con.set_authorizer(None)
                 if not con.in_transaction:
                     raise DatasetReadError("Application callback must preserve its original transaction")
             con.execute("UPDATE pangrova_application_checkpoint SET wire=? WHERE selection=? AND shard=? AND epoch=?",

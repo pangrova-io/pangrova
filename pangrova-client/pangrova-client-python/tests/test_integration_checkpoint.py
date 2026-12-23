@@ -35,6 +35,16 @@ class CheckpointTest(unittest.TestCase):
             self.assertEqual(store.read(initial), initial)
             with sqlite3.connect(db) as con:
                 self.assertEqual(con.execute("SELECT count(*) FROM outputs").fetchone()[0], 0)
+
+            def accidental_commit(con, key):
+                con.execute("INSERT INTO outputs VALUES (?, ?)", (key, 3))
+                con.commit()
+
+            with self.assertRaises(sqlite3.DatabaseError):
+                store.acknowledge(initial, candidate, accidental_commit)
+            self.assertEqual(store.read(initial), initial)
+            with sqlite3.connect(db) as con:
+                self.assertEqual(con.execute("SELECT count(*) FROM outputs").fetchone()[0], 0)
             replacement = store.handoff(initial, "worker-two")
             rebound = replacement.next(next_cursor, model_state_sha256="a" * 64, random_state_sha256="b" * 64)
             self.assertEqual(candidate.output_key, rebound.output_key)
