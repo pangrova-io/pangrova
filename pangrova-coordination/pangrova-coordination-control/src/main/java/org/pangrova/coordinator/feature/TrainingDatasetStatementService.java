@@ -775,6 +775,8 @@ public final class TrainingDatasetStatementService {
         externalMediaPage(inputKey, original, 0, input.mediaRootSha256());
         requireExternalMediaRole().requireCurrentStages(session.userIdentity(), target.id().tenantId(),
                 original.declaration().members());
+        requireManagedCustody(inputKey, input.manifestSha256(), input.mediaRootSha256(),
+                original.declaration(), original.declaration().members());
         if (!original.equals(externalMediaAuthority(inputKey, session, input.manifestSha256()))) {
             throw invalid("Derived media input authority changed during publication");
         }

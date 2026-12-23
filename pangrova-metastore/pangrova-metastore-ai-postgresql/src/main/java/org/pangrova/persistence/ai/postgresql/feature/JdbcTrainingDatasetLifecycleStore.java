@@ -9,6 +9,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import org.pangrova.ai.control.enums.CatalogExportKind;
 import org.pangrova.ai.control.exception.AiControlException;
 import org.pangrova.ai.control.feature.CatalogExportRequest;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
@@ -1025,8 +1026,11 @@ public final class JdbcTrainingDatasetLifecycleStore
             var declared = definition.get("external_media");
             var expectedQuality = definition.get("external_media_quality");
             var derivation = JdbcDatasetExternalMediaRoots.DerivationReceipt.from(definition);
-            if (derivation.isPresent() && media.isEmpty()) {
-                throw new IllegalStateException("Derived Dataset requires its original immutable proof root");
+            if (derivation.isPresent()) {
+                if (media.isEmpty()) {
+                    throw new IllegalStateException("Derived Dataset requires its original immutable proof root");
+                }
+                requireOriginalDerivedMediaCustody(connection, key, definition, now);
             }
             if ((expectedQuality != null) != quality.isPresent() || (quality.isPresent() && media.isEmpty())) {
                 throw new IllegalStateException(
@@ -1091,6 +1095,38 @@ public final class JdbcTrainingDatasetLifecycleStore
             requireOriginalMediaApprovalChain(connection, key, publication, derivation, now);
             return require(connection, key, false);
         });
+    }
+
+    private static void requireOriginalDerivedMediaCustody(Connection connection, Key target,
+            com.fasterxml.jackson.databind.JsonNode definition, Instant now) throws SQLException {
+        var original = definition.required("external_media_derivation").required("original");
+        var version = original.required("version");
+        if (!version.isIntegralNumber() || !version.canConvertToLong()) {
+            throw new IllegalStateException("Derived Dataset requires its exact original input version");
+        }
+        var input = new Key(new TrainingDatasetId(target.id().tenantId(), original.required("catalog").asText(),
+                original.required("schema").asText(), original.required("dataset").asText()), version.longValue());
+        if (input.equals(target)) {
+            throw new IllegalStateException("Derived Dataset cannot read its own unpublished media");
+        }
+        var source = requireShared(connection, input);
+        requireUnexpired(source, now);
+        if (source.state() != TrainingDatasetState.PUBLISHED || source.pinState() != TrainingDatasetPinState.PINNED
+                || source.readManifestSha256().filter(original.required("manifestSha256").asText()::equals).isEmpty()) {
+            throw new IllegalStateException("Derived Dataset lost its exact published retained input");
+        }
+        var logical = JdbcDatasetDefinitions.requireLogical(connection, input);
+        var sourceDefinition = CanonicalJsonMapper.readValueUnchecked(
+                logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+        var declaration = DatasetExternalMediaManifest.Declaration.readExact(
+                sourceDefinition.required("external_media").toString());
+        var root = JdbcDatasetExternalMediaRoots.findPage(connection, input, 0).orElseThrow();
+        if (!root.rootSha256().equals(original.required("mediaRootSha256").asText())
+                || !root.definitionSha256().equals(logical.definitionSha256())) {
+            throw new IllegalStateException("Derived Dataset lost its exact published retained input");
+        }
+        JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                connection, input, source.definition().source(), source.definition().pinOwner(), declaration);
     }
 
     private static void requireOriginalMediaApprovalChain(Connection connection, Key key,

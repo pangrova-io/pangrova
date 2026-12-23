@@ -233,6 +233,15 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                 "Derived Dataset lost its exact published retained input");
         assertThat(lifecycle.externalMedia(broken.cohort().definition().key())).isEmpty();
 
+        var wrongManifest = deriveMediaRecipe(base, baseRoot.sha256(), "wrong-manifest");
+        ((com.fasterxml.jackson.databind.node.ObjectNode) wrongManifest.required("original"))
+                .put("manifestSha256", "9".repeat(64));
+        var other = enroll(lifecycle, "tenant-a", "wrong-manifest", 1, Optional.of(declaration),
+                Optional.empty(), Optional.of(wrongManifest));
+        assertThatThrownBy(() -> publishMedia(lifecycle, other, member))
+                .hasMessageContaining("lost its exact published retained input");
+        assertThat(lifecycle.externalMedia(other.cohort().definition().key())).isEmpty();
+
         var secondPolicy = deriveMediaRecipe(base, baseRoot.sha256(), "second");
         secondPolicy.set("supersedes", mediaInput(first, firstRoot.sha256()));
         var second = enroll(lifecycle, "tenant-a", "annotation", 2, Optional.of(declaration),
