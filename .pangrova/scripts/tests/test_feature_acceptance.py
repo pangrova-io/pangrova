@@ -132,6 +132,26 @@ class FeatureAcceptanceTest(unittest.TestCase):
         wanted["Three-format materialized Dataset on S3"] = "failed"
         self.assertEqual(statuses(), wanted)
 
+    def test_oss_tensor_cases_cannot_inherit_other_format_or_source_evidence(self):
+        names = ("Iceberg retained Tensor Dataset on OSS", "Paimon APPEND retained Tensor Dataset on OSS")
+        rows = [next(row for row in capture.FEATURES if row[0] == name) for name in names]
+        self.name = capture.PACKAGE + rows[0][2]
+        self.path = self.root / f"TEST-{self.name}.xml"
+        self.assertEqual(rows[0][2], rows[1][2])
+
+        def statuses():
+            return [next(row["status"] for row in capture.matrix(self.args)["features"]
+                         if row["feature"] == name) for name in names]
+
+        self.method = rows[0][3]
+        self.write()
+        self.assertEqual(statuses(), ["observed-local", "not-run"])
+        self.method = rows[1][3]
+        self.write(outcome="failure")
+        self.assertEqual(statuses(), ["not-run", "failed"])
+        self.write()
+        self.assertEqual(statuses(), ["not-run", "observed-local"])
+
     def test_exact_stage_replay_has_its_own_evidence_row(self):
         feature = "Exact Stage FILE publication and replay"
         self.suite = "IndependentStageStoragePilotE2ETest"

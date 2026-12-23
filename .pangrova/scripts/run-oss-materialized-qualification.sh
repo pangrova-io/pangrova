@@ -7,6 +7,8 @@ export LC_ALL=C
 canonical="$(realpath "$1")"
 linked="$(realpath "$2")"
 source_commit="$3"
+tested_python="${PANGROVA_TESTED_PYTHON:?installed canonical wheel required}"
+[[ -x "$tested_python" ]]
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 [[ "$source_commit" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$source_commit" ]]
@@ -48,7 +50,8 @@ fi
 # The test itself checks the actual linked native bytes against every staged
 # JNI resource. No image-provenance property is supplied to this local cohort.
 # Select each named acceptance explicitly; an existing green test cannot stand in for a missing second one.
-for suite in IndependentOssMaterializedDatasetE2ETest IndependentLanceOrdinaryPublicationE2ETest \
+for suite in IndependentOssMaterializedDatasetE2ETest IndependentOssTensorDatasetE2ETest \
+    IndependentLanceOrdinaryPublicationE2ETest \
     IndependentOssManagedBlobPublicationE2ETest IndependentIcebergCompactionE2ETest \
     IndependentManagedIcebergOssE2ETest IndependentManagedPaimonOssE2ETest \
     IndependentExternalIcebergRegistrationE2ETest IndependentExternalLanceRegistrationE2ETest \
@@ -57,6 +60,7 @@ for suite in IndependentOssMaterializedDatasetE2ETest IndependentLanceOrdinaryPu
     -pl pangrova-testing/pangrova-testing-integration-tests \
     "${run_identity[@]}" -Dpangrova.e2e.excludedGroups=none \
     -Dpangrova.e2e.dataset.test-source="$source_commit" \
+    -Dpangrova.e2e.dataset.python="$tested_python" \
     -Dtest="$suite" -DfailIfNoTests=true -Dsurefire.failIfNoSpecifiedTests=true \
     -Dpangrova.e2e.local.isolated-connector-candidate=true \
     -Dpangrova.e2e.local.lib-dir="$stage/lib" \
