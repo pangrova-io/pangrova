@@ -176,6 +176,35 @@ class DurableStageOutputTest(unittest.TestCase):
                 self.assertEqual(con.execute("SELECT * FROM output_receipts").fetchall(),
                                  [(intent.candidate.output_key, "b"*64)])
 
+    def test_false_first_post_license_is_never_returned_if_control_reservation_is_suppressed(self):
+        fixture = test_integration_contract.IntegrationContractTest()
+        fixture.setUp()
+        initial = ApplicationCheckpoint.begin(fixture.select().shard(0, 1), "original")
+        intent = self.intent(initial)
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "application.db"
+            store = LocalCheckpointStore(database)
+            store.enroll(initial)
+            for sql in (
+                "CREATE TRIGGER bad_reserve BEFORE UPDATE OF pending_stage_output ON pangrova_application_checkpoint BEGIN SELECT RAISE(IGNORE); END",
+                "CREATE TRIGGER bad_reserve AFTER UPDATE OF pending_stage_output ON pangrova_application_checkpoint BEGIN UPDATE pangrova_application_checkpoint SET pending_stage_output=NULL; END",
+            ):
+                with sqlite3.connect(database) as con:
+                    con.execute(sql)
+                with self.assertRaisesRegex(DatasetReadError, "control-table triggers"):
+                    store.reserve_stage_output(initial, intent)
+                with lost_post_stage(intent) as (endpoint, calls, state), Client(endpoint, allow_insecure=True) as client:
+                    with self.assertRaisesRegex(DatasetReadError, "control-table triggers"):
+                        store.submit_stage_output(initial, StageClient(client), intent)
+                    self.assertEqual(calls, [])
+                with sqlite3.connect(database) as con:
+                    self.assertIsNone(con.execute("SELECT pending_stage_output FROM pangrova_application_checkpoint").fetchone()[0])
+                    con.execute("DROP TRIGGER bad_reserve")
+                self.assertEqual(store.read(initial), initial)
+            self.assertTrue(store.reserve_stage_output(initial, intent))
+            self.assertEqual(store.pending_stage_output(initial), intent)
+            self.assertFalse(store.reserve_stage_output(initial, intent))
+
     def test_crash_after_reservation_before_post_and_two_real_connections(self):
         fixture = test_integration_contract.IntegrationContractTest()
         fixture.setUp()

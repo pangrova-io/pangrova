@@ -117,22 +117,22 @@ class CheckpointTest(unittest.TestCase):
                     self.assertEqual(con.execute("SELECT count(*) FROM outputs").fetchone()[0], 0)
                     self.assertEqual(con.execute("SELECT count(*) FROM indirect").fetchone()[0], 0)
 
-            # Previously existing owner-table triggers can suppress or modify
-            # even the trusted internal update. Exact CAS/readback rejects both
-            # and rolls back the application receipt with the control row.
+            # Existing owner-table triggers can suppress or modify the
+            # trusted update. They are never allowed on the original owner;
+            # normal application-table triggers remain allowed.
             for trigger in (
                 "CREATE TRIGGER bad_owner BEFORE UPDATE ON pangrova_application_checkpoint BEGIN SELECT RAISE(IGNORE); END",
                 "CREATE TRIGGER bad_owner AFTER UPDATE ON pangrova_application_checkpoint BEGIN DELETE FROM pangrova_application_checkpoint; END",
             ):
                 with sqlite3.connect(db) as con:
                     con.execute(trigger)
-                with self.assertRaisesRegex(DatasetReadError, "did not persist exact progress"):
+                with self.assertRaisesRegex(DatasetReadError, "control-table triggers"):
                     store.acknowledge(initial, candidate,
                                       lambda con, key: con.execute("INSERT INTO outputs VALUES (?)", (key,)))
-                self.assertEqual(store.read(initial), initial)
                 with sqlite3.connect(db) as con:
                     self.assertEqual(con.execute("SELECT count(*) FROM outputs").fetchone()[0], 0)
                     con.execute("DROP TRIGGER bad_owner")
+                self.assertEqual(store.read(initial), initial)
 
             def good_write(con, key):
                 # Other ordinary application tables/DDL/DML remain allowed.
@@ -144,6 +144,44 @@ class CheckpointTest(unittest.TestCase):
             with sqlite3.connect(db) as con:
                 self.assertEqual(con.execute("SELECT value FROM app_state").fetchall(), [(3,)])
                 self.assertEqual(con.execute("SELECT key FROM outputs").fetchall(), [(candidate.output_key,)])
+
+    def test_enroll_read_and_schema_require_the_same_original_owner(self):
+        fixture = IntegrationContractTest()
+        fixture.setUp()
+        initial = ApplicationCheckpoint.begin(fixture.select().shard(0, 2), "original")
+        foreign = ApplicationCheckpoint.begin(fixture.select().shard(1, 2), "other")
+        with TemporaryDirectory() as path:
+            db = Path(path) / "app.db"
+            store = LocalCheckpointStore(db)
+            for sql in (
+                "CREATE TRIGGER bad_enroll BEFORE INSERT ON pangrova_application_checkpoint BEGIN SELECT RAISE(IGNORE); END",
+                "CREATE TRIGGER bad_enroll AFTER INSERT ON pangrova_application_checkpoint BEGIN DELETE FROM pangrova_application_checkpoint; END",
+            ):
+                with sqlite3.connect(db) as con:
+                    con.execute(sql)
+                with self.assertRaisesRegex(DatasetReadError, "control-table triggers"):
+                    store.enroll(initial)
+                with sqlite3.connect(db) as con:
+                    self.assertEqual(con.execute("SELECT count(*) FROM pangrova_application_checkpoint").fetchone()[0], 0)
+                    con.execute("DROP TRIGGER bad_enroll")
+            store.enroll(initial)
+            with sqlite3.connect(db) as con:
+                con.execute("UPDATE pangrova_application_checkpoint SET wire=?", (foreign.wire(),))
+            with self.assertRaisesRegex(DatasetReadError, "original row identity"):
+                store.read(initial)
+            with sqlite3.connect(db) as con:
+                con.execute("UPDATE pangrova_application_checkpoint SET wire=?", (initial.wire(),))
+            self.assertEqual(store.read(initial), initial)
+
+            incompatible = Path(path) / "incompatible.db"
+            with sqlite3.connect(incompatible) as con:
+                con.execute("""CREATE TABLE pangrova_application_checkpoint (
+                    selection TEXT NOT NULL, shard TEXT NOT NULL, epoch INTEGER NOT NULL,
+                    wire TEXT NOT NULL, pending_stage_output TEXT)""")
+            with self.assertRaisesRegex(DatasetReadError, "control schema"):
+                LocalCheckpointStore(incompatible)
+            with sqlite3.connect(incompatible) as con:
+                self.assertEqual(len(con.execute("PRAGMA table_info(pangrova_application_checkpoint)").fetchall()), 5)
 
     def test_two_real_connections_one_wins(self):
         fixture = IntegrationContractTest()

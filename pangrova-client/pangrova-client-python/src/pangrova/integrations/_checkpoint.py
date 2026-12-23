@@ -143,18 +143,52 @@ class LocalCheckpointStore:
         self.database = database
         with closing(sqlite3.connect(database)) as con, con:
             con.execute("BEGIN IMMEDIATE")
-            con.execute("""CREATE TABLE IF NOT EXISTS pangrova_application_checkpoint (
+            con.execute("""CREATE TABLE IF NOT EXISTS main.pangrova_application_checkpoint (
                         selection TEXT NOT NULL, shard TEXT NOT NULL, epoch INTEGER NOT NULL, wire TEXT NOT NULL,
                         pending_stage_output TEXT, PRIMARY KEY(selection, shard, epoch))""")
-            # Same application row, no parallel ledger. Migrate the original
-            # reference schema transactionally; historical checkpoint wire is unchanged.
-            columns = {row[1] for row in con.execute("PRAGMA table_info(pangrova_application_checkpoint)")}
-            if "pending_stage_output" not in columns:
-                con.execute("ALTER TABLE pangrova_application_checkpoint ADD COLUMN pending_stage_output TEXT")
+            # The original four-column owner may be upgraded transactionally.
+            # Never silently adopt a differently keyed application table.
+            legacy = self._require_owner_schema(con, allow_legacy=True)
+            if legacy:
+                con.execute("ALTER TABLE main.pangrova_application_checkpoint ADD COLUMN pending_stage_output TEXT")
+            self._require_owner_schema(con)
 
     @staticmethod
     def _key(checkpoint):
         return checkpoint.selection_digest, checkpoint.shard_id, checkpoint.epoch
+
+    @staticmethod
+    def _require_owner_schema(con, *, allow_legacy=False):
+        columns = tuple((row[1], row[2].upper(), row[3], row[4], row[5])
+                        for row in con.execute("PRAGMA main.table_info(pangrova_application_checkpoint)"))
+        legacy = (("selection", "TEXT", 1, None, 1), ("shard", "TEXT", 1, None, 2),
+                  ("epoch", "INTEGER", 1, None, 3), ("wire", "TEXT", 1, None, 0))
+        current = legacy + (("pending_stage_output", "TEXT", 0, None, 0),)
+        if columns != current and not (allow_legacy and columns == legacy):
+            raise DatasetReadError("Unexpected original application checkpoint control schema")
+        owner = con.execute("""SELECT type FROM main.sqlite_schema
+                             WHERE name='pangrova_application_checkpoint' COLLATE NOCASE""").fetchone()
+        if owner != ("table",):
+            raise DatasetReadError("Original application checkpoint must be its authoritative table")
+        # Application output tables can use their own triggers. The original
+        # control table has one mutation owner, never application triggers.
+        if con.execute("""SELECT 1 FROM main.sqlite_schema WHERE type='trigger'
+                       AND tbl_name='pangrova_application_checkpoint' COLLATE NOCASE LIMIT 1""").fetchone():
+            raise DatasetReadError("Application checkpoint control-table triggers are not supported")
+        return columns == legacy
+
+    def _begin_mutation(self, con):
+        con.execute("BEGIN IMMEDIATE")
+        self._require_owner_schema(con)
+
+    @staticmethod
+    def _lookup(con, identity):
+        return con.execute("""SELECT wire, pending_stage_output FROM main.pangrova_application_checkpoint
+                            WHERE selection=? AND shard=? AND epoch=?""", identity).fetchone()
+
+    def _require_exact_write(self, con, changed, identity, expected):
+        if changed.rowcount != 1 or self._lookup(con, identity) != expected:
+            raise DatasetReadError("Original application checkpoint compare-and-swap did not persist exact progress")
 
     def enroll(self, initial: ApplicationCheckpoint):
         if initial.generation != 0 or initial.output_key is not None:
@@ -165,25 +199,33 @@ class LocalCheckpointStore:
             at_start = initial.cursor.confirmed_position == -1 and not initial.cursor.exhausted
         if not at_start:
             raise ValueError("Enrollment cannot invent confirmed progress")
+        identity = self._key(initial)
         with closing(sqlite3.connect(self.database)) as con, con:
-            con.execute("INSERT INTO pangrova_application_checkpoint (selection, shard, epoch, wire) VALUES (?, ?, ?, ?)",
-                        (*self._key(initial), initial.wire()))
+            self._begin_mutation(con)
+            expected = (initial.wire(), None)
+            changed = con.execute("""INSERT INTO main.pangrova_application_checkpoint
+                                   (selection, shard, epoch, wire) VALUES (?, ?, ?, ?)""",
+                                  (*identity, expected[0]))
+            self._require_exact_write(con, changed, identity, expected)
 
     def read(self, key: ApplicationCheckpoint) -> ApplicationCheckpoint:
-        with closing(sqlite3.connect(self.database)) as con:
-            row = con.execute("SELECT wire FROM pangrova_application_checkpoint WHERE selection=? AND shard=? AND epoch=?",
-                              self._key(key)).fetchone()
+        identity = self._key(key)
+        with closing(sqlite3.connect(self.database)) as con, con:
+            con.execute("BEGIN")
+            self._require_owner_schema(con)
+            row = self._lookup(con, identity)
         if row is None:
             raise DatasetReadError("Unknown application checkpoint")
-        return ApplicationCheckpoint.from_wire(row[0])
+        actual = ApplicationCheckpoint.from_wire(row[0])
+        if self._key(actual) != identity:
+            raise DatasetReadError("Stored application checkpoint differs from its original row identity")
+        return actual
 
     def _change(self, previous, candidate, write, *, expected_pending=None):
         with closing(sqlite3.connect(self.database)) as con, con:
-            con.execute("BEGIN IMMEDIATE")
+            self._begin_mutation(con)
             identity = self._key(previous)
-            lookup = """SELECT wire, pending_stage_output FROM main.pangrova_application_checkpoint
-                        WHERE selection=? AND shard=? AND epoch=?"""
-            row = con.execute(lookup, identity).fetchone()
+            row = self._lookup(con, identity)
             if row is None or row[0] != previous.wire():
                 raise DatasetReadError("Application progress changed or original owner was fenced")
             if write is not None:
@@ -230,7 +272,7 @@ class LocalCheckpointStore:
                     con.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
                 if not con.in_transaction:
                     raise DatasetReadError("Application callback must preserve its original transaction")
-                if con.execute(lookup, identity).fetchone() != row:
+                if self._lookup(con, identity) != row:
                     raise DatasetReadError("Original application checkpoint changed during its receipt callback")
 
             # The original compare-and-swap is explicit at the actual write.
@@ -248,8 +290,7 @@ class LocalCheckpointStore:
                                        WHERE selection=? AND shard=? AND epoch=? AND wire=?
                                        AND pending_stage_output IS ?""",
                                       (expected[0], *identity, *row))
-            if changed.rowcount != 1 or con.execute(lookup, identity).fetchone() != expected:
-                raise DatasetReadError("Original application checkpoint compare-and-swap did not persist exact progress")
+            self._require_exact_write(con, changed, identity, expected)
         return candidate
 
     def handoff(self, previous: ApplicationCheckpoint, new_owner: str):
@@ -285,9 +326,10 @@ class LocalCheckpointStore:
     def pending_stage_output(self, previous: ApplicationCheckpoint):
         """Load only the current owner's exact durable attempt; no network I/O."""
         from ._output import StageOutputIntent
-        with closing(sqlite3.connect(self.database)) as con:
-            row = con.execute("""SELECT wire, pending_stage_output FROM pangrova_application_checkpoint
-                              WHERE selection=? AND shard=? AND epoch=?""", self._key(previous)).fetchone()
+        with closing(sqlite3.connect(self.database)) as con, con:
+            con.execute("BEGIN")
+            self._require_owner_schema(con)
+            row = self._lookup(con, self._key(previous))
         if row is None or row[0] != previous.wire():
             raise DatasetReadError("Application progress changed or original owner was fenced")
         if row[1] is None:
@@ -307,10 +349,10 @@ class LocalCheckpointStore:
         """
         encoded = self._intent_wire(intent)
         candidate = self._intent_candidate(previous, intent)
+        identity = self._key(previous)
         with closing(sqlite3.connect(self.database)) as con, con:
-            con.execute("BEGIN IMMEDIATE")
-            row = con.execute("""SELECT wire, pending_stage_output FROM pangrova_application_checkpoint
-                              WHERE selection=? AND shard=? AND epoch=?""", self._key(previous)).fetchone()
+            self._begin_mutation(con)
+            row = self._lookup(con, identity)
             if row is None or row[0] != previous.wire():
                 raise DatasetReadError("Application progress changed or original owner was fenced")
             if row[1] is not None:
@@ -319,8 +361,10 @@ class LocalCheckpointStore:
                 return False
             if candidate != intent.candidate:
                 raise DatasetReadError("Only the current original owner may reserve a fresh Stage output")
-            con.execute("""UPDATE pangrova_application_checkpoint SET pending_stage_output=?
-                        WHERE selection=? AND shard=? AND epoch=?""", (encoded, *self._key(previous)))
+            changed = con.execute("""UPDATE main.pangrova_application_checkpoint SET pending_stage_output=?
+                                  WHERE selection=? AND shard=? AND epoch=? AND wire=? AND pending_stage_output IS NULL""",
+                                  (encoded, *identity, row[0]))
+            self._require_exact_write(con, changed, identity, (row[0], encoded))
         return True
 
     def submit_stage_output(self, previous: ApplicationCheckpoint, stage, intent):
