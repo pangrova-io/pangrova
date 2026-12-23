@@ -83,9 +83,12 @@ final class DatasetStagePublicHttpAssertions {
 
     static void verify(DataSource db, TrainingDatasetStatementService statements, QueryDispatcher dispatch,
             CoordinatorTaskTracker tracker, S3SdkWireFixture.Session storage, PublishedMedia corrected,
-            PublishedMedia withdrawn) throws Exception {
+            PublishedMedia withdrawn, PublishedMedia original) throws Exception {
         withServer(db, corrected, statements, dispatch, tracker,
-                base -> verifyRequests(base, storage, corrected, withdrawn));
+                base -> {
+                    verifyRequests(base, storage, corrected, withdrawn);
+                    verifyInstalledSdk(base, storage, corrected, withdrawn, original);
+                });
     }
 
     static void approve(DataSource db, TrainingDatasetStatementService statements, QueryDispatcher dispatch,
@@ -204,6 +207,103 @@ final class DatasetStagePublicHttpAssertions {
         assertThat(new String(Base64.getDecoder().decode(body.required("data").asText()), StandardCharsets.UTF_8))
                 .isEqualTo("corrected-labels");
         verifyBinaryWindows(base, storage, corrected, withdrawn);
+    }
+
+    /** A separate installed client process verifies the public wire rather than a direct Java service adapter. */
+    private static void verifyInstalledSdk(URI base, S3SdkWireFixture.Session storage,
+            PublishedMedia corrected, PublishedMedia withdrawn, PublishedMedia original) throws Exception {
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python == null || python.isBlank()) {
+            return; // The regular JVM integration profile has no Python dependency.
+        }
+        runInstalledMediaProbe(python, base, corrected, original, "read");
+        int beforeRejected = storage.wire().requests().size();
+        runInstalledMediaProbe(python, base, corrected, withdrawn, "deny");
+        assertThat(storage.wire().requests()).hasSize(beforeRejected);
+    }
+
+    private static void runInstalledMediaProbe(String python, URI base, PublishedMedia corrected,
+            PublishedMedia other, String mode) throws Exception {
+        var key = corrected.version().definition().key();
+        var otherKey = other.version().definition().key();
+        var member = other.root().members().get(0);
+        var script = """
+                import sys
+                from dataclasses import replace
+                from pangrova import Client
+                from pangrova.dataset_client import get_snapshot_dataset_manifest
+                from pangrova.dataset_external_media import (
+                    ExternalMediaManifest, ExternalMediaMember, ExternalMediaWindowRequest,
+                    discover_external_media, read_external_media_window, read_external_media_windows,
+                )
+                from pangrova.errors import RequestError
+
+                (base, token, catalog, schema, name, version, manifest, root, other_catalog,
+                 other_schema, other_name, other_version, other_manifest, other_root, member_id,
+                 offset, length, object_sha, mode) = sys.argv[1:]
+                with Client(base, token=token, allow_insecure=True, max_retries=0) as client:
+                    if mode == "read":
+                        for cat, sch, dataset_name, ver, digest, media_root, expected in (
+                            (catalog, schema, name, version, manifest, root, b"corrected-labels"),
+                            (other_catalog, other_schema, other_name, other_version, other_manifest,
+                             other_root, b"raw-labels"),
+                        ):
+                            dataset = get_snapshot_dataset_manifest(client, cat, sch, dataset_name, int(ver))
+                            assert dataset.manifest_sha256 == digest
+                            media = discover_external_media(client, dataset)
+                            assert media.media_root_sha256 == media_root
+                            member = media.members[0]
+                            assert len(media.members) == 1 and member.length == len(expected)
+                            assert read_external_media_window(
+                                client, media, member.member_id, offset=member.offset,
+                                length=member.length) == expected
+                            assert read_external_media_windows(client, media, member.member_id, (
+                                ExternalMediaWindowRequest("tail", member.offset + 4, member.length - 4),
+                                ExternalMediaWindowRequest("head", member.offset, 4),
+                            )) == (expected[4:], expected[:4])
+                    else:
+                        # Use the original, valid publication receipt, not a fabricated new root.
+                        current = get_snapshot_dataset_manifest(client, catalog, schema, name, int(version))
+                        stale = replace(current, catalog=other_catalog, schema=other_schema, name=other_name,
+                                        version=int(other_version), manifest_sha256=other_manifest)
+                        member = ExternalMediaMember(member_id, int(offset), int(length), object_sha)
+                        media = ExternalMediaManifest(stale, other_root, (member,))
+                        for denied in (
+                            lambda: discover_external_media(client, stale),
+                            lambda: read_external_media_window(
+                                client, media, member_id, offset=int(offset), length=1),
+                            lambda: read_external_media_windows(client, media, member_id, (
+                                ExternalMediaWindowRequest("withdrawn", int(offset), 1),)),
+                        ):
+                            try:
+                                denied()
+                            except RequestError as error:
+                                assert error.status == 403, str(error)
+                            else:
+                                raise AssertionError("Withdrawn ancestor permitted installed SDK media access")
+                print("installed SDK retained media " + mode + " verified")
+                """;
+        var log = java.nio.file.Files.createTempFile("dataset-stage-sdk-", ".log");
+        try {
+            var process = new ProcessBuilder(python, "-I", "-c", script, base.toString(), TOKEN,
+                    key.id().catalogName(), key.id().schemaName(), key.id().datasetName(),
+                    Long.toString(key.version()), corrected.manifest(), corrected.root().sha256(),
+                    otherKey.id().catalogName(), otherKey.id().schemaName(), otherKey.id().datasetName(),
+                    Long.toString(otherKey.version()), other.manifest(), other.root().sha256(),
+                    member.memberId(), Long.toString(member.offset()), Long.toString(member.length()),
+                    member.objectSha256(), mode).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+            try {
+                assertThat(process.waitFor(45, java.util.concurrent.TimeUnit.SECONDS))
+                        .as("Installed SDK retained media process completed").isTrue();
+                String output = java.nio.file.Files.readString(log);
+                assertThat(process.exitValue()).as(output).isZero();
+                assertThat(output).contains("installed SDK retained media " + mode + " verified");
+            } finally {
+                process.destroyForcibly();
+            }
+        } finally {
+            java.nio.file.Files.deleteIfExists(log);
+        }
     }
 
     private static void verifyBinaryWindows(URI base, S3SdkWireFixture.Session storage, PublishedMedia corrected,

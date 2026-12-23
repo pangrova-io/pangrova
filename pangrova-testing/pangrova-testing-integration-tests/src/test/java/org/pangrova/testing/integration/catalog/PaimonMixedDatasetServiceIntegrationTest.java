@@ -791,7 +791,8 @@ class PaimonMixedDatasetServiceIntegrationTest {
                     DatasetStagePublicHttpAssertions.verify(db, service, dispatch, http.tracker(), storage,
                             new DatasetStagePublicHttpAssertions.PublishedMedia(correction,
                                     store.externalMedia(correctionKey).orElseThrow()),
-                            new DatasetStagePublicHttpAssertions.PublishedMedia(result, targetRoot));
+                            new DatasetStagePublicHttpAssertions.PublishedMedia(result, targetRoot),
+                            new DatasetStagePublicHttpAssertions.PublishedMedia(source, sourceRoot));
                 });
     }
 
