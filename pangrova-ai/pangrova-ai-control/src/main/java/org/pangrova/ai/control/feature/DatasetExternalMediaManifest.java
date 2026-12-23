@@ -31,6 +31,7 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
     /** Independent budget on reviewed cohorts and derivation/approval inputs, not the media roster. */
     public static final int MAX_REVIEW_MEMBERS = 128;
     public static final long MAX_TOTAL_PROOF_BYTES = 64L * 1024 * 1024;
+    private static final int MAX_SOURCE_ID_BYTES = 2048;
 
     public DatasetExternalMediaManifest {
         Sha256Digests.requireSha256(definitionSha256, "Dataset external-media definition SHA-256");
@@ -105,13 +106,19 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
     }
 
     public record Declaration(List<DeclaredMember> members,
-            @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, UUID> managedPublications) {
+            @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, UUID> managedPublications,
+            @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, String> sourceAssociations) {
         public Declaration(List<DeclaredMember> members) {
-            this(members, Map.of());
+            this(members, Map.of(), Map.of());
+        }
+
+        public Declaration(List<DeclaredMember> members, Map<String, UUID> managedPublications) {
+            this(members, managedPublications, Map.of());
         }
 
         public Declaration {
             managedPublications = managedPublications == null ? Map.of() : Map.copyOf(managedPublications);
+            sourceAssociations = sourceAssociations == null ? Map.of() : Map.copyOf(sourceAssociations);
             members = List.copyOf(members).stream()
                     .sorted((a, b) -> Utf8Order.compareUnsigned(a.memberId(), b.memberId())).toList();
             if (members.isEmpty() || members.size() > MAX_DECLARED_MEMBERS) {
@@ -127,6 +134,15 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
                 if (!managedPublications.containsKey(member.memberId()) && verifiedTargets.add(member.proofTarget())) {
                     bytes = Math.addExact(bytes, member.object().sizeBytes());
                 }
+            }
+            if (!sourceAssociations.isEmpty() && (!sourceAssociations.keySet().equals(uniqueMembers)
+                    || !managedPublications.isEmpty()
+                    || sourceAssociations.values().stream().anyMatch(source -> source.isBlank()
+                        || !StandardCharsets.UTF_8.newEncoder().canEncode(source)
+                        || source.getBytes(StandardCharsets.UTF_8).length > MAX_SOURCE_ID_BYTES
+                        || source.split("\\.", -1).length != 3
+                        || java.util.Arrays.stream(source.split("\\.", -1)).anyMatch(String::isBlank)))) {
+                throw new IllegalArgumentException("Paged media source association must cover every ordinary member");
             }
             if (!uniqueMembers.containsAll(managedPublications.keySet())) {
                 throw new IllegalArgumentException("Managed copy claims must identify a declared media member");
@@ -146,6 +162,11 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
             return Map.copyOf(managedPublications);
         }
 
+        @Override
+        public Map<String, String> sourceAssociations() {
+            return Map.copyOf(sourceAssociations);
+        }
+
         /** Preserve the original empty-map wire form while strictly decoding any managed provenance. */
         public static Declaration readExact(String input) {
             var tree = CanonicalJsonMapper.readExactValueUnchecked(input, ObjectNode.class);
@@ -154,6 +175,12 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
                 tree.putObject("managedPublications");
             } else if (!managed.isObject()) {
                 throw new IllegalArgumentException("Invalid managed media publication map");
+            }
+            var associations = tree.get("sourceAssociations");
+            if (associations == null) {
+                tree.putObject("sourceAssociations");
+            } else if (!associations.isObject()) {
+                throw new IllegalArgumentException("Invalid paged media source association map");
             }
             return CanonicalJsonMapper.readExactValueUnchecked(
                     CanonicalJsonMapper.writeValueAsStringUnchecked(tree), Declaration.class);

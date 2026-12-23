@@ -997,6 +997,7 @@ public final class TrainingDatasetStatementService {
             if (nextQuality.isPresent()) {
                 var page = nextQuality.orElseThrow();
                 var declaration = page.declaration().declaration();
+                requirePagedSourceAssociation(definition, declaration);
                 Runnable current = () -> {
                     requireOwner.run();
                     if (!declaration.managedPublications().isEmpty()) {
@@ -1016,6 +1017,7 @@ public final class TrainingDatasetStatementService {
             // Prior physical proof remains durable across restart or real authority mutation.
             // Recheck original Stage metadata and exact managed custody, never transfer those bytes again.
             var page = lifecycle.pagedMediaAuthorityPage(key, intent, witness, clock.instant());
+            requirePagedSourceAssociation(definition, page.declaration());
             requireOwner.run();
             role.requireCurrentStages(subject, key.id().tenantId(), page.declaration().members());
             // The original exact managed custody is rechecked in the authority acknowledgment transaction.
@@ -1029,6 +1031,7 @@ public final class TrainingDatasetStatementService {
             var next = lifecycle.nextPagedMediaProof(key, intent, clock.instant());
             if (next.isPresent()) {
                 var page = next.orElseThrow();
+                requirePagedSourceAssociation(definition, page.declaration());
                 recipe.ifPresent(derived -> DatasetDerivedMediaOutput.requireCompletePage(page.declaration()));
                 Runnable custody = () -> lifecycle.requirePagedMediaPublicationCustody(
                         key, intent, page.ordinal(), clock.instant());
@@ -1057,6 +1060,13 @@ public final class TrainingDatasetStatementService {
                     sourceAuthority.orElse(null), clock.instant());
         }
         return lifecycle.markPagedSnapshotPublished(key, publication, intent, witness, clock.instant());
+    }
+
+    private static void requirePagedSourceAssociation(TrainingDatasetDefinitionValidator.Definition definition,
+            DatasetExternalMediaManifest.Declaration declaration) {
+        org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.requirePage(
+                TrainingDatasetDefinitionValidator.multiExternalMedia(definition)
+                        ? definition.sourceSnapshots().keySet() : java.util.Set.of(), declaration);
     }
 
     static String mediaAuthoritySubject(org.pangrova.security.api.identity.UserIdentity subject) {
@@ -1296,7 +1306,8 @@ public final class TrainingDatasetStatementService {
             throw invalid("Dataset external media proof no longer matches its original version");
         }
         var association = TrainingDatasetDefinitionValidator.externalMediaAssociation(definition);
-        var owners = requireMediaSourceOwners(read.version(), read.logical(), read.members(), association,
+        var owners = requireMediaSourceOwners(read.version(), read.logical(), read.members(),
+                TrainingDatasetDefinitionValidator.multiExternalMedia(definition), association,
                 read.validateOwner());
         return new ExternalMediaAuthority(read.logical().definitionSha256(), through, declaration, paged,
                 association, owners);
@@ -1304,7 +1315,7 @@ public final class TrainingDatasetStatementService {
 
     static void requireMultiMediaPermissions(TrainingDatasetDefinitionValidator.Definition definition,
             AuthorizedRelation relation) {
-        if (TrainingDatasetDefinitionValidator.externalMediaAssociation(definition).isEmpty()) return;
+        if (!TrainingDatasetDefinitionValidator.multiExternalMedia(definition)) return;
         requireExactMultiMediaPermissions(definition.sourceSnapshots().keySet(), relation.requireReadPermissions());
     }
 
@@ -1319,8 +1330,9 @@ public final class TrainingDatasetStatementService {
     }
 
     static Map<String, DatasetSourceHold> requireMediaSourceOwners(Version version, TrainingDatasetVersion logical,
-            List<SourceHoldStatus> stored, Map<String, String> association, Consumer<DatasetSourceHold> validateOwner) {
-        if (association.isEmpty()) {
+            List<SourceHoldStatus> stored, boolean multi, Map<String, String> association,
+            Consumer<DatasetSourceHold> validateOwner) {
+        if (!multi) {
             validateOwner.accept(DatasetRetainedSourceAuthority.requireSinglePinned(version, stored));
             return Map.of();
         }
@@ -1364,15 +1376,15 @@ public final class TrainingDatasetStatementService {
             sourceAssociation = Map.copyOf(sourceAssociation);
             sourceOwners = Map.copyOf(sourceOwners);
             if ((declaration == null) == (paged == null)
-                    || (sourceAssociation.isEmpty() != sourceOwners.isEmpty())
-                    || (!sourceAssociation.isEmpty() && declaration == null)) {
+                    || (!sourceAssociation.isEmpty() && (declaration == null || sourceOwners.isEmpty()))
+                    || (declaration != null && sourceAssociation.isEmpty() != sourceOwners.isEmpty())) {
                 throw invalid("Dataset has no single original external media declaration");
             }
         }
 
-        String sourceId(String member) {
-            if (sourceAssociation.isEmpty()) return null;
-            String source = sourceAssociation.get(member);
+        String sourceId(String member, DatasetExternalMediaManifest.Declaration originalPage) {
+            if (sourceOwners.isEmpty()) return null;
+            String source = (paged == null ? sourceAssociation : originalPage.sourceAssociations()).get(member);
             if (source == null || !sourceOwners.containsKey(source)
                     || !source.equals(sourceOwners.get(source).source().id())) {
                 throw invalid("External media member has no original associated source owner");
@@ -1381,7 +1393,7 @@ public final class TrainingDatasetStatementService {
         }
 
         void requireSingletonDerivation() {
-            if (!sourceAssociation.isEmpty()) {
+            if (!sourceOwners.isEmpty()) {
                 throw invalid("Derived media cannot borrow the multi-source association cohort");
             }
         }
@@ -1409,11 +1421,16 @@ public final class TrainingDatasetStatementService {
             DatasetMediaPageDeclaration.Page page, Runnable requireCurrent) {
         var logical = requireOwner(key, session);
         var version = requireVersion(key);
-        authorizePublicSources(version, logical, session);
+        var owners = authorizePublicSources(version, logical, session);
         var definition = validator.validatePublic(logical.definitionJson(), false);
+        if (TrainingDatasetDefinitionValidator.multiExternalMedia(definition)) {
+            owners.forEach(member -> authorizeReviewMetadata(access, session.userIdentity(),
+                    TrainingDatasetSourceRetention.name(member.hold().source())));
+        }
         var header = TrainingDatasetDefinitionValidator.pagedExternalMedia(definition).orElseThrow(
                 () -> invalid("Dataset version has no original paged media declaration"));
         page.require(header);
+        requirePagedSourceAssociation(definition, page.declaration());
         requireCurrent.run();
         requireExternalMediaRole().requireCurrentStages(session.userIdentity(), key.id().tenantId(),
                 page.declaration().members());
@@ -1435,7 +1452,7 @@ public final class TrainingDatasetStatementService {
         }
         var sources = new java.util.HashMap<String, String>();
         for (var member : selected.proof().members()) {
-            String source = authorized.sourceId(member.memberId());
+            String source = authorized.sourceId(member.memberId(), selected.declaration());
             if (source != null) sources.put(member.memberId(), source);
         }
         return new ExternalMediaDescription(selected.proof(), sources);
@@ -1459,6 +1476,8 @@ public final class TrainingDatasetStatementService {
         if (authority.paged() != null) {
             var original = lifecycle.externalMediaDeclarationPage(key, ordinal).orElseThrow();
             original.require(authority.paged());
+            org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.requirePage(
+                    authority.sourceOwners().keySet(), original.declaration());
             if (page.ordinal() != ordinal || page.memberCount() != authority.paged().memberCount()
                     || !DatasetMediaPagedProof.FORMAT.equals(page.proofFormat())
                     || !Sha256Digests.equalSha256(authority.definitionSha256(), page.definitionSha256())
@@ -1540,8 +1559,10 @@ public final class TrainingDatasetStatementService {
         var parts = new java.util.HashMap<String, DatasetExternalMediaWindowBatch.SelectedPart>();
         for (var selection : selections) {
             // The original member routes through its mapped independent source owner, not the primary source.
-            if (!authority.sourceAssociation().isEmpty()) {
-                authority.sourceId(selection.original().memberId());
+            if (!authority.sourceOwners().isEmpty()) {
+                if (authority.paged() == null) {
+                    authority.sourceId(selection.original().memberId(), authority.declaration());
+                }
                 requireCurrent.run();
             }
             var result = owner.readBatch(subject, tenant, selection.original(), selection.retained(),
@@ -1576,6 +1597,7 @@ public final class TrainingDatasetStatementService {
         int index = java.util.stream.IntStream.range(0, declared.size())
                 .filter(i -> declared.get(i).memberId().equals(memberId)).findFirst()
                 .orElseThrow(() -> invalid("Original media membership lookup differs from its page"));
+        authority.sourceId(memberId, original.declaration());
         return new DatasetExternalMediaBatchSelection.Located(
                 declared.get(index), original.proof().members().get(index),
                 original.proof().retainThrough(), original.declaration().managedPublications().containsKey(memberId));
@@ -1601,7 +1623,6 @@ public final class TrainingDatasetStatementService {
         var member = locateMember(key, authorized, target.mediaRootSha256(), target.memberId(),
                 new java.util.HashMap<>());
         target.requireMember(member.retained());
-        authorized.sourceId(member.original().memberId());
         requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(),
                 List.of(member.original()));
         if (!authorized.equals(annotationReviewAuthority(key, caller, target.manifestSha256()))) {
@@ -1635,11 +1656,13 @@ public final class TrainingDatasetStatementService {
         var paged = TrainingDatasetDefinitionValidator.pagedExternalMedia(definition).orElse(null);
         var association = TrainingDatasetDefinitionValidator.externalMediaAssociation(definition);
         var validateOwner = retention.ownerValidator(original, members);
-        var owners = requireMediaSourceOwners(original, logical, members, association, hold -> {
-            authorizeReviewMetadata(access, caller.userIdentity(), TrainingDatasetSourceRetention.name(hold.source()));
-            // Review has no row/byte route and does not impersonate the original owner.
-            validateOwner.accept(hold);
-        });
+        var owners = requireMediaSourceOwners(original, logical, members,
+                TrainingDatasetDefinitionValidator.multiExternalMedia(definition), association, hold -> {
+                    authorizeReviewMetadata(access, caller.userIdentity(),
+                            TrainingDatasetSourceRetention.name(hold.source()));
+                    // Review has no row/byte route and does not impersonate the original owner.
+                    validateOwner.accept(hold);
+                });
         return new ExternalMediaAuthority(logical.definitionSha256(), horizon, declaration, paged,
                 association, owners);
     }

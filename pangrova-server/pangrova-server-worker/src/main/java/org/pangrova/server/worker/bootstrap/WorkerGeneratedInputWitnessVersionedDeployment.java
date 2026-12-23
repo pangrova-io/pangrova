@@ -38,7 +38,7 @@ final class WorkerGeneratedInputWitnessVersionedDeployment {
                 WorkerGeneratedInputWitnessVersionedDeployment.class.getClassLoader());
         return Optional.of(new GeneratedInputWitnessVersionedEnrollment(role,
                 () -> NativeGeneratedValuesReadQualification.readOnlyBinding(config.tenant(), config.catalog(),
-                        config.root(), config.profile(NativeIndexDeploymentInputs.resolve(
-                                secrets, config.tenant(), config.credentialRef())))));
+                        config.root(), config.location(NativeIndexDeploymentInputs.resolve(
+                                secrets, config.tenant(), config.credentialRef())).profile())));
     }
 }

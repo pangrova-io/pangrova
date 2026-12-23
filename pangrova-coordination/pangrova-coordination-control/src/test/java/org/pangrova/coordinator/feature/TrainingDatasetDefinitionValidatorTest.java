@@ -278,6 +278,40 @@ class TrainingDatasetDefinitionValidatorTest {
     }
 
     @Test
+    void ordinaryPagedMultiSourceKeepsTheExactVectorAndNoInlineOrDerivedBorrowing() throws Exception {
+        var mapper = org.pangrova.common.json.JsonMapperFactory.shared();
+        var root = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree(
+                DEFINITION.replace("MATERIALIZED", "SNAPSHOT"));
+        root.putObject("source_snapshots").put("lake.raw.source", "42").put("other.raw.second", "7");
+        root.putArray("lineage").add("lake.raw.source").add("other.raw.second");
+        root.set("source_consistency", org.pangrova.ai.control.feature.DatasetSourceConsistencyEvidence.reference(
+                root.path("source_snapshots"), "a".repeat(64)));
+        root.putObject("external_media").put("format", "dataset-media-declarations-v2")
+                .put("memberCount", 9).put("rootSha256", "b".repeat(64));
+        var accepted = validator.validatePublic(root.toString(), false);
+        assertThat(TrainingDatasetDefinitionValidator.multiExternalMedia(accepted)).isTrue();
+        assertThat(TrainingDatasetDefinitionValidator.externalMediaAssociation(accepted)).isEmpty();
+        assertThat(TrainingDatasetDefinitionValidator.pagedExternalMedia(accepted).orElseThrow().pageCount())
+                .isEqualTo(2);
+        var bad = root.deepCopy();
+        bad.putObject("external_media_sources").put("member", "lake.raw.source");
+        assertThatThrownBy(() -> validator.validatePublic(bad.toString(), false))
+                .hasMessageContaining("committed in each original declaration page");
+        var derived = root.deepCopy();
+        derived.putObject("external_media_derivation");
+        assertThatThrownBy(() -> validator.validatePublic(derived.toString(), false))
+                .hasMessageContaining("ordinary inline SNAPSHOT");
+        var sources = accepted.sourceSnapshots().keySet();
+        var first = mediaPermission(new QualifiedTableName("lake", "raw", "source"), Optional.empty(),
+                Optional.empty());
+        var second = mediaPermission(new QualifiedTableName("other", "raw", "second"), Optional.empty(),
+                Optional.empty());
+        TrainingDatasetStatementService.requireExactMultiMediaPermissions(sources, List.of(first, second));
+        assertThatThrownBy(() -> TrainingDatasetStatementService.requireExactMultiMediaPermissions(
+                sources, List.of(first))).hasMessageContaining("every frozen source");
+    }
+
+    @Test
     void frozenMediaQualityBlocksPublicationOnLeakageAndBindsTheOriginalProofAndRoster() throws Exception {
         var json = (com.fasterxml.jackson.databind.node.ObjectNode) org.pangrova.common.json.CanonicalJsonMapper
                 .readTree(DEFINITION.replace("MATERIALIZED", "SNAPSHOT"));

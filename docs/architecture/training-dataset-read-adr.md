@@ -161,10 +161,24 @@ without media, must have current independent untransformed SELECT authority.
 Metadata exposes the mapped `sourceId` per member for this multi-source
 contract, and the SDK rejects missing or foreign IDs. The association is
 producer-declared, not independent physical row provenance, global atomicity,
-or a substitute for per-source retention or Stage authorization. Paged,
-managed-copy, and derived media still require their original narrower
-contracts: this multi-source cohort cannot be used as a derivation ancestor.
+or a substitute for per-source retention or Stage authorization. Managed-copy
+and derived media still require their original narrower contracts: this multi-source cohort cannot be used as a derivation ancestor.
 The original singleton wire and historical definition identity are unchanged.
+
+For the ordinary paged multi-source SNAPSHOT variant, the same immutable
+`external_media` header commits the original ordered Merkle declaration.
+Instead of a large inline `external_media_sources` map, each declaration
+page includes `sourceAssociations` (one exact qualified source ID for every
+member on that page). The original leaf digest includes this map; changing
+the source assignment, replaying a different version, or omitting one
+mapped member cannot preserve that leaf. Both admission and the original
+database membership/proof owner check the exact frozen source vector.
+The server reopens only the original retained page, revalidates all source
+holds and independent current permissions, and returns each member's
+`sourceId` on discovery. The existing bounded SDK page/window API applies.
+The optional field is absent from the legacy singleton wire, preserving
+its original byte-level commitments. No managed-copy or derived input
+may use this multi-source cohort.
 
 For an existing qualified publisher session and a nonempty member, the
 SDK reads the first bounded interval without receiving a storage locator:

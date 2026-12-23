@@ -347,6 +347,14 @@ final class TrainingDatasetDefinitionValidator {
         }
     }
 
+    static boolean multiExternalMedia(Definition definition) {
+        try {
+            return DatasetExternalMediaSourceAssociation.multi(STRICT.readTree(definition.canonicalJson()));
+        } catch (JsonProcessingException | IllegalArgumentException | java.io.UncheckedIOException malformed) {
+            throw invalid(malformed.getMessage());
+        }
+    }
+
     static Map<String, String> externalMediaAssociation(Definition definition) {
         try {
             return DatasetExternalMediaSourceAssociation.require(STRICT.readTree(definition.canonicalJson()));

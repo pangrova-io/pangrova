@@ -78,6 +78,33 @@ class DatasetExternalMediaTest(unittest.TestCase):
             with self.assertRaises(ProtocolError):
                 discover_external_media(client, snapshot)
 
+    def test_paged_multi_source_metadata_requires_each_member_source_in_original_vector(self):
+        from dataclasses import replace
+        snapshot = replace(self.snapshot(), source_versions=(
+            DatasetSourceVersion("lake.raw.samples", "ICEBERG", "3"),
+            DatasetSourceVersion("other.raw.labels", "LANCE", "7"),
+        ))
+        fixture = CoordinatorFixture()
+        members = [{"memberId": f"cam-{i:02}", "offset": 0, "length": 1, "objectSha256": "d" * 64,
+                    "sourceId": "lake.raw.samples" if i < 8 else "other.raw.labels"} for i in range(9)]
+        def reply(method, path, body):
+            page = int(parse_qs(urlparse(path).query)["page"][0])
+            return 200, {"manifestSha256": self.manifest, "mediaRootSha256": self.root,
+                         "page": page, "nextPage": 1 if page == 0 else None,
+                         "proofFormat": "dataset-proof-external-s3-v2", "memberCount": 9,
+                         "members": members[page * 8:(page + 1) * 8]}
+        fixture.override = reply
+        with coordinator(fixture) as url, Client(url, token="fixture", allow_insecure=True) as client:
+            retained = discover_external_media(client, snapshot)
+            self.assertEqual(len(retained.members), 9)
+            self.assertEqual(retained.members[-1].source_id, "other.raw.labels")
+            members[-1]["sourceId"] = "absent.raw.labels"
+            with self.assertRaises(ProtocolError):
+                discover_external_media(client, snapshot)
+            del members[-1]["sourceId"]
+            with self.assertRaises(ProtocolError):
+                discover_external_media(client, snapshot)
+
     def test_page_chain_pins_the_root_and_rejects_switches_and_over_limit(self):
         fixture = CoordinatorFixture()
         mode = "complete"
