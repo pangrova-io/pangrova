@@ -131,6 +131,10 @@ public final class GovernedBlobStore implements AutoCloseable {
 
     /** Opens and verifies one governed object as it is streamed. */
     public InputStream open(BlobReference reference) {
+        return open(reference, null);
+    }
+
+    private InputStream open(BlobReference reference, GovernedBlobReadExchange exchange) {
         Objects.requireNonNull(reference, "reference must not be null");
         AccessScope scope = currentScope();
         requireScope(reference, scope);
@@ -141,9 +145,11 @@ public final class GovernedBlobStore implements AutoCloseable {
                 reference.checksum(), reference.size(), reference.mimeType());
         long effectiveLimit = effectiveLimit(scope.context(), reference.size());
         try {
-            return new VerifyingInputStream(
-                    storage.open(new BlobObjectId(scope.token(), reference.checksum(), reference.size())),
-                    reference, effectiveLimit);
+            if (exchange != null) exchange.requireActive();
+            var raw = storage.open(new BlobObjectId(scope.token(), reference.checksum(), reference.size()));
+            if (exchange != null) exchange.attach(raw);
+            return new VerifyingInputStream(raw, reference, effectiveLimit,
+                    exchange);
         } catch (IOException failure) {
             throw readFailure(reference, failure);
         }
@@ -154,7 +160,10 @@ public final class GovernedBlobStore implements AutoCloseable {
         if (reference.size() > MAX_ARRAY_BYTES) {
             throw sizeFailure(reference.size(), MAX_ARRAY_BYTES);
         }
-        try (InputStream input = open(reference)) {
+        var exchange = new GovernedBlobReadExchange();
+        try (var registration = AiInvocationService.registerGovernedFileRead(exchange);
+                InputStream input = open(reference, exchange)) {
+            exchange.requireActive();
             byte[] output = new byte[Math.toIntExact(reference.size())];
             byte[] buffer = new byte[BUFFER_BYTES];
             int offset = 0;
@@ -168,9 +177,12 @@ public final class GovernedBlobStore implements AutoCloseable {
             if (offset != output.length) {
                 throw new IOException("Governed FILE content ended before declared size");
             }
+            exchange.requireActive();
             return output;
         } catch (IOException failure) {
             throw readFailure(reference, failure);
+        } finally {
+            exchange.finish();
         }
     }
 
@@ -390,20 +402,24 @@ public final class GovernedBlobStore implements AutoCloseable {
     private static final class VerifyingInputStream extends FilterInputStream {
         private final BlobReference reference;
         private final long limit;
+        private final GovernedBlobReadExchange exchange;
         private final MessageDigest digest = Sha256Digests.sha256();
         private long count;
         private boolean verified;
 
         private VerifyingInputStream(
-                InputStream input, BlobReference reference, long limit) {
+                InputStream input, BlobReference reference, long limit, GovernedBlobReadExchange exchange) {
             super(input);
             this.reference = reference;
             this.limit = limit;
+            this.exchange = exchange;
         }
 
         @Override
         public int read() throws IOException {
+            if (exchange != null) exchange.requireActive();
             int value = super.read();
+            if (exchange != null) exchange.requireActive();
             if (value < 0) {
                 verifyEnd();
             } else {
@@ -415,7 +431,9 @@ public final class GovernedBlobStore implements AutoCloseable {
 
         @Override
         public int read(byte[] buffer, int offset, int length) throws IOException {
+            if (exchange != null) exchange.requireActive();
             int value = super.read(buffer, offset, length);
+            if (exchange != null) exchange.requireActive();
             if (value < 0) {
                 verifyEnd();
             } else if (value > 0) {
@@ -428,9 +446,11 @@ public final class GovernedBlobStore implements AutoCloseable {
         @Override
         public void close() throws IOException {
             try {
-                byte[] buffer = new byte[BUFFER_BYTES];
-                while (!verified && read(buffer) >= 0) {
-                    // Drain within the configured limit so integrity is never optional.
+                if (!verified && (exchange == null || !exchange.cancelled())) {
+                    byte[] buffer = new byte[BUFFER_BYTES];
+                    while (!verified && read(buffer) >= 0) {
+                        // Verify a completed read; an explicitly cancelled read has no receipt.
+                    }
                 }
             } finally {
                 super.close();
