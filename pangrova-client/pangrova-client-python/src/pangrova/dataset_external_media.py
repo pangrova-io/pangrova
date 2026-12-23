@@ -302,6 +302,37 @@ def _read_window_envelope(raw: bytes, identity: dict,
 
 
 @dataclass(frozen=True, slots=True)
+class ExternalMediaSimilarityReview:
+    """Producer-attested model and reviewed-report identity, not unchecked candidate approvals."""
+
+    model_sha256: str
+    report_sha256: str
+    index_generation: str
+    metric: str
+    threshold: int
+    modalities: tuple[str, ...]
+
+
+def _similarity_review(wire: object) -> ExternalMediaSimilarityReview:
+    if type(wire) is not dict or set(wire) != {
+        "modelSha256", "reportSha256", "indexGeneration", "metric", "threshold", "modalities",
+    }:
+        raise ValueError("Expected one complete similarity evidence record")
+    model, report, generation = wire["modelSha256"], wire["reportSha256"], wire["indexGeneration"]
+    metric, threshold, modalities = wire["metric"], wire["threshold"], wire["modalities"]
+    maximum = 64 if metric == "HAMMING_64" else 2_000_000 if metric == "COSINE_DISTANCE_PPM" else -1
+    if (not _digest(model) or not _digest(report) or not isinstance(generation, str)
+            or fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}", generation) is None
+            or type(threshold) is not int or not 0 <= threshold <= maximum
+            or type(modalities) is not list or not 1 <= len(modalities) <= 5
+            or any(not isinstance(item, str) or item not in (
+                "TEXT", "IMAGE", "AUDIO", "VIDEO", "POINT_CLOUD") for item in modalities)
+            or modalities != sorted(set(modalities)) or (metric == "HAMMING_64" and modalities != ["IMAGE"])):
+        raise ValueError("Invalid immutable similarity evidence")
+    return ExternalMediaSimilarityReview(model, report, generation, metric, threshold, tuple(modalities))
+
+
+@dataclass(frozen=True, slots=True)
 class ExternalMediaQualityDecision:
     """The stored passing quality evidence, not an independent access grant."""
 
@@ -311,6 +342,7 @@ class ExternalMediaQualityDecision:
     policy_sha256: str
     allowed_uses: tuple[str, ...]
     split_counts: tuple[tuple[str, int], ...]
+    similarity_evidence: ExternalMediaSimilarityReview | None = None
 
 
 def get_external_media_quality(
@@ -333,7 +365,7 @@ def get_external_media_quality(
             raise ValueError
         decision = response["decision"]
         fields = {"algorithm", "definitionSha256", "proofRootSha256", "policySha256", "allowedUses", "splitCounts"}
-        if (type(decision) is not dict or set(decision) != fields
+        if (type(decision) is not dict or set(decision) - {"similarityEvidence"} != fields
                 or decision["algorithm"] != "dataset-media-exact-v1"
                 or not _digest(decision["definitionSha256"]) or not _digest(decision["policySha256"])
                 or decision["proofRootSha256"] != manifest.media_root_sha256):
@@ -347,6 +379,7 @@ def get_external_media_quality(
                 or sum(counts.values()) != len(manifest.members)):
             raise ValueError
         return ExternalMediaQualityDecision(decision["algorithm"], decision["definitionSha256"],
-                decision["proofRootSha256"], decision["policySha256"], tuple(uses), tuple(sorted(counts.items())))
+                decision["proofRootSha256"], decision["policySha256"], tuple(uses), tuple(sorted(counts.items())),
+                _similarity_review(decision["similarityEvidence"]) if "similarityEvidence" in decision else None)
     except (ValueError, TypeError) as exc:
         raise ProtocolError("Dataset media quality response differs from its original immutable proof") from exc

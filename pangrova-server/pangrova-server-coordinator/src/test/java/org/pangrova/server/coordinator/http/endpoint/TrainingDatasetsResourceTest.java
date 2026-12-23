@@ -149,6 +149,21 @@ class TrainingDatasetsResourceTest {
         assertThat(payload.path("decision").path("proofRootSha256").textValue()).isEqualTo("c".repeat(64));
         assertThat(payload.path("decision").path("splitCounts").path("TRAIN").intValue()).isEqualTo(2);
         assertThat(payload.path("decision").has("objectKey")).isFalse();
+        assertThat(payload.path("decision").has("similarityEvidence")).isFalse();
+
+        var evidence = new org.pangrova.ai.control.feature.DatasetSimilarityReviewEvidence(
+                "1".repeat(64), "2".repeat(64), "review-1", "COSINE_DISTANCE_PPM", 250_000, List.of("AUDIO", "TEXT"));
+        var reviewed = new org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision(
+                decision.algorithm(), decision.definitionSha256(), decision.proofRootSha256(), decision.policySha256(),
+                decision.allowedUses(), decision.splitCounts(), evidence);
+        var reviewedResponse = TrainingDatasetsResource.externalMediaQualityResponse("a".repeat(64),
+                Optional.of(reviewed));
+        assertThat(reviewedResponse.getHeaderString("Cache-Control")).contains("no-store");
+        var reviewPayload = JsonMapperFactory.create().valueToTree(reviewedResponse.getEntity())
+                .path("decision").path("similarityEvidence");
+        assertThat(reviewPayload.path("modelSha256").textValue()).isEqualTo("1".repeat(64));
+        assertThat(reviewPayload.path("modalities")).hasSize(2);
+
 
         var absent = TrainingDatasetsResource.externalMediaQualityResponse("a".repeat(64), Optional.empty());
         assertThat(absent.getStatus()).isEqualTo(404);

@@ -243,6 +243,12 @@ final class TrainingDatasetDefinitionValidator {
                         // Preserve the exact previously published policy representation.
                         frozenPolicy.remove("cohorts");
                     }
+                    var similarity = org.pangrova.ai.control.feature.DatasetSimilarityReviewEvidence
+                            .read(root.path(MEDIA_QUALITY).get("similarityEvidence"));
+                    if (similarity != null) {
+                        frozenPolicy.set("similarityEvidence",
+                                STRICT.readTree(CanonicalJsonMapper.writeValueAsString(similarity)));
+                    }
                     mutable.set(MEDIA_QUALITY, frozenPolicy);
                 }
                 if (mediaDerivation) {
@@ -315,12 +321,16 @@ final class TrainingDatasetDefinitionValidator {
     }
 
     static String externalMediaQualityFingerprint(Definition definition) {
+        return DatasetDefinitionJson.fragmentSha256(externalMediaQualityDocument(definition));
+    }
+
+    static JsonNode externalMediaQualityDocument(Definition definition) {
         try {
             var policy = STRICT.readTree(definition.canonicalJson()).get(MEDIA_QUALITY);
             if (policy == null) {
                 throw invalid("Frozen media quality policy is missing");
             }
-            return DatasetDefinitionJson.fragmentSha256(policy);
+            return policy;
         } catch (JsonProcessingException failure) {
             throw invalid("Invalid immutable external-media quality declaration");
         }

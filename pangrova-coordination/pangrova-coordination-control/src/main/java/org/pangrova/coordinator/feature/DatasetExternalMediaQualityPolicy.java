@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.feature;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import org.pangrova.ai.control.feature.DatasetSimilarityReviewEvidence;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -26,6 +27,7 @@ final class DatasetExternalMediaQualityPolicy {
     static Policy read(JsonNode value, DatasetExternalMediaManifest.Declaration declaration) {
         try {
             requireShape(value, declaration.members().size());
+            DatasetSimilarityReviewEvidence.read(value.get("similarityEvidence"));
             var uses = new ArrayList<AllowedUse>();
             value.path("allowedUses").forEach(node -> {
                 if (!node.isTextual()) {
@@ -77,7 +79,10 @@ final class DatasetExternalMediaQualityPolicy {
                     report.definitionSha256(), report.proofRootSha256(), report.policySha256(),
                     policy.allowedUses().stream().map(Enum::name).toList(),
                     report.splitCounts().entrySet().stream().collect(Collectors.toUnmodifiableMap(
-                            split -> split.getKey().name(), java.util.Map.Entry::getValue)));
+                            split -> split.getKey().name(), java.util.Map.Entry::getValue)),
+                    DatasetSimilarityReviewEvidence.read(
+                            TrainingDatasetDefinitionValidator.externalMediaQualityDocument(definition)
+                                    .get("similarityEvidence")));
         });
     }
 
@@ -110,7 +115,16 @@ final class DatasetExternalMediaQualityPolicy {
     }
 
     private static void requireShape(JsonNode value, int requiredMembers) {
-        if (value == null || !value.isObject() || value.size() != (value.has("cohorts") ? 5 : 4)
+        var expected = new java.util.HashSet<>(java.util.Set.of("revision", "allowedUses", "minimumCounts",
+                "assignments"));
+        if (value != null && value.has("cohorts")) {
+            expected.add("cohorts");
+        }
+        if (value != null && value.has("similarityEvidence")) {
+            expected.add("similarityEvidence");
+        }
+        if (value == null || !value.isObject() || value.size() != expected.size()
+                || expected.stream().anyMatch(name -> !value.has(name))
                 || !value.path("allowedUses").isArray()
                 || value.path("allowedUses").size() > AllowedUse.values().length
                 || !value.path("minimumCounts").isObject()

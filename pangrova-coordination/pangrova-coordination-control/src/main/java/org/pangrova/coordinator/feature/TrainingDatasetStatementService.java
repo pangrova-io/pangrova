@@ -988,8 +988,13 @@ public final class TrainingDatasetStatementService {
         requireOwner.run();
         requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(), original);
         var quality = lifecycle.externalMediaQuality(key);
-        quality.ifPresent(decision -> decision.require(authority.definitionSha256(), selected.rootSha256(),
-                decision.policySha256(), original.size()));
+        quality.ifPresent(decision -> {
+            var logical = requireOwner(key, caller);
+            var definition = validator.validatePublic(logical.definitionJson(), false);
+            decision.require(authority.definitionSha256(), selected.rootSha256(),
+                    TrainingDatasetDefinitionValidator.externalMediaQualityFingerprint(definition), original.size());
+            decision.requirePolicy(TrainingDatasetDefinitionValidator.externalMediaQualityDocument(definition));
+        });
         requireOwner.run();
         if (!authority.equals(externalMediaAuthority(key, caller, manifestSha256))) {
             throw invalid("Original Dataset quality receipt is no longer available");

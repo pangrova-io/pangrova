@@ -522,6 +522,21 @@ do not overlap. Re-run after any sample, calibration, label or policy change.
 This is the external operator's small exact preflight. It is not server-side
 approval, an authenticated quality decision or approximate duplicate detection.
 
+### Bind an externally reviewed similarity report to publication
+
+Include optional `similarityEvidence` inside the existing `external_media_quality`
+policy: `modelSha256`, `reportSha256`, `indexGeneration`, `metric`, integer
+`threshold` and `modalities`. For example, an audio/text model can use
+`COSINE_DISTANCE_PPM` with threshold 250000 (cosine distance 0.25).
+`HAMMING_64` has a 0–64 threshold and is restricted to images.
+Publish a new version when the model, review report or index generation changes.
+
+The passing decision and authorized metadata-only quality response preserve the
+same evidence. Pangrova checks the evidence identity; it does not run the
+external model, verify its labels, or promote candidate pairs. Include only
+independently reviewed positives in explicit reviewed cohorts. The existing
+cross-split block still applies, whether or not similarity evidence is present.
+
 ## Plan exact incremental derivations
 
 The application can plan reuse before recomputing slices, labels or feature

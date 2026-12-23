@@ -1,7 +1,10 @@
 package org.pangrova.ai.control.feature;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.json.CanonicalJsonMapper;
 
 import java.util.List;
 import java.util.Map;
@@ -9,7 +12,12 @@ import java.util.Set;
 
 /** Immutable passing evidence stored with the original Dataset media proof, without business payloads. */
 public record DatasetExternalMediaQualityDecision(String algorithm, String definitionSha256, String proofRootSha256,
-        String policySha256, List<String> allowedUses, Map<String, Integer> splitCounts) {
+        String policySha256, List<String> allowedUses, Map<String, Integer> splitCounts,
+        @JsonInclude(JsonInclude.Include.NON_NULL) DatasetSimilarityReviewEvidence similarityEvidence) {
+    public DatasetExternalMediaQualityDecision(String algorithm, String definitionSha256, String proofRootSha256,
+            String policySha256, List<String> allowedUses, Map<String, Integer> splitCounts) {
+        this(algorithm, definitionSha256, proofRootSha256, policySha256, allowedUses, splitCounts, null);
+    }
     public static final String EXACT_MEDIA_V1 = "dataset-media-exact-v1";
     private static final Set<String> USES = Set.of("TRAINING", "EVALUATION");
     private static final Set<String> SPLITS = Set.of("TRAIN", "VALIDATION", "TEST");
@@ -35,6 +43,21 @@ public record DatasetExternalMediaQualityDecision(String algorithm, String defin
 
     @Override public Map<String, Integer> splitCounts() { return Map.copyOf(splitCounts); }
 
+    /** Keeps original decision bytes readable without relaxing the exact checks on required fields. */
+    public static DatasetExternalMediaQualityDecision readStored(String json) {
+        var tree = CanonicalJsonMapper.readExactValueUnchecked(json, JsonNode.class);
+        if (!(tree instanceof ObjectNode object)) {
+            throw new IllegalArgumentException("Expected an exact Dataset quality decision object");
+        }
+        if (object.has("similarityEvidence")) {
+            DatasetSimilarityReviewEvidence.read(object.get("similarityEvidence"));
+            return CanonicalJsonMapper.readExactValueUnchecked(json, DatasetExternalMediaQualityDecision.class);
+        }
+        object.putNull("similarityEvidence");
+        return CanonicalJsonMapper.readExactValueUnchecked(CanonicalJsonMapper.writeValueAsStringUnchecked(object),
+                DatasetExternalMediaQualityDecision.class);
+    }
+
     /** Passing metadata may not change the declared usage or attribute members to a different split. */
     public void requirePolicy(JsonNode document) {
         var allowed = new java.util.TreeSet<String>();
@@ -43,7 +66,9 @@ public record DatasetExternalMediaQualityDecision(String algorithm, String defin
         for (var assignment : document.path("assignments")) {
             counts.merge(assignment.path("split").asText(), 1, Integer::sum);
         }
-        if (!allowed.equals(Set.copyOf(allowedUses)) || !counts.equals(splitCounts)) {
+        if (!allowed.equals(Set.copyOf(allowedUses)) || !counts.equals(splitCounts)
+                || !java.util.Objects.equals(similarityEvidence,
+                        DatasetSimilarityReviewEvidence.read(document.get("similarityEvidence")))) {
             throw new IllegalStateException("Dataset media quality decision does not match its immutable policy");
         }
     }

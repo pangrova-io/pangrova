@@ -142,9 +142,8 @@ final class JdbcDatasetExternalMediaRoots {
                 if (encoded == null) throw invalidPages();
                 try {
                     String root = rows.getString(2);
-                    var decision = Optional.ofNullable(rows.getString(5)).map(json ->
-                            CanonicalJsonMapper.readExactValueUnchecked(
-                                    json, DatasetExternalMediaQualityDecision.class));
+                    var decision = Optional.ofNullable(rows.getString(5))
+                            .map(DatasetExternalMediaQualityDecision::readStored);
                     decision.ifPresent(item -> item.require(header.definitionSha256(), root, item.policySha256(),
                             header.memberCount()));
                     var predecessor = rows.getObject(7, Long.class);

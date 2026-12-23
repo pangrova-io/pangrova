@@ -381,7 +381,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         verifyReviewedCohortPublication(MigratedPostgres.create());
     }
 
-    static void verifyReviewedCohortPublication(DataSource db) {
+    static void verifyReviewedCohortPublication(DataSource db) throws Exception {
         var lifecycle = store(db);
         var originals = List.of("first", "second").stream().map(name -> {
             var path = name + ".bin";
@@ -390,19 +390,21 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                     UUID.randomUUID(), 3, path, object, org.pangrova.common.crypto.Sha256Digests.sha256Hex(name), 0, 20);
         }).toList();
         var declaration = new DatasetExternalMediaManifest.Declaration(originals);
-        verifyCohortDecision(lifecycle, declaration, "cohort-blocked", "TEST");
-        verifyCohortDecision(lifecycle, declaration, "cohort-admitted", "TRAIN");
+        verifyCohortDecision(db, lifecycle, declaration, "cohort-blocked", "TEST");
+        verifyCohortDecision(db, lifecycle, declaration, "cohort-admitted", "TRAIN");
     }
 
-    private static void verifyCohortDecision(JdbcTrainingDatasetLifecycleStore lifecycle,
-            DatasetExternalMediaManifest.Declaration declaration, String name, String secondSplit) {
+    private static void verifyCohortDecision(DataSource db, JdbcTrainingDatasetLifecycleStore lifecycle,
+            DatasetExternalMediaManifest.Declaration declaration, String name, String secondSplit) throws Exception {
         var policy = CanonicalJsonMapper.readValueUnchecked("""
                 {"revision":"review-v1","allowedUses":["TRAINING"],"minimumCounts":{"TRAIN":1},
                  "assignments":[{"memberId":"first","groupId":"one","split":"TRAIN"},
                                 {"memberId":"second","groupId":"two","split":"%s"}],
                  "cohorts":[{"id":"reviewed","kind":"REVIEWED_NEAR_DUPLICATE","evidenceSha256":"%s",
-                             "members":["first","second"]}]}
-                """.formatted(secondSplit, "e".repeat(64)), com.fasterxml.jackson.databind.JsonNode.class);
+                             "members":["first","second"]}],
+                 "similarityEvidence":{"modelSha256":"%s","reportSha256":"%s","indexGeneration":"frozen-1",
+                                       "metric":"COSINE_DISTANCE_PPM","threshold":250000,"modalities":["AUDIO","TEXT"]}}
+                """.formatted(secondSplit, "e".repeat(64), "c".repeat(64), "d".repeat(64)), com.fasterxml.jackson.databind.JsonNode.class);
         var frozen = enroll(lifecycle, "tenant-a", name, Optional.of(declaration), Optional.of(policy));
         var key = frozen.cohort().definition().key();
         var horizon = frozen.cohort().definition().retentionUntil();
@@ -411,8 +413,23 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                         member.prove(member.object(), member.objectSha256(), horizon)).toList());
         var decision = new DatasetExternalMediaQualityDecision(DatasetExternalMediaQualityDecision.EXACT_MEDIA_V1,
                 frozen.logical().definitionSha256(), root.sha256(), DatasetDefinitionJson.fragmentSha256(policy),
-                List.of("TRAINING"), "TRAIN".equals(secondSplit) ? Map.of("TRAIN", 2) : Map.of("TRAIN", 1, "TEST", 1));
+                List.of("TRAINING"), "TRAIN".equals(secondSplit) ? Map.of("TRAIN", 2) : Map.of("TRAIN", 1, "TEST", 1),
+                org.pangrova.ai.control.feature.DatasetSimilarityReviewEvidence.read(policy.get("similarityEvidence")));
         if ("TRAIN".equals(secondSplit)) {
+            var changed = new DatasetExternalMediaQualityDecision(decision.algorithm(), decision.definitionSha256(),
+                    decision.proofRootSha256(), decision.policySha256(), decision.allowedUses(), decision.splitCounts(),
+                    new org.pangrova.ai.control.feature.DatasetSimilarityReviewEvidence(
+                            "f".repeat(64), "d".repeat(64), "frozen-1", "COSINE_DISTANCE_PPM", 250000,
+                            List.of("AUDIO", "TEXT")));
+            assertThatThrownBy(() -> lifecycle.markSnapshotPublishedWithExternalMedia(
+                    key, frozen.publication(), frozen.cohort().intent(), root, Optional.of(changed), NOW))
+                    .hasMessageContaining("does not match its immutable policy");
+            try (var connection = db.getConnection()) {
+                assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.insert(connection, key, root,
+                        Optional.of(changed), Optional.empty(), NOW))
+                        .hasMessageContaining("Similarity review evidence differs from its original Dataset policy");
+            }
+            assertThat(lifecycle.externalMedia(key)).isEmpty();
             lifecycle.markSnapshotPublishedWithExternalMedia(
                     key, frozen.publication(), frozen.cohort().intent(), root, Optional.of(decision), NOW);
             assertThat(lifecycle.externalMediaQuality(key)).contains(decision);
