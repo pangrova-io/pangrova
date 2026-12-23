@@ -377,6 +377,31 @@ public final class WorkerComponentRefs {
         icebergMixedRead = java.util.Optional.of(role);
     }
 
+    private java.util.Optional<GeneratedValuesWriteEnrollment> generatedValuesWrite = java.util.Optional.empty();
+
+    public java.util.Optional<GeneratedValuesWriteEnrollment> generatedValuesWrite() {
+        return generatedValuesWrite;
+    }
+
+    /** Independent signed generated-value output enrollment, installed before task admission. */
+    public void installGeneratedValuesWrite(GeneratedValuesWriteEnrollment enrollment) {
+        if (generatedValuesWrite.isPresent()) throw new IllegalStateException("Generated values already configured");
+        generatedValuesWrite = java.util.Optional.of(enrollment);
+    }
+
+    public record GeneratedValuesWriteEnrollment(String workerId, String inventorySha256,
+            org.pangrova.worker.catalog.NativeGeneratedValueWriteQualification.OriginalOutputResolver originalOutput) {
+        public GeneratedValuesWriteEnrollment {
+            if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Missing Worker identity");
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(inventorySha256, "registered Native inventory");
+            java.util.Objects.requireNonNull(originalOutput);
+        }
+
+        public void requireRegistered(String process, String encoded) {
+            requireRegisteredArtifactRole(workerId, inventorySha256, process, encoded);
+        }
+    }
+
     private java.util.Optional<NativeIndexWriteEnrollment> nativeIndexWrite = java.util.Optional.empty();
 
     public java.util.Optional<NativeIndexWriteEnrollment> nativeIndexWrite() {
@@ -400,7 +425,7 @@ public final class WorkerComponentRefs {
         }
 
         public void requireRegistered(String process, String encoded) {
-            requireRegisteredNativeIndex(workerId, inventorySha256, process, encoded);
+            requireRegisteredArtifactRole(workerId, inventorySha256, process, encoded);
         }
     }
 
@@ -440,11 +465,11 @@ public final class WorkerComponentRefs {
         }
 
         public void requireRegistered(String process, String encoded) {
-            requireRegisteredNativeIndex(workerId, inventorySha256, process, encoded);
+            requireRegisteredArtifactRole(workerId, inventorySha256, process, encoded);
         }
     }
 
-    private static void requireRegisteredNativeIndex(String workerId, String inventorySha256,
+    private static void requireRegisteredArtifactRole(String workerId, String inventorySha256,
             String process, String encoded) {
         var inventory = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(encoded);
         if (!workerId.equals(process)
@@ -452,7 +477,7 @@ public final class WorkerComponentRefs {
                         .equals(inventory.getProtocol())
                 || !org.pangrova.common.crypto.Sha256Digests.equalSha256(inventorySha256,
                 org.pangrova.common.crypto.Sha256Digests.sha256Hex(inventory.toByteArray()))) {
-            throw new IllegalStateException("Native index role differs from its enrolled Worker inventory");
+            throw new IllegalStateException("Native artifact role differs from its enrolled Worker inventory");
         }
     }
 

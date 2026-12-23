@@ -147,6 +147,15 @@ public final class WorkerTaskBootstrap {
         });
         installOfficialIndexReadQualification(refs, ordinaryFileOwner, tm);
         installPaimonOssLogicalReadQualification(refs, ordinaryFileOwner, tm);
+        refs.generatedValuesWrite().ifPresent(enrollment -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered Native generated values owner");
+            }
+            enrollment.requireRegistered(config.workerId(), refs.nativeCapabilityInventory());
+            ordinaryFileOwner.installGeneratedValueWrite(
+                    new org.pangrova.worker.catalog.NativeGeneratedValueWriteQualification(
+                            tm.currentAdmissionOwner(), enrollment.originalOutput()));
+        });
         refs.nativeIndexWrite().ifPresent(enrollment -> {
             if (ordinaryFileOwner == null) {
                 throw new IllegalStateException("No original registered Native index task owner");

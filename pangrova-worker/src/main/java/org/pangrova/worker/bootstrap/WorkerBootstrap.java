@@ -261,6 +261,18 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Trusted Worker host only; independently verified generated-value output role. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedGeneratedValuesWrite(WorkerComponentRefs.GeneratedValuesWriteEnrollment enrollment) {
+        lifecycle.beginConfiguration();
+        try {
+            requireNativeIndexHost();
+            refs.installGeneratedValuesWrite(enrollment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Trusted host only; no independent registration can be created by a task. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedNativeIndexWrite(WorkerComponentRefs.NativeIndexWriteEnrollment enrollment) {
