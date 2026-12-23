@@ -763,7 +763,7 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         }
     }
 
-    private static long activeOwners(DataSource db, String fingerprint) throws Exception {
+    static long activeOwners(DataSource db, String fingerprint) throws Exception {
         try (var c = db.getConnection(); var q = c.prepareStatement("""
                 SELECT count(*) FROM paimon_retained_publication_owners
                 WHERE tenant_id=? AND fingerprint=? AND owner_id LIKE 'training-dataset:%' AND revoked_at IS NULL

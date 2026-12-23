@@ -2068,14 +2068,19 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     }
 
     static void createLanceCatalog(IndependentLocalProcesses processes, URI endpoint) throws Exception {
+        createLanceCatalog(processes, endpoint, CATALOG, "warehouse");
+    }
+
+    static void createLanceCatalog(IndependentLocalProcesses processes, URI endpoint, String catalog,
+            String prefix) throws Exception {
         processes.createSourceCatalog();
-        processes.command("CREATE CATALOG " + CATALOG + " WITH ('connector'='lance',"
-                + "'warehouse'='s3://fixture-bucket/warehouse',"
+        processes.command("CREATE CATALOG " + catalog + " WITH ('connector'='lance',"
+                + "'warehouse'='s3://fixture-bucket/" + prefix + "',"
                 + "'native.storage.s3.endpoint'='" + endpoint + "','native.storage.s3.region'='us-east-1',"
                 + "'native.storage.s3.path-style-access'='true','native.storage.s3.tls-enabled'='false',"
                 + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')",
                 FLIGHT);
-        processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", FLIGHT);
+        processes.command("CREATE SCHEMA IF NOT EXISTS " + catalog + ".default", FLIGHT);
     }
 
     private static void createLanceTable(IndependentLocalProcesses processes, URI endpoint) throws Exception {
