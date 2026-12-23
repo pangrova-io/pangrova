@@ -1,0 +1,169 @@
+# Optional Python ecosystem integration
+
+Pangrova's existing Dataset, FILE, catalog, snapshot and Arrow Flight
+authorities remain the single data foundation. The external application owns
+compute, model state, task scheduling, output publication and checkpoints.
+Framework adapters do not open raw managed object paths, write the Metastore,
+create a second access token scheme or embed a training framework in the server.
+
+## Distribution and compatibility
+
+Build the three development wheels from the same qualified source revision.
+These are pre-release packages; the optional adapters are not separate
+server engines or services.
+
+| Distribution | Current contract | Runtime boundary |
+| --- | --- | --- |
+| `pangrova` | Standard-library client; optional Arrow 20, NumPy tensor and PyTorch extras | No required Ray, Daft, PyTorch, Arrow or GPU package |
+| `pangrova[torch]` | CPU reference pin PyTorch 2.5.1, Arrow 20 | Install the intended official CPU or CUDA wheel in the external application environment |
+| `pangrova-ray` | Independent dependency on the same core wheel, Ray 2.60.1, Arrow 20 | Ray Data / Train owns Ray task and object-store scheduling |
+| `pangrova-daft` | Independent dependency on the same core wheel, Daft 0.7.26, Arrow 20 | Pinned custom DataSource API; exact schema conversion required |
+
+Use an independent virtual environment for each framework; install the core
+and sibling wheel together. No framework dependency is shared implicitly.
+Run the original SDK contract gate and the additional installed-wheel lanes:
+
+```bash
+bash .pangrova/scripts/test-python-sdk.sh
+bash .pangrova/scripts/test-python-ecosystem-wheel.sh ray
+bash .pangrova/scripts/test-python-ecosystem-wheel.sh daft
+```
+
+These exercise source/wheel contracts and actual pinned installed framework API
+bindings. They do not establish remote production provider, multi-host training,
+or GPU/long-stability throughput qualifications.
+
+## One original Dataset input contract
+
+Load the exact authorized published manifest with the original SDK. Provide a
+trusted importable application module which constructs a new Pangrova Client
+inside every worker. Its credential source and deployment configuration are
+owned by the application. Never put a credential, live client, open Flight
+reader, grant, or anonymous closure in a distributed task descriptor.
+
+```python
+from pangrova.integrations import InputSelection, ReadBudget, WorkerClientFactory
+from pangrova.dataset_client import get_dataset_manifest
+
+# connect() is an application's trusted local credential-acquiring function.
+factory = WorkerClientFactory("my_application.worker", "connect")
+with factory() as client:
+    manifest = get_dataset_manifest(client, "lake", "training", "samples", 7)
+
+budget = ReadBudget(max_rows=8192, max_bytes=128 * 1024 * 1024,
+                    max_pages=16, max_concurrency=4, timeout_seconds=120)
+selection = InputSelection(manifest, "MATERIALIZED", ("sample_id", "feature"),
+                           budget, start=0, stop=manifest.row_count)
+```
+
+The example requires the published **ordered MATERIALIZED** contract and
+matching selected column names. Choose a fixed logical shard count so each
+task fits its row budget and the decoded Arrow size is appropriate. The
+selection digest binds the original Dataset version, manifest, schema,
+source version vector, mode and interval. The shard identity is independent
+of a selected execution worker, and does not authorize access.
+
+- **MATERIALIZED:** original half-open stable ordinal intervals, deterministic
+  disjoint logical shards. An empty published range opens no read task.
+- **SNAPSHOT:** ordinary defined projection and exact source vector. Only one
+  unordered whole-stream shard; no invented row count, OFFSET or ordinal.
+- **PHYSICAL:** only when an original qualified plan digest is advertised.
+  Discover bounded pages of exact locator members. Metadata cursor does not
+  acknowledge consumption and physical positions are not dense ordinal IDs.
+
+A reader revalidates the complete published manifest under current credentials
+before opening the original stream. Per-task page/row/Arrow backing-buffer
+budgets and one overall deadline bound delivery. These do not replace server
+admission, framework object-store or decoder-memory limits. A failed read is
+never silently switched to a newer Dataset or another storage path.
+
+## Framework read adapters
+
+PyTorch application-side `IterableDataset`:
+
+```python
+import torch
+from pangrova.integrations.torch import PangrovaIterableDataset
+
+data = PangrovaIterableDataset(selection, factory, shard_count=32, worker_slots=1)
+loader = torch.utils.data.DataLoader(data, batch_size=None, num_workers=0)
+```
+
+Use a fixed shard count independent of rank/loader count. Recreate the loader
+after epoch or reassignment; no implicit duplication, padding or optimizer
+update is performed. Tensor conversion accepts explicit selected numeric,
+nullable, qualified fixed/variable tensor and declared binary/text media
+reference columns. Incompatible types and decoded output budget overruns
+reject. Media decoding and GPU transfer are application-owned.
+
+Ray Data:
+
+```python
+from pangrova_ray import RayReadPlan, read_dataset
+
+# expected_schema is the application's independently known exact Arrow schema.
+plan = RayReadPlan(selection, factory, expected_schema, logical_shards=32)
+dataset = read_dataset(plan, concurrency=4)
+```
+
+The exact ordered result adds an int64 `__pangrova_ordinal`; ordinary
+SNAPSHOT/PHYSICAL output does not manufacture ordinals. Set Ray's separate
+object-store, task and framework memory budgets. Read retries are allowed;
+neither read task success nor a delivered block is an output commit.
+
+Daft:
+
+```python
+from pangrova_daft import read_dataset
+
+frame = read_dataset(selection, factory, expected_schema, partitions=4)
+```
+
+Only a nonempty optimizer-selected subset of authorized columns is supported
+in original source-field order. An ordered range can narrow its projection;
+a snapshot retains the original read contract and projects locally.
+Unsupported predicate/partition/limit/aggregate and zero-column requests
+fail rather than silently discarding a residual. Unsupported Arrow schema
+conversion fails rather than silently coercing types.
+
+## Application confirmation and output publication
+
+Use the original `DatasetRangeCheckpoint` or qualified physical member
+checkpoint from the exact selection. The core application reference
+`ApplicationCheckpoint` binds generation, input identity, shard, epoch, cursor,
+and idempotence key. An application-owned transaction must commit the
+result and the confirmed cursor together. The local SQLite reference
+`LocalCheckpointStore` demonstrates compare-and-swap fencing and output
+rollback; it is not a distributed transaction coordinator.
+
+The CPU PyTorch reference can save and verify actual model/optimizer and
+Torch RNG payloads in the same local application transaction. It intentionally
+rejects multi-rank global commit and CUDA claims. A distributed application
+must atomically publish all relevant model, optimizer, RNG and shard states
+using its own durable authority. A prefetched batch, Flight EOF, candidate
+cursor, and framework task completion do not acknowledge consumption.
+
+Existing Stage import status can be recovered through authorized GET and
+the same saved request identity, never by blindly repeating a write. This
+does not by itself establish exactly-once framework output: immutable input
+and transform identity, uncertain FILE outcome, and original derived
+Dataset publication/approval receipts must be verifiably joined.
+
+## Storage acceleration and production admission
+
+See [original authorization and exact range qualification](../../architecture/storage-acceleration-qualification.md).
+JuiceFS and Alluxio are optional byte-replica acceleration below the original
+authorization owner, never S3/OSS or catalog replacements. A local private
+POSIX reference backend proves the cache mechanism and current authorization
+checks; it is not a qualified remote cache deployment. External accelerators
+remain disabled pending exact version/range, fresh authority, corruption,
+revocation, eviction and failure qualification.
+
+Formal production acceptance separately requires the original supported
+Iceberg/Paimon/Lance by S3/OSS exact read matrix, independent workers and
+framework deployments, cold/warm matched-baseline throughput and P50/P95/P99
+latency, CPU/RSS/copies/network and fault/cleanup evidence. Required scale
+tiers are 1 TB / 1M samples / 8 concurrency, 10 TB / 10M / 32, and
+100 TB / 100M / 128, followed by separately admitted PB and 24h/72h/7-day
+stability, rolling upgrade, rollback, and revocation tests. A small local
+fixture or installed-wheel success is not evidence of these tiers.
