@@ -844,8 +844,8 @@ async fn prepare_managed_blob_fields(
     };
     let actual = observe_managed_blob_candidate_with_parent(logical_root, manifest_object,
         transaction_object, receipts, &original, base).await?;
-    if expected.iter().any(|(field, facts)| actual.media.get(field)
-            .is_none_or(|observed| &observed[preceding_rows as usize..] != facts.as_slice())) {
+    if actual.first_row != preceding_rows || expected.iter().any(|(field, facts)| actual.media.get(field)
+            .is_none_or(|observed| observed.as_slice() != facts.as_slice())) {
         return Err(invalid("Managed Blob actual payload or null/empty semantics differ from original input"));
     }
     let reopened = actual.manifest;
@@ -878,9 +878,79 @@ pub(crate) struct ManagedBlobCandidateExpectation<'a> {
     pub(crate) metadata_budget: u64,
 }
 
+/// A bounded physical locator for one already accepted stable row identity.
+/// This is not a new read grant: prepare_blob_at revalidates the actual
+/// admitted manifest, physical offset and stable ID before reading each row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlobRowAddress {
+    fragment_id: u64,
+    offset: u32,
+}
+
+/// Resolve the complete original bounded stable-ID domain, independent of
+/// physical fragment or inline row sequence order. The old capacity remains
+/// in force; no global or unbounded row index is constructed.
+fn stable_blob_row_addresses(fragments: &[Fragment], rows: u64)
+        -> Result<Vec<Option<BlobRowAddress>>> {
+    let count = usize::try_from(rows).ok().filter(|&count| count > 0 && count <= MAX_ROWS)
+        .ok_or_else(|| invalid("Managed Blob stable row address bound exceeds original grant"))?;
+    let mut addresses = vec![None; count];
+    for fragment in fragments {
+        let physical_rows = fragment.physical_rows
+            .ok_or_else(|| invalid("Missing managed Blob physical row count"))?;
+        let Some(RowIdMeta::Inline(ids)) = fragment.row_id_meta.as_ref() else {
+            return Err(invalid("Observed initial managed Blob candidate requires inline stable row assignment"));
+        };
+        let sequence = read_row_ids(ids)?;
+        if sequence.len() != physical_rows as u64 || physical_rows > count {
+            return Err(invalid("Managed Blob stable row assignment differs"));
+        }
+        for offset in 0..physical_rows {
+            let id = sequence.get(offset).ok_or_else(|| invalid("Missing managed Blob stable row ID"))?;
+            let slot = usize::try_from(id).ok().and_then(|id| addresses.get_mut(id))
+                .ok_or_else(|| invalid("Managed Blob stable row ID differs from initial row domain"))?;
+            let location = BlobRowAddress { fragment_id: fragment.id,
+                offset: u32::try_from(offset).map_err(|_| invalid("Managed Blob physical offset overflow"))? };
+            if slot.replace(location).is_some() {
+                return Err(invalid("Managed Blob stable row ID differs from initial row domain"));
+            }
+        }
+    }
+    if addresses.iter().any(Option::is_none) {
+        return Err(invalid("Official managed Blob stable row domain is incomplete"));
+    }
+    Ok(addresses)
+}
+
+/// Original V1 framing. Two independent hashers are initialized with the
+/// actual candidate and inherited row counts; neither digest can be
+/// reconstructed by appending to the other.
+fn start_rows_sha256(rows: u64) -> Sha256 {
+    let mut hash = Sha256::new();
+    hash.update(b"pangrova.lance.managed-blob.rows.v1\0");
+    hash.update(rows.to_be_bytes());
+    hash
+}
+
+fn update_rows_sha256(hash: &mut Sha256, fact: &Option<MediaFact>) {
+    match fact {
+        None => hash.update([0_u8]),
+        Some(fact) => {
+            hash.update([1_u8]);
+            hash.update(fact.size.to_be_bytes());
+            hash.update(fact.digest);
+        }
+    }
+}
+
 pub(crate) struct ObservedManagedBlobCandidate {
     pub(crate) manifest: Manifest,
-    /// Actual bytes per stable field and row (including explicit null witnesses).
+    /// Original unmodified V1 seal of the complete verified stable-ID domain.
+    seals: BTreeMap<i32, [u8; 32]>,
+    /// Stable ID of the first newly appended fact (zero for CREATE).
+    first_row: u64,
+    /// Only the newly admitted suffix, including explicit NULL witnesses.
+    /// Inherited rows still receive the existing independent payload read.
     media: FieldMedia<i32>,
 }
 
@@ -888,8 +958,9 @@ impl ObservedManagedBlobCandidate {
     /// Independently prove the actual appended stable row matches its original selected range.
     pub(crate) fn require_retained_append(&self, field_id: i32, row: u64,
             size: u64, digest: [u8; 32]) -> Result<()> {
+        let suffix = row.checked_sub(self.first_row).and_then(|offset| usize::try_from(offset).ok());
         if self.manifest.next_row_id != row.checked_add(1).ok_or_else(|| invalid("Blob row overflow"))?
-            || self.media.get(&field_id).and_then(|rows| rows.get(row as usize))
+            || self.media.get(&field_id).and_then(|rows| suffix.and_then(|offset| rows.get(offset)))
                 != Some(&Some(MediaFact { size, digest })) {
             return Err(invalid("Observed appended media differs from its original retained range"));
         }
@@ -900,24 +971,17 @@ impl ObservedManagedBlobCandidate {
     /// order and never a field-index surrogate.
     pub(crate) fn field_rows(&self) -> Result<Vec<(i32, [u8; 32])>> {
         self.manifest.schema.fields.iter().filter(|field| field.is_blob_v2()).map(|field| {
-            let rows = self.media.get(&field.id).ok_or_else(|| invalid("Missing observed managed Blob field"))?;
-            Ok((field.id, Self::rows_sha256(rows)))
+            let digest = self.seals.get(&field.id)
+                .ok_or_else(|| invalid("Missing observed managed Blob field"))?;
+            Ok((field.id, *digest))
         }).collect()
     }
 
+    #[cfg(test)]
     fn rows_sha256(rows: &[Option<MediaFact>]) -> [u8; 32] {
-        let mut hash = Sha256::new();
-        hash.update(b"pangrova.lance.managed-blob.rows.v1\0");
-        hash.update((rows.len() as u64).to_be_bytes());
+        let mut hash = start_rows_sha256(rows.len() as u64);
         for fact in rows {
-            match fact {
-                None => hash.update([0_u8]),
-                Some(fact) => {
-                    hash.update([1_u8]);
-                    hash.update(fact.size.to_be_bytes());
-                    hash.update(fact.digest);
-                }
-            }
+            update_rows_sha256(&mut hash, fact);
         }
         hash.finalize().into()
     }
@@ -1075,10 +1139,16 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
         dataset_root: root.clone(), bases: HashMap::new(), objects: receipts,
     }, original.rows, metadata_budget, MAX_BATCH_BYTES).await?;
     let mut selected = HashSet::new();
-    let mut seen = HashSet::new();
+    let addresses = stable_blob_row_addresses(&actual.fragments, original.rows)?;
+    let suffix_rows = usize::try_from(original.rows - preceding_rows)
+        .map_err(|_| invalid("Managed Blob suffix row count overflow"))?;
     let mut media = original.blob_field_ids.iter().map(|&field| {
-        (field, vec![None; original.rows as usize])
+        (field, Vec::with_capacity(suffix_rows))
     }).collect::<FieldMedia<i32>>();
+    let mut seals = original.blob_field_ids.iter().map(|&field| {
+        (field, start_rows_sha256(original.rows))
+    }).collect::<BTreeMap<_, _>>();
+    let mut inherited = parent.map(|prior| (prior.field_id, start_rows_sha256(preceding_rows)));
     for fragment in actual.fragments.iter() {
         for file in &fragment.files {
             if file.base_id.is_some() { return Err(invalid("Unexpected foreign managed Blob data carrier")); }
@@ -1088,57 +1158,61 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
             }
             selected.insert(Path::from_iter(root.clone().join("data").parts().chain(path.parts())));
         }
-        let count = fragment.physical_rows.ok_or_else(|| invalid("Missing managed Blob physical row count"))?;
-        let Some(RowIdMeta::Inline(ids)) = fragment.row_id_meta.as_ref() else {
-            return Err(invalid("Observed initial managed Blob candidate requires inline stable row assignment"));
-        };
-        let sequence = read_row_ids(ids)?;
-        if sequence.len() != count as u64 || count as u64 > original.rows {
-            return Err(invalid("Managed Blob stable row assignment differs"));
-        }
-        for offset in 0..count {
-            let id = sequence.get(offset).ok_or_else(|| invalid("Missing managed Blob stable row ID"))?;
-            if id >= original.rows || !seen.insert(id) {
-                return Err(invalid("Managed Blob stable row ID differs from initial row domain"));
+    }
+    // Stable-ID order, not physical order, defines the original V1 digest.
+    // Do not skip any inherited object payload: the original full exact
+    // payload and closure checks remain mandatory and budgeted.
+    for (id, address) in addresses.into_iter().enumerate() {
+        let id = id as u64;
+        let address = address.ok_or_else(|| invalid("Missing observed managed Blob stable row address"))?;
+        for (&field, facts) in &mut media {
+            let prepared = accepted.prepare_blob_at(original.manifest_sha256,
+                address.fragment_id, address.offset, id, field).await?;
+            if id >= preceding_rows {
+                let external = prepared.as_ref().map(|value| value.requirement())
+                    .filter(|value| matches!(value.placement, BlobPlacement::External(_)));
+                if external != original.external.as_ref() {
+                    return Err(invalid("Observed External Blob differs from its original retained selection"));
+                }
             }
-            // Join the physical row with every declared stable SDK field;
-            // a NULL is a witness distinct from a valid zero-byte value.
-            for (&field, facts) in &mut media {
-                let prepared = accepted.prepare_blob_at(original.manifest_sha256,
-                    fragment.id, offset as u32, id, field).await?;
-                if id >= preceding_rows {
-                    let external = prepared.as_ref().map(|value| value.requirement())
-                        .filter(|value| matches!(value.placement, BlobPlacement::External(_)));
-                    if external != original.external.as_ref() {
-                        return Err(invalid("Observed External Blob differs from its original retained selection"));
+            let fact = if let Some(prepared) = prepared {
+                let required = prepared.requirement();
+                if !matches!(required.placement, BlobPlacement::Inline | BlobPlacement::Managed | BlobPlacement::External(_))
+                    || required.base_id.is_some() {
+                    return Err(invalid("Observed managed Blob actual descriptor differs from qualified CREATE"));
+                }
+                selected.insert(required.object_path.clone());
+                let blob = prepared.open().await?;
+                let mut cursor = blob.cursor(0..blob.size(), CHUNK).await?;
+                let mut digest = Sha256::new();
+                while let Some(bytes) = cursor.next().await? { digest.update(bytes); }
+                Some(MediaFact { size: blob.size(), digest: digest.finalize().into() })
+            } else { None };
+            update_rows_sha256(seals.get_mut(&field)
+                .ok_or_else(|| invalid("Missing observed managed Blob field seal"))?, &fact);
+            if id < preceding_rows {
+                if let Some((parent_field, hash)) = inherited.as_mut() {
+                    if field == *parent_field {
+                        update_rows_sha256(hash, &fact);
                     }
                 }
-                if let Some(prepared) = prepared {
-                    let required = prepared.requirement();
-                    if !matches!(required.placement, BlobPlacement::Inline | BlobPlacement::Managed | BlobPlacement::External(_))
-                        || required.base_id.is_some() {
-                        return Err(invalid("Observed managed Blob actual descriptor differs from qualified CREATE"));
-                    }
-                    selected.insert(required.object_path.clone());
-                    let blob = prepared.open().await?;
-                    let mut cursor = blob.cursor(0..blob.size(), CHUNK).await?;
-                    let mut digest = Sha256::new();
-                    while let Some(bytes) = cursor.next().await? { digest.update(bytes); }
-                    facts[id as usize] = Some(MediaFact { size: blob.size(), digest: digest.finalize().into() });
-                }
+            } else {
+                facts.push(fact);
             }
         }
     }
-    if seen.len() as u64 != original.rows || selected != closure {
+    if selected != closure || media.values().any(|facts| facts.len() != suffix_rows) {
         return Err(invalid("Official managed Blob dependency closure differs from exact retained members"));
     }
     if let Some(prior) = parent {
-        let facts = media.get(&prior.field_id).ok_or_else(|| invalid("Missing original Blob field facts"))?;
-        if ObservedManagedBlobCandidate::rows_sha256(&facts[..preceding_rows as usize]) != prior.rows_digest {
+        let (field, hash) = inherited.ok_or_else(|| invalid("Missing original Blob field facts"))?;
+        if field != prior.field_id || !seals.contains_key(&field)
+            || <[u8; 32]>::from(hash.finalize()) != prior.rows_digest {
             return Err(invalid("Managed Blob APPEND differs from the independently observed inherited row seal"));
         }
     }
-    Ok(ObservedManagedBlobCandidate { manifest: actual, media })
+    let seals = seals.into_iter().map(|(field, hash)| (field, hash.finalize().into())).collect();
+    Ok(ObservedManagedBlobCandidate { manifest: actual, seals, first_row: preceding_rows, media })
 }
 
 #[cfg(test)]
@@ -1182,11 +1256,61 @@ pub(crate) mod tests {
         Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema))
     }
 
+    /// Real Lance 15 row-ID codec, with legal arbitrary physical sequences.
+    /// This does not claim the production SDK writer emits a reordered CREATE.
+    fn verify_stable_blob_address_and_v1_order() {
+        use lance_table::rowids::{write_row_ids, RowIdSequence};
+
+        fn fragment(id: u64, stable_ids: &[u64]) -> Fragment {
+            let sequence = RowIdSequence::try_from_iter(stable_ids.iter().copied()).unwrap();
+            let mut fragment = Fragment::new(id).with_physical_rows(stable_ids.len());
+            fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&sequence).into()));
+            fragment
+        }
+        let first = fragment(4, &[2, 0]);
+        let second = fragment(7, &[3, 1]);
+        let expected = vec![Some(BlobRowAddress { fragment_id: 4, offset: 1 }),
+            Some(BlobRowAddress { fragment_id: 7, offset: 1 }),
+            Some(BlobRowAddress { fragment_id: 4, offset: 0 }),
+            Some(BlobRowAddress { fragment_id: 7, offset: 0 })];
+        assert_eq!(stable_blob_row_addresses(&[first.clone(), second.clone()], 4).unwrap(), expected);
+        assert_eq!(stable_blob_row_addresses(&[second, first.clone()], 4).unwrap(), expected);
+        assert!(stable_blob_row_addresses(&[first.clone(), fragment(7, &[0, 1])], 4).is_err());
+        assert!(stable_blob_row_addresses(&[first.clone()], 4).is_err());
+        assert!(stable_blob_row_addresses(&[first.clone(), fragment(7, &[3, 4])], 4).is_err());
+        assert!(stable_blob_row_addresses(&[first], MAX_ROWS as u64 + 1).is_err());
+        let mut full = start_rows_sha256(4);
+        let mut prefix = start_rows_sha256(2);
+        let facts = vec![None,
+            Some(MediaFact { size: 0, digest: Sha256::digest(b"").into() }),
+            Some(MediaFact { size: 3, digest: Sha256::digest(b"abc").into() }),
+            Some(MediaFact { size: 2 * 1024 * 1024, digest: Sha256::digest(vec![7; 2 * 1024 * 1024]).into() })];
+        // Deliberately arrange facts by physical carrier and offset, not ID.
+        let physical = BTreeMap::from([((4, 0), facts[2].clone()), ((4, 1), facts[0].clone()),
+            ((7, 0), facts[3].clone()), ((7, 1), facts[1].clone())]);
+        for (id, address) in stable_blob_row_addresses(
+                &[fragment(4, &[2, 0]), fragment(7, &[3, 1])], 4).unwrap().into_iter().enumerate() {
+            let address = address.unwrap();
+            let fact = &physical[&(address.fragment_id, address.offset)];
+            update_rows_sha256(&mut full, fact);
+            if id < 2 { update_rows_sha256(&mut prefix, fact); }
+        }
+        // Original historical V1 golden is already established by the actual
+        // independent SDK reopen fixture below. Prefix uses its own row count.
+        assert_eq!(crate::write::write_identity::hex_digest(&<[u8; 32]>::from(full.finalize())),
+            "54c97892cb79c438af5f02838591405d857ca7a981da5e12f37b6acca6662d60");
+        assert_eq!(crate::write::write_identity::hex_digest(&<[u8; 32]>::from(prefix.finalize())),
+            "6c0d2082f9891837ad9b93c7cbca2e232d05c5db07224f6c44820b8159f3db42");
+        assert_ne!(ObservedManagedBlobCandidate::rows_sha256(&[None]),
+            ObservedManagedBlobCandidate::rows_sha256(&[facts[1].clone()]));
+    }
+
     /// Exercise the same production uncommitted APPEND preparation against
     /// actual exact local CREATE output, not a synthetic manifest. This
     /// fixture is private SDK evidence; provider/PG ownership is separate.
     #[test]
     fn original_blob_append_preserves_exact_parent_members_and_row_facts() {
+        verify_stable_blob_address_and_v1_order();
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
             .enable_all().build().unwrap();
         runtime.block_on(async {
@@ -1233,6 +1357,15 @@ pub(crate) mod tests {
             assert!(next.transaction_relative_path.starts_with("_transactions/1-"));
             assert!(next.members.iter().all(|member| old.members.iter()
                 .all(|prior| prior.relative_path != member.relative_path)));
+            assert_eq!(parent.manifest.version, 1);
+            let original_parent_digest = parent.rows_digest;
+            parent.rows_digest[0] ^= 1;
+            let rejected = prepare_managed_blob_append(&std::env::temp_dir(), ordinary_media(false),
+                8 * 1024 * 1024, 16 * 1024 * 1024, 4 * 1024 * 1024, &"2d".repeat(32),
+                Uuid::new_v4(), 2100, &parent).await;
+            parent.rows_digest = original_parent_digest;
+            let error = rejected.err().expect("Incorrect inherited digest must reject APPEND");
+            assert!(error.to_string().contains("independently observed inherited row seal"));
             assert_eq!(parent.manifest.version, 1);
 
             // Actual private generated-stage part and concat over the same
@@ -1713,6 +1846,7 @@ pub(crate) mod tests {
             let observed = observe_managed_blob_candidate_with_parent(&root, manifest, transaction, objects,
                 &original, None).await.unwrap();
             assert_eq!(observed.manifest.next_row_id, 4);
+            assert_eq!(observed.first_row, 0);
             let facts = observed.field_rows().unwrap();
             assert_eq!(facts.len(), 1);
             assert_eq!(facts[0].0, original.blob_field_ids[0]);
