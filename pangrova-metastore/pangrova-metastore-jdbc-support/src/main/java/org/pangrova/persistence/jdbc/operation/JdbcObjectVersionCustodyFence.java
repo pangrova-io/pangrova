@@ -97,10 +97,10 @@ public final class JdbcObjectVersionCustodyFence {
                     WHERE (object.training_reclaim_reserved_at IS NOT NULL OR object.training_reclaimed_at IS NOT NULL)
                         AND COALESCE(object.exact_revision_provider,'S3')=incoming.provider
                         AND md5(COALESCE(object.exact_revision_key,
-                            substring(object.opaque_uri from '^[a-z]+://[^/]+/(.*)$')))=md5(incoming.object_key)
+                            substring(object.opaque_uri from '^s3://[^/]+/(.*)$')))=md5(incoming.object_key)
                         AND md5(COALESCE(object.exact_revision_version,object.s3_version_id))=md5(incoming.version_id)
                         AND COALESCE(object.exact_revision_key,
-                            substring(object.opaque_uri from '^[a-z]+://[^/]+/(.*)$'))=incoming.object_key
+                            substring(object.opaque_uri from '^s3://[^/]+/(.*)$'))=incoming.object_key
                         AND COALESCE(object.exact_revision_version,object.s3_version_id)=incoming.version_id
                     UNION ALL
                     SELECT lower(reserved.provider)||'://' || witness.displaced_reclaim_bucket || '/'
@@ -112,6 +112,18 @@ public final class JdbcObjectVersionCustodyFence {
                         AND reserved.provider=incoming.provider
                         AND md5(reserved.object_key)=md5(incoming.object_key)
                         AND reserved.object_key=incoming.object_key AND ack.version_id=incoming.version_id
+                    UNION ALL
+                    SELECT rtrim(source.dataset_uri,'/') || '/' FROM managed_source_objects object
+                    JOIN managed_source_publications source USING(fingerprint)
+                    JOIN managed_source_cleanup_batches cleanup
+                        ON cleanup.fingerprint=object.fingerprint AND cleanup.cleanup_id=object.cleanup_id
+                    WHERE incoming.provider='S3' AND source.dataset_uri LIKE 's3://%'
+                        AND source.exact_revision_scope_sha256 IS NULL AND object.exact_revision_provider IS NULL
+                        AND object.cleanup_id IS NOT NULL AND object.s3_version_id IS NOT NULL
+                        AND md5(object.s3_version_id)=md5(incoming.version_id)
+                        AND object.s3_version_id=incoming.version_id
+                        AND concat_ws('/',NULLIF(rtrim(substring(source.dataset_uri from '^s3://[^/]+/(.*)$'),'/'),''),
+                            object.relative_path)=incoming.object_key
                 ) retired ON TRUE
                 LEFT JOIN storage_profile_revisions original
                     ON original.incarnation_id=incoming.incarnation

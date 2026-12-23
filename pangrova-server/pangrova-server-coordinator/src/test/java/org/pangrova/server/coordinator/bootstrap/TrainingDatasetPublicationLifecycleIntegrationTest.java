@@ -1030,6 +1030,17 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             var ack = observed(output);
             assertThat(lifecycle.recordArtifactReclaimed(key, ack, now.plusSeconds(61))).isFalse();
             reserve(lifecycle, key, output, now.plusSeconds(61));
+            if (!typed) {
+                try (var pin = ds.getConnection()) {
+                    pin.setAutoCommit(false);
+                    var physical = ack.evidence().revision();
+                    assertThatThrownBy(() -> addDatasetMediaOwner(pin, "legacy-export-late", physical,
+                            java.net.URI.create(output.uri()).getAuthority(), true)).hasMessageContaining("held by exact cleanup");
+                    pin.rollback();
+                    addDatasetMediaOwner(pin, "legacy-export-distinct-bucket", physical, "other-bucket", true);
+                    pin.commit();
+                }
+            }
             assertThat(lifecycle.recordArtifactReclaimed(key, ack, now.plusSeconds(61))).isTrue();
             var conflicting = new TrainingDatasetLifecycleStore.ArtifactReclaimCompletion(output,
                     new org.pangrova.common.file.ExactObjectReclaimEvidence(ack.evidence().revision(),
@@ -1136,10 +1147,11 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     try (var rows = read.executeQuery()) {
                         assertThat(rows.next()).isTrue();
                         insert.setString(1, rows.getString(1));
-                        assertThat(insert.executeUpdate()).isEqualTo(switch (table) {
+                        int expected = switch (table) {
                             case "artifact_build_dependencies", "artifact_build_outputs" -> 2;
                             default -> 1;
-                        });
+                        };
+                        assertThat(insert.executeUpdate()).isEqualTo(expected);
                     }
                 }
             }

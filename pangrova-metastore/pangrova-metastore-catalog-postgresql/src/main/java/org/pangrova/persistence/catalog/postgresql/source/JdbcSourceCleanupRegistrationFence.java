@@ -86,18 +86,35 @@ final class JdbcSourceCleanupRegistrationFence {
                     .toArray());
             try (var query = connection.prepareStatement("""
                     SELECT 1 FROM unnest(CAST(? AS text[]),CAST(? AS text[])) AS incoming(path,version)
-                    JOIN managed_source_objects older ON older.exact_revision_key=incoming.path
-                    JOIN managed_source_publications p ON p.fingerprint=older.fingerprint
-                    JOIN managed_source_cleanup_batches b
-                        ON b.fingerprint=older.fingerprint AND b.cleanup_id=older.cleanup_id
-                    WHERE starts_with(p.dataset_uri,?) AND older.exact_revision_provider=?
-                        AND (incoming.version='' OR older.exact_revision_version=incoming.version)
+                    JOIN LATERAL (
+                        SELECT 1 FROM managed_source_objects older
+                        JOIN managed_source_publications p ON p.fingerprint=older.fingerprint
+                        JOIN managed_source_cleanup_batches b
+                            ON b.fingerprint=older.fingerprint AND b.cleanup_id=older.cleanup_id
+                        WHERE starts_with(p.dataset_uri,?) AND older.exact_revision_provider=?
+                            AND older.exact_revision_key=incoming.path
+                            AND (incoming.version='' OR older.exact_revision_version=incoming.version)
+                        UNION ALL
+                        SELECT 1 FROM managed_source_objects older
+                        JOIN managed_source_publications p ON p.fingerprint=older.fingerprint
+                        JOIN managed_source_cleanup_batches b
+                            ON b.fingerprint=older.fingerprint AND b.cleanup_id=older.cleanup_id
+                        WHERE starts_with(p.dataset_uri,?) AND ?='S3'
+                            AND p.exact_revision_scope_sha256 IS NULL AND older.exact_revision_provider IS NULL
+                            AND older.s3_version_id IS NOT NULL
+                            AND concat_ws('/',NULLIF(rtrim(substring(p.dataset_uri from '^s3://[^/]+/(.*)$'),'/'),''),
+                                older.relative_path)=incoming.path
+                            AND (incoming.version='' OR (md5(older.s3_version_id)=md5(incoming.version)
+                                AND older.s3_version_id=incoming.version))
+                    ) held ON TRUE
                     LIMIT 1
                     """)) {
                 query.setArray(1, paths);
                 query.setArray(2, versions);
                 query.setString(3, scope.bucketPrefix());
                 query.setString(4, scope.provider());
+                query.setString(5, scope.bucketPrefix());
+                query.setString(6, scope.provider());
                 try (var result = query.executeQuery()) {
                     if (result.next()) {
                         throw new IllegalStateException("Source object version is held by exact cleanup");

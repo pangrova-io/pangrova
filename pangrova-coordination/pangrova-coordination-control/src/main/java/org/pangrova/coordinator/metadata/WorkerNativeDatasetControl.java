@@ -2641,6 +2641,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var selected = sourceOperations.reserveCleanup(reservation);
             if (selected.isEmpty()) return;
             var batch = selected.orElseThrow();
+            if (batch.exactReceiptSha256().isEmpty()) {
+                throw new IllegalStateException("Source cleanup requires the original typed byte receipt");
+            }
             var anchor = dependencies.fencer().get().currentAnchor(reservation.executionId());
             requireOwner(dependencies.fencer().get(), anchor, reservation.executionId());
             long deadline = Math.min(deadline(), anchor.expiresAt().toEpochMilli());
@@ -2676,15 +2679,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                             "Source cleanup response differs from its authoritative deletion set");
                 }
                 requireOwner(dependencies.fencer().get(), anchor, reservation.executionId());
-                if (!batch.exactReceiptSha256().isEmpty()) {
-                    sourceOperations.completeExactCleanup(reservation, batch,
-                            SourceCleanupCodec.decodeAbsence(batch, result));
-                } else {
-                    if (SourceCleanupCodec.hasAbsence(result)) {
-                        throw new IllegalArgumentException("Legacy cleanup cannot adopt typed provider observations");
-                    }
-                    sourceOperations.completeCleanup(reservation, batch);
-                }
+                sourceOperations.completeExactCleanup(reservation, batch,
+                        SourceCleanupCodec.decodeAbsence(batch, result));
             } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
                 throw new IllegalArgumentException("Source cleanup response is malformed", malformed);
             }

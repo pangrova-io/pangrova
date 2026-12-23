@@ -377,15 +377,13 @@ public final class NativeDatasetControlService implements AutoCloseable {
             var request = command.getPayload().unpack(
                     org.pangrova.protocol.v2.CleanupSourceObjectsRequest.class);
             catalog.requireDatasetLocation(request.getDatasetUri());
-            if (SourceCleanupCodec.isTyped(request)) {
-                byte[] response = SourceExactCleanup.execute(request, catalog.storageBinding(), () -> {
-                    requireDeadline(intent.deadline());
-                    tasks.verifyControlEpochForAdmission(request.getControlEpoch());
-                    tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getExecutionOwner());
-                });
-                requireNativeResponse(response, command);
-                return response;
-            }
+            byte[] response = SourceExactCleanup.execute(request, catalog.storageBinding(), () -> {
+                requireDeadline(intent.deadline());
+                tasks.verifyControlEpochForAdmission(request.getControlEpoch());
+                tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getExecutionOwner());
+            });
+            requireNativeResponse(response, command);
+            return response;
         }
         byte[] result =
                 NativeRuntime.nativeCommand(
@@ -686,6 +684,9 @@ public final class NativeDatasetControlService implements AutoCloseable {
         var request =
                 command.getPayload()
                         .unpack(org.pangrova.protocol.v2.CleanupSourceObjectsRequest.class);
+        if (!SourceCleanupCodec.isTyped(request)) {
+            throw new IllegalArgumentException("Source cleanup requires the original typed byte receipt");
+        }
         tasks.verifyControlEpochForAdmission(request.getControlEpoch());
         tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getExecutionOwner());
         requireDeadline(request.getDeadlineEpochMs());
@@ -700,7 +701,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     "Source cleanup requires an exact bounded authoritative batch");
         }
         requireScanDigest(request.getObjectsSha256());
-        if (SourceCleanupCodec.isTyped(request)) SourceCleanupCodec.decodeExact(request);
+        SourceCleanupCodec.decodeExact(request);
         return new Intent(
                 request.getCatalog(),
                 request.getSecurity(),

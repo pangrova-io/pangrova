@@ -563,6 +563,185 @@ class JdbcSourceRevisionReceiptIntegrationTest {
         return new CleanupCompetition(retiring, incoming);
     }
 
+    private static SourcePublicationReservation seedOriginalLegacyCleanup(DataSource source) throws Exception {
+        var key = new SourceTableKey("tenant", new SchemaTableName("db", "records"));
+        var base = new SourceTableState(key, "table-id", ROOT, 1, 1, 0, 0, SHA, new byte[]{1});
+        var retiring = new SourcePublicationReservation(base, "retiring-legacy", FINGERPRINT,
+                "_pangrova/prepared/" + FINGERPRINT + ".manifest", Optional.empty());
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            provision(connection);
+            insertReservation(connection, retiring);
+            registerCompetingSidecar(connection, retiring, "shared-version", false);
+            try (var publish = connection.prepareStatement(
+                    "UPDATE managed_source_publications SET state='ACCEPTED', payload=decode('01', 'hex')"
+                            + " WHERE fingerprint=?")) {
+                publish.setString(1, retiring.fingerprint());
+                assertThat(publish.executeUpdate()).isOne();
+            }
+            connection.commit();
+        }
+        return retiring;
+    }
+
+    @Test
+    void historicalUnqualifiedCleanupCannotIssueAndPriorReservationIsOnlySafetyEvidence() throws Exception {
+        for (boolean completed : new boolean[]{false, true}) {
+            var db = SharedPostgres.isolatedDataSource();
+            Flyway.configure().dataSource(db).locations("classpath:db/migration").target("408").load().migrate();
+            exerciseLegacyHold(db, completed);
+        }
+    }
+
+    @Test
+    void activeExactMediaPreventsAnyUnqualifiedNewCleanup() throws Exception {
+        exerciseFreshLegacyHold(MigratedPostgres.create());
+    }
+
+    static void exerciseFreshLegacyHold(DataSource source) throws Exception {
+        var retiring = seedOriginalLegacyCleanup(source);
+        var revision = new ExactObjectRevision(org.pangrova.common.enums.StorageType.S3, SCOPE,
+                "warehouse/table.lance/_pangrova/staged/transaction-" + "c".repeat(64) + ".pb", "shared-version", 11);
+        try (var c = source.getConnection()) {
+            c.setAutoCommit(false);
+            assertThat(JdbcSourceObjectCleanup.reserve(c, retiring, true)).isEmpty();
+            DatasetMediaCleanupAssertions.addDatasetMediaOwner(c, "legacy-foreign", revision, "bucket", true);
+            c.commit();
+            assertThat(JdbcSourceObjectCleanup.reserve(c, retiring, true)).isEmpty();
+            try (var q = c.createStatement(); var r = q.executeQuery("SELECT count(*) FROM managed_source_cleanup_batches")) {
+                assertThat(r.next()).isTrue();
+                assertThat(r.getInt(1)).isZero();
+            }
+            c.rollback();
+        }
+    }
+
+    static void exerciseLegacyHold(DataSource source, boolean completed) throws Exception {
+        var retiring = seedOriginalLegacyCleanup(source);
+        String path = "_pangrova/staged/transaction-" + "c".repeat(64) + ".pb";
+        var object = new SourceObjectPage.ObjectReference(path, 11, SourceObjectPurpose.WINNER_SIDECAR, "shared-version");
+        var revision = new ExactObjectRevision(org.pangrova.common.enums.StorageType.S3, SCOPE,
+                "warehouse/table.lance/" + path, object.s3VersionId(), object.sizeBytes());
+        try (var c = source.getConnection()) {
+            c.setAutoCommit(false);
+            // Fixture-only restoration of the exact original pre-upgrade legacy batch, no typed fields synthesized.
+            String id = "c".repeat(32);
+            byte[] digest = SourceObjectPage.digest(List.of(object));
+            try (var q = c.prepareStatement("""
+                    INSERT INTO managed_source_cleanup_batches(cleanup_id, fingerprint, objects_sha256, object_count,
+                        state, reserved_at, deleted_at) VALUES(?, ?, ?, 1, 'DELETING', clock_timestamp(), NULL)
+                    """)) {
+                q.setString(1, id);
+                q.setString(2, retiring.fingerprint());
+                q.setBytes(3, digest);
+                assertThat(q.executeUpdate()).isOne();
+            }
+            try (var q = c.prepareStatement("""
+                    UPDATE managed_source_objects SET cleanup_id=? WHERE fingerprint=? AND relative_path=?
+                    """)) {
+                q.setString(1, id);
+                q.setString(2, retiring.fingerprint());
+                q.setString(3, path);
+                assertThat(q.executeUpdate()).isOne();
+            }
+            var old = new SourceCleanupBatch(retiring.executionId(), retiring.fingerprint(), id, ROOT, List.of(object), digest);
+            if (completed) JdbcSourceObjectCleanup.markDeleted(c, retiring, old);
+            c.commit();
+        }
+        assertThat(Flyway.configure().dataSource(source).locations("classpath:db/migration").load()
+                .migrate().migrationsExecuted).isEqualTo(1);
+        Flyway.configure().dataSource(source).locations("classpath:db/migration").load().validate();
+        try (var c = source.getConnection()) {
+            c.setAutoCommit(false);
+            String id = "c".repeat(32);
+            var old = new SourceCleanupBatch(retiring.executionId(), retiring.fingerprint(), id, ROOT,
+                    List.of(object), SourceObjectPage.digest(List.of(object)));
+            assertThat(JdbcSourceObjectCleanup.reserve(c, retiring, true)).isEmpty();
+            assertThatThrownBy(() -> JdbcSourceObjectCleanup.complete(c, retiring, old))
+                    .hasMessageContaining("Historical source cleanup requires its original typed provider evidence");
+            if (!completed) {
+                try (var q = c.createStatement(); var rows = q.executeQuery("""
+                        SELECT reason FROM managed_source_cleanup_holds WHERE purpose='WINNER_SIDECAR'
+                        """)) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getString(1)).isEqualTo("TYPED_RECLAIM_QUALIFICATION_REQUIRED");
+                }
+            }
+            var save = c.setSavepoint();
+            try (var q = c.prepareStatement("""
+                    INSERT INTO managed_source_cleanup_batches(cleanup_id, fingerprint, objects_sha256, object_count,
+                        state, reserved_at) VALUES(?, ?, ?, 1, 'DELETING', clock_timestamp())
+                    """)) {
+                q.setString(1, "d".repeat(32));
+                q.setString(2, retiring.fingerprint());
+                q.setBytes(3, old.sha256());
+                assertThatThrownBy(q::executeUpdate).hasMessageContaining("requires original typed provider evidence");
+            }
+            c.rollback(save);
+            save = c.setSavepoint();
+            try (var q = c.prepareStatement("""
+                    UPDATE managed_source_cleanup_batches SET state='DELETED', deleted_at=clock_timestamp()
+                    WHERE cleanup_id=?
+                    """)) {
+                q.setString(1, id);
+                assertThatThrownBy(q::executeUpdate).hasMessageContaining("Historical source cleanup evidence is held");
+            }
+            c.rollback(save);
+            save = c.setSavepoint();
+            try (var q = c.prepareStatement("""
+                    UPDATE managed_source_objects SET cleanup_id=NULL WHERE fingerprint=? AND relative_path=?
+                    """)) {
+                q.setString(1, retiring.fingerprint());
+                q.setString(2, path);
+                assertThatThrownBy(q::executeUpdate).hasMessageContaining("Historical source cleanup membership is held");
+            }
+            c.rollback(save);
+            try (var q = c.createStatement()) {
+                q.execute("SET LOCAL enable_seqscan=off");
+                try (var plan = q.executeQuery("""
+                        EXPLAIN (COSTS OFF) SELECT fingerprint FROM managed_source_objects
+                        WHERE cleanup_id IS NOT NULL AND exact_revision_provider IS NULL AND s3_version_id IS NOT NULL
+                            AND md5(s3_version_id)=md5('shared-version') AND s3_version_id='shared-version'
+                        """)) {
+                    var lines = new StringBuilder();
+                    while (plan.next()) lines.append(plan.getString(1)).append('\n');
+                    assertThat(lines.toString()).contains("managed_source_legacy_reclaim_identity");
+                }
+            }
+            c.commit();
+            assertThatThrownBy(() -> DatasetMediaCleanupAssertions.addDatasetMediaOwner(c, "legacy-late", revision,
+                    "bucket", true)).hasMessageContaining("held by exact cleanup");
+            c.rollback();
+            assertThatThrownBy(() -> DatasetMediaCleanupAssertions.addDatasetMediaOwner(c, "legacy-late-unknown",
+                    revision, null, true)).hasMessageContaining("held by exact cleanup");
+            c.rollback();
+            DatasetMediaCleanupAssertions.addDatasetMediaOwner(c, "legacy-distinct-bucket", revision, "other-bucket", true);
+            var another = new ExactObjectRevision(revision.provider(), revision.scopeSha256(), revision.objectKey(),
+                    "other-version", revision.sizeBytes());
+            DatasetMediaCleanupAssertions.addDatasetMediaOwner(c, "legacy-distinct-version", another, "bucket", true);
+            var alias = new SourceTableState(retiring.base().key(), "recreated-table-id", ROOT,
+                    1, 1, 0, 0, SHA, new byte[]{1});
+            var incoming = competingReservation(alias, "incoming", "b".repeat(64), SCOPE);
+            insertReservation(c, incoming);
+            assertRegistrationHeld(c, incoming, "shared-version", true);
+            registerCompetingSidecar(c, incoming, "different-version", true);
+            c.commit();
+            try (var q = c.prepareStatement("""
+                    SELECT state, exact_receipt_sha256, deleted_at IS NOT NULL FROM managed_source_cleanup_batches
+                    WHERE cleanup_id=?
+                    """)) {
+                q.setString(1, id);
+                try (var r = q.executeQuery()) {
+                    assertThat(r.next()).isTrue();
+                    assertThat(r.getString(1)).isEqualTo(completed ? "DELETED" : "DELETING");
+                    assertThat(r.getString(2)).isNull();
+                    assertThat(r.getBoolean(3)).isEqualTo(completed);
+                }
+            }
+            c.rollback();
+        }
+    }
+
     private static SourcePublicationReservation competingReservation(SourceTableState base, String execution,
             String fingerprint, String scope) {
         return new SourcePublicationReservation(base, execution, fingerprint,
@@ -753,7 +932,8 @@ class JdbcSourceRevisionReceiptIntegrationTest {
             statement.setString(3, reservation.base().tableId());
             statement.setString(4, reservation.base().datasetUri());
             statement.setString(5, reservation.manifestRelativePath());
-            statement.setString(6, reservation.exactRevisionScopeSha256());
+            statement.setString(6, reservation.exactRevisionScopeSha256().isEmpty()
+                    ? null : reservation.exactRevisionScopeSha256());
             statement.setObject(7, reservation.receiptProtocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3
                     ? reservation.receiptProtocol() : null);
             statement.executeUpdate();
