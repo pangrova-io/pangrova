@@ -26,7 +26,7 @@ final class JdbcStageImportIntake {
                 WITH expired AS (
                     SELECT import_id FROM stage_import_jobs
                     WHERE NOT intake_sealed AND intake_closed_at IS NULL
-                        AND created_at <= clock_timestamp() - interval '24 hours'
+                        AND created_at <= statement_timestamp() - interval '24 hours'
                     ORDER BY created_at,import_id LIMIT ? FOR UPDATE SKIP LOCKED
                 )
                 UPDATE stage_import_jobs job
