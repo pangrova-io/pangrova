@@ -4,6 +4,7 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetMediaPagedProof;
@@ -962,6 +963,158 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
             result.put(member.memberId(), Sha256Digests.sha256Hex(selected));
         }
         return Map.copyOf(result);
+    }
+
+    @Test
+    void inlineDerivedOutputRequiresAllOriginalPagedInputAuthorityAndApproval() throws Exception {
+        verifyPagedDerivedInput(SharedPostgresContainer.migratedDataSource("derived_paged_input"));
+    }
+
+    static void verifyPagedDerivedInput(DataSource db) throws Exception {
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        var sourceKey = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "derived-source"), 1);
+        var pages = pages(17, false);
+        var logical = enroll(store, sourceKey, pages.header());
+        var now = logical.createdAt();
+        for (var page : pages.pages()) {
+            store.appendMediaDeclarationPage(sourceKey, logical.definitionSha256(), "owner", page, now);
+        }
+        var source = store.find(sourceKey).orElseThrow().definition();
+        var scope = new DeferredAuthorizationScope(List.of(new TablePermission(
+                new QualifiedTableName("lake", "raw", "source"), Set.of("label"), Privilege.SELECT,
+                AuthorizedReadMode.SECURITY_TRANSFORMED, new PolicySnapshot(Optional.empty(),
+                Map.of("label", Optional.empty()))), new TablePermission(
+                    new QualifiedTableName("lake", "ml", "derived-source"), Set.of(), Privilege.ALTER,
+                    AuthorizedReadMode.NONE, PolicySnapshot.empty())), Optional.empty());
+        var intent = new Intent("owner", scope);
+        store.reservePublication(sourceKey, intent, now);
+        var hold = store.sourceHolds(sourceKey).get(0).hold();
+        store.confirmSourceHold(sourceKey, intent, hold, ignored -> {}, now);
+        String manifest = TrainingDatasetLifecycleStore.snapshotManifestSha256(source, logical,
+                intent.principal(), DeferredAuthorizationScopeCodec.sha256(scope), hold.readIdentity());
+        var publication = new SnapshotPublication(manifest, hold.readIdentity(), now);
+        var originalWitness = store.beginPagedMediaAuthority(sourceKey, intent, "c".repeat(64), now);
+        for (var page : pages.pages()) {
+            var proof = new DatasetExternalMediaManifest(logical.definitionSha256(), source.retentionUntil(),
+                    page.declaration().members().stream().map(member -> member.prove(member.object(),
+                            member.objectSha256(), source.retentionUntil())).toList());
+            store.recordPagedMediaProof(sourceKey, intent, page.ordinal(), proof, now);
+            originalWitness = store.recordPagedMediaAuthority(sourceKey, intent, originalWitness, page.ordinal(), now);
+        }
+        store.markPagedSnapshotPublished(sourceKey, publication, intent, originalWitness, now);
+        var last = store.externalMediaPage(sourceKey, 2).orElseThrow();
+        var selected = last.members().get(0);
+        String mediaRoot = last.rootSha256();
+        var reviewTarget = new DatasetExternalMediaAnnotation.Target(manifest, mediaRoot, selected.memberId(),
+                selected.offset(), selected.length(), "b".repeat(64));
+        UUID stream = UUID.randomUUID();
+        var submit = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), stream, null,
+                DatasetExternalMediaAnnotation.Action.SUBMIT, reviewTarget, "e".repeat(64));
+        store.appendExternalMediaAnnotation(sourceKey, submit, "annotator", now);
+        var approve = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), stream, submit.eventId(),
+                DatasetExternalMediaAnnotation.Action.APPROVE, reviewTarget, submit.annotationSha256());
+        store.appendExternalMediaAnnotation(sourceKey, approve, "reviewer", now);
+        var output = new DatasetExternalMediaManifest.DeclaredMember("labels", UUID.randomUUID(), now,
+                "media", UUID.randomUUID(), 1, "labels.bin",
+                new ExactObjectRevision(StorageType.S3, "d".repeat(64), "stage/labels.bin", "new-v1", 4),
+                "a".repeat(64), 0, 4);
+        var declaration = new DatasetExternalMediaManifest.Declaration(List.of(output));
+        var recipe = CanonicalJsonMapper.createObjectNode().put("programVersion", "derived-paged-v1")
+                .put("programSha256", "1".repeat(64)).put("parametersSha256", "2".repeat(64))
+                .putNull("modelSha256").put("outputSchemaSha256", source.outputSchemaSha256()).putNull("supersedes");
+        recipe.putObject("original").put("catalog", "lake").put("schema", "ml").put("dataset", "derived-source")
+                .put("version", 1).put("manifestSha256", manifest).put("mediaRootSha256", mediaRoot);
+        recipe.putObject("outputMembers").put(output.memberId(), output.objectSha256());
+        recipe.putArray("annotationApprovals").addObject().put("annotationId", stream.toString())
+                .put("eventId", approve.eventId().toString()).put("annotationSha256", approve.annotationSha256());
+        var target = JdbcDatasetReadBatchLookupTest.enroll(store, "tenant-a", "derived-target", 1,
+                Optional.of(declaration), Optional.empty(), Optional.of(recipe));
+        var targetKey = target.cohort().definition().key();
+        var targetIntent = target.cohort().intent();
+        var horizon = target.cohort().definition().retentionUntil();
+        var proof = new DatasetExternalMediaManifest(target.logical().definitionSha256(), horizon,
+                List.of(output.prove(output.object(), output.objectSha256(), horizon)));
+        assertThatThrownBy(() -> store.markSnapshotPublishedWithExternalMedia(targetKey, target.publication(),
+                targetIntent, proof, Optional.empty(), now)).hasMessageContaining("current paged source authorities");
+        var initial = store.beginDerivedMediaAuthority(targetKey, targetIntent, "a".repeat(64), now);
+        assertThat(initial.inputPages()).isEqualTo(3);
+        assertThat(initial.predecessorPages()).isZero();
+        assertThatThrownBy(() -> store.recordDerivedMediaAuthority(targetKey, targetIntent, initial,
+                new DatasetDerivedMediaAuthority.Cursor(DatasetDerivedMediaAuthority.Role.INPUT, 2), now))
+                .hasMessageContaining("current paged source authorities");
+        var checked = store.recordDerivedMediaAuthority(targetKey, targetIntent, initial, initial.next(), now);
+        assertThat(checked.inputChecked()).isOne();
+        assertThat(store.recordDerivedMediaAuthority(targetKey, targetIntent, initial, initial.next(), now))
+                .isEqualTo(checked);
+        assertThatThrownBy(() -> store.markSnapshotPublishedWithDerivedMedia(targetKey, target.publication(),
+                targetIntent, proof, Optional.empty(), checked, now))
+                .hasMessageContaining("current paged source authorities");
+        assertThat(store.externalMedia(targetKey)).isEmpty();
+        try (var c = db.getConnection(); var statement = c.createStatement()) {
+            assertThatThrownBy(() -> statement.executeUpdate("""
+                    UPDATE training_dataset_lifecycle SET derived_media_input_checked_pages=3
+                    WHERE dataset_name='derived-target'
+                    """)).hasMessageContaining("next original input page");
+            statement.executeUpdate("INSERT INTO pangrova_roles(role_name) VALUES('derived_scope_changed')");
+        }
+        assertThatThrownBy(() -> store.recordDerivedMediaAuthority(
+                targetKey, targetIntent, checked, checked.next(), now))
+                .hasMessageContaining("current paged source authorities");
+        var restart = JdbcDatasetReadBatchLookupTest.store(db);
+        var again = restart.beginDerivedMediaAuthority(targetKey, targetIntent, "a".repeat(64), now);
+        assertThat(again.generation()).isEqualTo(checked.generation() + 1);
+        assertThat(again.inputChecked()).isZero();
+        var changedSubject = restart.beginDerivedMediaAuthority(targetKey, targetIntent, "b".repeat(64), now);
+        assertThat(changedSubject.generation()).isEqualTo(again.generation() + 1);
+        var current = changedSubject;
+        for (int i = 0; i < 3; i++) {
+            current = JdbcDatasetReadBatchLookupTest.store(db).recordDerivedMediaAuthority(
+                    targetKey, targetIntent, current, current.next(), now);
+        }
+        var ready = current;
+        assertThat(ready.complete()).isTrue();
+        assertThatThrownBy(() -> store.markSnapshotPublishedWithExternalMedia(targetKey, target.publication(),
+                targetIntent, proof, Optional.empty(), now)).hasMessageContaining("current paged source authorities");
+        assertThat(store.markSnapshotPublishedWithDerivedMedia(targetKey, target.publication(), targetIntent, proof,
+                Optional.empty(), ready, now).state()).isEqualTo(TrainingDatasetState.PUBLISHED);
+        assertThat(store.externalMedia(targetKey)).contains(proof);
+        assertThat(store.externalMediaApprovalChainAvailable(targetKey, target.publication().manifestSha256(), now))
+                .isTrue();
+        store.requirePublishedDerivedMediaAuthority(targetKey, "b".repeat(64), now);
+        assertThatThrownBy(() -> store.requirePublishedDerivedMediaAuthority(targetKey, "a".repeat(64), now))
+                .hasMessageContaining("current paged source authorities");
+        try (var c = db.getConnection(); var statement = c.createStatement()) {
+            statement.executeUpdate("INSERT INTO pangrova_roles(role_name) VALUES('changed_after_derived_publish')");
+        }
+        assertThatThrownBy(() -> store.requirePublishedDerivedMediaAuthority(targetKey, "b".repeat(64), now))
+                .hasMessageContaining("current paged source authorities");
+        var reauthorized = store.beginDerivedMediaAuthority(targetKey, targetIntent, "b".repeat(64), now);
+        assertThat(reauthorized.inputChecked()).isZero();
+        for (int i = 0; i < 3; i++) {
+            reauthorized = store.recordDerivedMediaAuthority(targetKey, targetIntent, reauthorized,
+                    reauthorized.next(), now);
+        }
+        var refreshed = reauthorized;
+        store.requirePublishedDerivedMediaAuthority(targetKey, "b".repeat(64), now);
+        assertThat(store.externalMedia(targetKey)).contains(proof);
+        try (var c = db.getConnection(); var statement = c.createStatement(); var receipt = statement.executeQuery("""
+                SELECT derived_authorization_revision,derived_authorization_subject_sha256,
+                       derived_authorization_generation FROM training_dataset_external_media_roots
+                WHERE dataset_name='derived-target'
+                """)) {
+            assertThat(receipt.next()).isTrue();
+            assertThat(receipt.getLong(1)).isEqualTo(ready.revision());
+            assertThat(receipt.getString(2)).isEqualTo(ready.subjectSha256());
+            assertThat(receipt.getLong(3)).isEqualTo(ready.generation());
+        }
+        var withdraw = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), stream, approve.eventId(),
+                DatasetExternalMediaAnnotation.Action.WITHDRAW, reviewTarget, approve.annotationSha256());
+        store.appendExternalMediaAnnotation(sourceKey, withdraw, "reviewer", now);
+        assertThat(store.externalMediaApprovalChainAvailable(targetKey, target.publication().manifestSha256(), now))
+                .isFalse();
+        assertThatThrownBy(() -> store.markSnapshotPublishedWithDerivedMedia(targetKey, target.publication(),
+                targetIntent, proof, Optional.empty(), refreshed, now))
+                .hasMessageContaining("cannot satisfy its retained media lineage");
     }
 
     private static TrainingDatasetVersion enroll(JdbcTrainingDatasetLifecycleStore store, Key key,

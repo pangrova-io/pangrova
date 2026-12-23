@@ -1,0 +1,275 @@
+package org.pangrova.persistence.ai.postgresql.feature;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
+import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority;
+import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority.Cursor;
+import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority.Role;
+import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.json.CanonicalJsonMapper;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.Instant;
+
+import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.WHERE_KEY;
+import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.bindKey;
+import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.one;
+import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.requireShared;
+import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.requireUnexpired;
+
+/** Bounded checks of the original immutable derivation recipe, under the target's existing lifecycle owner. */
+final class JdbcDatasetDerivedMediaAuthority {
+    private JdbcDatasetDerivedMediaAuthority() {}
+
+    private record Original(Key key, Version version, DatasetMediaPageDeclaration.Header header,
+            String definition, String root) {
+        int count() { return header == null ? 0 : header.pageCount(); }
+    }
+
+    private record Roster(Original input, Original predecessor) {
+        int inputCount() { return input.count(); }
+        int predecessorCount() { return predecessor == null ? 0 : predecessor.count(); }
+        boolean required() { return inputCount() > 0 || predecessorCount() > 0; }
+        Original selected(Cursor cursor) {
+            return cursor.role() == Role.INPUT ? input : java.util.Objects.requireNonNull(predecessor);
+        }
+    }
+
+    static boolean requires(Connection connection, Key target) throws SQLException {
+        // This selects the new required witness only. Existing V395 exact original and predecessor
+        // identities remain the authority for both legacy and paged recipes, including missing sources.
+        try (var query = connection.prepareStatement("""
+                SELECT EXISTS(SELECT 1 FROM training_dataset_versions v
+                CROSS JOIN LATERAL (VALUES (v.definition_json->'external_media_derivation'->'original'),
+                    (v.definition_json->'external_media_derivation'->'supersedes')) member(ref)
+                JOIN training_dataset_external_media_roots r ON r.tenant_id=v.tenant_id
+                    AND r.catalog_name=member.ref->>'catalog' AND r.schema_name=member.ref->>'schema'
+                    AND r.dataset_name=member.ref->>'dataset' AND r.version::text=member.ref->>'version'
+                WHERE (v.tenant_id,v.catalog_name,v.schema_name,v.dataset_name,v.version)=(?,?,?,?,?)
+                    AND r.page_merkle_sha256 IS NOT NULL)
+                """)) {
+            bindKey(query, target, 1);
+            try (var rows = query.executeQuery()) {
+                return rows.next() && rows.getBoolean(1);
+            }
+        }
+    }
+
+    static DatasetDerivedMediaAuthority begin(Connection connection, Key target, Version version,
+            String subject, Instant now) throws SQLException {
+        Sha256Digests.requireSha256(subject, "derived media authority subject");
+        var roster = roster(connection, target, version, now);
+        if (!roster.required()) throw unavailable();
+        long revision = revision(connection);
+        var prior = find(connection, target, roster);
+        if (prior == null || prior.revision() != revision || !prior.subjectSha256().equals(subject)) {
+            mark(connection, "pangrova.derived_media_authority_begin", revision + ":" + subject);
+            try (var update = connection.prepareStatement("""
+                    UPDATE training_dataset_lifecycle SET derived_media_authority_revision=?,
+                        derived_media_authority_subject_sha256=?,derived_media_authority_generation=
+                        derived_media_authority_generation+1,derived_media_input_checked_pages=0,
+                        derived_media_predecessor_checked_pages=0,derived_media_managed_input_page=-1
+                    """ + WHERE_KEY + " AND state IN ('PUBLISHING','PUBLISHED')")) {
+                update.setLong(1, revision);
+                update.setString(2, subject);
+                bindKey(update, target, 3);
+                one(update, "capture original derived media Stage authorization");
+            }
+        }
+        return java.util.Objects.requireNonNull(find(connection, target, roster));
+    }
+
+    static DatasetDerivedMediaAuthority record(Connection connection, Key target, Version version,
+            DatasetDerivedMediaAuthority expected, Cursor cursor, Instant now) throws SQLException {
+        var roster = roster(connection, target, version, now);
+        var current = require(connection, target, roster, expected);
+        int checked = cursor.role() == Role.INPUT ? current.inputChecked() : current.predecessorChecked();
+        if (cursor.ordinal() < checked) return current;
+        if (current.complete() || !current.next().equals(cursor)) throw unavailable();
+        var source = roster.selected(cursor);
+        var page = proveOriginalPage(connection, source, cursor.ordinal(), cursor.role() == Role.INPUT);
+        int managed = current.managedInputPage();
+        if (cursor.role() == Role.INPUT && managed < 0 && !page.managedPublications().isEmpty()) {
+            managed = cursor.ordinal();
+        }
+        mark(connection, "pangrova.derived_media_authority_ack", marker(current) + ":"
+                + cursor.role().name() + ":" + cursor.ordinal());
+        try (var update = connection.prepareStatement("""
+                UPDATE training_dataset_lifecycle SET derived_media_input_checked_pages=?,
+                    derived_media_predecessor_checked_pages=?,derived_media_managed_input_page=?
+                """ + WHERE_KEY + " AND state IN ('PUBLISHING','PUBLISHED')")) {
+            update.setInt(1, current.inputChecked() + (cursor.role() == Role.INPUT ? 1 : 0));
+            update.setInt(2, current.predecessorChecked() + (cursor.role() == Role.PREDECESSOR ? 1 : 0));
+            update.setInt(3, managed);
+            bindKey(update, target, 4);
+            one(update, "record current original derived media Stage page");
+        }
+        return java.util.Objects.requireNonNull(find(connection, target, roster));
+    }
+
+    /** Final check under the same V416 lock and original ancestry locks. No complete in-memory roster. */
+    static boolean requireSeal(Connection connection, Key target, Version version,
+            DatasetDerivedMediaAuthority expected, Instant now) throws SQLException {
+        var roster = roster(connection, target, version, now);
+        if (!roster.required()) {
+            if (expected != null) throw unavailable();
+            return false;
+        }
+        var current = require(connection, target, roster, expected);
+        requireComplete(connection, roster, current);
+        mark(connection, "pangrova.derived_media_authority_seal", marker(current));
+        return true;
+    }
+
+    static void requirePublished(Connection connection, Key target, Version version, String subject, Instant now)
+            throws SQLException {
+        if (version.state() != TrainingDatasetState.PUBLISHED) throw unavailable();
+        var roster = roster(connection, target, version, now);
+        if (!roster.required()) return;
+        var expected = find(connection, target, roster);
+        if (expected == null || !expected.subjectSha256().equals(subject)) throw unavailable();
+        requireComplete(connection, roster, require(connection, target, roster, expected));
+        if (!JdbcDatasetMediaApprovalChain.available(connection, target,
+                version.readManifestSha256().orElseThrow(), now)) {
+            throw unavailable();
+        }
+    }
+
+    private static void requireComplete(Connection connection, Roster roster, DatasetDerivedMediaAuthority current)
+            throws SQLException {
+        if (!current.complete()) throw unavailable();
+        if (current.managedInputPage() >= 0) {
+            // All managed pages use the same accepted FILE snapshot and pin owner. Recheck one actual
+            // managed member and hold that original irreversible pin through the final transaction.
+            // Original per-page exact references and positive roots are immutable (V171/V195).
+            proveOriginalPage(connection, roster.input(), current.managedInputPage(), true);
+        }
+    }
+
+    private static DatasetExternalMediaManifest.Declaration proveOriginalPage(Connection connection,
+            Original source, int ordinal, boolean input) throws SQLException {
+        if (source.header() == null || ordinal < 0 || ordinal >= source.count()) throw unavailable();
+        var declared = JdbcDatasetExternalMediaRoots.pagedDeclaration(connection, source.key(), source.header(),
+                ordinal).orElseThrow(JdbcDatasetDerivedMediaAuthority::unavailable);
+        declared.require(source.header());
+        var proof = JdbcDatasetExternalMediaRoots.findPage(connection, source.key(), ordinal)
+                .orElseThrow(JdbcDatasetDerivedMediaAuthority::unavailable);
+        if (!proof.rootSha256().equals(source.root()) || !proof.definitionSha256().equals(source.definition())
+                || !proof.retainThrough().equals(source.version().definition().retentionUntil())) {
+            throw unavailable();
+        }
+        declared.declaration().require(new DatasetExternalMediaManifest(
+                source.definition(), proof.retainThrough(), proof.members()));
+        if (input) {
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, source.key(),
+                    source.version().definition().source(), source.version().definition().pinOwner(),
+                    declared.declaration());
+        }
+        return declared.declaration();
+    }
+
+    private static Roster roster(Connection connection, Key target, Version version, Instant now) throws SQLException {
+        var definition = JdbcDatasetDefinitions.requireLogical(connection, target);
+        var recipe = CanonicalJsonMapper.readValueUnchecked(definition.definitionJson(), JsonNode.class)
+                .required("external_media_derivation");
+        var input = original(connection, target, recipe.required("original"), now);
+        if (input.version().definition().retentionUntil().isBefore(version.definition().retentionUntil())
+                || !JdbcDatasetMediaApprovalChain.available(connection, input.key(),
+                        recipe.required("original").required("manifestSha256").asText(), now)) {
+            throw unavailable();
+        }
+        var previous = recipe.get("supersedes");
+        var predecessor = previous == null || previous.isNull() ? null : original(connection, target, previous, now);
+        if (predecessor != null && (!predecessor.key().id().equals(target.id())
+                || predecessor.key().version() >= target.version()
+                || JdbcDatasetExternalMediaRoots.derivation(connection, predecessor.key()).isEmpty())) {
+            throw unavailable();
+        }
+        return new Roster(input, predecessor);
+    }
+
+    private static Original original(Connection connection, Key target, JsonNode ref, Instant now) throws SQLException {
+        var ordinal = ref.required("version");
+        if (!ordinal.isIntegralNumber() || !ordinal.canConvertToLong()) throw unavailable();
+        var key = new Key(new TrainingDatasetId(target.id().tenantId(), ref.required("catalog").asText(),
+                ref.required("schema").asText(), ref.required("dataset").asText()), ordinal.longValue());
+        if (key.equals(target)) throw unavailable();
+        var version = requireShared(connection, key);
+        requireUnexpired(version, now);
+        if (version.state() != TrainingDatasetState.PUBLISHED || version.pinState() != TrainingDatasetPinState.PINNED
+                || version.readManifestSha256().filter(ref.required("manifestSha256").asText()::equals).isEmpty()) {
+            throw unavailable();
+        }
+        var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+        var media = CanonicalJsonMapper.readValueUnchecked(logical.definitionJson(), JsonNode.class)
+                .required("external_media");
+        var page0 = JdbcDatasetExternalMediaRoots.findPage(connection, key, 0)
+                .orElseThrow(JdbcDatasetDerivedMediaAuthority::unavailable);
+        String root = ref.required("mediaRootSha256").asText();
+        if (!page0.rootSha256().equals(root) || !page0.definitionSha256().equals(logical.definitionSha256())
+                || !page0.retainThrough().equals(version.definition().retentionUntil())) throw unavailable();
+        var header = DatasetMediaPageDeclaration.isPaged(media) ? DatasetMediaPageDeclaration.readHeader(media) : null;
+        return new Original(key, version, header, logical.definitionSha256(), root);
+    }
+
+    private static DatasetDerivedMediaAuthority require(Connection connection, Key target, Roster roster,
+            DatasetDerivedMediaAuthority expected) throws SQLException {
+        var current = find(connection, target, roster);
+        if (current == null || expected == null || current.revision() != revision(connection)
+                || current.revision() != expected.revision() || current.generation() != expected.generation()
+                || !current.subjectSha256().equals(expected.subjectSha256())
+                || current.inputPages() != expected.inputPages()
+                || current.predecessorPages() != expected.predecessorPages()) throw unavailable();
+        return current;
+    }
+
+    private static DatasetDerivedMediaAuthority find(Connection connection, Key key, Roster roster)
+            throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT derived_media_authority_revision,derived_media_authority_subject_sha256,
+                       derived_media_authority_generation,derived_media_input_checked_pages,
+                       derived_media_predecessor_checked_pages,derived_media_managed_input_page
+                  FROM training_dataset_lifecycle
+                """ + WHERE_KEY)) {
+            bindKey(query, key, 1);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw unavailable();
+                long revision = rows.getLong(1);
+                if (rows.wasNull()) return null;
+                return new DatasetDerivedMediaAuthority(revision, rows.getString(2), rows.getLong(3),
+                        roster.inputCount(), roster.predecessorCount(), rows.getInt(4), rows.getInt(5), rows.getInt(6));
+            }
+        }
+    }
+
+    private static String marker(DatasetDerivedMediaAuthority current) {
+        return current.revision() + ":" + current.subjectSha256() + ":" + current.generation();
+    }
+
+    private static long revision(Connection connection) throws SQLException {
+        try (var query = connection.createStatement();
+                var rows = query.executeQuery("SELECT revision FROM pangrova_authorization_revision WHERE singleton")) {
+            if (!rows.next()) throw unavailable();
+            return rows.getLong(1);
+        }
+    }
+
+    private static void mark(Connection connection, String name, String value) throws SQLException {
+        try (var query = connection.prepareStatement("SELECT set_config(?,?,TRUE)")) {
+            query.setString(1, name);
+            query.setString(2, value);
+            query.execute();
+        }
+    }
+
+    private static IllegalStateException unavailable() {
+        return new IllegalStateException("Derived media requires all original current paged source authorities");
+    }
+}

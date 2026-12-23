@@ -17,6 +17,7 @@ import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration;
+import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetDefinitionJson;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
@@ -1176,14 +1177,70 @@ public final class JdbcTrainingDatasetLifecycleStore
 
     @Override
     public Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now) {
-        return markSnapshotPublished(key, publication, intent, Optional.empty(), Optional.empty(), null, now);
+        return markSnapshotPublished(key, publication, intent, Optional.empty(), Optional.empty(), null, null, now);
     }
 
     @Override
     public Version markSnapshotPublishedWithExternalMedia(Key key, SnapshotPublication publication, Intent intent,
             DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
             Instant now) {
-        return markSnapshotPublished(key, publication, intent, Optional.of(manifest), quality, null, now);
+        return markSnapshotPublished(key, publication, intent, Optional.of(manifest), quality, null, null, now);
+    }
+
+    private Version requireDerivedAuthorityOwner(Connection connection, Key key, Intent intent, Instant now)
+            throws SQLException {
+        authorize(connection, key, intent);
+        var version = require(connection, key, true);
+        requireIntent(version, intent);
+        requireUnexpired(version, now);
+        if ((version.state() != TrainingDatasetState.PUBLISHING && version.state() != TrainingDatasetState.PUBLISHED)
+                || version.pinState() != TrainingDatasetPinState.PINNED
+                || version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT) {
+            throw new IllegalStateException("Derived Stage checks require their original retained publication owner");
+        }
+        return version;
+    }
+
+    @Override
+    public DatasetDerivedMediaAuthority beginDerivedMediaAuthority(
+            Key key, Intent intent, String subjectSha256, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requireDerivedAuthorityOwner(connection, key, intent, now);
+            JdbcDatasetMediaApprovalChain.lockRows(connection, key);
+            return JdbcDatasetDerivedMediaAuthority.begin(connection, key, version, subjectSha256, now);
+        });
+    }
+
+    @Override
+    public DatasetDerivedMediaAuthority recordDerivedMediaAuthority(Key key, Intent intent,
+            DatasetDerivedMediaAuthority expected, DatasetDerivedMediaAuthority.Cursor cursor, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requireDerivedAuthorityOwner(connection, key, intent, now);
+            JdbcDatasetMediaApprovalChain.lockRows(connection, key);
+            return JdbcDatasetDerivedMediaAuthority.record(connection, key, version, expected, cursor, now);
+        });
+    }
+
+    @Override
+    public void requirePublishedDerivedMediaAuthority(Key key, String subjectSha256, Instant now) {
+        transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requireShared(connection, key);
+            requireUnexpired(version, now);
+            JdbcDatasetMediaApprovalChain.lockRows(connection, key);
+            JdbcDatasetDerivedMediaAuthority.requirePublished(connection, key, version, subjectSha256, now);
+            return null;
+        });
+    }
+
+    @Override
+    public Version markSnapshotPublishedWithDerivedMedia(Key key, SnapshotPublication publication, Intent intent,
+            DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
+            DatasetDerivedMediaAuthority derivedWitness, Instant now) {
+        return markSnapshotPublished(key, publication, intent, Optional.of(manifest), quality, null,
+                java.util.Objects.requireNonNull(derivedWitness), now);
     }
 
     @Override
@@ -1305,15 +1362,16 @@ public final class JdbcTrainingDatasetLifecycleStore
     public Version markPagedSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
             DatasetMediaPageDeclaration.AuthorityCheck expected, Instant now) {
         return markSnapshotPublished(key, publication, intent, Optional.empty(), Optional.empty(),
-                Objects.requireNonNull(expected), now);
+                Objects.requireNonNull(expected), null, now);
     }
 
     private Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
             Optional<DatasetExternalMediaManifest> media, Optional<DatasetExternalMediaQualityDecision> quality,
-            DatasetMediaPageDeclaration.AuthorityCheck mediaAuthority, Instant now) {
+            DatasetMediaPageDeclaration.AuthorityCheck mediaAuthority, DatasetDerivedMediaAuthority derivedAuthority,
+            Instant now) {
         boolean paged = mediaAuthority != null;
         return transaction(connection -> {
-            if (paged) JdbcDatasetPagedMediaAuthorization.lock(connection);
+            if (paged || derivedAuthority != null) JdbcDatasetPagedMediaAuthorization.lock(connection);
             authorize(connection, key, intent);
             var version = require(connection, key, true);
             requireIntent(version, intent);
@@ -1343,6 +1401,9 @@ public final class JdbcTrainingDatasetLifecycleStore
                 // remote ancestor. The target's existing exclusive lock is already held.
                 JdbcDatasetMediaApprovalChain.lockRows(connection, key);
                 requireOriginalDerivedMediaCustody(connection, key, definition, now);
+                if (derivedAuthority != null || JdbcDatasetDerivedMediaAuthority.requires(connection, key)) {
+                    JdbcDatasetDerivedMediaAuthority.requireSeal(connection, key, version, derivedAuthority, now);
+                }
             }
             if (!paged && ((expectedQuality != null) != quality.isPresent()
                     || (quality.isPresent() && media.isEmpty()))) {
@@ -1441,15 +1502,17 @@ public final class JdbcTrainingDatasetLifecycleStore
         var logical = JdbcDatasetDefinitions.requireLogical(connection, input);
         var sourceDefinition = CanonicalJsonMapper.readValueUnchecked(
                 logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
-        var declaration = DatasetExternalMediaManifest.Declaration.readExact(
-                sourceDefinition.required("external_media").toString());
+        var mediaDefinition = sourceDefinition.required("external_media");
         var root = JdbcDatasetExternalMediaRoots.findPage(connection, input, 0).orElseThrow();
         if (!root.rootSha256().equals(original.required("mediaRootSha256").asText())
                 || !root.definitionSha256().equals(logical.definitionSha256())) {
             throw new IllegalStateException("Derived Dataset lost its exact published retained input");
         }
-        JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
-                connection, input, source.definition().source(), source.definition().pinOwner(), declaration);
+        if (!DatasetMediaPageDeclaration.isPaged(mediaDefinition)) {
+            var declaration = DatasetExternalMediaManifest.Declaration.readExact(mediaDefinition.toString());
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                    connection, input, source.definition().source(), source.definition().pinOwner(), declaration);
+        }
     }
 
     private static void requireOriginalMediaApprovalChain(Connection connection, Key key,

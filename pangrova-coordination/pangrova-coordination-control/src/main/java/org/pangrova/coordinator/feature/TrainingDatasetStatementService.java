@@ -15,6 +15,7 @@ import org.pangrova.ai.control.enums.FeatureSplitKind;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
+import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority;
 import org.pangrova.ai.control.feature.DatasetMediaPagedProof;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
@@ -758,8 +759,10 @@ public final class TrainingDatasetStatementService {
                 }
                 var definition = validator.validatePublic(candidate.definitionJson(), false);
                 requireDerivedPublicationAvailable(key, version.readManifestSha256().orElseThrow(), definition);
+                var publishedIntent = version.intent().orElseThrow();
                 TrainingDatasetDefinitionValidator.externalMediaDerivation(definition).ifPresent(input ->
-                        requireDerivedMediaInput(key, session, definition.retentionUntil(), input));
+                        requireDerivedMediaInput(key, publishedIntent, session,
+                                definition.retentionUntil(), input, checkOwner));
                 DatasetExternalMediaQualityPolicy.requireOriginalDecision(definition, root,
                         lifecycle.externalMediaQuality(key));
                 var declaration = TrainingDatasetDefinitionValidator.externalMedia(definition).orElseThrow();
@@ -833,7 +836,11 @@ public final class TrainingDatasetStatementService {
         if (externalMedia.isPresent()) {
             requireNativeGeneratedReceipt(key.id().tenantId(), definition, compiled, publication.contexts());
             var recipe = TrainingDatasetDefinitionValidator.externalMediaDerivation(definition);
-            recipe.ifPresent(input -> requireDerivedMediaInput(key, session, definition.retentionUntil(), input));
+            var derivedAuthority = recipe.flatMap(input -> advanceDerivedMediaInput(
+                    key, intent, session, definition.retentionUntil(), input, checkOwner));
+            if (derivedAuthority.isPresent() && !derivedAuthority.orElseThrow().complete()) {
+                return requireVersion(key);
+            }
             var mediaRole = requireExternalMediaRole();
             var declaration = externalMedia.orElseThrow();
             Runnable checkCustody = () -> lifecycle.requireManagedExternalMediaPublication(
@@ -852,11 +859,15 @@ public final class TrainingDatasetStatementService {
             String observedSchema = version.definition().outputSchemaSha256();
             recipe.ifPresent(derived -> {
                 derived.requireOutput(observedSchema, proof);
-                requireDerivedMediaInput(key, session, definition.retentionUntil(), derived);
+                inspectDerivedMediaInput(key, session, definition.retentionUntil(), derived);
             });
             requireSourceDeployment(version);
             validateRetainedSource(version);
             checkOwner.run();
+            if (derivedAuthority.isPresent()) {
+                return lifecycle.markSnapshotPublishedWithDerivedMedia(key, publicationIdentity, intent,
+                        proof, decision, derivedAuthority.orElseThrow(), clock.instant());
+            }
             return lifecycle.markSnapshotPublishedWithExternalMedia(key, publicationIdentity, intent,
                     proof, decision, clock.instant());
         }
@@ -958,36 +969,76 @@ public final class TrainingDatasetStatementService {
         });
     }
 
-    private void requireDerivedMediaInput(Key target, QuerySession session, Instant outputHorizon,
+    private record DerivedMediaInputs(ExternalMediaAuthority input, ExternalMediaAuthority predecessor) {
+        boolean paged() {
+            return input.paged() != null || (predecessor != null && predecessor.paged() != null);
+        }
+    }
+
+    private void requireDerivedMediaInput(Key target, Intent intent, QuerySession session, Instant outputHorizon,
+            DatasetExternalMediaDerivation recipe, Runnable requireOwner) {
+        var witness = advanceDerivedMediaInput(target, intent, session, outputHorizon, recipe, requireOwner);
+        if (witness.isPresent()) {
+            if (!witness.orElseThrow().complete()) {
+                throw invalid("Original derived media authority recheck is incomplete; retry the same PUBLISH");
+            }
+            lifecycle.requirePublishedDerivedMediaAuthority(
+                    target, mediaAuthoritySubject(session.userIdentity()), clock.instant());
+        }
+    }
+
+    private DerivedMediaInputs inspectDerivedMediaInput(Key target, QuerySession session, Instant outputHorizon,
             DatasetExternalMediaDerivation recipe) {
         var input = recipe.original();
         var inputKey = recipe.requireOriginalInput(target);
         var original = externalMediaAuthority(inputKey, session, input.manifestSha256());
-        if (original.paged() != null) {
-            throw invalid("Paged media derivation requires its complete independent cohort contract");
-        }
         if (original.retainThrough().isBefore(outputHorizon)) {
             throw invalid("Derived media retention cannot outlive its exact required original input");
         }
         externalMediaPage(inputKey, original, 0, input.mediaRootSha256());
-        requireExternalMediaRole().requireCurrentStages(session.userIdentity(), target.id().tenantId(),
-                original.declaration().members());
-        requireManagedCustody(inputKey, input.manifestSha256(), input.mediaRootSha256(),
-                original.declaration(), original.declaration().members());
+        if (original.paged() == null) {
+            requireExternalMediaRole().requireCurrentStages(session.userIdentity(), target.id().tenantId(),
+                    original.declaration().members());
+            requireManagedCustody(inputKey, input.manifestSha256(), input.mediaRootSha256(),
+                    original.declaration(), original.declaration().members());
+        }
         if (!original.equals(externalMediaAuthority(inputKey, session, input.manifestSha256()))) {
             throw invalid("Derived media input authority changed during publication");
         }
-        recipe.requirePredecessor(target).ifPresent(prior -> {
+        var previous = recipe.requirePredecessor(target).map(prior -> {
             var witness = recipe.supersedes();
-            // A replaced release is ancestry metadata here, not an input whose bytes will be delivered.
-            var previous = retainedExternalMediaAuthority(prior, session, witness.manifestSha256(), false);
-            if (previous.paged() != null) {
-                throw invalid("Paged media predecessor requires its complete independent derivation contract");
+            // Audit ancestry, not an input whose bytes will be delivered.
+            var authority = retainedExternalMediaAuthority(prior, session, witness.manifestSha256(), false);
+            externalMediaPage(prior, authority, 0, witness.mediaRootSha256());
+            if (authority.paged() == null) {
+                requireExternalMediaRole().requireCurrentStages(
+                        session.userIdentity(), target.id().tenantId(), authority.declaration().members());
             }
-            externalMediaPage(prior, previous, 0, witness.mediaRootSha256());
-            requireExternalMediaRole().requireCurrentStages(
-                    session.userIdentity(), target.id().tenantId(), previous.declaration().members());
-        });
+            return authority;
+        }).orElse(null);
+        return new DerivedMediaInputs(original, previous);
+    }
+
+    /** One bounded original source page per public publication request; no premature output. */
+    private Optional<DatasetDerivedMediaAuthority> advanceDerivedMediaInput(Key target, Intent intent,
+            QuerySession session, Instant outputHorizon, DatasetExternalMediaDerivation recipe, Runnable requireOwner) {
+        var inputs = inspectDerivedMediaInput(target, session, outputHorizon, recipe);
+        if (!inputs.paged()) return Optional.empty();
+        requireOwner.run();
+        var witness = lifecycle.beginDerivedMediaAuthority(
+                target, intent, mediaAuthoritySubject(session.userIdentity()), clock.instant());
+        if (witness.complete()) return Optional.of(witness);
+        var cursor = witness.next();
+        boolean input = cursor.role() == DatasetDerivedMediaAuthority.Role.INPUT;
+        var sourceKey = input ? recipe.requireOriginalInput(target) : recipe.requirePredecessor(target).orElseThrow();
+        var reference = input ? recipe.original() : recipe.supersedes();
+        var authority = input ? inputs.input() : inputs.predecessor();
+        var page = originalMediaPage(sourceKey, authority, cursor.ordinal(), reference.mediaRootSha256());
+        requireExternalMediaRole().requireCurrentStages(session.userIdentity(), target.id().tenantId(),
+                page.declaration().members());
+        // The exact managed input custody is independently rechecked in the durable authority acknowledgement.
+        requireOwner.run();
+        return Optional.of(lifecycle.recordDerivedMediaAuthority(target, intent, witness, cursor, clock.instant()));
     }
 
     private void requireDerivedPublicationAvailable(Key key, String manifest,

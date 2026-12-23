@@ -649,6 +649,30 @@ public interface TrainingDatasetLifecycleStore {
         throw new UnsupportedOperationException("Paged media declaration intake is unavailable");
     }
 
+    /** Begin or resume the current authorization witness of an exact persisted derivation recipe. */
+    default DatasetDerivedMediaAuthority beginDerivedMediaAuthority(
+            Key key, Intent intent, String subjectSha256, Instant now) {
+        throw new UnsupportedOperationException("Derived media authority is unavailable");
+    }
+
+    /** Commit the next independently authorized original input or predecessor page under its existing owner. */
+    default DatasetDerivedMediaAuthority recordDerivedMediaAuthority(Key key, Intent intent,
+            DatasetDerivedMediaAuthority expected, DatasetDerivedMediaAuthority.Cursor cursor, Instant now) {
+        throw new UnsupportedOperationException("Derived media authority is unavailable");
+    }
+
+    /** Recheck the original published recipe without mistaking a historical Stage check for current authority. */
+    default void requirePublishedDerivedMediaAuthority(Key key, String subjectSha256, Instant now) {
+        throw new UnsupportedOperationException("Derived media authority is unavailable");
+    }
+
+    /** Publish bounded output only after every paged original input was checked at the same authorization epoch. */
+    default Version markSnapshotPublishedWithDerivedMedia(Key key, SnapshotPublication publication, Intent intent,
+            DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
+            DatasetDerivedMediaAuthority authority, Instant now) {
+        throw new UnsupportedOperationException("Derived media authority is unavailable");
+    }
+
     /** Freezes the trusted media proof root and existing SNAPSHOT publication in one original owner transaction. */
     Version markSnapshotPublishedWithExternalMedia(Key key, SnapshotPublication publication, Intent intent,
             DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality, Instant now);
