@@ -369,13 +369,17 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 Instant.now()));
         assertThat(index.state()).isEqualTo(org.pangrova.persistence.generation.api.enums.SnapshotPinState.INTENDED);
         assertThat(jobs.findSnapshotPin(TENANT, index.pinOwner())).isPresent();
-        verifyRetainedReadAndCleanup(db, jobs, registry, buildService, first, interruptedRelease, vectorFixture);
+        verifyRetainedReadAndCleanup(db, jobs, registry, buildService, first, interruptedRelease, vectorFixture,
+                () -> connector.evolveCurrentDeclaration(connector.getMetadata(session())
+                        .getTableMetadata(session(), new SnapshotTableHandle(SNAPSHOT)).typedColumns()),
+                () -> connector.evolveCurrentDeclaration(evolved));
     }
 
     /** Ordinary real PG publication/retention and drain fixture, not actual Native object IO. */
     private static void verifyRetainedReadAndCleanup(javax.sql.DataSource db, PostgresGenerationJobStore jobs,
             FixedCatalogRegistry registry, DurableGeneratedValueBuildService service,
-            List<GenerationJobKey> keys, boolean interruptedRelease, boolean vectorFixture) throws Exception {
+            List<GenerationJobKey> keys, boolean interruptedRelease, boolean vectorFixture,
+            Runnable alignFeatureSchema, Runnable restoreEvolvedSchema) throws Exception {
         var selectedJob = jobs.findJob(TENANT, keys.get(0).jobId()).orElseThrow();
         var other = keys.stream().filter(key -> !key.jobId().equals(selectedJob.jobId())).findFirst().orElseThrow();
         var otherJob = jobs.findJob(TENANT, other.jobId()).orElseThrow();
@@ -433,7 +437,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                     publications, jobs, validator::validate);
             if (vectorFixture) grantGeneratedMaintenance(db);
             verifyUnsignedDurableTemplate(db, resolver, selectedJob, column, actualSplits, selected,
-                    read.executionId(), catalogWire, vectorFixture);
+                    read.executionId(), catalogWire, vectorFixture, registry, alignFeatureSchema, restoreEvolvedSchema);
             assertThat(resolver.resolveRetainedTemplate(TENANT, selectedJob.sourceId(), column, SNAPSHOT,
                     actualSplits, selected, read.executionId())).isPresent();
             assertThat(readReferences(db, read.executionId())).isEqualTo(1);
@@ -587,7 +591,9 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
             org.pangrova.generation.api.job.GenerationJob selectedJob, String column,
             List<org.pangrova.protocol.v2.DataSplit> actualSplits,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String executionId,
-            org.pangrova.protocol.v2.CatalogExecutionBinding catalogWire, boolean vectorFixture) throws Exception {
+            org.pangrova.protocol.v2.CatalogExecutionBinding catalogWire, boolean vectorFixture,
+            org.pangrova.metadata.catalog.registry.CatalogRegistry registry,
+            Runnable alignFeatureSchema, Runnable restoreEvolvedSchema) throws Exception {
         var durable = resolver.prepareDurableTemplate(TENANT, selectedJob.sourceId(), column, SNAPSHOT,
                 actualSplits, selected).orElseThrow();
         assertThat(durable.artifact().getArtifactId()).isEqualTo(selectedJob.artifactId());
@@ -597,7 +603,8 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         assertThat(readReferences(db, executionId)).isZero();
         if (vectorFixture) {
             org.pangrova.coordinator.feature.GeneratedExportTemplateFixture.verify(
-                    db, resolver, selected, actualSplits, TENANT, selectedJob.sourceId(), column, durable);
+                    db, resolver, selected, actualSplits, TENANT, selectedJob.sourceId(), column, durable,
+                    registry, session(), alignFeatureSchema, restoreEvolvedSchema);
             assertThat(readReferences(db, executionId)).isZero();
         }
         assertThatThrownBy(() -> resolver.prepareDurableTemplate(TENANT, selectedJob.sourceId(), column,

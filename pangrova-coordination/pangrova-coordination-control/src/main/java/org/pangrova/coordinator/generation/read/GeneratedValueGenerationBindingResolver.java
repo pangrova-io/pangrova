@@ -31,6 +31,8 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 /** Resolves an exact generated-value sidecar into the common operator binding contract. */
 public final class GeneratedValueGenerationBindingResolver {
 
+    private static final int LOCAL_OUTPUT_WINDOW = 128;
+
     private final GeneratedValueBuildMetadataStore metadataStore;
     private final PublishedGenerationBindingResolver artifactResolver;
     private final org.pangrova.persistence.generation.api.job.GenerationJobStore buildStore;
@@ -90,6 +92,61 @@ public final class GeneratedValueGenerationBindingResolver {
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected) {
         return resolveSelectedTemplate(tenantId, sourceId, targetColumn, sourceSnapshot, splits,
                 selected, null, GenerationSourceCoverage.COMPLETE_GENERATION);
+    }
+
+    /** Qualifies the existing local Native generated-value reader; remote storage needs its own signed role. */
+    public void requireDurableLocalOutput(String tenantId, ResolvedRead read, List<DataSplit> splits) {
+        var artifact = read.artifact();
+        var manifest = buildStore.findPublishedGeneration(tenantId, artifact.getArtifactId(),
+                artifact.getGeneration(), artifact.getSourceSnapshot()).orElseThrow(() ->
+                        new IllegalStateException("Generated export publication is absent"));
+        if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(manifest.manifestSha256(), artifact.getReadEpoch())
+                || !manifest.sourceId().equals(artifact.getSourceId())
+                || !artifact.getFormat().equals(BuiltInCapabilityCatalog.generatedValuesArtifactFormat())) {
+            throw new IllegalStateException("Generated export requires the original qualified v3 publication");
+        }
+        var job = buildStore.findJob(tenantId, manifest.jobId()).orElseThrow();
+        var root = exactLocalPath(job.stagingUri());
+        var byObject = splits.stream().map(DataSplit::getDataObjectId).distinct().toList();
+        if (byObject.size() != splits.size() || byObject.isEmpty()) {
+            throw new IllegalStateException("Generated export requires one complete local source cohort");
+        }
+        for (int offset = 0; offset < byObject.size(); offset += LOCAL_OUTPUT_WINDOW) {
+            var requested = java.util.Set.copyOf(byObject.subList(offset,
+                    Math.min(offset + LOCAL_OUTPUT_WINDOW, byObject.size())));
+            var outputs = buildStore.loadPublishedOutputs(tenantId, manifest.jobId(), requested);
+            var roles = new java.util.HashMap<String, java.util.Set<String>>();
+            for (var output : outputs) {
+                var path = exactLocalPath(output.opaqueUri());
+                if (!path.startsWith(root) || path.equals(root) || output.exactRevision().isPresent()
+                        || !output.s3VersionId().isEmpty() || !requested.contains(output.sourceObjectId())
+                        || output.scope() != org.pangrova.generation.api.enums.GenerationOutputScope.SOURCE_OBJECT
+                        || !roles.computeIfAbsent(output.sourceObjectId(), ignored -> new java.util.HashSet<>())
+                                .add(output.objectRole())) {
+                    throw new IllegalStateException("Generated export is outside the original local v3 artifact");
+                }
+            }
+            if (!roles.keySet().equals(requested) || roles.values().stream().anyMatch(value ->
+                    !value.equals(java.util.Set.of("GENERATED_VALUES", "ROW_LOCATORS")))) {
+                throw new IllegalStateException("Generated export lacks the exact local generated output roles");
+            }
+        }
+    }
+
+    private static java.nio.file.Path exactLocalPath(String value) {
+        try {
+            var uri = java.net.URI.create(value);
+            var path = uri.getScheme() == null ? java.nio.file.Path.of(value)
+                    : "file".equals(uri.getScheme()) && uri.getAuthority() == null
+                            ? java.nio.file.Path.of(uri) : null;
+            if (path == null || !path.isAbsolute() || !path.normalize().equals(path)) {
+                throw new IllegalArgumentException("not an exact absolute local path");
+            }
+            return path;
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalStateException(
+                    "Generated export requires qualified local Native artifact storage", invalid);
+        }
     }
 
     private Optional<ResolvedRead> resolveSelectedTemplate(String tenantId, String sourceId, String targetColumn,

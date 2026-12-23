@@ -710,7 +710,7 @@ final class QueryBootstrap {
                         : new org.pangrova.persistence.semantic.postgresql.JdbcSemanticViewStore(
                                 metadataDataSource);
         var featureViewService =
-                materializationFactory.createFeatureView(catalog);
+                materializationFactory.createFeatureView(catalog, this::validateArtifactSnapshot);
         queryExecutionBootstrap = new QueryExecutionBootstrap(config, tracingProvider, accessControl,
                 metadataBootstrap, moduleBootstrap, streamingBootstrap, coordinationService,
                 writeCommitTracker, generatedValueMaterialization, semanticViewStore,

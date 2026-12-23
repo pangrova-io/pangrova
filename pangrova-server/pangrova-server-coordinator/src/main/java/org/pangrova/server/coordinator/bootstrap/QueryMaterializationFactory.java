@@ -125,17 +125,25 @@ final class QueryMaterializationFactory {
                 artifactStores.generatedPublications(dependencies.metadataDataSource()), sourceValidator, catalog);
     }
 
-    Function<FeatureSourceCompiler, FeatureViewStatementService> createFeatureView(CatalogRegistry catalog) {
+    Function<FeatureSourceCompiler, FeatureViewStatementService> createFeatureView(CatalogRegistry catalog,
+            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator) {
         if (catalog == null || dependencies.artifactBuildStore() == null
                 || dependencies.dataCatalogStores() == null
                 || dependencies.moduleBootstrap() == null
                 || dependencies.moduleBootstrap().getIndexingBootstrap() == null) {
             return null;
         }
-        var exportService = new DurableFeatureExportService(
-                dependencies.dataCatalogStores().catalogExports(),
-                new SnapshotGenerationSplitPlanner(catalog),
-                dependencies.config().baseIndexPath(), catalog);
+        var exportService = dependencies.metadataDataSource() == null
+                ? new DurableFeatureExportService(dependencies.dataCatalogStores().catalogExports(),
+                        new SnapshotGenerationSplitPlanner(catalog), dependencies.config().baseIndexPath(), catalog)
+                : new DurableFeatureExportService(
+                        dependencies.dataCatalogStores().catalogExports(),
+                        new SnapshotGenerationSplitPlanner(catalog),
+                        dependencies.config().baseIndexPath(), catalog,
+                        new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
+                                artifactStores.generatedPublications(dependencies.metadataDataSource()),
+                                dependencies.artifactBuildStore(), sourceValidator),
+                        workerSelector());
         return compiler -> new FeatureViewStatementService(
                 dependencies.dataCatalogStores().features(), exportService,
                 dependencies.accessControl(), compiler);

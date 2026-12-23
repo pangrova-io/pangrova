@@ -90,7 +90,7 @@ public final class FeatureViewStatementService {
         authorizeSource(actor.user(), definition.sourceTable());
         var compiled = sourceCompiler.compile(definition.sourceQuery(),
                 sourceSession(session, definition.sourceTable()));
-        validator.validateCompiledSource(definition, compiled);
+        validator.validateCompiledSource(definition, compiled, exportService.generatedExportsConfigured());
         FeatureViewVersion candidate = new FeatureViewVersion(
                 id, statement.version(), actor.user().principal(),
                 definition.entityKeys(), definition.eventTimeColumn(),
@@ -157,7 +157,7 @@ public final class FeatureViewStatementService {
                 actor.user().principal(), read -> {
                     var compiled = sourceCompiler.compile(definition.sourceQuery(), selected,
                             java.util.Map.of(source, read), java.util.Map.of());
-                    validator.validateCompiledSource(definition, compiled);
+                    validator.validateCompiledSource(definition, compiled, exportService.generatedExportsConfigured());
                     return compiled;
                 });
     }

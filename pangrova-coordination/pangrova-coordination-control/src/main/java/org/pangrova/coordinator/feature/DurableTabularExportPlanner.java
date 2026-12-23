@@ -46,6 +46,13 @@ import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
+import org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver;
+import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
+import org.pangrova.protocol.execution.BoundExecutionPlan;
+import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.generation.api.page.GenerationSplit;
+import org.pangrova.protocol.v2.OperatorBindingSet;
+import org.pangrova.scheduler.placement.WorkerCapabilityMatcher;
 import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
@@ -91,6 +98,14 @@ final class DurableTabularExportPlanner {
     private final CatalogRegistry catalogs;
     private final CurrentStorageProfile profiles;
     private final long retainedComputeSourceReadBytesPerTask;
+    private final Optional<GeneratedExportAdmission> generatedExports;
+
+    record GeneratedExportAdmission(GeneratedValueGenerationBindingResolver resolver, WorkerSelector workers) {
+        GeneratedExportAdmission {
+            Objects.requireNonNull(resolver);
+            Objects.requireNonNull(workers);
+        }
+    }
 
     /** Uses actual pinned connector splits and the sole durable artifact store. */
     DurableTabularExportPlanner(SnapshotGenerationSplitPlanner splitPlanner,
@@ -107,6 +122,13 @@ final class DurableTabularExportPlanner {
     DurableTabularExportPlanner(SnapshotGenerationSplitPlanner splitPlanner,
             String baseArtifactUri, CatalogRegistry catalogRegistry, CurrentStorageProfile profiles,
             long retainedComputeSourceReadBytesPerTask) {
+        this(splitPlanner, baseArtifactUri, catalogRegistry, profiles, retainedComputeSourceReadBytesPerTask,
+                Optional.empty());
+    }
+
+    DurableTabularExportPlanner(SnapshotGenerationSplitPlanner splitPlanner,
+            String baseArtifactUri, CatalogRegistry catalogRegistry, CurrentStorageProfile profiles,
+            long retainedComputeSourceReadBytesPerTask, Optional<GeneratedExportAdmission> generatedExports) {
         if (retainedComputeSourceReadBytesPerTask < 0) {
             throw new IllegalArgumentException("Negative source read budget");
         }
@@ -118,7 +140,10 @@ final class DurableTabularExportPlanner {
         this.baseArtifactUri = baseArtifactUri.replaceAll("/+$", "");
         this.catalogs = Objects.requireNonNull(catalogRegistry);
         this.profiles = Objects.requireNonNull(profiles);
+        this.generatedExports = Objects.requireNonNull(generatedExports);
     }
+
+    boolean generatedExportsConfigured() { return generatedExports.isPresent(); }
 
     /** Validate configured storage scope before creating a durable connector hold. */
     void validateTrainingStorage(QualifiedTableName source, ConnectorSession session) {
@@ -232,7 +257,10 @@ final class DurableTabularExportPlanner {
             validatePublicMaterializedCompilation(compiled);
             RetainedTrainingExportSources.requireExactPublicReaders(feature.tenantId(), members, sourcePlan);
         }
-        var splits = sourcePlan.splits();
+        boolean generatedExport = generatedExports.isPresent() && feature.kind() == CatalogExportKind.FEATURE_VIEW
+                && FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph());
+        var splits = generatedExport ? bindGeneratedSourceDeployment(sourcePlan.splits(),
+                featureSource.orElseThrow().deployment()) : sourcePlan.splits();
         String storageScopeDigest = storageScope == null ? "" : Sha256Digests.sha256Hex(storageScope.toByteArray());
         var allocation = storageScope == null || splits.size() != 1
                 ? java.util.Optional.<TrainingExportPartitionPlanner.Allocation>empty()
@@ -241,11 +269,22 @@ final class DurableTabularExportPlanner {
         // stage-local scan allocation. Only the proven independent scan may resize partitions.
         var fixedAllocation = allocation.isEmpty()
                 ? java.util.Optional.of(FeatureExportStageGraph.fixedAllocation(compiled.stageGraph(),
-                        splits))
+                        splits, generatedExport))
                 : java.util.Optional.<FeatureExportStageGraph.FixedAllocation>empty();
+        var generatedRelational = prepareGeneratedExport(feature, compiled, splits, fixedAllocation);
         String allocationDigest = fixedAllocation.map(FeatureExportStageGraph.FixedAllocation::sha256)
                 .orElseGet(() -> allocation.map(TrainingExportPartitionPlanner.Allocation::sha256)
                         .orElse("fixed-topology"));
+        if (generatedRelational.isPresent()) {
+            var generated = generatedRelational.orElseThrow();
+            var digest = Sha256Digests.sha256();
+            Sha256Digests.updateUtf8Frame(digest, "generated-export-publication-v1");
+            Sha256Digests.updateUtf8Frame(digest, allocationDigest);
+            Sha256Digests.updateUtf8Frame(digest, Sha256Digests.sha256Hex(generated.planBytes()));
+            Sha256Digests.updateUtf8Frame(digest, Sha256Digests.sha256Hex(OperatorBindingSet.newBuilder()
+                    .addAllBindings(generated.operatorBindings()).build().toByteArray()));
+            allocationDigest = HexFormat.of().formatHex(digest.digest());
+        }
         long sourceReadBudget = members.size() > 1 && hasLocalComputeReads(compiled)
                 ? retainedComputeSourceReadBytesPerTask : 0;
         if (sourceReadBudget > 0) {
@@ -301,8 +340,9 @@ final class DurableTabularExportPlanner {
                     .setObjectStoreWriteBytes(TabularOutputCohortContract.MAX_PAGE_WRITE_BYTES));
         }
         OperatorBinding sink = sinkBuilder.build();
+        generatedRelational.ifPresent(generated -> requireGeneratedWorker(feature.tenantId(), generated, sink));
         var prepared = FeatureExportStageGraph.prepare(compiled.stageGraph(), identity.jobId(), splits, sink,
-                MAX_ATTEMPTS, allocation, fixedAllocation, sourceReadBudget);
+                MAX_ATTEMPTS, allocation, fixedAllocation, sourceReadBudget, generatedRelational);
         List<GenerationPage> pages = prepared.pages();
         Instant now = Instant.now();
         GenerationJob job = buildJob(
@@ -313,6 +353,82 @@ final class DurableTabularExportPlanner {
         if (destination != null) destination.verifyCurrent();
         members.forEach(member -> member.deployment().verifyCurrent());
         return new Prepared(request, job, dispatch, pages, storage, declaredProfile);
+    }
+
+    private static Map<String, List<GenerationSplit>> bindGeneratedSourceDeployment(
+            Map<String, List<GenerationSplit>> sources, RetainedCatalogDeployment deployment) {
+        var expected = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(deployment.descriptor());
+        var result = new java.util.LinkedHashMap<String, List<GenerationSplit>>();
+        sources.forEach((id, splits) -> {
+            var bound = new java.util.ArrayList<GenerationSplit>();
+            for (var split : splits) {
+                try {
+                    var data = org.pangrova.protocol.v2.DataSplit.parseFrom(split.canonicalSplitBytes());
+                    if (data.hasCatalog() && !data.getCatalog().equals(expected)) {
+                        throw validation("Generated export differs from the original exact source deployment");
+                    }
+                    bound.add(GenerationSplit.of(split.dataObjectId(),
+                            data.toBuilder().setCatalog(expected).build().toByteArray()));
+                } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                    throw validation("Generated export has malformed original source splits");
+                }
+            }
+            result.put(id, List.copyOf(bound));
+        });
+        deployment.verifyCurrent();
+        return Map.copyOf(result);
+    }
+
+    private Optional<BoundExecutionPlan> prepareGeneratedExport(ExportDefinition feature, AuthorizedRelation compiled,
+            Map<String, List<GenerationSplit>> splits,
+            Optional<FeatureExportStageGraph.FixedAllocation> allocation) {
+        if (!FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph())) return Optional.empty();
+        var admission = generatedExports.orElseThrow(() -> validation(
+                "Durable export requires its retained generated-value publication for ASYNC input"));
+        var graph = compiled.stageGraph();
+        if (feature.kind() != CatalogExportKind.FEATURE_VIEW || graph.stages().size() != 1
+                || !graph.transfers().isEmpty() || splits.size() != 1 || allocation.isEmpty()
+                || allocation.orElseThrow().pages(graph.stages().get(0).stageId()).stream().anyMatch(List::isEmpty)) {
+            throw validation("Generated export requires one complete local source and nonempty stage pages");
+        }
+        var selected = splits.entrySet().iterator().next();
+        var decoded = new java.util.ArrayList<org.pangrova.protocol.v2.DataSplit>();
+        for (var split : selected.getValue()) {
+            try {
+                decoded.add(org.pangrova.protocol.v2.DataSplit.parseFrom(split.canonicalSplitBytes()));
+            } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                throw validation("Generated export has malformed original source splits");
+            }
+        }
+        var prepared = FeatureExportStageGraph.prepareQualifiedGeneratedRelational(graph.stages().get(0),
+                feature.tenantId(), Map.of(selected.getKey(), List.copyOf(decoded)), admission.resolver());
+        if (prepared.operatorBindings().isEmpty()) {
+            throw validation("Generated export has no qualified original publication binding");
+        }
+        return Optional.of(prepared);
+    }
+
+    private void requireGeneratedWorker(String tenant, BoundExecutionPlan generated, OperatorBinding sink) {
+        var bindings = new java.util.ArrayList<>(generated.operatorBindings());
+        if (bindings.stream().anyMatch(binding -> !binding.getCapability().equals(
+                BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef()))) {
+            throw validation("Generated export requires its exact Native background overlay role");
+        }
+        long bytes = 0;
+        for (var binding : bindings) {
+            bytes = Math.addExact(bytes, binding.getResources().getObjectStoreReadBytes());
+        }
+        final long requiredBytes = bytes;
+        bindings.add(sink);
+        java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> admissible = worker ->
+                worker != null && worker.workerExecutionIdentity() != null && requiredBytes > 0
+                        && worker.capabilityInventory().getImmutableArtifactCacheCapacityBytes() >= requiredBytes
+                        && WorkerCapabilityMatcher.supports(worker.capabilityInventory(), bindings);
+        var selected = generatedExports.orElseThrow().workers().selectMatching(tenant, admissible);
+        if (!admissible.test(selected)) {
+            throw validation("Generated export requires a Worker with the exact Native v3 overlay "
+                    + "and export capability");
+        }
     }
 
     /** Rechecks the exact declared non-secret profile immediately before the first durable export binding. */

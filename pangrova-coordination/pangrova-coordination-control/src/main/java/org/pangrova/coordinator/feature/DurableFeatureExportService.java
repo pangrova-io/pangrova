@@ -42,6 +42,21 @@ public final class DurableFeatureExportService {
         planner = new DurableTabularExportPlanner(splitPlanner, baseArtifactUri, catalogRegistry);
     }
 
+    /** Enables exact generated export only when the existing publication and Worker authorities are assembled. */
+    public DurableFeatureExportService(CatalogExportBuildStore buildStore,
+            SnapshotGenerationSplitPlanner splitPlanner, String baseArtifactUri, CatalogRegistry catalogRegistry,
+            org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver generated,
+            org.pangrova.coordinator.scheduler.placement.WorkerSelector workers) {
+        this.buildStore = Objects.requireNonNull(buildStore, "buildStore must not be null");
+        planner = new DurableTabularExportPlanner(splitPlanner, baseArtifactUri, catalogRegistry,
+                name -> java.util.Optional.empty(), 0,
+                java.util.Optional.of(new DurableTabularExportPlanner.GeneratedExportAdmission(generated, workers)));
+    }
+
+    boolean generatedExportsConfigured() {
+        return planner.generatedExportsConfigured();
+    }
+
     /** Submits the exact authenticated feature version through the shared export job. */
     public CatalogExportRequest submit(FeatureViewVersion feature, String sourceSnapshot,
             ConnectorSession connectorSession, String requestedBy,

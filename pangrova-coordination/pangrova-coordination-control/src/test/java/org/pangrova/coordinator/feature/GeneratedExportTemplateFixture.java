@@ -63,7 +63,10 @@ public final class GeneratedExportTemplateFixture {
     public static void verify(DataSource db, GeneratedValueGenerationBindingResolver resolver,
             ConnectorReadSelection selected,
             List<DataSplit> splits, String tenant, String source, String column,
-            GeneratedValueGenerationBindingResolver.ResolvedRead original) throws Exception {
+            GeneratedValueGenerationBindingResolver.ResolvedRead original,
+            org.pangrova.metadata.catalog.registry.CatalogRegistry registry,
+            org.pangrova.connector.api.session.ConnectorSession session,
+            Runnable alignFeatureSchema, Runnable restoreEvolvedSchema) throws Exception {
         var table = QualifiedTableName.resolve(List.of(source.split("\\.")));
         var declaration = selected.declaration().requireExactDeclaration();
         var schema = NativeDatasetSchemaCompiler.compile(declaration.typedColumns()).schema();
@@ -86,6 +89,15 @@ public final class GeneratedExportTemplateFixture {
                 stage, sink, tenant, Map.of(source, splits), resolver);
         assertThat(prepared.operatorBindings()).hasSize(2);
         assertThat(prepared.operatorBindings().get(0).getArtifactsList()).containsExactly(original.artifact());
+        assertThat(prepared.operatorBindings().get(0).getCapability())
+                .isEqualTo(BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef());
+        alignFeatureSchema.run();
+        try {
+            verifyPublicPlanner(registry, session, resolver, source, column, tenant, splits.get(0).getSourceSnapshot(),
+                    schema, descriptor, stage, plan);
+        } finally {
+            restoreEvolvedSchema.run();
+        }
         assertThat(prepared.operatorBindings().get(1)).isEqualTo(sink);
         var frozen = GenerationStageTemplateCodec.freeze(prepared, List.of());
         assertThat(frozen.publicationReads()).singleElement().satisfies(pointer ->
@@ -108,6 +120,84 @@ public final class GeneratedExportTemplateFixture {
         var ordinary = new BoundExecutionPlan(TabularExportPlanBuilder.build(physical.toByteArray()).planBytes(),
                 List.of(sink));
         verifyOrdinaryClaim(db, table, tenant, splits, ordinary);
+    }
+
+    private static void verifyPublicPlanner(org.pangrova.metadata.catalog.registry.CatalogRegistry registry,
+            org.pangrova.connector.api.session.ConnectorSession session,
+            GeneratedValueGenerationBindingResolver resolver, String source, String column, String tenant,
+            String snapshot, io.substrait.proto.NamedStruct schema, SplitSourceDescriptor descriptor,
+            AuthorizedStageGraph.SerializedStage stage, Plan plan) {
+        var graph = new AuthorizedStageGraph(org.pangrova.planner.enums.StageTerminalPurpose.RELATIONAL_EXPORT,
+                List.of(stage), List.of());
+        var policy = new DeferredAuthorizationScope.PolicySnapshot(Optional.empty(),
+                Map.of(column, Optional.empty()));
+        var compiled = new org.pangrova.planner.analysis.AuthorizedRelation(plan.toByteArray(),
+                List.of(descriptor), List.of(column), List.of("VECTOR"), "c".repeat(64), false,
+                Map.of(source, schema.toByteArray()), Map.of(source, policy), graph);
+        var feature = new DurableTabularExportPlanner.ExportDefinition(tenant,
+                org.pangrova.ai.control.enums.CatalogExportKind.FEATURE_VIEW, "lake", "sales",
+                "export_fixture", 1, source, "d".repeat(64), "fixture-feature");
+        var splitPlanner = new org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner(registry);
+        var ordinary = new DurableTabularExportPlanner(splitPlanner, "file:///warehouse/system", registry);
+        assertThatThrownBy(() -> ordinary.prepare(feature, snapshot, session, session.getUser(), read -> compiled))
+                .hasMessageContaining("retained generated-value publication");
+        var old = new DurableTabularExportPlanner(splitPlanner, "file:///warehouse/system", registry,
+                name -> Optional.empty(), 0, Optional.of(new DurableTabularExportPlanner.GeneratedExportAdmission(
+                        resolver, worker(false))));
+        assertThatThrownBy(() -> old.prepare(feature, snapshot, session, session.getUser(), read -> compiled))
+                .hasMessageContaining("required capability");
+        var qualified = new DurableTabularExportPlanner(splitPlanner, "file:///warehouse/system", registry,
+                name -> Optional.empty(), 0, Optional.of(new DurableTabularExportPlanner.GeneratedExportAdmission(
+                        resolver, worker(true))));
+        var result = qualified.prepare(feature, snapshot, session, session.getUser(), read -> compiled);
+        var again = qualified.prepare(feature, snapshot, session, session.getUser(), read -> compiled);
+        assertThat(result.job().jobId()).isEqualTo(again.job().jobId());
+        var bindings = result.dispatch().stageGraph().requireStage(0).template().publicationReads();
+        assertThat(bindings).hasSize(1);
+        assertThat(result.pages()).isNotEmpty();
+    }
+
+    // Synthetic exact-current capability metadata, deliberately not an actual Native runtime capture.
+    private static org.pangrova.coordinator.scheduler.placement.WorkerSelector worker(boolean background) {
+        var actual = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory();
+        var inventory = actual.toBuilder().clearCapabilities();
+        var current = BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef();
+        var read = BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef();
+        for (var descriptor : actual.getCapabilitiesList()) {
+            if (descriptor.getRef().getCapabilityId().equals(current.getCapabilityId())
+                    || descriptor.getRef().getCapabilityId().equals(read.getCapabilityId())) continue;
+            inventory.addCapabilities(descriptor);
+        }
+        inventory.setImmutableArtifactCacheCapacityBytes(64L * 1024 * 1024);
+        var overlay = org.pangrova.protocol.v2.CapabilityDescriptor.newBuilder()
+                .setRef(read.toBuilder().setImplementationBuildId(
+                        org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID))
+                .setKind(org.pangrova.protocol.v2.CapabilityKind.CAPABILITY_KIND_MATERIALIZER)
+                .setPlacement(org.pangrova.protocol.v2.ExecutionPlacement.EXECUTION_PLACEMENT_NATIVE)
+                .addExecutionModes(org.pangrova.protocol.v2.ExecutionMode.EXECUTION_MODE_BATCH)
+                .setRequiredPrivilege("SELECT")
+                .setLimits(org.pangrova.protocol.v2.CapabilityLimits.newBuilder()
+                        .setMaxInputBytes(2L * 1024 * 1024 * 1024)
+                        .setMaxOutputBytes(2L * 1024 * 1024 * 1024))
+                .addSupportedArtifactFormats(BuiltInCapabilityCatalog.generatedValuesArtifactFormat());
+        inventory.addCapabilities(overlay);
+        if (background) {
+            inventory.addCapabilities(overlay.clone().setRef(current.toBuilder().setImplementationBuildId(
+                    org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID)));
+        }
+        var metadata = new org.pangrova.coordinator.worker.WorkerInfo("worker-1", "127.0.0.1", 8080, 8081, 8082,
+                org.pangrova.scheduler.api.enums.HealthState.ACTIVE, org.pangrova.common.enums.MemoryPressure.NONE,
+                0, 0, Long.MAX_VALUE, Instant.now(), 1, "default", 2, "rack-a", List.of(), null,
+                inventory.build(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("worker-1"));
+        return new org.pangrova.coordinator.scheduler.placement.WorkerSelector() {
+            @Override
+            public org.pangrova.coordinator.worker.WorkerInfo select(String ignored) { return metadata; }
+            @Override
+            public org.pangrova.protocol.v2.StageResourceGrant computeResourceLimit(
+                    int parallelism, int concurrentStages, org.pangrova.coordinator.worker.WorkerInfo selected) {
+                return org.pangrova.protocol.v2.StageResourceGrant.newBuilder().setGrantId("test").build();
+            }
+        };
     }
 
     private static void verifyOrdinaryClaim(DataSource db, QualifiedTableName table, String tenant,
@@ -200,12 +290,13 @@ public final class GeneratedExportTemplateFixture {
                 prepared.planBytes(), template, List.of(source), List.of(outputColumn), true);
         var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
                 GenerationGraphPurpose.RELATIONAL_EXPORT, List.of(stage), List.of(), List.of());
-        var scope = new DeferredAuthorizationScope(List.of(new DeferredAuthorizationScope.TablePermission(
+        var read = new DeferredAuthorizationScope.TablePermission(
                 table, Set.of(authorizedColumn), Privilege.SELECT, AuthorizedReadMode.SECURITY_TRANSFORMED,
-                new DeferredAuthorizationScope.PolicySnapshot(Optional.empty(),
-                        Map.of(authorizedColumn, Optional.empty()))), new DeferredAuthorizationScope.TablePermission(
-                        table, Set.of(), Privilege.ALTER, AuthorizedReadMode.NONE,
-                        DeferredAuthorizationScope.PolicySnapshot.empty())), Optional.empty());
+                new DeferredAuthorizationScope.PolicySnapshot(Optional.empty(), Map.of(authorizedColumn, Optional.empty())));
+        var alter = new DeferredAuthorizationScope.TablePermission(
+                table, Set.of(), Privilege.ALTER, AuthorizedReadMode.NONE,
+                DeferredAuthorizationScope.PolicySnapshot.empty());
+        var scope = new DeferredAuthorizationScope(List.of(read, alter), Optional.empty());
         var dispatch = new GenerationDispatchSpec(jobId, graph, tenant, "alice", scope,
                 1024 * 1024, 1, 1024 * 1024, 60000);
         var stored = splits.stream().map(split -> GenerationSplit.of(
