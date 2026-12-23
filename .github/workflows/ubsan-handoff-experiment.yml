@@ -1,0 +1,140 @@
+name: Experimental UBSan dependency handoff
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/ubsan-handoff-experiment.yml'
+      - '.pangrova/scripts/linux-ubsan-stage.sh'
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  MAVEN_ARGS: -C --global-settings ${{ github.workspace }}/.mvn/ci-settings.xml
+
+jobs:
+  dependencies:
+    name: Build original UBSan dependencies
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'ci/qualify-ubsan-dependency-handoff'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install and verify the native toolchain
+        uses: ./.github/actions/setup-native-build
+        with:
+          recover-noble-gflags: false
+
+      - name: Mark transition to the original dependency setup
+        run: touch "$RUNNER_TEMP/ubsan-before-dependencies"
+
+      - name: Build original UBSan dependency cohort
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-ubsan-setup
+          title: UBSan dependency setup failed
+          command: bash -x pangrova-velox/bin/setup-native-build-env.sh
+
+      - name: Package same-run UBSan dependency outputs
+        run: bash .pangrova/scripts/linux-ubsan-stage.sh pack "$RUNNER_TEMP/ubsan-stage"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: experimental-linux-ubsan-dependencies-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ubsan-stage/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  tests:
+    name: Restore dependencies and run all original UBSan tests
+    needs: dependencies
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Native fixture JDK
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: temurin
+
+      - name: Set up function-contract Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Prepare the Lance Java fixture
+        uses: ./.github/actions/prepare-native-java-fixture
+
+      - name: Install and verify the native toolchain
+        uses: ./.github/actions/setup-native-build
+        with:
+          recover-noble-gflags: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: experimental-linux-ubsan-dependencies-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ubsan-stage
+          digest-mismatch: error
+
+      - name: Verify and restore same-run UBSan dependency outputs
+        run: bash .pangrova/scripts/linux-ubsan-stage.sh restore "$RUNNER_TEMP/ubsan-stage"
+
+      - name: Build required Lance C FFI
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-lance
+          title: Lance FFI build failed
+          command: bash -x pangrova-lance/bin/build-lance-ffi.sh
+
+      - name: CMake configure (dev-ubsan)
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-sanitizer-configure
+          title: CMake sanitizer configure failed
+          working-directory: pangrova-velox
+          command: |
+            source ~/.pangrova/env.sh
+            cmake --preset dev-ubsan
+
+      - name: CMake build
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-sanitizer-build
+          title: Sanitizer CMake build failed
+          working-directory: pangrova-velox
+          command: |
+            cmake --build build-ubsan
+
+      - name: Run tests with ubsan
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-sanitizer-tests
+          title: Sanitizer tests failed
+          working-directory: pangrova-velox
+          command: |
+            python3 bin/run-native-tests.py --build-dir build-ubsan \
+              --prepared-java "$RUNNER_TEMP/native-java-fixture" \
+              -- --preset dev-ubsan --timeout 300
+
+      - name: Upload sanitizer fixture diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: experimental-ubsan-fixture
+          path: |
+            pangrova-velox/build-ubsan/Testing/LanceFixture/*/*.log
+            ${{ runner.temp }}/native-java-fixture/java-build.log
+          retention-days: 7
