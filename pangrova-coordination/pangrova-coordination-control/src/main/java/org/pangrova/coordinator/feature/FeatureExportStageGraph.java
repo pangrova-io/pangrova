@@ -362,7 +362,15 @@ final class FeatureExportStageGraph {
             OperatorBinding sink, BoundExecutionPlan relational) {
         boolean terminal = "OUTPUT".equals(stage.taskType());
         if (terminal && sink.getOutputArtifact().hasTabularOutputSchema()) requireTrainingSchema(stage, sink);
-        var plan = terminal ? TabularExportPlanBuilder.build(relational.planBytes()).planBytes()
+        var typed = terminal ? sink.getOutputArtifact().getTabularOutputLogicalTypesList()
+                : List.<org.pangrova.protocol.v2.ResultColumnLogicalType>of();
+        if (terminal) {
+            org.pangrova.protocol.type.TabularVectorSchemaContract.requireSinkRole(sink);
+            if (!typed.isEmpty() && !typed.equals(stage.resultColumnTypes())) {
+                throw new IllegalArgumentException("Typed export terminal differs from its original compiled columns");
+            }
+        }
+        var plan = terminal ? TabularExportPlanBuilder.build(relational.planBytes(), typed).planBytes()
                 : relational.planBytes();
         try {
             var root = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(plan).getRelations(0).getRoot();
@@ -376,7 +384,9 @@ final class FeatureExportStageGraph {
         }
         var bindings = new ArrayList<>(relational.operatorBindings());
         if (terminal) bindings.add(sink);
-        return new BoundExecutionPlan(plan, bindings, relational.resultColumnTypes());
+        // An artifact terminal returns a work report, not the projected source rows.
+        // Its typed row contract is carried by the frozen sink binding itself.
+        return new BoundExecutionPlan(plan, bindings, typed.isEmpty() ? relational.resultColumnTypes() : List.of());
     }
 
     private static void requireTrainingSchema(AuthorizedStageGraph.SerializedStage stage, OperatorBinding sink) {

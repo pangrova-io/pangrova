@@ -298,13 +298,18 @@ final class DurableTabularExportPlanner {
             Sha256Digests.updateUtf8Frame(digest, Long.toString(sourceReadBudget));
             allocationDigest = HexFormat.of().formatHex(digest.digest());
         }
-        GenerationPlan plan = TabularExportPlanBuilder.build(compiled.planBytes());
         DeferredAuthorizationScope authorizationScope = authorizationScope(feature, compiled);
         var physicalSchema = storageScope == null ? null : trainingOutputSchema(compiled);
+        var logicalTypes = physicalSchema == null ? List.<org.pangrova.protocol.v2.ResultColumnLogicalType>of()
+                : typedOutputColumns(compiled, physicalSchema, singleton && generatedRelational.isPresent());
+        var logicalDigest = physicalSchema == null ? "" : HexFormat.of().formatHex(
+                org.pangrova.protocol.type.TabularVectorSchemaContract.commitment(physicalSchema, logicalTypes)
+                        .toByteArray());
+        GenerationPlan plan = TabularExportPlanBuilder.build(compiled.planBytes(), logicalTypes);
         String physicalSchemaSha256 = physicalSchema == null ? ""
                 : Sha256Digests.sha256Hex(physicalSchema.toByteArray());
         ExportIdentity identity = exportIdentity(feature, sourceSnapshot, requestedBy, compiled,
-                authorizationScope, storageScopeDigest, physicalSchemaSha256,
+                authorizationScope, storageScopeDigest, physicalSchemaSha256, logicalDigest,
                 allocationDigest, sourcePlan.snapshots(), sourcePlan.vectorIdentity());
         ArtifactWriteBinding output = outputBinding(
                 plan, identity.artifactId(), identity.generation(), identity.sourceId(),
@@ -323,7 +328,7 @@ final class DurableTabularExportPlanner {
                     storage, destination.descriptor(), profiles);
             var ordered = output.toBuilder().setStorageAuthority(storage)
                     .setTabularOutputCohort(TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)
-                    .setTabularOutputSchema(physicalSchema);
+                    .setTabularOutputSchema(physicalSchema).addAllTabularOutputLogicalTypes(logicalTypes);
             declaredProfile.flatMap(TrainingDatasetStorageAuthority.DeclaredProfile::multipartWrite)
                     .ifPresent(policy -> ordered.setVerifiedMultipart(
                             org.pangrova.protocol.v2.VerifiedMultipartWrite.newBuilder()
@@ -473,10 +478,37 @@ final class DurableTabularExportPlanner {
         }
     }
 
+    /** Existing singleton generated publication is the only currently prepared ordered typed export. */
+    static List<org.pangrova.protocol.v2.ResultColumnLogicalType> typedOutputColumns(AuthorizedRelation compiled,
+            NamedStruct physical, boolean qualifiedGeneratedSingleton) {
+        boolean declared = compiled.outputTypeNames().stream().anyMatch(TrainingDatasetVectorProjection::declared);
+        var stages = compiled.stageGraph().stages();
+        var terminal = stages.stream().filter(stage -> "OUTPUT".equals(stage.taskType())).findFirst().orElseThrow();
+        if (terminal.resultColumnTypes().isEmpty() && !declared) return List.of();
+        if (!qualifiedGeneratedSingleton || stages.size() != 1 || compiled.sources().size() != 1
+                || !compiled.stageGraph().transfers().isEmpty()
+                || !terminal.outputNames().equals(compiled.outputNames())) {
+            throw validation("Typed Dataset export requires its qualified original singleton generated-value stage");
+        }
+        var columns = terminal.resultColumnTypes();
+        org.pangrova.protocol.type.TabularVectorSchemaContract.commitment(physical, columns);
+        var ordinals = columns.stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                org.pangrova.protocol.v2.ResultColumnLogicalType::getColumnIndex, column -> column.getLogicalType()));
+        for (int i = 0; i < compiled.outputTypeNames().size(); i++) {
+            var type = compiled.outputTypeNames().get(i);
+            var logical = ordinals.get(i);
+            if (TrainingDatasetVectorProjection.declared(type) != (logical != null)
+                    || (logical != null && !type.equals(logical.getCanonicalSql()))) {
+                throw validation("Typed Dataset output differs from its original compiled declaration");
+            }
+        }
+        return List.copyOf(columns);
+    }
+
     private ExportIdentity exportIdentity(
             ExportDefinition feature, String sourceSnapshot, String principal, AuthorizedRelation compiled,
             DeferredAuthorizationScope authorizationScope, String storageScopeDigest, String physicalSchemaSha256,
-            String allocationDigest, Map<String, String> snapshots, String vectorIdentity) {
+            String logicalDigest, String allocationDigest, Map<String, String> snapshots, String vectorIdentity) {
         String tenantId = feature.tenantId();
         String artifactId = feature.artifactId();
         String generation = Sha256Digests.sha256Hex(
@@ -489,6 +521,7 @@ final class DurableTabularExportPlanner {
                         + (storageScopeDigest.isEmpty() ? "" : "\ntraining-storage-v1:" + storageScopeDigest
                                 + "\ntraining-tabular-output-ordered-chunks-v1"
                                 + "\ntraining-output-schema-v1:" + physicalSchemaSha256
+                                + (logicalDigest.isEmpty() ? "" : "\ntraining-output-logical-types-v1:" + logicalDigest)
                                 + "\ntraining-partition-allocation-v1:" + allocationDigest
                                 + (vectorIdentity.isEmpty() ? ""
                                         : "\nretained-export-input-vector-v1:" + vectorIdentity)))
@@ -501,7 +534,10 @@ final class DurableTabularExportPlanner {
                 + "/exports/" + artifactDigest + "/generation-" + generation;
         GenerationDependencySet dependencies = physicalSchemaSha256.isEmpty()
                 ? GenerationDependencySet.sourceSnapshot(feature.sourceTable(), sourceSnapshot)
-                : GenerationDependencySet.sourceSnapshotsWithOutputSchema(snapshots, physicalSchemaSha256);
+                : logicalDigest.isEmpty() ? GenerationDependencySet.sourceSnapshotsWithOutputSchema(
+                        snapshots, physicalSchemaSha256)
+                        : GenerationDependencySet.sourceSnapshotsWithTypedOutputSchema(
+                                snapshots, physicalSchemaSha256, logicalDigest);
         return new ExportIdentity(
                 tenantId, feature.sourceTable(), artifactId, generation,
                 jobId, stagingUri, dependencies);

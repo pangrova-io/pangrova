@@ -802,6 +802,43 @@ class TrainingDatasetDefinitionValidatorTest {
                 .hasMessageContaining("singleton SNAPSHOT");
     }
 
+    @Test
+    void preparesOnlyQualifiedSingletonTypedTerminalAndKeepsPublicVectorMaterializationClosed() throws Exception {
+        var vector = org.pangrova.protocol.type.VectorLogicalType.create(3);
+        var physical = vectorSchema(vector.getSubstraitType());
+        var relation = vectorProjection(physical, vector.getCanonicalSql(), vector);
+        var types = DurableTabularExportPlanner.typedOutputColumns(relation, physical, true);
+        assertThat(types).containsExactly(relation.stageGraph().stages().get(0).resultColumnTypes().get(0));
+        assertThatThrownBy(() -> DurableTabularExportPlanner.typedOutputColumns(relation, physical, false))
+                .hasMessageContaining("qualified original singleton");
+        assertThatThrownBy(() -> DurableTabularExportPlanner.typedOutputColumns(
+                projection(physical, "VECTOR(3)"), physical, true))
+                .hasMessageContaining("original compiled declaration");
+        assertThatThrownBy(() -> DurableTabularExportPlanner.typedOutputColumns(
+                vectorProjection(physical, "VECTOR(4)", vector), physical, true))
+                .hasMessageContaining("original compiled declaration");
+        var export = org.pangrova.planner.generation.TabularExportPlanBuilder.build(relation.planBytes(), types);
+        var sink = org.pangrova.protocol.v2.OperatorBinding.newBuilder().setPlanNodeId(export.planNodeId())
+                .setCapability(export.capability()).setOutputArtifact(org.pangrova.protocol.v2.ArtifactWriteBinding
+                        .newBuilder().setTabularOutputSchema(physical).addAllTabularOutputLogicalTypes(types)
+                        .setTabularOutputCohort(org.pangrova.protocol.v2.TabularOutputCohort
+                                .TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)).build();
+        var graph = FeatureExportStageGraph.prepare(relation.stageGraph(), "typed-test", "lake.raw.source",
+                List.of(), sink, 2, Optional.empty(), Optional.empty());
+        var terminal = graph.graph().requireStage(0);
+        var bindings = org.pangrova.protocol.v2.OperatorBindingSet.parseFrom(terminal.bindingSetBytes());
+        assertThat(bindings.getBindingsList()).containsExactly(sink);
+        var detail = io.substrait.proto.Plan.parseFrom(terminal.planBytes()).getRelations(0).getRoot()
+                .getInput().getExtensionSingle().getDetail().unpack(org.pangrova.protocol.v2.RelationDetailEnvelope.class);
+        assertThat(detail.getArtifactBuild().getInvocation().getCapability()).isEqualTo(export.capability());
+        assertThat(graph.pages()).hasSize(1);
+        var invalid = sink.toBuilder().setCapability(
+                org.pangrova.protocol.capability.BuiltInCapabilityCatalog.tabularExportPlanRef()).build();
+        assertThatThrownBy(() -> FeatureExportStageGraph.prepare(relation.stageGraph(), "typed-test",
+                "lake.raw.source", List.of(), invalid, 2, Optional.empty(), Optional.empty()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static io.substrait.proto.NamedStruct vectorSchema(io.substrait.proto.Type physicalType) {
         return io.substrait.proto.NamedStruct.newBuilder().addNames("payload")
                 .setStruct(io.substrait.proto.Type.Struct.newBuilder()

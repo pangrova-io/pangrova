@@ -30,9 +30,13 @@ import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.protocol.v2.ArtifactBuildDetail;
 import org.pangrova.protocol.v2.CapabilityInvocation;
 import org.pangrova.protocol.v2.RelationDetailEnvelope;
+import org.pangrova.protocol.v2.ResultColumnLogicalType;
+import org.pangrova.protocol.type.TabularVectorSchemaContract;
+import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 import org.pangrova.common.api.annotation.Internal;
 
 import java.util.HashSet;
+import java.util.List;
 
 /** Wraps one normalized relational plan in the generic Native tabular export sink. */
 @Internal
@@ -44,6 +48,11 @@ public final class TabularExportPlanBuilder {
 
     /** Returns a deterministic streaming export plan without changing its relational input. */
     public static GenerationPlan build(byte[] normalizedPlan) {
+        return build(normalizedPlan, List.of());
+    }
+
+    /** Internal ordered sink uses the original compiled output types, never a caller-declared dimension. */
+    public static GenerationPlan build(byte[] normalizedPlan, List<ResultColumnLogicalType> logicalTypes) {
         Plan source = parse(normalizedPlan);
         if (!source.getUnknownFields().asMap().isEmpty()
                 || source.getRelationsCount() != 1
@@ -58,12 +67,17 @@ public final class TabularExportPlanBuilder {
             throw new IllegalArgumentException(
                     "tabular export requires unique non-blank output field names");
         }
+        var capability = BuiltInCapabilityCatalog.tabularExportPlanRef();
+        if (!logicalTypes.isEmpty()) {
+            TabularVectorSchemaContract.commitment(SubstraitRelationLayout.rootSchema(root), logicalTypes);
+            capability = BuiltInCapabilityCatalog.tabularExportTypedVectorPlanRef();
+        }
         ArtifactBuildDetail detail = ArtifactBuildDetail.newBuilder()
                 .setPlanNodeId(PLAN_NODE_ID)
                 .setReportSchemaVersion(ArtifactBuildReport.SCHEMA_VERSION)
                 .addAllInputFields(root.getNamesList())
                 .setInvocation(CapabilityInvocation.newBuilder()
-                        .setCapability(BuiltInCapabilityCatalog.tabularExportPlanRef()))
+                        .setCapability(capability))
                 .build();
         RelationDetailEnvelope envelope = RelationDetailEnvelope.newBuilder()
                 .setSchemaVersion(1)
@@ -81,8 +95,7 @@ public final class TabularExportPlanBuilder {
         SubstraitProtocolVersion.stamp(result);
         return new GenerationPlan(
                 result.build().toByteArray(), PLAN_NODE_ID,
-                BuiltInCapabilityCatalog.tabularExportPlanRef(),
-                BuiltInCapabilityCatalog.tabularExportFormat(),
+                capability, BuiltInCapabilityCatalog.tabularExportFormat(),
                 BuiltInCapabilityCatalog.physicalRowLocatorContract());
     }
 
