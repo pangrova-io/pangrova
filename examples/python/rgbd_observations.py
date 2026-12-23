@@ -7,6 +7,7 @@ import struct
 from pangrova.dataset import DatasetRangeRequest
 from pangrova.dataset_client import iter_dataset_range
 from rgbd_episode import COLUMNS, RGBDFrame, read_frame
+from rgbd_metadata import nonnegative_i64, require_intrinsics, require_telemetry
 
 SENSORS = ("frame_id", "camera_id", "label", "action_code", "joint_millirad",
            "ax_mm_s2", "ay_mm_s2", "az_mm_s2", "gx_mrad_s", "gy_mrad_s", "gz_mrad_s",
@@ -36,17 +37,15 @@ class Observation:
 
 def observation(files, space, row):
     """Reject incomplete telemetry or invalid calibration before requesting media."""
-    frame_id, camera, label, action, joint, *values = (row[name] for name in SENSORS)
-    if (not all(type(value) is int for value in (frame_id, action, joint, *values))
-            or frame_id < 0 or not all(isinstance(value, str) and value.strip() for value in (camera, label))):
-        raise ValueError("Missing or invalid synchronized telemetry")
-    fx, fy, cx, cy = values[6:]
-    if (type(row["width"]) is not int or type(row["height"]) is not int or min(fx, fy) <= 0
-            or not 0 <= cx < row["width"] * 1000 or not 0 <= cy < row["height"] * 1000):
-        raise ValueError("Invalid millipixel camera calibration")
+    frame_id, camera, label, action, joint, *values = (row.get(name) for name in SENSORS)
+    if (not nonnegative_i64(frame_id)
+            or not all(type(value) is str and value.strip() for value in (camera, label))):
+        raise ValueError("Missing or invalid synchronized observation identity")
+    require_telemetry(action, joint, values[:6])
+    require_intrinsics(row.get("width"), row.get("height"), values[6:])
     frame = read_frame(files, space, *(row[name] for name in COLUMNS))
     return Observation(frame, frame_id, camera, label, action, joint, tuple(values[:3]),
-                       tuple(values[3:6]), (fx, fy, cx, cy))
+                       tuple(values[3:6]), tuple(values[6:]))
 
 
 @contextmanager
