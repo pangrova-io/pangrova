@@ -51,6 +51,7 @@ public record GenerationManifest(
             throw new IllegalArgumentException(
                     "artifact manifest dependencies do not pin its primary source snapshot");
         }
+        dependencySet.requireNativeGeneratedVectorArtifactScope(artifactType, executionKind, sourceId, sourceSnapshot);
         requireText(formatId, "formatId");
         requireText(writerBuildId, "writerBuildId");
         requireText(manifestUri, "manifestUri");

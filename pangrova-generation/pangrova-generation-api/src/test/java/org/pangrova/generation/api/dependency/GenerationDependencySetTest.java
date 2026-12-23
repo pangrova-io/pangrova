@@ -76,6 +76,45 @@ class GenerationDependencySetTest {
     }
 
     @Test
+    void generatedVectorCompositePinsEveryOriginalIdentityWithoutWeakeningPhysicalSource() {
+        String source = "cat.db.table";
+        var nativeSource = new GenerationDependencySet.NativeSourceIdentity("actual-selection", "a".repeat(64));
+        var vector = new GenerationDependencySet.GeneratedVectorPublication("generated-1", "b".repeat(64),
+                "c".repeat(64), "embedding", "d".repeat(64), "e".repeat(64), "f".repeat(64), "0".repeat(64));
+        var composite = new GenerationDependencySet.NativeGeneratedVectorIdentity(nativeSource, vector);
+        var exact = GenerationDependencySet.nativeGeneratedVectorSourceSnapshot(source, "42", composite);
+        assertThat(exact.dependencies()).hasSize(10);
+        assertThat(exact.sha256()).isEqualTo("ca612f90953cceb980a4a00d504c85eedd759eae5e21c686a9515eb713827dab");
+        assertThat(exact.nativeGeneratedVectorIdentity(source, "42")).contains(composite);
+        assertThat(exact.nativeSourceIdentity(source, "42")).isEmpty();
+        assertThat(exact.nativeGeneratedVectorIdentity(source, "43")).isEmpty();
+        var plain = GenerationDependencySet.nativeSourceSnapshot(source, "42", nativeSource);
+        assertThat(plain.nativeSourceIdentity(source, "42")).contains(nativeSource);
+        assertThat(plain.nativeGeneratedVectorIdentity(source, "42")).isEmpty();
+        exact.requireNativeGeneratedVectorArtifactScope("VECTOR_INDEX",
+                org.pangrova.generation.api.enums.GenerationExecutionKind.BUILD, source, "42");
+        assertThatThrownBy(() -> exact.requireNativeGeneratedVectorArtifactScope("TEXT_INDEX",
+                org.pangrova.generation.api.enums.GenerationExecutionKind.BUILD, source, "42"))
+                .hasMessageContaining("VECTOR_INDEX BUILD");
+
+        var missing = exact.dependencies().stream().filter(role -> !role.kind().equals("GENERATED_VECTOR_MODEL_SIGNATURE"))
+                .toList();
+        assertThatThrownBy(() -> GenerationDependencySet.of(missing)).hasMessageContaining("Incomplete");
+        var substituted = exact.dependencies().stream().map(role -> role.kind().equals("GENERATED_VECTOR_MANIFEST")
+                ? dependency(role.kind(), "other", role.version()) : role).toList();
+        assertThatThrownBy(() -> GenerationDependencySet.of(substituted)).hasMessageContaining("noncanonical");
+        var extra = new java.util.ArrayList<>(exact.dependencies());
+        extra.add(dependency("UNRELATED", "anything", "x"));
+        assertThatThrownBy(() -> GenerationDependencySet.of(extra)).hasMessageContaining("noncanonical");
+        var differentModel = new GenerationDependencySet.GeneratedVectorPublication(vector.artifactId(),
+                vector.generation(), vector.manifestSha256(), vector.targetColumn(), vector.schemaSha256(),
+                vector.generatedColumnsSha256(), "1".repeat(64), vector.modelSignatureSha256());
+        assertThat(GenerationDependencySet.nativeGeneratedVectorSourceSnapshot(source, "42",
+                new GenerationDependencySet.NativeGeneratedVectorIdentity(nativeSource, differentModel)).sha256())
+                .isNotEqualTo(exact.sha256());
+    }
+
+    @Test
     void rejectsNulC1ControlAndMalformedUnicode() {
         assertThatThrownBy(() -> dependency("SOURCE\u0000SNAPSHOT", "id", "v1"))
                 .hasMessageContaining("control");

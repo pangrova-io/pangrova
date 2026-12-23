@@ -83,6 +83,12 @@ public final class PublishedGenerationBindingResolver {
         if (intent.expectedDependencies().filter(expected -> !expected.equals(manifest.dependencySet())).isPresent()) {
             return Optional.empty();
         }
+        // A typed generated VECTOR dependency is not yet proof that the original index Worker read that exact
+        // generated-value artifact. Preserve fail-closed consumption until its retained input binding is qualified.
+        if (manifest.dependencySet().nativeGeneratedVectorIdentity(
+                intent.sourceId(), intent.sourceSnapshot()).isPresent()) {
+            return Optional.empty();
+        }
         GenerationOutputFormat contract = PublishedGenerationBindingValidator.requireFormatContract(
                 manifest.formatId(), manifest.artifactType());
         long publishedSourceRoles = contract.sourceMapRoles().values().stream()

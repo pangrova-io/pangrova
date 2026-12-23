@@ -189,6 +189,38 @@ class PublishedGenerationBindingResolverTest {
     }
 
     @Test
+    void unqualifiedGeneratedVectorCompositeCannotEscapeTheOriginalPublicationResolver() {
+        String sourceId = "catalog.schema.table";
+        var identity = new NativeSourceIdentity("exact-selected-source", "a".repeat(64));
+        var publication = new GenerationDependencySet.GeneratedVectorPublication("generated-1", "b".repeat(64),
+                "c".repeat(64), "embedding", "d".repeat(64), "e".repeat(64), "f".repeat(64), "0".repeat(64));
+        var composite = GenerationDependencySet.nativeGeneratedVectorSourceSnapshot(sourceId, "snapshot-1",
+                new GenerationDependencySet.NativeGeneratedVectorIdentity(identity, publication));
+        var splits = List.of(split("object-a", "snapshot-1"));
+        var store = new StoreStub(outputs("object-a"), false, composite);
+        var request = new GenerationResolutionIntent(TENANT, "index-1", "VECTOR_INDEX", "7",
+                sourceId, "snapshot-1", GenerationSourceCoverage.COMPLETE_GENERATION, Optional.of(composite));
+        assertThat(new PublishedGenerationBindingResolver(store).resolveTemplate(request, splits)).isEmpty();
+        assertThat(store.rangeReads).isZero();
+        assertThat(store.dispatchReads).isZero();
+        var legacy = new GenerationResolutionIntent(TENANT, "index-1", "VECTOR_INDEX", "7", sourceId,
+                "snapshot-1", GenerationSourceCoverage.COMPLETE_GENERATION, Optional.empty());
+        assertThat(new PublishedGenerationBindingResolver(store).resolveTemplate(legacy, splits)).isEmpty();
+        assertThat(store.rangeReads).isZero();
+        assertThat(store.dispatchReads).isZero();
+        var wrongKind = new StoreStub(outputs("object-a"), true, composite);
+        assertThatThrownBy(() -> wrongKind.findPublishedGeneration(TENANT, "index-1", "7", "snapshot-1"))
+                .hasMessageContaining("VECTOR_INDEX BUILD");
+        var normal = GenerationDependencySet.nativeSourceSnapshot(sourceId, "snapshot-1", identity);
+        var standard = new StoreStub(outputs("object-a"), false, normal);
+        var ordinary = new GenerationResolutionIntent(TENANT, "index-1", "VECTOR_INDEX", "7",
+                sourceId, "snapshot-1", GenerationSourceCoverage.COMPLETE_GENERATION, Optional.of(normal));
+        assertThat(new PublishedGenerationBindingResolver(standard).resolveTemplate(ordinary, splits)).isPresent();
+        assertThat(standard.rangeReads).isEqualTo(1);
+        assertThat(standard.dispatchReads).isEqualTo(1);
+    }
+
+    @Test
     void sourceSnapshotMismatchSelectsExactPlan() {
         PublishedGenerationBindingResolver resolver =
                 new PublishedGenerationBindingResolver(new StoreStub(outputs("object-a")));
