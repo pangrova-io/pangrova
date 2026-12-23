@@ -3685,7 +3685,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
     const auto& grant = request.resource_grant();
     if (!direct || !config.training_read_admitted || !attempt.has_worker_execution_identity() ||
         attempt.stage_id() != 0 || attempt.partition_id() != 0 ||
-        request.worker_local_storage_bindings_size() != 0 || request.has_worker_local_retained_file() ||
+        request.has_worker_local_retained_file() ||
         request.has_function_requirements() || request.has_copy_source_staging_command_sha256() ||
         request.has_lance_oss_tensor_snapshot() || request.schema_descriptors_size() != 0 ||
         request.result_column_types_size() != 0 || !request.execution_options().session_properties().empty() ||
@@ -3707,6 +3707,33 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
         marker.row_count() != read.row_count() || marker.object_read_bytes() != read.object_read_bytes() ||
         grant.fill_keys() != read.row_count() || grant.object_store_read_bytes() != read.object_read_bytes()) {
       throw std::invalid_argument("Generated input witness differs from its original exact proof or resource grant");
+    }
+    if (read.artifact().has_original_generated_values_storage()) {
+      const auto& authority = read.artifact().original_generated_values_storage();
+      if (request.worker_local_storage_bindings_size() != 1 ||
+          marker.original_generation_root() != authority.root_uri() ||
+          marker.original_remote_scope_sha256().size() != 32 ||
+          !constantTimeEqual(marker.original_remote_scope_sha256(), authority.exact_revision_scope_sha256())) {
+        throw std::invalid_argument("Generated input witness lacks the original versioned private route");
+      }
+      const auto provider = resource::qualifiedArtifactProvider(authority);
+      const auto& local = resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+          authority.catalog(), config.tenant_id, authority.root_uri());
+      proto::ObjectStoreExecutionBinding plain;
+      *plain.mutable_catalog() = local.catalog();
+      plain.set_warehouse_uri(local.warehouse_uri());
+      plain.set_tenant_id(local.tenant_id());
+      if (local.has_s3()) *plain.mutable_s3() = local.s3();
+      if (local.has_oss()) *plain.mutable_oss() = local.oss();
+      if (local.has_s3() != (provider == proto::ExactObjectRevisionRef::PROVIDER_S3) ||
+          local.has_oss() != (provider == proto::ExactObjectRevisionRef::PROVIDER_OSS) ||
+          plain.SerializeAsString() != local.SerializeAsString()) {
+        throw std::invalid_argument("Generated input witness cannot borrow any ordinary Worker-local role");
+      }
+      config.generated_input_witness_storage = local.SerializeAsString();
+    } else if (request.worker_local_storage_bindings_size() != 0 ||
+               !marker.original_remote_scope_sha256().empty()) {
+      throw std::invalid_argument("Generated input witness local mode cannot borrow remote storage");
     }
     artifact::requireGeneratedInputWitnessRead(read, marker.original_generation_root(), config.tenant_id);
     config.generated_input_witness_root = marker.original_generation_root();

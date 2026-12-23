@@ -342,6 +342,83 @@ TEST(ParseTaskConfigTest, GeneratedWitnessReadRequiresExactOriginalMarkerAndLoca
   auto over = task;
   over.mutable_resource_grant()->set_object_store_read_bytes(read->object_read_bytes() + 1);
   EXPECT_THROW(taskConfigFromRequest(over, taskDigest), std::exception);
+  // Remote private read still uses the same direct leaf and current held marker.
+  // This metadata fixture exercises parser admission, not real provider access.
+  auto remote = task;
+  remote.clear_worker_local_generated_input_witness_read();
+  auto remoteEnvelope = envelope;
+  auto* remoteRead = remoteEnvelope.mutable_generated_input_witness_read();
+  auto* remoteArtifact = remoteRead->mutable_artifact();
+  auto* authority = remoteArtifact->mutable_original_generated_values_storage();
+  const std::string remoteWarehouse = "s3://bucket/generated";
+  const std::string remoteRoot = remoteWarehouse + "/v2/tenants/" + toHex(sha256(tenant)).substr(0, 32) +
+      "/artifacts/" + artifactId + "/generation-" + generation;
+  authority->set_root_uri(remoteRoot);
+  authority->set_require_s3_version(true);
+  authority->set_exact_revision_scope_sha256(std::string(32, 's'));
+  auto* catalog = authority->mutable_catalog();
+  catalog->set_catalog_name("generated");
+  catalog->set_connector_provider("lance");
+  catalog->set_catalog_incarnation_id("fixture");
+  catalog->set_catalog_revision(1);
+  catalog->mutable_configuration_fingerprint()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  catalog->mutable_configuration_fingerprint()->set_digest(std::string(32, 'f'));
+  for (auto& object : *remoteArtifact->mutable_split_objects()) {
+    const auto uri = remoteRoot + "/attempt-" + std::string(64, '4') + "/" +
+        object.object_role() + "-" + toHex(object.checksum().digest()) + ".bin";
+    object.set_opaque_uri(uri);
+    object.set_s3_version_id("retained");
+    auto* receipt = object.mutable_exact_revision();
+    receipt->set_provider(proto::ExactObjectRevisionRef::PROVIDER_S3);
+    receipt->set_scope_sha256(authority->exact_revision_scope_sha256());
+    receipt->set_object_key(uri.substr(std::string("s3://bucket/").size()));
+    receipt->set_version_id("retained");
+    receipt->set_size_bytes(object.size_bytes());
+  }
+  remoteArtifact->clear_binding_checksum();
+  const auto remoteBindingDigest = sha256(remoteArtifact->SerializeAsString());
+  remoteArtifact->mutable_binding_checksum()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  remoteArtifact->mutable_binding_checksum()->set_digest(remoteBindingDigest);
+  EXPECT_NO_THROW(artifact::requireGeneratedInputWitnessRead(*remoteRead, remoteRoot, tenant));
+  auto remotePlan = plan;
+  remotePlan.mutable_relations(0)->mutable_root()->mutable_input()->mutable_extension_leaf()
+      ->mutable_detail()->PackFrom(remoteEnvelope);
+  remote.set_substrait_plan(remotePlan.SerializeAsString());
+  remote.mutable_substrait_plan_checksum()->set_digest(sha256(remote.substrait_plan()));
+  auto remoteIdentity = creationIdentity(remote);
+  auto remoteDigest = remoteIdentity.admission_seal().canonical_request_checksum().digest();
+  EXPECT_THROW(taskConfigFromRequest(remote, remoteDigest), std::exception);
+  auto* remoteMarker = remote.mutable_worker_local_generated_input_witness_read();
+  remoteMarker->set_task_sha256(remoteDigest);
+  remoteMarker->set_detail_sha256(sha256(remoteRead->SerializeAsString()));
+  remoteMarker->set_original_generation_root(remoteRoot);
+  remoteMarker->set_original_remote_scope_sha256(authority->exact_revision_scope_sha256());
+  remoteMarker->set_object_read_bytes(remoteRead->object_read_bytes());
+  remoteMarker->set_row_count(1);
+  auto* storage = remote.add_worker_local_storage_bindings();
+  *storage->mutable_catalog() = *catalog;
+  storage->set_tenant_id(tenant);
+  storage->set_warehouse_uri(remoteWarehouse);
+  storage->mutable_s3()->set_endpoint("https://object.example.com");
+  storage->mutable_s3()->set_region("us-east-1");
+  storage->mutable_s3()->set_tls_enabled(true);
+  storage->mutable_s3()->set_access_key("fixture-only");
+  storage->mutable_s3()->set_secret_key("fixture-only");
+  EXPECT_EQ(taskConfigFromRequest(remote, remoteDigest).generated_input_witness_root, remoteRoot);
+  EXPECT_EQ(taskConfigFromRequest(remote, remoteDigest).generated_input_witness_storage, storage->SerializeAsString());
+  auto wrongRemote = remote;
+  wrongRemote.mutable_worker_local_generated_input_witness_read()->clear_original_remote_scope_sha256();
+  EXPECT_THROW(taskConfigFromRequest(wrongRemote, remoteDigest), std::exception);
+  wrongRemote = remote;
+  wrongRemote.mutable_worker_local_storage_bindings(0)->mutable_qualified_generated_value_output();
+  EXPECT_THROW(taskConfigFromRequest(wrongRemote, remoteDigest), std::exception);
+  auto invalidRead = *remoteRead;
+  invalidRead.mutable_artifact()->mutable_split_objects(0)->clear_exact_revision();
+  invalidRead.mutable_artifact()->clear_binding_checksum();
+  const auto invalidDigest = sha256(invalidRead.artifact().SerializeAsString());
+  invalidRead.mutable_artifact()->mutable_binding_checksum()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  invalidRead.mutable_artifact()->mutable_binding_checksum()->set_digest(invalidDigest);
+  EXPECT_THROW(artifact::requireGeneratedInputWitnessRead(invalidRead, remoteRoot, tenant), std::exception);
   const auto oldPath = std::filesystem::path(original->split_objects(0).opaque_uri());
   const auto moved = oldPath.parent_path() / "displaced";
   std::filesystem::rename(oldPath, moved);

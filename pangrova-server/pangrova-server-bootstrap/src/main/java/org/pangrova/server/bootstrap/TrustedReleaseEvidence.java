@@ -100,7 +100,8 @@ public final class TrustedReleaseEvidence {
                         REMOTE_ORIGINAL_ADAPTIVE_CONTINUATION -> 1;
                 case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
                 case NATIVE_INDEX_VERSIONED_OUTPUT, NATIVE_INDEX_VERSIONED_READ, NATIVE_INDEX_EXACT_RETIREMENT,
-                        GENERATED_INPUT_WITNESS_LOCAL_READ, GENERATED_VALUES_VERSIONED_OUTPUT,
+                        GENERATED_INPUT_WITNESS_LOCAL_READ, GENERATED_INPUT_WITNESS_VERSIONED_READ,
+                        GENERATED_VALUES_VERSIONED_OUTPUT,
                         GENERATED_VALUES_VERSIONED_READ,
                         OFFICIAL_INDEX_RETAINED_CREATE_PAIR, OFFICIAL_SCALAR_INDEX_BUILD,
                         OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_SCALAR_INDEX_SELECTED_READ -> 1;
@@ -148,6 +149,10 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.NATIVE_INDEX_VERSIONED_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("NATIVE_INDEX:VERSIONED_READ_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Native index read requires independent exact storage evidence");
+            }
+            if (role == TrustedReleaseRole.GENERATED_INPUT_WITNESS_VERSIONED_READ && cohorts.stream()
+                    .noneMatch(cohort -> cohort.matches("GENERATED_INPUT_WITNESS:VERSIONED_READ_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Generated input witness requires independent versioned proof");
             }
             if (role == TrustedReleaseRole.GENERATED_INPUT_WITNESS_LOCAL_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("GENERATED_INPUT_WITNESS:LOCAL_READ_V1:[0-9a-f]{64}"))) {
@@ -450,6 +455,16 @@ public final class TrustedReleaseEvidence {
                     || !acceptance.cohorts().equals(Set.of(
                             "NATIVE_INDEX:VERSIONED_READ_V1:" + readConfigurationSha256))) {
                 throw new IllegalArgumentException("Native index read lacks independent storage qualification");
+            }
+        }
+
+        /** Independent private remote proof; never authorizes ordinary generated reads or local qualification. */
+        public void requireGeneratedInputWitnessVersionedRead(String configurationSha256) {
+            requireDigest(configurationSha256);
+            if (acceptance.role() != TrustedReleaseRole.GENERATED_INPUT_WITNESS_VERSIONED_READ
+                    || !acceptance.cohorts().equals(Set.of(
+                            "GENERATED_INPUT_WITNESS:VERSIONED_READ_V1:" + configurationSha256))) {
+                throw new IllegalArgumentException("Generated witness lacks independent versioned qualification");
             }
         }
 

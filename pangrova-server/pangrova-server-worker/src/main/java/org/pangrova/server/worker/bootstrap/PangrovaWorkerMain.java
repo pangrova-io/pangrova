@@ -64,6 +64,10 @@ public final class PangrovaWorkerMain {
             var nativeIndexRead = WorkerNativeIndexReadDeployment.load(args, config.workerId());
             var generatedValuesRead = WorkerGeneratedValuesReadDeployment.load(args, config.workerId());
             var generatedInputWitness = WorkerGeneratedInputWitnessDeployment.load(args, config.workerId());
+            var generatedInputWitnessVersioned = WorkerGeneratedInputWitnessVersionedDeployment.load(
+                    args, config.workerId());
+            org.pangrova.server.bootstrap.GeneratedInputWitnessVersionedDeployment.requireExclusivePrivateMode(
+                    generatedInputWitness.isPresent(), generatedInputWitnessVersioned.isPresent());
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
             try {
                 var datasets = WorkerDatasetReleaseDeployment.loadForStartup(args,
@@ -114,6 +118,7 @@ public final class PangrovaWorkerMain {
                 nativeIndexRead.ifPresent(bootstrap::installQualifiedNativeIndexRead);
                 generatedValuesRead.ifPresent(bootstrap::installQualifiedGeneratedValuesRead);
                 generatedInputWitness.ifPresent(bootstrap::installQualifiedGeneratedInputWitness);
+                generatedInputWitnessVersioned.ifPresent(bootstrap::installQualifiedGeneratedInputWitnessVersioned);
                 Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
                 bootstrap.start();
             } catch (Exception | Error failure) {

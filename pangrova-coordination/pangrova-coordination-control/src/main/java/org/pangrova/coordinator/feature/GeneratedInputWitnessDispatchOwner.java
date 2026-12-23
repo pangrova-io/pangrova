@@ -18,7 +18,7 @@ import org.pangrova.execution.authority.StageExecutionContext;
 import org.pangrova.execution.context.TaskRequestFactory;
 import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract;
-import org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole;
+import org.pangrova.protocol.catalog.GeneratedInputWitnessTaskRole;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.http.TaskFileCustodyReply;
 import org.pangrova.protocol.http.TaskFileCustodyRequest;
@@ -58,19 +58,19 @@ public final class GeneratedInputWitnessDispatchOwner {
     private final DispatchCanceller canceller;
     private final CoordinatorTaskTracker tracker;
     private final Consumer<List<TaskStateEvent>> journal;
-    private final GeneratedInputWitnessReadRole role;
+    private final GeneratedInputWitnessTaskRole role;
     private final Clock clock;
     private final ConcurrentHashMap<String, Held> preparing = new ConcurrentHashMap<>();
 
     public GeneratedInputWitnessDispatchOwner(QueryDispatcher execution, CoordinatorTaskTracker tracker,
-            Consumer<List<TaskStateEvent>> journal, GeneratedInputWitnessReadRole role, Clock clock) {
+            Consumer<List<TaskStateEvent>> journal, GeneratedInputWitnessTaskRole role, Clock clock) {
         this(execution::workerSelector, execution::taskDispatcher,
                 new DispatchCanceller(tracker, execution::cancelExactTask), tracker, journal, role, clock);
     }
 
     GeneratedInputWitnessDispatchOwner(Supplier<WorkerSelector> selectors, Supplier<TaskDispatcher> transports,
             DispatchCanceller canceller, CoordinatorTaskTracker tracker, Consumer<List<TaskStateEvent>> journal,
-            GeneratedInputWitnessReadRole role, Clock clock) {
+            GeneratedInputWitnessTaskRole role, Clock clock) {
         this.selectors = Objects.requireNonNull(selectors);
         this.transports = Objects.requireNonNull(transports);
         this.canceller = Objects.requireNonNull(canceller);
@@ -92,6 +92,7 @@ public final class GeneratedInputWitnessDispatchOwner {
     QueryExecutionPort.AdmittedRead read(GeneratedInputWitnessReadDetail detail, SourceHold source,
             long deadlineEpochMs) {
         GeneratedInputWitnessReadContract.requireDetail(detail);
+        role.requireArtifact(detail.getArtifact());
         return (state, session) -> dispatch(detail, source, deadlineEpochMs, state, session);
     }
 
@@ -143,6 +144,7 @@ public final class GeneratedInputWitnessDispatchOwner {
     void enterHeld(String queryId, QueryStateMachine state, SubmitTaskRequest bound, WorkerInfo worker,
             GeneratedInputWitnessReadDetail detail, SourceHold source) {
         source.requireCurrent();
+        role.requireArtifact(detail.getArtifact());
         GeneratedInputWitnessReadContract.requireOriginal(bound.taskRequest(), role.tenant(),
                 bound.taskRequest().getSecurity().getPrincipal(), worker.workerExecutionIdentity(),
                 detail.getArtifact());
@@ -181,6 +183,7 @@ public final class GeneratedInputWitnessDispatchOwner {
                 || !wire.getOriginalSealSha256().equals(RetainedBlobResultProofWire.taskSealSha256(retained))) {
             throw invalid("Generated witness has no exact currently entered original owner");
         }
+        role.requireArtifact(held.detail().getArtifact());
         GeneratedInputWitnessReadContract.requireOriginal(retained, role.tenant(),
                 held.request().taskRequest().getSecurity().getPrincipal(), peer, held.detail().getArtifact());
         return held;

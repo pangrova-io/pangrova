@@ -1146,9 +1146,9 @@ public final class CoordinatorBootstrap {
                 acceptance.cohorts(), verified.observedArtifacts().inventorySha256());
     }
 
-    private org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole generatedInputWitnessRole;
+    private org.pangrova.protocol.catalog.GeneratedInputWitnessTaskRole generatedInputWitnessRole;
 
-    synchronized void configureGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole role) {
+    synchronized void configureGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessTaskRole role) {
         if (generatedInputWitnessRole != null || !lifecycle.canConfigureStartup() || !config.role().isQuery()
                 || !config.metadataEnabled() || config.transport().fileCustodyPeerRoster().isEmpty()
                 || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
@@ -1225,7 +1225,7 @@ public final class CoordinatorBootstrap {
         return ossTensorRole;
     }
 
-    private synchronized org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole
+    private synchronized org.pangrova.protocol.catalog.GeneratedInputWitnessTaskRole
             snapshotGeneratedInputWitnessRole() {
         return generatedInputWitnessRole;
     }

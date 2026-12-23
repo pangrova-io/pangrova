@@ -165,6 +165,8 @@ message WorkerLocalGeneratedInputWitnessRead {
   string original_generation_root = 3;
   uint64 object_read_bytes = 4;
   uint64 row_count = 5;
+  // Only the independently enrolled private versioned witness role projects this exact scope.
+  bytes original_remote_scope_sha256 = 6;
 }
 
 // One ordinary read stage over a single original Dataset hold. The canonical task

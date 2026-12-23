@@ -463,9 +463,35 @@ public final class WorkerComponentRefs {
         return generatedInputWitness;
     }
 
+    public record GeneratedInputWitnessVersionedEnrollment(
+            org.pangrova.protocol.catalog.GeneratedInputWitnessVersionedRole role,
+            java.util.function.Supplier<org.pangrova.protocol.v2.ObjectStoreExecutionBinding> storage) {
+        public GeneratedInputWitnessVersionedEnrollment {
+            java.util.Objects.requireNonNull(role);
+            java.util.Objects.requireNonNull(storage);
+        }
+    }
+
+    private java.util.Optional<GeneratedInputWitnessVersionedEnrollment> generatedInputWitnessVersioned =
+            java.util.Optional.empty();
+
+    public java.util.Optional<GeneratedInputWitnessVersionedEnrollment> generatedInputWitnessVersioned() {
+        return generatedInputWitnessVersioned;
+    }
+
+    /** Only a verified independent remote startup may install the private read. */
+    public void installGeneratedInputWitnessVersioned(GeneratedInputWitnessVersionedEnrollment enrollment) {
+        if (generatedInputWitness.isPresent() || generatedInputWitnessVersioned.isPresent()) {
+            throw new IllegalStateException("Generated witness already configured");
+        }
+        generatedInputWitnessVersioned = java.util.Optional.of(java.util.Objects.requireNonNull(enrollment));
+    }
+
     /** Trusted startup only; ordinary source/index roles never install this proof. */
     public void installGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole role) {
-        if (generatedInputWitness.isPresent()) throw new IllegalStateException("Generated witness already configured");
+        if (generatedInputWitness.isPresent() || generatedInputWitnessVersioned.isPresent()) {
+            throw new IllegalStateException("Generated witness already configured");
+        }
         generatedInputWitness = java.util.Optional.of(java.util.Objects.requireNonNull(role));
     }
 

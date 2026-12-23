@@ -309,6 +309,22 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Install only the independent signed remote private generated witness role. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedGeneratedInputWitnessVersioned(
+            WorkerComponentRefs.GeneratedInputWitnessVersionedEnrollment enrollment) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0) {
+                throw new IllegalStateException("Generated witness role requires original registered mTLS");
+            }
+            refs.installGeneratedInputWitnessVersioned(enrollment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Install only the independent signed local generated read role and the registered mTLS transport. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedGeneratedInputWitness(

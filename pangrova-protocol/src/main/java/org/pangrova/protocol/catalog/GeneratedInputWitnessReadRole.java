@@ -11,7 +11,7 @@ import java.nio.file.Path;
 /** The independently signed original local role, never a provider grant or user request. */
 @Internal
 public record GeneratedInputWitnessReadRole(String workerId, String tenant, Path root,
-        String acceptanceSha256, String inventorySha256) {
+        String acceptanceSha256, String inventorySha256) implements GeneratedInputWitnessTaskRole {
     public GeneratedInputWitnessReadRole {
         if (workerId == null || !workerId.matches("[A-Za-z0-9._-]{1,128}")
                 || tenant == null || tenant.isBlank() || root == null || !root.isAbsolute()
@@ -27,6 +27,14 @@ public record GeneratedInputWitnessReadRole(String workerId, String tenant, Path
         return workerId.equals(worker) && inventory != null
                 && CanonicalProtocolIdentity.current().equals(inventory.getProtocol())
                 && Sha256Digests.matchesSha256(inventory.toByteArray(), inventorySha256);
+    }
+
+    @Override
+    public void requireArtifact(org.pangrova.protocol.v2.ArtifactBinding artifact) {
+        if (artifact.hasOriginalGeneratedValuesStorage()) {
+            throw new IllegalArgumentException("Local generated witness cannot acquire a remote provider role");
+        }
+        GeneratedInputWitnessReadContract.prepare(artifact);
     }
 
     /** Reject an unregistered or different running release before installing the local read owner. */

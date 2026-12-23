@@ -181,6 +181,17 @@ public final class WorkerTaskBootstrap {
             ordinaryFileOwner.installNativeIndexRead(new org.pangrova.worker.catalog.NativeIndexReadQualification(
                     tm.currentAdmissionOwner(), enrollment.originalRead()));
         });
+        refs.generatedInputWitnessVersioned().ifPresent(enrollment -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered Native generated witness owner");
+            }
+            enrollment.role().requireRegistered(config.workerId(), refs.nativeCapabilityInventory());
+            var held = reporter.generatedInputWitnessOwner().orElseThrow(
+                    () -> new IllegalStateException("Generated witness owner requires registered private mTLS"));
+            ordinaryFileOwner.installGeneratedInputWitness(
+                    new org.pangrova.worker.catalog.NativeGeneratedInputWitnessQualification(
+                            tm.currentAdmissionOwner(), held, enrollment.role(), enrollment.storage()));
+        });
         refs.generatedInputWitness().ifPresent(role -> {
             if (ordinaryFileOwner == null) {
                 throw new IllegalStateException("No original registered Native generated witness owner");

@@ -213,6 +213,13 @@ public final class VerifiedRoleDeployment {
         return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
     }
 
+    /** Separate private remote witness proof, verified against both original artifacts. */
+    public static VerifiedRole verifiedGeneratedInputWitnessVersionedRead(Path key, Path manifest, Path coordinator,
+            Optional<Path> runningWorker) throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.GENERATED_INPUT_WITNESS_VERSIONED_READ;
+        return verify(key, manifest, coordinator, runningWorker, Set.of(role)).get(role);
+    }
+
     /** One independent local generated witness reader, with both running role artifacts verified. */
     public static VerifiedRole verifiedGeneratedInputWitnessRead(Path key, Path manifest, Path coordinator,
             Path runningWorker) throws IOException, GeneralSecurityException {

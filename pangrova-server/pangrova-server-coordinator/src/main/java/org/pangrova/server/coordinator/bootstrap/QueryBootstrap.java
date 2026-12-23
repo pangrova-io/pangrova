@@ -1522,7 +1522,7 @@ final class QueryBootstrap {
     private org.pangrova.coordinator.feature.GeneratedInputWitnessDispatchOwner generatedInputWitness;
     private org.pangrova.transport.client.FlightResultFetcher generatedInputWitnessFetcher;
 
-    void installGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole role) {
+    void installGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessTaskRole role) {
         if (generatedInputWitness != null || trainingDatasetReads == null
                 || !(stateJournal instanceof org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal)) {
             throw new IllegalStateException(

@@ -5,6 +5,8 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract;
+import org.pangrova.protocol.catalog.GeneratedInputWitnessVersionedRole;
+import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.http.GeneratedInputWitnessProof;
 import org.pangrova.protocol.rest.task.GeneratedInputWitnessProofWire;
 import org.pangrova.protocol.v2.ArtifactObject;
@@ -21,7 +23,7 @@ import java.nio.file.Path;
 import java.util.HexFormat;
 import java.util.Objects;
 
-/** Exact local generated witness read owner, never a source/index role or remote provider grant. */
+/** Exact private generated witness read owner, never a source/index or ordinary overlay grant. */
 @Internal
 public final class NativeGeneratedInputWitnessQualification {
     @FunctionalInterface
@@ -33,6 +35,8 @@ public final class NativeGeneratedInputWitnessQualification {
     private final HeldReadOwner held;
     private final Path generatedRoot;
     private final String tenant;
+    private final GeneratedInputWitnessVersionedRole remoteRole;
+    private final java.util.function.Supplier<ObjectStoreExecutionBinding> remoteStorage;
 
     /** Only an independently enrolled startup owner may supply its configured original artifact root. */
     public NativeGeneratedInputWitnessQualification(CurrentOwner current, HeldReadOwner held, String tenant,
@@ -41,11 +45,25 @@ public final class NativeGeneratedInputWitnessQualification {
         this.held = Objects.requireNonNull(held);
         if (tenant == null || tenant.isBlank()) throw new IllegalArgumentException("Generated witness requires tenant");
         this.tenant = tenant;
+        this.remoteRole = null;
+        this.remoteStorage = null;
         try {
             this.generatedRoot = realDirectory(generatedRoot);
         } catch (IOException failure) {
             throw new IllegalArgumentException("Generated witness deployment root is unavailable", failure);
         }
+    }
+
+    /** Only the independently signed remote private role may supply an exact versioned read-only route. */
+    public NativeGeneratedInputWitnessQualification(CurrentOwner current, HeldReadOwner held,
+            GeneratedInputWitnessVersionedRole role,
+            java.util.function.Supplier<ObjectStoreExecutionBinding> remoteStorage) {
+        this.current = Objects.requireNonNull(current);
+        this.held = Objects.requireNonNull(held);
+        this.remoteRole = Objects.requireNonNull(role);
+        this.remoteStorage = Objects.requireNonNull(remoteStorage);
+        this.tenant = role.tenant();
+        this.generatedRoot = null;
     }
 
     /** Revalidate the entered task, exact immutable root, and owner around blocking confirmation. */
@@ -62,17 +80,38 @@ public final class NativeGeneratedInputWitnessQualification {
         var task = GeneratedInputWitnessReadContract.requireOriginal(original,
                 original.getSecurity().getTenantId(), original.getSecurity().getPrincipal(),
                 current.workerExecutionIdentity(), detail.getArtifact());
-        Path root = requireOriginalRoot(original, task);
+        boolean remote = task.getArtifact().hasOriginalGeneratedValuesStorage();
+        if (remote != (remoteRole != null)) {
+            throw new IllegalArgumentException("Generated witness cannot borrow a different original storage role");
+        }
+        String root;
+        ObjectStoreExecutionBinding storage = null;
+        if (remote) {
+            remoteRole.requireArtifact(task.getArtifact());
+            var authority = task.getArtifact().getOriginalGeneratedValuesStorage();
+            root = authority.getRootUri();
+            requireCurrent(original);
+            storage = Objects.requireNonNull(remoteStorage.get());
+            WorkerStorageRevisionScope.requireVersionedArtifactOutput(tenant, authority, storage);
+        } else {
+            root = requireOriginalRoot(original, task).toString();
+        }
         requireCurrent(original);
         if (!expected.equals(held.requireHeldRead(original, detail))) {
             throw new IllegalStateException("Original generated witness changed during qualification");
         }
         requireCurrent(original);
-        return original.toBuilder().setWorkerLocalGeneratedInputWitnessRead(
-                WorkerLocalGeneratedInputWitnessRead.newBuilder()
-                        .setTaskSha256(ByteString.copyFrom(CanonicalTaskAdmissionSeals.digest(original)))
-                        .setDetailSha256(expected.getDetailSha256()).setOriginalGenerationRoot(root.toString())
-                        .setRowCount(task.getRowCount()).setObjectReadBytes(task.getObjectReadBytes())).build();
+        var marker = WorkerLocalGeneratedInputWitnessRead.newBuilder()
+                .setTaskSha256(ByteString.copyFrom(CanonicalTaskAdmissionSeals.digest(original)))
+                .setDetailSha256(expected.getDetailSha256()).setOriginalGenerationRoot(root)
+                .setRowCount(task.getRowCount()).setObjectReadBytes(task.getObjectReadBytes());
+        var prepared = original.toBuilder();
+        if (remote) {
+            marker.setOriginalRemoteScopeSha256(
+                    task.getArtifact().getOriginalGeneratedValuesStorage().getExactRevisionScopeSha256());
+            prepared.addWorkerLocalStorageBindings(storage);
+        }
+        return prepared.setWorkerLocalGeneratedInputWitnessRead(marker).build();
     }
 
     private Path requireOriginalRoot(TaskRequest task, GeneratedInputWitnessReadDetail detail) {

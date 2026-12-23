@@ -54,6 +54,7 @@ struct ArtifactBuildTaskContext {
   std::unordered_map<std::string, std::string> index_read_storage_by_node;
   std::unordered_map<std::string, std::string> generated_read_storage_by_node;
   std::string generated_input_witness_root;
+  std::string generated_input_witness_storage;
 };
 
 enum class ArtifactBuildKind : uint8_t {

@@ -216,9 +216,6 @@ public final class GeneratedInputWitnessReadContract {
         if (original.hasOriginalIndexStorage()) {
             throw invalid("Native input proof cannot borrow original index storage authority");
         }
-        if (original.hasOriginalGeneratedValuesStorage()) {
-            throw invalid("Versioned generated values require independent qualified remote proof reader");
-        }
     }
 
     private static Map<String, Pair> originalPairs(ArtifactBinding original) {
@@ -228,7 +225,7 @@ public final class GeneratedInputWitnessReadContract {
         long rows = 0;
         for (var object : original.getSplitObjectsList()) {
             requireOriginalObject(object, ids);
-            requireStorageIdentity(object);
+            requireStorageIdentity(original, object);
             if (object.getObjectRole().equals("GENERATED_VALUES") && object.getOrdinal() == 0) {
                 rows += object.getRowCount();
                 if (rows > MAX_ROWS || values.putIfAbsent(object.getSourceObjectId(), object) != null) {
@@ -251,6 +248,10 @@ public final class GeneratedInputWitnessReadContract {
             if (position.getRowCount() != value.getRowCount()) {
                 throw invalid("Native input roster original object rows disagree");
             }
+            if (original.hasOriginalGeneratedValuesStorage()) {
+                org.pangrova.protocol.storage.GeneratedValueOutputStorageContract.requirePublishedPair(
+                        original.getOriginalGeneratedValuesStorage(), List.of(value, position));
+            }
             result.put(source, new Pair(value, position));
         });
         return result;
@@ -267,7 +268,12 @@ public final class GeneratedInputWitnessReadContract {
         }
     }
 
-    private static void requireStorageIdentity(ArtifactObject object) {
+    private static void requireStorageIdentity(ArtifactBinding original, ArtifactObject object) {
+        if (original.hasOriginalGeneratedValuesStorage()) {
+            org.pangrova.protocol.storage.GeneratedValueOutputStorageContract.requirePublishedObject(
+                    original.getOriginalGeneratedValuesStorage(), object);
+            return;
+        }
         String location = object.getOpaqueUri();
         if (location.startsWith("s3://") || location.startsWith("oss://")) {
             // The existing signed index scope is not authority for generated values.

@@ -3331,6 +3331,7 @@ file {
     field { name: "original_generation_root" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "originalGenerationRoot" }
     field { name: "object_read_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "objectReadBytes" }
     field { name: "row_count" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowCount" }
+    field { name: "original_remote_scope_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalRemoteScopeSha256" }
   }
   message_type {
     name: "LanceOssTensorSnapshotAdmission"

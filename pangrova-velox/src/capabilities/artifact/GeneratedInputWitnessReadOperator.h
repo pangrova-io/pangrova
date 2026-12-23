@@ -22,6 +22,7 @@ struct GeneratedInputWitnessReadContext {
   std::string tenant;
   int64_t deadline_epoch_ms{0};
   std::shared_ptr<resource::TaskObjectReadBudget> read_budget;
+  std::string storage_binding;
 };
 
 const substrait::NamedStruct& generatedInputWitnessReadSchema();

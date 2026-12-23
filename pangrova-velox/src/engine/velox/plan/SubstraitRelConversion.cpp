@@ -159,6 +159,7 @@ VeloxPlanConverter::convertExtensionLeafRel(
     const auto& detail = envelope.generated_input_witness_read();
     auto context = std::make_shared<artifact::GeneratedInputWitnessReadContext>();
     context->root = artifact_build_context_->generated_input_witness_root;
+    context->storage_binding = artifact_build_context_->generated_input_witness_storage;
     context->tenant = artifact_build_context_->tenant_id;
     context->deadline_epoch_ms = artifact_build_context_->deadline_epoch_ms;
     context->read_budget = artifact_build_context_->read_budget;

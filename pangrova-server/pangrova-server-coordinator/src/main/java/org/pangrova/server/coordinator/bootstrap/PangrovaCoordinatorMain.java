@@ -82,8 +82,12 @@ public final class PangrovaCoordinatorMain {
                     .map(role -> new IcebergOriginalSdkWriteDeployment(role.qualification()::supports,
                             role.drafts(), 1024L * 1024 * 1024));
             CoordinatorBootstrap bootstrap = configuredBootstrap(pangrovaConfig, config, paimon, iceberg, release);
-            CoordinatorGeneratedInputWitnessDeployment.load(args, coordinatorArtifact)
-                    .ifPresent(bootstrap::configureGeneratedInputWitness);
+            var localWitness = CoordinatorGeneratedInputWitnessDeployment.load(args, coordinatorArtifact);
+            var versionedWitness = CoordinatorGeneratedInputWitnessVersionedDeployment.load(args, coordinatorArtifact);
+            org.pangrova.server.bootstrap.GeneratedInputWitnessVersionedDeployment.requireExclusivePrivateMode(
+                    localWitness.isPresent(), versionedWitness.isPresent());
+            localWitness.ifPresent(bootstrap::configureGeneratedInputWitness);
+            versionedWitness.ifPresent(bootstrap::configureGeneratedInputWitness);
             DatasetReleaseDeployment.loadBlobFlight(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class), release.datasets())
                     .ifPresent(bootstrap::configureBlobFlight);

@@ -13,6 +13,7 @@
 
 #include "capabilities/artifact/GeneratedValueSegment.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
+#include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/ImmutableArtifactCache.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -101,6 +102,45 @@ void requireObject(const proto::ArtifactObject& object, const fs::path& root) {
   }
 }
 
+void requireRemoteRoot(const proto::ArtifactBinding& artifact,
+    const std::string& root, const std::string& tenant) {
+  constexpr std::string_view prefix = "generated-values-";
+  const auto& authority = artifact.original_generated_values_storage();
+  if (tenant.empty() || !artifact.artifact_id().starts_with(prefix) ||
+      !lowerDigest(std::string_view(artifact.artifact_id()).substr(prefix.size())) ||
+      !lowerDigest(artifact.generation()) || root != authority.root_uri() ||
+      !root.ends_with("/v2/tenants/" + hex(sha256(tenant)).substr(0, 32) +
+          "/artifacts/" + artifact.artifact_id() + "/generation-" + artifact.generation())) {
+    throw std::invalid_argument("Generated witness differs from the original remote generation");
+  }
+  (void)resource::qualifiedArtifactProvider(authority);
+}
+
+std::string requireRemoteObject(const proto::ArtifactObject& object,
+    const proto::ArtifactStorageAuthority& authority) {
+  const auto& root = authority.root_uri();
+  if (object.object_id().empty() || object.object_id().size() > kMaxId ||
+      object.source_object_id().empty() || object.source_object_id().size() > kMaxId ||
+      object.row_count() == 0 || object.row_count() > kMaxRows || object.size_bytes() == 0 ||
+      object.size_bytes() > kMaxBytes || !checksum(object.checksum()) ||
+      object.scope() != proto::ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT ||
+      !object.encryption_key_ref().empty() || !object.has_exact_revision() ||
+      !object.GetReflection()->GetUnknownFields(object).empty()) {
+    throw std::invalid_argument("Generated witness lacks its exact retained versioned receipt");
+  }
+  resource::requireQualifiedArtifactRevision(authority, object);
+  const auto& uri = object.opaque_uri();
+  const auto suffix = "/" + object.object_role() + "-" + hex(object.checksum().digest()) + ".bin";
+  const auto prefix = root + "/attempt-";
+  if (!uri.starts_with(prefix) || !uri.ends_with(suffix) ||
+      uri.size() != prefix.size() + 64 + suffix.size()) {
+    throw std::invalid_argument("Generated witness differs from its original remote attempt extent");
+  }
+  const auto attempt = uri.substr(prefix.size(), 64);
+  if (!lowerDigest(attempt)) throw std::invalid_argument("Invalid generated witness remote attempt");
+  return attempt;
+}
+
 struct Pair {
   const proto::ArtifactObject* values{nullptr};
   const proto::ArtifactObject* locators{nullptr};
@@ -135,8 +175,10 @@ Prepared prepare(const proto::GeneratedInputWitnessReadDetail& detail,
   if (sha256(unsigned_artifact.SerializeAsString()) != artifact.binding_checksum().digest()) {
     throw std::invalid_argument("Generated witness artifact binding checksum differs");
   }
+  const bool remote = artifact.has_original_generated_values_storage();
   const fs::path root(original_root);
-  requireRoot(artifact, root, tenant);
+  if (remote) requireRemoteRoot(artifact, original_root, tenant);
+  else requireRoot(artifact, root, tenant);
   Prepared result;
   for (const auto& property : artifact.properties()) {
     if (property.name() != "vector_dimension") continue;
@@ -156,7 +198,8 @@ Prepared prepare(const proto::GeneratedInputWitnessReadDetail& detail,
         object.size_bytes() > detail.object_read_bytes() - bytes) {
       throw std::invalid_argument("Generated witness exceeds its original immutable object budget");
     }
-    requireObject(object, root);
+    if (remote) (void)requireRemoteObject(object, artifact.original_generated_values_storage());
+    else requireObject(object, root);
     bytes += object.size_bytes();
     auto& pair = result.sources[object.source_object_id()];
     if (object.object_role() == "GENERATED_VALUES" && object.ordinal() == 0 && !pair.values) {
@@ -178,6 +221,10 @@ Prepared prepare(const proto::GeneratedInputWitnessReadDetail& detail,
     (void)id;
     if (!pair.values || !pair.locators || pair.values->row_count() != pair.locators->row_count()) {
       throw std::invalid_argument("Generated witness lacks an exact original locator pair");
+    }
+    if (remote && requireRemoteObject(*pair.values, artifact.original_generated_values_storage()) !=
+        requireRemoteObject(*pair.locators, artifact.original_generated_values_storage())) {
+      throw std::invalid_argument("Generated witness immutable roles differ from their original attempt");
     }
   }
   return result;
@@ -217,6 +264,8 @@ class GeneratedInputWitnessReadOperator final : public vx::exec::Operator {
         static_cast<vx::vector_size_t>(detail.row_count()), pool);
     auto row = std::dynamic_pointer_cast<vx::RowVector>(displayed);
     if (!row) throw std::runtime_error("Invalid generated witness result vector");
+    const std::string authority = detail.artifact().has_original_generated_values_storage()
+        ? detail.artifact().original_generated_values_storage().SerializeAsString() : std::string{};
     uint64_t remaining = detail.object_read_bytes();
     vx::vector_size_t output = 0;
     for (const auto& [source, pair] : prepared.sources) {
@@ -224,10 +273,10 @@ class GeneratedInputWitnessReadOperator final : public vx::exec::Operator {
       // The same existing cache and read owner independently checksum-pin
       // both exact original files, with no alternate provider read path.
       auto values = resource::ImmutableArtifactCache::instance().materialize(
-          *pair.values, remaining, context.read_budget, {}, {}, {}, &scratch);
+          *pair.values, remaining, context.read_budget, context.storage_binding, authority, {}, &scratch);
       remaining -= pair.values->size_bytes();
       auto locators = resource::ImmutableArtifactCache::instance().materialize(
-          *pair.locators, remaining, context.read_budget, {}, {}, {}, &scratch);
+          *pair.locators, remaining, context.read_budget, context.storage_binding, authority, {}, &scratch);
       remaining -= pair.locators->size_bytes();
       GeneratedValueSegmentReader segment(values.local_path, pair.values->row_count(),
           prepared.dimension, values.size_bytes, GeneratedValueSegment::kInputWitnessSchemaVersion);
@@ -296,6 +345,7 @@ GeneratedInputWitnessReadNode::GeneratedInputWitnessReadNode(proto::GeneratedInp
     : PlanNode(detail.plan_node_id()), detail_(std::move(detail)), output_type_(std::move(outputType)),
       context_(std::move(context)) {
   if (!context_ || !context_->read_budget || context_->root.empty() || !output_type_ ||
+      detail_.artifact().has_original_generated_values_storage() != !context_->storage_binding.empty() ||
       output_type_->size() != 6 || !output_type_->childAt(0)->isVarchar() ||
       !output_type_->childAt(1)->isBigint() || !output_type_->childAt(2)->isBigint() ||
       !output_type_->childAt(3)->isVarbinary() || !output_type_->childAt(4)->isBoolean() ||

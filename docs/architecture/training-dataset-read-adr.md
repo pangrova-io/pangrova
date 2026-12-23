@@ -1232,6 +1232,22 @@ derivations remain disabled until delivery independently rechecks current Stage
 authority for every original ancestor. Existing inline derivations retain their
 original behavior. Paged Native generated producers are not admitted.
 
+The private generated-input witness is an explicit signed deployment, separate
+from both the generated-value producer and its ordinary overlay reader. A
+Coordinator or Worker process configures **at most one** private witness mode:
+the original local reader, or the versioned remote reader. Mixed local/remote
+private witness cohorts in one Coordinator are not admitted. The remote mode
+uses the same original held child query, authenticated Worker callback, Native
+digest-only read and retention owner, with immutable typed S3/OSS object
+versions on the exact original generated values and row-locator pair. The
+signed configuration binds the Worker, tenant, original root, routing,
+credential reference and maximum (at most 64 MiB). The exact credential is
+resolved only by the Worker after the held task and artifact are authorized.
+Normal startup grants neither mode by default; ordinary generated overlays
+cannot supply this private proof. Actual release qualification must verify the
+matching Coordinator, Worker, Native and inventory, not just a test fixture.
+
+
 Retired, never-published declaration intake shares the existing bounded retired-manifest
 maintenance budget. Only an unverified declaration row without proof is reclaimable, after
 the original snapshot owner is terminal, all enrolled source holds were never acquired or
