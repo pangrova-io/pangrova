@@ -1,6 +1,7 @@
 package org.pangrova.ai.worker.blob;
 
 import org.pangrova.ai.api.invocation.ClientExchange;
+import org.pangrova.ai.api.invocation.ExchangeRegistration;
 import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 
 import java.io.IOException;
@@ -12,6 +13,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /** Owns one task-scoped inline FILE read without issuing or charging an AI model send. */
 final class GovernedBlobReadExchange implements ClientExchange {
@@ -50,6 +52,21 @@ final class GovernedBlobReadExchange implements ClientExchange {
             }
         }
         abort.run();
+    }
+
+    ExchangeRegistration ownRegistration(Supplier<ExchangeRegistration> register) {
+        final ExchangeRegistration owned;
+        try {
+            owned = register.get();
+        } catch (RuntimeException | Error failure) {
+            finish();
+            throw failure;
+        }
+        return () -> {
+            finish();
+            // A failed abort stays registered, so task cleanup cannot report a successful drain.
+            owned.close();
+        };
     }
 
     void arm(ScheduledExecutorService scheduler, Clock sourceClock, Instant deadline) {
@@ -124,6 +141,7 @@ final class GovernedBlobReadExchange implements ClientExchange {
         if (alarm != null) alarm.cancel(false);
         try {
             if (cancelled) join(cancellationFinished);
+            requireVerifiedCancellation();
         } finally {
             terminated.countDown();
         }
@@ -135,11 +153,13 @@ final class GovernedBlobReadExchange implements ClientExchange {
             throw new IllegalStateException("A governed FILE reader cannot join itself");
         }
         join(terminated);
-        synchronized (this) {
-            if (cancellationFailure != null) {
-                throw new IllegalStateException("Governed FILE cancellation did not verify provider cleanup",
-                        cancellationFailure);
-            }
+        requireVerifiedCancellation();
+    }
+
+    private synchronized void requireVerifiedCancellation() {
+        if (cancellationFailure != null) {
+            throw new IllegalStateException("Governed FILE cancellation did not verify provider cleanup",
+                    cancellationFailure);
         }
     }
 

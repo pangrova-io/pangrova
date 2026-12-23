@@ -68,6 +68,72 @@ class GovernedBlobStoreTest {
     }
 
     @Test
+    void inlineReadRejectsValidHistoricalReferenceBeforeAnyProviderOpenWhenTaskOrWorkerBudgetShrinks() {
+        byte[] bytes = {1, 2, 3, 4};
+        var opens = new java.util.concurrent.atomic.AtomicInteger();
+        var backing = new org.pangrova.filesystem.local.blob.FileSystemBlobStorage(
+                temporaryDirectory.resolve("budget-root"));
+        var counted = new org.pangrova.filesystem.api.blob.BlobStorage() {
+            @Override
+            public void publish(org.pangrova.filesystem.api.blob.BlobObjectId object, Path source) throws IOException {
+                backing.publish(object, source);
+            }
+
+            @Override
+            public java.io.InputStream open(org.pangrova.filesystem.api.blob.BlobObjectId object) throws IOException {
+                opens.incrementAndGet();
+                return backing.open(object);
+            }
+
+            @Override
+            public java.io.InputStream openCancellable(org.pangrova.filesystem.api.blob.BlobObjectId object,
+                    java.util.function.Consumer<Runnable> abort) throws IOException {
+                opens.incrementAndGet();
+                return backing.openCancellable(object, abort);
+            }
+        };
+        byte[] secret = new byte[32];
+        var original = new GovernedBlobStore(counted, temporaryDirectory.resolve("original-staging"), secret, 32,
+                MIME_TYPES);
+        var limited = new GovernedBlobStore(counted, temporaryDirectory.resolve("limited-staging"), secret, 3,
+                MIME_TYPES);
+        var reference = as("tenant-a", "alice", 32, () -> original.persist(bytes, "image/png"));
+        assertThatThrownBy(() -> as("tenant-a", "alice", 3, () -> original.read(reference)))
+                .isInstanceOf(PangrovaException.class)
+                .hasMessageContaining("3");
+        assertThatThrownBy(() -> as("tenant-a", "alice", 32, () -> limited.read(reference)))
+                .isInstanceOf(PangrovaException.class)
+                .hasMessageContaining("3");
+        assertThat(opens).hasValue(0);
+        assertThat(as("tenant-a", "alice", 32, () -> original.read(reference))).containsExactly(bytes);
+        assertThat(opens).hasValue(1);
+    }
+
+    @Test
+    void unsupportedCancellableStorageDoesNotSilentlyFallBackToAnOrdinaryRead() {
+        var read = new java.util.concurrent.atomic.AtomicInteger();
+        BlobStorage legacy = new BlobStorage() {
+            @Override
+            public void publish(BlobObjectId object, Path stagedContent) {
+                // No provider I/O is needed for this capability-contract test.
+            }
+
+            @Override
+            public InputStream open(BlobObjectId object) {
+                read.incrementAndGet();
+                return new java.io.ByteArrayInputStream(new byte[] {1});
+            }
+        };
+        var store = new GovernedBlobStore(legacy, temporaryDirectory.resolve("legacy-staging"),
+                BlobTestStores.capabilityKey(), 1024, MIME_TYPES);
+        var reference = as("tenant-a", "alice", 1024, () -> store.persist(new byte[] {1}, "image/png"));
+        assertThatThrownBy(() -> as("tenant-a", "alice", 1024, () -> store.read(reference)))
+                .isInstanceOf(PangrovaException.class)
+                .hasRootCauseMessage("Blob provider does not support cancellable reads");
+        assertThat(read).hasValue(0);
+    }
+
+    @Test
     void inlineReadsPreserveEmptyAndMultiChunkContentAcrossTheExactBoundary() {
         var store = store(256 * 1024);
         for (int size : new int[] {0, 64 * 1024 - 1, 64 * 1024, 64 * 1024 + 1}) {
@@ -98,6 +164,19 @@ class GovernedBlobStoreTest {
                         closes.incrementAndGet();
                     }
                 };
+            }
+
+            @Override
+            public InputStream openCancellable(BlobObjectId object, java.util.function.Consumer<Runnable> abort) {
+                InputStream input = open(object);
+                abort.accept(() -> {
+                    try {
+                        input.close();
+                    } catch (IOException failure) {
+                        throw new java.io.UncheckedIOException(failure);
+                    }
+                });
+                return input;
             }
         };
         var store = new GovernedBlobStore(provider, temporaryDirectory.resolve("staging"),

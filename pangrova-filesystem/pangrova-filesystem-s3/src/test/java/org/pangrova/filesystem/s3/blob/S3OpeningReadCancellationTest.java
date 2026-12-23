@@ -6,7 +6,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
-import org.pangrova.filesystem.s3.client.S3ClientRoutes;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -81,14 +80,11 @@ class S3OpeningReadCancellationTest {
             var endpoint = URI.create("https://localhost:" + server.getAddress().getPort());
             var route = new S3BlobStorage.Settings("bucket", "us-east-1", endpoint, "files",
                     new S3BlobStorage.Encryption(ServerSideEncryption.AES256, ""), "", true);
-            var client = S3ClientRoutes.syncBuilder(route.region(), endpoint, true,
-                    StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture")));
             var trust = trust(authority.root());
-            client.httpClientBuilder(S3OpeningReadTransport.wrap(Apache5HttpClient.builder()
-                    .tlsTrustManagersProvider(trust::getTrustManagers)
-                    .socketTimeout(Duration.ofSeconds(fixtureTimeoutSeconds))));
-            try (var sdk = S3ClientRoutes.openSync(client, route.bucket(), route.region(), endpoint, true);
-                    var storage = new S3BlobStorage(sdk, route)) {
+            try (var storage = new S3BlobStorage(route,
+                    StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture")),
+                    Apache5HttpClient.builder().tlsTrustManagersProvider(trust::getTrustManagers)
+                            .socketTimeout(Duration.ofSeconds(fixtureTimeoutSeconds)))) {
                 var abort = new AtomicReference<Runnable>();
                 var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
                 var attempt = sender.submit(() -> {

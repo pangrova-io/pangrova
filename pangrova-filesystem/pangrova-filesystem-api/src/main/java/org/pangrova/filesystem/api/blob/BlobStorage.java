@@ -23,7 +23,11 @@ public interface BlobStorage extends AutoCloseable {
 
     /**
      * Opens the same exact object and allows providers to publish the in-progress request's
-     * abort action before handing back the response stream.
+     * abort action before handing back the response stream. Providers without this
+     * capability must reject this call before performing I/O, rather than silently
+     * falling back to an ordinary open without a deadline. A configuration or SDK
+     * prerequisite that has not yet created an abortable handle is not interruptible
+     * through this contract. Providers still transfer verified stream ownership to the caller.
      *
      * @param object exact content identity
      * @param openingAbort binder for one nonblocking, idempotent cancellation signal
@@ -31,7 +35,7 @@ public interface BlobStorage extends AutoCloseable {
      * @throws IOException when the object cannot be opened
      */
     default InputStream openCancellable(BlobObjectId object, Consumer<Runnable> openingAbort) throws IOException {
-        return open(object);
+        throw new IOException("Blob provider does not support cancellable reads");
     }
 
     /** Resource-free providers require no cleanup; others release only resources they own. */

@@ -154,7 +154,10 @@ public final class GovernedBlobStore implements AutoCloseable {
                 scope.context().queryId(), scope.context().taskId(),
                 reference.checksum(), reference.size(), reference.mimeType());
         long effectiveLimit = effectiveLimit(scope.context(), reference.size());
-        if (exchange != null) exchange.requireActive();
+        if (exchange != null) {
+            if (reference.size() > effectiveLimit) throw sizeFailure(reference.size(), effectiveLimit);
+            exchange.requireActive();
+        }
         var object = new BlobObjectId(scope.token(), reference.checksum(), reference.size());
         var raw = exchange == null ? storage.open(object)
                 : storage.openCancellable(object, exchange::bindOpeningAbort);
@@ -168,7 +171,8 @@ public final class GovernedBlobStore implements AutoCloseable {
             throw sizeFailure(reference.size(), MAX_ARRAY_BYTES);
         }
         var exchange = new GovernedBlobReadExchange();
-        try (var registration = AiInvocationService.registerGovernedFileRead(exchange)) {
+        try (var registration = exchange.ownRegistration(
+                () -> AiInvocationService.registerGovernedFileRead(exchange))) {
             var deadline = AiExecutionContext.current().orElseThrow().deadline();
             var invocationDeadline = AiProviderCallContext.currentDeadline();
             var cutoff = deadline.filter(time -> invocationDeadline.isEmpty()
@@ -187,8 +191,6 @@ public final class GovernedBlobStore implements AutoCloseable {
                         "Governed FILE read expired before verified completion", failure);
             }
             throw readFailure(reference, failure);
-        } finally {
-            exchange.finish();
         }
     }
 

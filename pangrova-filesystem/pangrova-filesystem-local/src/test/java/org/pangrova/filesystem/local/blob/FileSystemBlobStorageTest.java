@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.HexFormat;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -17,6 +18,27 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class FileSystemBlobStorageTest {
     private static final String SCOPE = "a".repeat(64);
     @TempDir Path directory;
+
+    @Test
+    void cancellationClosesOnlyItsRealChannelBeforeVerificationOrDuringDelivery() throws Exception {
+        byte[] content = {1, 2, 3, 4};
+        var storage = new FileSystemBlobStorage(directory.resolve("published-cancel"));
+        var id = new BlobObjectId(SCOPE, org.pangrova.common.crypto.Sha256Digests.sha256Hex(content), content.length);
+        storage.publish(id, Files.write(directory.resolve("exact-input"), content));
+
+        assertThatThrownBy(() -> storage.openCancellable(id, Runnable::run)).isInstanceOf(IOException.class);
+        var abort = new AtomicReference<Runnable>();
+        try (var active = storage.openCancellable(id, abort::set); var independent = storage.open(id)) {
+            assertThat(active.read()).isEqualTo(1);
+            abort.get().run();
+            abort.get().run();
+            assertThatThrownBy(active::read).isInstanceOf(IOException.class);
+            assertThat(independent.readAllBytes()).containsExactly(content);
+        }
+        try (var reopened = storage.open(id)) {
+            assertThat(reopened.readAllBytes()).containsExactly(content);
+        }
+    }
 
     @Test
     void publishedContentDoesNotAliasCallerStagingFile() throws Exception {
@@ -75,7 +97,9 @@ class FileSystemBlobStorageTest {
         var storage = new FileSystemBlobStorage(root);
         assertThatThrownBy(() -> storage.publish(new BlobObjectId(SCOPE, checksum(draft), 1), draft))
                 .isInstanceOf(IOException.class);
-        try (var files = Files.list(outside)) { assertThat(files).isEmpty(); }
+        try (var files = Files.list(outside)) {
+            assertThat(files).isEmpty();
+        }
     }
 
     @Test
@@ -86,7 +110,9 @@ class FileSystemBlobStorageTest {
         var second = new FileSystemBlobStorage(directory.resolve("objects"));
         first.publish(id, draft);
         second.publish(id, draft);
-        try (var input = second.open(id)) { assertThat(input.read()).isEqualTo(-1); }
+        try (var input = second.open(id)) {
+            assertThat(input.read()).isEqualTo(-1);
+        }
     }
 
     @Test
@@ -101,13 +127,25 @@ class FileSystemBlobStorageTest {
         var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
         var start = new java.util.concurrent.CountDownLatch(1);
         try {
-            var one = pool.submit(() -> { start.await(); first.publish(id, draft); return null; });
-            var two = pool.submit(() -> { start.await(); second.publish(id, draft); return null; });
+            var one = pool.submit(() -> {
+                start.await();
+                first.publish(id, draft);
+                return null;
+            });
+            var two = pool.submit(() -> {
+                start.await();
+                second.publish(id, draft);
+                return null;
+            });
             start.countDown();
             one.get(5, java.util.concurrent.TimeUnit.SECONDS);
             two.get(5, java.util.concurrent.TimeUnit.SECONDS);
-            try (var input = first.open(id)) { assertThat(input.readAllBytes()).isEqualTo(content); }
-            try (var files = Files.walk(objects)) { assertThat(files.filter(Files::isRegularFile)).hasSize(1); }
+            try (var input = first.open(id)) {
+                assertThat(input.readAllBytes()).isEqualTo(content);
+            }
+            try (var files = Files.walk(objects)) {
+                assertThat(files.filter(Files::isRegularFile)).hasSize(1);
+            }
         } finally {
             start.countDown();
             pool.shutdownNow();

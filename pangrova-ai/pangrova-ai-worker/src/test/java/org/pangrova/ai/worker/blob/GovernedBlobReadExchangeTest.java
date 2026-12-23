@@ -14,6 +14,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -131,6 +132,68 @@ class GovernedBlobReadExchangeTest {
             scheduler.shutdownNow();
             assertThat(scheduler.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
         }
+    }
+
+    @Test
+    void taskRegistrationOutlivesReaderUntilDeadlineAbortHasActuallyExited() throws Exception {
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var finisher = Executors.newSingleThreadExecutor();
+        var signalStarted = new CountDownLatch(1);
+        var allowSignalToFinish = new CountDownLatch(1);
+        var unregistered = new AtomicBoolean();
+        var instant = Instant.parse("2030-01-02T03:04:05Z");
+        var exchange = new GovernedBlobReadExchange();
+        try {
+            var owner = exchange.ownRegistration(() -> () -> unregistered.set(true));
+            exchange.bindOpeningAbort(() -> {
+                signalStarted.countDown();
+                try {
+                    if (!allowSignalToFinish.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("test signal stalled");
+                    }
+                } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(failure);
+                }
+            });
+            exchange.arm(scheduler, Clock.fixed(instant, ZoneOffset.UTC), instant.plusMillis(10));
+            assertThat(signalStarted.await(2, TimeUnit.SECONDS)).isTrue();
+            var enteredClose = new CountDownLatch(1);
+            var closer = new AtomicReference<Thread>();
+            var closing = finisher.submit(() -> {
+                closer.set(Thread.currentThread());
+                enteredClose.countDown();
+                owner.close();
+            });
+            assertThat(enteredClose.await(2, TimeUnit.SECONDS)).isTrue();
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(2))
+                    .until(() -> closing.isDone() || closer.get().getState() == Thread.State.WAITING);
+            assertThat(closing).isNotDone();
+            assertThat(unregistered).isFalse();
+            allowSignalToFinish.countDown();
+            closing.get(2, TimeUnit.SECONDS);
+            assertThat(unregistered).isTrue();
+        } finally {
+            allowSignalToFinish.countDown();
+            scheduler.shutdownNow();
+            finisher.shutdownNow();
+            assertThat(scheduler.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(finisher.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void failedProviderAbortIsNotUnregisteredOrReportedAsClean() {
+        var exchange = new GovernedBlobReadExchange();
+        var unregistered = new AtomicBoolean();
+        var registered = exchange.ownRegistration(() -> () -> unregistered.set(true));
+        exchange.bindOpeningAbort(() -> { throw new IllegalStateException("provider abort failed"); });
+        exchange.cancel();
+        assertThatThrownBy(registered::close).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("did not verify provider cleanup");
+        assertThat(unregistered).isFalse();
+        assertThatThrownBy(exchange::awaitTermination).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("did not verify provider cleanup");
     }
 
     @Test
