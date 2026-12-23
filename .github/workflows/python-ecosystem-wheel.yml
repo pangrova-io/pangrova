@@ -68,6 +68,13 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+          # Cache only pip download artifacts; fresh isolated env and both
+          # project wheels are still built and verified on every exact SHA.
+          cache: pip
+          cache-dependency-path: |
+            pangrova-client/pangrova-client-python/pyproject.toml
+            pangrova-client/pangrova-${{ matrix.adapter }}/pyproject.toml
+            .pangrova/scripts/test-python-ecosystem-wheel.sh
       - name: Verify exact checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"

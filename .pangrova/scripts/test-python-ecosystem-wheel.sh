@@ -3,7 +3,7 @@
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'Usage: test-python-ecosystem-wheel.sh ray|daft' >&2; exit 2; }
 case "$1" in
-  ray) framework='ray[data]==2.60.1' ;;
+  ray) framework='ray[data,train]==2.60.1' ;;
   daft) framework='daft==0.7.26' ;;
   *) echo 'Unknown ecosystem adapter' >&2; exit 2 ;;
 esac
@@ -33,11 +33,21 @@ plug=("$work/adapter-wheel/"*.whl)
 # and Arrow are independent of any native service. No private or mixed indexes.
 run_pip install --index-url "$pypi" --only-binary=:all: \
     "${core[0]}[arrow]" "${plug[0]}" "$framework" 'pyarrow==20.0.0'
+if [[ "$adapter" == ray ]]; then
+    # Train qualification is additional application-side CPU test software,
+    # never a required core or pangrova-ray runtime dependency.
+    run_pip install --index-url "$pypi" --only-binary=:all: \
+        'filelock' 'typing-extensions>=4.8' 'networkx' 'jinja2' 'fsspec' 'sympy==1.13.1' 'setuptools'
+    run_pip install --index-url 'https://download.pytorch.org/whl/cpu' --only-binary=:all: --no-deps 'torch==2.5.1+cpu'
+fi
 run_pip check
 mkdir "$work/contracts"
 cp -a "$work/$sibling/tests/." "$work/contracts/"
 # Share only the original test fixture, not any SDK implementation source.
 cp "$work/$sdk/tests/stage_output_fixture.py" "$work/contracts/"
+if [[ "$adapter" == ray ]]; then
+    cp "$work/$sibling/acceptance/ray_train_inference.py" "$work/contracts/"
+fi
 if [[ "$adapter" == ray || "$adapter" == daft ]]; then
     # Preserve original protocol fixture without importing source SDK or
     # discovering unrelated core unittest methods in the sibling lane.

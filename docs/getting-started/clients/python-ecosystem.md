@@ -114,7 +114,13 @@ dataset = read_dataset(plan, concurrency=4)
 ```
 
 The exact ordered result adds an int64 `__pangrova_ordinal`; ordinary
-SNAPSHOT/PHYSICAL output does not manufacture ordinals. Set Ray's separate
+SNAPSHOT/PHYSICAL output does not manufacture ordinals. The existing optional
+Ray Train acceptance uses an independently frozen small Float32 fixture,
+two CPU/GPU ranks with one Train-owned sharding layer, exact source values
+and global ordinal coverage, and a per-step independent global-batch
+optimizer oracle. The installed-wheel lane additionally qualifies the pinned
+official CPU Torch 2.5.1 and Ray Train 2.60.1 on the original TLS/Flight
+fixture; multi-host and GPU remain separate deployment gates. Set Ray's separate
 object-store, task and framework memory budgets. Read retries are allowed;
 neither read task success nor a delivered block is an output commit.
 

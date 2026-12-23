@@ -9,7 +9,7 @@ import unittest
 
 PINS = {"ray": "2.60.1", "daft": "0.7.26"}
 REQUIRED = {
-    "ray": {"test_source.py", "test_physical_source.py", "test_inference.py", "test_tls_source.py", "test_receipt_sink.py"},
+    "ray": {"test_source.py", "test_physical_source.py", "test_inference.py", "test_tls_source.py", "test_receipt_sink.py", "test_train_inference.py"},
     "daft": {"test_bridge.py", "test_projection.py", "test_daft_contract.py", "test_tls_source.py", "test_physical_source.py", "test_receipt_sink.py"},
 }
 
@@ -33,6 +33,11 @@ def assert_installed(adapter):
     # Force actual framework's public data interface import, not merely metadata.
     if adapter == "ray":
         importlib.import_module("ray.data")
+        importlib.import_module("ray.train")
+        torch = importlib.import_module("torch")
+        if (not any(Path(torch.__file__).resolve().is_relative_to(root) for root in roots)
+                or torch.__version__ != "2.5.1+cpu" or torch.version.cuda is not None):
+            raise RuntimeError("Ray Train qualification requires installed official CPU Torch 2.5.1")
     else:
         importlib.import_module("daft.io.source")
 
