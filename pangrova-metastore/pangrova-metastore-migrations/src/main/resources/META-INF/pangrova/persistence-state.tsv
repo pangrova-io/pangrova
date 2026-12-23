@@ -268,6 +268,7 @@ public	tenants	table	security	control
 public	training_dataset_cleanup_holds	view	data-catalog	derived-view
 public	training_dataset_external_media_annotation_events	table	data-catalog	control
 public	training_dataset_external_media_pages	table	data-catalog	control
+public	training_dataset_external_media_proof_nodes	table	data-catalog	control
 public	training_dataset_external_media_roots	table	data-catalog	control
 public	training_dataset_lifecycle	table	data-catalog	control
 public	training_dataset_read_leases	table	data-catalog	control
