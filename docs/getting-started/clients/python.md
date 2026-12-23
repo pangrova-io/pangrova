@@ -5,8 +5,10 @@ description: "Install the Python SDK for authenticated SQL, Arrow streaming and 
 
 # Python SDK
 
-The SDK uses the same public REST v2 query submission, owner receipts and Arrow
-Flight result stream used by the Java client. It does not invoke internal Worker
+The SDK uses the same public HTTP query API and Arrow Flight result stream as
+the Java client. Query submission is `POST /v1/query/submit`; the negotiated
+`api_version` capability is separate from the URL prefix. Both clients use
+owner-bound query receipts. It does not invoke internal Worker
 control endpoints.
 
 ## Install from source
@@ -550,8 +552,8 @@ the Dataset version's `source_versions` and its published read contract.
 
 | Client surface | Required server contract | Python dependencies |
 | --- | --- | --- |
-| Submission, status, cancellation, profile and query lineage | REST API v2 with the corresponding endpoint | Standard library |
-| Batch streams and SQL metadata | REST API v2 and Arrow Flight result endpoints | `pyarrow>=20,<21` (`arrow` extra) |
+| Submission, status, cancellation, profile and query lineage | Public HTTP query API (see the [REST reference](rest-api.md)) | Standard library |
+| Batch streams and SQL metadata | Public HTTP query API and Arrow Flight result endpoints | `pyarrow>=20,<21` (`arrow` extra) |
 | FILE conditional ranges and Stage jobs | Signed Worker FILE data plane; enabled public Stage import lifecycle | Standard library |
 
 Check `client.server_info()` before starting long-running work. The current

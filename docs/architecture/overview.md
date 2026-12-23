@@ -60,8 +60,9 @@ design intent until the matching entry point and test are present.
 The diagram describes the main relational execution path. When a Coordinator hosts
 both streaming and query roles, the streaming scheduler disables its local pipeline and
 dispatches bounded CDC ingest tasks to Workers; the Coordinator retains journal
-publication and source-offset acknowledgement. A streaming-only Coordinator stages
-the same ranges locally with the same publication and acknowledgement sequence. Live acceptance coverage drives CDC
+publication and source-offset acknowledgement. A `MAINTENANCE` Coordinator with
+CDC enabled stages the same ranges locally and uses the same publication and
+acknowledgement sequence. Live acceptance coverage drives CDC
 through real Kafka and Paimon, including Worker loss after staging and
 Coordinator restart after a snapshot is published. Other failure windows and
 connectors remain subject to release acceptance.

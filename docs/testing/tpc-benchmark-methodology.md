@@ -89,6 +89,10 @@ zero `/api/pull` requests, failed identity checks and owned-container cleanup.
 
 ## Generate and validate data
 
+Return to `pangrova-testing/pangrova-testing-benchmark` if you ran the preceding
+regression commands from the repository root. Run the remaining `scripts/`
+and `examples/` commands relative to this module unless noted otherwise.
+
 ```bash
 python scripts/generate_tpc_data.py --benchmark tpch --scale-factor 100 \
   --output-dir /data/tpc --parallel 8
@@ -279,8 +283,9 @@ TLS/authentication; direct legacy invocations alone check statistical evidence. 
 
 ## Dedicated-host lifecycle and CI
 
-Copy and fill `examples/deployment.json`, `environment-template.json` and
-`catalog-verifier.json` outside the checkout. The Compose example uses dynamic
+Copy the files in the benchmark module's `examples/` directory:
+`deployment.json`, `environment-template.json`, and `catalog-verifier.json`.
+Fill the copies outside the checkout. The Compose example uses dynamic
 host HTTP ports, one coordinator and four distinct workers on **one Docker host**.
 Supply rendered coordinator/worker configuration directories, matching JVM/native
 budgets, a shared catalog and client-routable advertised Flight endpoints.
