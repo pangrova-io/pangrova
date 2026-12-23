@@ -188,3 +188,28 @@ def open_physical_shard_pages(factory: WorkerClientFactory, shard: PhysicalInput
 
     with closing(pages()) as stream:
         yield stream
+
+@contextmanager
+def open_complete_physical_shard_batches(factory: WorkerClientFactory, shard: PhysicalInputShard, schema):
+    """Read a complete qualified member as a replayable framework task.
+
+    This is deliberately not an application acknowledgment. Each attempt
+    starts at the original member checkpoint. Closing early releases the
+    read; consuming to EOF requires exact exhausted original continuation.
+    """
+    with open_physical_shard_pages(factory, shard, shard.start, schema) as pages:
+        def batches():
+            previous = shard.start
+            for start, page, candidate in pages:
+                if (start != previous or candidate.plan_sha256 != start.plan_sha256
+                        or candidate.member_id != start.member_id or start.exhausted
+                        or candidate.confirmed_position < start.confirmed_position
+                        or (not candidate.exhausted and candidate.confirmed_position == start.confirmed_position)):
+                    raise DatasetReadError("Physical page differs from exact member continuation")
+                for batch in page:
+                    yield None, None, batch
+                previous = candidate
+            if not previous.exhausted:
+                raise DatasetReadError("Physical member did not exhaust within its read budget")
+        with closing(batches()) as stream:
+            yield stream

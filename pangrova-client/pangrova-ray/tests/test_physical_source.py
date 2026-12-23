@@ -75,7 +75,7 @@ class PhysicalSourceContractTest(unittest.TestCase):
         parts = [(shard.start, (batch([10, None]),), first),
                  (first, (batch([20]),), last)]
         events = []
-        with patch("pangrova_ray.source.open_physical_shard_pages", controlled_pages(parts, events)):
+        with patch("pangrova.integrations._reader.open_physical_shard_pages", controlled_pages(parts, events)):
             result = list(_blocks(task))
             self.assertEqual(result, list(_blocks(task)))
         self.assertEqual([b["sample"].to_pylist() for b in result], [[10, None], [20]])
@@ -93,12 +93,12 @@ class PhysicalSourceContractTest(unittest.TestCase):
                 [(shard.start, (batch([3]),), replace(cursor, member_id="e"*64, exhausted=True))],
                 [(shard.start, (batch([3]),), shard.start)]):
             events = []
-            with patch("pangrova_ray.source.open_physical_shard_pages", controlled_pages(parts, events)):
+            with patch("pangrova.integrations._reader.open_physical_shard_pages", controlled_pages(parts, events)):
                 with self.assertRaises(DatasetReadError):
                     list(_blocks(task))
             self.assertEqual([event[0] for event in events], ["open", "close"])
         events = []
-        with patch("pangrova_ray.source.open_physical_shard_pages",
+        with patch("pangrova.integrations._reader.open_physical_shard_pages",
                    controlled_pages([(shard.start, (batch([1, 2]),), cursor)], events)):
             result = list(_blocks(task, 1))
         self.assertEqual(result[0]["sample"].to_pylist(), [1])

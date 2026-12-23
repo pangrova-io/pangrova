@@ -109,7 +109,8 @@ def integration_locator_factory():
 class LocatorPageTest(unittest.TestCase):
     def test_integration_qualified_physical_page_is_uncommitted_actual_flight(self):
         from pangrova.integrations._input import InputSelection, ReadBudget, WorkerClientFactory
-        from pangrova.integrations._reader import discover_physical_shards, open_physical_shard_pages
+        from pangrova.integrations._reader import (discover_physical_shards, open_physical_shard_pages,
+                                                    open_complete_physical_shard_batches)
         global _integration_locator_rest
         server = _Flight([_batch([7])], WIRE)
         thread = Thread(target=server.serve)
@@ -146,6 +147,9 @@ class LocatorPageTest(unittest.TestCase):
                 "scope": {"catalog": manifest.catalog, "schema": manifest.schema, "name": manifest.name,
                           "version": manifest.version, "schemaSha256": manifest.schema_sha256,
                           "columns": list(manifest.columns), "checkpointToken": INITIAL.to_token(), "maxRows": 2}}]
+            import copy
+            replay = copy.deepcopy(rest.physical_pages[0])
+            replay["read"]["readId"] = "fixture-read-2"
             with open_physical_shard_pages(factory, shard, INITIAL, SCHEMA) as pages:
                 before, batches, candidate = next(pages)
                 self.assertEqual(before, INITIAL)
@@ -155,6 +159,12 @@ class LocatorPageTest(unittest.TestCase):
                 self.assertEqual(rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
                 self.assertEqual(shard.start.confirmed_position, -1)
                 self.assertEqual(list(pages), [])
+            rest.physical_pages = [replay]
+            with open_complete_physical_shard_batches(factory, shard, SCHEMA) as batches:
+                observed = [(start, stop, batch.column(0).to_pylist()) for start, stop, batch in batches]
+            self.assertEqual(observed, [(None, None, ["row-7"])])
+            self.assertEqual(shard.start, INITIAL)
+            self.assertEqual(rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-2"))
         finally:
             _integration_locator_rest = None
             rest.close()

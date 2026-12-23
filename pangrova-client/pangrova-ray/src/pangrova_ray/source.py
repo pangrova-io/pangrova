@@ -9,7 +9,7 @@ import pyarrow as pa
 
 from pangrova.dataset import DatasetReadError
 from pangrova.integrations._input import InputSelection, InputShard, PhysicalInputShard, WorkerClientFactory
-from pangrova.integrations._reader import (discover_physical_shards, open_physical_shard_pages,
+from pangrova.integrations._reader import (discover_physical_shards, open_complete_physical_shard_batches,
                                             open_shard_batches)
 
 ORDINAL = "__pangrova_ordinal"
@@ -152,26 +152,8 @@ def _task_stream(task: _TaskRead):
             yield stream
         return
 
-    # Use the core's already verified, bounded page as a read-only draft.
-    # Track continuation only in this read attempt, never persist a candidate.
-    with open_physical_shard_pages(task.factory, shard, shard.start, task.schema) as pages:
-        def batches():
-            previous = shard.start
-            for start, page, candidate in pages:
-                if (start != previous or candidate.plan_sha256 != start.plan_sha256
-                        or candidate.member_id != start.member_id or start.exhausted
-                        or candidate.confirmed_position < start.confirmed_position
-                        or (not candidate.exhausted and candidate.confirmed_position == start.confirmed_position)):
-                    raise DatasetReadError("Ray physical page differs from exact member continuation")
-                for batch in page:
-                    yield None, None, batch
-                previous = candidate
-            if not previous.exhausted:
-                # Core can return when a caller budget is consumed. A full
-                # read task cannot silently treat that prefix as completion.
-                raise DatasetReadError("Ray physical member did not exhaust within its read budget")
-        with closing(batches()) as stream:
-            yield stream
+    with open_complete_physical_shard_batches(task.factory, shard, task.schema) as stream:
+        yield stream
 
 
 def _blocks(task: _TaskRead, row_limit=None) -> Iterator[pa.Table]:

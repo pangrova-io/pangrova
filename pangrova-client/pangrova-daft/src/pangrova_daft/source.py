@@ -1,13 +1,14 @@
 """Read the original authorized Dataset bytes through Daft's public source API."""
-from contextlib import aclosing
+from contextlib import aclosing, closing
 from dataclasses import replace
 from importlib.metadata import version
 
 import pyarrow as pa
 from daft.io import DataSource, DataSourceTask
 from daft.recordbatch import RecordBatch
-from pangrova.integrations._input import InputSelection, InputShard, WorkerClientFactory
-from pangrova.integrations._reader import open_shard_batches
+from pangrova.integrations._input import InputSelection, InputShard, PhysicalInputShard, WorkerClientFactory
+from pangrova.integrations._reader import (discover_physical_shards, open_complete_physical_shard_batches,
+                                           open_shard_batches)
 
 from ._bridge import pull_batches
 from ._projection import projected_columns, require_supported_pushdowns
@@ -40,8 +41,8 @@ def _schema(expected):
 
 class DatasetTask(DataSourceTask):
     def __init__(self, factory, shard, arrow_schema, output_schema=None):
-        if not isinstance(factory, WorkerClientFactory) or not isinstance(shard, InputShard):
-            raise ValueError("Worker-local factory and exact logical shard required")
+        if not isinstance(factory, WorkerClientFactory) or not isinstance(shard, (InputShard, PhysicalInputShard)):
+            raise ValueError("Worker-local factory and exact input shard required")
         if tuple(arrow_schema.names) != shard.selection.projection:
             raise ValueError("Schema differs from selected projection")
         # Only descriptors, never a live client or credential, are serialized.
@@ -64,7 +65,12 @@ class DatasetTask(DataSourceTask):
     async def read(self):
         # Validate before opening source; worker independently validates version.
         self.schema
-        async with aclosing(pull_batches(lambda: open_shard_batches(self._factory, self._shard))) as reader:
+        def stream():
+            if isinstance(self._shard, PhysicalInputShard):
+                return open_complete_physical_shard_batches(self._factory, self._shard, self._arrow_schema)
+            return open_shard_batches(self._factory, self._shard)
+
+        async with aclosing(pull_batches(stream)) as reader:
             async for _, _, batch in reader:
                 if not isinstance(batch, pa.RecordBatch) or not batch.schema.equals(
                         self._arrow_schema, check_metadata=True):
@@ -75,11 +81,18 @@ class DatasetTask(DataSourceTask):
 
 
 class DatasetSource(DataSource):
-    def __init__(self, selection, factory, arrow_schema, *, partitions=1):
+    def __init__(self, selection, factory, arrow_schema, *, partitions=1, physical_shards=None):
         if not isinstance(selection, InputSelection) or not isinstance(factory, WorkerClientFactory):
             raise ValueError("Exact selection and named worker-local factory required")
         if selection.mode == "PHYSICAL":
-            raise ValueError("Physical consumption needs application-confirmed checkpoints; Daft read is not an ACK")
+            if (partitions != 1 or type(physical_shards) is not tuple
+                    or len(physical_shards) > min(256, selection.budget.max_concurrency)
+                    or any(not isinstance(shard, PhysicalInputShard) or shard.selection != selection
+                           for shard in physical_shards)
+                    or len({shard.shard_id for shard in physical_shards}) != len(physical_shards)):
+                raise ValueError("Physical reads require one bounded independently qualified member page")
+        elif physical_shards is not None:
+            raise ValueError("Physical members cannot be applied to an ordinal or snapshot selection")
         if type(partitions) is not int or not 1 <= partitions <= min(4096, selection.budget.max_concurrency):
             raise ValueError("Task count exceeds the explicit selection concurrency budget")
         if selection.mode == "SNAPSHOT" and partitions != 1:
@@ -91,6 +104,7 @@ class DatasetSource(DataSource):
         self._factory = factory
         self._arrow_schema = arrow_schema
         self._partitions = partitions
+        self._physical_shards = physical_shards
 
     @property
     def name(self):
@@ -113,6 +127,12 @@ class DatasetSource(DataSource):
             # subset. New selection digest binds projection; ordinals unchanged.
             selection = replace(selection, projection=columns)
             input_schema = output
+        if selection.mode == "PHYSICAL":
+            # Never narrow the qualified member's original schema/locator.
+            # A legal optimizer projection applies only after original page validation.
+            for shard in self._physical_shards:
+                yield DatasetTask(self._factory, shard, input_schema, output)
+            return
         # A SNAPSHOT must still request the original authorized projection.
         # The task projects locally from the verified Arrow batch.
         for index in range(self._partitions):
@@ -123,3 +143,23 @@ class DatasetSource(DataSource):
 
 def read_dataset(selection, factory, arrow_schema, *, partitions=1):
     return DatasetSource(selection, factory, arrow_schema, partitions=partitions).read()
+
+
+def discover_physical_sources(selection, factory, arrow_schema, *, after=None, limit=None):
+    """Yield one bounded original member page as a replayable Daft source.
+
+    A metadata continuation is not a data cursor or ACK. Applications
+    needing exact durable physical consumption use the core checkpoint API.
+    Daft owns scheduling, and each source caps simultaneously planned tasks
+    to the declared concurrency budget.
+    """
+    if not isinstance(selection, InputSelection) or selection.mode != "PHYSICAL":
+        raise ValueError("An independently qualified physical selection is required")
+    maximum = min(256, selection.budget.max_concurrency)
+    limit = maximum if limit is None else limit
+    if type(limit) is not int or not 1 <= limit <= maximum:
+        raise ValueError("Physical member page exceeds explicit task concurrency")
+    DatasetSource(selection, factory, arrow_schema, physical_shards=())
+    with closing(discover_physical_shards(factory, selection, after, limit=limit)) as pages:
+        for next_cursor, shards in pages:
+            yield next_cursor, DatasetSource(selection, factory, arrow_schema, physical_shards=shards)

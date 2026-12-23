@@ -129,6 +129,10 @@ frame = read_dataset(selection, factory, expected_schema, partitions=4)
 Only a nonempty optimizer-selected subset of authorized columns is supported
 in original source-field order. An ordered range can narrow its projection;
 a snapshot retains the original read contract and projects locally.
+Qualified physical members use `discover_physical_sources` one bounded original
+member page at a time. They retain the exact authorized source schema, project
+locally, and require the member to exhaust within budget. Metadata continuation
+and successful Daft execution are not durable application acknowledgments.
 Unsupported predicate/partition/limit/aggregate and zero-column requests
 fail rather than silently discarding a residual. Unsupported Arrow schema
 conversion fails rather than silently coercing types.
