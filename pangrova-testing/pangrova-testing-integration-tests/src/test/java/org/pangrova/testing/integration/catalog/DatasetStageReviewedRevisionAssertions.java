@@ -67,8 +67,7 @@ final class DatasetStageReviewedRevisionAssertions {
 
         // A genuine successor must not reactivate predecessor output simply because its audit root is retained.
         int before = storage.wire().requests().size();
-        String oldManifest = withdrawn.definition().required("external_media_derivation").required("supersedes")
-                .required("manifestSha256").asText();
+        String oldManifest = store.find(withdrawn.key()).orElseThrow().readManifestSha256().orElseThrow();
         var old = withdrawn.root().members().get(0);
         assertThatThrownBy(() -> DatasetSnapshotReadAssertions.externalMediaWindow(service, withdrawn.key(), caller,
                 oldManifest, withdrawn.root().sha256(), old.memberId(), old.offset(), 1))

@@ -131,66 +131,13 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
             boolean closingProbe) throws SQLException {
         if (request.strategy() != TrainingDatasetReadStrategy.SNAPSHOT) return;
         var key = request.key();
-        // Avoid loading large definitions or locking unrelated ordinary Dataset reads.
-        try (var derived = connection.prepareStatement("""
-                SELECT jsonb_exists(definition_json,'external_media_derivation') FROM training_dataset_versions
-                WHERE tenant_id=? AND catalog_name=? AND schema_name=? AND dataset_name=? AND version=?
-                """)) {
-            JdbcTrainingDatasetLifecycleStore.bindKey(derived, key, 1);
-            try (var rows = derived.executeQuery()) {
-                if (!rows.next()) throw new IllegalStateException("Original Dataset definition is missing");
-                if (!rows.getBoolean(1)) return;
-            }
-        }
+        if (!JdbcDatasetMediaApprovalChain.hasDerivation(connection, key)) return;
         if (closingProbe) {
-            // Acquire the target's exclusive lock before its ancestors to keep the prepare/activate/close order.
+            // Target first, preserving the original prepare/activate/close order.
             require(connection, key, true);
         }
-        try (var locks = connection.prepareStatement("""
-                WITH RECURSIVE lineage(catalog_name,schema_name,dataset_name,version,depth) AS (
-                    SELECT ?::text,?::text,?::text,?::bigint,0
-                    UNION ALL
-                    SELECT recipe.original->>'catalog',recipe.original->>'schema',recipe.original->>'dataset',
-                           (recipe.original->>'version')::bigint,lineage.depth+1
-                    FROM lineage
-                    JOIN training_dataset_versions v
-                        ON (v.tenant_id,v.catalog_name,v.schema_name,v.dataset_name,v.version)
-                         = (?,lineage.catalog_name,lineage.schema_name,lineage.dataset_name,lineage.version)
-                    CROSS JOIN LATERAL (SELECT v.definition_json->'external_media_derivation'->'original'
-                                        AS original) recipe
-                    WHERE recipe.original IS NOT NULL AND lineage.depth < 16
-                )
-                SELECT l.version FROM lineage
-                JOIN training_dataset_lifecycle l
-                    ON (l.tenant_id,l.catalog_name,l.schema_name,l.dataset_name,l.version)
-                     = (?,lineage.catalog_name,lineage.schema_name,lineage.dataset_name,lineage.version)
-                JOIN training_dataset_external_media_roots r
-                    ON (r.tenant_id,r.catalog_name,r.schema_name,r.dataset_name,r.version)
-                     = (l.tenant_id,l.catalog_name,l.schema_name,l.dataset_name,l.version)
-                ORDER BY l.catalog_name,l.schema_name,l.dataset_name,l.version
-                FOR SHARE OF l,r
-                """)) {
-            locks.setString(1, key.id().catalogName());
-            locks.setString(2, key.id().schemaName());
-            locks.setString(3, key.id().datasetName());
-            locks.setLong(4, key.version());
-            locks.setString(5, key.id().tenantId());
-            locks.setString(6, key.id().tenantId());
-            try (var rows = locks.executeQuery()) {
-                while (rows.next()) {
-                    // Exhaust the bounded lock roster before evaluating the current approval snapshot.
-                }
-            }
-        }
-        try (var check = connection.prepareStatement(
-                "SELECT dataset_external_media_approval_chain_available(?,?,?,?,?,?,?)")) {
-            int i = JdbcTrainingDatasetLifecycleStore.bindKey(check, key, 1);
-            check.setString(i++, request.manifestSha256());
-            setInstant(check, i, now);
-            try (var rows = check.executeQuery()) {
-                if (rows.next() && rows.getBoolean(1)) return;
-            }
-        }
+        JdbcDatasetMediaApprovalChain.lockRows(connection, key);
+        if (JdbcDatasetMediaApprovalChain.available(connection, key, request.manifestSha256(), now)) return;
         throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
                 "Derived Dataset access requires its original retained media lineage and approvals");
     }

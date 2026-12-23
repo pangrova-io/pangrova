@@ -55,7 +55,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Actual PostgreSQL read observations and execution owner retirement, not SDK/Native dispatch evidence. */
 class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
-    private static final Instant NOW = Instant.parse("2026-09-19T00:00:00Z");
+    static final Instant NOW = Instant.parse("2026-09-19T00:00:00Z");
 
     @Test
     void boundedLookupObservesExactTenantReadKeysAndTheirCurrentLifecycleState() throws Exception {
@@ -203,7 +203,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         assertThat(restarted.externalMedia(sourceKey)).contains(root);
     }
 
-    private static boolean mediaApprovalAvailable(JdbcTrainingDatasetLifecycleStore lifecycle, FrozenCohort version) {
+    static boolean mediaApprovalAvailable(JdbcTrainingDatasetLifecycleStore lifecycle, FrozenCohort version) {
         return lifecycle.externalMediaApprovalChainAvailable(
                 version.cohort().definition().key(), version.publication().manifestSha256(), NOW);
     }
@@ -316,7 +316,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         }
     }
 
-    private static DatasetExternalMediaManifest publishMedia(JdbcTrainingDatasetLifecycleStore store,
+    static DatasetExternalMediaManifest publishMedia(JdbcTrainingDatasetLifecycleStore store,
             FrozenCohort cohort, DatasetExternalMediaManifest.DeclaredMember member) {
         var definition = cohort.cohort().definition();
         var horizon = definition.retentionUntil();
@@ -327,7 +327,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         return root;
     }
 
-    private static com.fasterxml.jackson.databind.node.ObjectNode deriveMediaRecipe(FrozenCohort input,
+    static com.fasterxml.jackson.databind.node.ObjectNode deriveMediaRecipe(FrozenCohort input,
             String root, String program) {
         var recipe = CanonicalJsonMapper.createObjectNode()
                 .put("programVersion", program).put("programSha256", "1".repeat(64))
@@ -1115,9 +1115,9 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                 assertThat(read.state()).isEqualTo(TrainingDatasetReadState.CLOSING));
     }
 
-    private record Cohort(Definition definition, Intent intent, String manifest) { }
+    record Cohort(Definition definition, Intent intent, String manifest) { }
 
-    private record FrozenCohort(Cohort cohort, TrainingDatasetVersion logical, SnapshotPublication publication) {}
+    record FrozenCohort(Cohort cohort, TrainingDatasetVersion logical, SnapshotPublication publication) {}
 
     private static Cohort publish(JdbcTrainingDatasetLifecycleStore store, String tenant) {
         var frozen = enroll(store, tenant, Optional.empty());
@@ -1131,7 +1131,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         return enroll(store, tenant, "batch", media);
     }
 
-    private static FrozenCohort enroll(JdbcTrainingDatasetLifecycleStore store, String tenant, String dataset,
+    static FrozenCohort enroll(JdbcTrainingDatasetLifecycleStore store, String tenant, String dataset,
             Optional<DatasetExternalMediaManifest.Declaration> media) {
         return enroll(store, tenant, dataset, media, Optional.empty());
     }
@@ -1142,7 +1142,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         return enroll(store, tenant, dataset, 1, media, quality, Optional.empty());
     }
 
-    private static FrozenCohort enroll(JdbcTrainingDatasetLifecycleStore store, String tenant, String dataset,
+    static FrozenCohort enroll(JdbcTrainingDatasetLifecycleStore store, String tenant, String dataset,
             long version, Optional<DatasetExternalMediaManifest.Declaration> media,
             Optional<com.fasterxml.jackson.databind.JsonNode> quality,
             Optional<com.fasterxml.jackson.databind.JsonNode> derivation) {
@@ -1188,7 +1188,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                 new SnapshotPublication(manifest, hold.readIdentity(), NOW));
     }
 
-    private static JdbcTrainingDatasetLifecycleStore store(DataSource db) {
+    static JdbcTrainingDatasetLifecycleStore store(DataSource db) {
         return store(db, Set.of());
     }
 

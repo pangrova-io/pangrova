@@ -918,20 +918,7 @@ public final class JdbcTrainingDatasetLifecycleStore
 
     @Override
     public boolean externalMediaApprovalChainAvailable(Key key, String manifestSha256, Instant now) {
-        return transaction(connection -> externalMediaApprovalChainAvailable(connection, key, manifestSha256, now));
-    }
-
-    private static boolean externalMediaApprovalChainAvailable(Connection connection, Key key, String manifestSha256,
-            Instant now) throws SQLException {
-        try (var query = connection.prepareStatement(
-                "SELECT dataset_external_media_approval_chain_available(?,?,?,?,?,?,?)")) {
-            int i = bindKey(query, key, 1);
-            query.setString(i++, manifestSha256);
-            setInstant(query, i, now);
-            try (var rows = query.executeQuery()) {
-                return rows.next() && rows.getBoolean(1);
-            }
-        }
+        return transaction(connection -> JdbcDatasetMediaApprovalChain.available(connection, key, manifestSha256, now));
     }
 
     @Override
@@ -1041,6 +1028,9 @@ public final class JdbcTrainingDatasetLifecycleStore
                 if (media.isEmpty()) {
                     throw new IllegalStateException("Derived Dataset requires its original immutable proof root");
                 }
+                // Protect the entire immutable data ancestry, including approvals on a
+                // remote ancestor. The target's existing exclusive lock is already held.
+                JdbcDatasetMediaApprovalChain.lockRows(connection, key);
                 requireOriginalDerivedMediaCustody(connection, key, definition, now);
             }
             if ((expectedQuality != null) != quality.isPresent() || (quality.isPresent() && media.isEmpty())) {
@@ -1144,7 +1134,7 @@ public final class JdbcTrainingDatasetLifecycleStore
             SnapshotPublication publication, Optional<JdbcDatasetExternalMediaRoots.DerivationReceipt> derivation,
             Instant now) throws SQLException {
         if (derivation.isPresent()
-                && !externalMediaApprovalChainAvailable(connection, key, publication.manifestSha256(), now)) {
+                && !JdbcDatasetMediaApprovalChain.available(connection, key, publication.manifestSha256(), now)) {
             throw new IllegalStateException(
                     "Derived Dataset publication cannot satisfy its retained media lineage and approval contract");
         }

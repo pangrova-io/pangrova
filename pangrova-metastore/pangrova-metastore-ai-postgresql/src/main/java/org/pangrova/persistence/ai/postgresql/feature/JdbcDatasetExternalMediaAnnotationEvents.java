@@ -49,7 +49,18 @@ final class JdbcDatasetExternalMediaAnnotationEvents {
         }
         target.requireMember(manifest.members().stream().filter(member -> member.memberId().equals(target.memberId()))
                 .findFirst().orElseThrow(() -> new IllegalArgumentException("No original annotation sample member")));
+        var repeat = read(connection, key, command.eventId());
         if (command.action() == Action.APPROVE) {
+            // A new positive decision is data-use evidence, unlike historical replay
+            // or negative review metadata. Serialize it against every data ancestor.
+            // Lock ancestry before the existing original media object custody fence.
+            if (repeat.isEmpty() && JdbcDatasetMediaApprovalChain.hasDerivation(connection, key)) {
+                JdbcDatasetMediaApprovalChain.lockRows(connection, key);
+                if (!JdbcDatasetMediaApprovalChain.available(connection, key, target.manifestSha256(), now)) {
+                    throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                            "Derived Dataset approval requires its original retained media lineage and approvals");
+                }
+            }
             var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
             var definition = CanonicalJsonMapper.readValueUnchecked(
                     logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
@@ -59,7 +70,6 @@ final class JdbcDatasetExternalMediaAnnotationEvents {
             requireApprovalCustody(connection, key, original.definition().source(), original.definition().pinOwner(),
                     declaration, target);
         }
-        var repeat = read(connection, key, command.eventId());
         if (repeat.isPresent()) {
             var recorded = repeat.orElseThrow();
             if (!recorded.command().equals(command) || !recorded.actor().equals(actor)) {
