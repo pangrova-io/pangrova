@@ -42,6 +42,23 @@ class CheckpointTest(unittest.TestCase):
 
             with self.assertRaises(sqlite3.DatabaseError):
                 store.acknowledge(initial, candidate, accidental_commit)
+
+            # Both direct and implicit transaction escapes must be blocked,
+            # while owner rollback and subsequent ordinary SQL still work.
+            def accidental_rollback(con, key):
+                con.execute("INSERT INTO outputs VALUES (?, ?)", (key, 3))
+                con.rollback()
+
+            def accidental_script(con, key):
+                con.execute("INSERT INTO outputs VALUES (?, ?)", (key, 3))
+                con.executescript("INSERT INTO outputs VALUES ('escaped', 9);")
+
+            for forbidden in (accidental_rollback, accidental_script):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    store.acknowledge(initial, candidate, forbidden)
+                self.assertEqual(store.read(initial), initial)
+                with sqlite3.connect(db) as con:
+                    self.assertEqual(con.execute("SELECT count(*) FROM outputs").fetchone()[0], 0)
             self.assertEqual(store.read(initial), initial)
             with sqlite3.connect(db) as con:
                 self.assertEqual(con.execute("SELECT count(*) FROM outputs").fetchone()[0], 0)

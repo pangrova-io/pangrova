@@ -198,7 +198,11 @@ class LocalCheckpointStore:
                 try:
                     write(con, candidate.output_key)
                 finally:
-                    con.set_authorizer(None)
+                    # Python 3.10 accepts None but does not reliably remove its
+                    # authorizer: subsequent trusted UPDATE/rollback can fail.
+                    # This connection is owned and closed by this method;
+                    # restore ordinary SQL only after the callback returns.
+                    con.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
                 if not con.in_transaction:
                     raise DatasetReadError("Application callback must preserve its original transaction")
             if write is None:
