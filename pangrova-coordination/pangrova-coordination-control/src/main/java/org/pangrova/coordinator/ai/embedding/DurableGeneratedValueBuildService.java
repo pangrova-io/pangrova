@@ -335,9 +335,8 @@ public final class DurableGeneratedValueBuildService {
         var identity = new GeneratedValueBuildRequests.Identity(tenantId, sourceId, artifactId, generation,
                 jobId, stagingUri, sourceSnapshot);
         var dependencies = GenerationDependencySet.nativeSourceSnapshot(sourceId, sourceSnapshot, source.proof());
-        var sink = OperatorBinding.newBuilder().setPlanNodeId(plan.planNodeId()).setCapability(plan.capability())
-                .setOutputArtifact(GeneratedValueBuildRequests.output(
-                        plan, identity, artifactProperties(definition, dimension), dependencies)).build();
+        var sink = GeneratedValueBuildRequests.sink(plan, GeneratedValueBuildRequests.output(
+                plan, identity, artifactProperties(definition, dimension), dependencies), DEFAULT_SPILL_BYTES);
         ensureExecutableTogether(model, sink, tenantId);
         Instant now = Instant.now();
         var snapshot = new GeneratedValueSnapshotPin.Reservation(tenantId, artifactId, generation, sourceId,

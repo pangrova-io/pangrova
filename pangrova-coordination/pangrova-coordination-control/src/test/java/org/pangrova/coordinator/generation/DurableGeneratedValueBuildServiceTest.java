@@ -170,6 +170,8 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         assertThat(model.getModel().getModel().getVersion()).isEqualTo("model-v7");
         assertThat(model.hasExecutionPolicy()).isFalse();
         OperatorBinding sink = bindings.getBindings(1);
+        // The original Native sink rejects even a nonempty local object when the frozen grant is zero.
+        assertThat(sink.getResources().getObjectStoreWriteBytes()).isEqualTo(dispatch.maxSpillBytes());
         assertThat(sink.getOutputArtifact().getArtifactType())
                 .isEqualTo(GenerationOutputTypeIds.GENERATED_COLUMN_VALUES);
         assertThat(sink.getOutputArtifact().getPropertiesList())
