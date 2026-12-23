@@ -1391,3 +1391,19 @@ These are small-corpus diagnostics, not representative performance results.
 The report does not assert Worker memory, physical scan bytes, cache hit
 rate or model/retrieval quality. Representative scale, concurrency, cold/warm
 storage and controlled same-resource benchmark qualification remain separate.
+
+
+### Read exact generated or ordinary VECTOR projections in a retained Dataset
+
+For a singleton SNAPSHOT Dataset, use the original projected storage type,
+for example `"embedding": "VECTOR(384)"` or `"embedding": "VECTOR(384,DOUBLE)"`.
+The Coordinator checks the original planner's named result, declared dimension,
+storage precision, and complete Native physical list/nullability contract;
+an arbitrary `ARRAY(FLOAT)` cannot substitute for the vector declaration.
+The original independent stage carries the logical vector descriptor into
+Native Flight, which checks each row's dimension and child nullability and
+exports the declared Arrow list or fixed-size list with `pangrova.vector`
+extension metadata.
+This is a storage/result contract, not evidence that a new model was run.
+Generated embeddings still require their actual independently published
+model artifact, retained source generation and physical row locator.

@@ -683,6 +683,63 @@ class TrainingDatasetDefinitionValidatorTest {
     }
 
     @Test
+    void canonicalVectorSnapshotPreservesItsExactNativeResultContract() {
+        String fixture = DEFINITION.replace("id,label", "payload").replace("MATERIALIZED", "SNAPSHOT")
+                .replace("\"id\":\"BIGINT\",\"label\":\"VARCHAR\"", "\"payload\":\"VECTOR(3)\"");
+        var definition = validator.validatePublic(fixture, false);
+        var vector = org.pangrova.protocol.type.VectorLogicalType.create(3);
+        var schema = vectorSchema(vector.getSubstraitType());
+        assertThat(validator.verifyCompiled(definition, vectorProjection(schema, vector.getCanonicalSql(), vector))
+                .sha256()).isEqualTo(Sha256Digests.sha256Hex(schema.toByteArray()));
+        var nullableElements = org.pangrova.protocol.type.VectorLogicalType.create(3,
+                org.pangrova.protocol.type.VectorLogicalType.FLOAT32, false, true);
+        var alternate = vectorSchema(nullableElements.getSubstraitType());
+        assertThat(validator.verifyCompiled(definition, vectorProjection(alternate,
+                nullableElements.getCanonicalSql(), nullableElements)).sha256())
+                .isEqualTo(Sha256Digests.sha256Hex(alternate.toByteArray()));
+        var wrongDimension = org.pangrova.protocol.type.VectorLogicalType.create(4);
+        var differentPrecision = org.pangrova.protocol.type.VectorLogicalType.create(3,
+                org.pangrova.protocol.type.VectorLogicalType.FLOAT64, true, false);
+        // Physical LIST alone cannot distinguish VECTOR dimensions or prove
+        // the logical type. A planner label without a matching result descriptor is insufficient.
+        for (var invalid : List.of(
+                projection(schema, "VECTOR(3)"),
+                vectorProjection(schema, "ARRAY(FLOAT)", vector),
+                vectorProjection(schema, "VECTOR(3)", wrongDimension),
+                vectorProjection(schema, "VECTOR(3)", differentPrecision),
+                vectorProjection(alternate, "VECTOR(3)", vector))) {
+            assertThatThrownBy(() -> validator.verifyCompiled(definition, invalid))
+                    .hasMessageContaining("not an admitted Native export");
+        }
+        var doubleDef = validator.validatePublic(fixture.replace("VECTOR(3)", "VECTOR(3,DOUBLE)"), false);
+        var doubleSchema = vectorSchema(differentPrecision.getSubstraitType());
+        assertThat(validator.verifyCompiled(doubleDef,
+                vectorProjection(doubleSchema, differentPrecision.getCanonicalSql(), differentPrecision)).sha256())
+                .isEqualTo(Sha256Digests.sha256Hex(doubleSchema.toByteArray()));
+        assertThatThrownBy(() -> validator.verifyCompiled(doubleDef, vectorProjection(schema, "VECTOR(3,DOUBLE)", vector)))
+                .hasMessageContaining("not an admitted Native export");
+        for (String invalid : List.of("VECTOR(0)", "VECTOR(65536)", "VECTOR(3,COSINE)", "VECTOR(3, DOUBLE)")) {
+            assertThatThrownBy(() -> validator.validatePublic(fixture.replace("VECTOR(3)", invalid), false))
+                    .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+        }
+        assertThatThrownBy(() -> validator.validatePublic(fixture.replace("SNAPSHOT", "MATERIALIZED"), true))
+                .hasMessageContaining("singleton SNAPSHOT");
+    }
+
+    private static io.substrait.proto.NamedStruct vectorSchema(io.substrait.proto.Type physicalType) {
+        return io.substrait.proto.NamedStruct.newBuilder().addNames("payload")
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder()
+                        .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED).addTypes(physicalType))
+                .build();
+    }
+
+    private static AuthorizedRelation vectorProjection(io.substrait.proto.NamedStruct schema, String type,
+            org.pangrova.protocol.v2.LogicalType logical) {
+        return projection(schema, type, List.of(org.pangrova.protocol.v2.ResultColumnLogicalType.newBuilder()
+                .setColumnIndex(0).setLogicalType(logical).build()));
+    }
+
+    @Test
     void variableTensorDefinitionBindsOriginalShapeAndUnits() throws Exception {
         String fixture = DEFINITION.replace("id,label", "payload,dims").replace("MATERIALIZED", "SNAPSHOT")
                 .replace("\"id\":\"BIGINT\",\"label\":\"VARCHAR\"", """
@@ -711,6 +768,11 @@ class TrainingDatasetDefinitionValidatorTest {
     }
 
     private static AuthorizedRelation projection(io.substrait.proto.NamedStruct schema, String type) {
+        return projection(schema, type, List.of());
+    }
+
+    private static AuthorizedRelation projection(io.substrait.proto.NamedStruct schema, String type,
+            List<org.pangrova.protocol.v2.ResultColumnLogicalType> logicalTypes) {
         var table = new QualifiedTableName("lake", "raw", "source");
         var read = io.substrait.proto.Rel.newBuilder().setRead(io.substrait.proto.ReadRel.newBuilder()
                 .setBaseSchema(schema).setNamedTable(io.substrait.proto.ReadRel.NamedTable.newBuilder()
@@ -723,7 +785,7 @@ class TrainingDatasetDefinitionValidatorTest {
                 Constraint.EMPTY, columns, Optional.empty());
         var stage = new AuthorizedStageGraph.SerializedStage(0, 1, "OUTPUT",
                 new SerializedPlanFragment(plan.toByteArray(), List.of(), List.of()),
-                List.of(source), columns, List.of(), List.of(), 0, 0);
+                List.of(source), columns, List.of(), logicalTypes, 0, 0);
         var graph = new AuthorizedStageGraph(StageTerminalPurpose.RELATIONAL_EXPORT, List.of(stage), List.of());
         return new AuthorizedRelation(plan.toByteArray(), List.of(source), columns, List.of(type), "fixture", true,
                 Map.of("lake.raw.source", schema.toByteArray()), Map.of(), graph);

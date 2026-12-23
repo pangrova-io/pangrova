@@ -422,7 +422,16 @@ final class TrainingDatasetDefinitionValidator {
                 throw invalid("Training Dataset column declarations must have supported types");
             }
             String declared = field.getValue().textValue();
-            if (TrainingDatasetNestedProjection.declared(declared)) {
+            if (TrainingDatasetVectorProjection.declared(declared)) {
+                if (!allowBlobRow) {
+                    throw invalid("VECTOR requires its original singleton SNAPSHOT Dataset");
+                }
+                try {
+                    TrainingDatasetVectorProjection.verifyDeclaration(declared);
+                } catch (IllegalArgumentException invalidType) {
+                    throw invalid(invalidType.getMessage());
+                }
+            } else if (TrainingDatasetNestedProjection.declared(declared)) {
                 try {
                     TrainingDatasetNestedProjection.verifyDeclaration(declared);
                 } catch (IllegalArgumentException invalidType) {
@@ -512,6 +521,8 @@ final class TrainingDatasetDefinitionValidator {
             if (MANAGED_BLOB_ROW.equals(declaration) && definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT
                     && definition.sources().size() == 1) {
                 requireManagedBlobRow(outputSchema, i);
+            } else if (TrainingDatasetVectorProjection.declared(declaration)) {
+                TrainingDatasetVectorProjection.requireCompiled(declaration, relation, outputSchema, i);
             } else if (TrainingDatasetNestedProjection.declared(declaration)) {
                 if (!TrainingDatasetNestedProjection.matches(declaration, relation.outputTypeNames().get(i),
                         outputSchema, i)) {
