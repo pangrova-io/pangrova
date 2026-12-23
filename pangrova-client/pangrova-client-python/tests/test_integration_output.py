@@ -1,13 +1,8 @@
 import io
-import json
 import sqlite3
-import socket
-from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
 from dataclasses import replace
 from hashlib import sha256
 import unittest
@@ -22,6 +17,7 @@ from pangrova.stage import StageClient, StageSource
 from test_client import CoordinatorFixture, coordinator
 from test_files import FileFixture
 import test_integration_contract
+from stage_output_fixture import lost_post_stage
 
 
 class StageOutputTest(unittest.TestCase):
@@ -95,64 +91,6 @@ class StageOutputTest(unittest.TestCase):
         self.assertEqual(calls.count("POST"), 1)
 
 
-@contextmanager
-def lost_post_stage(intent):
-    """Real HTTP socket: admit one exact request, drop the POST response."""
-    calls = []
-    state = {"submitted": False, "authorized": True, "bad_digest": False}
-    status = dict(importId=intent.request.import_id, state="PUBLISHED", requestedSources=1,
-                  discoveredSources=1, manifestSha256="b"*64, requestSha256=intent.request.request_sha256())
-    artifact = intent.artifacts[0]
-    source = dict(ordinal=0, relativePath=artifact.source.relative_path, phase="PUBLISHED",
-                  sourceSha256="c"*64, sizeBytes=artifact.source.size_bytes,
-                  contentSha256=artifact.content_sha256, mimeType=artifact.mime_type, discoveryFailureCode=None)
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *_):
-            pass
-
-        def do_POST(self):
-            calls.append("POST")
-            assert self.path == "/v1/stage-imports"
-            received = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            assert received == intent.request.to_wire()
-            assert not state["submitted"]
-            state["submitted"] = True
-            self.close_connection = True
-            self.connection.shutdown(socket.SHUT_RDWR)
-
-        def do_GET(self):
-            calls.append("GET")
-            base = "/v1/stage-imports/" + intent.request.import_id
-            if not state["authorized"]:
-                code, payload = 403, {"error_code": "DENIED", "message": "fixture denied"}
-            elif not state["submitted"] or not self.path.startswith(base):
-                code, payload = 404, {"message": "unknown original request"}
-            elif self.path.startswith(base + "/sources?"):
-                observed = dict(source)
-                if state["bad_digest"]:
-                    observed["contentSha256"] = "f"*64
-                code, payload = 200, dict(status=status, offset=0, nextOffset=None, sources=[observed])
-            elif self.path == base:
-                code, payload = 200, status
-            else:
-                raise AssertionError(self.path)
-            data = json.dumps(payload).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = Thread(target=server.serve_forever)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}", calls, state
-    finally:
-        server.shutdown()
-        thread.join()
-        server.server_close()
 
 
 class DurableStageOutputTest(unittest.TestCase):

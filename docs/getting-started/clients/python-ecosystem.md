@@ -174,6 +174,24 @@ required. This reference SQLite schema upgrade retains historical checkpoint
 wire and must not run concurrently with retired application binaries.
 It is not a distributed commit protocol.
 
+For receipt-only framework batches, the optional
+`pangrova_ray.output.submit_preverified_stage_output` and
+`pangrova_daft.output.submit_preverified_stage_output` use
+`StageReceiptRoster.from_intent(intent).arrow_table()` as the expected
+bounded descriptor schema. Each receipt uses an ordinal and four signed
+INT64 digest words. Tasks validate missing, repeated or changed exact
+receipt identities with bounded coverage masks. Tasks carry neither
+FILE write authority nor the driver's Stage client or local application
+checkpoint. After exact framework completion, the caller's existing
+`LocalCheckpointStore.submit_stage_output` handles the original Stage
+submission or GET-only recovery. Confirm the application's cursor
+separately through the original published receipt reconciliation.
+
+These are adapters for already verified ordinary Stage output receipts,
+not framework payload writers. They do not infer FILE write success,
+automatically upload/model-transform payloads, establish independent
+Dataset lineage or implement a distributed exactly-once sink.
+
 Existing Stage import status can be recovered through authorized GET and
 the same saved request identity, never by blindly repeating a write. This
 does not by itself establish exactly-once framework output: immutable input

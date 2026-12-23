@@ -36,6 +36,8 @@ run_pip install --index-url "$pypi" --only-binary=:all: \
 run_pip check
 mkdir "$work/contracts"
 cp -a "$work/$sibling/tests/." "$work/contracts/"
+# Share only the original test fixture, not any SDK implementation source.
+cp "$work/$sdk/tests/stage_output_fixture.py" "$work/contracts/"
 if [[ "$adapter" == ray || "$adapter" == daft ]]; then
     # Preserve original protocol fixture without importing source SDK or
     # discovering unrelated core unittest methods in the sibling lane.
