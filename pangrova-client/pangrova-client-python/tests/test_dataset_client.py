@@ -57,7 +57,7 @@ class FixtureFlight(flight.FlightServerBase):
         if self.variable_tensors is not None:
             data = [self.variable_tensors[index] for index in values]
             batch = pa.table({"tensor": pa.array([row[0] for row in data], type=pa.binary()),
-                              "shape": pa.array([row[1] for row in data], type=pa.list_(pa.int64()))})
+                              "shape": pa.array([row[1] for row in data], type=pa.list_(pa.int32()))})
             return flight.RecordBatchStream(batch)
         if self.tensor_values is not None:
             schema = pa.schema([("id", pa.int64()), ("tensor", pa.binary()), ("empty", pa.binary())])
@@ -1051,11 +1051,14 @@ class DatasetClientTest(unittest.TestCase):
 
         with self.rest.client() as client:
             self._snapshot(client)
-            self.rest.manifest.update(columns=["tensor", "shape"])
+            self.rest.manifest.update(columns=["tensor", "shape"], variableTensorColumns=[{
+                "column": "tensor", "shapeColumn": "shape", "dtype": "int16", "axes": ["height", "width"],
+                "byteOrder": "big", "unit": "mm",
+            }])
             snapshot = get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
         layout = DatasetVariableTensorLayout("tensor", "shape", "int16", ("height", "width"), "big", "mm")
         self.flight_server.variable_tensors = [(struct.pack(">hh", 12, -5), [1, 2]), (None, None), (b"", [0, 3])]
-        with iter_dataset_variable_tensor_batches(self.rest.client, snapshot, (layout,)) as stream:
+        with iter_dataset_variable_tensor_batches(self.rest.client, snapshot) as stream:
             arrays = next(stream)["tensor"]
             self.assertEqual(arrays[0].shape, (1, 2))
             self.assertEqual(arrays[0].tolist(), [[12, -5]])

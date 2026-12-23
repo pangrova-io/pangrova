@@ -514,6 +514,30 @@ class TrainingDatasetDefinitionValidatorTest {
                 .isNotEqualTo(definition.sha256());
     }
 
+    @Test
+    void variableTensorDefinitionBindsOriginalShapeAndUnits() throws Exception {
+        String fixture = DEFINITION.replace("id,label", "payload,dims").replace("MATERIALIZED", "SNAPSHOT")
+                .replace("\"id\":\"BIGINT\",\"label\":\"VARCHAR\"", """
+                        "payload":"VARBINARY","dims":"ARRAY(INTEGER)" """)
+                .replace("\"lineage\":", """
+                        "variable_tensor_columns":{"payload":{"dtype":"int16","shape_column":"dims",
+                        "axes":["height","width"],"byte_order":"big","unit":"mm"}},"lineage":
+                        """);
+        var definition = validator.validate(fixture);
+        var root = org.pangrova.common.json.CanonicalJsonMapper.readTree(definition.canonicalJson());
+        assertThat(TrainingDatasetVariableTensorLayout.read(root)).containsExactly(
+                new TrainingDatasetVariableTensorLayout("payload", "dims", "int16",
+                        List.of("height", "width"), "big", "mm"));
+        assertThat(validator.validate(fixture.replace("\"mm\"", "\"cm\"")).sha256())
+                .isNotEqualTo(definition.sha256());
+        for (String invalid : List.of(fixture.replace("ARRAY(INTEGER)", "ARRAY(BIGINT)"),
+                fixture.replace("\"shape_column\":\"dims\"", "\"shape_column\":\"payload\""),
+                fixture.replace("\"height\",\"width\"", "\"height\",\"height\""),
+                fixture.replace("SNAPSHOT", "MATERIALIZED"))) {
+            assertThatThrownBy(() -> validator.validate(invalid)).isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+        }
+    }
+
     private static AuthorizedRelation blobProjection(io.substrait.proto.NamedStruct schema) {
         return projection(schema, "ROW");
     }

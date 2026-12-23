@@ -648,7 +648,7 @@ class TrainingDatasetsResourceTest {
         var metadata = new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
                 "PUBLISHED", null, "a".repeat(64), "b".repeat(64), List.of("depth"), null,
                 null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", List.of(source), null, null,
-                List.of(tensor));
+                List.of(tensor), List.of());
         var mapper = JsonMapperFactory.create();
         var tree = mapper.readTree(mapper.writeValueAsBytes(metadata));
         assertThat(tree.path("tensorColumns")).isEqualTo(mapper.readTree("""
@@ -659,7 +659,7 @@ class TrainingDatasetsResourceTest {
         assertThatThrownBy(() -> new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
                 "PUBLISHED", null, "a".repeat(64), "b".repeat(64), List.of("another"), null,
                 null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", List.of(source), null, null,
-                List.of(tensor))).hasMessageContaining("exact snapshot projection");
+                List.of(tensor), List.of())).hasMessageContaining("exact snapshot projection");
     }
 
     static TrainingDatasetsResource.VersionMetadata lineageMetadata() {

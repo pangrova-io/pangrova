@@ -13,7 +13,7 @@ public record TrainingDatasetTensorLayout(String column, String dtype, List<Inte
         String byteOrder, String unit, int byteLength) {
     static final String FIELD = "tensor_columns";
     private static final int MAX_RANK = 8;
-    private static final int MAX_COLUMNS = 32;
+    static final int MAX_COLUMNS = 32;
     private static final int MAX_DIMENSION = 16 * 1024 * 1024;
     private static final int MAX_BYTES = 16 * 1024 * 1024;
     private static final Set<String> FIELDS = Set.of("dtype", "shape", "axes", "byte_order", "unit");
@@ -46,7 +46,7 @@ public record TrainingDatasetTensorLayout(String column, String dtype, List<Inte
         return List.copyOf(result);
     }
 
-    private static TrainingDatasetTensorLayout readColumn(String column, JsonNode descriptor) {
+    static TrainingDatasetTensorLayout readColumn(String column, JsonNode descriptor) {
         var keys = new HashSet<String>();
         descriptor.fieldNames().forEachRemaining(keys::add);
         if (!descriptor.isObject() || !keys.equals(FIELDS)) {

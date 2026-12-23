@@ -116,3 +116,30 @@ def parse_tensor_layouts(wire: object, columns: tuple[str, ...]) -> tuple[Datase
         seen.add(layout.column)
         result.append(layout)
     return tuple(result)
+
+
+
+def parse_variable_tensor_layouts(
+    wire: object, columns: tuple[str, ...],
+) -> tuple[DatasetVariableTensorLayout, ...]:
+    if wire is None:
+        return ()
+    if not isinstance(wire, list) or not 1 <= len(wire) <= 32:
+        raise ProtocolError("Invalid variable tensor Dataset metadata")
+    result = []
+    seen = set()
+    for descriptor in wire:
+        try:
+            if (type(descriptor) is not dict or type(descriptor.get("axes")) is not list
+                    or set(descriptor) != {"column", "shapeColumn", "dtype", "axes", "byteOrder", "unit"}):
+                raise ValueError("Unexpected variable tensor layout fields")
+            layout = DatasetVariableTensorLayout(descriptor["column"], descriptor["shapeColumn"],
+                                                descriptor["dtype"], tuple(descriptor["axes"]),
+                                                descriptor["byteOrder"], descriptor["unit"])
+            if layout.column not in columns or layout.shape_column not in columns or layout.column in seen:
+                raise ValueError("Variable tensor columns must be unique members of the snapshot projection")
+        except (TypeError, ValueError) as exc:
+            raise ProtocolError("Invalid variable tensor Dataset metadata") from exc
+        seen.add(layout.column)
+        result.append(layout)
+    return tuple(result)

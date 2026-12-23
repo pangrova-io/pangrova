@@ -36,6 +36,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
 import org.pangrova.coordinator.feature.TrainingDatasetTensorLayout;
+import org.pangrova.coordinator.feature.TrainingDatasetVariableTensorLayout;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
@@ -111,7 +112,9 @@ public final class TrainingDatasetsResource {
             List<TrainingDatasetStatementService.SourceVersion> sourceVersions,
             @JsonInclude(JsonInclude.Include.NON_NULL) TrainingDatasetLifecycleStore.PublishedArrowSchema arrowSchema,
             @JsonInclude(JsonInclude.Include.NON_NULL) DatasetPhysicalRead physicalRead,
-            @JsonInclude(JsonInclude.Include.NON_EMPTY) List<TrainingDatasetTensorLayout> tensorColumns) {
+            @JsonInclude(JsonInclude.Include.NON_EMPTY) List<TrainingDatasetTensorLayout> tensorColumns,
+            @JsonInclude(JsonInclude.Include.NON_EMPTY)
+            List<TrainingDatasetVariableTensorLayout> variableTensorColumns) {
         public VersionMetadata(String catalog, String schema, String name, long version, String state,
                 String generation, String manifestSha256, String schemaSha256, List<String> columns,
                 Map<String, Long> splitRowCounts, String orderVersion, Integer epoch, long retentionUntilEpochMs,
@@ -120,13 +123,21 @@ public final class TrainingDatasetsResource {
                 TrainingDatasetLifecycleStore.PublishedArrowSchema arrowSchema) {
             this(catalog, schema, name, version, state, generation, manifestSha256, schemaSha256, columns,
                     splitRowCounts, orderVersion, epoch, retentionUntilEpochMs, jobId, readStrategy, readCapability,
-                    sourceVersions, arrowSchema, null, List.of());
+                    sourceVersions, arrowSchema, null, List.of(), List.of());
         }
         public VersionMetadata {
             columns = List.copyOf(columns);
             tensorColumns = List.copyOf(tensorColumns);
-            if (!tensorColumns.isEmpty()) {
-                var tensorNames = tensorColumns.stream().map(TrainingDatasetTensorLayout::column).toList();
+            variableTensorColumns = List.copyOf(variableTensorColumns);
+            if (!tensorColumns.isEmpty() || !variableTensorColumns.isEmpty()) {
+                var tensorNames = java.util.stream.Stream.concat(
+                        tensorColumns.stream().map(TrainingDatasetTensorLayout::column),
+                        variableTensorColumns.stream().map(TrainingDatasetVariableTensorLayout::column)).toList();
+                for (var layout : variableTensorColumns) {
+                    if (!columns.contains(layout.shapeColumn())) {
+                        throw new IllegalArgumentException("Missing published variable tensor shape projection");
+                    }
+                }
                 if (!"PUBLISHED".equals(state) || !"SNAPSHOT".equals(readStrategy)
                         || new java.util.HashSet<>(tensorNames).size() != tensorNames.size()
                         || !columns.containsAll(tensorNames)) {
@@ -1125,7 +1136,7 @@ public final class TrainingDatasetsResource {
                 def.retentionUntil().toEpochMilli(), job == null ? null : job.jobId(),
                 def.strategy().name(), reference ? "SNAPSHOT_SQL" : "MATERIALIZED_RANGE",
                 description.sourceVersions(), description.arrowSchema().orElse(null), physicalRead,
-                description.tensorColumns());
+                description.tensorColumns(), description.variableTensorColumns());
     }
 
     private static Response.ResponseBuilder noStore(Response.ResponseBuilder builder) {

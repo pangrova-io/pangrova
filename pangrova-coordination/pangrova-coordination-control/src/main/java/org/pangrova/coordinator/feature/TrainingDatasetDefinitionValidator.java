@@ -213,6 +213,7 @@ final class TrainingDatasetDefinitionValidator {
                 throw invalid("Media quality and derivation require an original retained external-media declaration");
             }
             boolean tensors = fields.remove(TrainingDatasetTensorLayout.FIELD);
+            boolean variableTensors = fields.remove(TrainingDatasetVariableTensorLayout.FIELD);
             boolean sourceConsistency = fields.remove(DatasetSourceConsistencyEvidence.FIELD);
             if (!DATASET_FIELDS.equals(fields)) {
                 throw invalid("Dataset definition must contain only and all supported fields");
@@ -256,12 +257,13 @@ final class TrainingDatasetDefinitionValidator {
             String query = text(root, "source_query");
             requireSchema(root.path("schema"), strategy == TrainingDatasetReadStrategy.SNAPSHOT
                     && selected.size() == 1);
-            if (tensors) {
+            if (tensors || variableTensors) {
                 if (strategy != TrainingDatasetReadStrategy.SNAPSHOT) {
-                    throw invalid("Fixed Tensor columns require the original SNAPSHOT Dataset contract");
+                    throw invalid("Tensor columns require the original SNAPSHOT Dataset contract");
                 }
                 try {
                     TrainingDatasetTensorLayout.read(root);
+                    TrainingDatasetVariableTensorLayout.read(root);
                 } catch (IllegalArgumentException malformedTensor) {
                     throw invalid(malformedTensor.getMessage());
                 }
@@ -451,6 +453,15 @@ final class TrainingDatasetDefinitionValidator {
             int ordinal = relation.outputNames().indexOf(tensor.column());
             if (ordinal < 0 || !outputSchema.getStruct().getTypes(ordinal).hasBinary()) {
                 throw invalid("Tensor Dataset projection must compile to the Native binary type");
+            }
+        }
+        for (var tensor : TrainingDatasetVariableTensorLayout.read(STRICT.readTree(definition.canonicalJson()))) {
+            int binary = relation.outputNames().indexOf(tensor.column());
+            int shape = relation.outputNames().indexOf(tensor.shapeColumn());
+            if (binary < 0 || shape < 0 || !outputSchema.getStruct().getTypes(binary).hasBinary()
+                    || !outputSchema.getStruct().getTypes(shape).hasList()
+                    || !outputSchema.getStruct().getTypes(shape).getList().getType().hasI32()) {
+                throw invalid("Variable tensor Dataset requires Native binary and integer-list projections");
             }
         }
         if (declared.size() != relation.outputNames().size()) {

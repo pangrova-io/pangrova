@@ -474,13 +474,18 @@ Project the raw binary field and its per-row integer-list shape together into
 the published snapshot. For example, `pixels` and `shape` can represent an image
 of varying height and width without converting it to a padded training array:
 
+In the original SNAPSHOT definition declare pixels as VARBINARY and shape
+as ARRAY(INTEGER); include this immutable layout:
+
+```json
+{"variable_tensor_columns":{"pixels":{"shape_column":"shape","dtype":"uint8",
+  "axes":["height","width","channel"],"byte_order":"little","unit":"1"}}}
+```
+
 ```python
 from pangrova.dataset_client import iter_dataset_variable_tensor_batches
-from pangrova.dataset_tensor import DatasetVariableTensorLayout
 
-layout = DatasetVariableTensorLayout("pixels", "shape", "uint8",
-                                     ("height", "width", "channel"), "little", "1")
-with iter_dataset_variable_tensor_batches(client_factory, snapshot, (layout,)) as batches:
+with iter_dataset_variable_tensor_batches(client_factory, snapshot) as batches:
     for batch in batches:
         consume(batch["pixels"])
 ```
@@ -490,9 +495,9 @@ values, byte order and exact payload length for each row. Both fields must be
 null for a missing tensor; a shape with a zero dimension is an empty tensor,
 not a null. NumPy views are read-only and borrow Arrow buffers; consume or
 copy when advancing and let the application own any padding or collation.
-This explicitly declared client interpretation uses the existing authenticated
-Snapshot/Flight route, not a new server tensor type, a stable row cursor, or
-server-issued variable tensor layout metadata.
+The published definition supplies the immutable layout over the existing
+authenticated Snapshot/Flight route. It is not a new server tensor type or a
+stable row cursor.
 
 ## Preflight a frozen selection before submitting a release
 

@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 from .client import Client, QueryBatchStream, _positive
 from ._arrow_ipc import require_ipc_output, CompleteIpcOutput, write_ipc_batches
-from .dataset_tensor import DatasetVariableTensorLayout, parse_tensor_layouts
+from .dataset_tensor import DatasetVariableTensorLayout, parse_tensor_layouts, parse_variable_tensor_layouts
 from .errors import ProtocolError
 from .models import ResultEndpoint, integer, object_value, text
 from .dataset import (
@@ -152,12 +152,18 @@ def _version_status(catalog: str, schema: str, name: str, version: int, response
         except (TypeError, ValueError) as exc:
             raise ProtocolError("Invalid qualified physical Dataset metadata") from exc
     tensors = parse_tensor_layouts(response.get("tensorColumns"), columns)
-    if tensors and (state != "PUBLISHED" or strategy != "SNAPSHOT"):
-        raise ProtocolError("Fixed tensor metadata requires the published snapshot")
+    variable_tensors = parse_variable_tensor_layouts(response.get("variableTensorColumns"), columns)
+    if len({layout.column for layout in (*tensors, *variable_tensors)}) != len(tensors) + len(variable_tensors):
+        raise ProtocolError("Fixed and variable tensor metadata cannot overlap")
+    if len(tensors) + len(variable_tensors) > 32:
+        raise ProtocolError("Too many immutable tensor layouts")
+    if (tensors or variable_tensors) and (state != "PUBLISHED" or strategy != "SNAPSHOT"):
+        raise ProtocolError("Tensor metadata requires the published snapshot")
     return DatasetVersionStatus(catalog, schema, name, version, state, strategy, capability, manifest,
                                 schema_digest, columns, retention, sources,
                                 row_count=rows, order_version=order, generation=generation, job_id=job,
-                                physical_read=descriptor, tensor_columns=tensors)
+                                physical_read=descriptor, tensor_columns=tensors,
+                                variable_tensor_columns=variable_tensors)
 
 
 def _published(client: Client, catalog: str, schema: str, name: str, version: int) -> DatasetVersionStatus:
@@ -174,7 +180,7 @@ def _snapshot_manifest(status: DatasetVersionStatus) -> SnapshotDatasetManifest:
         raise ProtocolError("Published snapshot lacks its immutable manifest")
     manifest = SnapshotDatasetManifest(status.catalog, status.schema, status.name, status.version,
         status.manifest_sha256, status.schema_sha256, status.columns, status.retention_until_epoch_ms,
-        status.source_versions, status.physical_read, status.tensor_columns)
+        status.source_versions, status.physical_read, status.tensor_columns, status.variable_tensor_columns)
     _check_expiry(manifest.retention_until)
     return manifest
 
@@ -731,22 +737,16 @@ def iter_dataset_tensor_batches(client_factory: Callable[[], Client], manifest: 
 @contextmanager
 def iter_dataset_variable_tensor_batches(
     client_factory: Callable[[], Client], manifest: SnapshotDatasetManifest,
-    layouts: tuple[DatasetVariableTensorLayout, ...], *, timeout: float | None = None,
+    layouts: tuple[DatasetVariableTensorLayout, ...] | None = None, *, timeout: float | None = None,
 ) -> Iterator[Iterator[dict[str, tuple[ndarray | None, ...]]]]:
-    """Read application-declared variable tensors via the original authenticated snapshot transport.
+    """Borrow binary and per-row shape columns under the exact published, immutable snapshot layout."""
+    from pyarrow.types import is_binary, is_fixed_size_list, is_int32, is_large_binary, is_large_list, is_list
 
-    Each tensor borrows an Arrow binary value paired with an integer-list shape from the same
-    immutable projection. This declares client-side interpretation, not server tensor metadata.
-    """
-    from pyarrow.types import is_binary, is_fixed_size_list, is_integer, is_large_binary, is_large_list, is_list
-
-    if (not isinstance(manifest, SnapshotDatasetManifest) or type(layouts) is not tuple
-            or not 1 <= len(layouts) <= 32
-            or any(not isinstance(layout, DatasetVariableTensorLayout)
-                   or layout.column not in manifest.columns or layout.shape_column not in manifest.columns
-                   or any(fixed.column == layout.column for fixed in manifest.tensor_columns) for layout in layouts)
-            or len({layout.column for layout in layouts}) != len(layouts)):
-        raise ValueError("Variable tensors require unique binary and shape fields on the exact snapshot")
+    if not isinstance(manifest, SnapshotDatasetManifest) or not manifest.variable_tensor_columns:
+        raise ValueError("Variable tensors require original published snapshot metadata")
+    if layouts is not None and layouts != manifest.variable_tensor_columns:
+        raise ValueError("Caller variable tensor layouts differ from the original published metadata")
+    layouts = manifest.variable_tensor_columns
     deadline = _dataset_deadline(timeout)
     with client_factory() as client:
         identity = (manifest.catalog, manifest.schema, manifest.name, manifest.version)
@@ -762,7 +762,7 @@ def iter_dataset_variable_tensor_batches(
                 shape_type = stream.schema.field(shape_pos).type
                 if (not (is_binary(value_type) or is_large_binary(value_type))
                         or not (is_list(shape_type) or is_large_list(shape_type) or is_fixed_size_list(shape_type))
-                        or not is_integer(shape_type.value_type)
+                        or not is_int32(shape_type.value_type)
                         or (is_fixed_size_list(shape_type) and shape_type.list_size != len(layout.axes))):
                     raise ProtocolError("Variable tensor requires Arrow binary and matching integer-list shape")
                 pairs.append((layout, value_pos, shape_pos))
