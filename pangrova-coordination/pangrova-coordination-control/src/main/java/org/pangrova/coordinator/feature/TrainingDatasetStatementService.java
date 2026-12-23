@@ -792,10 +792,15 @@ public final class TrainingDatasetStatementService {
 
     private void requireDerivedPublicationAvailable(Key key, String manifest,
             TrainingDatasetDefinitionValidator.Definition definition) {
-        if (TrainingDatasetDefinitionValidator.externalMediaDerivation(definition).isPresent()
-                && !lifecycle.externalMediaApprovalChainAvailable(key, manifest, clock.instant())) {
+        if (!derivedMediaAvailable(key, manifest, definition)) {
             throw invalid("Derived Dataset publication requires its original retained media lineage and approvals");
         }
+    }
+
+    private boolean derivedMediaAvailable(Key key, String manifest,
+            TrainingDatasetDefinitionValidator.Definition definition) {
+        return TrainingDatasetDefinitionValidator.externalMediaDerivation(definition).isEmpty()
+                || lifecycle.externalMediaApprovalChainAvailable(key, manifest, clock.instant());
     }
 
     /** Authenticates only the original Dataset source owner and independently scoped logical media declaration. */
@@ -817,8 +822,9 @@ public final class TrainingDatasetStatementService {
         }
         var hold = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
         read.validateOwner().accept(hold);
-        if (deliveringData) {
-            requireDerivedPublicationAvailable(key, manifestSha256, definition);
+        if (deliveringData && !derivedMediaAvailable(key, manifestSha256, definition)) {
+            throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                    "Derived Dataset access requires its original retained media lineage and approvals");
         }
         return new ExternalMediaAuthority(read.logical().definitionSha256(), through, declaration);
     }

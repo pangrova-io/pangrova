@@ -324,7 +324,8 @@ class PaimonMixedDatasetServiceIntegrationTest {
             try {
                 if (retainedStage.isPresent()) {
                     verifyStageDerivedPublication(db, store, generation, registry, access, dispatch, caller,
-                            retention, snapshots.get("ice.db.labels"), retainedStage.orElseThrow());
+                            retention, snapshots.get("ice.db.labels"),
+                            new StageHttpAdmission(retainedStage.orElseThrow(), tracker));
                     return;
                 }
                 var name = Identifier.of("ice", "ml", "mixed_service");
@@ -657,10 +658,13 @@ class PaimonMixedDatasetServiceIntegrationTest {
         }
     }
 
+    private record StageHttpAdmission(S3SdkWireFixture.Session storage, CoordinatorTaskTracker tracker) {}
+
     private static void verifyStageDerivedPublication(DataSource db, JdbcTrainingDatasetLifecycleStore store,
             PostgresGenerationStores generation, CatalogRegistry registry, DynamicRbacAccessControl access,
             QueryDispatcher dispatch, QuerySession caller, Instant horizon, String snapshot,
-            S3SdkWireFixture.Session storage) throws Exception {
+            StageHttpAdmission http) throws Exception {
+        var storage = http.storage();
         DatasetStageDerivationFixture.exercise(db, storage, access, TENANT, horizon.plusSeconds(30),
                 (proofs, original, outputs, grants) -> {
                     var config = new TrainingDatasetStatementService.ExportStorage("file:/unused-export",
@@ -783,6 +787,12 @@ class PaimonMixedDatasetServiceIntegrationTest {
                             resultKey, target, targetRoot);
                     DatasetStageReviewedRevisionAssertions.verify(
                             service, store, caller, storage, outputs, targetName, inputFeedback, withdrawn);
+                    var correctionKey = TrainingDatasetStatementService.key(targetName, 4, caller);
+                    var correction = store.find(correctionKey).orElseThrow();
+                    DatasetStagePublicHttpAssertions.verify(db, service, dispatch, http.tracker(), storage,
+                            new DatasetStagePublicHttpAssertions.PublishedMedia(correction,
+                                    store.externalMedia(correctionKey).orElseThrow()),
+                            new DatasetStagePublicHttpAssertions.PublishedMedia(result, targetRoot));
                 });
     }
 

@@ -1,0 +1,183 @@
+package org.pangrova.testing.integration.catalog;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import org.eclipse.jetty.servlet.ServletContextHandler;
+import org.eclipse.jetty.servlet.ServletHolder;
+import org.glassfish.jersey.jackson.JacksonFeature;
+import org.glassfish.jersey.server.ResourceConfig;
+import org.glassfish.jersey.servlet.ServletContainer;
+import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.coordinator.feature.TrainingDatasetReadService;
+import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
+import org.pangrova.coordinator.query.QueryManagerCollaborators;
+import org.pangrova.coordinator.query.execution.QueryDispatcher;
+import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
+import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
+import org.pangrova.persistence.query.api.state.StateJournalConfig;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
+import org.pangrova.query.runtime.QueryManager;
+import org.pangrova.query.runtime.QueryManagerContext;
+import org.pangrova.security.api.authentication.AuthenticationRequest;
+import org.pangrova.security.api.authentication.AuthenticationResult;
+import org.pangrova.security.api.authentication.Authenticator;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.api.tenant.ResourceQuota;
+import org.pangrova.security.api.tenant.Tenant;
+import org.pangrova.security.authentication.AuthenticationManager;
+import org.pangrova.security.tenant.QuotaChecker;
+import org.pangrova.security.tenant.TenantResolver;
+import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
+import org.pangrova.server.coordinator.http.endpoint.CoordinatorExceptionMapper;
+import org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource;
+import org.pangrova.testing.testkit.constants.TestObservability;
+import org.pangrova.transport.http.EmbeddedHttpServerFactory;
+
+import javax.sql.DataSource;
+import java.net.ProxySelector;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Runs public media admission against exact PostgreSQL query ownership and the existing Stage Worker. */
+final class DatasetStagePublicHttpAssertions {
+    private static final String TOKEN = "stage-qualification-fixture-token";
+    private static final String SECRET = "stage-qualification-http";
+    private static final Duration TIMEOUT = Duration.ofSeconds(15);
+    private static final HttpClient CLIENT = HttpClient.newBuilder().proxy(ProxySelector.of(null))
+            .connectTimeout(TIMEOUT).build();
+
+    record PublishedMedia(Version version, DatasetExternalMediaManifest root) {
+        String manifest() { return version.readManifestSha256().orElseThrow(); }
+        String path() {
+            var key = version.definition().key();
+            return "/v1/training-datasets/" + key.id().catalogName() + "/" + key.id().schemaName() + "/"
+                    + key.id().datasetName() + "/versions/" + key.version() + "/external-media";
+        }
+    }
+
+    private DatasetStagePublicHttpAssertions() {}
+
+    static void verify(DataSource db, TrainingDatasetStatementService statements, QueryDispatcher dispatch,
+            CoordinatorTaskTracker tracker, S3SdkWireFixture.Session storage, PublishedMedia corrected,
+            PublishedMedia withdrawn) throws Exception {
+        var defaults = StateJournalConfig.NONE;
+        var config = new StateJournalConfig("JDBC", null, defaults.flushIntervalMs(), defaults.batchSize(),
+                defaults.retentionHours(), defaults.maxResidentEvents());
+        String coordinatorId = "dataset-stage-http-coordinator";
+        try (var ownership = new HighAvailabilityCoordinationService(
+                    new JdbcDistributedLease(db), new JdbcExecutionAnchorStore(db));
+                var durable = new JdbcQueryStateJournal(db, config);
+                var authenticator = new AuthenticationManager(List.of(new StageTestIdentity()))) {
+            ownership.start(coordinatorId);
+            assertThat(ownership.isLeader(coordinatorId)).isTrue();
+            dispatch.setOwnershipTracking(ownership, coordinatorId);
+            var traces = new OtelExecutionTraceContextFactory();
+            var tenants = new JdbcTenantStore(db);
+            var tenant = tenants.getTenant(corrected.version().definition().key().id().tenantId()).orElseThrow();
+            var quota = new ResourceQuota(64L << 20, 4, 4, 10_000, 16L << 20, 100, 100L << 20, 100L << 20);
+            tenants.updateTenant(new Tenant(tenant.tenantId(), tenant.name(), tenant.status(), quota,
+                    tenant.allowedCatalogs(), tenant.allowedSchemas(), tenant.resourcePool(), tenant.properties(),
+                    tenant.createdAt(), tenant.createdBy()));
+            var resolver = new TenantResolver(tenants);
+            var audit = QueryManagerCollaborators.audit(null, null, null, dispatch, null);
+            var queries = new QueryManager(new QueryManagerContext(dispatch, TestObservability.TRACING, null,
+                    QueryManagerCollaborators.tenant(resolver, new QuotaChecker()),
+                    QueryManagerCollaborators.admission(null, null), audit,
+                    QueryManagerCollaborators.journal(durable, audit), null, traces));
+            queries.setLocalCoordinatorId(coordinatorId);
+            var clock = Clock.systemUTC();
+            var reads = new TrainingDatasetReadService(statements, queries, dispatch, tracker,
+                    events -> events.forEach(queries.getStateJournal()::appendTaskEvent), TIMEOUT, clock);
+            var resource = new TrainingDatasetsResource(reads, resolver, traces, clock, false,
+                    (caller, stream, interval) -> List.of(), (caller, stream) -> Optional.empty());
+            var resources = new ResourceConfig().register(resource).register(JacksonFeature.class)
+                    .register(new AuthenticationFilter(authenticator, SECRET)).register(CoordinatorExceptionMapper.class);
+            var context = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
+            context.setContextPath("/");
+            context.addServlet(new ServletHolder(new ServletContainer(resources)), "/*");
+            var server = EmbeddedHttpServerFactory.create(0, context);
+            server.start();
+            try {
+                var base = URI.create("http://127.0.0.1:" + EmbeddedHttpServerFactory.getPort(server));
+                verifyRequests(base, storage, corrected, withdrawn);
+            } finally {
+                server.stop();
+            }
+        }
+    }
+
+    private static void verifyRequests(URI base, S3SdkWireFixture.Session storage,
+            PublishedMedia corrected, PublishedMedia withdrawn) throws Exception {
+        String discover = corrected.path() + "?manifestSha256=" + corrected.manifest();
+        int beforeRejected = storage.wire().requests().size();
+        assertThat(get(base, discover, false).statusCode()).isEqualTo(401);
+        var rejected = postWindow(base, withdrawn);
+        assertThat(rejected.statusCode()).as(rejected.body()).isEqualTo(403);
+        assertThat(get(base, withdrawn.path() + "?manifestSha256=" + withdrawn.manifest(), true).statusCode())
+                .isEqualTo(403);
+        assertThat(rejected.body()).contains("original retained media lineage and approvals")
+                .doesNotContain("providerVersion", "versionId", "objectKey", "scopeSha256");
+        assertThat(storage.wire().requests()).hasSize(beforeRejected);
+        var metadata = get(base, discover, true);
+        assertThat(metadata.statusCode()).as(metadata.body()).isEqualTo(200);
+        assertThat(metadata.headers().firstValue("Cache-Control").orElseThrow()).contains("no-store");
+        assertThat(metadata.body()).doesNotContain("providerVersion", "versionId", "objectKey", "scopeSha256");
+        var root = JsonMapperFactory.create().readTree(metadata.body());
+        assertThat(root.required("mediaRootSha256").asText()).isEqualTo(corrected.root().sha256());
+        assertThat(root.required("members").get(0).required("memberId").asText()).isEqualTo("corrected");
+        var response = postWindow(base, corrected);
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+        var body = JsonMapperFactory.create().readTree(response.body());
+        assertThat(body.required("manifestSha256").asText()).isEqualTo(corrected.manifest());
+        assertThat(body.required("mediaRootSha256").asText()).isEqualTo(corrected.root().sha256());
+        assertThat(new String(Base64.getDecoder().decode(body.required("data").asText()), StandardCharsets.UTF_8))
+                .isEqualTo("corrected-labels");
+    }
+
+    private static HttpResponse<String> get(URI base, String target, boolean authenticated) throws Exception {
+        var request = HttpRequest.newBuilder(base.resolve(target)).timeout(TIMEOUT).GET();
+        if (authenticated) request.header("Authorization", "Bearer " + TOKEN);
+        return CLIENT.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static HttpResponse<String> postWindow(URI base, PublishedMedia media) throws Exception {
+        var member = media.root().members().get(0);
+        JsonNode body = JsonMapperFactory.create().createObjectNode().put("manifestSha256", media.manifest())
+                .put("mediaRootSha256", media.root().sha256()).put("memberId", member.memberId())
+                .put("offset", member.offset()).put("length", Math.toIntExact(member.length()));
+        var request = HttpRequest.newBuilder(base.resolve(media.path() + "/window")).timeout(TIMEOUT)
+                .header("Authorization", "Bearer " + TOKEN).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body.toString())).build();
+        return CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static final class StageTestIdentity implements Authenticator {
+        @Override public String getName() { return "dataset-stage-test-identity"; }
+        @Override public void init(Map<String, String> config) {}
+        @Override public boolean supports(AuthenticationRequest request) { return true; }
+        @Override public boolean isHealthy() { return true; }
+        @Override public void close() {}
+        @Override public AuthenticationResult authenticate(AuthenticationRequest request) {
+            if (!TOKEN.equals(request.token())) return AuthenticationResult.failure("Unknown test credential");
+            return AuthenticationResult.success(new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH));
+        }
+    }
+}
