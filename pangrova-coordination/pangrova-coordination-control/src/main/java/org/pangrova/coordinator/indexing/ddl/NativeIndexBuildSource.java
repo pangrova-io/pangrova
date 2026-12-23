@@ -117,7 +117,12 @@ final class NativeIndexBuildSource {
                     .equals(descriptor.sourceSchemaFingerprint())) {
                 throw validation("Native index selected schema differs from its persisted declaration");
             }
-            return IndexSchemaFingerprint.resolveExactColumn(columnName, fields);
+            var column = IndexSchemaFingerprint.resolveExactColumn(columnName, fields);
+            if (!org.pangrova.coordinator.indexing.PhysicalIndexColumnAuthority.supports(
+                    selected, java.util.List.of(column.name()))) {
+                throw validation("Native index requires physical stored input, not an unbound generated overlay");
+            }
+            return column;
         } catch (IllegalArgumentException failure) {
             throw validation("Index column binding is unavailable: " + columnName, failure);
         }

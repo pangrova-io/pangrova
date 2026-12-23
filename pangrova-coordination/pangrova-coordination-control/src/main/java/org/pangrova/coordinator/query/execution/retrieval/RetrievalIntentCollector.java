@@ -65,7 +65,8 @@ public final class RetrievalIntentCollector {
                             BuiltInCapabilityIdentifiers.FILTERED_DISKANN_RETRIEVAL_ID)) {
                 return;
             }
-            var identity = selectedSourceProof(selectedSources, node.tableName(), node.indexSnapshot());
+            var identity = selectedSourceProof(
+                    selectedSources, node.tableName(), node.indexSnapshot(), node.vectorColumn());
             if (identity.isEmpty()) return; // The original exact SQL plan remains admissible.
             int candidateLimit = vectorCandidateLimit(vectorSearch, rerankerPlan, node);
             String sourceKey = "VECTOR:" + node.vectorColumn();
@@ -91,7 +92,7 @@ public final class RetrievalIntentCollector {
                         && node.serializedPreFilters().isEmpty())
                 .forEach(node -> {
                     NativeSourceIdentity identity = selectedSourceProof(
-                            selectedSources, node.tableName(), node.indexSnapshot())
+                            selectedSources, node.tableName(), node.indexSnapshot(), node.column())
                             .orElseThrow(() -> new PangrovaException(PangrovaErrorCode.RUNTIME_TASK_FAILED,
                                     "BM25_SCORE requires an exact selected source at the query snapshot: "
                                             + node.indexId()));
@@ -110,7 +111,7 @@ public final class RetrievalIntentCollector {
     }
 
     private static Optional<NativeSourceIdentity> selectedSourceProof(List<SplitSourceDescriptor> sources,
-            String table, String snapshot) {
+            String table, String snapshot, String column) {
         // Compare the already-resolved physical authority; never interpret a metadata
         // relation display name as a physical source or look up a newer catalog.
         var matching = sources.stream()
@@ -127,7 +128,9 @@ public final class RetrievalIntentCollector {
                         && selected.declaration().metadata().table().equals(new SchemaTableName(
                                 base.schema(), base.table()))
                         && selected.schemaIdentity().isPresent()
-                        && selected.handle().incrementalRange().isEmpty())
+                        && selected.handle().incrementalRange().isEmpty()
+                        && org.pangrova.coordinator.indexing.PhysicalIndexColumnAuthority.supports(
+                                selected, List.of(column)))
                 .flatMap(selected -> selected.physicalOwner().map(owner ->
                         new NativeSourceIdentity(selected.sourceIdentity(), owner.identity())));
     }
