@@ -13,6 +13,8 @@ readme = "README.md"
 [project.optional-dependencies]
 arrow = ["pyarrow>=20,<21"]
 tensor = ["pyarrow>=20,<21", "numpy>=1.26"]
+# Optional training runtime. Install the intended official CPU/CUDA wheel separately.
+torch = ["pyarrow>=20,<21", "numpy>=1.26", "torch==2.5.1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
