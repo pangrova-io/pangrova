@@ -20,6 +20,9 @@ public final class DatasetPagedMediaQualityDeclaration {
     private static final Set<String> SPLITS = Set.of("TRAIN", "VALIDATION", "TEST");
     private static final Set<String> USES = Set.of("TRAINING", "EVALUATION");
 
+    private static final byte SLICE_CHAIN_SEED = 12;
+    private static final byte SLICE_CHAIN_DOMAIN = 11;
+
     private DatasetPagedMediaQualityDeclaration() {}
 
     public record Header(String format, String revision, List<String> allowedUses, Map<String, Integer> minimumCounts,
@@ -127,6 +130,54 @@ public final class DatasetPagedMediaQualityDeclaration {
             }
             return leaf;
         }
+    }
+
+    /** Original independently proved media and exact committed assignment page for bounded quality verification. */
+    public record ProofPage(DatasetMediaPageDeclaration.Page declaration, DatasetExternalMediaManifest retained,
+            String mediaPageSha256, String qualityLeafSha256) {
+        public ProofPage {
+            java.util.Objects.requireNonNull(declaration);
+            java.util.Objects.requireNonNull(retained);
+            if (declaration.quality() == null || !Sha256Digests.isSha256Hex(mediaPageSha256)
+                    || !Sha256Digests.isSha256Hex(qualityLeafSha256)) {
+                throw new IllegalArgumentException("Invalid original paged quality proof input");
+            }
+            declaration.declaration().require(retained);
+        }
+    }
+
+    /** Commits only the independently verified ordered slice identity for this original page. */
+    public static String slicePageSha256(ProofPage page, Map<String, String> slices) {
+        var members = page.retained().members();
+        if (members.size() != slices.size()
+                || !slices.keySet().equals(members.stream().map(DatasetExternalMediaManifest.Member::memberId)
+                        .collect(java.util.stream.Collectors.toUnmodifiableSet()))
+                || slices.values().stream().anyMatch(value -> !Sha256Digests.isSha256Hex(value))) {
+            throw new IllegalArgumentException("Verified slice roster differs from its exact original quality page");
+        }
+        var digest = Sha256Digests.sha256();
+        digest.update((byte) 10);
+        digest.update(ByteBuffer.allocate(8).putInt(page.declaration().ordinal()).putInt(members.size()).array());
+        digest.update(HexFormat.of().parseHex(page.mediaPageSha256()));
+        digest.update(HexFormat.of().parseHex(page.qualityLeafSha256()));
+        for (var member : members) {
+            Sha256Digests.updateUtf8Frame(digest, member.memberId());
+            Sha256Digests.updateUtf8Frame(digest, slices.get(member.memberId()));
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    /** Ordered durable slice roster chain; a publication needs its exact complete global quality decision. */
+    public static String sliceChainSha256(String previous, String page) {
+        if (previous == null) previous = Sha256Digests.sha256Hex(new byte[] {SLICE_CHAIN_SEED});
+        if (!Sha256Digests.isSha256Hex(previous) || !Sha256Digests.isSha256Hex(page)) {
+            throw new IllegalArgumentException("Invalid original quality slice chain");
+        }
+        var digest = Sha256Digests.sha256();
+        digest.update(SLICE_CHAIN_DOMAIN);
+        digest.update(HexFormat.of().parseHex(previous));
+        digest.update(HexFormat.of().parseHex(page));
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     public static boolean isPaged(JsonNode node) {

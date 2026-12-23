@@ -50,11 +50,12 @@ public final class DatasetMediaPageDeclaration {
 
     /** Owner-only durable progress, never a media read capability or proof of unverified bytes. */
     public record Progress(Header header, int declaredPages, int verifiedPages, String state,
-            long authorityGeneration, int authorityCheckedPages) {
+            long authorityGeneration, int authorityCheckedPages, int qualityProofPages, boolean qualityRequired) {
         public Progress {
             if (header == null || declaredPages < 0 || declaredPages > header.pageCount()
                     || verifiedPages < 0 || verifiedPages > declaredPages
                     || !validAuthorityProgress(authorityGeneration, authorityCheckedPages, verifiedPages, state)
+                    || !validQualityProgress(qualityRequired, qualityProofPages, verifiedPages, state)
                     || !List.of("DEFINED", "PUBLISHING", "PUBLISHED").contains(state)
                     || ("PUBLISHED".equals(state) && verifiedPages != header.pageCount())) {
                 throw new IllegalArgumentException("Invalid original Dataset declaration progress");
@@ -66,6 +67,11 @@ public final class DatasetMediaPageDeclaration {
         return generation >= 0 && checked >= 0 && checked <= proved
                 && (generation != 0 || checked == 0)
                 && (!"PUBLISHED".equals(state) || generation == 0 || checked == proved);
+    }
+
+    private static boolean validQualityProgress(boolean required, int qualityPages, int proved, String state) {
+        return qualityPages >= 0 && qualityPages <= proved && (required || qualityPages == 0)
+                && (!required || !"PUBLISHED".equals(state) || qualityPages == proved);
     }
 
     /** Exact current original-owner authorization check, not a provider proof or public read capability. */

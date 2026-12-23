@@ -581,6 +581,47 @@ final class JdbcDatasetExternalMediaRoots {
         }
     }
 
+    static DatasetPagedMediaQualityDeclaration.ProofPage pagedQualityProofPage(Connection connection, Key key,
+            DatasetMediaPageDeclaration.Header header, DatasetPagedMediaQualityDeclaration.Header quality, int ordinal,
+            String definitionSha256, Instant horizon) throws SQLException {
+        var declaration = pagedDeclaration(connection, key, header, ordinal).orElseThrow();
+        try (var query = connection.prepareStatement("""
+                SELECT quality_wire,quality_leaf_sha256,quality_siblings,members,page_sha256
+                FROM training_dataset_external_media_pages
+                """ + WHERE_KEY + " AND ordinal=? AND members IS NOT NULL")) {
+            query.setInt(bindKey(query, key, 1), ordinal);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw invalidPages();
+                var siblings = rows.getArray(3);
+                if (siblings == null || rows.getString(1) == null) throw invalidPages();
+                try {
+                    var decoded = (com.fasterxml.jackson.databind.node.ObjectNode)
+                            CanonicalJsonMapper.readExactValueUnchecked(
+                            rows.getString(1), com.fasterxml.jackson.databind.JsonNode.class);
+                    var path = decoded.putArray("siblings");
+                    for (var sibling : (String[]) siblings.getArray()) path.add(sibling);
+                    var assignment = DatasetPagedMediaQualityDeclaration.readPage(decoded);
+                    var bound = new DatasetMediaPageDeclaration.Page(ordinal, declaration.declaration(),
+                            declaration.siblings(), assignment);
+                    if (!Sha256Digests.equalSha256(assignment.require(quality, bound), rows.getString(2))
+                            || !assignment.canonicalWire().equals(rows.getString(1))
+                            || !Sha256Digests.equalSha256(Sha256Digests.sha256Hex(rows.getString(4)), rows.getString(5))
+                            || !Sha256Digests.equalSha256(DatasetMediaPagedProof.leaf(ordinal, rows.getString(5)),
+                                    proofNode(connection, key, 0, ordinal))) {
+                        throw invalidPages();
+                    }
+                    var members = CanonicalJsonMapper.readExactValueUnchecked(rows.getString(4),
+                            DatasetExternalMediaManifest.Member[].class);
+                    var retained = new DatasetExternalMediaManifest(definitionSha256, horizon, List.of(members));
+                    return new DatasetPagedMediaQualityDeclaration.ProofPage(
+                            bound, retained, rows.getString(5), rows.getString(2));
+                } finally {
+                    siblings.free();
+                }
+            }
+        }
+    }
+
     private static boolean hasIntake(Connection connection, Key key) throws SQLException {
         try (var query = connection.prepareStatement(
                 "SELECT external_media_intake_required FROM training_dataset_lifecycle" + WHERE_KEY)) {

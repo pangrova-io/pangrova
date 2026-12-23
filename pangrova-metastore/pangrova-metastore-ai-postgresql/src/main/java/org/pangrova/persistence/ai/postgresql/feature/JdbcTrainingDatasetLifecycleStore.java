@@ -127,15 +127,20 @@ public final class JdbcTrainingDatasetLifecycleStore
                 throw new IllegalStateException("Paged media progress requires its original Dataset owner");
             }
             var header = pagedHeader(connection, key);
+            boolean qualityRequired = DatasetPagedMediaQualityDeclaration.isPaged(
+                    CanonicalJsonMapper.readValueUnchecked(
+                            logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class)
+                            .get("external_media_quality"));
             try (var query = connection.prepareStatement(
                     "SELECT state,media_declared_pages,media_proved_pages,media_authority_generation,"
-                            + "media_authority_checked_pages FROM training_dataset_lifecycle"
+                            + "media_authority_checked_pages,media_quality_proved_pages FROM training_dataset_lifecycle"
                             + WHERE_KEY)) {
                 bindKey(query, key, 1);
                 try (var rows = query.executeQuery()) {
                     if (!rows.next()) throw new IllegalStateException("Original media declaration is unavailable");
                     return new DatasetMediaPageDeclaration.Progress(
-                            header, rows.getInt(2), rows.getInt(3), rows.getString(1), rows.getLong(4), rows.getInt(5));
+                            header, rows.getInt(2), rows.getInt(3), rows.getString(1), rows.getLong(4), rows.getInt(5),
+                            rows.getInt(6), qualityRequired);
                 }
             }
         });
@@ -199,6 +204,51 @@ public final class JdbcTrainingDatasetLifecycleStore
                     version.definition().pinOwner(), page.declaration());
             return JdbcDatasetPagedMediaAuthorization.record(connection, key, expected, ordinal);
         });
+    }
+
+    @Override
+    public Optional<DatasetPagedMediaQualityDeclaration.ProofPage> nextPagedQualityProof(
+            Key key, Intent intent, DatasetMediaPageDeclaration.AuthorityCheck currentAuthority, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requirePagedProofOwner(connection, key, intent, now);
+            var checkedAuthority = JdbcDatasetPagedMediaAuthorization.require(connection, key, currentAuthority);
+            int ordinal = JdbcDatasetPagedMediaQualityProof.provedPages(connection, key);
+            if (ordinal >= checkedAuthority.provedPages()) return Optional.empty();
+            if (ordinal >= checkedAuthority.checkedPages()) {
+                throw new IllegalStateException("Original Stage authority must cover the exact quality proof page");
+            }
+            return Optional.of(qualityProofPage(connection, key, version, ordinal));
+        });
+    }
+
+    @Override
+    public int recordPagedQualityProof(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck currentAuthority, int ordinal,
+            java.util.Map<String, String> verifiedSlices, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requirePagedProofOwner(connection, key, intent, now);
+            var checkedAuthority = JdbcDatasetPagedMediaAuthorization.require(connection, key, currentAuthority);
+            if (ordinal < 0 || ordinal >= checkedAuthority.checkedPages()) {
+                throw new IllegalStateException("Original Stage authority must cover the exact quality proof page");
+            }
+            var page = qualityProofPage(connection, key, version, ordinal);
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, version.definition().source(),
+                    version.definition().pinOwner(), page.declaration().declaration());
+            return JdbcDatasetPagedMediaQualityProof.record(connection, key, checkedAuthority, page, verifiedSlices);
+        });
+    }
+
+    private static DatasetPagedMediaQualityDeclaration.ProofPage qualityProofPage(
+            Connection connection, Key key, Version version, int ordinal) throws SQLException {
+        var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+        var definition = CanonicalJsonMapper.readValueUnchecked(
+                logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+        var header = DatasetMediaPageDeclaration.readHeader(definition.get("external_media"));
+        var quality = DatasetPagedMediaQualityDeclaration.readHeader(definition.get("external_media_quality"), header);
+        return JdbcDatasetExternalMediaRoots.pagedQualityProofPage(connection, key, header, quality, ordinal,
+                logical.definitionSha256(), version.definition().retentionUntil());
     }
 
     @Override

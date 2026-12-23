@@ -597,6 +597,19 @@ public interface TrainingDatasetLifecycleStore {
         throw new UnsupportedOperationException("Paged media proof is unavailable");
     }
 
+    /** One already proved original media/assignment page awaiting actual retained-slice verification. */
+    default Optional<DatasetPagedMediaQualityDeclaration.ProofPage> nextPagedQualityProof(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck currentAuthority, Instant now) {
+        throw new UnsupportedOperationException("Paged quality verification is unavailable");
+    }
+
+    /** Persist exact independently observed slice digests under the original current Dataset owner. */
+    default int recordPagedQualityProof(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck currentAuthority,
+            int ordinal, Map<String, String> verifiedSlices, Instant now) {
+        throw new UnsupportedOperationException("Paged quality verification is unavailable");
+    }
+
     /** Atomically makes the complete original proof tree visible under the original snapshot owner. */
     default Version markPagedSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
             DatasetMediaPageDeclaration.AuthorityCheck expected, Instant now) {

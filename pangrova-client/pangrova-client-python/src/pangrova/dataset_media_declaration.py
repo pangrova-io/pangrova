@@ -414,16 +414,21 @@ def publish_paged_media(client: Client, catalog: str, schema: str, name: str, ve
     previous = None
     # One extra full metadata-only pass can recover prior proofs after an authority change.
     # Repeated mutations may require another explicitly resumable call; never an infinite loop.
-    for _ in range(2 * pages + 3):
+    for _ in range(3 * pages + 3):
         _, progress = client._request_json("GET", path, timeout=_remaining_timeout(deadline), response_limit=8192)
         if (type(progress) is not dict or set(progress) != {"header", "declaredPages", "verifiedPages", "state",
-                                                                "authorityGeneration", "authorityCheckedPages"}
+                                                                "authorityGeneration", "authorityCheckedPages", "qualityProofPages",
+                                                                "qualityRequired"}
                 or progress["header"] != header or type(progress["declaredPages"]) is not int
                 or type(progress["verifiedPages"]) is not int
                 or not 0 <= progress["verifiedPages"] <= progress["declaredPages"] <= pages
                 or type(progress["authorityGeneration"]) is not int or progress["authorityGeneration"] < 0
                 or type(progress["authorityCheckedPages"]) is not int
                 or not 0 <= progress["authorityCheckedPages"] <= progress["verifiedPages"]
+                or type(progress["qualityProofPages"]) is not int
+                or not 0 <= progress["qualityProofPages"] <= progress["verifiedPages"]
+                or type(progress["qualityRequired"]) is not bool
+                or (not progress["qualityRequired"] and progress["qualityProofPages"] != 0)
                 or (progress["authorityGeneration"] == 0 and progress["authorityCheckedPages"] != 0)
                 or progress["state"] not in ("DEFINED", "PUBLISHING", "PUBLISHED")):
             raise ProtocolError("Dataset declaration progress differs from its original root")
@@ -431,13 +436,16 @@ def publish_paged_media(client: Client, catalog: str, schema: str, name: str, ve
             raise ValueError("Complete the original declaration intake before publication")
         if progress["state"] == "PUBLISHED":
             if (progress["verifiedPages"] != pages
-                    or (progress["authorityGeneration"] > 0 and progress["authorityCheckedPages"] != pages)):
-                raise ProtocolError("Published media root lacks its complete verified pages or Stage authorization")
+                    or (progress["authorityGeneration"] > 0 and progress["authorityCheckedPages"] != pages)
+                    or (progress["qualityRequired"] and progress["qualityProofPages"] != pages)):
+                raise ProtocolError("Published media root lacks its complete verified pages, Stage or quality proof")
             return progress
-        current = (progress["verifiedPages"], progress["authorityGeneration"], progress["authorityCheckedPages"])
+        current = (progress["verifiedPages"], progress["authorityGeneration"], progress["authorityCheckedPages"],
+                   progress["qualityProofPages"], progress["qualityRequired"])
         if previous is not None and (current[0] < previous[0] or current[1] < previous[1]
+                or current[3] < previous[3] or current[4] != previous[4]
                 or (current[1] == previous[1] and (current[2] < previous[2] or current == previous))):
             raise ProtocolError("Original Dataset media proof did not advance; inspect progress before resuming")
         previous = current
         client.execute_update(sql, timeout=_remaining_timeout(deadline))
-    raise ProtocolError("Original Dataset media publication exceeded its committed page count")
+    raise ProtocolError("Original Dataset media publication exceeded its bounded proof progress")

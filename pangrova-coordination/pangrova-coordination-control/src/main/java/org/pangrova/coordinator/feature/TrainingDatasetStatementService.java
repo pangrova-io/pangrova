@@ -733,12 +733,6 @@ public final class TrainingDatasetStatementService {
     private Version publishVersion(Key key, TrainingDatasetVersion candidate, Version version,
             List<SourceHoldStatus> stored, QuerySession session, Runnable checkOwner) {
         checkOwner.run();
-        if (org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration.isPaged(
-                CanonicalJsonMapper.readValueUnchecked(
-                        candidate.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class)
-                        .get("external_media_quality"))) {
-            throw invalid("Paged quality declaration requires its complete independent verified publication");
-        }
         requireSourceDeployment(version);
         boolean oss = isPublicOssBlobPublication(version, stored);
         if (!oss && version.definition().strategy() == TrainingDatasetReadStrategy.SNAPSHOT
@@ -874,7 +868,31 @@ public final class TrainingDatasetStatementService {
             Runnable requireOwner) {
         var role = requireExternalMediaRole();
         var subject = session.userIdentity();
+        boolean quality = org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration.isPaged(
+                CanonicalJsonMapper.readValueUnchecked(
+                        candidate.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class)
+                        .get("external_media_quality"));
         var witness = lifecycle.beginPagedMediaAuthority(key, intent, mediaAuthoritySubject(subject), clock.instant());
+        if (quality && witness.checkedPages() == witness.provedPages()) {
+            var nextQuality = lifecycle.nextPagedQualityProof(key, intent, witness, clock.instant());
+            if (nextQuality.isPresent()) {
+                var page = nextQuality.orElseThrow();
+                var declaration = page.declaration().declaration();
+                Runnable current = () -> {
+                    requireOwner.run();
+                    if (!declaration.managedPublications().isEmpty()) {
+                        lifecycle.requirePagedMediaPublicationCustody(
+                                key, intent, page.declaration().ordinal(), clock.instant());
+                    }
+                };
+                var slices = role.verifyQualitySliceDigests(subject, key.id().tenantId(), declaration,
+                        page.retained(), current);
+                requireOwner.run();
+                lifecycle.recordPagedQualityProof(key, intent, witness, page.declaration().ordinal(),
+                        slices.verifiedRoster(page.retained()), clock.instant());
+                return requireVersion(key);
+            }
+        }
         if (witness.checkedPages() < witness.provedPages()) {
             // Prior physical proof remains durable across restart or real authority mutation.
             // Recheck original Stage metadata and exact managed custody, never transfer those bytes again.
@@ -884,7 +902,7 @@ public final class TrainingDatasetStatementService {
             // The original exact managed custody is rechecked in the authority acknowledgment transaction.
             requireOwner.run();
             witness = lifecycle.recordPagedMediaAuthority(key, intent, witness, page.ordinal(), clock.instant());
-            if (witness.checkedPages() < witness.provedPages()
+            if (quality || witness.checkedPages() < witness.provedPages()
                     || witness.provedPages() < header.pageCount()) {
                 return requireVersion(key);
             }
@@ -902,13 +920,14 @@ public final class TrainingDatasetStatementService {
                 lifecycle.recordPagedMediaProof(key, intent, page.ordinal(), proof, clock.instant());
                 // A changed original revision leaves the independent proof durable, but no current Stage witness.
                 witness = lifecycle.recordPagedMediaAuthority(key, intent, witness, page.ordinal(), clock.instant());
-                if (witness.checkedPages() < witness.provedPages()
+                if (quality || witness.checkedPages() < witness.provedPages()
                         || witness.provedPages() < header.pageCount()) {
                     return requireVersion(key);
                 }
             }
         }
         requireOwner.run();
+        if (quality) throw invalid("Paged quality slices require their complete independent global validation");
         return lifecycle.markPagedSnapshotPublished(key, publication, intent, witness, clock.instant());
     }
 

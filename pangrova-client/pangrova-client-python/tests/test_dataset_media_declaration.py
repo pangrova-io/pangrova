@@ -94,10 +94,10 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
         header = {"format": FORMAT, "memberCount": 17, "rootSha256": "a" * 64}
         client = Mock()
         client._request_json.side_effect = [
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 0, "state": "DEFINED", "authorityGeneration": 0, "authorityCheckedPages": 0}),
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 1, "state": "PUBLISHING", "authorityGeneration": 1, "authorityCheckedPages": 1}),
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 2, "state": "PUBLISHING", "authorityGeneration": 1, "authorityCheckedPages": 2}),
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 3, "state": "PUBLISHED", "authorityGeneration": 1, "authorityCheckedPages": 3}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 0, "state": "DEFINED", "authorityGeneration": 0, "authorityCheckedPages": 0, "qualityProofPages": 0, "qualityRequired": False}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 1, "state": "PUBLISHING", "authorityGeneration": 1, "authorityCheckedPages": 1, "qualityProofPages": 0, "qualityRequired": False}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 2, "state": "PUBLISHING", "authorityGeneration": 1, "authorityCheckedPages": 2, "qualityProofPages": 0, "qualityRequired": False}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 3, "state": "PUBLISHED", "authorityGeneration": 1, "authorityCheckedPages": 3, "qualityProofPages": 0, "qualityRequired": False}),
         ]
         result = publish_paged_media(client, "lake", "ml", "large", 1, header)
         self.assertEqual(result["verifiedPages"], 3)
@@ -111,7 +111,7 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
         client = Mock()
         def progress(verified, generation, checked, state="PUBLISHING"):
             return 200, {"header": header, "declaredPages": 2, "verifiedPages": verified, "state": state,
-                         "authorityGeneration": generation, "authorityCheckedPages": checked}
+                         "authorityGeneration": generation, "authorityCheckedPages": checked, "qualityProofPages": 0, "qualityRequired": False}
         client._request_json.side_effect = [progress(1, 1, 1), progress(1, 2, 0), progress(1, 2, 1),
                                             progress(2, 2, 2, "PUBLISHED")]
         self.assertEqual(publish_paged_media(client, "lake", "ml", "large", 1, header)["authorityCheckedPages"], 2)
@@ -121,6 +121,22 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             publish_paged_media(client, "lake", "ml", "large", 1, header)
         self.assertEqual(client.execute_update.call_count, 1)
+
+    def test_original_quality_proof_progress_is_independent_and_incomplete_cannot_publish(self):
+        header = {"format": FORMAT, "memberCount": 9, "rootSha256": "a" * 64}
+        client = Mock()
+        def progress(quality, state="PUBLISHING"):
+            return 200, {"header": header, "declaredPages": 2, "verifiedPages": 2, "state": state,
+                         "authorityGeneration": 1, "authorityCheckedPages": 2,
+                         "qualityProofPages": quality, "qualityRequired": True}
+        client._request_json.side_effect = [progress(0), progress(1), progress(2, "PUBLISHED")]
+        self.assertEqual(publish_paged_media(client, "lake", "ml", "quality", 1, header)["qualityProofPages"], 2)
+        self.assertEqual(client.execute_update.call_count, 2)
+        client.reset_mock()
+        client._request_json.side_effect = [progress(1, "PUBLISHED")]
+        with self.assertRaises(ProtocolError):
+            publish_paged_media(client, "lake", "ml", "quality", 1, header)
+        self.assertEqual(client.execute_update.call_count, 0)
 
     def test_original_quality_commitment_is_atomic_aligned_and_not_a_media_proof(self):
         self.assertEqual(quality_leaf_sha256(0, {"assignments": [

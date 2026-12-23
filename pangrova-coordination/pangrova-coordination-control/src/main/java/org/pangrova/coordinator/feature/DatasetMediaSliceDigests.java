@@ -75,6 +75,12 @@ final class DatasetMediaSliceDigests {
         return HexFormat.of().formatHex(digest.digest());
     }
 
+    /** Independently observed exact selected bytes; never caller-supplied digests or a different page roster. */
+    Map<String, String> verifiedRoster(DatasetExternalMediaManifest root) {
+        requireRoot(root);
+        return Map.copyOf(digests);
+    }
+
     void requireReportedDigests(DatasetExternalMediaManifest root, Map<String, String> reported) {
         requireRoot(root);
         if (!digests.keySet().equals(reported.keySet())) {
