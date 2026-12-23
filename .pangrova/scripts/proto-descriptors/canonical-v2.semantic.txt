@@ -3319,8 +3319,17 @@ file {
     field { name: "source_manifest_sha256" number: 26 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sourceManifestSha256" }
     field { name: "worker_local_retained_file" number: 27 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerLocalRetainedFile" json_name: "workerLocalRetainedFile" }
     field { name: "lance_oss_tensor_snapshot" number: 28 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssTensorSnapshotAdmission" json_name: "lanceOssTensorSnapshot" }
+    field { name: "worker_local_generated_input_witness_read" number: 29 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerLocalGeneratedInputWitnessRead" json_name: "workerLocalGeneratedInputWitnessRead" }
     reserved_range { start: 23 end: 24 }
     reserved_name: "build_key_ordinal"
+  }
+  message_type {
+    name: "WorkerLocalGeneratedInputWitnessRead"
+    field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
+    field { name: "detail_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "detailSha256" }
+    field { name: "original_generation_root" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "originalGenerationRoot" }
+    field { name: "object_read_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "objectReadBytes" }
+    field { name: "row_count" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowCount" }
   }
   message_type {
     name: "LanceOssTensorSnapshotAdmission"
@@ -4464,6 +4473,14 @@ file {
     oneof_decl { name: "_tolerance_ns" }
   }
   message_type {
+    name: "GeneratedInputWitnessReadDetail"
+    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
+    field { name: "artifact" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactBinding" json_name: "artifact" }
+    field { name: "row_count" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowCount" }
+    field { name: "object_read_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "objectReadBytes" }
+    field { name: "output_schema" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "outputSchema" }
+  }
+  message_type {
     name: "RelationDetailEnvelope"
     field { name: "schema_version" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "schemaVersion" }
     field { name: "retrieval_source" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RetrievalSourceDetail" oneof_index: 0 json_name: "retrievalSource" }
@@ -4478,6 +4495,7 @@ file {
     field { name: "training_read" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TrainingReadDetail" oneof_index: 0 json_name: "trainingRead" }
     field { name: "retained_blob_read" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RetainedBlobReadDetail" oneof_index: 0 json_name: "retainedBlobRead" }
     field { name: "temporal_match" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TemporalMatchDetail" oneof_index: 0 json_name: "temporalMatch" }
+    field { name: "generated_input_witness_read" number: 22 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.GeneratedInputWitnessReadDetail" oneof_index: 0 json_name: "generatedInputWitnessRead" }
     oneof_decl { name: "detail" }
   }
   enum_type {

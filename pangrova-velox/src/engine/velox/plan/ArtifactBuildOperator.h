@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "capabilities/artifact/ArtifactWorkReportState.h"
+#include "capabilities/artifact/GeneratedValueSegment.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/plan/ArtifactInputMemory.h"
 #include "engine/velox/plan/OperatorMemoryResource.h"
@@ -51,6 +52,7 @@ struct ArtifactBuildTaskContext {
   std::shared_ptr<const resource::NativeMultipartJournalFactory> multipart_journals;
   std::string tenant_id;
   std::unordered_map<std::string, std::string> index_read_storage_by_node;
+  std::string generated_input_witness_root;
 };
 
 enum class ArtifactBuildKind : uint8_t {
@@ -73,6 +75,7 @@ struct ArtifactBuildConfig {
   size_t vector_channel{0};
   size_t text_channel{0};
   size_t generated_value_channel{0};
+  size_t generated_input_channel{0};
   uint32_t generated_value_dimension{0};
   uint64_t max_rows{0};
   vector::diskann::VamanaConfig diskann;
@@ -148,6 +151,7 @@ class ArtifactBuildOperator final : public facebook::velox::exec::Operator {
   resource::OwnerVector<uint64_t> row_positions_;
   resource::OwnerVector<float> vectors_;
   resource::OwnerVector<uint8_t> generated_validity_;
+  resource::OwnerVector<artifact::GeneratedValueInputWitness> generated_inputs_;
   // Count the BM25 subset separately for the existing conservative admission
   // calculation, while every allocation is also charged to input_memory_.
   ArtifactInputMemory bm25_memory_;

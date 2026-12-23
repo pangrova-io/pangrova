@@ -1,4 +1,5 @@
 #include "lance/LanceRetainedBlobResultOperator.h"
+#include "capabilities/artifact/GeneratedInputWitnessReadOperator.h"
 #include "engine/velox/plan/CanonicalPlanSchema.h"
 
 #include <algorithm>
@@ -185,6 +186,14 @@ NamedStruct extension(const substrait::Rel& relation, const std::vector<NamedStr
         throw std::invalid_argument("Training read requires a direct leaf");
       }
       result = envelope.training_read().output_schema();
+      break;
+    case protocol::v2::RelationDetailEnvelope::kGeneratedInputWitnessRead:
+      if (!relation.has_extension_leaf() || !inputs.empty() || relation.extension_leaf().has_common() ||
+          envelope.generated_input_witness_read().output_schema().SerializeAsString() !=
+              artifact::generatedInputWitnessReadSchema().SerializeAsString()) {
+        throw std::invalid_argument("Generated input witness requires its fixed direct digest-only output");
+      }
+      result = artifact::generatedInputWitnessReadSchema();
       break;
     case protocol::v2::RelationDetailEnvelope::kRetainedBlobRead:
       if (!relation.has_extension_leaf() || !inputs.empty() || relation.extension_leaf().has_common() ||

@@ -62,13 +62,13 @@ public final class BuiltInCapabilityIdentifiers {
     public static final int BM25_ARTIFACT_FORMAT_MAJOR = 1;
     public static final String GENERATED_VALUES_ARTIFACT_BUILD_ID =
             "pangrova.artifact.build.generated_values";
-    public static final String GENERATED_VALUES_ARTIFACT_BUILD_VERSION = "2.0.0";
+    public static final String GENERATED_VALUES_ARTIFACT_BUILD_VERSION = "3.0.0";
     public static final String GENERATED_VALUES_ARTIFACT_FORMAT_ID =
             "pangrova.generated-values.segment";
-    public static final int GENERATED_VALUES_ARTIFACT_FORMAT_MAJOR = 2;
+    public static final int GENERATED_VALUES_ARTIFACT_FORMAT_MAJOR = 3;
     public static final String GENERATED_VALUES_OVERLAY_ID =
             "pangrova.generated-values.overlay";
-    public static final String GENERATED_VALUES_OVERLAY_VERSION = "2.0.0";
+    public static final String GENERATED_VALUES_OVERLAY_VERSION = "3.0.0";
     public static final String TABULAR_EXPORT_ID =
             "pangrova.artifact.export.tabular";
     public static final String TABULAR_EXPORT_VERSION = "1.0.0";

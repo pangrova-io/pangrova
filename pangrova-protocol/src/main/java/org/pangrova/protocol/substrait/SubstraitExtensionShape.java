@@ -44,6 +44,14 @@ final class SubstraitExtensionShape {
                 // and private Dataset lease independently qualify the route.
                 yield TrainingReadContract.validateQualifiedCandidate(envelope.getTrainingRead());
             }
+            case GENERATED_INPUT_WITNESS_READ -> {
+                if (!relation.hasExtensionLeaf() || !inputs.isEmpty() || relation.getExtensionLeaf().hasCommon()) {
+                    throw new IllegalArgumentException("Generated input witness requires a direct, zero-input leaf");
+                }
+                var generated = envelope.getGeneratedInputWitnessRead();
+                org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract.requireDetail(generated);
+                yield org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract.outputSchema();
+            }
             case TEMPORAL_MATCH -> TemporalMatchContract.describe(
                     relation, inputs, envelope.getTemporalMatch(), temporalV2);
             case ARTIFACT_BUILD -> SubstraitRelationShapes.concatenate(List.of());

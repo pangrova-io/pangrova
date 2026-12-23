@@ -1,4 +1,5 @@
 #include "lance/LanceRetainedBlobResultOperator.h"
+#include "capabilities/artifact/GeneratedInputWitnessReadOperator.h"
 // Deserializes the canonical v2 TaskRequest into Native executor configuration.
 #include "command/task/TaskRequestParser.h"
 #include "engine/resource/WorkerStorageAuthority.h"
@@ -3446,6 +3447,56 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       !request.has_worker_local_copy_input() &&
       config.resource_limit.max_object_store_read_bytes > 0 &&
       config.resource_limit.max_memory_bytes > 0;
+  if (config.training_read_admitted && !request.has_worker_local_generated_input_witness_read()) {
+    substrait::Plan plan;
+    proto::RelationDetailEnvelope envelope;
+    if (plan.ParseFromString(request.substrait_plan()) && plan.relations_size() == 1 &&
+        plan.relations(0).has_root() && plan.relations(0).root().input().has_extension_leaf() &&
+        plan.relations(0).root().input().extension_leaf().detail().UnpackTo(&envelope) &&
+        envelope.has_generated_input_witness_read()) {
+      throw std::invalid_argument("Generated input witness read has no original Worker-local qualification");
+    }
+  }
+  if (request.has_worker_local_generated_input_witness_read()) {
+    substrait::Plan plan;
+    proto::RelationDetailEnvelope envelope;
+    const bool direct = plan.ParseFromString(request.substrait_plan()) &&
+        plan.relations_size() == 1 && plan.relations(0).has_root() &&
+        plan.relations(0).root().input().has_extension_leaf() &&
+        !plan.relations(0).root().input().extension_leaf().has_common() &&
+        plan.relations(0).root().input().extension_leaf().detail().UnpackTo(&envelope) &&
+        envelope.schema_version() == 1 && envelope.has_generated_input_witness_read();
+    const auto& marker = request.worker_local_generated_input_witness_read();
+    const auto& grant = request.resource_grant();
+    if (!direct || !config.training_read_admitted || !attempt.has_worker_execution_identity() ||
+        attempt.stage_id() != 0 || attempt.partition_id() != 0 ||
+        request.worker_local_storage_bindings_size() != 0 || request.has_worker_local_retained_file() ||
+        request.has_function_requirements() || request.has_copy_source_staging_command_sha256() ||
+        request.has_lance_oss_tensor_snapshot() || request.schema_descriptors_size() != 0 ||
+        request.result_column_types_size() != 0 || !request.execution_options().session_properties().empty() ||
+        grant.object_store_write_bytes() != 0 || grant.shuffle_send_bytes() != 0 ||
+        grant.shuffle_receive_bytes() != 0 || grant.provider_concurrency() != 0 ||
+        grant.provider_attempts() != 0 || grant.provider_items() != 0 ||
+        grant.provider_request_bytes() != 0 || grant.provider_response_bytes() != 0 || grant.media_bytes() != 0 ||
+        !marker.GetReflection()->GetUnknownFields(marker).empty() || originalAdmissionDigest.size() != 32 ||
+        !constantTimeEqual(marker.task_sha256(), std::string(originalAdmissionDigest))) {
+      throw std::invalid_argument("Generated input witness requires its independently admitted current direct task");
+    }
+    const auto& read = envelope.generated_input_witness_read();
+    const auto wire = read.SerializeAsString();
+    const auto& expected = artifact::generatedInputWitnessReadSchema();
+    const auto& root = plan.relations(0).root();
+    if (root.names_size() != expected.names_size() ||
+        !std::equal(root.names().begin(), root.names().end(), expected.names().begin()) ||
+        !constantTimeEqual(marker.detail_sha256(), sha256(wire.data(), wire.size())) ||
+        marker.row_count() != read.row_count() || marker.object_read_bytes() != read.object_read_bytes() ||
+        grant.fill_keys() != read.row_count() || grant.object_store_read_bytes() != read.object_read_bytes()) {
+      throw std::invalid_argument("Generated input witness differs from its original exact proof or resource grant");
+    }
+    artifact::requireGeneratedInputWitnessRead(read, marker.original_generation_root(), config.tenant_id);
+    config.generated_input_witness_root = marker.original_generation_root();
+    config.training_read_admitted = false;
+  }
   if (config.training_read_admitted && request.worker_local_storage_bindings_size() > 0) {
     substrait::Plan plan;
     if (!plan.ParseFromString(request.substrait_plan())) {

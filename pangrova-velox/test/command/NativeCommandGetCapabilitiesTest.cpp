@@ -333,15 +333,15 @@ TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesTypedBoundedRetrievalContract
   const auto& generated_values = inventory.capabilities(7);
   EXPECT_TRUE(pangrova::capability::isGeneratedValuesArtifactBuild(
       generated_values.ref()));
-  EXPECT_EQ(generated_values.ref().semantic_version(), "2.0.0");
+  EXPECT_EQ(generated_values.ref().semantic_version(), "3.0.0");
   EXPECT_EQ(
       toHex(generated_values.ref().signature_sha256()),
-      "8b22e62d0a4a228c69b8edc3c9e8920481bd6b83c54d168aeb6e62b0fabcbd5f");
+      "a0b5cf59ab065ff9c0f5563d36928c8b174a69f84343bda9e01f04aef4e170be");
   ASSERT_EQ(generated_values.supported_artifact_formats_size(), 1);
-  EXPECT_EQ(generated_values.supported_artifact_formats(0).major_version(), 2);
+  EXPECT_EQ(generated_values.supported_artifact_formats(0).major_version(), 3);
   EXPECT_EQ(
       toHex(generated_values.supported_artifact_formats(0).schema_sha256()),
-      "396997d51c3a824e49bd93b12cad2711a114b94ff8a52ab957829f4aab081698");
+      "cae2784d466a07684eec1eb95117478bdc34bd44665676b4a4eab067cf6b0042");
 
   const auto& tabular_export = inventory.capabilities(8);
   EXPECT_TRUE(pangrova::capability::isTabularExport(tabular_export.ref()));
@@ -380,11 +380,14 @@ TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesTypedBoundedRetrievalContract
   EXPECT_EQ(bm25.kind(), proto::CAPABILITY_KIND_RETRIEVAL_SOURCE);
   const auto& overlay = inventory.capabilities(14);
   EXPECT_TRUE(pangrova::capability::isGeneratedValuesOverlay(overlay.ref()));
-  EXPECT_EQ(overlay.ref().semantic_version(), "2.0.0");
+  EXPECT_EQ(overlay.ref().semantic_version(), "3.0.0");
   EXPECT_EQ(overlay.kind(), proto::CAPABILITY_KIND_MATERIALIZER);
+  ASSERT_EQ(overlay.supported_artifact_formats_size(), 2);
+  EXPECT_EQ(overlay.supported_artifact_formats(0).major_version(), 3);
+  EXPECT_EQ(overlay.supported_artifact_formats(1).major_version(), 2);
   EXPECT_EQ(
       toHex(overlay.ref().signature_sha256()),
-      "0233b81f55d5f548c0d483b4da2bc8c7557ae742c16df19ef3ba73684a198ff5");
+      "7f20074806bf6748fdaa727eb53ddefec467ee72784dcd92c46d0830c037f8f0");
   pangrova::resource::ImmutableArtifactCache::instance().shutdown();
   pangrova::resource::ParsedArtifactCache::instance().shutdown();
 }

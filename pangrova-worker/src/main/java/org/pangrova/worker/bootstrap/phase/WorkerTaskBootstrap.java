@@ -163,6 +163,17 @@ public final class WorkerTaskBootstrap {
             ordinaryFileOwner.installNativeIndexRead(new org.pangrova.worker.catalog.NativeIndexReadQualification(
                     tm.currentAdmissionOwner(), enrollment.originalRead()));
         });
+        refs.generatedInputWitness().ifPresent(role -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered Native generated witness owner");
+            }
+            role.requireRegistered(config.workerId(), refs.nativeCapabilityInventory());
+            var held = reporter.generatedInputWitnessOwner().orElseThrow(
+                    () -> new IllegalStateException("Generated witness owner requires registered private mTLS"));
+            ordinaryFileOwner.installGeneratedInputWitness(
+                    new org.pangrova.worker.catalog.NativeGeneratedInputWitnessQualification(
+                            tm.currentAdmissionOwner(), held, role.tenant(), role.root()));
+        });
         installIcebergEqualityReadQualification(refs, ordinaryFileOwner, tm);
         refs.externalLanceRead().ifPresent(role -> {
             if (ordinaryFileOwner == null) {

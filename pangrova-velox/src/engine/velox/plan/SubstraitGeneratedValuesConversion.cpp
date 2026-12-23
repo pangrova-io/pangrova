@@ -133,11 +133,14 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
   const auto& artifact_binding = binding.artifacts(0);
   const auto expected_format =
       pangrova::capability::generatedValuesArtifactFormat();
+  const auto historical_format = pangrova::capability::historicalGeneratedValuesArtifactFormat();
+  const bool witnessed = artifact_binding.format().SerializeAsString() == expected_format.SerializeAsString();
+  const uint32_t segment_version = witnessed ? artifact::GeneratedValueSegment::kInputWitnessSchemaVersion
+      : artifact::GeneratedValueSegment::kSchemaVersion;
   const auto expected_locator =
       pangrova::capability::physicalRowLocatorContract();
   if (artifact_binding.artifact_type() != "GENERATED_COLUMN_VALUES" ||
-      artifact_binding.format().SerializeAsString() !=
-          expected_format.SerializeAsString() ||
+      (!witnessed && artifact_binding.format().SerializeAsString() != historical_format.SerializeAsString()) ||
       artifact_binding.row_locator().SerializeAsString() !=
           expected_locator.SerializeAsString() ||
       artifact_binding.generation().empty() ||
@@ -302,10 +305,10 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
   }
 
   GeneratedValuesOverlayConfig config;
-  config.open_values = [](const resource::MaterializedArtifact& values, uint64_t rows, uint32_t dimension)
+  config.open_values = [segment_version](const resource::MaterializedArtifact& values, uint64_t rows, uint32_t dimension)
       -> std::unique_ptr<resource::SelectedFloatVectorReader> {
     return std::make_unique<artifact::GeneratedValueSegmentReader>(
-        values.local_path, rows, dimension, values.size_bytes);
+        values.local_path, rows, dimension, values.size_bytes, segment_version);
   };
   config.source_object_channel = channels.at("source_object_id");
   config.row_position_channel = channels.at("row_position");
@@ -343,7 +346,7 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
     // discard its bounded scratch before sharing the immutable source plan.
     // No driver retains the full generated-value matrix.
     artifact::GeneratedValueSegmentReader segment(values_object.local_path,
-        bundle.values->row_count(), dimension, bundle.values->size_bytes());
+        bundle.values->row_count(), dimension, bundle.values->size_bytes(), segment_version);
     segment.validateAll(checkpoint);
     auto locators = artifact::RowLocatorSidecar::readPhysicalRowPositions(
         locator_object.local_path, bundle.locators->row_count(), checkpoint);

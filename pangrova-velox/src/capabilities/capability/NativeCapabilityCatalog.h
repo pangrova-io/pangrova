@@ -91,14 +91,14 @@ inline constexpr std::string_view kBm25RetrievalVersion = "1.0.0";
 inline constexpr std::string_view kGeneratedValuesArtifactBuildId =
     "pangrova.artifact.build.generated_values";
 inline constexpr std::string_view kGeneratedValuesArtifactBuildVersion =
-    "2.0.0";
+    "3.0.0";
 inline constexpr std::string_view kGeneratedValuesArtifactFormatId =
     "pangrova.generated-values.segment";
-inline constexpr uint32_t kGeneratedValuesArtifactFormatMajor = 2;
+inline constexpr uint32_t kGeneratedValuesArtifactFormatMajor = 3;
 inline constexpr uint64_t kGeneratedValuesArtifactMaxRows = 1'000'000;
 inline constexpr std::string_view kGeneratedValuesOverlayId =
     "pangrova.generated-values.overlay";
-inline constexpr std::string_view kGeneratedValuesOverlayVersion = "2.0.0";
+inline constexpr std::string_view kGeneratedValuesOverlayVersion = "3.0.0";
 inline constexpr std::string_view kTabularExportId =
     "pangrova.artifact.export.tabular";
 inline constexpr std::string_view kTabularExportVersion = "1.0.0";
@@ -203,6 +203,7 @@ std::string generatedValuesArtifactFormatSignature();
 bool isGeneratedValuesArtifactBuild(
     const pangrova::protocol::v2::CapabilityRef& capability);
 pangrova::protocol::v2::ArtifactFormatRef generatedValuesArtifactFormat();
+pangrova::protocol::v2::ArtifactFormatRef historicalGeneratedValuesArtifactFormat();
 pangrova::protocol::v2::CapabilityDescriptor
 generatedValuesArtifactBuildDescriptor();
 

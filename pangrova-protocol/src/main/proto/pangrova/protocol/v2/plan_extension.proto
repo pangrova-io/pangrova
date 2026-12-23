@@ -222,6 +222,17 @@ message TemporalMatchDetail {
   uint64 max_input_bytes = 11;
 }
 
+// Private, complete digest-only read of one original generated-value publication.
+// No SQL function, no application-supplied URI, and no model execution in this task.
+// The task owner must independently enroll its read scope before opening artifacts.
+message GeneratedInputWitnessReadDetail {
+  string plan_node_id = 1;
+  ArtifactBinding artifact = 2;
+  uint64 row_count = 3;
+  uint64 object_read_bytes = 4;
+  substrait.NamedStruct output_schema = 5;
+}
+
 message RelationDetailEnvelope {
   uint32 schema_version = 1;
   oneof detail {
@@ -237,5 +248,6 @@ message RelationDetailEnvelope {
     TrainingReadDetail training_read = 19;
     RetainedBlobReadDetail retained_blob_read = 20;
     TemporalMatchDetail temporal_match = 21;
+    GeneratedInputWitnessReadDetail generated_input_witness_read = 22;
   }
 }

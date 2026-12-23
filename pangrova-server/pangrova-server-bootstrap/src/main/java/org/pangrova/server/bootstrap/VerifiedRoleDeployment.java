@@ -199,6 +199,20 @@ public final class VerifiedRoleDeployment {
         return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
     }
 
+    /** One independent local generated witness reader, with both running role artifacts verified. */
+    public static VerifiedRole verifiedGeneratedInputWitnessRead(Path key, Path manifest, Path coordinator,
+            Path runningWorker) throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.GENERATED_INPUT_WITNESS_LOCAL_READ;
+        return verify(key, manifest, coordinator, Optional.of(runningWorker), Set.of(role)).get(role);
+    }
+
+    /** The Coordinator verifies the same signed role without borrowing other read qualifications. */
+    public static VerifiedRole verifiedGeneratedInputWitnessReadAtCoordinator(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.GENERATED_INPUT_WITNESS_LOCAL_READ;
+        return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
+    }
+
     /** One independent planner proof. Finalization and Dataset roles are not accepted by this entry. */
     public static VerifiedRole verifiedLancePlanner(Path key, Path manifest, Path coordinator, Path runningWorker)
             throws IOException, GeneralSecurityException {

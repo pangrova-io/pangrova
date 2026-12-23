@@ -86,6 +86,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private volatile org.pangrova.worker.catalog.NativeOfficialReadTaskQualification officialReadQualification;
     private volatile org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification historyReadQualification;
     private volatile org.pangrova.worker.catalog.NativeRetainedBlobResultQualification retainedBlobResult;
+    private volatile org.pangrova.worker.catalog.NativeGeneratedInputWitnessQualification generatedInputWitness;
     private volatile org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification paimonOssLogicalRead;
     private volatile org.pangrova.worker.catalog.NativeIcebergEqualityReadQualification icebergEqualityRead;
     private volatile org.pangrova.worker.catalog.NativeIcebergEqualityReadQualification icebergMixedRead;
@@ -118,6 +119,16 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             throw new IllegalStateException("Original retained event read already qualified");
         }
         historyReadQualification = java.util.Objects.requireNonNull(qualification);
+    }
+
+    /** A separate independently enrolled generated artifact reader, absent in ordinary bootstrap. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installGeneratedInputWitness(
+            org.pangrova.worker.catalog.NativeGeneratedInputWitnessQualification qualification) {
+        if (generatedInputWitness != null) {
+            throw new IllegalStateException("Generated witness reader already installed");
+        }
+        generatedInputWitness = java.util.Objects.requireNonNull(qualification);
     }
 
     /** Install only the trusted, independently enrolled S3 Blob result role. */
@@ -350,6 +361,11 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             return java.util.Optional.ofNullable(paimonOssLogicalRead).orElseThrow(() ->
                     new IllegalStateException("No qualified original Paimon OSS logical READ task owner"))
                     .prepare(request, catalogRuntime);
+        }
+        if (org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract.directLeaf(request).isPresent()) {
+            return java.util.Optional.ofNullable(generatedInputWitness).orElseThrow(() ->
+                    new IllegalStateException("No independently qualified original generated input witness READ owner"))
+                    .prepare(request);
         }
         if (org.pangrova.protocol.catalog.RetainedBlobReadContract.directLeaf(request).isPresent()) {
             return java.util.Optional.ofNullable(retainedBlobResult).orElseThrow(() ->

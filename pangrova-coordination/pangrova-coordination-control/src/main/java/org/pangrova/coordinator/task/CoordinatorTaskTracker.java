@@ -268,6 +268,11 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
         return taskIdentityStore.liveReadTarget(taskId, queryId);
     }
 
+    /** The exact entered, undrained source-free generated witness leaf, never an ordinary or Blob read. */
+    public IssuedTask enteredGeneratedWitnessReadTarget(String queryId, String taskId) {
+        return taskIdentityStore.liveGeneratedWitnessTarget(taskId, queryId);
+    }
+
     /** Returns the most recently started task identity, when available. */
     public String getLatestStartedTaskId(String queryId) {
         Set<String> taskIds = getTaskIds(queryId);

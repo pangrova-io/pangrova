@@ -75,10 +75,15 @@ protocol::v2::ExecutorCreationRecoveryRequest creationIdentity(protocol::v2::Tas
   const bool hadRetained = request.has_worker_local_retained_file();
   if (hadRetained) retained.Swap(request.mutable_worker_local_retained_file());
   request.clear_worker_local_retained_file();
+  protocol::v2::WorkerLocalGeneratedInputWitnessRead witness;
+  const bool hadWitness = request.has_worker_local_generated_input_witness_read();
+  if (hadWitness) witness.Swap(request.mutable_worker_local_generated_input_witness_read());
+  request.clear_worker_local_generated_input_witness_read();
   auto restore = folly::makeGuard([&] {
     bindings.Swap(request.mutable_worker_local_storage_bindings());
     if (hadCopy) copy.Swap(request.mutable_worker_local_copy_input());
     if (hadRetained) retained.Swap(request.mutable_worker_local_retained_file());
+    if (hadWitness) witness.Swap(request.mutable_worker_local_generated_input_witness_read());
   });
   RequestDigestStream stream;
   {

@@ -94,6 +94,130 @@ class DatasetMediaSliceDigestsTest {
         assertThat(calls).hasValue(0);
     }
 
+    @Test
+    void bindsDistinctStageSlicesToExactImmutableNativeObjectPairsAndPhysicalRows() {
+        byte[] first = bytes("prefix:alpha:suffix");
+        byte[] second = bytes("prefix:beta:suffix");
+        var root = root(member("first", first, 7, 5), member("second", second, 7, 4));
+        var stage = DatasetMediaSliceDigests.verify(root, (member, window) ->
+                observed(member, window, Map.of("first", first, "second", second)));
+        var alpha = Sha256Digests.sha256Hex(bytes("alpha"));
+        var beta = Sha256Digests.sha256Hex(bytes("beta"));
+        var one = source("source-a", 7, alpha);
+        var two = source("source-b", 13, beta);
+        var binding = nativeBinding(one, two);
+        var prepared = DatasetNativeInputRoster.prepare(binding);
+        assertThat(prepared.rows()).isEqualTo(2);
+        assertThat(prepared.bytes()).isEqualTo(400);
+        assertThatThrownBy(() -> DatasetNativeInputRoster.prepare(binding.toBuilder()
+                .clearBindingChecksum().build())).hasMessageContaining("binding checksum");
+        assertThatThrownBy(() -> DatasetNativeInputRoster.prepare(binding.toBuilder()
+                .setSplitObjects(0, one.values().toBuilder().setSizeBytes(101)).build()))
+                .hasMessageContaining("binding checksum mismatch");
+        var borrowed = org.pangrova.protocol.generation.PublishedGenerationBindingChecksum.sign(binding.toBuilder()
+                .setOriginalIndexStorage(org.pangrova.protocol.v2.ArtifactStorageAuthority.getDefaultInstance()).build());
+        assertThatThrownBy(() -> DatasetNativeInputRoster.prepare(borrowed)).hasMessageContaining("borrow");
+        var oversized = org.pangrova.protocol.generation.PublishedGenerationBindingChecksum.sign(binding.toBuilder()
+                .setSplitObjects(0, one.values().toBuilder().setSizeBytes(DatasetNativeInputRoster.MAX_READ_BYTES))
+                .build());
+        assertThatThrownBy(() -> DatasetNativeInputRoster.prepare(oversized)).hasMessageContaining("read budget");
+        var forward = DatasetNativeInputRoster.verify(root, stage, binding, List.of(one, two));
+        var reverse = DatasetNativeInputRoster.verify(root, stage, binding, List.of(two, one));
+        assertThat(forward).isEqualTo(reverse);
+        assertThat(forward.stageRootSha256()).isEqualTo(root.sha256());
+        assertThat(forward.sha256()).matches("[0-9a-f]{64}");
+        assertThat(forward.rows()).containsExactly(
+                new DatasetNativeInputRoster.BoundRow("first", "source-a", 0, 7, alpha),
+                new DatasetNativeInputRoster.BoundRow("second", "source-b", 0, 13, beta));
+
+        assertThatThrownBy(() -> DatasetNativeInputRoster.verify(root, stage, binding, List.of(one)))
+                .hasMessageContaining("incomplete");
+        var wrongRows = new DatasetNativeInputRoster.ObservedSource(two.values(), two.locators(),
+                List.of(new DatasetNativeInputRoster.ObservedRow(0, 13, alpha, true)));
+        assertThatThrownBy(() -> DatasetNativeInputRoster.verify(root, stage, binding, List.of(one, wrongRows)))
+                .hasMessageContaining("unmatched Stage bytes");
+        var wrongObject = new DatasetNativeInputRoster.ObservedSource(two.values().toBuilder()
+                .setObjectId("different-object").build(), two.locators(), two.rows());
+        assertThatThrownBy(() -> DatasetNativeInputRoster.verify(root, stage, binding, List.of(one, wrongObject)))
+                .hasMessageContaining("original immutable artifact pair");
+        var wrongOrdinal = new DatasetNativeInputRoster.ObservedSource(two.values(), two.locators(),
+                List.of(new DatasetNativeInputRoster.ObservedRow(1, 13, beta, true)));
+        assertThatThrownBy(() -> DatasetNativeInputRoster.verify(root, stage, binding, List.of(one, wrongOrdinal)))
+                .hasMessageContaining("wrong ordinal");
+        var old = binding.toBuilder().setFormat(
+                org.pangrova.protocol.capability.BuiltInCapabilityCatalog.historicalGeneratedValuesArtifactFormat()).build();
+        assertThatThrownBy(() -> DatasetNativeInputRoster.verify(root, stage, old, List.of(one, two)))
+                .hasMessageContaining("exact v3 original");
+        var remote = new DatasetNativeInputRoster.ObservedSource(one.values().toBuilder()
+                .setOpaqueUri("s3://warehouse/values").build(), one.locators().toBuilder()
+                .setOpaqueUri("s3://warehouse/locators").build(), one.rows());
+        assertThatThrownBy(() -> DatasetNativeInputRoster.verify(root, stage, nativeBinding(remote, two),
+                List.of(remote, two))).hasMessageContaining("original qualified provider version");
+
+    }
+
+    @Test
+    void refusesAmbiguousIdenticalStageContentAndDuplicatePhysicalPositions() {
+        byte[] first = bytes("prefix:alpha:suffix");
+        byte[] second = bytes("prefix:alpha:suffix");
+        var root = root(member("first", first, 7, 5), member("second", second, 7, 5));
+        var stage = DatasetMediaSliceDigests.verify(root, (member, window) ->
+                observed(member, window, Map.of("first", first, "second", second)));
+        var alpha = Sha256Digests.sha256Hex(bytes("alpha"));
+        var one = source("source-a", 7, alpha);
+        var two = source("source-b", 13, alpha);
+        assertThatThrownBy(() -> DatasetNativeInputRoster.verify(root, stage, nativeBinding(one, two),
+                List.of(one, two))).hasMessageContaining("DUPLICATE_SLICE_CONTENT");
+
+        byte[] beta = bytes("prefix:beta:suffix");
+        var distinct = root(member("first", first, 7, 5), member("second", beta, 7, 4));
+        var actual = DatasetMediaSliceDigests.verify(distinct, (member, window) ->
+                observed(member, window, Map.of("first", first, "second", beta)));
+        var duplicated = new DatasetNativeInputRoster.ObservedSource(
+                one.values().toBuilder().setRowCount(2).build(), one.locators().toBuilder().setRowCount(2).build(),
+                List.of(new DatasetNativeInputRoster.ObservedRow(0, 7, alpha, true),
+                        new DatasetNativeInputRoster.ObservedRow(1, 7, Sha256Digests.sha256Hex(bytes("beta")), true)));
+        assertThatThrownBy(() -> DatasetNativeInputRoster.verify(distinct, actual, nativeBinding(duplicated),
+                List.of(duplicated))).hasMessageContaining("duplicate locator");
+        assertThatThrownBy(() -> DatasetNativeInputRoster.verify(distinct, stage, nativeBinding(one, two),
+                List.of(one, two))).hasMessageContaining("original retained media root");
+        assertThatThrownBy(() -> new DatasetNativeInputRoster.ObservedRow(0, 7, alpha, false))
+                .hasMessageContaining("present");
+    }
+
+    private static DatasetNativeInputRoster.ObservedSource source(String id, long position, String digest) {
+        return new DatasetNativeInputRoster.ObservedSource(nativeObject(id, "GENERATED_VALUES", 0),
+                nativeObject(id, "ROW_LOCATORS", 1),
+                List.of(new DatasetNativeInputRoster.ObservedRow(0, position, digest, true)));
+    }
+
+    private static org.pangrova.protocol.v2.ArtifactObject nativeObject(String source, String role, int ordinal) {
+        return org.pangrova.protocol.v2.ArtifactObject.newBuilder()
+                .setObjectId(source + "-" + role).setSourceObjectId(source).setObjectRole(role).setOrdinal(ordinal)
+                .setOpaqueUri("/tmp/pangrova-fixture/" + source + "-" + role)
+                .setRowCount(1).setSizeBytes(100)
+                .setScope(org.pangrova.protocol.v2.ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT)
+                .setChecksum(nativeChecksum()).build();
+    }
+
+    private static org.pangrova.protocol.v2.ArtifactBinding nativeBinding(
+            DatasetNativeInputRoster.ObservedSource... sources) {
+        var binding = org.pangrova.protocol.v2.ArtifactBinding.newBuilder()
+                .setArtifactId("artifact").setGeneration("11".repeat(32)).setSourceId("table").setSourceSnapshot("42")
+                .setArtifactType(org.pangrova.generation.api.constants.GenerationOutputTypeIds.GENERATED_COLUMN_VALUES)
+                .setReadEpoch("00".repeat(32)).setManifestChecksum(nativeChecksum())
+                .setFormat(org.pangrova.protocol.capability.BuiltInCapabilityCatalog.generatedValuesArtifactFormat())
+                .setRowLocator(org.pangrova.protocol.capability.BuiltInCapabilityCatalog.physicalRowLocatorContract());
+        for (var source : sources) binding.addSplitObjects(source.values()).addSplitObjects(source.locators());
+        return org.pangrova.protocol.generation.PublishedGenerationBindingChecksum.sign(binding.build());
+    }
+
+    private static org.pangrova.protocol.v2.Checksum nativeChecksum() {
+        return org.pangrova.protocol.v2.Checksum.newBuilder()
+                .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
+                .setDigest(com.google.protobuf.ByteString.copyFrom(new byte[32])).build();
+    }
+
     private static DatasetExternalMediaManifest.Member member(String id, byte[] bytes, long offset, long length) {
         return new DatasetExternalMediaManifest.Member(id, STAGE, HORIZON.minusSeconds(60), PROFILE, 1, id,
                 new ExactObjectRevision(StorageType.S3, "a".repeat(64), "stage/" + id, "v1", bytes.length),

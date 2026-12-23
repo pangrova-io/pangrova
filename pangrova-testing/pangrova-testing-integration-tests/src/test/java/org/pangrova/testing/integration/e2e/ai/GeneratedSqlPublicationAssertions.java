@@ -85,6 +85,45 @@ public final class GeneratedSqlPublicationAssertions {
         return new PublicationReceipt(snapshot, fingerprint, bytes, digest, workers);
     }
 
+    /** Exact original receipt for a public derived Dataset; no fixture-created metadata. */
+    public record NativeReceipt(String artifactId, String generation, String sourceId, String sourceSnapshot,
+            String manifestSha256, String targetColumn, String modelSignatureSha256) {}
+
+    public static NativeReceipt requireNativeReceipt(DataSource dataSource, String catalog, String table,
+            String target, String manifestDigest) throws SQLException {
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
+                SELECT m.artifact_id,m.generation,m.source_id,m.source_snapshot,m.manifest_sha256,
+                       d.stage_graph_bytes,d.stage_graph_sha256
+                FROM generated_value_artifacts g
+                JOIN generated_value_generation_manifests m
+                  ON m.tenant_id=g.tenant_id AND m.artifact_id=g.artifact_id
+                 AND m.generation=g.active_generation AND m.source_snapshot=g.active_source_snapshot
+                JOIN artifact_build_jobs j
+                  ON j.tenant_id=m.tenant_id AND j.artifact_id=m.artifact_id
+                 AND j.staging_generation=m.generation AND j.source_snapshot=m.source_snapshot
+                JOIN artifact_build_dispatch_specs d ON d.tenant_id=j.tenant_id AND d.job_id=j.job_id
+                WHERE g.catalog_name=? AND g.schema_name='default' AND g.table_name=?
+                  AND g.target_column=? AND m.manifest_sha256=? AND m.state='ACTIVE' AND j.state='PUBLISHED'
+                """)) {
+            statement.setString(1, catalog);
+            statement.setString(2, table);
+            statement.setString(3, target);
+            statement.setString(4, manifestDigest);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).as("Original published model dispatch must exist").isTrue();
+                var graph = org.pangrova.generation.codec.execution.GenerationStageGraphCodec.decode(
+                        rows.getBytes(6), rows.getString(7));
+                var model = graph.modelSnapshots().stream().filter(snapshot ->
+                        snapshot.logicalName().equals(SharedAiProvider.EMBEDDING_LOGICAL_MODEL)).toList();
+                assertThat(model).hasSize(1);
+                var receipt = new NativeReceipt(rows.getString(1), rows.getString(2), rows.getString(3),
+                        rows.getString(4), rows.getString(5), target, model.get(0).signature());
+                assertThat(rows.next()).as("Only one exact generation dispatch may satisfy the receipt").isFalse();
+                return receipt;
+            }
+        }
+    }
+
     private static java.util.Set<String> requireNativeOutputs(DataSource dataSource, String catalog,
             String table, String target, int expectedPages, String digest) throws SQLException {
         var workers = new java.util.HashSet<String>();

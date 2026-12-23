@@ -88,6 +88,36 @@ public final class TrainingDatasetStatementService {
     private final DurableTabularExportPlanner planner;
     private final TrainingDatasetSourceRetention retention;
     private final Optional<DatasetNativeGeneratedValueAuthority> nativeGeneratedValues;
+    private volatile NativeWitnessExecution nativeWitnessExecution;
+    private static final long NATIVE_WITNESS_TIMEOUT_SECONDS = 60;
+
+    /** Private authenticated transport observes only exact source/ordinal/digest facts. */
+    @org.pangrova.common.api.annotation.Internal
+    public record NativeWitnessRow(String sourceObjectId, long ordinal, long physicalPosition, String inputSha256) {}
+
+    /** Installed only by the Coordinator's independently signed original Worker owner. */
+    @FunctionalInterface
+    @org.pangrova.common.api.annotation.Internal
+    public interface NativeWitnessReadback {
+        List<NativeWitnessRow> execute(QuerySession parent,
+                org.pangrova.protocol.v2.GeneratedInputWitnessReadDetail detail,
+                org.pangrova.query.lifecycle.QueryExecutionPort.AdmittedRead dispatch,
+                long deadlineEpochMs, Runnable requireCurrent);
+    }
+
+    private record NativeWitnessExecution(GeneratedInputWitnessDispatchOwner owner, NativeWitnessReadback readback) {}
+
+    /** The original authority remains fail-closed when the independently signed role is not installed. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installNativeGeneratedWitness(GeneratedInputWitnessDispatchOwner owner,
+            NativeWitnessReadback readback) {
+        if (nativeWitnessExecution != null || nativeGeneratedValues.isEmpty() || externalMediaProofs.isEmpty()) {
+            throw new IllegalStateException("Generated witness requires the original generation and Stage owners");
+        }
+        nativeWitnessExecution = new NativeWitnessExecution(java.util.Objects.requireNonNull(owner),
+                java.util.Objects.requireNonNull(readback));
+    }
+
     private final DatasetRetainedSourceAuthority.QualificationPlanner qualification;
     private final StorageAuthorityResolver storageAuthority;
     private final DatasetPhysicalServingPolicy servingPolicy;
@@ -593,7 +623,7 @@ public final class TrainingDatasetStatementService {
         originalOss.ifPresent(original -> requirePublicOssProjection(definition, compiled, original));
         checkOwner.run();
         var output = validator.verifyCompiled(definition, compiled);
-        requireNativeGeneratedReceipt(key.id().tenantId(), definition, compiled, contexts);
+        requireNativeGeneratedReceipt(key, session, definition, compiled, contexts, checkOwner);
         var members = originalOss.map(original -> List.of(original.member()))
                 .orElseGet(() -> enrollMembers(definition.strategy(), compiled, contexts, versionOwner, checkOwner));
         if (mode == DatasetCreationMode.PUBLIC && members.size() > 1
@@ -852,7 +882,7 @@ public final class TrainingDatasetStatementService {
         }
         var externalMedia = TrainingDatasetDefinitionValidator.externalMedia(definition);
         if (externalMedia.isPresent()) {
-            requireNativeGeneratedReceipt(key.id().tenantId(), definition, compiled, publication.contexts());
+            requireNativeGeneratedReceipt(key, session, definition, compiled, publication.contexts(), checkOwner);
             var recipe = TrainingDatasetDefinitionValidator.externalMediaDerivation(definition);
             var derivedAuthority = recipe.flatMap(input -> advanceDerivedMediaInput(
                     key, intent, session, definition.retentionUntil(), input, checkOwner));
@@ -987,20 +1017,107 @@ public final class TrainingDatasetStatementService {
         return org.pangrova.ai.control.feature.DatasetDefinitionJson.fragmentSha256(canonical);
     }
 
-    private void requireNativeGeneratedReceipt(String tenant, TrainingDatasetDefinitionValidator.Definition definition,
-            AuthorizedRelation relation, List<TrainingDatasetSourceRetention.SourceContext> contexts) {
+    private void requireNativeGeneratedReceipt(Key key, QuerySession session,
+            TrainingDatasetDefinitionValidator.Definition definition, AuthorizedRelation relation,
+            List<TrainingDatasetSourceRetention.SourceContext> contexts, Runnable requireOwner) {
         TrainingDatasetDefinitionValidator.externalMediaDerivation(definition).ifPresent(recipe -> {
             if (recipe.nativeGeneratedValue() == null) return;
             if (contexts.size() != 1) throw invalid("Native generated receipt requires one retained Dataset source");
             var authority = nativeGeneratedValues.orElseThrow(
                     () -> invalid("Native generated receipt requires its original publication owner"));
             try {
-                authority.require(tenant, recipe, definition, relation, contexts.get(0),
+                // Keep the old default-denied admission and exact source/model verification if no trusted readback
+                // was configured. No producer-supplied verdict or legacy format can stand in for this operation.
+                var execution = nativeWitnessExecution;
+                if (execution == null) {
+                    authority.require(key.id().tenantId(), recipe, definition, relation, contexts.get(0),
+                            exactSelection(relation, definition.primary()));
+                    throw invalid(
+                            "Native generated derivation requires trusted original Worker input witness readback");
+                }
+                var prepared = authority.prepare(key.id().tenantId(), recipe, definition, relation, contexts.get(0),
                         exactSelection(relation, definition.primary()));
+                requireNativeGeneratedRoster(key, session, definition, recipe, prepared, execution, requireOwner);
             } catch (IllegalArgumentException malformedReceipt) {
                 throw invalid(malformedReceipt.getMessage());
             }
         });
+    }
+
+    private void requireNativeGeneratedRoster(Key key, QuerySession session,
+            TrainingDatasetDefinitionValidator.Definition definition, DatasetExternalMediaDerivation recipe,
+            DatasetNativeGeneratedValueAuthority.PreparedWitness prepared, NativeWitnessExecution execution,
+            Runnable requireOwner) {
+        var input = recipe.original();
+        var inputKey = recipe.requireOriginalInput(key);
+        var parent = session.queryAuthority().orElseThrow(
+                () -> invalid("Native witness requires its original admitted Dataset query"));
+        if (parent.isClosed()) throw invalid("Native witness original parent is retired");
+        requireOwner.run();
+        var original = externalMediaAuthority(inputKey, session, input.manifestSha256());
+        if (original.paged() != null || original.retainThrough().isBefore(definition.retentionUntil())) {
+            throw invalid("Native witness requires its independently retained complete inline Stage source");
+        }
+        var root = lifecycle.externalMedia(inputKey).orElseThrow(
+                () -> invalid("Native witness original Stage root is missing"));
+        if (!Sha256Digests.equalSha256(root.sha256(), input.mediaRootSha256())
+                || root.members().size() != prepared.detail().getRowCount()) {
+            throw invalid("Native witness original Stage root differs from the complete generated extent");
+        }
+        var media = requireExternalMediaRole();
+        original.declaration().require(root);
+        Runnable current = () -> {
+            if (parent.isClosed()) throw invalid("Native witness original parent is retired");
+            requireOwner.run();
+            prepared.source().requireCurrent();
+            requireDerivedReadAvailable(inputKey, input.manifestSha256(), requireOwner(inputKey, session));
+            if (!root.equals(lifecycle.externalMedia(inputKey).orElseThrow())) {
+                throw invalid("Original selected Stage media root changed");
+            }
+            media.requireCurrentStages(session.userIdentity(), key.id().tenantId(), original.declaration().members());
+            requireManagedCustody(inputKey, input.manifestSha256(), input.mediaRootSha256(),
+                    original.declaration(), original.declaration().members());
+        };
+        current.run();
+        var stage = media.verifyQualitySliceDigests(session.userIdentity(), key.id().tenantId(),
+                original.declaration(), root, requireOwner);
+        current.run();
+        stage.requireDistinct(root);
+        long deadline = Math.min(clock.instant().plusSeconds(NATIVE_WITNESS_TIMEOUT_SECONDS).toEpochMilli(),
+                Math.min(root.retainThrough().toEpochMilli(), definition.retentionUntil().toEpochMilli()));
+        var rows = execution.readback().execute(session, prepared.detail(),
+                execution.owner().read(prepared.detail(), prepared.source(), deadline), deadline, current);
+        verifyNativeWitnessRows(root, stage, prepared.detail(), rows);
+        // This check is outside the private child capacity and may itself authorize an older derived ancestor.
+        if (!original.equals(externalMediaAuthority(inputKey, session, input.manifestSha256()))) {
+            throw invalid("Native witness original Stage authority changed during actual readback");
+        }
+        current.run();
+    }
+
+    static DatasetNativeInputRoster.BoundRoster verifyNativeWitnessRows(DatasetExternalMediaManifest root,
+            DatasetMediaSliceDigests stage, org.pangrova.protocol.v2.GeneratedInputWitnessReadDetail detail,
+            List<NativeWitnessRow> rows) {
+        var original = org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract.requireDetail(detail);
+        if (rows == null || rows.size() != original.rows()) {
+            throw invalid("Native witness result differs from its admitted original extent");
+        }
+        var bySource = new java.util.HashMap<String, List<DatasetNativeInputRoster.ObservedRow>>();
+        for (var row : rows) {
+            if (!original.pairs().containsKey(row.sourceObjectId())) {
+                throw invalid("Native witness returned a foreign original source");
+            }
+            bySource.computeIfAbsent(row.sourceObjectId(), ignored -> new java.util.ArrayList<>())
+                    .add(new DatasetNativeInputRoster.ObservedRow(row.ordinal(), row.physicalPosition(),
+                            row.inputSha256(), true));
+        }
+        var observed = new java.util.ArrayList<DatasetNativeInputRoster.ObservedSource>();
+        bySource.forEach((source, values) -> {
+            values.sort(java.util.Comparator.comparingLong(DatasetNativeInputRoster.ObservedRow::ordinal));
+            var pair = original.pairs().get(source);
+            observed.add(new DatasetNativeInputRoster.ObservedSource(pair.values(), pair.locators(), values));
+        });
+        return DatasetNativeInputRoster.verify(root, stage, original.original(), observed);
     }
 
     private record DerivedMediaInputs(ExternalMediaAuthority input, ExternalMediaAuthority predecessor) {
@@ -2623,8 +2740,9 @@ public final class TrainingDatasetStatementService {
             throw invalid("Dataset snapshot manifest or policy identity changed");
         }
         if (deliveringData) {
-            requireNativeGeneratedReceipt(key.id().tenantId(), compiled.definition(), compiled.relation(),
-                    compiled.contexts());
+            requireDerivedReadAvailable(key, manifestSha256, candidate);
+            requireNativeGeneratedReceipt(key, caller, compiled.definition(), compiled.relation(), compiled.contexts(),
+                    () -> members.forEach(member -> validateOwner.accept(member.hold())));
         }
         var fence = DatasetRetainedSourceAuthority.pinnedFence(version, candidate, members, compiled.relation(),
                 validateOwner);

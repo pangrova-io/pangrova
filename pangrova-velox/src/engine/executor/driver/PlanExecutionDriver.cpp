@@ -84,6 +84,7 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
   context->multipart_journals = config_.multipart_journals;
   context->storage_binding = config_.artifact_output_storage_binding;
   context->index_read_storage_by_node = config_.index_read_storage_by_node;
+  context->generated_input_witness_root = config_.generated_input_witness_root;
   context->tenant_id = config_.tenant_id;
   context->deadline_epoch_ms = config_.deadline_epoch_ms;
   context->max_threads = static_cast<uint32_t>(std::max<int32_t>(1, config_.resource_limit.max_threads));

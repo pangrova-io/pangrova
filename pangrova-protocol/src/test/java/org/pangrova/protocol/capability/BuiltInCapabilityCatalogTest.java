@@ -89,15 +89,15 @@ class BuiltInCapabilityCatalogTest {
 
         assertThat(build.getCapabilityId())
                 .isEqualTo("pangrova.artifact.build.generated_values");
-        assertThat(build.getSemanticVersion()).isEqualTo("2.0.0");
+        assertThat(build.getSemanticVersion()).isEqualTo("3.0.0");
         assertThat(build.getSignatureSha256()).hasSize(32);
         assertThat(overlay.getCapabilityId())
                 .isEqualTo("pangrova.generated-values.overlay");
-        assertThat(overlay.getSemanticVersion()).isEqualTo("2.0.0");
+        assertThat(overlay.getSemanticVersion()).isEqualTo("3.0.0");
         assertThat(overlay.getSignatureSha256()).hasSize(32);
         assertThat(format.getFormatId())
                 .isEqualTo("pangrova.generated-values.segment");
-        assertThat(format.getMajorVersion()).isEqualTo(2);
+        assertThat(format.getMajorVersion()).isEqualTo(3);
         assertThat(format.getSchemaSha256()).hasSize(32);
     }
 
@@ -105,18 +105,24 @@ class BuiltInCapabilityCatalogTest {
     void generatedNullContractsHaveReproducibleExactFingerprints() throws Exception {
         assertThat(BuiltInCapabilityCatalog.generatedValuesArtifactBuildPlanRef()
                 .getSignatureSha256().toByteArray()).isEqualTo(digest(
-                "pangrova.artifact.build.generated_values@2.0.0:"
-                + "SOURCE_MAP(BIGINT,nullable VECTOR(FP32))->GENERATED_VALUES_V2[0],"
-                + "ROW_LOCATORS[1];retain_null_locator;report_v2"));
+                "pangrova.artifact.build.generated_values@3.0.0:"
+                + "SOURCE_MAP(BIGINT,nullable VECTOR(FP32),nullable VARCHAR)->GENERATED_VALUES_V3[0],"
+                + "ROW_LOCATORS[1];observe_exact_model_input_utf8_sha256;retain_null_locator;report_v2"));
         assertThat(BuiltInCapabilityCatalog.generatedValuesArtifactFormat()
+                .getSchemaSha256().toByteArray()).isEqualTo(digest(
+                "pangrova.generated-values.segment@3:PGGENV03;"
+                + "u32le(schema=3,kind=1,dimension,validity_encoding=1);u64le(rows);"
+                + "lsb_first_validity_bitmap_zero_padding;dense_fp32le;null_payload_positive_zero;"
+                + "row_input_presence_u8_and_sha256_raw32;null_input_zero_digest"));
+        assertThat(BuiltInCapabilityCatalog.historicalGeneratedValuesArtifactFormat()
                 .getSchemaSha256().toByteArray()).isEqualTo(digest(
                 "pangrova.generated-values.segment@2:PGGENV02;"
                 + "u32le(schema=2,kind=1,dimension,validity_encoding=1);u64le(rows);"
                 + "lsb_first_validity_bitmap_zero_padding;dense_fp32le;null_payload_positive_zero"));
         assertThat(BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef()
                 .getSignatureSha256().toByteArray()).isEqualTo(digest(
-                "pangrova.generated-values.overlay@2.0.0:physical_source_object_row_position_exact_join;"
-                + "GENERATED_VALUES_V2_nullable_vector;retain_null_rows;fail_closed_missing_duplicate"));
+                "pangrova.generated-values.overlay@3.0.0:physical_source_object_row_position_exact_join;"
+                + "GENERATED_VALUES_V2_V3_nullable_vector;retain_null_rows;fail_closed_missing_duplicate"));
     }
 
     private static byte[] digest(String contract) throws Exception {

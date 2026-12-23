@@ -502,7 +502,7 @@ jobs:
                        IndependentLancePartitionDatasetE2ETest IndependentMaterializedDatasetE2ETest \
                        'IndependentMixedPhysicalDatasetE2ETest#exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses+exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses+threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs+threeFormatMaterializationRetainsTheOriginalSelections' \
                        'PaimonMixedDatasetServiceIntegrationTest#originalStageWorkerVersionsDriveOrdinaryDerivedDatasetPublication' \
-                       'IndependentDerivedStageMediaE2ETest#approvedDerivedMediaAndItsSqlRowsReopenThenDenyWithdrawnLineage' \
+                       'IndependentDerivedStageMediaE2ETest#approvedDerivedMediaAndItsSqlRowsReopenThenDenyWithdrawnLineage+retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows' \
                        'IndependentManagedStageDatasetE2ETest#actualManagedStagePublicationEnablesOriginalDatasetWindowAndFlight' \
                        IndependentManagedBlobPublicationE2ETest \
                        'IndependentPaimonDatasetSnapshotE2ETest#qualifiedS3SnapshotHistoryMatchesOriginalSdkReceiptsAcrossPackagedProcesses' \

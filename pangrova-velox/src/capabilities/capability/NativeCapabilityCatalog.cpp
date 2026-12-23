@@ -132,22 +132,28 @@ constexpr char kBm25FormatSignature[] =
     "\xBB\x30\x1A\x0B\x16\x81\x11\x06";
 
 constexpr char kGeneratedValuesBuildSignature[] =
-    "\x8B\x22\xE6\x2D\x0A\x4A\x22\x8C"
-    "\x69\xB8\xED\xC3\xC9\xE8\x92\x04"
-    "\x81\xBD\x6B\x83\xC5\x4D\x16\x8A"
-    "\xEB\x6E\x62\xB0\xFA\xBC\xBD\x5F";
+    "\xA0\xB5\xCF\x59\xAB\x06\x5F\xF9"
+    "\xC0\xF5\x56\x3D\x36\x92\x8C\x8B"
+    "\x17\x4A\x69\xF8\x43\x43\xBD\xA9"
+    "\xE0\x1F\x04\xAE\xF4\xE1\x70\xBE";
 
 constexpr char kGeneratedValuesFormatSignature[] =
+    "\xCA\xE2\x78\x4D\x46\x6A\x07\x68"
+    "\x4E\xEC\x1E\xB9\x51\x17\x47\x8B"
+    "\xDC\x34\xBD\x44\x66\x56\x76\xB4"
+    "\xA4\xEA\xB0\x67\xCF\x6B\x00\x42";
+
+constexpr char kGeneratedValuesHistoricalFormatSignature[] =
     "\x39\x69\x97\xD5\x1C\x3A\x82\x4E"
     "\x49\xBD\x93\xB1\x2C\xAD\x27\x11"
     "\xA1\x14\xB9\x4F\xF8\xA5\x2A\xB9"
     "\x57\x82\x9F\x4A\xAB\x08\x16\x98";
 
 constexpr char kGeneratedValuesOverlaySignature[] =
-    "\x02\x33\xB8\x1F\x55\xD5\xF5\x48"
-    "\xC0\xD4\x83\xB4\xDA\x2B\xC8\xC7"
-    "\x55\x7A\xE7\x42\xC1\x6D\xF1\x9E"
-    "\xF3\xBA\x73\x68\x4A\x19\x8F\xF5";
+    "\x7F\x20\x07\x48\x06\xBF\x67\x48"
+    "\xFD\xAA\x72\x7E\xB5\x3D\xDE\xFE"
+    "\xC4\x67\xEE\x72\x78\x4D\xCD\x92"
+    "\xC4\x6D\x08\x30\xC0\x37\xF8\xF0";
 
 constexpr char kTabularExportSignature[] =
     "\x21\x4E\xFE\x8E\x4A\xAB\x98\xCD"
@@ -864,6 +870,11 @@ pangrova::protocol::v2::ArtifactFormatRef generatedValuesArtifactFormat() {
       generatedValuesArtifactFormatSignature());
 }
 
+pangrova::protocol::v2::ArtifactFormatRef historicalGeneratedValuesArtifactFormat() {
+  return annArtifactFormat(kGeneratedValuesArtifactFormatId, 2,
+      std::string(kGeneratedValuesHistoricalFormatSignature, 32));
+}
+
 pangrova::protocol::v2::CapabilityDescriptor
 generatedValuesArtifactBuildDescriptor() {
   using namespace pangrova::protocol::v2;
@@ -887,6 +898,7 @@ generatedValuesArtifactBuildDescriptor() {
       ->mutable_list()
       ->mutable_type()
       ->mutable_fp32();
+  setArgumentType(descriptor.add_arguments(), "model_input", "VARCHAR");
   descriptor.set_deterministic(true);
   descriptor.set_retry_class(RETRY_CLASS_IDEMPOTENT);
   descriptor.set_required_privilege("SELECT");
@@ -931,6 +943,7 @@ pangrova::protocol::v2::CapabilityDescriptor generatedValuesOverlayDescriptor() 
   descriptor.mutable_limits()->set_max_input_bytes(2ULL * 1024 * 1024 * 1024);
   descriptor.mutable_limits()->set_max_output_bytes(2ULL * 1024 * 1024 * 1024);
   *descriptor.add_supported_artifact_formats() = generatedValuesArtifactFormat();
+  *descriptor.add_supported_artifact_formats() = historicalGeneratedValuesArtifactFormat();
   return descriptor;
 }
 

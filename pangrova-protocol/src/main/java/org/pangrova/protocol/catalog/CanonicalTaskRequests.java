@@ -40,7 +40,8 @@ public final class CanonicalTaskRequests {
     /** Private whole-source selections rely on the independently qualified original Worker.
      * Generic task cloning must not substitute another process without the original stage planner. */
     public static boolean requiresOriginalWorkerPlacement(TaskRequest task) {
-        return task.getSplitsList().stream().anyMatch(ExternalLanceReadQualification::isCandidate)
+        return GeneratedInputWitnessReadContract.directLeaf(task).isPresent()
+                || task.getSplitsList().stream().anyMatch(ExternalLanceReadQualification::isCandidate)
                 || task.getSplitsList().stream().anyMatch(split -> split.hasExternalPaimonRead())
                 || IcebergEqualityReadContract.containsCandidate(task)
                 || PaimonOssLogicalReadContract.containsCandidate(task)
@@ -183,7 +184,7 @@ public final class CanonicalTaskRequests {
             throw new IllegalArgumentException("TaskRequest must not be null");
         }
         if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()
-                || request.hasWorkerLocalRetainedFile()) {
+                || request.hasWorkerLocalRetainedFile() || request.hasWorkerLocalGeneratedInputWitnessRead()) {
             throw new IllegalArgumentException("Network tasks must not contain Worker-local storage bindings");
         }
         CanonicalProtocolIdentity.validate(request.getProtocol());

@@ -826,6 +826,9 @@ final class QueryBootstrap {
         progress.step("control-buffer", () -> {
             if (controlPlaneResultBuffer != null) controlPlaneResultBuffer.close();
         });
+        progress.step("generated-witness-fetcher", () -> {
+            if (generatedInputWitnessFetcher != null) generatedInputWitnessFetcher.close();
+        });
         progress.step("transport-allocator", () ->
                 CoordinatorShutdownSequence.closeTransportAllocator(controlPlaneResultAllocator));
     }
@@ -1491,6 +1494,60 @@ final class QueryBootstrap {
     QueryManager queryManager() { return queryManager; }
     QueryAuditServices queryAuditServices() { return queryAuditServices; }
     TaskStatusReceiver taskStatusReceiver() { return taskStatusReceiver; }
+    private org.pangrova.coordinator.feature.GeneratedInputWitnessDispatchOwner generatedInputWitness;
+    private org.pangrova.transport.client.FlightResultFetcher generatedInputWitnessFetcher;
+
+    void installGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole role) {
+        if (generatedInputWitness != null || trainingDatasetReads == null
+                || !(stateJournal instanceof org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal)) {
+            throw new IllegalStateException(
+                    "Generated witness requires the original durable Dataset and query journal");
+        }
+        var tls = config.shuffleTlsConfig();
+        if (tls == null) {
+            throw new IllegalStateException("Generated witness requires the authenticated Flight transport");
+        }
+        var fetcher = new org.pangrova.transport.client.FlightResultFetcher(
+                new org.pangrova.transport.client.security.ResultTransportSecurity(
+                        true, tls.rootCa(), tls.certificateChain(), tls.privateKey()));
+        try {
+            var owner = new org.pangrova.coordinator.feature.GeneratedInputWitnessDispatchOwner(
+                    queryDispatcher, taskTracker, stateJournal::appendTaskIssuancesSync, role,
+                    java.time.Clock.systemUTC());
+            queryExecutionBootstrap.trainingDatasetService().installNativeGeneratedWitness(owner,
+                    (parent, detail, dispatch, deadlineEpochMs, requireCurrent) -> {
+                        var state = queryManager.getStateMachine(parent.queryId());
+                        if (state == null || !state.hasJournalOwnership() || state.journalGrant() == null
+                                || state.isTerminal()) {
+                            throw new IllegalStateException("Generated witness requires its original active parent");
+                        }
+                        var grant = state.journalGrant();
+                        long deadline = Math.min(deadlineEpochMs, Math.min(grant.expiresAt().toEpochMilli(),
+                                System.currentTimeMillis() + java.time.Duration.ofSeconds(
+                                        config.effectiveTaskTimeoutSeconds()).toMillis()));
+                        return org.pangrova.server.coordinator.governance.GeneratedInputWitnessFlightReadback.execute(
+                                queryManager, fetcher, parent, grant, detail, deadline, dispatch, requireCurrent)
+                                .stream().map(row ->
+                                        new org.pangrova.coordinator.feature.TrainingDatasetStatementService
+                                                .NativeWitnessRow(
+                                                row.sourceObjectId(), row.ordinal(), row.physicalPosition(),
+                                                row.inputSha256())).toList();
+                    });
+            generatedInputWitnessFetcher = fetcher;
+            generatedInputWitness = owner;
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeAll(failure, fetcher::close);
+            throw failure;
+        }
+    }
+
+    org.pangrova.protocol.http.TaskFileCustodyReply proveGeneratedInputWitness(
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
+            org.pangrova.protocol.http.TaskFileCustodyRequest proof, org.pangrova.protocol.v2.TaskRequest retained) {
+        if (generatedInputWitness == null) throw new IllegalStateException("Generated witness is not enrolled");
+        return generatedInputWitness.prove(peer, proof, retained);
+    }
+
     CoordinatorTaskTracker taskTracker() { return taskTracker; }
 
     ExternalIcebergIssuedReadVerifier externalIcebergVerifier(

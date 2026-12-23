@@ -48,6 +48,15 @@ final class DatasetNativeGeneratedValueAuthority {
     void require(String tenant, DatasetExternalMediaDerivation recipe,
             TrainingDatasetDefinitionValidator.Definition definition, AuthorizedRelation relation,
             TrainingDatasetSourceRetention.SourceContext context, ConnectorReadSelection selected) {
+        prepare(tenant, recipe, definition, relation, context, selected);
+        // The new read must remain closed until the original signed Worker and the actual returned Stage
+        // roster are integrated into this authority's fresh publication and reopen checks.
+        throw invalid("Native generated derivation requires trusted original Worker input witness readback");
+    }
+
+    PreparedWitness prepare(String tenant, DatasetExternalMediaDerivation recipe,
+            TrainingDatasetDefinitionValidator.Definition definition, AuthorizedRelation relation,
+            TrainingDatasetSourceRetention.SourceContext context, ConnectorReadSelection selected) {
         var receipt = Objects.requireNonNull(recipe.nativeGeneratedValue());
         var table = definition.primary().name();
         if (definition.sources().size() != 1 || !receipt.sourceId().equals(table.toString())
@@ -94,13 +103,29 @@ final class DatasetNativeGeneratedValueAuthority {
         GeneratedValueSourceEvidence.validate(table, connector, sourceMetadata, pin, context.deployment());
         var sourceSplits = splits.enumerateSelected(table, receipt.sourceSnapshot(), connector, selected,
                 context.deployment()).stream().map(split -> decode(split.canonicalSplitBytes())).toList();
-        requirePublishedBinding(tenant, recipe, declaration, selectedDefinition, receipt, verified, dependency,
-                sourceSplits);
-        // A correct published generation and retained model are necessary, not
-        // proof that this Stage's selected bytes were its actual model input.
-        // Do not admit the new derivation contract until the original Worker
-        // readback is authorized, fenced and reconciled with the Stage root.
-        throw invalid("Native generated derivation requires trusted original Worker input witness readback");
+        var detail = requirePublishedBinding(tenant, recipe, declaration, selectedDefinition, receipt, verified,
+                dependency, sourceSplits);
+        var hold = new GeneratedInputWitnessDispatchOwner.SourceHold() {
+            @Override
+            public void retain(String childExecutionId) {
+                requireCurrent();
+                jobs.retainGeneratedValueSnapshotPinForExecution(tenant, verified.manifest().jobId(),
+                        receipt.artifactId(), receipt.generation(), receipt.sourceId(), receipt.sourceSnapshot(),
+                        pin.source().catalogDeploymentSha256(), pin.source().proof(), childExecutionId);
+                requireCurrent();
+            }
+
+            @Override
+            public void requireCurrent() {
+                var current = load(jobs, tenant, receipt);
+                if (!verified.manifest().equals(current.manifest()) || !verified.dispatch().equals(current.dispatch())
+                        || !pin.sameOrigin(current.pin().reservation())) {
+                    throw invalid("Original generated witness publication or source owner changed");
+                }
+                GeneratedValueSourceEvidence.validate(table, connector, sourceMetadata, pin, context.deployment());
+            }
+        };
+        return new PreparedWitness(detail, hold);
     }
 
     private static void requireSourceOwner(DatasetExternalMediaDerivation.NativeGeneratedValue receipt,
@@ -114,13 +139,20 @@ final class DatasetNativeGeneratedValueAuthority {
         }
     }
 
-    private void requirePublishedBinding(String tenant, DatasetExternalMediaDerivation recipe,
+    private org.pangrova.protocol.v2.GeneratedInputWitnessReadDetail requirePublishedBinding(
+            String tenant, DatasetExternalMediaDerivation recipe,
             WriteDeclarationSnapshot declaration, GeneratedColumnDefinition selectedDefinition,
             DatasetExternalMediaDerivation.NativeGeneratedValue receipt, Verified verified,
             GenerationDependencySet dependency, java.util.List<DataSplit> sourceSplits) {
         // The existing publication owner validates concrete complete split coverage,
         // output format, immutable manifest, dependencies and original write template.
-        var result = new PublishedGenerationBindingResolver(jobs).resolveTemplate(
+        if (verified.manifest().rowCount() > DatasetNativeInputRoster.MAX_ROWS
+                || verified.manifest().totalBytes() > DatasetNativeInputRoster.MAX_READ_BYTES
+                || sourceSplits.size() > DatasetNativeInputRoster.MAX_ROWS) {
+            throw invalid("Native generated input proof exceeds its original cohort budget");
+        }
+        var resolver = new PublishedGenerationBindingResolver(jobs);
+        var result = resolver.resolveTemplate(
                 new PublishedGenerationBindingResolver.GenerationResolutionIntent(tenant, receipt.artifactId(),
                         GenerationOutputTypeIds.GENERATED_COLUMN_VALUES, receipt.generation(), receipt.sourceId(),
                         receipt.sourceSnapshot(), GenerationSourceCoverage.COMPLETE_GENERATION,
@@ -133,7 +165,24 @@ final class DatasetNativeGeneratedValueAuthority {
         }
         requireArtifact(receipt, selectedDefinition, result.binding());
         requireModel(receipt, recipe.modelSha256(), selectedDefinition, verified.dispatch());
+        // Reuse the exact original publication materializer. This binds every
+        // physical source and companion object before requesting any Worker.
+        var template = org.pangrova.protocol.v2.OperatorBinding.newBuilder()
+                .setPlanNodeId("generated-input-proof")
+                .addArtifacts(result.binding()).build();
+        var bound = resolver.materializeForTasks(tenant, java.util.List.of(template),
+                java.util.List.of(sourceSplits)).get(0).get(0).getArtifacts(0);
+        var detail = org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract.detail(
+                "generated-input-proof", bound);
+        if (detail.getRowCount() != verified.manifest().rowCount()
+                || detail.getObjectReadBytes() != verified.manifest().totalBytes()) {
+            throw invalid("Native generated input proof differs from the original published extent");
+        }
+        return detail;
     }
+
+    record PreparedWitness(org.pangrova.protocol.v2.GeneratedInputWitnessReadDetail detail,
+            GeneratedInputWitnessDispatchOwner.SourceHold source) {}
 
     record Verified(GenerationManifest manifest, GenerationDispatchSpec dispatch, GeneratedValueSnapshotPin pin) {}
 

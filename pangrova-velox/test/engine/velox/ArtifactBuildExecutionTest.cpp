@@ -387,23 +387,27 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableGeneratedValuesAndLocators) {
   unsigned scenario = 0;
   for (const auto& validity :
        {std::vector<uint8_t>{1, 1}, std::vector<uint8_t>{0, 1},
-        std::vector<uint8_t>{0, 0}, std::vector<uint8_t>{0, 0}}) {
-    const bool denied = scenario++ == 3;
+        std::vector<uint8_t>{0, 0}, std::vector<uint8_t>{0, 0}, std::vector<uint8_t>{1, 1}}) {
+    const auto current = scenario++;
+    const bool denied = current == 3;
+    const bool wrong_format = current == 4;
     const std::string source_object = scenario == 1
         ? std::string(300, 's')
         : "source-file-9";
     pangrova::test::TestTempDirectory directory;
     facebook::velox::test::VectorMaker maker(pool_.get());
     auto first = maker.rowVector(
-        {std::string(kPhysicalRowPositionColumnName), "generated_value"},
+        {std::string(kPhysicalRowPositionColumnName), "generated_value", "model_input"},
         {maker.flatVector<int64_t>({3}),
-         maker.arrayVector<float>({{1.0F, 2.0F}})});
+         maker.arrayVector<float>({{1.0F, 2.0F}}), maker.flatVector<std::string>({"alpha"})});
     auto second = maker.rowVector(
-        {std::string(kPhysicalRowPositionColumnName), "generated_value"},
+        {std::string(kPhysicalRowPositionColumnName), "generated_value", "model_input"},
         {maker.flatVector<int64_t>({8}),
-         maker.arrayVector<float>({{3.0F, 4.0F}})});
+         maker.arrayVector<float>({{3.0F, 4.0F}}), maker.flatVector<std::string>({"beta"})});
     first->childAt(1)->setNull(0, validity[0] == 0);
     second->childAt(1)->setNull(0, validity[1] == 0);
+    first->childAt(2)->setNull(0, validity[0] == 0);
+    second->childAt(2)->setNull(0, validity[1] == 0);
     auto values = std::make_shared<facebook::velox::core::ValuesNode>(
         "generated-values", std::vector<facebook::velox::RowVectorPtr>{first, second},
         true);
@@ -417,7 +421,7 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableGeneratedValuesAndLocators) {
     config.output.set_source_snapshot("snapshot-9");
     config.output.set_staging_uri((directory.path() / "objects").string());
     *config.output.mutable_format() =
-        capability::generatedValuesArtifactFormat();
+        wrong_format ? capability::historicalGeneratedValuesArtifactFormat() : capability::generatedValuesArtifactFormat();
     *config.output.mutable_row_locator() =
         capability::physicalRowLocatorContract();
     config.output.add_expected_source_object_ids(source_object);
@@ -435,6 +439,7 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableGeneratedValuesAndLocators) {
         std::make_shared<artifact::ArtifactWorkReportState>();
     config.row_position_channel = 0;
     config.generated_value_channel = 1;
+    config.generated_input_channel = 2;
     config.generated_value_dimension = denied ? 2048 : 2;
     config.max_rows = 100;
 
@@ -454,10 +459,11 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableGeneratedValuesAndLocators) {
         });
     task->start(1);
     task->taskCompletionFuture().wait();
-    if (denied) {
+    if (denied || wrong_format) {
       ASSERT_TRUE(task->error());
       EXPECT_NE(task->errorMessage().find(
-                    "dense materialization exceeds memory grant"),
+                    wrong_format ? "requires current witnessed artifact format"
+                                 : "dense materialization exceeds memory grant"),
                 std::string::npos);
       EXPECT_FALSE(config.task.report_state->snapshot().has_value());
       continue;
@@ -481,13 +487,25 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableGeneratedValuesAndLocators) {
                 output.size_bytes());
     }
     EXPECT_NE(report->outputs(0).object_id(), report->outputs(1).object_id());
-    auto restored = artifact::GeneratedValueSegment::read(
-        report->outputs(0).opaque_uri(), 2, 2, report->outputs(0).size_bytes());
-    EXPECT_EQ(restored.validity, validity);
-    EXPECT_EQ(restored.values,
-              (std::vector<float>{
-                  validity[0] ? 1.0F : 0.0F, validity[0] ? 2.0F : 0.0F,
-                  validity[1] ? 3.0F : 0.0F, validity[1] ? 4.0F : 0.0F}));
+    artifact::GeneratedValueSegmentReader restored(report->outputs(0).opaque_uri(), 2, 2,
+        report->outputs(0).size_bytes(), artifact::GeneratedValueSegment::kInputWitnessSchemaVersion);
+    restored.validateAll();
+    for (size_t row = 0; row < 2; ++row) {
+      std::array<float, 2> actual{};
+      EXPECT_EQ(restored.readRow(row, actual), validity[row] != 0);
+      EXPECT_EQ(actual[0], validity[row] ? static_cast<float>(row * 2 + 1) : 0.0F);
+      EXPECT_EQ(actual[1], validity[row] ? static_cast<float>(row * 2 + 2) : 0.0F);
+      const auto witness = restored.readInputWitness(row);
+      EXPECT_EQ(witness.present, validity[row]);
+      // Independent known SHA-256 values of the actual source-map input.
+      const auto expected = row == 0 ? std::string("\x8e\xd3\xf6\xad\x68\x5b\x95\x9e"
+          "\xad\x70\x22\x51\x8e\x1a\xf7\x6c\xd8\x16\xf8\xe8\xec\x7c\xcd\xda"
+          "\x1e\xd4\x01\x8e\x8f\x22\x23\xf8", 32)
+          : std::string("\xf4\x4e\x64\xe7\x5f\x39\x48\xe9\xf7\x3f\x8d\xfa\x94\x72\x1c\x4c"
+                        "\xe8\xcb\xb4\xf2\x65\xc4\x79\x0c\x70\x2b\x2d\x41\xcf\xbf\x27\x53", 32);
+      EXPECT_EQ(std::string(reinterpret_cast<const char*>(witness.sha256.data()), witness.sha256.size()),
+          validity[row] ? expected : std::string(32, '\0'));
+    }
     EXPECT_EQ(artifact::RowLocatorSidecar::readPhysicalRowPositions(
                   report->outputs(1).opaque_uri(), 2),
               (std::vector<uint64_t>{3, 8}));

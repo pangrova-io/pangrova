@@ -349,6 +349,8 @@ public final class CoordinatorBootstrap {
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
         query.start(processStore == null ? null : processStore.identity());
+        var witnessRole = snapshotGeneratedInputWitnessRole();
+        if (witnessRole != null) query.installGeneratedInputWitness(witnessRole);
         var originalRead = snapshotOriginalReadRelease();
         if (originalRead.result() != null) {
             query.installOrdinaryQueryContinuation(originalRead.result(), originalRead.compute());
@@ -468,11 +470,12 @@ public final class CoordinatorBootstrap {
         if (blobRoles.ossFlight() != null) {
             result.configureOssBlobFlight(blobRoles.ossFlight());
         }
-        if (ossTensorRole != null) {
+        var tensorRole = snapshotOssTensorRole();
+        if (tensorRole != null) {
             if (metadataDataSource == null || ha.haService() == null) {
                 throw new IllegalStateException("Public OSS tensor requires the durable Dataset query owner");
             }
-            result.configureOssTensor(ossTensorRole);
+            result.configureOssTensor(tensorRole);
         }
         var originalRoles = new java.util.ArrayList<
                 org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime>();
@@ -1137,6 +1140,18 @@ public final class CoordinatorBootstrap {
                 acceptance.cohorts(), verified.observedArtifacts().inventorySha256());
     }
 
+    private org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole generatedInputWitnessRole;
+
+    synchronized void configureGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole role) {
+        if (generatedInputWitnessRole != null || !lifecycle.canConfigureStartup() || !config.role().isQuery()
+                || !config.metadataEnabled() || config.transport().fileCustodyPeerRoster().isEmpty()
+                || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+            throw new IllegalStateException("Generated witness requires authenticated durable query ownership");
+        }
+        config.requireAuthenticatedTenancy();
+        generatedInputWitnessRole = java.util.Objects.requireNonNull(role);
+    }
+
     private org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole blobFlightRole;
 
     synchronized void configureBlobFlight(TrustedReleaseEvidence.VerifiedRole verified) {
@@ -1198,6 +1213,15 @@ public final class CoordinatorBootstrap {
             throw new IllegalStateException("Public OSS tensor requires the original custody peer roster");
         }
         ossTensorRole = java.util.Objects.requireNonNull(role);
+    }
+
+    private synchronized org.pangrova.protocol.catalog.LanceOssTensorReadQualification snapshotOssTensorRole() {
+        return ossTensorRole;
+    }
+
+    private synchronized org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole
+            snapshotGeneratedInputWitnessRole() {
+        return generatedInputWitnessRole;
     }
 
     private record BlobReadRoles(org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole flight,
@@ -1563,9 +1587,11 @@ public final class CoordinatorBootstrap {
                         metadataDataSource)::retain, events,
                         config.realtimeEventIoBudget().enabled()
                                 ? nativeDatasetControl::requireRealtimeEventProof : null,
-                        query::proveOriginalHistoryRead,
-                        blobReads.flight() == null && blobReads.ossFlight() == null
-                                ? null : query::proveOriginalRetainedBlobResult,
+                        new org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange.IndependentReadProofs(
+                                query::proveOriginalHistoryRead,
+                                blobReads.flight() == null && blobReads.ossFlight() == null
+                                        ? null : query::proveOriginalRetainedBlobResult,
+                                snapshotGeneratedInputWitnessRole() == null ? null : query::proveGeneratedInputWitness),
                         nativeDatasetControl::requireJointOfficialIndexReceipt);
     }
 

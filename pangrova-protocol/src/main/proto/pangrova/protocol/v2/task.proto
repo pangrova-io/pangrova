@@ -155,6 +155,16 @@ message TaskRequest {
   WorkerLocalRetainedFile worker_local_retained_file = 27;
   // Original durable public typed OSS Dataset read; no provider credentials.
   LanceOssTensorSnapshotAdmission lance_oss_tensor_snapshot = 28;
+  // Worker -> JNI only, after the independently confirmed original generated read.
+  WorkerLocalGeneratedInputWitnessRead worker_local_generated_input_witness_read = 29;
+}
+
+message WorkerLocalGeneratedInputWitnessRead {
+  bytes task_sha256 = 1;
+  bytes detail_sha256 = 2;
+  string original_generation_root = 3;
+  uint64 object_read_bytes = 4;
+  uint64 row_count = 5;
 }
 
 // One ordinary read stage over a single original Dataset hold. The canonical task

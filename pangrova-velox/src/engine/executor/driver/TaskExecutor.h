@@ -199,6 +199,8 @@ struct TaskExecutorConfig {
   std::string training_read_storage_binding;
   // Populated only for the separately admitted single retained Blob producer.
   std::string retained_blob_read_storage_binding;
+  // Original local generated proof scope, populated only from the verified Worker-local marker.
+  std::string generated_input_witness_root;
   std::string trace_id;  // Propagated from Java via JNI for tracing.
   std::string span_id;   // Parent span ID from Java for trace chain continuity.
   // Trusted coordinator identity propagated by the internally authenticated

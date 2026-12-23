@@ -127,7 +127,7 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void startGeneratedTables(IndependentLocalProcesses processes, SharedAiProvider provider)
+    static void startGeneratedTables(IndependentLocalProcesses processes, SharedAiProvider provider)
             throws Exception {
         processes.configureLocalMaterializedArtifactRoot();
         processes.allowModel(SharedAiProvider.EMBEDDING_LOGICAL_MODEL);

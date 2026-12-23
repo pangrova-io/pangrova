@@ -4,6 +4,9 @@
 #include <openssl/evp.h>
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <array>
 #include <limits>
 #include <map>
@@ -15,6 +18,11 @@
 #include <google/protobuf/descriptor.pb.h>
 
 #include "engine/executor/driver/TaskExecutor.h"
+#include "capabilities/artifact/GeneratedInputWitnessReadOperator.h"
+#include "capabilities/artifact/GeneratedValueSegment.h"
+#include "capabilities/artifact/RowLocatorSidecar.h"
+#include "TestTempDirectory.h"
+#include "substrait/plan.pb.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/EmbeddingVectorContract.h"
 #include "command/task/TaskRequestParser.h"
@@ -227,6 +235,118 @@ proto::TaskRequest validRequest() {
   request.mutable_resource_grant()->set_cpu_slots(2);
   request.mutable_resource_grant()->set_native_memory_bytes(1024 * 1024);
   return request;
+}
+
+TEST(ParseTaskConfigTest, GeneratedWitnessReadRequiresExactOriginalMarkerAndLocalObjects) {
+  pangrova::test::TestTempDirectory directory;
+  const auto base = std::filesystem::canonical(directory.path());
+  const std::string artifactId = "generated-values-" + std::string(64, '1');
+  const std::string generation(64, '2');
+  const auto tenant = "tenant-a";
+  const auto root = base / "v2" / "tenants" / toHex(sha256(tenant)).substr(0, 32) /
+      "artifacts" / artifactId / ("generation-" + generation);
+  std::filesystem::create_directories(root);
+  const auto valuesPath = root / "temporary-values";
+  const auto locatorPath = root / "temporary-locators";
+  std::array<float, 2> values{1.0f, 2.0f};
+  std::array<uint8_t, 1> validity{1};
+  artifact::GeneratedValueInputWitness witness{};
+  witness.present = 1;
+  const auto inputDigest = sha256("alpha");
+  std::copy(inputDigest.begin(), inputDigest.end(), witness.sha256.begin());
+  std::array<artifact::GeneratedValueInputWitness, 1> witnesses{witness};
+  artifact::GeneratedValueSegment::writeWithInputWitnesses(valuesPath.string(), values, validity, 1, 2, witnesses);
+  std::array<uint64_t, 1> positions{7};
+  artifact::RowLocatorSidecar::writePhysicalRowPositions(locatorPath.string(), positions);
+  proto::RelationDetailEnvelope envelope;
+  envelope.set_schema_version(1);
+  auto* read = envelope.mutable_generated_input_witness_read();
+  read->set_plan_node_id("generated-witness");
+  read->set_row_count(1);
+  *read->mutable_output_schema() = artifact::generatedInputWitnessReadSchema();
+  auto* original = read->mutable_artifact();
+  original->set_artifact_id(artifactId);
+  original->set_artifact_type("GENERATED_COLUMN_VALUES");
+  original->set_generation(generation);
+  original->set_source_id("source-table");
+  original->set_source_snapshot("snapshot");
+  original->set_read_epoch(std::string(64, '0'));
+  original->mutable_manifest_checksum()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  original->mutable_manifest_checksum()->set_digest(std::string(32, '\0'));
+  *original->mutable_format() = capability::generatedValuesArtifactFormat();
+  *original->mutable_row_locator() = capability::physicalRowLocatorContract();
+  auto* dim = original->add_properties();
+  dim->set_name("vector_dimension");
+  dim->mutable_value()->set_int64_value(2);
+  auto addObject = [&](const std::filesystem::path& path, std::string role, uint32_t ordinal) {
+    std::ifstream input(path, std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    input.close();
+    const auto digest = sha256(content);
+    const auto finalPath = root / (role + "-" + toHex(digest) + ".bin");
+    std::filesystem::rename(path, finalPath);
+    auto* object = original->add_split_objects();
+    object->set_object_id(role);
+    object->set_scope(proto::ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT);
+    object->set_source_object_id("physical-source");
+    object->set_object_role(role);
+    object->set_ordinal(ordinal);
+    object->set_row_count(1);
+    object->set_size_bytes(content.size());
+    object->set_opaque_uri(finalPath.string());
+    object->mutable_checksum()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+    object->mutable_checksum()->set_digest(digest);
+    read->set_object_read_bytes(read->object_read_bytes() + content.size());
+  };
+  addObject(valuesPath, "GENERATED_VALUES", 0);
+  addObject(locatorPath, "ROW_LOCATORS", 1);
+  const auto bindingDigest = sha256(original->SerializeAsString());
+  original->mutable_binding_checksum()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  original->mutable_binding_checksum()->set_digest(bindingDigest);
+  EXPECT_NO_THROW(artifact::requireGeneratedInputWitnessRead(*read, root.string(), tenant));
+
+  substrait::Plan plan;
+  plan.mutable_version()->set_producer("Pangrova/0.1.0");
+  plan.mutable_version()->set_minor_number(51);
+  auto* planRoot = plan.add_relations()->mutable_root();
+  for (const auto& name : read->output_schema().names()) planRoot->add_names(name);
+  planRoot->mutable_input()->mutable_extension_leaf()->mutable_detail()->PackFrom(envelope);
+
+  auto task = validRequest();
+  task.mutable_attempt()->set_stage_id(0);
+  task.mutable_attempt()->set_partition_id(0);
+  auto* worker = task.mutable_attempt()->mutable_worker_execution_identity();
+  worker->set_admission_domain_id("00000000-0000-0000-0000-000000000001");
+  worker->set_incarnation_id("00000000-0000-0000-0000-000000000002");
+  task.mutable_execution_options()->set_direct_result_output(true);
+  task.set_substrait_plan(plan.SerializeAsString());
+  task.mutable_substrait_plan_checksum()->set_digest(sha256(task.substrait_plan()));
+  task.mutable_resource_grant()->set_shuffle_buffer_bytes(1024 * 1024);
+  task.mutable_resource_grant()->set_fill_keys(1);
+  task.mutable_resource_grant()->set_object_store_read_bytes(read->object_read_bytes());
+  auto identity = creationIdentity(task);
+  const auto taskDigest = identity.admission_seal().canonical_request_checksum().digest();
+  EXPECT_THROW(taskConfigFromRequest(task, taskDigest), std::exception);
+  auto* marker = task.mutable_worker_local_generated_input_witness_read();
+  marker->set_task_sha256(taskDigest);
+  marker->set_detail_sha256(sha256(read->SerializeAsString()));
+  marker->set_original_generation_root(root.string());
+  marker->set_object_read_bytes(read->object_read_bytes());
+  marker->set_row_count(1);
+  EXPECT_EQ(creationIdentity(task).SerializeAsString(), identity.SerializeAsString());
+  EXPECT_EQ(taskConfigFromRequest(task, taskDigest).generated_input_witness_root, root.string());
+  EXPECT_THROW(taskConfigFromRequest(task, std::string(32, 'x')), std::exception);
+  auto substituted = task;
+  substituted.mutable_worker_local_generated_input_witness_read()->set_original_generation_root(base.string());
+  EXPECT_THROW(taskConfigFromRequest(substituted, taskDigest), std::exception);
+  auto over = task;
+  over.mutable_resource_grant()->set_object_store_read_bytes(read->object_read_bytes() + 1);
+  EXPECT_THROW(taskConfigFromRequest(over, taskDigest), std::exception);
+  const auto oldPath = std::filesystem::path(original->split_objects(0).opaque_uri());
+  const auto moved = oldPath.parent_path() / "displaced";
+  std::filesystem::rename(oldPath, moved);
+  std::filesystem::create_symlink(moved, oldPath);
+  EXPECT_THROW(taskConfigFromRequest(task, taskDigest), std::exception);
 }
 
 TEST(ParseTaskConfigTest, CopyStagingDigestCannotBypassWorkerStaging) {

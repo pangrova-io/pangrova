@@ -404,6 +404,19 @@ public final class WorkerComponentRefs {
         }
     }
 
+    private java.util.Optional<org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole> generatedInputWitness =
+            java.util.Optional.empty();
+
+    public java.util.Optional<org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole> generatedInputWitness() {
+        return generatedInputWitness;
+    }
+
+    /** Trusted startup only; ordinary source/index roles never install this proof. */
+    public void installGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole role) {
+        if (generatedInputWitness.isPresent()) throw new IllegalStateException("Generated witness already configured");
+        generatedInputWitness = java.util.Optional.of(java.util.Objects.requireNonNull(role));
+    }
+
     private java.util.Optional<NativeIndexReadEnrollment> nativeIndexRead = java.util.Optional.empty();
 
     public java.util.Optional<NativeIndexReadEnrollment> nativeIndexRead() {

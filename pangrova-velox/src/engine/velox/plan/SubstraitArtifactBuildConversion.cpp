@@ -88,8 +88,8 @@ VeloxPlanConverter::convertArtifactBuild(
         detail.input_fields_size() == 0 ||
         detail.invocation().arguments_size() != 0)) ||
       (!is_tabular_export &&
-       (detail.input_fields_size() != 2 ||
-        detail.invocation().arguments_size() != 2))) {
+       (detail.input_fields_size() != (is_generated_values ? 3 : 2) ||
+        detail.invocation().arguments_size() != (is_generated_values ? 3 : 2)))) {
     throw std::runtime_error(
         "VeloxPlanConverter: invalid artifact build relation");
   }
@@ -230,7 +230,7 @@ VeloxPlanConverter::convertArtifactBuild(
     const bool supported_argument = argument.name() == "row_position" ||
         (is_vector && argument.name() == "vector") ||
         (is_bm25 && argument.name() == "text") ||
-        (is_generated_values && argument.name() == "generated_value");
+        (is_generated_values && (argument.name() == "generated_value" || argument.name() == "model_input"));
     if (!supported_argument ||
         !argument.expression().has_selection() ||
         !argument.expression().selection().has_direct_reference() ||
@@ -281,6 +281,14 @@ VeloxPlanConverter::convertArtifactBuild(
            facebook::velox::TypeKind::REAL)) {
     throw std::runtime_error(
         "VeloxPlanConverter: generated-value build requires an ARRAY(REAL) value");
+  }
+  if (is_generated_values &&
+      (!channels.contains("model_input") ||
+       channels.at("model_input") == channels.at("generated_value") ||
+       channels.at("model_input") == channels.at("row_position") ||
+       detail.input_fields(2) != logical_input->nameOf(channels.at("model_input")) ||
+       input_type->childAt(channels.at("model_input"))->kind() != facebook::velox::TypeKind::VARCHAR)) {
+    throw std::runtime_error("VeloxPlanConverter: generated-value build requires exact VARCHAR model input");
   }
   if (is_bm25 && input_type->childAt(channels.at("text"))->kind() !=
           facebook::velox::TypeKind::VARCHAR) {
@@ -558,6 +566,7 @@ VeloxPlanConverter::convertArtifactBuild(
     config.ivf_pq = ivf_pq;
   } else if (is_generated_values) {
     config.generated_value_channel = channels.at("generated_value");
+    config.generated_input_channel = channels.at("model_input");
     config.generated_value_dimension = generated_value_dimension;
     config.max_rows = pangrova::capability::kGeneratedValuesArtifactMaxRows;
   } else if (is_tabular_export) {

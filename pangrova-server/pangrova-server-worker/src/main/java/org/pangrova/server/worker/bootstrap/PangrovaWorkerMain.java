@@ -61,6 +61,7 @@ public final class PangrovaWorkerMain {
                     args, pangrovaConfig, config.fileStorageConfig());
             var nativeIndexWrite = WorkerNativeIndexOutputDeployment.load(args, config.workerId());
             var nativeIndexRead = WorkerNativeIndexReadDeployment.load(args, config.workerId());
+            var generatedInputWitness = WorkerGeneratedInputWitnessDeployment.load(args, config.workerId());
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
             try {
                 var datasets = WorkerDatasetReleaseDeployment.loadForStartup(args,
@@ -108,6 +109,7 @@ public final class PangrovaWorkerMain {
                         .ifPresent(bootstrap::installQualifiedIcebergMixedRead);
                 nativeIndexWrite.ifPresent(bootstrap::installQualifiedNativeIndexWrite);
                 nativeIndexRead.ifPresent(bootstrap::installQualifiedNativeIndexRead);
+                generatedInputWitness.ifPresent(bootstrap::installQualifiedGeneratedInputWitness);
                 Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
                 bootstrap.start();
             } catch (Exception | Error failure) {
