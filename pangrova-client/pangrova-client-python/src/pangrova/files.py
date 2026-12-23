@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -13,15 +13,14 @@ from itertools import islice
 from operator import index
 import re
 from typing import BinaryIO
-from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from uuid import UUID
-from urllib.request import HTTPHandler, HTTPSHandler, ProxyHandler, Request, build_opener
-from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from http.client import HTTPException
 import ssl
 
 from ._file_identity import bounded_identity_text, file_space_name, relative_object_path
-from ._http import _NoRedirect, _read_bounded, RestTransport
+from ._file_worker_http import FileWorkerHttp
+from ._http import _read_bounded, RestTransport
 from .client import Client, _positive
 from .errors import ConnectionError, PangrovaError, ProtocolError, RequestError, _close_preserving
 from .models import integer, text
@@ -402,25 +401,6 @@ def _origin(value: str, allow_insecure: bool) -> str:
     return value.rstrip("/")
 
 
-class _WorkerHTTPHandler(HTTPHandler):
-    def __init__(self, block_bytes: int):
-        super().__init__()
-        self._block_bytes = block_bytes
-
-    def http_open(self, request):
-        return self.do_open(HTTPConnection, request, blocksize=self._block_bytes)
-
-
-class _WorkerHTTPSHandler(HTTPSHandler):
-    def __init__(self, context: ssl.SSLContext, block_bytes: int):
-        super().__init__(context=context)
-        self._worker_context = context
-        self._block_bytes = block_bytes
-
-    def https_open(self, request):
-        return self.do_open(HTTPSConnection, request, context=self._worker_context, blocksize=self._block_bytes)
-
-
 class FileClient:
     """Use short-lived signed grants, never backend keys or Coordinator auth on Worker requests.
 
@@ -444,11 +424,8 @@ class FileClient:
             raise ValueError("FILE chunk size must be between 1 byte and 8 MiB")
         self._chunk_bytes = chunk_bytes
         context = ssl.create_default_context(cafile=ca_file)
-        # stdlib otherwise pulls file-like request bodies in 8 KiB blocks, even when
-        # the upload source has a larger bounded chunk. Keep the same HTTP/TLS owner.
-        request_block_bytes = min(chunk_bytes, _WORKER_REQUEST_BLOCK_BYTES)
-        self._opener = build_opener(ProxyHandler({}), _NoRedirect(), _WorkerHTTPHandler(request_block_bytes),
-                                    _WorkerHTTPSHandler(context, request_block_bytes))
+        self._worker_http = FileWorkerHttp(context, min(chunk_bytes, _WORKER_REQUEST_BLOCK_BYTES))
+        client._adopt_file_transport(self._worker_http)
 
     def _grant(self, location: FileLocation | _ListingPrefix, operation: str) -> _Grant:
         _, payload = self._client._request_json("POST", location.access_path,
@@ -480,36 +457,35 @@ class FileClient:
         fields = {"descriptor": grant.descriptor, "signature": grant.signature} if query_grant else {}
         if query:
             fields.update(query)
-        url = grant.origin + "/v1/file-space/" + resource
+        path = "/v1/file-space/" + resource
         if fields:
-            url += "?" + urlencode(fields)
-        req = Request(url, method=method, headers=headers or {}, data=data)
-        try:
-            response = self._opener.open(req, timeout=self._remaining(grant))
-        except HTTPError as exc:
-            code = None
+            path += "?" + urlencode(fields)
+        reuse_ack = resource.startswith("multipart/") and method in {"POST", "PUT"}
+        timeout = self._remaining(grant)
+        with ExitStack() as stack:
             try:
-                if exc.code == 429 and resource == "multipart/part" and method == "PUT":
-                    detail = RestTransport._decode(_read_bounded(exc, 1024, "FILE Worker admission"))
-                    if (set(detail) == {"error_code", "error_type", "message"}
-                            and detail["error_code"] == "FILE-0008" and detail["error_type"] == "USER_ERROR"
-                            and type(detail["message"]) is str):
-                        code = "FILE-0008"
-            except (ProtocolError, HTTPException, OSError):
-                pass  # Absence of complete Worker admission evidence remains ambiguous.
-            finally:
-                exc.close()
-            raise RequestError(exc.code, code, "FILE Worker rejected authorized operation") from None
-        except (URLError, HTTPException, OSError) as exc:
-            raise ConnectionError("FILE Worker request could not complete") from None
-        primary = None
-        try:
+                response = stack.enter_context(self._worker_http.request(
+                    grant.origin, path, method, headers or {}, data, timeout, reuse_ack=reuse_ack))
+            except (HTTPException, OSError):
+                raise ConnectionError("FILE Worker request could not complete") from None
+            if not 200 <= response.status < 300:
+                code = self._admission_refusal_code(response, resource, method)
+                raise RequestError(response.status, code, "FILE Worker rejected authorized operation")
             yield response
-        except BaseException as exc:
-            primary = exc
-            raise
-        finally:
-            _close_preserving(response.close, primary)
+
+    @staticmethod
+    def _admission_refusal_code(response, resource: str, method: str) -> str | None:
+        if response.status != 429 or resource != "multipart/part" or method != "PUT":
+            return None
+        try:
+            detail = RestTransport._decode(_read_bounded(response, 1024, "FILE Worker admission"))
+            if (set(detail) == {"error_code", "error_type", "message"}
+                    and detail["error_code"] == "FILE-0008" and detail["error_type"] == "USER_ERROR"
+                    and type(detail["message"]) is str):
+                return "FILE-0008"
+        except (ProtocolError, HTTPException, OSError):
+            pass  # Absence of complete Worker admission evidence remains ambiguous.
+        return None
 
     @staticmethod
     def _read(response, limit: int) -> bytes:

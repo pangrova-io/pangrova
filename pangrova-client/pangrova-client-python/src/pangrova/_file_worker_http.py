@@ -1,0 +1,91 @@
+"""Own exact-origin Worker connections independently of Coordinator credentials."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
+from select import select
+from ssl import SSLContext, SSLSocket
+from threading import Lock
+from time import monotonic
+from urllib.parse import urlsplit
+
+from .errors import PangrovaError
+
+_IDLE_SECONDS = 2.0
+
+
+class FileWorkerHttp:
+    """Keep at most one idle socket, never retry a request, and discard uncertain responses."""
+
+    def __init__(self, context: SSLContext, block_bytes: int):
+        self._context = context
+        self._block_bytes = block_bytes
+        self._lock = Lock()
+        self._idle: tuple[str, HTTPConnection, float] | None = None
+        self._closed = False
+
+    def _borrow(self, origin: str, timeout: float, reuse_ack: bool) -> HTTPConnection:
+        old = None
+        with self._lock:
+            if self._closed:
+                raise PangrovaError("FILE Worker transport is closed")
+            if reuse_ack and self._idle is not None:
+                host, old, deadline = self._idle
+                self._idle = None
+                sock = old.sock
+                if host == origin and monotonic() < deadline and sock is not None:
+                    try:
+                        # EOF or unsolicited inbound data makes an idle connection ineligible.
+                        if not select((sock,), (), (), 0)[0] and not (
+                                isinstance(sock, SSLSocket) and sock.pending()):
+                            old.timeout = timeout
+                            sock.settimeout(timeout)
+                            return old
+                    except (OSError, ValueError):
+                        pass  # No request was sent, so a fresh connection remains safe.
+            parsed = urlsplit(origin)
+            if parsed.scheme == "https":
+                connection = HTTPSConnection(parsed.hostname, parsed.port, timeout=timeout,
+                                             context=self._context, blocksize=self._block_bytes)
+            else:
+                connection = HTTPConnection(parsed.hostname, parsed.port, timeout=timeout,
+                                            blocksize=self._block_bytes)
+        if old is not None:
+            old.close()
+        return connection
+
+    def _release(self, origin: str, connection: HTTPConnection, reusable: bool) -> None:
+        with self._lock:
+            if reusable and not self._closed and self._idle is None and connection.sock is not None:
+                self._idle = origin, connection, monotonic() + _IDLE_SECONDS
+                return
+        connection.close()
+
+    @contextmanager
+    def request(self, origin: str, path: str, method: str, headers: dict[str, str],
+                data, timeout: float, *, reuse_ack: bool) -> Iterator[HTTPResponse]:
+        """Issue exactly one origin-form request; only exact read-to-end JSON ACKs can return a socket."""
+        connection = self._borrow(origin, timeout, reuse_ack)
+        reusable = False
+        try:
+            if not reuse_ack:
+                headers = {**headers, "Connection": "close"}
+            connection.request(method, path, body=data, headers=headers)
+            with connection.getresponse() as response:
+                lengths = response.headers.get_all("Content-Length", ())
+                framed_ack = (reuse_ack and response.status == 200 and not response.will_close
+                              and not response.headers.get_all("Transfer-Encoding")
+                              and len(lengths) == 1 and response.length is not None and response.length > 0)
+                yield response
+                reusable = framed_ack and response.isclosed() and response.length == 0
+        finally:
+            self._release(origin, connection, reusable)
+
+    def close(self) -> None:
+        """Seal new requests and close the idle socket; admitted requests retain their timeout."""
+        with self._lock:
+            self._closed = True
+            idle = self._idle
+            self._idle = None
+        if idle is not None:
+            idle[1].close()

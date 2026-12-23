@@ -396,13 +396,23 @@ class MultipartFixture:
         self.fail_part = False
         self.part_admission_error = None
         self.fail_complete = False
+        self.drop_part_reply = False
+        self.worker_peers = []
 
     @contextmanager
-    def worker(self):
+    def worker(self, tls=None):
         import json
+        import socket
+        import ssl
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1" if tls else "HTTP/1.0"
+
+            def setup(self):
+                super().setup()
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
             def log_message(self, *args):
                 pass
 
@@ -414,6 +424,7 @@ class MultipartFixture:
                 self.wfile.write(payload)
 
             def do_POST(self):
+                owner.worker_peers.append(self.client_address)
                 length = int(self.headers["Content-Length"])
                 body = json.loads(self.rfile.read(length))
                 owner.requests.append((self.command, self.path, body))
@@ -435,6 +446,7 @@ class MultipartFixture:
                     self.send_error(404)
 
             def do_PUT(self):
+                owner.worker_peers.append(self.client_address)
                 query = parse_qs(urlsplit(self.path).query)
                 size = length = int(self.headers["Content-Length"])
                 digest = hashlib.sha256()
@@ -454,6 +466,9 @@ class MultipartFixture:
                 owner.part_digests.append(digest.hexdigest())
                 number = int(query["partNumber"][0])
                 owner.requests.append((self.command, self.path, dict(self.headers)))
+                if owner.drop_part_reply:
+                    self.close_connection = True
+                    return
                 if owner.fail_part:
                     self.send_json({}, 503)
                     return
@@ -465,10 +480,14 @@ class MultipartFixture:
                 self.end_headers()
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*tls)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}"
+            yield f"https://localhost:{server.server_port}" if tls else f"http://127.0.0.1:{server.server_port}"
         finally:
             server.shutdown()
             thread.join()
@@ -489,6 +508,50 @@ class MultipartFixture:
 
 class MultipartClientTest(unittest.TestCase):
     location = FileClientTest.location
+
+    def test_tls_multipart_reuses_only_complete_ack_and_does_not_replay_a_lost_reply(self):
+        import io
+        from pathlib import Path
+        from pangrova.files import MultipartOutcomeUncertain
+
+        root = Path(__file__).resolve().parents[3]
+        tls_root = root / ("pangrova-testing/pangrova-testing-integration-tests/"
+                           "src/test/resources/shuffle-fixture/tls")
+        tls = str(tls_root / "localhost-cert.pem"), str(tls_root / "localhost-key.pem")
+        fixture = MultipartFixture(part_size=4)
+        with fixture.worker(tls) as origin, coordinator(fixture.coord(origin), tls) as url:
+            with Client(url, ca_file=tls[0], token="coordinator-only") as client:
+                files = FileClient(client, worker_origins=[origin], ca_file=tls[0], chunk_bytes=2)
+                source = io.BytesIO(b"abcdefghijkl")
+                durable = []
+                receipt = files.begin_upload(self.location, total_bytes=12, content_type="image/png")
+                receipt = files.bind_upload_source(receipt, source, durable.append)
+                first = files.upload_next_part(receipt, source, durable.append)
+                second = files.upload_next_part(first, source, durable.append)
+                self.assertEqual(len(set(fixture.worker_peers)), 1)
+                self.assertEqual(len(fixture.worker_peers), 3)
+                first_queries = [parse_qs(urlsplit(req[1]).query) for req in fixture.requests if req[0] == "PUT"]
+                self.assertEqual([q["descriptor"] for q in first_queries], [["grant-2"], ["grant-3"]])
+                for request in fixture.requests[1:]:
+                    self.assertNotIn("Authorization", request[2])
+                fixture.drop_part_reply = True
+                with self.assertRaises(MultipartOutcomeUncertain) as lost:
+                    files.upload_next_part(second, source, durable.append)
+                self.assertEqual(lost.exception.receipt.part_attempted, 3)
+                self.assertEqual(durable[-1], lost.exception.receipt)
+                self.assertEqual(fixture.part_sizes, [4, 4, 4])
+                self.assertEqual(fixture.completion_calls, 0)
+                with self.assertRaises(ValueError):
+                    files.upload_next_part(durable[-1], source, durable.append)
+                self.assertEqual(len(fixture.worker_peers), 4)
+                self.assertIsNone(files._worker_http._idle)
+            with Client(url, ca_file=tls[0]) as next_client:
+                new_files = FileClient(next_client, worker_origins=[origin], ca_file=tls[0])
+                new_files.begin_upload(self.location, total_bytes=4, content_type="image/png")
+                idle_socket = new_files._worker_http._idle[1].sock
+                self.assertGreaterEqual(idle_socket.fileno(), 0)
+            self.assertEqual(idle_socket.fileno(), -1)
+            self.assertIsNone(new_files._worker_http._idle)
 
     def test_only_the_worker_pre_provider_rejection_restores_the_original_receipt(self):
         import io

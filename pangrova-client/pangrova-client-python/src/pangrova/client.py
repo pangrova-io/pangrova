@@ -15,9 +15,11 @@ from time import monotonic, sleep
 from uuid import uuid4
 from urllib.parse import quote, urlencode
 from urllib.error import URLError
+from weakref import WeakSet
 
 from .media import MediaRef, resolve_media
 from ._flight import FlightBatchStream, DEFAULT_FLIGHT_MESSAGE_BYTES, MAXIMUM_FLIGHT_MESSAGE_BYTES
+from ._file_worker_http import FileWorkerHttp
 from .catalog import (CatalogCollectionLimits, CatalogMetadataCursor, ExtendedColumnDescription,
                       DEFAULT_COLLECTION_LIMITS, MAX_SCHEMA_NAMES, MAX_SCHEMA_BYTES,
                       collect, remaining, require_schema_bounds, sorted_unique)
@@ -183,6 +185,7 @@ class Client:
                 self._defaults[key] = value
         self._branch_routes: dict[str, str | None] = {}
         self._streams: set[FlightBatchStream] = set()
+        self._file_transports: WeakSet[FileWorkerHttp] = WeakSet()
         self._stream_lock = Lock()
         self._closed = False
 
@@ -202,6 +205,13 @@ class Client:
         with self._stream_lock:
             self._streams.discard(stream)
 
+    def _adopt_file_transport(self, transport: FileWorkerHttp) -> None:
+        with self._stream_lock:
+            if self._closed:
+                transport.close()
+                raise PangrovaError("Client is closed")
+            self._file_transports.add(transport)
+
     def close(self) -> None:
         # Closing the owner and adopting a successfully opened stream are
         # mutually exclusive. Never hold the registry lock during native
@@ -211,14 +221,16 @@ class Client:
                 return
             self._closed = True
             active_streams = tuple(self._streams)
+            file_transports = tuple(self._file_transports)
+            self._file_transports.clear()
         failures = []
-        for stream in active_streams:
+        for resource in (*file_transports, *active_streams):
             try:
-                stream.close()
+                resource.close()
             except Exception as exc:
                 failures.append(exc)
         if failures:
-            raise PangrovaError("One or more Flight streams could not be closed") from failures[0]
+            raise PangrovaError("One or more Client connections or streams could not be closed") from failures[0]
 
     def _request_json(self, method: str, path: str, *, body: dict | None = None,
                       headers: dict[str, str] | None = None,
