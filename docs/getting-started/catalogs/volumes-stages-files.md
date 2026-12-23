@@ -149,6 +149,26 @@ identical selection may be replayed without starting a different import; a
 different selection requires a new UUID. No object URI, credentials, or
 provider access grants belong in the request.
 
+## Paged Stage import intake
+
+For an explicit large source list, use the same import ID for these requests:
+
+1. Sort the complete source selection by `relativePath` (Java string order). Split it into pages of 128 sources,
+   except the last page, which contains the remainder. The complete selection still has a 4,096-source limit.
+2. Compute `selectionSha256` as lowercase SHA-256 of compact UTF-8 JSON for the **complete** selection.
+   The exact field order is `mode`, `sources`; each source uses `relativePath`, `immutableVersionId`, `sizeBytes`
+   in that order. Use literal JSON `null` for absent expectations and do not ASCII-escape Unicode. Java callers
+   can use `StageSourceSelection.intakeSha256()`.
+3. Send `PUT /v1/stage-imports/{importId}/intake/{ordinal}`, starting at ordinal 0. Each request has
+   `stageId`, `destinationTableId`, `sourceCount`, `selectionSha256`, and that page's typed `selection`. The body
+   must not exceed 512 KiB. Retries of identical pages are idempotent. Existing page content cannot be replaced.
+4. Send `POST /v1/stage-imports/{importId}/seal-intake` with no body. Only a complete, ordered, authorized selection
+   matching the commitment enters the original import queue. Continue with the ordinary metadata progress endpoint.
+
+Before sealing, no Worker HEAD, write grant, or import dispatch is made for the draft; a page is an expectation, not
+a provider receipt. This protocol batches logical metadata, not object bytes. Reuse the original ID after a dropped
+connection. For a different source selection, use a new import ID.
+
 ## Stage import metadata progress
 
 When the explicitly configured Stage import runtime is available, the submitting

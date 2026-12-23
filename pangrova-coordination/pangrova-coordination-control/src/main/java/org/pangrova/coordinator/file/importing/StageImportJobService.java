@@ -223,6 +223,37 @@ public final class StageImportJobService implements AutoCloseable {
         return status(jobs.submit(submission, current(submission)));
     }
 
+    /** Accepts only an authenticated bounded page; unsealed submissions cannot dispatch. */
+    public StageImportJobStore.IntakeReceipt intake(String tenantId, UserIdentity authenticated,
+            StageImportRequest request, StageImportJobStore.IntakePage page) {
+        requirePublic();
+        if (!request.selection().equals(page.selection())) {
+            throw new IllegalArgumentException("Stage intake page differs");
+        }
+        var submission = authority.resolve(tenantId, authenticated, request);
+        if (!submission.importId().equals(request.importId()) || !submission.tenantId().equals(tenantId)
+                || !submission.principal().equals(authenticated.principal())
+                || !submission.stageId().equals(request.stageId())
+                || !submission.destination().tableId().equals(request.destinationTableId().toString())
+                || !submission.selection().equals(request.selection())) {
+            throw new AccessDeniedException("Stage intake authority differs");
+        }
+        return jobs.intake(submission, page, () -> requireIntakeAuthority(submission, authenticated));
+    }
+
+    /** Resolves the original durable header and activates only the authenticated canonical complete selection. */
+    public Status sealIntake(UUID id, String tenant, UserIdentity authenticated) {
+        requirePublic();
+        return status(jobs.sealIntake(id, tenant, authenticated.principal(),
+                submission -> requireIntakeAuthority(submission, authenticated)));
+    }
+
+    private void requireIntakeAuthority(StageImportJobStore.Submission submission, UserIdentity authenticated) {
+        requireMode(submission);
+        exactWriteHandoff.ifPresent(handoff -> handoff.requireDestination(submission));
+        requireDiscoveryActor(authenticated, authority.currentDiscovery(submission));
+    }
+
     /** Reports import status under its current original authority. */
     public Status describe(UUID id, String tenantId, UserIdentity authenticated) {
         requirePublic();

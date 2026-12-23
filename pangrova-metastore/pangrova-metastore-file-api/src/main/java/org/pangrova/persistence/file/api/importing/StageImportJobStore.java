@@ -70,6 +70,34 @@ public interface StageImportJobStore {
     /** Defer a temporarily blocked job without losing its immutable progress. */
     void defer(UUID importId, ExecutionAnchor anchor);
 
+    /** One bounded contribution to the same Stage intake owner, not a verified provider observation. */
+    record IntakePage(int ordinal, int sourceCount, String selectionSha256, StageSourceSelection selection) {
+        public IntakePage {
+            Sha256Digests.requireSha256(selectionSha256, "Stage intake selection");
+            Objects.requireNonNull(selection);
+            if (sourceCount < 1 || sourceCount > StageImportManifest.MAX_SOURCES
+                    || ordinal < 0 || ordinal >= (sourceCount + MAX_PAGE_SOURCES - 1) / MAX_PAGE_SOURCES
+                    || selection.sources().size()
+                            != Math.min(MAX_PAGE_SOURCES, sourceCount - ordinal * MAX_PAGE_SOURCES)) {
+                throw new IllegalArgumentException("Invalid Stage intake page");
+            }
+        }
+    }
+
+    /** Logical bounded progress, deliberately excluding source versions, paths and Worker credentials. */
+    record IntakeReceipt(UUID importId, int pagesReceived, int pagesExpected, boolean sealed) {}
+
+    /** Reserves the original import ID or appends an exact page, under current authority. */
+    default IntakeReceipt intake(Submission submission, IntakePage page, Runnable reauthorize) {
+        throw new IllegalStateException("Stage intake is not available");
+    }
+
+    /** Atomically replaces the unsealed draft with the original canonical Stage submission. */
+    default Job sealIntake(UUID importId, String tenantId, String principal,
+            java.util.function.Consumer<Submission> reauthorize) {
+        throw new IllegalStateException("Stage intake is not available");
+    }
+
     int MAX_PAGE_SOURCES = 128;
 
     static void requirePage(int offset, int limit) {
@@ -187,6 +215,12 @@ public interface StageImportJobStore {
             return expectation(observed.relativePath()).map(expected ->
                     expected.immutableVersionId().equals(observed.immutableVersion())
                             && expected.sizeBytes().longValue() == observed.sizeBytes()).orElse(true);
+        }
+
+        /** Reuses the exact authorized import header while sealing its complete canonical selection. */
+        public Submission withSelection(StageSourceSelection sources) {
+            return new Submission(importId, tenantId, principal, stageId, stageRevision, profileName,
+                    profileIncarnation, profileRevision, destination, backendSha256, publicationMode, sources);
         }
 
         public String executionId() { return "stage-import:" + importId; }

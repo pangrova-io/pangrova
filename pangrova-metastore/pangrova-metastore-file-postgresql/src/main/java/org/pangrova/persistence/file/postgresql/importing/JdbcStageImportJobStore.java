@@ -36,7 +36,7 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
                 SELECT submission_json::text,discovered_at,manifest_sha256,cancel_requested,terminal,
                        child_submission_started,
                        (SELECT abort_code FROM stage_import_manifests m WHERE m.import_id=j.import_id)
-                FROM stage_import_jobs j WHERE import_id=?
+                FROM stage_import_jobs j WHERE import_id=? AND intake_sealed
                 """;
     private static final String LOCK_JOB = FIND_JOB + " FOR UPDATE";
     private static final int MAX_RUNNABLE = 256;
@@ -68,6 +68,21 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
             Job job = required(connection, submission.importId(), true);
             if (!job.submission().equals(submission)) throw denied();
             return job;
+        });
+    }
+
+    @Override
+    public IntakeReceipt intake(Submission submission, IntakePage page, Runnable reauthorize) {
+        return transaction(null, connection -> JdbcStageImportIntake.store(connection, submission, page,
+                reauthorize));
+    }
+
+    @Override
+    public Job sealIntake(UUID id, String tenantId, String principal,
+            java.util.function.Consumer<Submission> reauthorize) {
+        return transaction(null, connection -> {
+            JdbcStageImportIntake.seal(connection, id, tenantId, principal, reauthorize);
+            return required(connection, id, true);
         });
     }
 
@@ -132,7 +147,7 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
         return transaction(null, connection -> {
             try (var query = connection.prepareStatement("""
                     SELECT job.import_id FROM stage_import_jobs job
-                    WHERE job.terminal IS NULL AND job.next_poll_at<=clock_timestamp()
+                    WHERE job.intake_sealed AND job.terminal IS NULL AND job.next_poll_at<=clock_timestamp()
                         AND job.submission_json->>'publicationMode'=?
                         AND (? OR job.submission_json->>'publicationMode'<>'EXACT_VERSIONED' OR NOT EXISTS (
                             SELECT 1 FROM stage_import_write_bindings frozen WHERE frozen.import_id=job.import_id
@@ -404,7 +419,7 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
         }
     }
 
-    private static String encode(Object value) {
+    static String encode(Object value) {
         try {
             return JSON.writeValueAsString(value);
         } catch (JsonProcessingException failure) {
@@ -412,7 +427,7 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
         }
     }
 
-    private static Submission decodeSubmission(String value) {
+    static Submission decodeSubmission(String value) {
         try {
             return JSON.readerFor(Submission.class).with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                     .readValue(value);
@@ -421,7 +436,7 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
         }
     }
 
-    private static <T> T decode(String value, Class<T> type) {
+    static <T> T decode(String value, Class<T> type) {
         try {
             return JSON.readValue(value, type);
         } catch (JsonProcessingException failure) {

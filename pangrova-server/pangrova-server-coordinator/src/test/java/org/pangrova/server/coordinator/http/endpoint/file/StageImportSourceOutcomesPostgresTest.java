@@ -248,6 +248,111 @@ class StageImportSourceOutcomesPostgresTest {
         };
     }
 
+    @Test
+    void publicIntakeSealsOnlyItsCompleteExactOwnerSelection() throws Exception {
+        publicIntakeSealsOnlyItsCompleteExactOwnerSelection(MigratedPostgres.create());
+    }
+
+    void publicIntakeSealsOnlyItsCompleteExactOwnerSelection(DataSource db) throws Exception {
+        var fixture = new Fixture(db);
+        fixture.provisionManagedBase();
+        try (var service = fixture.service()) {
+            var resource = new StageImportsResource(service, new TenantResolver(fixture.tenants));
+            var config = new org.glassfish.jersey.server.ResourceConfig().register(resource)
+                    .register((jakarta.ws.rs.container.ContainerRequestFilter) request -> {
+                        String actor = request.getHeaderString("Fixture-Actor");
+                        if (actor != null) {
+                            request.setProperty(AuthenticationFilter.USER_IDENTITY_PROPERTY,
+                                    "bob".equals(actor) ? BOB : ALICE);
+                        }
+                    }).register(org.glassfish.jersey.jackson.JacksonFeature.class)
+                    .register(org.pangrova.server.coordinator.http.endpoint.CoordinatorExceptionMapper.class);
+            var handler = new org.eclipse.jetty.servlet.ServletContextHandler(
+                    org.eclipse.jetty.servlet.ServletContextHandler.NO_SESSIONS);
+            handler.setContextPath("/");
+            handler.addServlet(new org.eclipse.jetty.servlet.ServletHolder(
+                    new org.glassfish.jersey.servlet.ServletContainer(config)), "/*");
+            var endpoint = org.pangrova.transport.http.EmbeddedHttpServerFactory.create(0, handler);
+            endpoint.start();
+            try {
+                String base = "http://127.0.0.1:"
+                        + org.pangrova.transport.http.EmbeddedHttpServerFactory.getPort(endpoint) + "/v1/stage-imports/";
+                verifyStageHttpIntake(base, fixture);
+            } finally {
+                endpoint.stop();
+            }
+        }
+    }
+
+    private static void verifyStageHttpIntake(String base, Fixture fixture) throws Exception {
+        var paths = java.util.stream.IntStream.range(0, 129)
+                .mapToObj(i -> String.format(java.util.Locale.ROOT, "file%03d.pdf", i)).toList();
+        var complete = StageSourceSelection.discoverCurrent(paths);
+        String digest = complete.intakeSha256();
+        var a = StageSourceSelection.discoverCurrent(paths.subList(0, 128));
+        var b = StageSourceSelection.discoverCurrent(paths.subList(128, 129));
+        var original = fixture.submission;
+        var firstPage = intakeBody(original, digest, a);
+        var lastPage = intakeBody(original, digest, b);
+        var id = UUID.randomUUID();
+        var endpoint = base + id;
+        var client = java.net.http.HttpClient.newHttpClient();
+        assertThat(intakeHttp(client, endpoint + "/intake/0", "PUT", "{", "alice")).isEqualTo(400);
+        assertThat(intakeHttp(client, endpoint + "/intake/0", "PUT", firstPage, "alice")).isEqualTo(202);
+        assertThat(intakeHttp(client, endpoint + "/intake/0", "PUT", firstPage, "alice")).isEqualTo(202);
+        assertThat(intakeHttp(client, endpoint + "/intake/0", "PUT", firstPage, "bob")).isBetween(400, 499);
+        assertThat(fixture.jobs.runnable(StagePublicationMode.GOVERNED_CONTENT, 10)).doesNotContain(id);
+        assertThat(fixture.jobs.find(id, TENANT, ALICE.principal())).isEmpty();
+        var direct = new org.pangrova.common.client.stage.StageImportRequest(id, original.stageId(),
+                UUID.fromString(original.destination().tableId()), a);
+        String directBody = org.pangrova.common.json.CanonicalJsonMapper.writeValueAsStringUnchecked(direct);
+        assertThat(intakeHttp(client, base, "POST", directBody, "alice")).isBetween(400, 499);
+        assertThat(intakeHttp(client, endpoint + "/seal-intake", "POST", "", "alice")).isBetween(400, 499);
+        fixture.tenants.removeUserFromTenant(TENANT, ALICE.principal());
+        assertThat(intakeHttp(client, endpoint + "/intake/1", "PUT", lastPage, "alice")).isBetween(400, 499);
+        assertThat(intakeHttp(client, endpoint + "/seal-intake", "POST", "", "alice")).isBetween(400, 499);
+        assertThat(fixture.jobs.find(id, TENANT, ALICE.principal())).isEmpty();
+        fixture.tenants.addUserToTenant(TENANT, ALICE.principal(), TenantRole.MEMBER);
+        assertThat(intakeHttp(client, endpoint + "/intake/1", "PUT", lastPage, "alice")).isEqualTo(202);
+        assertThat(intakeHttp(client, endpoint + "/intake/1", "PUT",
+                intakeBody(original, digest, StageSourceSelection.discoverCurrent(List.of("mutant.pdf"))),
+                "alice")).isBetween(400, 499);
+        assertThat(intakeHttp(client, endpoint + "/seal-intake", "POST", "", "alice")).isEqualTo(202);
+        assertThat(intakeHttp(client, endpoint + "/seal-intake", "POST", "", "alice")).isEqualTo(202);
+        assertThat(intakeHttp(client, endpoint + "/intake/0", "PUT", firstPage, "alice")).isEqualTo(202);
+        var job = fixture.jobs.find(id, TENANT, ALICE.principal()).orElseThrow();
+        assertThat(job.submission().selection()).isEqualTo(complete);
+        assertThat(job.manifest()).isEmpty();
+        assertThat(job.discovered()).isEmpty();
+        assertThat(fixture.jobs.runnable(StagePublicationMode.GOVERNED_CONTENT, 10)).contains(id);
+        var wrong = base + UUID.randomUUID();
+        String wrongDigest = "e".repeat(64);
+        assertThat(intakeHttp(client, wrong + "/intake/0", "PUT", intakeBody(original, wrongDigest, a), "alice"))
+                .isEqualTo(202);
+        assertThat(intakeHttp(client, wrong + "/intake/1", "PUT", intakeBody(original, wrongDigest, b), "alice"))
+                .isEqualTo(202);
+        assertThat(intakeHttp(client, wrong + "/seal-intake", "POST", "", "alice")).isBetween(400, 499);
+        assertThat(fixture.jobs.find(UUID.fromString(wrong.substring(base.length())), TENANT, ALICE.principal()))
+                .isEmpty();
+    }
+
+    private static String intakeBody(StageImportJobStore.Submission original, String digest,
+            StageSourceSelection selection) {
+        return org.pangrova.common.json.CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of(
+                "stageId", original.stageId(), "destinationTableId", original.destination().tableId(),
+                "sourceCount", 129, "selectionSha256", digest, "selection", selection));
+    }
+
+    private static int intakeHttp(java.net.http.HttpClient client, String url, String method, String body, String actor)
+            throws Exception {
+        var response = client.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(url))
+                .timeout(Duration.ofSeconds(10)).header("Content-Type", "application/json")
+                .header("Fixture-Actor", actor).method(method, java.net.http.HttpRequest.BodyPublishers.ofString(body))
+                .build(), java.net.http.HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() >= 500) throw new AssertionError(response.statusCode() + " " + response.body());
+        return response.statusCode();
+    }
+
     private static final class Fixture {
         private final DataSource db;
         private final JdbcTenantStore tenants;
@@ -303,6 +408,31 @@ class StageImportSourceOutcomesPostgresTest {
                     id -> target.tableId().equals(id) ? Optional.of(target) : Optional.empty(),
                     fixturePort(TableAccessControl.class, "checkCanInsertIntoTable", null)),
                     new JdbcStageImportBaseReader(db), catalogs(), BACKEND, StagePublicationMode.GOVERNED_CONTENT);
+        }
+
+        void provisionManagedBase() throws Exception {
+            var destination = submission.destination();
+            String catalogSql = """
+                    INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision)
+                    VALUES('lake','CONNECTOR','lance','ACTIVE','{"warehouse":"s3://test-bucket/warehouse"}',?,1)
+                    """;
+            String schemaSql = "INSERT INTO managed_source_schemas VALUES ('lake',?,'tenant','data')";
+            String tableSql = """
+                    INSERT INTO managed_source_heads VALUES ('lake',?,'tenant','data','events',?,
+                        's3://test-bucket/warehouse/table.lance',1,2,1,0,decode(repeat('ab',32),'hex'),decode('01','hex'))
+                    """;
+            try (var connection = db.getConnection();
+                    var catalog = connection.prepareStatement(catalogSql);
+                    var schema = connection.prepareStatement(schemaSql);
+                    var table = connection.prepareStatement(tableSql)) {
+                catalog.setString(1, destination.catalogIncarnation());
+                catalog.executeUpdate();
+                schema.setString(1, destination.catalogIncarnation());
+                schema.executeUpdate();
+                table.setString(1, destination.catalogIncarnation());
+                table.setString(2, destination.physicalTableId());
+                table.executeUpdate();
+            }
         }
 
         StageImportJobService service() {

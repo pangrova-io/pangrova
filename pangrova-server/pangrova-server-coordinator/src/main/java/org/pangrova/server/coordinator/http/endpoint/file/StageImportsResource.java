@@ -78,6 +78,51 @@ public final class StageImportsResource {
         return response(Response.accepted(service.submit(actor.tenantId(), actor.identity(), parse(body))));
     }
 
+    /** Stores one bounded page without creating a runnable import or releasing any source ticket. */
+    @jakarta.ws.rs.PUT
+    @Path("/{importId}/intake/{ordinal}")
+    public Response intake(@PathParam("importId") String id, @PathParam("ordinal") int ordinal,
+            java.io.InputStream payload, @Context ContainerRequestContext context) throws java.io.IOException {
+        var actor = actor(context);
+        int maxBody = 512 * 1024;
+        byte[] data = payload.readNBytes(maxBody + 1);
+        if (data.length == 0 || data.length > maxBody) {
+            throw new IllegalArgumentException("Invalid Stage intake payload");
+        }
+        JsonNode body;
+        try {
+            body = JSON.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION).readTree(data);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
+            throw new IllegalArgumentException("Malformed Stage intake JSON", malformed);
+        }
+        if (body == null || !body.isObject() || body.size() != 5 || !body.path("sourceCount").isIntegralNumber()
+                || !body.path("sourceCount").canConvertToInt()) {
+            throw new IllegalArgumentException("Invalid Stage intake header");
+        }
+        var selection = org.pangrova.common.file.StageSourceSelection.fromWire(JSON.convertValue(body.path("selection"),
+                new com.fasterxml.jackson.core.type.TypeReference<java.util.Map<String, Object>>() {}));
+        var request = new StageImportRequest(uuid(id), uuid(requiredText(body, "stageId")),
+                uuid(requiredText(body, "destinationTableId")), selection);
+        var page = new org.pangrova.persistence.file.api.importing.StageImportJobStore.IntakePage(
+                ordinal, body.path("sourceCount").intValue(), requiredText(body, "selectionSha256"), selection);
+        return response(Response.accepted(service.intake(actor.tenantId(), actor.identity(), request, page)));
+    }
+
+    /** Verifies all immutable page commitments, then activates the existing canonical import. */
+    @POST
+    @Path("/{importId}/seal-intake")
+    public Response sealIntake(@PathParam("importId") String id, @Context ContainerRequestContext context) {
+        var actor = actor(context);
+        return response(Response.accepted(service.sealIntake(uuid(id), actor.tenantId(), actor.identity())));
+    }
+
+    private static String requiredText(JsonNode body, String name) {
+        var value = body.path(name).textValue();
+        if (value == null) throw new IllegalArgumentException("Stage intake requires " + name);
+        return value;
+    }
+
     /** Reports only exact logical progress, without source object URIs or bearer grants. */
     @GET
     @Path("/{importId}")

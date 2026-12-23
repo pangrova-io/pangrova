@@ -1,6 +1,8 @@
 package org.pangrova.common.file;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StageSourceSelectionMode;
+import org.pangrova.common.json.CanonicalJsonMapper;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
@@ -9,6 +11,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -71,6 +74,21 @@ public record StageSourceSelection(
     /** Requires every source to match its caller-observed immutable version and byte size. */
     public static StageSourceSelection expectedExact(List<Source> sources) {
         return new StageSourceSelection(StageSourceSelectionMode.EXPECTED_EXACT, sources);
+    }
+
+    /** SHA-256 of compact UTF-8 intake JSON in contract field order, including null expectations. */
+    @JsonIgnore
+    public String intakeSha256() {
+        var document = new LinkedHashMap<String, Object>();
+        document.put("mode", mode.name());
+        document.put("sources", sources.stream().map(source -> {
+            var member = new LinkedHashMap<String, Object>();
+            member.put("relativePath", source.relativePath());
+            member.put("immutableVersionId", source.immutableVersionId());
+            member.put("sizeBytes", source.sizeBytes());
+            return member;
+        }).toList());
+        return Sha256Digests.sha256Hex(CanonicalJsonMapper.writeValueAsStringUnchecked(document));
     }
 
     /** Canonical logical names, derived from the same typed source authority. */
