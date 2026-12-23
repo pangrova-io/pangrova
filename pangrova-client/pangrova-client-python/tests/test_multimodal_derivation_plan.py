@@ -241,16 +241,22 @@ class DerivationExecutionTest(unittest.TestCase):
         from pangrova import Client
         from test_client import CoordinatorFixture, coordinator
 
-        original, _ = self.compute(self.source_versions())
-        incremental, _ = self.compute(self.source_versions(camera={"calibration": "camera-c2"}),
-                                      prior_outputs=original.receipts)
-        full, _ = self.compute(self.source_versions(camera={"calibration": "camera-c2"}), full=True)
+        versions = self.source_versions(camera={"snapshot": "1" * 64}, audio={"snapshot": "2" * 64})
+        versions["unused"] = source("label-1", "c") | {"snapshot": "3" * 64}
+        original, _ = self.compute(versions)
+        current = versions | {"camera": versions["camera"] | {"calibration": "camera-c2"}}
+        incremental, _ = self.compute(current, prior_outputs=original.receipts)
+        full, _ = self.compute(current, full=True)
+        self.assertEqual(incremental.input_manifests, {"1" * 64, "2" * 64})
         roster = {row.job: row.output_sha256 for row in incremental.receipts}
         staged = {"external_media": {"members": [
             {"memberId": row.job, "objectSha256": row.output_sha256,
              "object": {"sizeBytes": len(row.payload)}, "offset": 0, "length": len(row.payload)}
             for row in incremental.receipts]},
-                  "external_media_derivation": {"outputMembers": roster, "programSha256": "7" * 64,
+                  "external_media_derivation": {"original": {"catalog": "lake", "schema": "training",
+                                                             "dataset": "raw_frames", "version": 1,
+                                                             "manifestSha256": "1" * 64, "mediaRootSha256": "6" * 64},
+                                                "outputMembers": roster, "programSha256": "7" * 64,
                                                 "parametersSha256": incremental.candidate_sha256, "outputSchemaSha256": "9" * 64,
                                                 "programVersion": "proof ' v1"}}
         fixture = CoordinatorFixture()
@@ -259,6 +265,15 @@ class DerivationExecutionTest(unittest.TestCase):
         with coordinator(fixture) as url, Client(url, token="fixture", allow_insecure=True, query_timeout=2) as client:
             with self.assertRaisesRegex(ValueError, "qualified destination"):
                 publish_verified_outputs(client, "lake.training.samples; DELETE", 3, staged, incremental, full)
+            for manifest in ("3" * 64, "4" * 64, None):
+                with self.subTest(manifest=manifest):
+                    unrelated = json.loads(json.dumps(staged))
+                    unrelated["external_media_derivation"]["original"]["manifestSha256"] = manifest
+                    with self.assertRaisesRegex(ValueError, "was not an input"):
+                        publish_verified_outputs(client, "lake.training.samples", 3, unrelated, incremental, full)
+            forged_receipt = replace(full, input_manifests=frozenset({"3" * 64}))
+            with self.assertRaisesRegex(ValueError, "same entire frozen candidate"):
+                publish_verified_outputs(client, "lake.training.samples", 3, staged, incremental, forged_receipt)
             corrupted = json.loads(json.dumps(staged))
             corrupted["external_media"]["members"][0]["objectSha256"] = "0" * 64
             with self.assertRaisesRegex(ValueError, "staged output roster"):

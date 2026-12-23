@@ -369,7 +369,9 @@ full recomputation, and checks that unaffected outputs stay reusable.
 After staging outputs through the original authorized write workflow, use
 `publish_verified_outputs` with the prepared Dataset definition. Set
 `parametersSha256` to the execution's pinned candidate digest, which includes
-the source and job identities. The helper checks the complete qualified output
+the source and job identities. The recipe's original Dataset manifest must be
+an actual input referenced by the verified computation, not an unrelated or
+unused release. The helper checks the complete qualified output
 roster, including its full object sizes and extents, before issuing the original
 CREATE / PUBLISH SQL with stable request identities. A hash that matches the
 object is insufficient if the member exposes only part of the verified output. The Coordinator still independently verifies source authority,

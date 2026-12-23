@@ -148,6 +148,7 @@ class Execution:
     candidate_sha256: str
     receipts: tuple[OutputReceipt, ...]
     removed_outputs: tuple[str, ...]
+    input_manifests: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -219,7 +220,10 @@ def execute(sources, jobs, prior, *, authorize, read_source, read_prior, compute
         established[name] = _derived_identity(name, transcript, digest)
         receipts.append(OutputReceipt(name, action, transcript, digest, payload))
     authorize_inputs()
-    return Execution(_digest({"sources": sources, "jobs": jobs}), tuple(receipts), tuple(sorted(set(prior) - set(jobs))))
+    input_manifests = frozenset(sources[child]["snapshot"] for job in jobs.values()
+                                for child in job["inputs"].values() if child in sources)
+    return Execution(_digest({"sources": sources, "jobs": jobs}), tuple(receipts),
+                     tuple(sorted(set(prior) - set(jobs))), input_manifests)
 
 
 def verify_against_full(candidate, independent_full):
@@ -227,6 +231,7 @@ def verify_against_full(candidate, independent_full):
     if not isinstance(candidate, Execution) or not isinstance(independent_full, Execution):
         raise ValueError("An incremental and an independently computed full execution are required")
     if (candidate.candidate_sha256 != independent_full.candidate_sha256
+            or candidate.input_manifests != independent_full.input_manifests
             or any(value.action != "RECOMPUTE" for value in independent_full.receipts)
             or len(candidate.receipts) != len(independent_full.receipts)):
         raise ValueError("Full derivation must recompute the same entire frozen candidate")
@@ -306,6 +311,10 @@ def publish_verified_outputs(client, qualified_name, version, definition, increm
         raise ValueError("Publication requires an original exact staged derivation definition")
     expected = {row.job: row.output_sha256 for row in accepted.receipts}
     recipe = definition["external_media_derivation"]
+    original = recipe.get("original")
+    manifest = original.get("manifestSha256") if isinstance(original, dict) else None
+    if not _sha256(manifest) or manifest not in accepted.input_manifests:
+        raise ValueError("Prepared original Dataset was not an input to the qualified derivation")
     sources = definition.get("external_media")
     members = sources.get("members") if isinstance(sources, dict) else None
     if (recipe.get("outputMembers") != expected or type(members) is not list or len(members) != len(expected)
