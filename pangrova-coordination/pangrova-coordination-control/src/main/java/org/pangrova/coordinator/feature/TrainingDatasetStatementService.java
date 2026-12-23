@@ -1078,7 +1078,8 @@ public final class TrainingDatasetStatementService {
 
     List<DatasetExternalMediaWindowBatch.SelectedPart> readExternalMediaWindows(Key key, QuerySession caller,
             String manifestSha256, String mediaRootSha256,
-            List<DatasetExternalMediaWindowBatch.SelectedRequest> requests, Runnable requireOwner) {
+            List<DatasetExternalMediaWindowBatch.SelectedRequest> requests, Instant ownerDeadline,
+            Runnable requireOwner) {
         var authority = externalMediaAuthority(key, caller, manifestSha256);
         var loaded = new java.util.HashMap<Integer, OriginalMediaPage>();
         var selections = authority.paged() == null
@@ -1108,7 +1109,7 @@ public final class TrainingDatasetStatementService {
         var parts = new java.util.HashMap<String, DatasetExternalMediaWindowBatch.SelectedPart>();
         for (var selection : selections) {
             var result = owner.readBatch(subject, tenant, selection.original(), selection.retained(),
-                    selection.horizon(), selection.windows(), requireCurrent, identity);
+                    selection.horizon(), ownerDeadline, selection.windows(), requireCurrent, identity);
             for (var part : result) {
                 parts.put(part.requestId(), new DatasetExternalMediaWindowBatch.SelectedPart(
                         selection.original().memberId(), part));

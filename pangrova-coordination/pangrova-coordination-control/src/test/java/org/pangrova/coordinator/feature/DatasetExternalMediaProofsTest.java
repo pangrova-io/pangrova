@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -124,12 +125,14 @@ class DatasetExternalMediaProofsTest {
         server.start();
         try {
             var privileges = new MediaStagePrivileges();
+            var grantClock = new java.util.concurrent.atomic.AtomicLong(1_000_000L);
             var issuer = new FileSpaceAccessService(new MediaStageLookup(stage), profiles,
                     privileges, new FileSpaceAccessService.FileSpaceAccessContext("media",
-                            Duration.ofMinutes(5), () -> 1_000_000L,
+                            Duration.ofMinutes(5), grantClock::get,
                             () -> List.of("http://127.0.0.1:" + server.getAddress().getPort()),
                             new FileGrantAudit(event -> {}), SECRET, authority));
-            var access = new DatasetExternalMediaProofs(issuer, new WorkerFileClient(HttpClient.newHttpClient(), SECRET));
+            var access = new DatasetExternalMediaProofs(issuer,
+                    new WorkerFileClient(HttpClient.newHttpClient(), SECRET, grantClock::get));
             assertThatThrownBy(() -> access.read(CALLER, TENANT, declared, admitted, HORIZON,
                     new StageObjectRetention.Window(9, 3), () -> {})).hasMessageContaining("admitted member interval");
             assertThat(observed.get()).isZero();
@@ -152,10 +155,10 @@ class DatasetExternalMediaProofsTest {
                     "outside", new StageObjectRetention.Window(9, 1));
             var binaryRoot = new DatasetMediaRangeCache.Identity(
                     TENANT, CALLER.principal(), "a".repeat(64), "b".repeat(64));
-            assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
+            assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
                     List.of(head, outside), () -> {}, binaryRoot)).hasMessageContaining("admitted member interval");
             assertThat(observed.get()).isEqualTo(2);
-            var batch = access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
+            var batch = access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
                     List.of(tail, head), () -> {}, binaryRoot);
             assertThat(batch).extracting(DatasetExternalMediaWindowBatch.Part::requestId)
                     .containsExactly("tail", "head");
@@ -164,22 +167,39 @@ class DatasetExternalMediaProofsTest {
             assertThat(batch.get(0).windowSha256()).isEqualTo(Sha256Digests.sha256Hex(new byte[] {2, 3}));
             assertThat(observed.get()).isEqualTo(3);
             int readChecksBeforeHit = privileges.readProfileChecks.get();
-            var permittedReplay = access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
+            var permittedReplay = access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
                     List.of(tail, head), () -> {}, binaryRoot);
             assertThat(permittedReplay.get(0).data()).containsExactly((byte) 2, (byte) 3);
             assertThat(observed.get()).isEqualTo(3);
             assertThat(privileges.readProfileChecks.get()).isGreaterThan(readChecksBeforeHit);
             privileges.rejectAt = privileges.readProfileChecks.get() + 1;
-            assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
+            assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
                     List.of(tail, head), () -> {}, binaryRoot)).isInstanceOf(AccessDeniedException.class);
             assertThat(observed.get()).isEqualTo(3);
             privileges.rejectAt = Integer.MAX_VALUE;
             var independentRoot = new DatasetMediaRangeCache.Identity(
                     TENANT, CALLER.principal(), "a".repeat(64), "c".repeat(64));
-            assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
+            assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
                     List.of(tail, head), () -> {}, independentRoot)).hasSize(2);
             assertThat(observed.get()).isEqualTo(4);
             disconnectStopsAfterTheOriginalPendingWindow(access, declared, admitted, window, observed, pause);
+
+            // Late reply cannot enter the cache even when original Dataset and
+            // Stage are still valid. A fresh signed grant must fetch again.
+            var expiredRoot = new DatasetMediaRangeCache.Identity(
+                    TENANT, CALLER.principal(), "a".repeat(64), "f".repeat(64));
+            int priorReads = observed.get();
+            pause.set(() -> grantClock.addAndGet(StageObjectRetention.IO_TIMEOUT.toMillis()));
+            try {
+                assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), () -> {}, expiredRoot)).isInstanceOf(PangrovaException.class);
+                assertThat(observed.get()).isEqualTo(priorReads + 1);
+            } finally {
+                pause.set(() -> {});
+            }
+            assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                    List.of(tail, head), () -> {}, expiredRoot)).hasSize(2);
+            assertThat(observed.get()).isEqualTo(priorReads + 2);
 
             var secondClip = new DatasetExternalMediaManifest.DeclaredMember("next", declared.stageId(),
                     declared.stageRevision(), declared.profileName(), declared.profileIncarnation(),
@@ -269,7 +289,7 @@ class DatasetExternalMediaProofsTest {
         var stopped = new AtomicBoolean(true);
         Runnable checkpoint = () -> TrainingDatasetReadService.requireMediaTransport(stopped::get);
         int before = observed.get();
-        assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
+        assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
                 List.of(first, later), checkpoint, identity)).isInstanceOf(java.util.concurrent.CancellationException.class);
         assertThat(observed.get()).isEqualTo(before);
         var opened = new CountDownLatch(1);
@@ -285,7 +305,7 @@ class DatasetExternalMediaProofsTest {
         });
         stopped.set(false);
         var batch = CompletableFuture.supplyAsync(() -> access.readBatch(CALLER, TENANT, declared, admitted,
-                HORIZON, List.of(first, later), checkpoint, identity));
+                HORIZON, HORIZON, List.of(first, later), checkpoint, identity));
         try {
             assertThat(opened.await(5, TimeUnit.SECONDS)).isTrue();
             stopped.set(true);
@@ -298,7 +318,7 @@ class DatasetExternalMediaProofsTest {
                 .hasCauseInstanceOf(java.util.concurrent.CancellationException.class);
         assertThat(observed.get()).isEqualTo(before + 1);
         stopped.set(false);
-        assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
+        assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
                 List.of(first), checkpoint, identity)).hasSize(1);
         assertThat(observed.get()).isEqualTo(before + 2);
     }

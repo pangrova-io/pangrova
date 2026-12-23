@@ -173,9 +173,13 @@ class FileSpaceAccessServiceTest {
         assertThatThrownBy(() -> service.grant(USER, "stages", "media", "raw", "landing", "file.bin",
                 "retention_window")).isInstanceOf(AccessDeniedException.class);
         var bounded = service.stageRetentionWindow(USER, "tenant-a", scope, "file.bin", request,
-                new StageObjectRetention.Window(2, 4));
+                new StageObjectRetention.Window(2, 4), java.time.Instant.ofEpochMilli(NOW + 1_000));
+        assertThat(bounded.expiresAtEpochMillis()).isEqualTo(NOW + 1_000);
         assertThat(descriptor(bounded)).containsKey("retentionWindow");
         assertThat(bounded.signature()).isNotEqualTo(issued.signature());
+        assertThatThrownBy(() -> service.stageRetentionWindow(USER, "tenant-a", scope, "file.bin", request,
+                new StageObjectRetention.Window(2, 4), java.time.Instant.ofEpochMilli(NOW)))
+                .isInstanceOf(AccessDeniedException.class);
         service.requireCurrentRetentionStage(USER, "tenant-a", scope);
 
         // Only the internal reader of a preverified source can name a large revision. The ordinary
@@ -186,13 +190,15 @@ class FileSpaceAccessServiceTest {
         assertThatThrownBy(() -> service.stageRetentionProof(USER, "tenant-a", scope, "file.bin", large))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("inline retention proof budget");
         var nearEnd = new StageObjectRetention.Window(largeSize - 4, 4);
-        var exactRange = service.stageRetentionWindow(USER, "tenant-a", scope, "file.bin", large, nearEnd);
+        var exactRange = service.stageRetentionWindow(USER, "tenant-a", scope, "file.bin", large,
+                nearEnd, java.time.Instant.ofEpochMilli(NOW + 60_000));
         assertThat(exactRange.operation()).isEqualTo("retention_window");
         assertThat(exactRange.signature()).isEqualTo(FileAccessSignature.sign(SECRET, exactRange.descriptor()));
         assertThatThrownBy(() -> service.stageRetentionWindow(USER, "tenant-a", scope, "file.bin", large,
-                new StageObjectRetention.Window(largeSize - 3, 4))).isInstanceOf(IllegalArgumentException.class);
+                new StageObjectRetention.Window(largeSize - 3, 4),
+                java.time.Instant.ofEpochMilli(NOW + 60_000))).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> service.stageRetentionWindow(USER, "another-tenant", scope, "file.bin", large,
-                nearEnd)).isInstanceOf(AccessDeniedException.class);
+                nearEnd, java.time.Instant.ofEpochMilli(NOW + 60_000))).isInstanceOf(AccessDeniedException.class);
 
         profiles.unregister("media");
         profiles.createIfAbsent(profile);

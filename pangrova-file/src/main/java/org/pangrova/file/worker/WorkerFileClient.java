@@ -16,6 +16,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.function.LongSupplier;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -46,11 +47,18 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
 
     private final HttpClient httpClient;
     private final String internalAuthSecret;
+    private final LongSupplier clock;
     private final ObjectMapper mapper = JsonMapperFactory.create();
 
     public WorkerFileClient(HttpClient httpClient, String internalAuthSecret) {
+        this(httpClient, internalAuthSecret, System::currentTimeMillis);
+    }
+
+    /** Uses the same clock as the signed grant issuer (also allows deterministic fixtures). */
+    public WorkerFileClient(HttpClient httpClient, String internalAuthSecret, LongSupplier clock) {
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient must not be null");
         this.internalAuthSecret = internalAuthSecret;
+        this.clock = Objects.requireNonNull(clock, "clock");
     }
 
     /** Creates a client with the standard connection timeout. */
@@ -93,9 +101,11 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
             throw new IllegalArgumentException("An original Stage retention grant is required");
         }
         try {
-            var response = exchange(retentionRequest(grant, "retention-proof"), MAX_METADATA_BYTES);
+            var response = retentionExchange(grant, "retention-proof", MAX_METADATA_BYTES);
             if (response.statusCode() != HTTP_OK) throw retentionFailed();
-            return mapper.readValue(response.body(), StageObjectRetention.Proof.class).require(expected);
+            var proof = mapper.readValue(response.body(), StageObjectRetention.Proof.class).require(expected);
+            requireRetainedGrantLive(grant);
+            return proof;
         } catch (IOException | IllegalArgumentException failure) {
             throw retentionFailed();
         } catch (InterruptedException failure) {
@@ -113,9 +123,12 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
             throw new IllegalArgumentException("An original Stage retention window grant is required");
         }
         try {
-            var response = exchange(retentionRequest(grant, "retention-window"), 128 * 1024);
+            var response = retentionExchange(grant, "retention-window", 128 * 1024);
             if (response.statusCode() != HTTP_OK) throw retentionFailed();
-            return mapper.readValue(response.body(), StageObjectRetention.JoinedWindow.class).require(expected, window);
+            var joined = mapper.readValue(response.body(), StageObjectRetention.JoinedWindow.class)
+                    .require(expected, window);
+            requireRetainedGrantLive(grant);
+            return joined;
         } catch (IOException | IllegalArgumentException failure) {
             throw retentionFailed();
         } catch (InterruptedException failure) {
@@ -124,12 +137,32 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
         }
     }
 
-    private HttpRequest retentionRequest(FileAccessGrant grant, String operation) {
+    private HttpResponse<byte[]> retentionExchange(FileAccessGrant grant, String operation, int limit)
+            throws IOException, InterruptedException {
+        long now = requireRetainedGrantLive(grant);
+        long millis = Math.min(StageObjectRetention.IO_TIMEOUT.toMillis(), grant.expiresAtEpochMillis() - now);
         URI uri = URI.create(trimTrailingSlash(grant.workerUrl()) + "/v1/file-space/" + operation + "?descriptor="
                 + URLEncoder.encode(grant.descriptor(), StandardCharsets.UTF_8)
                 + "&signature=" + URLEncoder.encode(grant.signature(), StandardCharsets.UTF_8));
+        // Account for request construction before sending; never renew a signed
+        // window by restarting the generic 30-second control response timeout.
+        now = requireRetainedGrantLive(grant);
+        millis = Math.min(millis, grant.expiresAtEpochMillis() - now);
+        var request = retentionRequest(uri, Duration.ofMillis(millis));
+        var response = exchange(request, limit);
+        requireRetainedGrantLive(grant);
+        return response;
+    }
+
+    private long requireRetainedGrantLive(FileAccessGrant grant) {
+        long now = clock.getAsLong();
+        if (now >= grant.expiresAtEpochMillis()) throw retentionFailed();
+        return now;
+    }
+
+    private HttpRequest retentionRequest(URI uri, Duration timeout) {
         HttpRequest.Builder builder = HttpRequest.newBuilder(uri).header("Accept", "application/json")
-                .timeout(TIMEOUT).POST(HttpRequest.BodyPublishers.noBody());
+                .timeout(timeout).POST(HttpRequest.BodyPublishers.noBody());
         if (internalAuthSecret != null && !internalAuthSecret.isBlank()) {
             builder.header(INTERNAL_AUTH_HEADER, internalAuthSecret);
         }
@@ -314,9 +347,16 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
     }
 
     private HttpResponse<byte[]> exchange(HttpRequest request, int limit) throws IOException, InterruptedException {
+        long budget = request.timeout().orElse(TIMEOUT).toNanos();
+        long started = System.nanoTime();
         var pending = httpClient.sendAsync(request, ignored -> new BoundedHttpBodySubscriber(limit));
         try {
-            return pending.get(TIMEOUT.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+            long left = budget - (System.nanoTime() - started);
+            var response = pending.get(Math.max(left, 0), java.util.concurrent.TimeUnit.NANOSECONDS);
+            if (System.nanoTime() - started >= budget) {
+                throw new java.util.concurrent.TimeoutException("Worker control response exceeded its deadline");
+            }
+            return response;
         } catch (java.util.concurrent.TimeoutException timeout) {
             throw new IOException("Worker control response exceeded its deadline", timeout);
         } catch (java.util.concurrent.ExecutionException failure) {

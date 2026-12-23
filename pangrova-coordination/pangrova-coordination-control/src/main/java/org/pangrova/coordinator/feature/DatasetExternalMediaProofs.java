@@ -34,12 +34,12 @@ public final class DatasetExternalMediaProofs {
     StageObjectRetention.JoinedWindow read(UserIdentity subject, String tenant,
             DatasetExternalMediaManifest.DeclaredMember declared, DatasetExternalMediaManifest.Member retained,
             Instant horizon, StageObjectRetention.Window window, Runnable requireCurrent) {
-        return read(subject, tenant, declared, retained, horizon, window, requireCurrent, null);
+        return read(subject, tenant, declared, retained, horizon, horizon, window, requireCurrent, null);
     }
 
     private StageObjectRetention.JoinedWindow read(UserIdentity subject, String tenant,
             DatasetExternalMediaManifest.DeclaredMember declared, DatasetExternalMediaManifest.Member retained,
-            Instant horizon, StageObjectRetention.Window window, Runnable requireCurrent,
+            Instant horizon, Instant ownerDeadline, StageObjectRetention.Window window, Runnable requireCurrent,
             DatasetMediaRangeCache.Identity identity) {
         if (!declared.prove(retained.object(), retained.objectSha256(), retained.retainedUntil()).equals(retained)) {
             throw new IllegalArgumentException("Retained media differs from the original Stage proof");
@@ -52,7 +52,8 @@ public final class DatasetExternalMediaProofs {
         var challenge = new StageObjectRetention.Challenge(retained.object(), retained.objectSha256(),
                 horizon.toEpochMilli());
         requireCurrent.run();
-        var grant = fileAccess.stageRetentionWindow(subject, tenant, stage, retained.path(), challenge, window);
+        var grant = fileAccess.stageRetentionWindow(subject, tenant, stage, retained.path(), challenge, window,
+                ownerDeadline);
         var cacheKey = identity == null ? null
                 : new DatasetMediaRangeCache.Key(identity, stage, retained.memberId(), challenge, window);
         var cached = cacheKey == null ? null : rangeCache.get(cacheKey);
@@ -67,12 +68,14 @@ public final class DatasetExternalMediaProofs {
 
     List<DatasetExternalMediaWindowBatch.Part> readBatch(UserIdentity subject, String tenant,
             DatasetExternalMediaManifest.DeclaredMember declared, DatasetExternalMediaManifest.Member retained,
-            Instant horizon, List<DatasetExternalMediaWindowBatch.Request> requests, Runnable requireCurrent,
+            Instant horizon, Instant ownerDeadline, List<DatasetExternalMediaWindowBatch.Request> requests,
+            Runnable requireCurrent,
             DatasetMediaRangeCache.Identity identity) {
         var groups = DatasetExternalMediaWindowBatch.forMember(requests, retained.offset(), retained.length());
         var parts = new HashMap<String, DatasetExternalMediaWindowBatch.Part>();
         for (var group : groups) {
-            var joined = read(subject, tenant, declared, retained, horizon, group.window(), requireCurrent, identity);
+            var joined = read(subject, tenant, declared, retained, horizon, ownerDeadline, group.window(),
+                    requireCurrent, identity);
             var originalBytes = joined.bytes();
             for (var request : group.original()) {
                 var selected = request.window();
@@ -169,7 +172,8 @@ public final class DatasetExternalMediaProofs {
                     // Reuse the exact Worker window route to establish COMPLIANCE through this horizon.
                     var probe = new StageObjectRetention.Window(0, 1);
                     var grant = fileAccess.stageRetentionWindow(
-                            subject, tenant, scope, member.path(), challenge, probe);
+                            subject, tenant, scope, member.path(), challenge, probe,
+                            Instant.ofEpochMilli(horizonMillis));
                     readWindow.read(grant, challenge, probe).require(challenge, probe);
                     proof = new StageObjectRetention.Proof(challenge, challenge.retainThroughEpochMillis());
                 } else {

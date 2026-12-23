@@ -179,31 +179,34 @@ public final class FileSpaceAccessService {
 
     /** Issues a metadata-only grant for the exact external Stage, never a same-name replacement. */
     public FileAccessGrant stageImportHead(UserIdentity user, StageHeadScope expected, String path) {
-        return stageHead(user, expected, path, null, null, null);
+        return stageHead(user, expected, path, null, null, null, Long.MAX_VALUE);
     }
 
     /** Internal publication proof. The exact version, extent, checksum and horizon are signed into the grant. */
     public FileAccessGrant stageRetentionProof(UserIdentity user, String datasetTenant, StageHeadScope expected,
             String path, StageObjectRetention.Challenge challenge) {
         Objects.requireNonNull(challenge).requireInlineProofBudget();
-        return stageHead(user, expected, path, challenge, null, Objects.requireNonNull(datasetTenant));
+        return stageHead(user, expected, path, challenge, null, Objects.requireNonNull(datasetTenant), Long.MAX_VALUE);
     }
 
     /** Used only by the original protected Dataset after validating its selected member and range. */
     public FileAccessGrant stageRetentionWindow(UserIdentity user, String datasetTenant, StageHeadScope expected,
-            String path, StageObjectRetention.Challenge challenge, StageObjectRetention.Window window) {
+            String path, StageObjectRetention.Challenge challenge, StageObjectRetention.Window window,
+            java.time.Instant notAfter) {
         Objects.requireNonNull(window).requireExtent(challenge.revision());
-        return stageHead(user, expected, path, challenge, window, Objects.requireNonNull(datasetTenant));
+        return stageHead(user, expected, path, challenge, window, Objects.requireNonNull(datasetTenant),
+                Objects.requireNonNull(notAfter).toEpochMilli());
     }
 
     private FileAccessGrant stageHead(UserIdentity user, StageHeadScope expected, String path,
-            StageObjectRetention.Challenge challenge, StageObjectRetention.Window window, String datasetTenant) {
+            StageObjectRetention.Challenge challenge, StageObjectRetention.Window window, String datasetTenant,
+            long notAfterEpochMillis) {
         return context.authority().read(() -> {
             var current = authorizedStage(user, datasetTenant, expected);
             var operation = window != null ? FileOperation.RETENTION_WINDOW
                     : (challenge == null ? FileOperation.HEAD : FileOperation.RETENTION_PROOF);
             return issue(descriptor(current.subject(), current.space(), requireObjectPath(path), operation,
-                    current.profile(), challenge, window), operation);
+                    current.profile(), challenge, window, notAfterEpochMillis), operation);
         });
     }
 
@@ -284,12 +287,12 @@ public final class FileSpaceAccessService {
 
     private Resolved descriptor(UserIdentity principal, FileSpace space, String path,
             FileOperation normalizedOperation, org.pangrova.file.api.profile.StorageProfileRevision revision) {
-        return descriptor(principal, space, path, normalizedOperation, revision, null, null);
+        return descriptor(principal, space, path, normalizedOperation, revision, null, null, Long.MAX_VALUE);
     }
 
     private Resolved descriptor(UserIdentity principal, FileSpace space, String path, FileOperation normalizedOperation,
             org.pangrova.file.api.profile.StorageProfileRevision revision, StageObjectRetention.Challenge challenge,
-            StageObjectRetention.Window window) {
+            StageObjectRetention.Window window, long notAfterEpochMillis) {
         StorageProfile profile = revision.profile();
         String baseKey = space.external()
                 ? FileSpaceLayout.externalBaseKey(space, profile)
@@ -308,6 +311,10 @@ public final class FileSpaceAccessService {
         if (challenge != null) {
             expiresAt = Math.min(Math.min(expiresAt, Math.addExact(now, StageObjectRetention.IO_TIMEOUT.toMillis())),
                     challenge.retainThroughEpochMillis());
+        }
+        expiresAt = Math.min(expiresAt, notAfterEpochMillis);
+        if (expiresAt <= now) {
+            throw new AccessDeniedException("Original retained media owner deadline expired");
         }
         var route = FileStorageRoute.fromProfile(profile);
         // A legacy consumer cannot silently reinterpret an explicit CNAME as a virtual-hosted endpoint.

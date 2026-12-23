@@ -47,7 +47,8 @@ public final class DatasetSnapshotReadAssertions {
         assertThat(page.members()).anyMatch(value -> value.memberId().equals(member));
         var selection = new DatasetExternalMediaWindowBatch.SelectedRequest(member,
                 new DatasetExternalMediaWindowBatch.Request("fixture-window", new Window(offset, length)));
-        var parts = statements.readExternalMediaWindows(key, reader, manifest, root, List.of(selection),
+        var parts = statements.readExternalMediaWindows(key, reader, manifest, root,
+                List.of(selection), page.retainThrough(),
                 () -> assertThat(reader.queryAuthority().orElseThrow().isClosed()).isFalse());
         assertThat(parts).singleElement().satisfies(part -> {
             assertThat(part.memberId()).isEqualTo(member);

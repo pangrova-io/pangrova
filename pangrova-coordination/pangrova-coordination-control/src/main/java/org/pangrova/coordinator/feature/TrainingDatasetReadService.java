@@ -1163,7 +1163,7 @@ public final class TrainingDatasetReadService {
                     requireMediaTransport(transportStopped);
                     var owner = session.queryAuthority().orElseThrow();
                     var parts = statements.readExternalMediaWindows(key, session, manifestSha256, mediaRootSha256,
-                            selected, () -> {
+                            selected, state.journalGrant().expiresAt(), () -> {
                                 requireMediaTransport(transportStopped);
                                 if (owner.isClosed() || !state.hasJournalOwnership()
                                         || !state.journalGrant().expiresAt().isAfter(clock.instant())) {
