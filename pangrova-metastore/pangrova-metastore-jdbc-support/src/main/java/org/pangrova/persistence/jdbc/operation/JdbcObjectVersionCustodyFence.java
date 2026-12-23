@@ -49,7 +49,7 @@ public final class JdbcObjectVersionCustodyFence {
     }
 
     /**
-     * Protects all new media pins against an existing or concurrently reserved exact cleanup.
+     * Protects all new media pins against existing or concurrently reserved exact cleanup, including Blob retirement.
      *
      * @param connection original READ COMMITTED transaction
      * @param pins exact provider versions and their immutable profile authorities
@@ -63,17 +63,29 @@ public final class JdbcObjectVersionCustodyFence {
                 SELECT 1 FROM unnest(CAST(? AS text[]),CAST(? AS text[]),CAST(? AS text[]),
                     CAST(? AS uuid[]),CAST(? AS bigint[]))
                     AS incoming(provider,object_key,version_id,incarnation,revision)
-                JOIN managed_source_objects object
-                    ON object.exact_revision_provider=incoming.provider
-                    AND object.exact_revision_key=incoming.object_key
-                    AND object.exact_revision_version=incoming.version_id
-                JOIN managed_source_publications source ON source.fingerprint=object.fingerprint
-                JOIN managed_source_cleanup_batches cleanup
-                    ON cleanup.fingerprint=object.fingerprint AND cleanup.cleanup_id=object.cleanup_id
+                JOIN LATERAL (
+                    SELECT source.dataset_uri FROM managed_source_objects object
+                    JOIN managed_source_publications source ON source.fingerprint=object.fingerprint
+                    JOIN managed_source_cleanup_batches cleanup
+                        ON cleanup.fingerprint=object.fingerprint AND cleanup.cleanup_id=object.cleanup_id
+                    WHERE object.exact_revision_provider=incoming.provider
+                        AND object.exact_revision_key=incoming.object_key
+                        AND object.exact_revision_version=incoming.version_id
+                    UNION ALL
+                    SELECT source.dataset_uri FROM managed_lance_blob_stage_members object
+                    JOIN managed_lance_blob_retention retirement USING(fingerprint)
+                    JOIN managed_source_publications source USING(fingerprint)
+                    WHERE retirement.retired_at IS NOT NULL AND object.state='VERIFIED'
+                        AND (retirement.terminal_state='ABORTED' OR object.role IN ('MANIFEST','TRANSACTION'))
+                        AND object.provider=incoming.provider
+                        AND md5(object.object_key)=md5(incoming.object_key)
+                        AND md5(object.version_id)=md5(incoming.version_id)
+                        AND object.object_key=incoming.object_key AND object.version_id=incoming.version_id
+                ) retired ON TRUE
                 LEFT JOIN storage_profile_revisions original
                     ON original.incarnation_id=incoming.incarnation
                     AND original.revision=incoming.revision AND original.storage_type=incoming.provider
-                WHERE original.incarnation_id IS NULL OR starts_with(source.dataset_uri,
+                WHERE original.incarnation_id IS NULL OR starts_with(retired.dataset_uri,
                     lower(incoming.provider)||'://' || original.bucket || '/')
                 LIMIT 1
                 """)) {

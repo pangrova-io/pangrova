@@ -20,6 +20,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 final class ManagedBlobRetentionOracle {
     private static final String BUCKET = "fixture-bucket";
     private static final String PREFIX = BlobRetentionStorageFixture.PREFIX;
+
     private ManagedBlobRetentionOracle() {}
 
     static void requireProtectedHistory(IndependentLocalProcesses processes, String catalog, byte[] original)
@@ -148,6 +149,27 @@ final class ManagedBlobRetentionOracle {
             assertThat(window.size()).isEqualTo(70001);
             assertThat(window.readAt(0, 47)).containsExactly(Arrays.copyOfRange(source, 23, 70));
             assertThat(window.readAt(65536, 4465)).containsExactly(Arrays.copyOfRange(source, 65559, 70024));
+        }
+        // The actual V388 provider retirement above has committed its original receipt.
+        // A different Dataset owner must not acquire that removed physical version,
+        // even with an unknown/aliased profile. Inherited DATA and MEDIA stay eligible.
+        try (var connection = processes.metadataDataSource().getConnection()) {
+            connection.setAutoCommit(false);
+            for (var member : members) {
+                var identity = new org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.ObjectVersion(
+                        "S3", member.key(), member.version());
+                var pin = new org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.VersionPin(
+                        java.util.UUID.randomUUID(), 1, identity);
+                if (List.of("MANIFEST", "TRANSACTION").contains(member.role())) {
+                    assertThatThrownBy(() -> org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence
+                            .requireAvailable(connection, List.of(pin)))
+                            .hasMessageContaining("Dataset media object version is held by exact cleanup");
+                } else {
+                    org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence
+                            .requireAvailable(connection, List.of(pin));
+                }
+                connection.rollback();
+            }
         }
         try (var connection = processes.metadataDataSource().getConnection(); var sql = connection.createStatement();
                 var rows = sql.executeQuery("""

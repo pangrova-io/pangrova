@@ -3,6 +3,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectReclaimEvidence;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
 import org.pangrova.protocol.catalog.LanceBlobRetention.Claim;
 import org.pangrova.protocol.catalog.LanceBlobRetention.Member;
 import org.pangrova.protocol.catalog.LanceBlobRetention.Request;
@@ -83,6 +84,10 @@ final class JdbcLanceBlobRetention {
         if (eligible.isEmpty()) return Optional.empty();
         var selected = eligible.orElseThrow();
         var claim = roster(c, request, selected);
+        if (activeDatasetMedia(c, request.current().reference().datasetUri(),
+                claim.members().stream().map(Member::revision).toList())) {
+            return Optional.empty();
+        }
         if (!request.dryRun() && !selected.retired()) {
             // Admission triggers take a SHARE lock on this same row. Recheck the
             // roots after waiting for that lock before making the claim durable.
@@ -106,7 +111,21 @@ final class JdbcLanceBlobRetention {
         if (!selected.retired() || !original.equals(roster(c, request, selected))) {
             throw new SecurityException("Blob retirement differs from the original roster");
         }
+        if (activeDatasetMedia(c, request.current().reference().datasetUri(),
+                original.members().stream().map(Member::revision).toList())) {
+            throw new SecurityException("Blob retirement object is retained by an original Dataset media root");
+        }
         requireAdmission(c, request);
+    }
+
+    /** Same physical-version fence and owner check as the typed source cleanup route. */
+    static boolean activeDatasetMedia(Connection c, String datasetUri, List<ExactObjectRevision> revisions)
+            throws SQLException {
+        var uri = org.pangrova.common.file.StorageObjectScope.canonical("s3", datasetUri);
+        JdbcObjectVersionCustodyFence.lock(c, revisions.stream().map(revision ->
+                new JdbcObjectVersionCustodyFence.ObjectVersion(revision.provider().name(),
+                        revision.objectKey(), revision.versionId())).toList(), true);
+        return JdbcDatasetMediaCleanupProtection.active(c, StorageType.S3.name(), uri.getRawAuthority(), revisions);
     }
 
     static void confirm(Connection c, Request request, Claim claim, List<ExactObjectReclaimEvidence> evidence)

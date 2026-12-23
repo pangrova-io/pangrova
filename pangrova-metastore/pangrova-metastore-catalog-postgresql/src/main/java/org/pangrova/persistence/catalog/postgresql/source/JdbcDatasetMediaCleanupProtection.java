@@ -13,6 +13,11 @@ final class JdbcDatasetMediaCleanupProtection {
 
     static boolean active(Connection connection, JdbcSourceCleanupRegistrationFence.StoragePrefix scope,
             List<ExactObjectRevision> revisions) throws SQLException {
+        return active(connection, scope.provider(), URI.create(scope.bucketPrefix()).getRawAuthority(), revisions);
+    }
+
+    static boolean active(Connection connection, String provider, String bucket,
+            List<ExactObjectRevision> revisions) throws SQLException {
         if (!hasLiveMediaOwners(connection)) return false;
         var keys = connection.createArrayOf("text", revisions.stream().map(ExactObjectRevision::objectKey).toArray());
         try {
@@ -40,8 +45,8 @@ final class JdbcDatasetMediaCleanupProtection {
                     """)) {
                 query.setArray(1, keys);
                 query.setArray(2, versions);
-                query.setString(3, scope.provider());
-                query.setString(4, URI.create(scope.bucketPrefix()).getRawAuthority());
+                query.setString(3, provider);
+                query.setString(4, bucket);
                 try (var results = query.executeQuery()) {
                     return results.next();
                 }
