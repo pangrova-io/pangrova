@@ -12,6 +12,21 @@ import xml.etree.ElementTree as ET
 
 
 PACKAGE = "org.pangrova.testing.integration.e2e.speculation."
+ANN_PACKAGE = "org.pangrova.testing.integration.e2e.index.vector."
+ANN_METHODS = {
+    ("NativeAnnRecallE2ETest", "publishedAnnMustExecuteAndMeetIndependentRecall"),
+    ("NativeAnnRecallE2ETest", "filteredAnnMustUseActualEligibilityAndPhysicalRows"),
+    ("NativeAnnRecallE2ETest", "filteredAnnMustPreserveDuplicatePhysicalRows"),
+    ("NativeVectorLifecycleE2ETest", "hnswAndIvfPqServeTheSameSnapshotAndDropRestoresExactSearch"),
+    ("NativeVectorLifecycleE2ETest", "appendedVectorsJoinPublishedBaseAndNewSegmentsBeforeGlobalRerank"),
+}
+ANN_CASES = {(ANN_PACKAGE + suite, method) for suite, method in ANN_METHODS}
+ANN_ROLES = {"coordinator", "local-worker-1", "cli"}
+
+
+def suite_class(suite, method):
+    return (ANN_PACKAGE if (suite, method) in ANN_METHODS else PACKAGE) + suite
+
 DATASET_BLOB_REST_FEATURE = "Retained Dataset Blob REST on S3"
 DATASET_BLOB_FLIGHT_FEATURE = "Retained Dataset Blob Native Flight on S3"
 DATASET_BLOB_SUITE = "IndependentManagedBlobPublicationE2ETest"
@@ -131,6 +146,16 @@ FEATURES = (
     ("Registered Paimon on OSS", "OSS wire fixture (fixture-signed)",
      "IndependentExternalPaimonRegistrationE2ETest", "originalMetadataReplaysAndUnregisterLeavesEveryPaimonVersionReadable",
      "Registered original metadata and data versions are read after replacement; unregister preserves originals"),
+    ("Published DiskANN independent Recall on S3", "MinIO", "NativeAnnRecallE2ETest",
+     "publishedAnnMustExecuteAndMeetIndependentRecall", "Real JDBC/Native task and immutable index generation; independent exact FLOAT32 oracle"),
+    ("Published DiskANN filtered eligibility on S3", "MinIO", "NativeAnnRecallE2ETest",
+     "filteredAnnMustUseActualEligibilityAndPhysicalRows", "Native eligibility and exact snapshot, independent oracle"),
+    ("Published DiskANN duplicate physical rows on S3", "MinIO", "NativeAnnRecallE2ETest",
+     "filteredAnnMustPreserveDuplicatePhysicalRows", "Distinct physical rows survive equal visible values"),
+    ("Published HNSW and IVF-PQ independent Recall on S3", "MinIO", "NativeVectorLifecycleE2ETest",
+     "hnswAndIvfPqServeTheSameSnapshotAndDropRestoresExactSearch", "Both actual index generations share the same snapshot and exact oracle; DROP restores exact scan"),
+    ("Published HNSW and IVF-PQ append on S3", "MinIO", "NativeVectorLifecycleE2ETest",
+     "appendedVectorsJoinPublishedBaseAndNewSegmentsBeforeGlobalRerank", "New generation retains base segments and reranks new rows"),
     ("SQL COMPACT", None, None, None, "Normal role deployment rewrites data and preserves held readers"),
     ("Connector hot stop and start", None, None, None, "Drain and reinstall a connector in a running role"),
 )
@@ -215,11 +240,14 @@ def case_observation(case, filename, checksum, manifest_hash, native_hash, origi
             return {**evidence, "status": "different-runtime"}
         roles.setdefault(role, set()).add(int(pid))
     evidence["processes"] = {role: sorted(pids) for role, pids in sorted(roles.items())}
+    # Only the explicitly mapped independent ANN scenarios use a single Worker.
+    # All other features continue to require the original four-role topology.
+    expected_roles = ANN_ROLES if (case.get("classname"), evidence["method"]) in ANN_CASES else ROLES
     failed = case.find("failure") is not None or case.find("error") is not None
     if failed:
-        return {**evidence, "status": "failed" if ROLES.issubset(roles) else "failed-before-topology"}
-    distinct = {pid for role in ROLES for pid in roles.get(role, ())}
-    if not ROLES.issubset(roles) or len(distinct) != sum(len(roles[r]) for r in ROLES):
+        return {**evidence, "status": "failed" if expected_roles.issubset(roles) else "failed-before-topology"}
+    distinct = {pid for role in expected_roles for pid in roles.get(role, ())}
+    if not expected_roles.issubset(roles) or len(distinct) != sum(len(roles[r]) for r in expected_roles):
         return {**evidence, "status": "unverified-topology"}
     return {**evidence, "status": {"local": "observed-local", "linked": "observed-linked",
                                    "image": "passed-image"}[origin]}
@@ -280,7 +308,7 @@ def matrix(args):
         raise ValueError("Empty runtime manifest")
     result["sdkJars"] = sorted(jar for jar in jars if re.fullmatch(
         r"(iceberg-core|paimon-(core|bundle)|aliyun-sdk-oss|oss-java-sdk-v2|s3)-[0-9].*\.jar", jar))
-    selected = {(PACKAGE + suite, method): {"status": "not-run"}
+    selected = {(suite_class(suite, method), method): {"status": "not-run"}
                 for _, _, suite, method, _ in FEATURES if suite}
     inventory = []
     for path in sorted(args.reports.glob("TEST-*.xml")):
@@ -311,7 +339,7 @@ def matrix(args):
     result["methods"] = inventory
     rows = []
     for feature, storage, suite, method, assertion in FEATURES:
-        observation = selected[(PACKAGE + suite, method)] if suite else {"status": "no-mapped-client-test"}
+        observation = selected[(suite_class(suite, method), method)] if suite else {"status": "no-mapped-client-test"}
         observation = observation.copy()
         for blob_feature, (field, _, _) in DATASET_BLOB_ASSERTIONS.items():
             if feature != blob_feature:

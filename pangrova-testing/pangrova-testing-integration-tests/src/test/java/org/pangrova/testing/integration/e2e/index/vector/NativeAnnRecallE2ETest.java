@@ -100,6 +100,7 @@ class NativeAnnRecallE2ETest extends ContainerTestBase {
                 .filter(split -> split.getSourceId().equals(fqn)).map(split -> split.getSourceSnapshot())
                 .collect(Collectors.toSet());
         assertThat(baselineSnapshots).containsExactly(published.manifest().sourceSnapshot());
+        checks.assertPublishedOraclePopulation(published, dataset);
         var rawObjects = published.outputs().stream()
                 .filter(object -> object.objectRole().equals("RAW_VECTORS")).toList();
         assertThat(rawObjects).isNotEmpty();
@@ -181,7 +182,7 @@ class NativeAnnRecallE2ETest extends ContainerTestBase {
                 + "(embedding) USING VECTOR WITH ('algorithm'='DISK_ANN', 'metric'='L2',"
                 + " 'search_list_size'='200')");
         var published = checks.awaitPublishedVectorIndex(indexName, fqn);
-        assertDatasetSnapshot(dataset, published);
+        checks.assertPublishedOraclePopulation(published, dataset);
         long publishedSourceObjects = published.outputs().stream()
                 .filter(output -> output.objectRole().equals("RAW_VECTORS"))
                 .map(output -> output.sourceObjectId()).distinct().count();

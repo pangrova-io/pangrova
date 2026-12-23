@@ -256,12 +256,56 @@ public final class VectorIndexChecks {
         }
         assertThat(matchingBindings).as("issued ANN tasks; an exact result is insufficient")
                 .isGreaterThan(0);
+        assertPublishedSourceSplits(index, evidence);
         assertThat(findIndex(index.descriptor().indexName(), manifest.sourceId()).state())
                 .isEqualTo(IndexState.READY);
         assertThat(new JdbcIndexMetadataStore(metadata, TableWriteAuthorityFixture.create()::requireCurrent)
                 .findActiveIndexGeneration(index.descriptor().indexId()).orElseThrow().generation())
                 .isEqualTo(index.descriptor().generation());
         return requiredRecall;
+    }
+
+    /** Independently binds the exact-read oracle population to the canonical generation source rows. */
+    public void assertPublishedOraclePopulation(PublishedIndex index, QueryEvidence dataset) {
+        assertDatasetSnapshot(dataset, index);
+        var sources = assertPublishedSourceSplits(index, dataset);
+        var raw = index.outputs().stream().filter(output -> output.objectRole().equals("RAW_VECTORS")).toList();
+        // The independent ANN fixtures use non-null stored FLOAT32 vectors. A
+        // partial or substituted source roster must not qualify recall.
+        assertThat(raw.stream().map(GenerationOutput::sourceObjectId).collect(Collectors.toSet()))
+                .containsExactlyInAnyOrderElementsOf(sources);
+        assertThat(raw.stream().mapToLong(GenerationOutput::rowCount).sum())
+                .isEqualTo(dataset.rows().size());
+    }
+
+    private Set<String> assertPublishedSourceSplits(PublishedIndex index, QueryEvidence evidence) {
+        var manifest = index.manifest();
+        var actual = new java.util.HashMap<String, String>();
+        for (var task : evidence.tasks()) {
+            for (var split : task.request().getSplitsList()) {
+                if (!split.getSourceId().equals(manifest.sourceId())) continue;
+                assertThat(task.request().getSecurity().getTenantId()).isEqualTo(manifest.tenantId());
+                assertThat(split.getSourceSnapshot()).isEqualTo(manifest.sourceSnapshot());
+                String stableId = org.pangrova.protocol.source.DataSplitProtoCodec.requireStableSplitId(split);
+                String previous = actual.putIfAbsent(split.getDataObjectId(), stableId);
+                if (previous != null) assertThat(previous).isEqualTo(stableId);
+            }
+        }
+        assertThat(actual).isNotEmpty();
+        var stored = ModelAuthorityFixtures.artifacts().builds(metadata).loadPublishedSourceSplits(
+                manifest.tenantId(), manifest.jobId(), actual.keySet());
+        assertThat(stored.keySet()).isEqualTo(actual.keySet());
+        stored.forEach((objectId, canonical) -> {
+            try {
+                var split = org.pangrova.protocol.v2.DataSplit.parseFrom(canonical.canonicalSplitBytes());
+                assertThat(split.getDataObjectId()).isEqualTo(objectId);
+                assertThat(org.pangrova.protocol.source.DataSplitProtoCodec.requireStableSplitId(split))
+                        .isEqualTo(actual.get(objectId));
+            } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                throw new IllegalStateException("Published canonical source split is invalid", malformed);
+            }
+        });
+        return Set.copyOf(actual.keySet());
     }
 
     public static void assertDatasetSnapshot(QueryEvidence dataset, PublishedIndex index) {

@@ -71,6 +71,29 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write(outcome="failure", runtime="2" * 64)
         self.assertEqual(self.row()["status"], "different-runtime")
 
+    def test_ann_evidence_requires_exact_case_and_its_independent_runtime_topology(self):
+        rows = [row for row in capture.FEATURES if (row[2], row[3]) in capture.ANN_METHODS]
+        self.assertEqual(len(rows), 5)
+        for feature, _, suite, method, _ in rows:
+            self.name = capture.ANN_PACKAGE + suite
+            self.path = self.root / f"TEST-{self.name}.xml"
+            def status():
+                return next(row["status"] for row in capture.matrix(self.args)["features"]
+                            if row["feature"] == feature)
+            self.method = method
+            self.write(roles=sorted(capture.ANN_ROLES))
+            self.assertEqual(status(), "observed-local")
+            self.write(roles=["coordinator", "cli"])
+            self.assertEqual(status(), "unverified-topology")
+            self.write(roles=sorted(capture.ANN_ROLES), runtime="2" * 64)
+            self.assertEqual(status(), "different-runtime")
+            self.write(roles=sorted(capture.ANN_ROLES), outcome="failure")
+            self.assertEqual(status(), "failed")
+            self.method = "differentMethod"
+            self.write(roles=sorted(capture.ANN_ROLES))
+            self.assertEqual(status(), "not-run")
+            self.path.unlink()
+
     def test_qualified_oss_features_require_their_own_exact_client_case(self):
         for feature in ("Registered Iceberg on OSS", "Registered Paimon on OSS",
                         "Managed Iceberg scalar SQL on OSS", "Managed Paimon scalar SQL on OSS",
