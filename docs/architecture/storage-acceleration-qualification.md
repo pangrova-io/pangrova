@@ -151,3 +151,69 @@ identity/scope changes, permission revocation, provider overwrite,
 Coordinator restart and 24/72-hour steady workloads before admitting a
 production accelerator. Failure must not silently choose another source
 version or bypass original authorization to achieve a performance number.
+
+### Opt-in synthetic mount preflight (Linux)
+
+The upstream [JuiceFS CE mount options](https://juicefs.com/docs/community/command_reference/)
+and [cache behavior](https://juicefs.com/docs/community/guide/cache/) support
+read-only serving, but writeback durability and blocked I/O are distinct
+concerns. The upstream [Alluxio POSIX API](https://documentation.alluxio.io/os-en/api/posix-api)
+and [S3 under-storage contract](https://documentation.alluxio.io/os-en/ufs/s3)
+likewise distinguish cache/namespace behavior from authoritative source
+semantics. For example, the Alluxio S3 mount has bucket-level ACL
+limitations and a separately configured read-only option. None of these
+provides Pangrova's authenticated exact-version range receipt by itself.
+
+The separately authorized, **already mounted** read-only private synthetic
+replica can be probed from the intended dedicated non-root process namespace.
+Use a fresh disposable fixture volume (no application records or credentials);
+the operator, not this script, prepares the directory and the known public
+4 KiB fixture before exporting it read-only. The mount and fixture must
+report the dedicated UID and no group/other permissions. The fixture's fixed
+name is `pangrova-acceleration-preflight-v1.bin`, and its content is
+`bytes(range(256)) * 16`, independent of provider metadata. No user
+training data should be mounted for this check. Never seed into the original
+application bucket or route its credentials through this preflight.
+
+After an operator confirms the private test deployment and permits exactly
+these two synthetic reads, run from the repository root:
+
+```sh
+timeout --kill-after=2s 20s python3 \
+  pangrova-client/pangrova-client-python/acceptance/storage_acceleration_mount_preflight.py \
+  --provider juicefs-ce --mount /absolute/private/synthetic-mount \
+  --confirm-synthetic-read-only
+# Use --provider alluxio for a dedicated Alluxio reference mount.
+```
+
+The probe deliberately demands an exact kernel read-only mount; a provider
+application's internal read-only flag alone is insufficient. Older or
+differently configured implementations may report a generic/writable FUSE
+mount or require allow-other access. They remain outside this narrow
+qualification; do not change the safety predicate to make a check pass.
+No filesystem writes, mount/unmount, credentials, directory enumeration,
+cache purge or source probes occur. The script verifies mount identity from
+kernel mountinfo/fdinfo, private stat metadata, no symlink traversal, a
+bounded exact fixture, and unchanged file/mount identity between two reads.
+Generic FUSE type names are rejected instead of guessed. The current
+supported type names are intentionally strict; verify the installed
+provider release's actual mount type before extending them. Linux kernel
+uninterruptible I/O can survive a process timeout; this command is only a
+probe, not a guarantee of bounded live provider I/O. Treat a stalled probe
+as a failed qualification and let the authorized deployment owner recover
+the disposable mount.
+
+The JSON result is a mount-only observation, not a production receipt.
+It explicitly reports `production_qualified=false`. Initial/repeated
+latency is not evidence of physical cold/warm cache state. Run the existing
+`acceptance/multimodal_file_read_benchmark.py`,
+`compare_multimodal_file_benchmarks.py` and
+`multimodal_file_campaign.py` on the separately authorized original endpoint
+for exact FILE receipt/reference measurements; these still traverse the
+original authorization and current-version Worker. They cannot establish
+a detached cache hit or replace the original server media-cache tests.
+Do not use the mount observation to add a production-readable storage
+route, even if the fixture matches. Genuine acceleration qualification
+requires actual provider-specific immutable source identity, same-authority
+exact readback and original server revocation/fault/restart tests described
+above, in addition to stable workload measurements.
