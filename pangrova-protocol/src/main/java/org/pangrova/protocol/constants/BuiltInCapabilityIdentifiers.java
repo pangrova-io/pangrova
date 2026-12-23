@@ -71,6 +71,8 @@ public final class BuiltInCapabilityIdentifiers {
     public static final String GENERATED_VALUES_OVERLAY_VERSION = "3.0.0";
     public static final String GENERATED_VALUES_BACKGROUND_OVERLAY_ID = "pangrova.generated-values.background-overlay";
     public static final String GENERATED_VALUES_BACKGROUND_OVERLAY_VERSION = "1.0.0";
+    public static final String TABULAR_EXPORT_TYPED_VECTOR_ID = "pangrova.tabular-export.typed-vector";
+    public static final String TABULAR_EXPORT_TYPED_VECTOR_VERSION = "1.0.0";
     public static final String TABULAR_EXPORT_ID =
             "pangrova.artifact.export.tabular";
     public static final String TABULAR_EXPORT_VERSION = "1.0.0";

@@ -513,6 +513,7 @@ public final class CanonicalTaskRequests {
     private static void validateUniqueBindings(TaskRequest request) {
         HashSet<String> planNodeIds = new HashSet<>();
         for (OperatorBinding binding : request.getOperatorBindingsList()) {
+            org.pangrova.protocol.type.TabularVectorSchemaContract.requireSinkRole(binding);
             if (binding.getPlanNodeId().isBlank()
                     || !planNodeIds.add(binding.getPlanNodeId())) {
                 throw new IllegalArgumentException(

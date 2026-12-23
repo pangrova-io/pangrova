@@ -167,6 +167,9 @@ message ArtifactWriteBinding {
   // Only for ordered, scoped exports. Presence requires verified multipart
   // above one part. Never grants access to a provider or to the journal.
   VerifiedMultipartWrite verified_multipart = 25;
+  // Canonical logical vector dimension/precision/nullability at an output ordinal.
+  // Empty preserves the original physical-only ordered tabular contract.
+  repeated ResultColumnLogicalType tabular_output_logical_types = 26;
 }
 
 // The catalog fingerprint already commits the exact profile identity.

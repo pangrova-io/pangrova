@@ -230,6 +230,17 @@ public record GenerationDependencySet(List<GenerationDependency> dependencies, S
         return of(values);
     }
 
+    /** Logical vector ordinals and dimensions are a separate, additional immutable commitment. */
+    public static GenerationDependencySet sourceSnapshotsWithTypedOutputSchema(
+            Map<String, String> snapshots, String schemaSha256, String logicalSha256) {
+        if (logicalSha256 == null || !logicalSha256.matches("[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("Typed tabular output requires its exact logical digest");
+        }
+        var values = new java.util.ArrayList<>(sourceSnapshotsWithOutputSchema(snapshots, schemaSha256).dependencies());
+        values.add(new GenerationDependency("TABULAR_OUTPUT_LOGICAL_TYPES", "vector-ordinals-v1", logicalSha256));
+        return of(values);
+    }
+
     /** Requires the exact canonical tabular schema dependency, not the format contract digest. */
     public boolean hasOutputSchema(String sourceId, String snapshot, String schemaSha256) {
         return hasOutputSchema(Map.of(sourceId, snapshot), schemaSha256);
@@ -240,9 +251,11 @@ public record GenerationDependencySet(List<GenerationDependency> dependencies, S
     }
 
     /** Exact ordered tabular inputs recovered from an already committed dependency set. */
-    public record TabularInputs(Map<String, String> snapshots, String outputSchemaSha256) {
+    public record TabularInputs(Map<String, String> snapshots, String outputSchemaSha256,
+                                Optional<String> logicalTypesSha256) {
         public TabularInputs {
             snapshots = Map.copyOf(snapshots);
+            java.util.Objects.requireNonNull(logicalTypesSha256);
         }
     }
 
@@ -252,6 +265,9 @@ public record GenerationDependencySet(List<GenerationDependency> dependencies, S
      */
     public Optional<TabularInputs> tabularInputs() {
         if (dependencies.stream().noneMatch(value -> value.kind().equals("TABULAR_OUTPUT_SCHEMA"))) {
+            if (dependencies.stream().anyMatch(value -> value.kind().equals("TABULAR_OUTPUT_LOGICAL_TYPES"))) {
+                throw new IllegalArgumentException("Typed tabular dependencies cannot omit their physical schema");
+            }
             return Optional.empty();
         }
         String schema = dependencyVersion("TABULAR_OUTPUT_SCHEMA", "named-struct-v1").orElseThrow(
@@ -259,10 +275,13 @@ public record GenerationDependencySet(List<GenerationDependency> dependencies, S
         var sources = new java.util.HashMap<String, String>();
         dependencies.stream().filter(value -> value.kind().equals("SOURCE_SNAPSHOT"))
                 .forEach(value -> sources.put(value.id(), value.version()));
-        if (!hasOutputSchema(sources, schema)) {
+        var logical = dependencyVersion("TABULAR_OUTPUT_LOGICAL_TYPES", "vector-ordinals-v1");
+        var expected = logical.map(value -> sourceSnapshotsWithTypedOutputSchema(sources, schema, value))
+                .orElseGet(() -> sourceSnapshotsWithOutputSchema(sources, schema));
+        if (!equals(expected)) {
             throw new IllegalArgumentException("Ordered tabular dependency differs from its complete source vector");
         }
-        return Optional.of(new TabularInputs(sources, schema));
+        return Optional.of(new TabularInputs(sources, schema, logical));
     }
 
     private static String digest(List<GenerationDependency> dependencies) {

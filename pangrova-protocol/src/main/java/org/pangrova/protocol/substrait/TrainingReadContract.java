@@ -70,6 +70,12 @@ public final class TrainingReadContract {
         if (!schema.equals(read.getOutputSchema())) {
             throw new IllegalArgumentException("Training projection differs from the declared output schema");
         }
+        var logical = org.pangrova.protocol.type.TabularVectorSchemaContract.commitment(
+                read.getSourceSchema(), read.getSourceLogicalTypesList());
+        if (!java.security.MessageDigest.isEqual(logical.toByteArray(),
+                read.getSourceLogicalTypesSha256().toByteArray())) {
+            throw new IllegalArgumentException("Training VECTOR logical schema differs from its typed commitment");
+        }
         validateObjects(read, candidate);
         return schema;
     }

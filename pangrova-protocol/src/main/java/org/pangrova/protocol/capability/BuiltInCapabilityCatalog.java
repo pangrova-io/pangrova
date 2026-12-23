@@ -129,6 +129,8 @@ public final class BuiltInCapabilityCatalog {
             "7f20074806bf6748fdaa727eb53ddefec467ee72784dcd92c46d0830c037f8f0");
     private static final byte[] GENERATED_VALUES_BACKGROUND_OVERLAY_SIGNATURE = signature(
             "b4c7b1d67f0c378ccedd641db9ce162458ea65ce838bddd1b71e6501e042228a");
+    private static final byte[] TABULAR_EXPORT_TYPED_VECTOR_SIGNATURE = signature(
+            "435d2bd8c98d24930d6353d0dea4abbba10aa4288f814b1f4b7d93d9673bca77");
     private static final byte[] TABULAR_EXPORT_SIGNATURE = signature(
             "214efe8e4aab98cd87519a901e8407f3bf4eb64bf8527a86458dd5556002a262");
     private static final byte[] TABULAR_EXPORT_FORMAT_SIGNATURE = signature(
@@ -416,6 +418,13 @@ public final class BuiltInCapabilityCatalog {
         return capabilityRef(
                 BuiltInCapabilityIdentifiers.TABULAR_EXPORT_ID, BuiltInCapabilityIdentifiers.TABULAR_EXPORT_VERSION,
                 TABULAR_EXPORT_SIGNATURE);
+    }
+
+    /** Exact opt-in typed writer/reader contract; no Worker advertises it until Native is qualified. */
+    public static CapabilityRef tabularExportTypedVectorPlanRef() {
+        return capabilityRef(BuiltInCapabilityIdentifiers.TABULAR_EXPORT_TYPED_VECTOR_ID,
+                BuiltInCapabilityIdentifiers.TABULAR_EXPORT_TYPED_VECTOR_VERSION,
+                TABULAR_EXPORT_TYPED_VECTOR_SIGNATURE);
     }
 
     /** Immutable Arrow IPC stream emitted by one source work page. */

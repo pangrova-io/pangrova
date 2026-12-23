@@ -198,7 +198,7 @@ public final class GeneratedValueOutputStorageContract {
                 || !Sha256Digests.isSha256Hex(target.getGeneration()) || target.getSourceId().isBlank()
                 || target.getSourceSnapshot().isBlank() || target.hasVerifiedMultipart()
                 || !target.getEncryptionKeyRef().isEmpty() || target.hasTabularOutputSchema()
-                || target.getIncludeTabularArrowSchemaIpc()
+                || target.getIncludeTabularArrowSchemaIpc() || target.getTabularOutputLogicalTypesCount() != 0
                 || target.getTabularOutputCohort() != TabularOutputCohort.TABULAR_OUTPUT_COHORT_UNSPECIFIED) {
             throw invalid("Generated remote output differs from its original v3 generation contract");
         }

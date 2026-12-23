@@ -71,6 +71,7 @@ public final class TabularOutputCohortContract {
         } catch (InvalidProtocolBufferException invalid) {
             throw invalid("Training Dataset frozen output binding is invalid");
         }
+        org.pangrova.protocol.type.TabularVectorSchemaContract.requireSinkRole(output);
         ArtifactWriteBinding target = output.getOutputArtifact();
         if (!target.getArtifactId().equals(artifactId) || !target.getGeneration().equals(generation)
                 || !target.getSourceId().equals(sourceId) || !target.getSourceSnapshot().equals(snapshot)) {
@@ -90,7 +91,9 @@ public final class TabularOutputCohortContract {
     /** Validates canonical opt-in; legacy singleton output remains admitted unchanged. */
     public static Optional<TabularOutputCohortContract> fromBinding(ArtifactWriteBinding target) {
         if (target.getTabularOutputCohort() == TabularOutputCohort.TABULAR_OUTPUT_COHORT_UNSPECIFIED) {
-            if (target.hasVerifiedMultipart()) throw invalid("Multipart requires ordered tabular output");
+            if (target.hasVerifiedMultipart() || target.getTabularOutputLogicalTypesCount() != 0) {
+                throw invalid("Multipart or typed vectors require ordered tabular output");
+            }
             return Optional.empty();
         }
         if (target.getTabularOutputCohort() != TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1
@@ -125,6 +128,12 @@ public final class TabularOutputCohortContract {
         var dependencies = GenerationDependencySet.of(actualDependencies);
         var inputs = dependencies.tabularInputs().orElseThrow(
                 () -> invalid("Ordered tabular output schema lacks its canonical dependency commitment"));
+        var logical = org.pangrova.protocol.type.TabularVectorSchemaContract.commitment(
+                target.getTabularOutputSchema(), target.getTabularOutputLogicalTypesList());
+        if (!java.security.MessageDigest.isEqual(logical.toByteArray(),
+                HexFormat.of().parseHex(inputs.logicalTypesSha256().orElse("")))) {
+            throw invalid("Ordered tabular output lacks its exact VECTOR logical schema dependency");
+        }
         if (!Sha256Digests.equalSha256(schemaSha256, inputs.outputSchemaSha256())
                 || !target.getSourceSnapshot().equals(inputs.snapshots().get(target.getSourceId()))
                 || !dependencies.dependencies().equals(actualDependencies)
@@ -315,6 +324,7 @@ public final class TabularOutputCohortContract {
         var verified = GenerationArtifactReportEvidence.verifyOrderedReportWithAuthority(
                 bytes, reportSha256, expected, authority);
         requireReportSchema(verified.tabularOutputSchemaSha256());
+        requireReportLogicalTypes(verified.tabularOutputLogicalTypesSha256());
         var reported = verified.outputs();
         requireOutputs(expected.pageId(), reported);
         long totalBytes = reported.stream().mapToLong(GenerationOutput::sizeBytes).reduce(0L, Math::addExact);
@@ -327,12 +337,21 @@ public final class TabularOutputCohortContract {
     /** The Native receipt attests the exact projected schema, not just an Arrow format signature. */
     public void requireReportSchema(org.pangrova.protocol.v2.ArtifactWorkReport work) {
         requireReportSchema(HexFormat.of().formatHex(work.getTabularOutputSchemaSha256().toByteArray()));
+        requireReportLogicalTypes(HexFormat.of().formatHex(work.getTabularOutputLogicalTypesSha256().toByteArray()));
     }
 
     private void requireReportSchema(String actualSha256) {
         if (!Sha256Digests.equalSha256(actualSha256,
                 Sha256Digests.sha256Hex(target.getTabularOutputSchema().toByteArray()))) {
             throw invalid("Ordered tabular report physical schema differs from its frozen output");
+        }
+    }
+
+    private void requireReportLogicalTypes(String reported) {
+        var logical = org.pangrova.protocol.type.TabularVectorSchemaContract.commitment(
+                target.getTabularOutputSchema(), target.getTabularOutputLogicalTypesList());
+        if (!java.security.MessageDigest.isEqual(logical.toByteArray(), HexFormat.of().parseHex(reported))) {
+            throw invalid("Ordered tabular report lacks its exact validated VECTOR logical schema");
         }
     }
 

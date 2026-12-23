@@ -180,6 +180,10 @@ message TrainingReadDetail {
   repeated TrainingReadObjectRange object_ranges = 12;
   ArtifactFormatRef format = 13;
   ArtifactStorageAuthority storage_authority = 14;
+  // Original typed output columns at source ordinals, never inferred from Arrow LIST.
+  repeated ResultColumnLogicalType source_logical_types = 15;
+  // Canonical typed commitment from the sealed original output dependency.
+  bytes source_logical_types_sha256 = 16;
 }
 
 // One bounded S3 cell from a retained Dataset. Only the Coordinator builds

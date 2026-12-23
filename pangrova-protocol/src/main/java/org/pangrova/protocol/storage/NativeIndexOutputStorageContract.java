@@ -81,6 +81,7 @@ public final class NativeIndexOutputStorageContract {
                 || !target.hasStorageAuthority()
                 || target.getTabularOutputCohort() != TabularOutputCohort.TABULAR_OUTPUT_COHORT_UNSPECIFIED
                 || target.hasTabularOutputSchema() || target.getIncludeTabularArrowSchemaIpc()
+                || target.getTabularOutputLogicalTypesCount() != 0
                 || target.hasVerifiedMultipart() || !target.getEncryptionKeyRef().isEmpty()) {
             throw invalidBinding();
         }

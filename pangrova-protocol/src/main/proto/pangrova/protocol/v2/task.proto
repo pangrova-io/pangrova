@@ -530,11 +530,6 @@ message OssExecutionSettings {
   AddressingMode addressing_mode = 8;
 }
 
-message ResultColumnLogicalType {
-  uint32 column_index = 1;
-  LogicalType logical_type = 2;
-}
-
 message WriteTaskOptions {
   string target_table = 1;
   string write_mode = 2;

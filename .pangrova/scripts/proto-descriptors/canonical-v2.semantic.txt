@@ -439,6 +439,11 @@ file {
     field { name: "trace_state" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "traceState" }
     field { name: "trace_flags" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "traceFlags" }
   }
+  message_type {
+    name: "ResultColumnLogicalType"
+    field { name: "column_index" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "columnIndex" }
+    field { name: "logical_type" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LogicalType" json_name: "logicalType" }
+  }
   enum_type {
     name: "RowLocatorKind"
     value { name: "ROW_LOCATOR_KIND_UNSPECIFIED" number: 0 }
@@ -2822,6 +2827,7 @@ file {
     field { name: "tabular_output_schema" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "tabularOutputSchema" }
     field { name: "include_tabular_arrow_schema_ipc" number: 24 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "includeTabularArrowSchemaIpc" }
     field { name: "verified_multipart" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.VerifiedMultipartWrite" json_name: "verifiedMultipart" }
+    field { name: "tabular_output_logical_types" number: 26 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ResultColumnLogicalType" json_name: "tabularOutputLogicalTypes" }
   }
   message_type {
     name: "VerifiedMultipartWrite"
@@ -3629,11 +3635,6 @@ file {
       value { name: "ADDRESSING_MODE_PATH_STYLE" number: 2 }
       value { name: "ADDRESSING_MODE_CNAME" number: 3 }
     }
-  }
-  message_type {
-    name: "ResultColumnLogicalType"
-    field { name: "column_index" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "columnIndex" }
-    field { name: "logical_type" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LogicalType" json_name: "logicalType" }
   }
   message_type {
     name: "WriteTaskOptions"
@@ -4451,6 +4452,8 @@ file {
     field { name: "object_ranges" number: 12 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TrainingReadObjectRange" json_name: "objectRanges" }
     field { name: "format" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactFormatRef" json_name: "format" }
     field { name: "storage_authority" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactStorageAuthority" json_name: "storageAuthority" }
+    field { name: "source_logical_types" number: 15 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ResultColumnLogicalType" json_name: "sourceLogicalTypes" }
+    field { name: "source_logical_types_sha256" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sourceLogicalTypesSha256" }
   }
   message_type {
     name: "RetainedBlobReadDetail"
@@ -5029,6 +5032,7 @@ file {
     field { name: "tabular_output_schema_sha256" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tabularOutputSchemaSha256" }
     field { name: "tabular_arrow_schema_ipc_sha256" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tabularArrowSchemaIpcSha256" }
     field { name: "tabular_arrow_schema_ipc" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tabularArrowSchemaIpc" }
+    field { name: "tabular_output_logical_types_sha256" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tabularOutputLogicalTypesSha256" }
   }
   message_type {
     name: "NativeObjectReadStats"
