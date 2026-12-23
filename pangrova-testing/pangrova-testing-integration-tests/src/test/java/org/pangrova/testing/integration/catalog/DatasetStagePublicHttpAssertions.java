@@ -45,6 +45,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
@@ -202,6 +203,55 @@ final class DatasetStagePublicHttpAssertions {
         assertThat(body.required("mediaRootSha256").asText()).isEqualTo(corrected.root().sha256());
         assertThat(new String(Base64.getDecoder().decode(body.required("data").asText()), StandardCharsets.UTF_8))
                 .isEqualTo("corrected-labels");
+        verifyBinaryWindows(base, storage, corrected, withdrawn);
+    }
+
+    private static void verifyBinaryWindows(URI base, S3SdkWireFixture.Session storage, PublishedMedia corrected,
+            PublishedMedia withdrawn) throws Exception {
+        var authorized = postBinaryWindows(base, corrected, "labels", "corrected");
+        assertThat(authorized.statusCode()).isEqualTo(200);
+        assertThat(authorized.headers().firstValue("Cache-Control").orElseThrow()).contains("no-store");
+        assertThat(authorized.headers().firstValueAsLong("Content-Length").orElseThrow())
+                .isEqualTo(authorized.body().length);
+        var wire = ByteBuffer.wrap(authorized.body());
+        assertThat(wire.getLong()).isEqualTo(0x50474d5730303031L);
+        var receipt = new byte[wire.getInt()];
+        wire.get(receipt);
+        var metadata = JsonMapperFactory.create().readTree(receipt);
+        assertThat(metadata.required("manifestSha256").asText()).isEqualTo(corrected.manifest());
+        assertThat(metadata.required("mediaRootSha256").asText()).isEqualTo(corrected.root().sha256());
+        assertThat(metadata.required("windows")).hasSize(2);
+        assertThat(metadata.required("windows").get(0).required("requestId").asText()).isEqualTo("labels");
+        assertThat(metadata.required("windows").get(1).required("requestId").asText()).isEqualTo("corrected");
+        var data = new byte[wire.remaining()];
+        wire.get(data);
+        assertThat(new String(data, StandardCharsets.UTF_8)).isEqualTo("labelscorrected");
+
+        int beforeRejected = storage.wire().requests().size();
+        assertThat(postBinaryWindows(base, corrected, "duplicate", "duplicate").statusCode()).isEqualTo(400);
+        var rejected = postBinaryWindows(base, withdrawn, "labels", "adjusted");
+        assertThat(rejected.statusCode()).isEqualTo(403);
+        assertThat(new String(rejected.body(), StandardCharsets.UTF_8))
+                .contains("original retained media lineage and approvals")
+                .doesNotContain("PGMW0001", "providerVersion", "objectKey");
+        assertThat(storage.wire().requests()).hasSize(beforeRejected);
+    }
+
+    private static HttpResponse<byte[]> postBinaryWindows(URI base, PublishedMedia media, String suffix, String prefix)
+            throws Exception {
+        var member = media.root().members().get(0);
+        var request = JsonMapperFactory.create().createObjectNode().put("manifestSha256", media.manifest())
+                .put("mediaRootSha256", media.root().sha256());
+        var windows = request.putArray("windows");
+        windows.addObject().put("requestId", suffix).put("memberId", member.memberId())
+                .put("offset", member.offset() + member.length() - 6).put("length", 6);
+        windows.addObject().put("requestId", prefix).put("memberId", member.memberId())
+                .put("offset", member.offset()).put("length", Math.toIntExact(member.length() - 7));
+        var http = HttpRequest.newBuilder(base.resolve(media.path() + "/windows")).timeout(TIMEOUT)
+                .header("Authorization", "Bearer " + TOKEN).header("Content-Type", "application/json")
+                .header("Accept", "application/vnd.pangrova.dataset-media-windows")
+                .POST(HttpRequest.BodyPublishers.ofString(request.toString())).build();
+        return CLIENT.send(http, HttpResponse.BodyHandlers.ofByteArray());
     }
 
     private static HttpResponse<String> get(URI base, String target, boolean authenticated) throws Exception {
