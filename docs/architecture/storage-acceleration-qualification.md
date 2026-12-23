@@ -1,4 +1,11 @@
+---
+title: "Storage Acceleration Qualification"
+description: "Original authorization, exact byte range caching, and optional accelerator qualification boundaries"
+---
+
 # Storage acceleration: original authorization and exact range qualification
+
+For the existing metadata and native caches, see [Caching Target Architecture](caching.md).
 
 ## Decision and ownership
 

@@ -1,3 +1,8 @@
+---
+title: "Python Ecosystem Integrations"
+description: "Optional PyTorch, Ray and Daft adapters using one exact authenticated Dataset contract"
+---
+
 # Optional Python ecosystem integration
 
 Pangrova's existing Dataset, FILE, catalog, snapshot and Arrow Flight
@@ -32,6 +37,8 @@ bash .pangrova/scripts/test-python-ecosystem-wheel.sh daft
 These exercise source/wheel contracts and actual pinned installed framework API
 bindings. They do not establish remote production provider, multi-host training,
 or GPU/long-stability throughput qualifications.
+
+For the original SDK read APIs, see the [Python Dataset reader](python-training.md).
 
 ## One original Dataset input contract
 

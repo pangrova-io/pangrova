@@ -132,6 +132,11 @@
       "purpose": "Authentication, authorization, row/column policies, masking, audit, and encryption"
     },
     {
+      "path": "architecture/storage-acceleration-qualification.md",
+      "audience": "architecture-readers",
+      "purpose": "Original byte cache authorization and optional JuiceFS/Alluxio exact-range qualification boundaries"
+    },
+    {
       "path": "architecture/streaming.md",
       "audience": "architecture-readers",
       "purpose": "Current CDC wiring and incomplete streaming and refresh lifecycles"
@@ -410,6 +415,11 @@
       "path": "getting-started/clients/python-acceptance.md",
       "audience": "contributors",
       "purpose": "Same-revision deployed Python SDK, external consumer and large FILE acceptance"
+    },
+    {
+      "path": "getting-started/clients/python-ecosystem.md",
+      "audience": "application-developers",
+      "purpose": "Optional PyTorch, Ray and Daft packages, exact reader contracts and formal qualification boundaries"
     },
     {
       "path": "getting-started/clients/python-training.md",
