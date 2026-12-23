@@ -223,6 +223,7 @@ public final class AiInvocationService {
         long mediaBytes = mediaBytes(input.prompt());
         try (AiPhysicalInvocationAdmission admission = admit(
                 request, capability, 1, 1, 1, mediaBytes)) {
+            if (mediaBytes > 0) admission.reserveInlineMediaPreparation();
             InferenceResult providerResult = AiProviderCallContext.callWith(
                     request.idempotencyKey(),
                     request.deadline(),
@@ -258,6 +259,7 @@ public final class AiInvocationService {
                         request.modelVersion(), cached.orElseThrow(), "", AiFinishReason.COMPLETE,
                         java.util.Map.of("generated_embedding_reuse", "exact")), Optional.empty());
             }
+            if (mediaBytes > 0) admission.reserveInlineMediaPreparation();
             EmbeddingResult embedding = invokeEmbeddingProvider(
                     request, provider, inputKind, admission);
             List<AiInvocationResult.Output> outputs = embeddingOutputs(
