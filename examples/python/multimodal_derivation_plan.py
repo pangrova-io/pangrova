@@ -505,6 +505,42 @@ def publish_stage_verified_outputs(client, qualified_name, version, definition, 
     return accepted, retained
 
 
+def publish_stage_verified_outputs_and_confirm(
+        client, qualified_name, version, definition, incremental, independent_full, *,
+        source_shard, original_media, stage_intent, checkpoint_store, previous, write, verification_timeout=60):
+    """Known-success ordinary derivation and the existing local application CAS.
+
+    The caller must have saved the exact original Stage output attempt already.
+    No Dataset SQL recovery occurs here. Any uncertain SQL outcome, denied or
+    incomplete output readback, or failed receipt callback leaves the original
+    application progress unconfirmed; do not blindly call the operation again.
+    The external publication cannot be rolled back by a local SQLite failure.
+    Only the exact fresh positive observations are passed to the application
+    transaction; this is not a cross-service commit or approval authority.
+    """
+    from pangrova.integrations import ApplicationCheckpoint, LocalCheckpointStore
+    from pangrova.stage import StageClient
+
+    if (not isinstance(checkpoint_store, LocalCheckpointStore)
+            or not isinstance(previous, ApplicationCheckpoint) or not callable(write)):
+        raise ValueError("Existing exact application checkpoint and receipt callback required")
+    previous.require_shard(source_shard)
+    if checkpoint_store.pending_stage_output(previous) != stage_intent:
+        raise ValueError("Exact original durable Stage attempt required before derived publication")
+    accepted, retained = publish_stage_verified_outputs(
+        client, qualified_name, version, definition, incremental, independent_full,
+        source_shard=source_shard, original_media=original_media, stage_intent=stage_intent,
+        verification_timeout=verification_timeout)
+
+    # The existing Stage owner performs a fresh exact terminal readback;
+    # its local CAS rechecks both prior owner and durable pending intent.
+    # No cursor is advanced by this callback until its transaction commits.
+    confirmed = checkpoint_store.confirm_stage_output(
+        previous, StageClient(client), stage_intent,
+        lambda connection, output_key, status: write(connection, output_key, status, retained))
+    return accepted, retained, confirmed
+
+
 def _strict_pairs(pairs):
     output = {}
     for label, value in pairs:

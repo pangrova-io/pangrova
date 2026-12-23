@@ -16,7 +16,7 @@ sys.path.insert(0, str(_examples))
 try:
     from multimodal_derivation_plan import (
         RetainedMediaDerivationSource, RetainedMediaInputs, execute, plan, publish_verified_outputs,
-        publish_stage_verified_outputs, verify_against_full,
+        publish_stage_verified_outputs, publish_stage_verified_outputs_and_confirm, verify_against_full,
     )
 finally:
     sys.path.remove(str(_examples))
@@ -317,11 +317,12 @@ class DerivationExecutionTest(unittest.TestCase):
         from collections import Counter
         from urllib.parse import urlsplit
         from pangrova import Client, RequestError
-        from pangrova.dataset import DatasetPhysicalRead, DatasetSourceVersion, SnapshotDatasetManifest
+        from pangrova.dataset import DatasetPhysicalRead, DatasetReadError, DatasetSourceVersion, SnapshotDatasetManifest
         from pangrova.dataset_external_media import ExternalMediaManifest, ExternalMediaMember
         from pangrova.dataset_physical import PhysicalDatasetCheckpoint
         from pangrova.files import FileSpace
-        from pangrova.integrations import ApplicationCheckpoint, InputSelection, PhysicalInputShard, ReadBudget
+        from pangrova.integrations import (ApplicationCheckpoint, InputSelection, LocalCheckpointStore,
+                                           PhysicalInputShard, ReadBudget)
         from pangrova.integrations._output import StageOutputIntent, VerifiedStageArtifact
         from pangrova.stage import StageSource
         from test_client import CoordinatorFixture, coordinator
@@ -373,7 +374,8 @@ class DerivationExecutionTest(unittest.TestCase):
         fixture = CoordinatorFixture()
         fixture.state = "FINISHED"
         fixture.drained = True
-        state = {"deny_original": False, "bad_stage": False, "bad_output_bytes": False}
+        state = {"deny_original": False, "bad_stage": False, "bad_output_bytes": False,
+                 "unknown_sql": False}
         stage_status = dict(importId=intent.request.import_id, state="PUBLISHED", requestedSources=len(artifacts),
                             discoveredSources=len(artifacts), manifestSha256="b"*64,
                             requestSha256=intent.request.request_sha256())
@@ -418,6 +420,8 @@ class DerivationExecutionTest(unittest.TestCase):
                     rows[0]["contentSha256"] = "0"*64
                 return 200, dict(status=stage_status, offset=0, nextOffset=None, sources=rows)
             if path == "/v1/query/submit":
+                if state["unknown_sql"]:
+                    return 503, {"message": "Ambiguous SQL outcome"}
                 return 200, fixture.receipt(body)
             if path.endswith("/state"):
                 return 200, fixture.status()
@@ -484,3 +488,65 @@ class DerivationExecutionTest(unittest.TestCase):
             state["bad_output_bytes"] = True
             with self.assertRaisesRegex(ValueError, "Protected derived bytes differ"):
                 call()
+
+            # The same original application owner is used for the known-success
+            # bridge. Ambiguous SQL, bad output, callback failure, or stale CAS
+            # must not advance its cursor or leave a partially persisted receipt.
+            state["bad_output_bytes"] = False
+            for mode in ("unknown_sql", "bad_output_bytes", "callback_failure", "fenced", "positive"):
+                with tempfile.TemporaryDirectory() as directory:
+                    db = Path(directory) / "app.db"
+                    store = LocalCheckpointStore(db)
+                    store.enroll(initial)
+                    with sqlite3.connect(db) as con:
+                        con.execute("CREATE TABLE receipts (key TEXT PRIMARY KEY, stage TEXT, manifest TEXT, root TEXT)")
+                    self.assertTrue(store.reserve_stage_output(initial, intent))
+                    state["unknown_sql"] = mode == "unknown_sql"
+                    state["bad_output_bytes"] = mode == "bad_output_bytes"
+                    called = []
+
+                    def write(con, key, status, media):
+                        called.append((key, status.manifest_sha256, media.dataset.manifest_sha256, media.media_root_sha256))
+                        con.execute("INSERT INTO receipts VALUES (?,?,?,?)", called[-1])
+                        if mode == "callback_failure":
+                            raise IOError("application receipt persistence failed")
+
+                    if mode == "fenced":
+                        previous = store.handoff(initial, "replacement")
+                    else:
+                        previous = initial
+
+                    def publish():
+                        return publish_stage_verified_outputs_and_confirm(
+                            client, "lake.training.labels", 3, definition, incremental, full,
+                            source_shard=shard, original_media=root, stage_intent=intent,
+                            checkpoint_store=store, previous=initial, write=write)
+
+                    before = sum(method == "POST" and path == "/v1/query/submit"
+                                 for method, path, *_ in fixture.requests)
+                    if mode == "positive":
+                        derived, media, confirmed = publish()
+                        self.assertEqual(derived, incremental)
+                        self.assertEqual(media.dataset, destination)
+                        self.assertEqual(confirmed, accepted)
+                        self.assertEqual(store.read(initial), confirmed)
+                        self.assertIsNone(store.pending_stage_output(confirmed))
+                        self.assertEqual(called, [(accepted.output_key, "b"*64,
+                                                   destination.manifest_sha256, output_root)])
+                    else:
+                        error = {"unknown_sql": RequestError, "bad_output_bytes": ValueError,
+                                 "callback_failure": IOError, "fenced": DatasetReadError}[mode]
+                        with self.assertRaises(error):
+                            publish()
+                        self.assertEqual(store.read(initial), previous)
+                        self.assertEqual(store.pending_stage_output(previous), intent)
+                        if mode != "callback_failure":
+                            self.assertEqual(called, [])
+                    delta = sum(method == "POST" and path == "/v1/query/submit"
+                                for method, path, *_ in fixture.requests) - before
+                    self.assertEqual(delta, 0 if mode == "fenced" else 1 if mode == "unknown_sql" else 2)
+                    with sqlite3.connect(db) as con:
+                        self.assertEqual(con.execute("SELECT count(*) FROM receipts").fetchone()[0],
+                                         int(mode == "positive"))
+                    state["unknown_sql"] = False
+                    state["bad_output_bytes"] = False
