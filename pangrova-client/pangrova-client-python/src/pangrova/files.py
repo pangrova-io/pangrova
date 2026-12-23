@@ -659,15 +659,19 @@ class FileClient:
         with self._request(grant, "object", "GET", query={"version": version.version}, headers=headers) as response:
             if version.size:
                 if (response.status != 206
-                        or response.headers.get("Content-Range") != f"bytes {start}-{end - 1}/{version.size}"):
+                        or response.headers.get_all("Content-Range", ()) != [f"bytes {start}-{end - 1}/{version.size}"]):
                     raise ProtocolError("FILE Worker did not deliver the exact requested range")
-            elif response.status != 200:
-                raise ProtocolError("Unexpected status for empty FILE")
-            if response.headers.get("Content-Length") != str(expected):
-                raise ProtocolError("FILE response length differs from exact range")
-            if response.headers.get("Content-Encoding", "identity") != "identity":
+            elif response.status != 200 or response.headers.get_all("Content-Range"):
+                raise ProtocolError("Unexpected status or range header for empty FILE")
+            # Use the complete header roster: a first-value lookup can hide
+            # conflicting duplicates, and Transfer-Encoding changes framing.
+            if (response.headers.get_all("Content-Length", ()) != [str(expected)]
+                    or response.headers.get_all("Transfer-Encoding")):
+                raise ProtocolError("FILE response length or framing differs from exact range")
+            if response.headers.get_all("Content-Encoding", []) not in ([], ["identity"]):
                 raise ProtocolError("FILE range must not be transformed")
-            if version.strong_etag is not None and response.headers.get("ETag") != version.strong_etag:
+            if (version.strong_etag is not None
+                    and response.headers.get_all("ETag", ()) != [version.strong_etag]):
                 raise ProtocolError("FILE response entity identity differs from observed version")
 
             def chunks():

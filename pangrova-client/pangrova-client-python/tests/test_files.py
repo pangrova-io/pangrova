@@ -103,7 +103,21 @@ class FileFixture:
                 self.send_header("Content-Range", f"bytes {start}-{stop-1}/{owner.size}")
                 self.send_header("Content-Length", str(length))
                 self.send_header("ETag", owner.etag if owner.response_mode != "wrong-etag" else '"changed"')
+                if owner.response_mode == "duplicate-range":
+                    self.send_header("Content-Range", "bytes 0-0/1")
+                if owner.response_mode == "duplicate-length":
+                    self.send_header("Content-Length", str(length + 1))
+                if owner.response_mode == "duplicate-etag":
+                    self.send_header("ETag", '"other"')
+                if owner.response_mode == "duplicate-encoding":
+                    self.send_header("Content-Encoding", "identity")
+                    self.send_header("Content-Encoding", "gzip")
+                if owner.response_mode == "ambiguous-transfer":
+                    self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
+                if owner.response_mode == "ambiguous-transfer":
+                    self.wfile.write(f"{length:x}\r\n".encode() + b"x" * length + b"\r\n0\r\n\r\n")
+                    return
                 if owner.response_mode == "short":
                     length //= 2
                 chunk = b"x" * (64 * 1024)
@@ -362,6 +376,22 @@ class FileClientTest(unittest.TestCase):
                 with self.assertRaisesRegex(ProtocolError, "identity differs"):
                     with files.open_range(version):
                         pass
+
+    def test_rejects_ambiguous_range_framing_before_delivery(self):
+        fixture = FileFixture(1024)
+        with fixture.worker() as origin, coordinator(fixture.coord(origin)) as url:
+            with Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True)
+                version = files.stat(self.location)
+                for mode in ("duplicate-range", "duplicate-length", "duplicate-etag",
+                             "duplicate-encoding", "ambiguous-transfer"):
+                    fixture.response_mode = mode
+                    with self.subTest(mode=mode), self.assertRaises(ProtocolError):
+                        with files.open_range(version) as chunks:
+                            self.fail("Ambiguous range headers admitted before byte delivery")
+                fixture.response_mode = "normal"
+                with files.open_range(version) as chunks:
+                    self.assertEqual(b"".join(chunks), b"x" * 1024)
 
     def test_redirect_denied_and_early_close_then_resume(self):
         fixture = FileFixture(1024 * 1024)
