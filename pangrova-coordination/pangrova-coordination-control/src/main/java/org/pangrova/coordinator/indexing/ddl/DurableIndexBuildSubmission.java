@@ -9,10 +9,16 @@ import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeGeneratedVectorIdentity;
+import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.planner.generation.GenerationPlan;
 import org.pangrova.protocol.storage.NativeIndexOutputStorageContract;
+import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.protocol.generation.GeneratedValuesOverlayPlanBinder;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
 import org.pangrova.protocol.v2.ArtifactDependency;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.ArtifactWriteBinding;
@@ -37,12 +43,29 @@ record DurableIndexBuildSubmission(
     // The sole production write route uses a deployment-admitted versioned root.
     // This capability must not be derived from index properties or any source read grant.
     static DurableIndexBuildSubmission create(Definition definition, VersionedOutput admitted) {
+        return create(definition, admitted, null);
+    }
+
+    /** Freezes a bound input in the original graph. This does not grant access or acquire either owner. */
+    static DurableIndexBuildSubmission create(Definition definition, VersionedOutput admitted,
+            GeneratedIndexInput input) {
         Objects.requireNonNull(admitted, "Original versioned Native index output is required");
         String sourceId = String.join(".",
                 definition.table().catalog(), definition.table().schema(),
                 definition.table().table());
         GenerationDependencySet dependencies = GenerationDependencySet.nativeSourceSnapshot(
                 sourceId, definition.descriptor().buildSnapshotId(), definition.sourceProof());
+        byte[] plan = definition.plan().planBytes();
+        var inputs = List.<OperatorBinding>of();
+        var models = List.<ModelSnapshot>of();
+        if (input != null) {
+            var bound = bindGeneratedInput(definition, sourceId, input);
+            plan = bound.planBytes();
+            inputs = bound.operatorBindings();
+            models = List.of(input.model());
+            dependencies = GenerationDependencySet.nativeGeneratedVectorSourceSnapshot(
+                    sourceId, definition.descriptor().buildSnapshotId(), input.identity());
+        }
         ArtifactWriteBinding output = outputBinding(
                 definition, sourceId, dependencies);
         ArtifactWriteBinding frozen = NativeIndexOutputStorageContract.freezeOriginalTemplate(
@@ -59,15 +82,84 @@ record DurableIndexBuildSubmission(
         GenerationDispatchSpec dispatch = GenerationDispatchSpecFactory.create(
                 definition.jobId(),
                         org.pangrova.generation.submission.GenerationStageGraphFactory.forArtifactPages(
-                        definition.plan().planBytes(),
-                        OperatorBindingSet.newBuilder().addBindings(binding).build().toByteArray(),
-                        definition.pages(), java.util.List.of()),
+                        plan, OperatorBindingSet.newBuilder().addBindings(binding).addAllBindings(inputs)
+                                .build().toByteArray(),
+                        definition.pages(), models),
                 definition.tenantId(), definition.principal(),
                 org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(
                         definition.table(), java.util.Set.copyOf(definition.descriptor().columnNames()),
                         definition.table()),
                 definition.resourceGrant());
         return new DurableIndexBuildSubmission(job, dispatch);
+    }
+
+    private static org.pangrova.protocol.execution.BoundExecutionPlan bindGeneratedInput(
+            Definition definition, String sourceId, GeneratedIndexInput input) {
+        requireGeneratedIdentity(definition, input);
+        var operator = input.overlay();
+        requireGeneratedOverlay(definition, operator);
+        requireGeneratedPublication(definition, sourceId, input);
+        var table = definition.table();
+        try {
+            return GeneratedValuesOverlayPlanBinder.bindNativeVectorBuild(
+                    io.substrait.proto.Plan.parseFrom(definition.plan().planBytes()),
+                    new GeneratedValuesOverlayPlanBinder.ReadOverlay(0,
+                            List.of(table.catalog(), table.schema(), table.table()),
+                            input.identity().publication().targetColumn(), operator));
+        } catch (com.google.protobuf.InvalidProtocolBufferException invalid) {
+            throw new IllegalArgumentException("Generated ANN requires a valid original sink", invalid);
+        }
+    }
+
+    private static void requireGeneratedIdentity(Definition definition, GeneratedIndexInput input) {
+        var publication = input.identity().publication();
+        if (!GenerationOutputTypeIds.VECTOR_INDEX.equals(definition.artifactType()) || definition.pages().isEmpty()
+                || !definition.sourceProof().equals(input.identity().source())
+                || !definition.descriptor().columnNames().equals(List.of(publication.targetColumn()))
+                || !Sha256Digests.equalSha256(input.model().signature(), publication.modelSignatureSha256())
+                || !Sha256Digests.equalSha256(modelArtifact(input.model()), publication.modelArtifactSha256())) {
+            throw new IllegalArgumentException("Generated ANN does not bind its exact original input and model");
+        }
+    }
+
+    private static void requireGeneratedOverlay(Definition definition, OperatorBinding operator) {
+        if (!operator.getCapability().equals(BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef())
+                || operator.getPlanNodeId().equals(definition.plan().planNodeId())
+                || operator.getArtifactsCount() != 1 || operator.hasOutputArtifact() || operator.hasModel()
+                || !operator.hasResources() || operator.getResources().getObjectStoreReadBytes() <= 0
+                || operator.getResources().getFillKeys() <= 0
+                || operator.getResources().getObjectStoreWriteBytes() != 0) {
+            throw new IllegalArgumentException("Generated ANN requires the exact background overlay extent");
+        }
+    }
+
+    private static void requireGeneratedPublication(Definition definition, String sourceId, GeneratedIndexInput input) {
+        var publication = input.identity().publication();
+        var template = input.overlay().getArtifacts(0);
+        if (!GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(template.getArtifactType())
+                || !template.getFormat().equals(BuiltInCapabilityCatalog.generatedValuesArtifactFormat())
+                || !template.getRowLocator().equals(BuiltInCapabilityCatalog.physicalRowLocatorContract())
+                || !sourceId.equals(template.getSourceId())
+                || !definition.descriptor().buildSnapshotId().equals(template.getSourceSnapshot())
+                || !publication.artifactId().equals(template.getArtifactId())
+                || !publication.generation().equals(template.getGeneration())
+                || !Sha256Digests.equalSha256(publication.manifestSha256(), template.getReadEpoch())) {
+            throw new IllegalArgumentException("Generated ANN template does not match its original publication");
+        }
+        org.pangrova.generation.publication.read.PublishedGenerationBindingResolver.publicationRead(template);
+    }
+
+    private static String modelArtifact(ModelSnapshot model) {
+        return model.deploymentVersion().startsWith("sha256:")
+                ? model.deploymentVersion().substring("sha256:".length()) : model.deploymentVersion();
+    }
+
+    record GeneratedIndexInput(NativeGeneratedVectorIdentity identity, OperatorBinding overlay, ModelSnapshot model) {
+        GeneratedIndexInput {
+            Objects.requireNonNull(identity, "identity");
+            Objects.requireNonNull(overlay, "overlay");
+            Objects.requireNonNull(model, "model");
+        }
     }
 
     /** An older bound job cannot be replayed as this new exact write contract. */

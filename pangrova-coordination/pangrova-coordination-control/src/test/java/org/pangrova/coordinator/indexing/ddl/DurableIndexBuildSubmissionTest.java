@@ -96,6 +96,71 @@ class DurableIndexBuildSubmissionTest {
         }
     }
 
+    @Test
+    void freezesExactGeneratedPublicationBelowAnnSinkWithoutAuthorizingDispatch() throws Exception {
+        var now = Instant.parse("2026-01-01T00:00:00Z");
+        var table = new QualifiedTableName("catalog", "schema", "items");
+        var properties = Map.of("algorithm", "HNSW", "metric", "L2");
+        var descriptor = new IndexDescriptor("index-1", "idx", "catalog", "schema", "items",
+                List.of("embedding"), IndexType.VECTOR, properties, IndexState.BUILDING, null,
+                7, "snapshot-7", "snapshot-7", now, now, "tenant");
+        var source = new NativeSourceIdentity("selected", "a".repeat(64));
+        var plan = VectorGenerationPlanBuilder.build(List.of("catalog", "schema", "items"), "embedding",
+                BuiltInCapabilityCatalog.hnswArtifactBuildPlanRef(),
+                BuiltInCapabilityCatalog.vectorArtifactFormat("HNSW"));
+        var splits = List.of(GenerationSplit.of("object", DataSplit.newBuilder().setSplitId("split")
+                .setConnectorId("file").setSourceId(table.toString()).setSourceSnapshot("snapshot-7")
+                .setDataObjectId("object").setOpaqueLocation("s3://data/source.parquet")
+                .setFileDetail(org.pangrova.protocol.v2.FileSplitDetail.newBuilder()
+                        .setFileFormat(org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_PARQUET))
+                .build().toByteArray()));
+        var definition = new DurableIndexBuildSubmission.Definition("tenant", "user", "job-1", descriptor,
+                table, source, plan, GenerationOutputTypeIds.VECTOR_INDEX, List.of(),
+                DurableIndexBuildService.buildPages("job-1", splits, GenerationOutputTypeIds.VECTOR_INDEX, 5),
+                "7", "s3://artifacts/staging/job-1", "job-1:snapshot-7",
+                new GenerationDispatchSpec.ResourceGrant(64L * 1024 * 1024, 1, 64L * 1024 * 1024, 60_000), now);
+        var admitted = new DurableIndexBuildSubmission.VersionedOutput(
+                NativeIndexOutputFixture.storageAuthority(definition.stagingUri()), 1024, 2048);
+        var generated = new org.pangrova.generation.api.dependency.GenerationDependencySet.GeneratedVectorPublication(
+                "generated", "b".repeat(64), "c".repeat(64), "embedding", "d".repeat(64), "e".repeat(64),
+                "f".repeat(64), "0".repeat(64));
+        var identity = new org.pangrova.generation.api.dependency.GenerationDependencySet.NativeGeneratedVectorIdentity(
+                source, generated);
+        var model = new org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot(
+                "embedding-model", "original", 1, "sha256:" + "f".repeat(64), "0".repeat(64));
+        var template = org.pangrova.protocol.v2.ArtifactBinding.newBuilder().setArtifactId(generated.artifactId())
+                .setArtifactType(GenerationOutputTypeIds.GENERATED_COLUMN_VALUES).setGeneration(generated.generation())
+                .setSourceId(table.toString()).setSourceSnapshot("snapshot-7").setReadEpoch(generated.manifestSha256())
+                .setFormat(BuiltInCapabilityCatalog.generatedValuesArtifactFormat())
+                .setRowLocator(BuiltInCapabilityCatalog.physicalRowLocatorContract());
+        var overlay = org.pangrova.protocol.v2.OperatorBinding.newBuilder().setPlanNodeId("generated-input")
+                .setCapability(BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef())
+                .addArtifacts(template).setResources(org.pangrova.protocol.v2.OperatorResourceRequirement.newBuilder()
+                        .setFillKeys(2).setObjectStoreReadBytes(128)).build();
+        var submission = DurableIndexBuildSubmission.create(definition, admitted,
+                new DurableIndexBuildSubmission.GeneratedIndexInput(identity, overlay, model));
+        var graph = submission.dispatch().stageGraph();
+        var stage = graph.requireStage(0);
+        var bindings = OperatorBindingSet.parseFrom(stage.bindingSetBytes());
+        assertThat(bindings.getBindings(1)).isEqualTo(overlay);
+        assertThat(graph.modelSnapshots()).containsExactly(model);
+        assertThat(submission.job().dependencySet().nativeGeneratedVectorIdentity(table.toString(), "snapshot-7"))
+                .contains(identity);
+        var root = io.substrait.proto.Plan.parseFrom(stage.planBytes()).getRelations(0).getRoot();
+        var sink = root.getInput().getExtensionSingle();
+        var restored = sink.getInput().getProject().getInput().getProject();
+        assertThat(restored.getCommon().getEmit().getOutputMappingList()).containsExactly(0, 2);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> DurableIndexBuildSubmission.create(definition,
+                admitted, new DurableIndexBuildSubmission.GeneratedIndexInput(identity,
+                        overlay.toBuilder().setArtifacts(0, template.setReadEpoch("1".repeat(64))).build(), model)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("original publication");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> DurableIndexBuildSubmission.create(definition,
+                admitted, new DurableIndexBuildSubmission.GeneratedIndexInput(identity, overlay,
+                        new org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot(
+                                "embedding-model", "original", 1, "other", "0".repeat(64)))))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("input and model");
+    }
+
     private static void requireFrozenIndexOutput(DurableIndexBuildSubmission.Definition definition,
             DurableIndexBuildSubmission draft, org.pangrova.protocol.v2.ArtifactStorageAuthority authority)
             throws Exception {
@@ -121,7 +186,6 @@ class DurableIndexBuildSubmissionTest {
                 draft.dispatch(), new DurableIndexBuildSubmission.VersionedOutput(
                         authority.toBuilder().setRootUri(definition.stagingUri() + "/other").build(), 1024, 2048)))
                 .isInstanceOf(IllegalStateException.class);
-        System.out.println("PASS replay requires exactly the original frozen scope and limits");
         requireFencedVersionedPage(definition, draft, authority);
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> DurableIndexBuildSubmission.create(definition,
                 new DurableIndexBuildSubmission.VersionedOutput(
@@ -130,7 +194,6 @@ class DurableIndexBuildSubmissionTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
                 new DurableIndexBuildSubmission.VersionedOutput(authority, 0, 2048))
                 .isInstanceOf(IllegalArgumentException.class);
-        System.out.println("PASS frozen deployed authority/budgets on the original durable graph, bad root and zero budget rejected");
     }
 
     private static void requireFencedVersionedPage(DurableIndexBuildSubmission.Definition definition,
@@ -165,6 +228,5 @@ class DurableIndexBuildSubmissionTest {
         assertThat(bound.getResources().getObjectStoreWriteBytes()).isEqualTo(2048);
         assertThat(org.pangrova.protocol.storage.NativeIndexOutputStorageContract.requireOriginalBinding(
                 job.tenantId(), target, job.tenantId(), target)).isEqualTo(org.pangrova.common.enums.StorageType.S3);
-        System.out.println("PASS production Java partition binder adds the original attempt fence and retains scope/budgets");
     }
 }
