@@ -16,8 +16,8 @@ from typing import BinaryIO
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from uuid import UUID
-from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
-from http.client import HTTPException
+from urllib.request import HTTPHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import ssl
 
 from ._file_identity import bounded_identity_text, file_space_name, relative_object_path
@@ -28,6 +28,7 @@ from .models import integer, text
 from .dataset import _epoch_ms
 
 _MAX_CHUNK_BYTES = 8 * 1024 * 1024
+_WORKER_REQUEST_BLOCK_BYTES = 64 * 1024
 _MAX_PART_BYTES = 64 * 1024 * 1024
 _MAX_PARTS = 10_000
 _MAX_CONTROL_BYTES = 4 * 1024 * 1024
@@ -401,6 +402,25 @@ def _origin(value: str, allow_insecure: bool) -> str:
     return value.rstrip("/")
 
 
+class _WorkerHTTPHandler(HTTPHandler):
+    def __init__(self, block_bytes: int):
+        super().__init__()
+        self._block_bytes = block_bytes
+
+    def http_open(self, request):
+        return self.do_open(HTTPConnection, request, blocksize=self._block_bytes)
+
+
+class _WorkerHTTPSHandler(HTTPSHandler):
+    def __init__(self, context: ssl.SSLContext, block_bytes: int):
+        super().__init__(context=context)
+        self._worker_context = context
+        self._block_bytes = block_bytes
+
+    def https_open(self, request):
+        return self.do_open(HTTPSConnection, request, context=self._worker_context, blocksize=self._block_bytes)
+
+
 class FileClient:
     """Use short-lived signed grants, never backend keys or Coordinator auth on Worker requests.
 
@@ -424,7 +444,11 @@ class FileClient:
             raise ValueError("FILE chunk size must be between 1 byte and 8 MiB")
         self._chunk_bytes = chunk_bytes
         context = ssl.create_default_context(cafile=ca_file)
-        self._opener = build_opener(ProxyHandler({}), _NoRedirect(), HTTPSHandler(context=context))
+        # stdlib otherwise pulls file-like request bodies in 8 KiB blocks, even when
+        # the upload source has a larger bounded chunk. Keep the same HTTP/TLS owner.
+        request_block_bytes = min(chunk_bytes, _WORKER_REQUEST_BLOCK_BYTES)
+        self._opener = build_opener(ProxyHandler({}), _NoRedirect(), _WorkerHTTPHandler(request_block_bytes),
+                                    _WorkerHTTPSHandler(context, request_block_bytes))
 
     def _grant(self, location: FileLocation | _ListingPrefix, operation: str) -> _Grant:
         _, payload = self._client._request_json("POST", location.access_path,

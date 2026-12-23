@@ -532,6 +532,34 @@ class MultipartClientTest(unittest.TestCase):
                 self.assertEqual(lost.exception.receipt.part_attempted, 2)
                 self.assertEqual(durable[-1], lost.exception.receipt)
 
+    def test_worker_upload_block_is_bounded_by_config_and_uses_fewer_source_reads(self):
+        import io
+
+        class CountReads(io.BytesIO):
+            largest = 0
+            calls = 0
+
+            def read(self, size=-1):
+                self.calls += 1
+                self.largest = max(self.largest, size)
+                return super().read(size)
+
+        content = b"abcd" * (64 * 1024)
+        for bound in (16 * 1024, 256 * 1024):
+            wire_block = min(bound, 64 * 1024)
+            fixture = MultipartFixture(part_size=len(content))
+            with fixture.worker() as origin, coordinator(fixture.coord(origin)) as url:
+                with Client(url, allow_insecure=True) as client:
+                    file = FileClient(client, worker_origins=[origin], allow_insecure=True, chunk_bytes=bound)
+                    source = CountReads(content)
+                    receipt = file.begin_upload(self.location, total_bytes=len(content), content_type="image/png")
+                    receipt = file.bind_upload_source(receipt, source, lambda _: None)
+                    source.calls = source.largest = 0
+                    assert file.upload_next_part(receipt, source, lambda _: None).accepted_bytes == len(content)
+                    self.assertEqual(source.calls, len(content) // wire_block)
+                    self.assertEqual(source.largest, wire_block)
+                    self.assertEqual(fixture.part_digests, [hashlib.sha256(content).hexdigest()])
+
     def test_large_multipart_stream_uses_fresh_grants_and_exact_durable_receipts(self):
         import tempfile
         import json
