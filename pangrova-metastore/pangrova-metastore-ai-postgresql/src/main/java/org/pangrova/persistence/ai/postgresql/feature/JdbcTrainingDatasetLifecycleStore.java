@@ -907,17 +907,20 @@ public final class JdbcTrainingDatasetLifecycleStore
 
     @Override
     public boolean externalMediaApprovalChainAvailable(Key key, String manifestSha256, Instant now) {
-        return transaction(connection -> {
-            try (var query = connection.prepareStatement(
-                    "SELECT dataset_external_media_approval_chain_available(?,?,?,?,?,?,?)")) {
-                int i = bindKey(query, key, 1);
-                query.setString(i++, manifestSha256);
-                setInstant(query, i, now);
-                try (var rows = query.executeQuery()) {
-                    return rows.next() && rows.getBoolean(1);
-                }
+        return transaction(connection -> externalMediaApprovalChainAvailable(connection, key, manifestSha256, now));
+    }
+
+    private static boolean externalMediaApprovalChainAvailable(Connection connection, Key key, String manifestSha256,
+            Instant now) throws SQLException {
+        try (var query = connection.prepareStatement(
+                "SELECT dataset_external_media_approval_chain_available(?,?,?,?,?,?,?)")) {
+            int i = bindKey(query, key, 1);
+            query.setString(i++, manifestSha256);
+            setInstant(query, i, now);
+            try (var rows = query.executeQuery()) {
+                return rows.next() && rows.getBoolean(1);
             }
-        });
+        }
     }
 
     @Override
@@ -1083,6 +1086,11 @@ public final class JdbcTrainingDatasetLifecycleStore
                 setInstant(statement, 4, now);
                 bindKey(statement, key, 5);
                 one(statement, "publish retained snapshot Dataset");
+            }
+            if (derivation.isPresent()
+                    && !externalMediaApprovalChainAvailable(connection, key, publication.manifestSha256(), now)) {
+                throw new IllegalStateException(
+                        "Derived Dataset publication cannot satisfy its retained media lineage and approval contract");
             }
             return require(connection, key, false);
         });

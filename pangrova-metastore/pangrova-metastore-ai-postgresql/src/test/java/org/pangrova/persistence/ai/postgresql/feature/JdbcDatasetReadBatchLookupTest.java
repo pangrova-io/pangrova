@@ -249,6 +249,39 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         assertThat(restarted.externalMedia(first.cohort().definition().key())).contains(firstRoot);
     }
 
+    @Test
+    void derivedPublicationRejectsAnUnreadableChainWithoutPublishingItsRoot() throws Exception {
+        verifyDerivedDepthFence(MigratedPostgres.create());
+    }
+
+    static void verifyDerivedDepthFence(DataSource db) {
+        var lifecycle = store(db);
+        var revision = new ExactObjectRevision(StorageType.S3, "d".repeat(64), "stage/labels.json", "exact-v1", 100);
+        var member = new DatasetExternalMediaManifest.DeclaredMember("labels", UUID.randomUUID(), NOW,
+                "media", UUID.randomUUID(), 3, "labels.json", revision, "a".repeat(64), 64, 36);
+        var declaration = Optional.of(new DatasetExternalMediaManifest.Declaration(List.of(member)));
+        var source = enroll(lifecycle, "tenant-a", "lineage-depth-0", declaration);
+        var root = publishMedia(lifecycle, source, member);
+        for (int depth = 1; depth <= 16; depth++) {
+            var recipe = deriveMediaRecipe(source, root.sha256(), "depth-" + depth);
+            source = enroll(lifecycle, "tenant-a", "lineage-depth-" + depth, 1, declaration,
+                    Optional.empty(), Optional.of(recipe));
+            root = publishMedia(lifecycle, source, member);
+            assertThat(mediaApprovalAvailable(lifecycle, source)).isTrue();
+        }
+        var excessive = enroll(lifecycle, "tenant-a", "lineage-depth-17", 1, declaration, Optional.empty(),
+                Optional.of(deriveMediaRecipe(source, root.sha256(), "depth-17")));
+        assertThatThrownBy(() -> publishMedia(lifecycle, excessive, member))
+                .hasMessageContaining("cannot satisfy its retained media lineage");
+        var restarted = store(db);
+        var rejected = excessive.cohort().definition().key();
+        assertThat(restarted.find(rejected).orElseThrow().state()).isEqualTo(TrainingDatasetState.PUBLISHING);
+        assertThat(restarted.externalMedia(rejected)).isEmpty();
+        assertThat(restarted.externalMediaPage(rejected, 0)).isEmpty();
+        assertThat(restarted.externalMedia(source.cohort().definition().key())).contains(root);
+        assertThat(mediaApprovalAvailable(restarted, source)).isTrue();
+    }
+
     private static boolean tryDerived(JdbcTrainingDatasetLifecycleStore store, FrozenCohort cohort,
             DatasetExternalMediaManifest.DeclaredMember member) {
         try {
