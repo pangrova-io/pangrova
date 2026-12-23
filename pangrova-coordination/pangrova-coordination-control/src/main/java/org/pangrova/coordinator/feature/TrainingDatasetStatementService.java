@@ -508,6 +508,9 @@ public final class TrainingDatasetStatementService {
         if (externalMedia.isPresent() && (mode != DatasetCreationMode.PUBLIC || externalMediaProofs.isEmpty())) {
             throw invalid("External Dataset media is unavailable without its authorized proof role");
         }
+        if (externalMedia.isPresent()) {
+            DatasetExternalMediaQualityPolicy.requireCanonicalSimilarityEvidence(definition);
+        }
         if (externalMedia.isPresent() || (mode == DatasetCreationMode.PUBLIC && definition.sources().size() > 1
                 && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED)) {
             return withPublicMaterializedOwner(session, checkOwner ->

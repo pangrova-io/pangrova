@@ -712,7 +712,9 @@ approval, an authenticated quality decision or approximate duplicate detection.
 
 Include optional `similarityEvidence` inside the existing `external_media_quality`
 policy: `modelSha256`, `reportSha256`, `indexGeneration`, `metric`, integer
-`threshold` and `modalities`. For example, an audio/text model can use
+`threshold` and `modalities`. New quality policies and publications require
+both digests in canonical 64-character lowercase hexadecimal form. Historical
+stored identities are never rewritten. For example, an audio/text model can use
 `COSINE_DISTANCE_PPM` with threshold 250000 (cosine distance 0.25).
 `HAMMING_64` has a 0–64 threshold and is restricted to images.
 Publish a new version when the model, review report or index generation changes.

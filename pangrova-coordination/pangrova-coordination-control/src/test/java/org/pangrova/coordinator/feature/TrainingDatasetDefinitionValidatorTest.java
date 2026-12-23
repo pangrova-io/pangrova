@@ -235,6 +235,32 @@ class TrainingDatasetDefinitionValidatorTest {
         assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(
                 permitted, provedMedia(permitted), () -> qualifiedSlices(provedMedia(permitted), true)))
                 .hasMessageContaining("DUPLICATE_SLICE_CONTENT");
+        var similarity = policy.putObject("similarityEvidence").put("modelSha256", "A".repeat(64))
+                .put("reportSha256", "b".repeat(64)).put("indexGeneration", "review-1")
+                .put("metric", "HAMMING_64").put("threshold", 4);
+        similarity.putArray("modalities").add("IMAGE");
+        var legacyCase = validator.validate(json.toString());
+        assertThat(legacyCase.canonicalJson()).contains("A".repeat(64));
+        var legacyProof = provedMedia(legacyCase);
+        var oldReceipt = new org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision(
+                approved.algorithm(), legacyCase.sha256(), legacyProof.sha256(),
+                TrainingDatasetDefinitionValidator.externalMediaQualityFingerprint(legacyCase),
+                approved.allowedUses(), approved.splitCounts(),
+                org.pangrova.ai.control.feature.DatasetSimilarityReviewEvidence.read(similarity));
+        var restoredReceipt = org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision.readStored(
+                org.pangrova.common.json.CanonicalJsonMapper.writeValueAsStringUnchecked(oldReceipt));
+        assertThat(restoredReceipt).isEqualTo(oldReceipt);
+        DatasetExternalMediaQualityPolicy.requireOriginalDecision(legacyCase, legacyProof,
+                java.util.Optional.of(restoredReceipt));
+
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requireCanonicalSimilarityEvidence(legacyCase))
+                .hasMessageContaining("lowercase SHA-256");
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(
+                legacyCase, provedMedia(legacyCase), TrainingDatasetDefinitionValidatorTest::unexpectedSliceRead))
+                .hasMessageContaining("lowercase SHA-256");
+        similarity.put("modelSha256", "a".repeat(64));
+        DatasetExternalMediaQualityPolicy.requireCanonicalSimilarityEvidence(validator.validate(json.toString()));
+        policy.remove("similarityEvidence");
         var last = assignments.remove(1);
         assignments.insert(0, last);
         assertThat(validator.validate(json.toString()).sha256()).isEqualTo(permitted.sha256());

@@ -35,7 +35,14 @@ public record DatasetSimilarityReviewEvidence(String modelSha256, String reportS
 
     @Override public List<String> modalities() { return List.copyOf(modalities); }
 
-    /** Parses and canonicalizes one optional immutable producer-supplied review identity. */
+    /** New publication requires the same lowercase digest form the exact SDK consumes. */
+    public void requireCanonicalDigests() {
+        if (!Sha256Digests.isSha256Hex(modelSha256) || !Sha256Digests.isSha256Hex(reportSha256)) {
+            throw invalid();
+        }
+    }
+
+    /** Parses one optional immutable producer-supplied review identity without rewriting historical digests. */
     public static DatasetSimilarityReviewEvidence read(JsonNode value) {
         if (value == null) {
             return null;

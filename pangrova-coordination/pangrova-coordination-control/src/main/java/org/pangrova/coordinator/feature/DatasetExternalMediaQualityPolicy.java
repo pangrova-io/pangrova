@@ -61,10 +61,31 @@ final class DatasetExternalMediaQualityPolicy {
         }
     }
 
+    /** Apply the SDK's canonical digest shape only to new Dataset admission/publication. */
+    static void requireCanonicalSimilarityEvidence(TrainingDatasetDefinitionValidator.Definition definition) {
+        TrainingDatasetDefinitionValidator.externalMediaQuality(definition).ifPresent(policy -> {
+            var evidence = DatasetSimilarityReviewEvidence.read(
+                    TrainingDatasetDefinitionValidator.externalMediaQualityDocument(definition)
+                            .get("similarityEvidence"));
+            requireCanonicalEvidence(evidence);
+        });
+    }
+
+    private static void requireCanonicalEvidence(DatasetSimilarityReviewEvidence evidence) {
+        if (evidence != null) {
+            try {
+                evidence.requireCanonicalDigests();
+            } catch (IllegalArgumentException malformed) {
+                throw invalid("New Dataset similarity evidence requires lowercase SHA-256 digests");
+            }
+        }
+    }
+
     static Optional<DatasetExternalMediaQualityDecision> requirePublication(
             TrainingDatasetDefinitionValidator.Definition definition, DatasetExternalMediaManifest proof,
             java.util.function.Supplier<DatasetMediaSliceDigests> verifiedSlices) {
         return evaluatePolicy(definition, proof).map(decision -> {
+            requireCanonicalEvidence(decision.similarityEvidence());
             try {
                 var slices = verifiedSlices.get();
                 slices.requireDistinct(proof);
