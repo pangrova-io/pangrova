@@ -777,6 +777,12 @@ class PaimonMixedDatasetServiceIntegrationTest {
                     assertThat(service.publish(new PublishTrainingDatasetStatement(sourceName, 1), caller))
                             .isEqualTo(source);
                     assertThat(store.externalMedia(resultKey)).contains(targetRoot);
+                    var inputFeedback = new DatasetStageReviewedRevisionAssertions.RetainedFeedbackInput(
+                            sourceKey, sourceBytes, withdrawal);
+                    var withdrawn = new DatasetStageReviewedRevisionAssertions.WithdrawnStageRelease(
+                            resultKey, target, targetRoot);
+                    DatasetStageReviewedRevisionAssertions.verify(
+                            service, store, caller, storage, outputs, targetName, inputFeedback, withdrawn);
                 });
     }
 
