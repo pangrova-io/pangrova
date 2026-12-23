@@ -217,3 +217,123 @@ route, even if the fixture matches. Genuine acceleration qualification
 requires actual provider-specific immutable source identity, same-authority
 exact readback and original server revocation/fault/restart tests described
 above, in addition to stable workload measurements.
+
+### Provider-level diagnostic protocol (not an activation gate)
+
+Use provider metrics to explain where already-authorized reads were served,
+not to decide which bytes can be returned. The existing mount preflight's
+4 KiB fixed synthetic fixture is not a block-boundary benchmark. The
+following separate experiment requires a disposable, independently approved
+test namespace and original authenticated immutable-object read owner, plus
+the provider observer permissions. If either exact authorization/version
+or verified source bytes are unavailable, stop; do not use a FUSE path or
+current-key proxy as an alternate source.
+
+**Independent workload and controls.** Establish the actual configured
+provider block size `B` and relevant physical boundary in the controlled
+fixture inventory; for JuiceFS a file-offset boundary is not automatically
+an underlying storage-object boundary after compaction or writes. Use a
+new immutable deterministic high-entropy synthetic file with at least
+`3*B+W` bytes. Choose even `W <= min(64 KiB, B/2)`, and compare the
+equal-length half-open windows `[W, 2*W)` (wholly within a block) and
+`[B-W/2, B+W/2)` (crossing the known boundary). Validate the two layouts
+against the actual provider mapping, or label the experiment
+"logical-boundary only". Expected hashes are generated independently
+from the exact synthetic source, not from mount data. Do not repeat the
+same range across differently sized objects and call them equal.
+
+For each layout, independently matched cohorts should retain the exact
+same authorized tenant, subject, original source version, receipt/object
+and selected range, SHA-256, window size, concurrency, hardware class,
+server/SDK/provider build, cache and I/O configuration. Only placement
+and cache state deliberately vary. Keep the independent manifest and use
+the normal receipt verification as in the original FILE campaign, plus
+actual original-owner request/byte observations for media, when eligible.
+
+| Cohort | Controlled placement and observation |
+| --- | --- |
+| Unaccelerated | Original versioned Worker/provider route without optional accelerator; independently observed original-owner authorizations and lower-store GETs. |
+| Isolated initial | New dedicated cache instance and private mount/client namespace with the same object version, verified absence of prior reads or prewarm. No global eviction. |
+| Same-client repeat | Repeat identical ordered windows on the same client and same instance after the settlement window; distinguish kernel cache from provider cache. |
+| Fresh-host repeat | Same exact immutable source and controlled accelerator worker/cache pool, new client on another equivalent host; verify client-local cache was not preseeded. If a shared pool is not available, identify whether this is an independent local-cache cold run instead. |
+
+Use separate disposable instances for initially observing each range layout
+so one layout cannot warm the other. Retain the same build and workload
+in all phases, randomize or ABBA-order independent trials, and keep prior
+measured caches intact. No host-wide page-cache drop, shared cache purge,
+provider object deletion, or destructive cache reset. Record explicit
+observation bounds and count failures; incomplete instrumentation or
+contaminating concurrent traffic makes the affected cohort unqualified.
+
+**Metric semantics.** In [JuiceFS troubleshooting guidance](https://juicefs.com/docs/community/fault_diagnosis_and_analysis/)
+and [metric reference](https://juicefs.com/docs/community/reference/p8s_metrics/),
+kernel page-cache reads do not show up as client block-cache read traffic.
+Collect the per-instance/volume FUSE read observations, block-cache hits,
+misses and bytes (notably `juicefs_blockcache_hit_bytes` and
+`juicefs_blockcache_miss_bytes`), and lower-store request histogram count
+and data byte counter for `method=GET` (use the installed release's
+exposed names and units, e.g.
+`juicefs_object_request_durations_histogram_seconds_count` and
+`juicefs_object_request_data_bytes`). Include request errors, expiry and
+eviction. Absence of a block-cache hit delta is not proof of a miss or
+absence of any local cache activity. Read amplification from prefetch
+may exceed the selected byte count, particularly on boundary-crossing
+windows; see [JuiceFS cache behavior](https://juicefs.com/docs/community/guide/cache/).
+The lower-store block objects may differ from the authoritative original
+Pangrova object key. Measure those separately from the original
+exact-version Worker/provider requests; do not add counters from
+different layers or equate internal block identities with source versions.
+
+In [Alluxio's metrics list](https://documentation.alluxio.io/os-en/reference/metrics-list),
+`Cluster.BytesReadLocal` describes short-circuit client reads,
+`Cluster.BytesReadRemote` client reads through network RPC, while
+`Cluster.BytesReadUfsAll` and `Cluster.BytesReadPerUfs` describe lower
+storage traffic. Remote reads can be fulfilled from a worker or its UFS;
+they are not themselves UFS misses. Capture local/domain/direct counters
+when supported, plus UFS GET bytes, request counts and errors from the
+independent lower-storage observer. Cluster metrics are heartbeat-aggregated:
+isolate the test volume, clients and workers or use scoped per-process
+observations; do not infer a single workload from unrelated cluster totals.
+Avoid double-counting per-UFS and all-UFS aggregates. The
+[Alluxio architecture](https://documentation.alluxio.io/os-en/overview-1/architecture)
+is an acceleration layer, not independent authoritative persistence.
+
+**Measurement procedures and evidence.** Capture cumulative counter
+samples before original authorized reads, at application completion and
+after a bounded background-fill/metrics settlement period. Predeclare
+sampling interval, maximum elapsed settlement time (for example at most
+30 seconds with two consecutive stable, heartbeat-complete samples), metric
+sources, process/host IDs, observed timestamps, and allowable background
+noise before testing. Observe asynchronous fills and request errors; a
+stable sample shorter than a configured provider heartbeat is insufficient.
+If pending operations or unaccounted deltas remain when the bound expires,
+mark the attribution unresolved rather than hiding delayed misses. Never
+silently extend the budget until a favorable result is obtained. Any
+counter reset/decrease, instance rollover, missing/ambiguous origin log,
+unit mismatch, unknown metric label, or concurrent unrelated work rejects
+the attribution for that trial.
+
+Obtain read-only independent lower-store logs/audit counters over the same
+bounded interval and exact dedicated fixture scope (GET, response bytes,
+status and retry, not credentials or body); reconcile with provider
+low-level counters and count metadata requests separately. In addition,
+record original Pangrova authorization/receipt, original exact
+version/interval/hash, and Worker request/byte evidence. Counter deltas
+characterize observed bytes only when scopes and units match. Calculate
+`lower_store_GET_response_bytes / verified_logical_bytes` and
+`lower_store_GET_requests / verified_range_count` separately for both
+layouts. Use verified completed samples only for throughput and report
+failed/canceled operations and their origin costs separately. Compare
+p50/p95/p99 and origin traffic under the same configuration; do not claim
+a cache hit percentage from client RPC metrics or elapsed time alone.
+
+A warm cohort with bytes matching but failed current authorization,
+changed provider version, missing independent origin evidence, or
+unsettled fill cannot qualify. Revoke authorization mid-read and mid-store
+while the old grant is still live in the original server test; future
+authorized restoration must re-enter the original owner and never
+release stale cached bytes. Repeat with corrupted same-length replica,
+changed version, deadlines, restart and fault recovery. This need not
+expose or remove actual business data. No production mode is enabled by
+this diagnostic report; real provider, scale and long-run qualification
+and the original authorization owner remain required.

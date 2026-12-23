@@ -103,6 +103,32 @@ nullable, qualified fixed/variable tensor and declared binary/text media
 reference columns. Incompatible types and decoded output budget overruns
 reject. Media decoding and GPU transfer are application-owned.
 
+For a separately approved trusted PyTorch deployment, the existing SDK
+acceptance directory provides an opt-in distributed fixture:
+
+```bash
+# Set NODE_RANK, MASTER_ADDR, MASTER_PORT and PANGROVA_FIXTURE_MODULE
+# from the approved deployment configuration on each of two hosts.
+torchrun --nnodes=2 --nproc-per-node=1 --node-rank="$NODE_RANK" \
+  --rdzv-backend=static --master-addr="$MASTER_ADDR" \
+  --master-port="$MASTER_PORT" \
+  pangrova-client/pangrova-client-python/acceptance/torch_distributed_runtime.py \
+  "$PANGROVA_FIXTURE_MODULE" --logical-shards 4 --minimum-observed-hosts 2 --device cpu
+```
+
+The importable trusted fixture defines `build()` returning the exact
+materialized selection, named worker-local client factory, independent
+bounded ordered BIGINT IDs, their selected column and an integer origin.
+Choose a small equal-size, nonoverlapping logical fixture and fixed shard
+count independent of the number of hosts. The same DDP oracle used by the
+mandatory local rank test compares all rank inputs and synchronous model
+and optimizer state against independent exact expected rows. Use
+`--device cuda` only on a real CUDA/NCCL deployment; it rejects CPU
+fallback. Distinct observed hostname hashes are a diagnostic, not an
+independent proof of separate physical hosts. Operator deployment records
+and failures/recovery, throughput and actual GPU/multi-host acceptance
+are separate requirements. The fixture never commits training progress.
+
 Ray Data:
 
 ```python
@@ -156,6 +182,15 @@ fixture exports `build()` with an exact bounded materialized selection,
 named worker-local factory, independent expected Arrow table and unique
 original INT64 ID column. This is not a driver-wide corpus materialization,
 credential transport or proof of a multi-host deployment.
+
+The shared narrow cross-framework fixture freezes the same ordered dataset
+identity, two Paimon/Lance source snapshots and the six BIGINT rows above
+2^53. Each adapter reads two original stable logical shards through exact
+TLS/Flight with an independent expected value and ordinal oracle, rather
+than comparing one implementation to another. Ray and Daft additionally
+exercise their actual pinned local distributed runners. This narrow exact
+data parity does not stand in for the full typed, failure and multi-host
+matrix.
 
 ## Application confirmation and output publication
 
@@ -227,7 +262,17 @@ published schema, media roster, complete bounded protected output bytes,
 and current media root before reporting the known-positive result.
 It does not independently grant lineage or approval, admit private/paged
 or managed derived inputs, recover an ambiguous Dataset SQL publication,
-or advance an application cursor.
+or advance an application cursor. For one known-success application attempt,
+`publish_stage_verified_outputs_and_confirm` additionally requires the
+existing saved Stage intent and original application checkpoint owner,
+then uses the existing Stage receipt recheck and local compare-and-swap
+transaction to persist the observed derived manifest/root with the
+application output receipt. Failed verification, ambiguous SQL response,
+fenced ownership or a failing callback cannot advance the cursor. A local
+rollback does not undo an admitted external Dataset publication; the
+helper does not recover an unknown SQL result, and the caller must not
+blindly repeat the operation. This same-row local reference is not a
+distributed exactly-once or atomic authorization protocol.
 
 ## Storage acceleration and production admission
 

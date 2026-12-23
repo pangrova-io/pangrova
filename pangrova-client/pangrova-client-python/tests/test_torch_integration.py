@@ -263,6 +263,91 @@ class TorchFlightTest(unittest.TestCase):
         self.assertTrue(all(value == "Bearer fixture-token" for _, value in self.rest.authorizations))
 
 
+class TorchDistributedFixtureContractTest(unittest.TestCase):
+    def test_fixed_independent_shard_oracle_refuses_padding_and_float_ids(self):
+        from test_integration_contract import IntegrationContractTest
+        acceptance = Path(__file__).resolve().parents[1] / "acceptance"
+        sys.path.insert(0, str(acceptance))
+        try:
+            from torch_distributed_runtime import validate_fixture, rank_shards
+        finally:
+            sys.path.remove(str(acceptance))
+        fixture = IntegrationContractTest()
+        fixture.setUp()
+        selection = replace(fixture.select(), stop=8)
+        factory = WorkerClientFactory(__name__, "fixture_client")
+        expected = tuple((1 << 53) + i + 1 for i in range(8))
+        self.assertEqual(validate_fixture(selection, factory, expected, "id", 1 << 53, 4, 2), expected)
+        self.assertEqual([item[3] for item in rank_shards(selection, expected, 4, 2, 1)],
+                         [expected[2:4], expected[6:8]])
+        for wrong in (expected[:-1], expected[:-1] + expected[:1], tuple(map(float, expected))):
+            with self.assertRaises(ValueError):
+                validate_fixture(selection, factory, wrong, "id", 1 << 53, 4, 2)
+        for shards, world in ((3, 2), (4, 3), (8, 4), (1, 2)):
+            with self.assertRaises(ValueError):
+                validate_fixture(selection, factory, expected, "id", 1 << 53, shards, world)
+
+
+class TorchCrossFrameworkParityTest(unittest.TestCase):
+    def test_cpu_torch_same_frozen_bigint_tls_range_as_ray_and_daft(self):
+        from collections import Counter
+        from pathlib import Path
+        import test_dataset_client
+
+        # Same original FixtureRest identity, source versions, ordered range,
+        # independent BIGINT values and two logical shards as the installed
+        # Ray Data and Daft Ray-runner qualification tests.
+        tls = Path(test_dataset_client.__file__).resolve().parents[3] / (
+            "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls")
+        cert, key = tls / "localhost-cert.pem", tls / "localhost-key.pem"
+        expected = [(1 << 53) + 1 + i for i in range(7)]
+        flight = FixtureFlight((cert.read_bytes(), key.read_bytes()))
+        flight.rows = expected
+        thread = Thread(target=flight.serve)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(flight.shutdown)
+        rest = FixtureRest(flight, tls=(str(cert), str(key)))
+        self.addCleanup(rest.close)
+        rest.manifest.update(columns=["id"], splitRowCounts={"all": 7}, sourceVersions=[
+            {"sourceId": "lake.raw.events", "format": "PAIMON", "snapshot": "8"},
+            {"sourceId": "media.raw.frames", "format": "LANCE", "snapshot": "7"},
+        ])
+        rest.segments = [(0, 4, 48 << 20), (4, 7, 48 << 20)]
+        with rest.client("framework-token") as client:
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        selection = InputSelection(manifest, "MATERIALIZED", ("id",),
+                                   ReadBudget(7, 1024 * 1024, 8, 2, 30), 1, 7)
+        factory = WorkerClientFactory("ecosystem_tls_worker", "connect")
+        environment = {
+            "PANGROVA_ECOSYSTEM_TEST_ENDPOINT": f"https://localhost:{rest.http.server_port}",
+            "PANGROVA_ECOSYSTEM_TEST_CERT": str(cert),
+            "WORLD_SIZE": "2",
+        }
+        acceptance = Path(__file__).resolve().parents[1] / "acceptance"
+        sys.path.insert(0, str(acceptance))
+        try:
+            from torch_distributed_runtime import local_rank_batches, rank_shards
+        finally:
+            sys.path.remove(str(acceptance))
+        observed = {}
+        for rank in (1, 0):
+            with patch.dict(os.environ, environment | {"RANK": str(rank)}):
+                batches = local_rank_batches(selection, factory, tuple(expected[1:]), "id", 2, 2, rank)
+                for detail, values in zip(rank_shards(selection, tuple(expected[1:]), 2, 2, rank),
+                                          batches, strict=True):
+                    for ordinal, value in zip(range(detail[1], detail[2]), values, strict=True):
+                        self.assertNotIn(ordinal, observed)
+                        observed[ordinal] = value
+        self.assertEqual(sorted(observed.items()), [(i, expected[i]) for i in range(1, 7)])
+        intervals = Counter((event[2]["start"], event[2]["stop"]) for event in rest.events
+                            if event[0] == "POST" and event[1] == "/v1/training-datasets/open-range")
+        self.assertEqual(intervals, Counter({(1, 4): 1, (4, 7): 1}))
+        self.assertEqual(rest.opened, 2)
+        self.assertEqual(rest.opened, sum(event[0] == "DELETE" and
+                         event[1].startswith("/v1/training-datasets/reads/") for event in rest.events))
+
+
 class TorchPhysicalFlightTest(unittest.TestCase):
     def test_physical_verified_draft_keeps_the_original_cursor_uncommitted(self):
         from test_dataset_locator import _Flight, _batch, INITIAL, SCHEMA, WIRE
@@ -321,52 +406,14 @@ def _ddp_fixture_worker():
         with factory() as client:
             manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
         selection = InputSelection(manifest, "MATERIALIZED", ("id",), ReadBudget(8, 4096, 4, 2, 30), 0, 8)
-        model = torch.nn.Linear(1, 1, bias=False, dtype=torch.float64)
-        with torch.no_grad():
-            model.weight.fill_(0.25)
-        ddp = torch.nn.parallel.DistributedDataParallel(model)
-        optimizer = torch.optim.SGD(ddp.parameters(), lr=0.01, momentum=0.75)
-        ids, steps = [], 0
-        dataset = PangrovaIterableDataset(selection, factory, shard_count=4)
-        for draft in torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=0):
-            batch = draft["columns"]["id"]
-            assert batch["valid"].all() and batch["values"].dtype == torch.int64
-            ids.extend(batch["values"].tolist())
-            # Do exact integer normalization before converting to float.
-            values = (batch["values"] - 2**53).double().reshape(-1, 1)
-            optimizer.zero_grad()
-            (ddp(values) - 2 * values).square().mean().backward()
-            optimizer.step()
-            steps += 1
-        # Every rank's original samples and fixed number of steps must reconcile.
-        # This is trusted test-only communication, not a production state ledger.
-        outputs = [None] * world
-        state = [model.weight.item(), optimizer.state[model.weight]["momentum_buffer"].item()]
-        source = [{"sourceId": source.source_id, "format": source.format, "snapshot": source.snapshot}
-                  for source in manifest.source_versions]
-        torch.distributed.all_gather_object(outputs, (ids, steps, state, source))
-        if rank == 0:
-            # DDP averages equal-size per-rank batch gradients. Independent
-            # single-process oracle uses each exact global batch once.
-            reference = torch.nn.Linear(1, 1, bias=False, dtype=torch.float64)
-            with torch.no_grad():
-                reference.weight.fill_(0.25)
-            ref_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01, momentum=0.75)
-            for values in (torch.arange(1, 5), torch.arange(5, 9)):
-                values = values.double().reshape(-1, 1)
-                ref_optimizer.zero_grad()
-                (reference(values) - 2 * values).square().mean().backward()
-                ref_optimizer.step()
-            expected = torch.tensor([reference.weight.item(),
-                                     ref_optimizer.state[reference.weight]["momentum_buffer"].item()],
-                                    dtype=torch.float64)
-            for output in outputs:
-                assert output[3] == source
-                torch.testing.assert_close(torch.tensor(output[2], dtype=torch.float64), expected,
-                                           rtol=1e-13, atol=1e-13)
-            print("PANGROVA_DDP_RESULT=" + json.dumps({"ids": [x[0] for x in outputs],
-                  "steps_per_rank": [x[1] for x in outputs], "source_versions": source,
-                  "model_and_momentum_match_reference": True}), flush=True)
+        expected = tuple((1 << 53) + i + 1 for i in range(8))
+        acceptance = Path(__file__).resolve().parents[1] / "acceptance"
+        sys.path.insert(0, str(acceptance))
+        from torch_distributed_runtime import qualify
+        report = qualify(selection, factory, expected, "id", 1 << 53,
+                         logical_shards=4, minimum_observed_hosts=1, device="cpu")
+        if report is not None:
+            print("PANGROVA_DDP_RESULT=" + json.dumps(report), flush=True)
     finally:
         torch.distributed.destroy_process_group()
 
