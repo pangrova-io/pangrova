@@ -348,17 +348,29 @@ name its exact generated-value receipt with `nativeGeneratedValue`:
 `manifestSha256`, `targetColumn` and `modelSignatureSha256`.
 The existing generated-value owner must resolve the single primary source
 and its retained direct-projection VECTOR column, complete source split
-coverage, original dispatch/model artifact and signature, ordered input
-columns and physical row-locator contract. Admission, fresh publication and
-data delivery fail closed on a missing or unauthorized original receipt.
+coverage, original dispatch model deployment digest and signature, ordered
+input columns and physical row-locator contract. Admission, fresh publication
+and data delivery fail closed on a missing or unauthorized original receipt.
 Recipes without this optional contract retain their earlier external
 derivation semantics and are not upgraded to native model evidence.
-The native-generated derivation form is not yet admitted for new creation
-or data delivery: a valid original generation is necessary but insufficient.
-An authorized, fenced Worker must return the original immutable per-row input
-witnesses and the Stage owner must reconcile the exact selected-byte roster
-before this form can publish. The current implementation fails closed rather
-than treating a correct model receipt as input provenance.
+The native-generated derivation form is denied by default. A valid original
+generation is necessary but insufficient: only an explicitly enrolled,
+independently signed private witness role can authorize the same original
+fenced Worker read. The actual immutable per-row input witnesses must be
+returned and reconciled with the independently observed Stage selected-byte
+roster at creation, publication and data delivery. No provider call, ordinary
+generated read role or submitter-provided digest substitutes for this proof.
+
+The frozen deployment version and model signature authenticate Pangrova's
+declared execution contract; the OpenAI-compatible HTTP provider does not
+independently observe model weight bytes. In the hosted Ollama qualification
+fixture, the separately prepared immutable image is verified against the
+actual manifest and every referenced blob before the model is invoked.
+That test-only evidence does not qualify third-party or mutable production
+endpoints. A production deployment must supply its own independently trusted
+provider artifact/serving identity before claiming exact model weights. Local
+MinIO and OSS SDK wire fixtures exercise versioned paths; neither establishes
+a production cloud deployment or a completed hosted acceptance by itself.
 The existing annotation controls can restrict a derived release to specific
 approved revisions. Subsequent withdrawal blocks further protected media
 delivery along that data lineage without mutating or deleting its immutable receipts.

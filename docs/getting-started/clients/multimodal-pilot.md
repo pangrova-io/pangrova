@@ -1779,5 +1779,10 @@ Native Flight, which checks each row's dimension and child nullability and
 exports the declared Arrow list or fixed-size list with `pangrova.vector`
 extension metadata.
 This is a storage/result contract, not evidence that a new model was run.
-Generated embeddings still require their actual independently published
-model artifact, retained source generation and physical row locator.
+Generated embeddings still require their original published generated-value
+artifact, retained source generation, exact declared model identity and
+physical row locator. A native-derived receipt additionally requires an
+independently signed, fenced input-roster read and Stage-byte reconciliation.
+The declared model digest is not proof of the provider's actual weight bytes;
+that production qualification requires an independent immutable model artifact
+and serving identity.
