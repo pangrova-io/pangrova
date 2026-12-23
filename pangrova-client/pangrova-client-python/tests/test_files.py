@@ -62,7 +62,6 @@ class FileFixture:
                 while count < size:
                     data = self.rfile.read(min(64 * 1024, size - count))
                     if not data:
-                        self.send_error(400)
                         return
                     count += len(data)
                 owner.requests.append((self.command, self.path, dict(self.headers)))
@@ -72,6 +71,17 @@ class FileFixture:
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
+                if owner.response_mode == "slow-put-ack":
+                    import time
+                    owner.slow_entered.set()
+                    try:
+                        for byte in data:
+                            self.wfile.write(bytes([byte]))
+                            self.wfile.flush()
+                            time.sleep(0.035)
+                    except (BrokenPipeError, ConnectionResetError, SSLEOFError):
+                        owner.slow_disconnected.set()
+                    return
                 self.wfile.write(data)
 
             def do_DELETE(self):
@@ -231,6 +241,71 @@ class FileClientTest(unittest.TestCase):
                 self.assertNotIn("Authorization", put[2])
                 self.assertEqual([r[3]["operation"] for r in coord.requests],
                                  ["list", "list", "list", "list", "head", "write", "delete"])
+
+    def test_single_put_rejects_a_late_tls_ack_and_does_not_replay(self):
+        import io
+        import time
+        from pathlib import Path
+
+        tls_root = Path(__file__).resolve().parents[3] / (
+            "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls")
+        tls = str(tls_root / "localhost-cert.pem"), str(tls_root / "localhost-key.pem")
+        fixture = FileFixture(3)
+        with fixture.worker(tls) as origin:
+            coord = fixture.coord(origin)
+            original = coord.override
+            short_grant = True
+
+            def grant(method, path, body):
+                status, payload = original(method, path, body)
+                if short_grant and body["operation"] == "write":
+                    payload["expiresAtEpochMillis"] = int((datetime.now(timezone.utc)
+                        + timedelta(milliseconds=450)).timestamp() * 1000)
+                return status, payload
+
+            coord.override = grant
+            with coordinator(coord, tls) as url, Client(url, ca_file=tls[0]) as client:
+                files = FileClient(client, worker_origins=[origin], ca_file=tls[0], timeout=3)
+                fixture.response_mode = "slow-put-ack"
+                start = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    files.put_file(self.location, io.BytesIO(b"abc"), size=3)
+                self.assertLess(time.monotonic() - start, 1.1)
+                self.assertTrue(fixture.slow_disconnected.wait(1))
+                self.assertEqual(len(fixture.requests), 1)  # Worker accepted bytes; do not replay.
+                self.assertEqual(fixture.requests[0][0], "PUT")
+                self.assertFalse(files._worker_http._range_deadlines)
+                self.assertIsNone(files._worker_http._idle)
+                short_grant = False
+                fixture.response_mode = "normal"
+                observation = files.stat(self.location)
+                self.assertEqual(observation.version, fixture.version)
+                self.assertEqual([request[0] for request in fixture.requests], ["PUT", "POST"])
+
+    def test_single_put_absolute_timeout_cuts_slow_connected_send(self):
+        import io
+        import time
+        from pathlib import Path
+
+        class SlowSource(io.BytesIO):
+            def read(self, size=-1):
+                time.sleep(0.08)
+                return super().read(size)
+
+        tls_root = Path(__file__).resolve().parents[3] / (
+            "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls")
+        tls = str(tls_root / "localhost-cert.pem"), str(tls_root / "localhost-key.pem")
+        fixture = FileFixture(32)
+        with fixture.worker(tls) as origin, coordinator(fixture.coord(origin), tls) as url:
+            with Client(url, ca_file=tls[0]) as client:
+                files = FileClient(client, worker_origins=[origin], ca_file=tls[0], timeout=0.45, chunk_bytes=2)
+                start = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    files.put_file(self.location, SlowSource(b"abcd" * 8), size=32)
+                self.assertLess(time.monotonic() - start, 1.1)
+                self.assertFalse(fixture.requests)  # The fixture never read a complete body.
+                self.assertFalse(files._worker_http._range_deadlines)
+                self.assertIsNone(files._worker_http._idle)
 
     def test_provider_and_stable_stage_url_receipts_are_not_followed(self):
         fixture = CoordinatorFixture()

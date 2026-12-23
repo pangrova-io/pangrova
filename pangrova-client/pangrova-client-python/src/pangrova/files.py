@@ -464,8 +464,9 @@ class FileClient:
         if fields:
             path += "?" + urlencode(fields)
         multipart = resource == "multipart" or resource.startswith("multipart/")
+        bounded_write = multipart or (resource == "object" and method == "PUT")
         reuse_ack = multipart and method in {"POST", "PUT"}
-        if multipart:
+        if bounded_write:
             # Bound the entire authorized transfer, not only consecutive idle
             # socket operations; a slow acknowledgment is not proof of success.
             range_deadline = monotonic() + self._remaining(grant)
@@ -483,11 +484,16 @@ class FileClient:
                 self._remaining(grant, range_deadline)
             if not 200 <= response.status < 300:
                 code = self._admission_refusal_code(response, resource, method)
-                if multipart:
+                if bounded_write:
                     self._remaining(grant, range_deadline)
                 raise RequestError(response.status, code, "FILE Worker rejected authorized operation")
-            yield response
-            if multipart:
+            try:
+                yield response
+            except (ConnectionError, HTTPException, OSError):
+                if bounded_write:
+                    self._remaining(grant, range_deadline)
+                raise
+            if bounded_write:
                 self._remaining(grant, range_deadline)
 
     @staticmethod
@@ -628,7 +634,9 @@ class FileClient:
         """Single-request bounded binary upload (up to 5 GiB; MIME octet-stream).
 
         Larger/non-generic MIME payloads use the explicit multipart interface.
-        No retry of an uncertain write; reconcile provider evidence instead.
+        The connected transfer and acknowledgement use the original absolute
+        request/grant deadline. Timeout is an uncertain write, not proof of
+        absence; do not retry without reconciling provider evidence.
         """
         if type(size) is not int or not 0 <= size <= _MAX_SINGLE_PUT_BYTES:
             raise ValueError("Single PUT size must be between zero and 5 GiB")
