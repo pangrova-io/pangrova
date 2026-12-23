@@ -4,7 +4,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
 from select import select
-from ssl import SSLContext, SSLSocket
+from socket import socket
+from ssl import SSLContext, SSLSocket, SSLWantReadError
 from threading import Lock
 from time import monotonic
 from urllib.parse import urlsplit
@@ -12,6 +13,23 @@ from urllib.parse import urlsplit
 from .errors import PangrovaError
 
 _IDLE_SECONDS = 2.0
+
+
+def _idle_socket_ready_for_request(sock: socket) -> bool:
+    if isinstance(sock, SSLSocket) and sock.pending():
+        return False  # Unsolicited decrypted application data is never reusable.
+    if not select((sock,), (), (), 0)[0]:
+        return True
+    if not isinstance(sock, SSLSocket):
+        return False  # EOF or unsolicited plain HTTP bytes.
+    # TLS can be readable for post-handshake control records (e.g. session tickets)
+    # even without application bytes. Probe only before dispatch and only once.
+    sock.setblocking(False)
+    try:
+        sock.recv(1)
+    except SSLWantReadError:
+        return True  # TLS consumed control data; no application data is available.
+    return False  # EOF or application payload: discard rather than interpreting either.
 
 
 class FileWorkerHttp:
@@ -35,9 +53,7 @@ class FileWorkerHttp:
                 sock = old.sock
                 if host == origin and monotonic() < deadline and sock is not None:
                     try:
-                        # EOF or unsolicited inbound data makes an idle connection ineligible.
-                        if not select((sock,), (), (), 0)[0] and not (
-                                isinstance(sock, SSLSocket) and sock.pending()):
+                        if _idle_socket_ready_for_request(sock):
                             old.timeout = timeout
                             sock.settimeout(timeout)
                             return old

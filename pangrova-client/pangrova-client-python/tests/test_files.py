@@ -398,6 +398,7 @@ class MultipartFixture:
         self.fail_complete = False
         self.drop_part_reply = False
         self.worker_peers = []
+        self.after_begin = None
 
     @contextmanager
     def worker(self, tls=None):
@@ -434,6 +435,8 @@ class MultipartFixture:
                                     "descriptor": body["descriptor"], "signature": body["signature"],
                                     "partSize": owner.part_size,
                                     "expiresAtEpochMillis": int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp() * 1000)})
+                    if owner.after_begin is not None:
+                        owner.after_begin(self)
                 elif self.path == "/v1/file-space/multipart/complete":
                     owner.completion_calls += 1
                     if owner.fail_complete:
@@ -552,6 +555,37 @@ class MultipartClientTest(unittest.TestCase):
                 self.assertGreaterEqual(idle_socket.fileno(), 0)
             self.assertEqual(idle_socket.fileno(), -1)
             self.assertIsNone(new_files._worker_http._idle)
+
+    def test_idle_tls_application_data_is_discarded_before_next_mutation(self):
+        import io
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[3]
+        tls_root = root / ("pangrova-testing/pangrova-testing-integration-tests/"
+                           "src/test/resources/shuffle-fixture/tls")
+        tls = str(tls_root / "localhost-cert.pem"), str(tls_root / "localhost-key.pem")
+        fixture = MultipartFixture(part_size=4)
+        inject, sent = threading.Event(), threading.Event()
+
+        def stray_byte(handler):
+            if inject.wait(1):
+                handler.wfile.write(b"x")
+                handler.wfile.flush()
+                sent.set()
+
+        fixture.after_begin = stray_byte
+        with fixture.worker(tls) as origin, coordinator(fixture.coord(origin), tls) as url:
+            with Client(url, ca_file=tls[0]) as client:
+                files = FileClient(client, worker_origins=[origin], ca_file=tls[0])
+                source = io.BytesIO(b"abcd")
+                receipt = files.begin_upload(self.location, total_bytes=4, content_type="image/png")
+                inject.set()
+                self.assertTrue(sent.wait(1))
+                receipt = files.bind_upload_source(receipt, source, lambda _: None)
+                final = files.upload_next_part(receipt, source, lambda _: None)
+                self.assertEqual(final.accepted_bytes, 4)
+                self.assertEqual(len(set(fixture.worker_peers)), 2)
+                self.assertEqual(fixture.part_digests, [hashlib.sha256(b"abcd").hexdigest()])
 
     def test_only_the_worker_pre_provider_rejection_restores_the_original_receipt(self):
         import io
