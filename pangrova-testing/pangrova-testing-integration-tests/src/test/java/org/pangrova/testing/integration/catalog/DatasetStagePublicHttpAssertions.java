@@ -6,6 +6,7 @@ import org.eclipse.jetty.servlet.ServletHolder;
 import org.glassfish.jersey.jackson.JacksonFeature;
 import org.glassfish.jersey.server.ResourceConfig;
 import org.glassfish.jersey.servlet.ServletContainer;
+import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -53,12 +54,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Runs public media admission against exact PostgreSQL query ownership and the existing Stage Worker. */
 final class DatasetStagePublicHttpAssertions {
     private static final String TOKEN = "stage-qualification-fixture-token";
+    private static final String OTHER_TOKEN = "stage-qualification-other-tenant-token";
+    private static final String OTHER_TENANT = "stage-http-other-tenant";
+    private static final String OTHER_PRINCIPAL = "stage-http-other-reviewer";
     private static final String SECRET = "stage-qualification-http";
     private static final Duration TIMEOUT = Duration.ofSeconds(15);
     private static final HttpClient CLIENT = HttpClient.newBuilder().proxy(ProxySelector.of(null))
@@ -78,6 +83,46 @@ final class DatasetStagePublicHttpAssertions {
     static void verify(DataSource db, TrainingDatasetStatementService statements, QueryDispatcher dispatch,
             CoordinatorTaskTracker tracker, S3SdkWireFixture.Session storage, PublishedMedia corrected,
             PublishedMedia withdrawn) throws Exception {
+        withServer(db, corrected, statements, dispatch, tracker,
+                base -> verifyRequests(base, storage, corrected, withdrawn));
+    }
+
+    static void approve(DataSource db, TrainingDatasetStatementService statements, QueryDispatcher dispatch,
+            CoordinatorTaskTracker tracker, PublishedMedia source, DatasetExternalMediaAnnotation.Command approved)
+            throws Exception {
+        withServer(db, source, statements, dispatch, tracker, base -> {
+            var target = approved.target();
+            var selfSubmission = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), UUID.randomUUID(),
+                    null, DatasetExternalMediaAnnotation.Action.SUBMIT, target, approved.annotationSha256());
+            var selfApproval = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(),
+                    selfSubmission.annotationId(), selfSubmission.eventId(),
+                    DatasetExternalMediaAnnotation.Action.APPROVE, target, approved.annotationSha256());
+            var crossTenant = postAnnotation(base, source, approved, OTHER_TOKEN);
+            assertThat(crossTenant.statusCode()).as(crossTenant.body()).isEqualTo(403);
+            assertThat(crossTenant.body()).doesNotContain(approved.annotationSha256());
+            var submitted = postAnnotation(base, source, selfSubmission, TOKEN);
+            assertThat(submitted.statusCode()).as(submitted.body()).isEqualTo(200);
+            var refused = postAnnotation(base, source, selfApproval, TOKEN);
+            assertThat(refused.statusCode()).as(refused.body()).isEqualTo(400);
+            assertThat(refused.body()).contains("non-independent");
+            var accepted = postAnnotation(base, source, approved, TOKEN);
+            assertThat(accepted.statusCode()).as(accepted.body()).isEqualTo(200);
+            assertThat(accepted.headers().firstValue("Cache-Control").orElseThrow()).contains("no-store");
+            var event = JsonMapperFactory.create().readTree(accepted.body());
+            assertThat(event.required("actor").asText()).isEqualTo("alice");
+            assertThat(event.required("command").required("eventId").asText()).isEqualTo(approved.eventId().toString());
+            assertThat(event.required("command").required("annotationSha256").asText())
+                    .isEqualTo(approved.annotationSha256());
+        });
+    }
+
+    @FunctionalInterface
+    private interface HttpScenario {
+        void verify(URI base) throws Exception;
+    }
+
+    private static void withServer(DataSource db, PublishedMedia selected, TrainingDatasetStatementService statements,
+            QueryDispatcher dispatch, CoordinatorTaskTracker tracker, HttpScenario scenario) throws Exception {
         var defaults = StateJournalConfig.NONE;
         var config = new StateJournalConfig("JDBC", null, defaults.flushIntervalMs(), defaults.batchSize(),
                 defaults.retentionHours(), defaults.maxResidentEvents());
@@ -91,11 +136,18 @@ final class DatasetStagePublicHttpAssertions {
             dispatch.setOwnershipTracking(ownership, coordinatorId);
             var traces = new OtelExecutionTraceContextFactory();
             var tenants = new JdbcTenantStore(db);
-            var tenant = tenants.getTenant(corrected.version().definition().key().id().tenantId()).orElseThrow();
+            var tenant = tenants.getTenant(selected.version().definition().key().id().tenantId()).orElseThrow();
             var quota = new ResourceQuota(64L << 20, 4, 4, 10_000, 16L << 20, 100, 100L << 20, 100L << 20);
             tenants.updateTenant(new Tenant(tenant.tenantId(), tenant.name(), tenant.status(), quota,
                     tenant.allowedCatalogs(), tenant.allowedSchemas(), tenant.resourcePool(), tenant.properties(),
                     tenant.createdAt(), tenant.createdBy()));
+            if (tenants.getTenant(OTHER_TENANT).isEmpty()) {
+                tenants.createTenant(new Tenant(OTHER_TENANT, OTHER_TENANT, tenant.status(), quota,
+                        tenant.allowedCatalogs(), tenant.allowedSchemas(), tenant.resourcePool(), tenant.properties(),
+                        tenant.createdAt(), tenant.createdBy()));
+                tenants.addUserToTenant(OTHER_TENANT, OTHER_PRINCIPAL,
+                        org.pangrova.security.api.enums.TenantRole.MEMBER);
+            }
             var resolver = new TenantResolver(tenants);
             var audit = QueryManagerCollaborators.audit(null, null, null, dispatch, null);
             var queries = new QueryManager(new QueryManagerContext(dispatch, TestObservability.TRACING, null,
@@ -117,7 +169,7 @@ final class DatasetStagePublicHttpAssertions {
             server.start();
             try {
                 var base = URI.create("http://127.0.0.1:" + EmbeddedHttpServerFactory.getPort(server));
-                verifyRequests(base, storage, corrected, withdrawn);
+                scenario.verify(base);
             } finally {
                 server.stop();
             }
@@ -169,6 +221,27 @@ final class DatasetStagePublicHttpAssertions {
         return CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
     }
 
+    private static HttpResponse<String> postAnnotation(URI base, PublishedMedia source,
+            DatasetExternalMediaAnnotation.Command command, String token) throws Exception {
+        var target = command.target();
+        var json = JsonMapperFactory.create().createObjectNode()
+                .put("eventId", command.eventId().toString()).put("annotationId", command.annotationId().toString())
+                .put("action", command.action().name()).put("annotationSha256", command.annotationSha256());
+        if (command.predecessor() == null) {
+            json.putNull("predecessor");
+        } else {
+            json.put("predecessor", command.predecessor().toString());
+        }
+        json.putObject("target").put("manifestSha256", target.manifestSha256())
+                .put("mediaRootSha256", target.mediaRootSha256()).put("memberId", target.memberId())
+                .put("offset", target.offset()).put("length", target.length()).put("taxonomySha256",
+                        target.taxonomySha256());
+        var request = HttpRequest.newBuilder(base.resolve(source.path() + "/annotation-events")).timeout(TIMEOUT)
+                .header("Authorization", "Bearer " + token).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(json.toString())).build();
+        return CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
     private static final class StageTestIdentity implements Authenticator {
         @Override public String getName() { return "dataset-stage-test-identity"; }
         @Override public void init(Map<String, String> config) {}
@@ -176,6 +249,10 @@ final class DatasetStagePublicHttpAssertions {
         @Override public boolean isHealthy() { return true; }
         @Override public void close() {}
         @Override public AuthenticationResult authenticate(AuthenticationRequest request) {
+            if (OTHER_TOKEN.equals(request.token())) {
+                return AuthenticationResult.success(new UserIdentity(OTHER_PRINCIPAL, Set.of(), Map.of(),
+                        Instant.EPOCH));
+            }
             if (!TOKEN.equals(request.token())) return AuthenticationResult.failure("Unknown test credential");
             return AuthenticationResult.success(new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH));
         }

@@ -700,9 +700,8 @@ class PaimonMixedDatasetServiceIntegrationTest {
                     var approval = new DatasetExternalMediaAnnotation.Command(java.util.UUID.randomUUID(),
                             annotationId, submission.eventId(), DatasetExternalMediaAnnotation.Action.APPROVE,
                             targetMedia, submission.annotationSha256());
-                    var approvedEvent = store.appendExternalMediaAnnotation(
-                            sourceKey, approval, "stage-fixture-reviewer", approvalTime);
-                    assertThat(approvedEvent.command().annotationSha256()).isEqualTo(Sha256Digests.sha256Hex(feedback));
+                    DatasetStagePublicHttpAssertions.approve(db, service, dispatch, http.tracker(),
+                            new DatasetStagePublicHttpAssertions.PublishedMedia(source, sourceRoot), approval);
                     String originalLabels = new String(sourceBytes, java.nio.charset.StandardCharsets.UTF_8);
                     var derived = outputs.write("derived", feedback + originalLabels.substring("raw".length()));
                     var target = mediaDatasetDefinition(horizon, snapshot, derived);
@@ -767,7 +766,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
                     var withdrawal = new DatasetExternalMediaAnnotation.Command(java.util.UUID.randomUUID(),
                             annotationId, approval.eventId(), DatasetExternalMediaAnnotation.Action.WITHDRAW,
                             targetMedia, approval.annotationSha256());
-                    store.appendExternalMediaAnnotation(sourceKey, withdrawal, "stage-fixture-reviewer", Instant.now());
+                    store.appendExternalMediaAnnotation(sourceKey, withdrawal, "alice", Instant.now());
                     int beforeWithdrawn = storage.wire().requests().size();
                     assertThatThrownBy(() -> DatasetSnapshotReadAssertions.externalMediaWindow(
                             service, resultKey, caller, manifest, targetRoot.sha256(), derived.memberId(),
