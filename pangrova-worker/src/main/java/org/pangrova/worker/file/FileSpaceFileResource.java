@@ -298,12 +298,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
             @HeaderParam("Content-Length") Long contentLength,
             @HeaderParam("Content-Type") String contentType, InputStream body) throws IOException {
         FileAccessDescriptor checked = verified(descriptor, signature);
-        long length = declaredLength != null ? declaredLength
-                : contentLength == null ? -1 : contentLength;
-        if (length < 0 || length > MAX_SINGLE_PUT_BYTES) {
-            throw new PangrovaException(PangrovaErrorCode.FILE_LIMIT_EXCEEDED,
-                    "Single-request upload must declare at most 5 GiB");
-        }
+        long length = uploadLength(declaredLength, contentLength);
         return put(checked, length, contentType, body);
     }
 
@@ -434,12 +429,15 @@ public final class FileSpaceFileResource implements AutoCloseable {
             @HeaderParam("Content-Length") Long contentLength,
             InputStream body) throws IOException {
         FileAccessDescriptor checked = verified(descriptor, signature);
-        long length = declaredLength != null ? declaredLength
-                : contentLength == null ? -1 : contentLength;
-        if (contentLength != null && declaredLength != null && contentLength.longValue() != length) {
-            throw new IllegalArgumentException("Multipart query length differs from its HTTP content length");
-        }
+        long length = uploadLength(declaredLength, contentLength);
         return uploadPart(checked, uploadId, partNumber, length, body);
+    }
+
+    private static long uploadLength(Long declaredLength, Long contentLength) {
+        if (declaredLength != null && contentLength != null && !declaredLength.equals(contentLength)) {
+            throw new IllegalArgumentException("FILE query length differs from its HTTP content length");
+        }
+        return declaredLength != null ? declaredLength : contentLength == null ? -1 : contentLength;
     }
 
     /** Completes a multipart upload from the accepted parts. */
@@ -524,7 +522,13 @@ public final class FileSpaceFileResource implements AutoCloseable {
             InputStream body) throws IOException {
         return operations.call(() -> {
             FileAccessDescriptor checked = require(descriptor, "write");
-            FileStat stat = accessor(checked).put(location(checked), checked.path(), body, contentLength, contentType);
+            if (contentLength < 0 || contentLength > MAX_SINGLE_PUT_BYTES) {
+                throw new PangrovaException(PangrovaErrorCode.FILE_LIMIT_EXCEEDED,
+                        "Single-request upload must declare at most 5 GiB");
+            }
+            var exact = new FileUploadBody(body, contentLength,
+                    () -> checked.requireUnexpired(clock.getAsLong()));
+            FileStat stat = accessor(checked).put(location(checked), checked.path(), exact, contentLength, contentType);
             completed(checked, AuditEventType.FILE_UPLOADED, 0);
             return stat;
         });
@@ -656,13 +660,14 @@ public final class FileSpaceFileResource implements AutoCloseable {
     UploadedPart uploadPart(FileAccessDescriptor descriptor, String uploadId, int partNumber,
             long length, InputStream body) throws IOException {
         return operations.call(() -> {
-            MultipartUpload upload = requireUpload(descriptor, uploadId);
+            var admitted = requireUpload(descriptor, uploadId);
             if (length <= 0 || length > MULTIPART_PART_SIZE) {
                 throw new PangrovaException(PangrovaErrorCode.FILE_LIMIT_EXCEEDED,
                         "Multipart part must declare a positive length within the advertised part size");
             }
             try (var ignored = multipartIngress.reserve(descriptor.tenantId())) {
-                return accessor(descriptor).uploadPart(upload, partNumber, body, length);
+                var exact = new FileUploadBody(body, length, () -> requireUploadActive(descriptor, admitted));
+                return accessor(descriptor).uploadPart(admitted.upload(), partNumber, exact, length);
             }
         });
     }
@@ -670,7 +675,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
     FileStat completeMultipart(FileAccessDescriptor descriptor, String uploadId,
             List<UploadedPart> parts) {
         return operations.call(() -> {
-            MultipartUpload upload = requireUpload(descriptor, uploadId);
+            MultipartUpload upload = requireUpload(descriptor, uploadId).upload();
             FileStat stat = accessor(descriptor).completeMultipart(upload, parts);
             forget(uploadId, upload.uploadId());
             completed(descriptor, AuditEventType.FILE_UPLOADED, 0);
@@ -680,7 +685,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
 
     void abortMultipart(FileAccessDescriptor descriptor, String uploadId) {
         operations.run(() -> {
-            MultipartUpload upload = requireUpload(descriptor, uploadId);
+            MultipartUpload upload = requireUpload(descriptor, uploadId).upload();
             accessor(descriptor).abortMultipart(upload);
             forget(uploadId, upload.uploadId());
         });
@@ -696,11 +701,12 @@ public final class FileSpaceFileResource implements AutoCloseable {
      * bound to the space root and path, which is what stops a retarget. Raw
      * provider ids are accepted only from the Worker that opened the session.</p>
      */
-    private MultipartUpload requireUpload(FileAccessDescriptor descriptor, String uploadId) {
+    private FileMultipartSessions.ActiveUpload requireUpload(FileAccessDescriptor descriptor, String uploadId) {
         FileAccessDescriptor checked = require(descriptor, "write");
-        String providerUploadId = providerUploadId(uploadId, checked);
-        if (providerUploadId != null) {
-            return new MultipartUpload(providerUploadId, location(checked), checked.path());
+        var signed = signedUpload(uploadId, checked);
+        if (signed != null) {
+            requireUploadActive(checked, signed);
+            return signed;
         }
         FileMultipartSessions.ActiveUpload active = uploadId == null ? null : multipartUploads.get(uploadId);
         if (active == null) {
@@ -708,16 +714,22 @@ public final class FileSpaceFileResource implements AutoCloseable {
                     "Unknown or already finished multipart upload");
         }
         MultipartUpload upload = active.upload();
-        if (active.expiresAt() <= clock.getAsLong()) {
-            throw new PangrovaException(PangrovaErrorCode.ACCESS_DENIED,
-                    "Multipart upload session has expired");
-        }
+        requireUploadActive(checked, active);
         if (!sessionPayload(active.authority(), upload.uploadId(), active.expiresAt())
                 .equals(sessionPayload(checked, upload.uploadId(), active.expiresAt()))) {
             throw new PangrovaException(PangrovaErrorCode.ACCESS_DENIED,
                     "Multipart upload belongs to a different space or path");
         }
-        return upload;
+        return active;
+    }
+
+    private void requireUploadActive(FileAccessDescriptor grant, FileMultipartSessions.ActiveUpload original) {
+        long now = clock.getAsLong();
+        grant.requireUnexpired(now);
+        if (original.expiresAt() <= now) {
+            throw new PangrovaException(PangrovaErrorCode.ACCESS_DENIED,
+                    "Multipart upload session has expired");
+        }
     }
 
     /** Binds a provider upload, exact storage scope and absolute session lifetime. */
@@ -729,7 +741,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
     }
 
     /** Returns only authenticated session identities; old or malformed tokens cannot reach storage. */
-    private String providerUploadId(String uploadId, FileAccessDescriptor descriptor) {
+    private FileMultipartSessions.ActiveUpload signedUpload(String uploadId, FileAccessDescriptor descriptor) {
         if (uploadId == null || uploadId.length() > MAX_SESSION_TOKEN_LENGTH) {
             return null;
         }
@@ -752,11 +764,8 @@ public final class FileSpaceFileResource implements AutoCloseable {
         } catch (PangrovaException tamperedOrRetargeted) {
             return null;
         }
-        if (expiresAt <= clock.getAsLong()) {
-            throw new PangrovaException(PangrovaErrorCode.ACCESS_DENIED,
-                    "Multipart upload session has expired");
-        }
-        return providerId;
+        return new FileMultipartSessions.ActiveUpload(
+                new MultipartUpload(providerId, location(descriptor), descriptor.path()), descriptor, expiresAt);
     }
 
     private String sessionPayload(FileAccessDescriptor descriptor, String providerUploadId, long expiresAt) {

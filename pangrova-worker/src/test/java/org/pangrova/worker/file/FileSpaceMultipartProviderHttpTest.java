@@ -202,6 +202,52 @@ class FileSpaceMultipartProviderHttpTest {
         }
     }
 
+    @Test
+    void multipartChunkedTrailingBytesNeverProduceAnAcknowledgedProviderPart() throws Exception {
+        var audit = new CopyOnWriteArrayList<AuditEvent>();
+        var now = new AtomicLong(FileSpaceStorageRouteTest.NOW);
+        try (var oss = new OssMultipartBackend(directory); var worker = new WorkerEndpoint(oss, audit, now)) {
+            var grant = FileSpaceStorageRouteTest.issue(oss.profile(), FileSpaceType.STAGE, "write", now.get());
+            var session = begin(worker.url(), grant);
+            var conflict = CLIENT.send(partRequest(worker.url(), grant, session.uploadId(), 1, 2,
+                    HttpRequest.BodyPublishers.ofByteArray(new byte[]{1, 2, 3})),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(conflict.statusCode()).isEqualTo(400);
+            assertThat(oss.partWrites).hasValue(0);
+            var chunked = CLIENT.send(partRequest(worker.url(), grant, session.uploadId(), 1, 2,
+                    HttpRequest.BodyPublishers.ofInputStream(
+                            () -> new java.io.ByteArrayInputStream(new byte[]{1, 2, 3}))),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(chunked.statusCode()).isGreaterThanOrEqualTo(400);
+            assertThat(oss.partWrites).hasValue(0);
+            assertThat(oss.sessions.values()).allSatisfy(parts -> assertThat(parts).isEmpty());
+            assertThat(oss.completions).hasValue(0);
+            assertThat(audit).isEmpty();
+            // Explicit abort of the original incomplete session; no blind retry
+            // or promotion of a provider error to a successful receipt.
+            assertThat(send(HttpRequest.newBuilder(URI.create(worker.url() + "/multipart" + query(grant)
+                    + "&uploadId=" + session.uploadId())).DELETE()).statusCode()).isEqualTo(204);
+            assertThat(oss.sessions).isEmpty();
+
+            // Valid chunked framing remains the same original provider path.
+            var valid = begin(worker.url(), grant);
+            var accepted = CLIENT.send(partRequest(worker.url(), grant, valid.uploadId(), 1, 2,
+                    HttpRequest.BodyPublishers.ofInputStream(
+                            () -> new java.io.ByteArrayInputStream(new byte[]{7, 8}))),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(accepted.statusCode()).isEqualTo(200);
+            assertThat(mapper.readValue(accepted.body(), UploadedPart.class).size()).isEqualTo(2);
+            assertThat(oss.partWrites).hasValue(1);
+            assertThat(oss.sessions.values()).singleElement().satisfies(parts -> {
+                assertThat(parts.keySet()).containsExactly(1);
+                assertThat(parts.get(1)).hasBinaryContent(new byte[]{7, 8});
+            });
+            assertThat(send(HttpRequest.newBuilder(URI.create(worker.url() + "/multipart" + query(grant)
+                    + "&uploadId=" + valid.uploadId())).DELETE()).statusCode()).isEqualTo(204);
+            assertThat(oss.sessions).isEmpty();
+        }
+    }
+
     private static HttpRequest partRequest(String base, FileAccessGrant grant, String session, int part,
             long length, HttpRequest.BodyPublisher body) {
         return HttpRequest.newBuilder(URI.create(base + "/multipart/part" + query(grant)

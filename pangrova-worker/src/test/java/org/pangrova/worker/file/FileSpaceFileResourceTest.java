@@ -138,6 +138,76 @@ class FileSpaceFileResourceTest {
     }
 
     @Test
+    void singlePutConflictingHttpLengthRejectsBeforeConsumingBody() {
+        var grant = descriptor("images/conflict.bin", "write");
+        var encoded = encode(grant);
+        var signature = FileAccessSignature.sign(SECRET, encoded);
+        var reads = new AtomicLong();
+        InputStream body = new InputStream() {
+            @Override public int read() {
+                reads.incrementAndGet();
+                throw new AssertionError("Framing conflict reached the HTTP body");
+            }
+        };
+        assertThatThrownBy(() -> resource.put(encoded, signature, 1L, 2L, null, body))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(reads).hasValue(0);
+        assertThat(completedEvents).isEmpty();
+    }
+
+    @Test
+    void zeroAndExtraRequestBodyCannotBePublishedAsAnExactObject() throws IOException {
+        var target = descriptor("images/body.bin", "write");
+        resource.put(target, 4, null, stream("keep"));
+        assertThatThrownBy(() -> resource.put(target, 0, null, stream("x")))
+                .isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> resource.put(target, 2, null, stream("xyz")))
+                .isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> resource.put(target, 2, null, stream("x")))
+                .isInstanceOf(IOException.class);
+        assertThat(readValue(resource.read(descriptor("images/body.bin", "read"), 0, -1, null).stream()))
+                .isEqualTo("keep");
+        assertThat(resource.put(descriptor("images/empty.bin", "write"), 0, null, stream("")).size()).isZero();
+    }
+
+    @Test
+    void finalBodyBlockIsNeverReturnedBeforeExactEndAndFailureCannotBeReplayed() throws IOException {
+        var extra = new FileUploadBody(stream("abcde"), 4, () -> {});
+        byte[] block = new byte[2];
+        assertThat(extra.read(block)).isEqualTo(2);
+        assertThat(block).containsExactly('a', 'b');
+        assertThatThrownBy(() -> extra.read(block)).isInstanceOf(IOException.class);
+        assertThatThrownBy(extra::read).isInstanceOf(IOException.class);
+        var valid = new FileUploadBody(stream("abcd"), 4, () -> {});
+        assertThat(valid.read(block)).isEqualTo(2);
+        assertThat(valid.read(block)).isEqualTo(2);
+        assertThat(valid.read()).isEqualTo(-1);
+        assertThatThrownBy(() -> new FileUploadBody(stream("x"), 0, () -> {})).isInstanceOf(IOException.class);
+        assertThat(new FileUploadBody(stream(""), 0, () -> {}).read()).isEqualTo(-1);
+    }
+
+    @Test
+    void uploadBodyDoesNotReleaseFinalBytesAfterGrantExpiresAwaitingEnd() throws IOException {
+        AtomicLong now = new AtomicLong(1000);
+        var grant = writeGrant(2000);
+        InputStream source = new InputStream() {
+            private boolean first = true;
+            @Override public int read() {
+                if (first) {
+                    first = false;
+                    return 7;
+                }
+                now.set(2000);
+                return -1;
+            }
+        };
+        var body = new FileUploadBody(source, 1, () -> grant.requireUnexpired(now.get()));
+        assertThatThrownBy(body::read).isInstanceOfSatisfying(PangrovaException.class, failure ->
+                assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.ACCESS_DENIED));
+        assertThatThrownBy(body::read).isInstanceOf(IOException.class);
+    }
+
+    @Test
     void malformedDescriptorIsRejected() {
         assertThatThrownBy(() -> resource.decode("not-base64-json"))
                 .isInstanceOfSatisfying(PangrovaException.class, failure ->
@@ -264,6 +334,37 @@ class FileSpaceFileResourceTest {
         next.completeMultipart(renewed, session.uploadId(), java.util.List.of(first, second));
         assertThat(readValue(next.read(descriptor("videos/session.bin", "read"),
                 0, -1, null).stream())).isEqualTo("abcd");
+    }
+
+    @Test
+    void renewedWriteGrantCannotReleaseFinalPartBytesBeyondOriginalSessionExpiry() throws IOException {
+        AtomicLong now = new AtomicLong(1000);
+        FileSpaceFileResource origin = clocked(now);
+        FileSpaceFileResource successor = clocked(now);
+        var session = begin(origin, writeGrant(2000));
+        var renewed = writeGrant(EXPIRY);
+        now.set(session.expiresAtEpochMillis() - 1);
+        InputStream crossingExpiry = new InputStream() {
+            private boolean first = true;
+            @Override public int read() {
+                if (first) {
+                    first = false;
+                    return 42;
+                }
+                now.set(session.expiresAtEpochMillis());
+                return -1;
+            }
+        };
+        assertThatThrownBy(() -> successor.uploadPart(renewed, session.uploadId(), 1, 1, crossingExpiry))
+                .isInstanceOfSatisfying(PangrovaException.class, failure ->
+                        assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.ACCESS_DENIED));
+        try (var paths = java.nio.file.Files.walk(root.resolve(".pangrova-multipart"))) {
+            assertThat(paths.filter(path -> path.getFileName().toString().equals("00001.part")).toList()).isEmpty();
+        }
+        // A fresh grant cannot resurrect the expired signed original session.
+        assertThatThrownBy(() -> successor.completeMultipart(renewed, session.uploadId(), java.util.List.of()))
+                .isInstanceOfSatisfying(PangrovaException.class, failure ->
+                        assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.ACCESS_DENIED));
     }
 
     @Test

@@ -154,6 +154,12 @@ class FileSpaceStorageRouteTest {
                 assertThat(descriptor.profile().addressingMode()).isEqualTo(StorageAddressingMode.CNAME);
                 assertThat(descriptor.profile().endpoint()).isEqualTo(fixture.endpoint());
                 assertThat(descriptor.profile().credentials()).isEmpty();
+                // The declared query and HTTP framing must agree before opening the
+                // actual pinned TLS SDK provider. Otherwise an object prefix can commit.
+                assertThatThrownBy(() -> worker.put(upload.descriptor(), upload.signature(),
+                        1L, 2L, "application/octet-stream", new ByteArrayInputStream(new byte[]{1, 2})))
+                        .isInstanceOf(IllegalArgumentException.class);
+                assertThat(fixture.requests).hasValue(0);
                 var written = worker.put(upload.descriptor(), upload.signature(),
                         (long) CONTENT.length, null, "application/octet-stream", new ByteArrayInputStream(CONTENT));
                 assertThat(written.immutableVersionId()).isEqualTo(VERSION);
@@ -173,6 +179,20 @@ class FileSpaceStorageRouteTest {
             assertThat(fixture.heads).hasValue(3);
             assertThat(fixture.gets).hasValue(1);
             assertThat(fixture.requests).hasValue(6);
+            try (var worker = new FileSpaceFileResource(new ObjectStoreAccessorFactory(List.of(fixture.provider())),
+                    SECRET, mapper, () -> NOW, event -> {})) {
+                int priorRequests = fixture.requests.get();
+                assertThatThrownBy(() -> worker.put(upload.descriptor(), upload.signature(),
+                        0L, null, "application/octet-stream", new ByteArrayInputStream(new byte[]{1})))
+                        .isInstanceOf(IOException.class);
+                assertThat(fixture.requests).hasValue(priorRequests);
+                // An actual SDK may have started provider I/O; never report it as
+                // committed when the final declared bytes did not reach that provider.
+                assertThatThrownBy(() -> worker.put(upload.descriptor(), upload.signature(),
+                        2L, null, "application/octet-stream", new ByteArrayInputStream(new byte[]{7, 8, 9})))
+                        .isInstanceOfAny(IOException.class, RuntimeException.class);
+                assertThat(fixture.content).containsExactly(CONTENT);
+            }
         }
     }
 
