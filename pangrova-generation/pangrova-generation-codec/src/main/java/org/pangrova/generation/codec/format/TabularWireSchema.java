@@ -4,6 +4,11 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.arrow.SchemaOnlyIpc;
 import org.pangrova.protocol.v2.ArtifactWorkReport;
+import org.pangrova.protocol.v2.ResultColumnLogicalType;
+import org.pangrova.protocol.type.VectorLogicalType;
+import org.apache.arrow.vector.types.FloatingPointPrecision;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import io.substrait.proto.Type;
 
 import java.util.Base64;
 import java.util.HexFormat;
@@ -57,5 +62,36 @@ public final class TabularWireSchema {
         if (representative == ipc.isEmpty() || (representative && !columns.equals(expectedColumns))) {
             throw new IllegalArgumentException("Tabular Arrow schema differs from its frozen terminal page or columns");
         }
+    }
+    /** Typed representative schema must preserve actual Flight field metadata, not infer VECTOR from LIST. */
+    public void requireLogicalTypes(List<ResultColumnLogicalType> types) {
+        if (types.isEmpty()) return;
+        var fields = SchemaOnlyIpc.open(ipc.toByteArray(), MAX_BYTES).getFields();
+        for (var column : types) {
+            int dimension = VectorLogicalType.requireStorageDimension(column.getLogicalType());
+            if (column.getColumnIndex() < 0 || column.getColumnIndex() >= fields.size()) throw invalidLogicalType();
+            var field = fields.get(column.getColumnIndex());
+            var list = column.getLogicalType().getSubstraitType().getList();
+            var child = list.getType();
+            var precision = child.hasFp32() ? FloatingPointPrecision.SINGLE : FloatingPointPrecision.DOUBLE;
+            var childNullability = child.hasFp32() ? child.getFp32().getNullability()
+                    : child.getFp64().getNullability();
+            if (!(field.getType() instanceof ArrowType.List) || field.getChildren().size() != 1
+                    || field.isNullable() != (list.getNullability() == Type.Nullability.NULLABILITY_NULLABLE)
+                    || !"pangrova.vector".equals(field.getMetadata().get("ARROW:extension:name"))
+                    || !Integer.toString(dimension).equals(field.getMetadata().get("ARROW:extension:metadata"))) {
+                throw invalidLogicalType();
+            }
+            var element = field.getChildren().get(0);
+            if (!(element.getType() instanceof ArrowType.FloatingPoint floating)
+                    || floating.getPrecision() != precision
+                    || element.isNullable() != (childNullability == Type.Nullability.NULLABILITY_NULLABLE)) {
+                throw invalidLogicalType();
+            }
+        }
+    }
+
+    private static IllegalArgumentException invalidLogicalType() {
+        return new IllegalArgumentException("Tabular Arrow VECTOR differs from its exact logical commitment");
     }
 }

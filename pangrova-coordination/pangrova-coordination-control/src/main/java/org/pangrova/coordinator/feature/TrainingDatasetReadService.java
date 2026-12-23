@@ -1829,6 +1829,9 @@ public final class TrainingDatasetReadService {
         // runtime cache admission remains authoritative under concurrent reads.
         var placement = selectPageWorker(selector, session.tenantId(), plan.objectBytes(),
                 inventory -> canReadPage(inventory, plan.objectBytes())
+                        && (publication.logicalTypes().isEmpty() || WorkerCapabilityMatcher.supports(inventory,
+                                BuiltInCapabilityCatalog.tabularExportTypedVectorPlanRef(),
+                                BuiltInCapabilityCatalog.tabularExportFormat()))
                         && publication.qualifiedNativeInventory().map(digest ->
                                 Sha256Digests.matchesSha256(inventory.toByteArray(), digest)).orElse(true));
         var worker = placement.worker();
@@ -1846,7 +1849,7 @@ public final class TrainingDatasetReadService {
                 new StageExecutionContext.Live(session), new TaskRequestFactory.FrozenStagePlan(plan.bytes()),
                 new TaskStage(0, TaskPurpose.OUTPUT), 0, grant, List.of(), null, List.of(),
                 new StageTaskDeadline(expires.toEpochMilli(), now), TaskAttemptDescriptor.of(1, 0),
-                List.of(), null, List.of()));
+                List.of(), null, plan.projectedLogicalTypes()));
         var canonical = request.taskRequest();
         var exact = request.withBoundTask(canonical.toBuilder().setAttempt(canonical.getAttempt().toBuilder()
                 .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())

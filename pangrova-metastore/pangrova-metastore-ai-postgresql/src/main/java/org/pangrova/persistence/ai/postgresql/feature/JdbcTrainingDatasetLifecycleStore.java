@@ -1125,9 +1125,18 @@ public final class JdbcTrainingDatasetLifecycleStore
             }
             requireIntent(version, new Intent(dispatch.principal(), dispatch.authorizationScope()));
             requireUnexpired(version, now);
-            var expected = JdbcDatasetDefinitions.requireLogical(connection, key).sourceSnapshots();
-            if (!job.dependencySet().hasOutputSchema(expected, version.definition().outputSchemaSha256())) {
-                throw new IllegalArgumentException("Training Dataset export differs from its frozen source vector");
+            var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+            var typed = org.pangrova.ai.control.feature.DatasetTabularLogicalSchema.require(version.definition(),
+                    logical.schemaJson(), logical.sourceSnapshots(), job.dependencySet());
+            if (!typed.isEmpty()) {
+                var terminals = dispatch.stageGraph().stages().stream()
+                        .filter(stage -> stage.publicationOutput()).toList();
+                if (terminals.size() != 1) {
+                    throw new IllegalArgumentException("Typed Dataset requires its exact ordered terminal stage");
+                }
+                org.pangrova.generation.codec.format.TabularOutputCohortContract.fromFrozenStage(terminals.get(0),
+                        job.artifactId(), job.stagingGeneration(), job.sourceId(), job.sourceSnapshot())
+                        .orElseThrow().requireJob(job);
             }
             JdbcDatasetSourceHolds.requireExportInputs(connection, version, job.dependencySet(), true);
             var export = new Export(job.artifactId(), job.stagingGeneration(), job.jobId(), storageAuthorityBase64);

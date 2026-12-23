@@ -175,6 +175,7 @@ public final class TabularOutputCohortContract {
         receipt.requireSource(representative, representative
                 ? org.pangrova.protocol.substrait.SubstraitRelationLayout.topLevelNames(target.getTabularOutputSchema())
                 : List.of());
+        if (representative) receipt.requireLogicalTypes(target.getTabularOutputLogicalTypesList());
     }
 
     /** The exact one-part boundary stays on the original single-object path. */

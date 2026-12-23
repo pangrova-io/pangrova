@@ -2560,12 +2560,23 @@ public final class TrainingDatasetStatementService {
         if (version.definition().publicMaterializedVector(snapshots.size()) && inventory.isEmpty()) {
             throw invalid("Public materialized Dataset requires its qualified release deployment");
         }
-        return new PublishedPage(version, manifest, page, snapshots, inventory);
+        var typed = manifest.dependencySet().tabularInputs().flatMap(inputs -> inputs.logicalTypesSha256())
+                .isPresent() ? org.pangrova.ai.control.feature.DatasetTabularLogicalSchema.require(version.definition(),
+                        requireOwner(key, session).schemaJson(), snapshots, manifest.dependencySet()) : List
+                        .<org.pangrova.protocol.v2.ResultColumnLogicalType>of();
+        return new PublishedPage(version, manifest, page, snapshots, inventory, typed);
     }
 
     public record PublishedPage(Version version, GenerationManifest manifest,
                                 TrainingDatasetLifecycleStore.IndexedPage page, Map<String, String> sourceSnapshots,
-                                Optional<String> qualifiedNativeInventory) {
+                                Optional<String> qualifiedNativeInventory,
+                                List<org.pangrova.protocol.v2.ResultColumnLogicalType> logicalTypes) {
+        public PublishedPage(Version version, GenerationManifest manifest,
+                TrainingDatasetLifecycleStore.IndexedPage page, Map<String, String> sourceSnapshots,
+                Optional<String> qualifiedNativeInventory) {
+            this(version, manifest, page, sourceSnapshots, qualifiedNativeInventory, List.of());
+        }
+
         public PublishedPage(Version version, GenerationManifest manifest,
                 TrainingDatasetLifecycleStore.IndexedPage page, Map<String, String> sourceSnapshots) {
             this(version, manifest, page, sourceSnapshots, Optional.empty());
@@ -2574,6 +2585,12 @@ public final class TrainingDatasetStatementService {
         public PublishedPage {
             sourceSnapshots = Map.copyOf(sourceSnapshots);
             Objects.requireNonNull(qualifiedNativeInventory);
+            logicalTypes = List.copyOf(logicalTypes);
+        }
+
+        @Override
+        public List<org.pangrova.protocol.v2.ResultColumnLogicalType> logicalTypes() {
+            return List.copyOf(logicalTypes);
         }
     }
 

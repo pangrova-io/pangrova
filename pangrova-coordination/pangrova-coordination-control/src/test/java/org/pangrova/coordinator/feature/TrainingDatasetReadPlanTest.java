@@ -74,6 +74,44 @@ class TrainingDatasetReadPlanTest {
     }
 
     @Test
+    void retainsTypedVectorOutputUnderReorderedProjectionAndRejectsUnprovenDimensions() throws Exception {
+        var vector = org.pangrova.protocol.type.VectorLogicalType.create(3);
+        var types = List.of(org.pangrova.protocol.v2.ResultColumnLogicalType.newBuilder()
+                .setColumnIndex(1).setLogicalType(vector).build());
+        var schema = NamedStruct.newBuilder().addAllNames(List.of("id", "embedding"))
+                .setStruct(Type.Struct.newBuilder().setNullability(Type.Nullability.NULLABILITY_REQUIRED)
+                        .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder()
+                                .setNullability(Type.Nullability.NULLABILITY_REQUIRED)))
+                        .addTypes(vector.getSubstraitType())).build();
+        var snapshots = java.util.Map.of("cat.db.source", "5");
+        var fixture = publication(List.of(FIRST, SECOND), ByteString.EMPTY, snapshots, schema,
+                List.of("id", "embedding"), types);
+        var page = fixture.page(0, 3);
+        var ownerTypes = org.pangrova.ai.control.feature.DatasetTabularLogicalSchema.require(
+                page.version().definition(), "{\"id\":\"BIGINT\",\"embedding\":\"VECTOR(3)\"}",
+                snapshots, page.manifest().dependencySet());
+        assertThat(ownerTypes).isEqualTo(types);
+        assertThatThrownBy(() -> org.pangrova.ai.control.feature.DatasetTabularLogicalSchema.require(
+                page.version().definition(), "{\"id\":\"BIGINT\",\"embedding\":\"VECTOR(4)\"}",
+                snapshots, page.manifest().dependencySet())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.ai.control.feature.DatasetTabularLogicalSchema.require(
+                page.version().definition(), "{\"id\":\"BIGINT\",\"embedding\":\"VECTOR(3)\"}",
+                snapshots, GenerationDependencySet.sourceSnapshotsWithOutputSchema(snapshots,
+                        page.version().definition().outputSchemaSha256()))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetReadPlan.create(page, "unproven", 0, 3, List.of("embedding")))
+                .isInstanceOf(IllegalArgumentException.class);
+        var exact = new TrainingDatasetStatementService.PublishedPage(page.version(), page.manifest(), page.page(),
+                snapshots, Optional.empty(), ownerTypes);
+        var plan = TrainingDatasetReadPlan.create(exact, "typed", 0, 3, List.of("embedding", "id"));
+        var detail = Plan.parseFrom(plan.bytes()).getRelations(0).getRoot().getInput().getExtensionLeaf()
+                .getDetail().unpack(RelationDetailEnvelope.class).getTrainingRead();
+        assertThat(detail.getSourceLogicalTypesList()).isEqualTo(types);
+        assertThat(plan.projectedLogicalTypes()).containsExactly(types.get(0).toBuilder().setColumnIndex(0).build());
+        assertThat(TrainingDatasetReadPlan.create(exact, "scalar", 0, 3, List.of("id")).projectedLogicalTypes())
+                .isEmpty();
+    }
+
+    @Test
     void projectsNestedMediaMetadataByRootNameWithoutLosingChildNames() throws Exception {
         var required = Type.Nullability.NULLABILITY_REQUIRED;
         var label = Type.newBuilder().setString(Type.String.newBuilder().setNullability(required)).build();
@@ -317,6 +355,12 @@ class TrainingDatasetReadPlanTest {
 
     private static PublicationFixture publication(List<GenerationOutput> objects, ByteString scope,
             java.util.Map<String, String> snapshots, NamedStruct schema, List<String> columns) {
+        return publication(objects, scope, snapshots, schema, columns, List.of());
+    }
+
+    private static PublicationFixture publication(List<GenerationOutput> objects, ByteString scope,
+            java.util.Map<String, String> snapshots, NamedStruct schema, List<String> columns,
+            List<org.pangrova.protocol.v2.ResultColumnLogicalType> logicalTypes) {
         String schemaSha = Sha256Digests.sha256Hex(schema.toByteArray());
         var key = new TrainingDatasetLifecycleStore.Key(new TrainingDatasetId("tenant", "cat", "db", "dataset"), 1);
         var source = new TrainingDatasetLifecycleStore.Source("cat.db.source", "5", "ICEBERG", "source-uuid",
@@ -343,7 +387,10 @@ class TrainingDatasetReadPlanTest {
         var format = BuiltInCapabilityCatalog.tabularExportFormat();
         var identity = new TabularExportManifestCodec.Identity("tenant", artifact, GenerationOutputTypeIds.TABULAR_EXPORT,
                 "generation", source.id(), source.snapshot(), GenerationExecutionKind.EXPORT,
-                GenerationDependencySet.sourceSnapshotsWithOutputSchema(snapshots, schemaSha),
+                logicalTypes.isEmpty() ? GenerationDependencySet.sourceSnapshotsWithOutputSchema(snapshots, schemaSha)
+                        : GenerationDependencySet.sourceSnapshotsWithTypedOutputSchema(snapshots, schemaSha,
+                                java.util.HexFormat.of().formatHex(org.pangrova.protocol.type.TabularVectorSchemaContract
+                                        .commitment(schema, logicalTypes).toByteArray())),
                 GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, format.getFormatId(), format.getMajorVersion(),
                 format.getMinorVersion(), java.util.HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()), format.getWriterBuildId());
         var summary = TabularExportManifestCodec.summarize(identity, objects);
