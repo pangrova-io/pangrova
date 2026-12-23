@@ -253,8 +253,31 @@ split. The Coordinator and the original PostgreSQL proof-root transaction
 reject cross-split or foreign membership even when byte digests differ. Missing
 cohorts leave previous canonical policy bytes unchanged.
 
-Decoder quality, the external candidate model's measured precision and
-recall, and independent release sign-off remain separate qualifications.
+An executable small-image qualification is available in
+`examples/python/multimodal_near_duplicate_review.py`.
+Run it with Pillow installed and a private, frozen input directory:
+
+```bash
+python examples/python/multimodal_near_duplicate_review.py \
+  --source-dir ./frozen-images --review ./review.json --report ./report.json
+```
+
+The input declares `generation`, an integer Hamming `threshold`, `members`
+(`id`, simple PNG/JPEG `name`, and the exact original `sha256`), and
+independently annotated `reviews` (`members`: exactly two IDs; `duplicate`:
+Boolean). Review a sample independently of the candidate output so the labels
+include misses. The report records all candidate pairs, model and decoder
+versions, metric, generation, and precision and recall measured only on the
+labeled pairs. Unreviewed candidates do not become cohorts, and a human-confirmed
+miss must still be grouped. After review, copy its `cohorts` into the existing
+quality policy for the same original roster. The report and cohort evidence use
+the exact media digests; do not reuse them after changing the originals.
+
+This reference dHash is limited to small still images. Its re-encoding example
+also intentionally demonstrates a collision and a transformation it misses.
+Its measured precision and recall are neither vector-index recall nor a
+production qualification of the model. Decoder quality and independent release
+sign-off remain separate checks.
 
 The existing authorized retained Dataset reader can retrieve the exact
 metadata-only passing decision with
