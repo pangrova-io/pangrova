@@ -1104,10 +1104,11 @@ public final class TrainingDatasetReadService {
     /** Reads the exact version only; reuses the same bounded protected transfer pipeline as a batch. */
     public CompletionStage<ExternalMediaWindow> readExternalMedia(Key key, String manifestSha256,
             String mediaRootSha256, String memberId, org.pangrova.file.api.access.StageObjectRetention.Window window,
-            QuerySession caller) {
+            QuerySession caller, BooleanSupplier transportStopped) {
         var selected = new DatasetExternalMediaWindowBatch.SelectedRequest(memberId,
                 new DatasetExternalMediaWindowBatch.Request("single-window", window));
-        return readExternalMediaWindows(key, manifestSha256, mediaRootSha256, List.of(selected), caller)
+        return readExternalMediaWindows(key, manifestSha256, mediaRootSha256, List.of(selected), caller,
+                transportStopped)
                 .thenApply(batch -> {
                     var result = batch.windows().get(0).part();
                     return new ExternalMediaWindow(manifestSha256, mediaRootSha256, memberId, result.offset(),
@@ -1118,16 +1119,19 @@ public final class TrainingDatasetReadService {
     /** Reads explicitly admitted intervals of immutable members without merging their ownership. */
     public CompletionStage<ExternalMediaWindows> readExternalMediaWindows(Key key, String manifestSha256,
             String mediaRootSha256, List<DatasetExternalMediaWindowBatch.SelectedRequest> requests,
-            QuerySession caller) {
+            QuerySession caller, BooleanSupplier transportStopped) {
+        requireMediaTransport(transportStopped);
         requireSnapshotIdentity(key, manifestSha256, caller);
         org.pangrova.common.crypto.Sha256Digests.requireSha256(mediaRootSha256, "external media root");
         var selected = DatasetExternalMediaWindowBatch.validatedSelection(requests);
         return runAdmittedDatasetOperation(caller, "DATASET EXTERNAL MEDIA WINDOW",
                 (id, label, session, operation) -> submitRead.submit(id, label, session, operation::dispatch),
                 (session, state) -> {
+                    requireMediaTransport(transportStopped);
                     var owner = session.queryAuthority().orElseThrow();
                     var parts = statements.readExternalMediaWindows(key, session, manifestSha256, mediaRootSha256,
                             selected, () -> {
+                                requireMediaTransport(transportStopped);
                                 if (owner.isClosed() || !state.hasJournalOwnership()
                                         || !state.journalGrant().expiresAt().isAfter(clock.instant())) {
                                     throw new IllegalStateException("External media Dataset execution has retired");
@@ -1136,6 +1140,12 @@ public final class TrainingDatasetReadService {
                     DatasetReadLineage.bindExternalMedia(state, key, manifestSha256, mediaRootSha256, parts);
                     return new ExternalMediaWindows(manifestSha256, mediaRootSha256, parts);
                 });
+    }
+
+    static void requireMediaTransport(BooleanSupplier transportStopped) {
+        if (transportStopped.getAsBoolean()) {
+            throw new java.util.concurrent.CancellationException("Dataset media HTTP transport disconnected");
+        }
     }
 
     /** Exact source and binary window; serialization belongs to the consuming transport. */

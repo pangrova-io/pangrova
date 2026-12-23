@@ -658,8 +658,9 @@ public final class TrainingDatasetsResource {
         var selected = parseExternalMediaWindow(request);
         var caller = session(context);
         mediaResponses.submit(caller.tenantId(), selected.window().length(), 1, response,
-                () -> reads.readExternalMedia(key(caller, catalog, schema, name, version), selected.manifestSha256(),
-                        selected.mediaRootSha256(), selected.memberId(), selected.window(), caller),
+                stopped -> reads.readExternalMedia(key(caller, catalog, schema, name, version),
+                        selected.manifestSha256(), selected.mediaRootSha256(), selected.memberId(),
+                        selected.window(), caller, stopped),
                 result -> noStore(Response.ok(result)).build());
     }
 
@@ -675,8 +676,8 @@ public final class TrainingDatasetsResource {
         var caller = session(context);
         int bytes = selected.windows().stream().mapToInt(window -> window.request().window().length()).sum();
         mediaResponses.submit(caller.tenantId(), bytes, selected.windows().size(), response,
-                () -> reads.readExternalMediaWindows(key(caller, catalog, schema, name, version),
-                        selected.manifestSha256(), selected.mediaRootSha256(), selected.windows(), caller),
+                stopped -> reads.readExternalMediaWindows(key(caller, catalog, schema, name, version),
+                        selected.manifestSha256(), selected.mediaRootSha256(), selected.windows(), caller, stopped),
                 TrainingDatasetsResource::encodeExternalMediaWindows);
     }
 

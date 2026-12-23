@@ -10,7 +10,7 @@ import java.util.HashMap;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
-import java.util.function.Supplier;
+import java.util.function.BooleanSupplier;
 
 /** Charges pending and undelivered Dataset media replies across the original Coordinator HTTP routes. */
 final class DatasetMediaResponseBudget {
@@ -37,12 +37,13 @@ final class DatasetMediaResponseBudget {
     }
 
     <T> void submit(String tenant, int bytes, int parts, AsyncResponse response,
-            Supplier<CompletionStage<T>> startRead, Function<T, Response> encode) {
+            Function<BooleanSupplier, CompletionStage<T>> startRead, Function<T, Response> encode) {
         var reservation = reserve(tenant, bytes, parts);
         try {
             response.register((CompletionCallback) failure -> reservation.transportDone(),
                     (ConnectionCallback) disconnected -> reservation.transportDone());
-            startRead.get().whenComplete((result, failure) -> settle(response, reservation, result, failure, encode));
+            startRead.apply(reservation::transportStopped).whenComplete(
+                    (result, failure) -> settle(response, reservation, result, failure, encode));
         } catch (RuntimeException | Error failure) {
             reservation.readDone();
             reservation.transportDone();

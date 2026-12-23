@@ -140,7 +140,7 @@ class DatasetMediaResponseBudgetTest {
         @Path("/{tenant}/{mode}")
         public void get(@PathParam("tenant") String tenant, @PathParam("mode") String mode,
                 @Suspended AsyncResponse response) {
-            budget.submit(tenant, 1024, 1, response, () -> CompletableFuture.completedFuture(new byte[1024]),
+            budget.submit(tenant, 1024, 1, response, stopped -> CompletableFuture.completedFuture(new byte[1024]),
                     bytes -> Response.ok((StreamingOutput) stream -> {
                         if ("hold".equals(mode)) {
                             bodyStarted.countDown();

@@ -33,7 +33,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -84,6 +90,7 @@ class DatasetExternalMediaProofsTest {
         var challenge = new StageObjectRetention.Challenge(object, declared.objectSha256(), HORIZON.toEpochMilli());
         var content = new byte[] {1, 2, 3};
         var observed = new AtomicInteger();
+        var pause = new AtomicReference<Runnable>(() -> {});
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         var windowBody = new java.util.concurrent.atomic.AtomicReference<>(JsonMapperFactory.create().writeValueAsBytes(
                 new StageObjectRetention.JoinedWindow(challenge, window, content, Sha256Digests.sha256Hex(content))));
@@ -94,6 +101,7 @@ class DatasetExternalMediaProofsTest {
                     return;
                 }
                 observed.incrementAndGet();
+                pause.get().run();
                 byte[] body = windowBody.get();
                 exchange.sendResponseHeaders(200, body.length);
                 exchange.getResponseBody().write(body);
@@ -171,6 +179,7 @@ class DatasetExternalMediaProofsTest {
             assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
                     List.of(tail, head), () -> {}, independentRoot)).hasSize(2);
             assertThat(observed.get()).isEqualTo(4);
+            disconnectStopsAfterTheOriginalPendingWindow(access, declared, admitted, window, observed, pause);
 
             var secondClip = new DatasetExternalMediaManifest.DeclaredMember("next", declared.stageId(),
                     declared.stageRevision(), declared.profileName(), declared.profileIncarnation(),
@@ -229,6 +238,50 @@ class DatasetExternalMediaProofsTest {
         public Optional<FileSpace> find(FileSpaceType type, String catalog, String schema, String name) {
             return Optional.empty();
         }
+    }
+
+    private static void disconnectStopsAfterTheOriginalPendingWindow(DatasetExternalMediaProofs access,
+            DatasetExternalMediaManifest.DeclaredMember declared, DatasetExternalMediaManifest.Member admitted,
+            StageObjectRetention.Window window, AtomicInteger observed, AtomicReference<Runnable> pause)
+            throws Exception {
+        var first = new DatasetExternalMediaWindowBatch.Request("first", window);
+        var later = new DatasetExternalMediaWindowBatch.Request("later", new StageObjectRetention.Window(20, 1));
+        var identity = new DatasetMediaRangeCache.Identity(TENANT, CALLER.principal(), "a".repeat(64), "d".repeat(64));
+        var stopped = new AtomicBoolean(true);
+        Runnable checkpoint = () -> TrainingDatasetReadService.requireMediaTransport(stopped::get);
+        int before = observed.get();
+        assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
+                List.of(first, later), checkpoint, identity)).isInstanceOf(java.util.concurrent.CancellationException.class);
+        assertThat(observed.get()).isEqualTo(before);
+        var opened = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        pause.set(() -> {
+            opened.countDown();
+            try {
+                if (!finish.await(5, TimeUnit.SECONDS)) throw new AssertionError("Worker window did not drain");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(interrupted);
+            }
+        });
+        stopped.set(false);
+        var batch = CompletableFuture.supplyAsync(() -> access.readBatch(CALLER, TENANT, declared, admitted,
+                HORIZON, List.of(first, later), checkpoint, identity));
+        try {
+            assertThat(opened.await(5, TimeUnit.SECONDS)).isTrue();
+            stopped.set(true);
+            assertThat(batch).isNotDone();
+        } finally {
+            finish.countDown();
+            pause.set(() -> {});
+        }
+        assertThatThrownBy(() -> batch.orTimeout(5, TimeUnit.SECONDS).join()).isInstanceOf(CompletionException.class)
+                .hasCauseInstanceOf(java.util.concurrent.CancellationException.class);
+        assertThat(observed.get()).isEqualTo(before + 1);
+        stopped.set(false);
+        assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
+                List.of(first), checkpoint, identity)).hasSize(1);
+        assertThat(observed.get()).isEqualTo(before + 2);
     }
 
     private static final class MediaStagePrivileges implements FileSpaceAccessControl, StorageProfileAccessControl {
