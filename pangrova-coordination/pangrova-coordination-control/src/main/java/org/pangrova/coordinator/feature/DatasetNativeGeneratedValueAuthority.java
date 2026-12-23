@@ -229,7 +229,7 @@ final class DatasetNativeGeneratedValueAuthority {
         int dimension = VectorLogicalType.requireDimension(selected.getOutputType());
         if (!binding.getArtifactId().equals(receipt.artifactId())
                 || !binding.getGeneration().equals(receipt.generation())
-                || !binding.getReadEpoch().equals(receipt.manifestSha256())
+                || !Sha256Digests.equalSha256(binding.getReadEpoch(), receipt.manifestSha256())
                 || !binding.getSourceId().equals(receipt.sourceId())
                 || !binding.getSourceSnapshot().equals(receipt.sourceSnapshot())
                 || !selected.getTargetColumn().equals(receipt.targetColumn())
@@ -277,9 +277,12 @@ final class DatasetNativeGeneratedValueAuthority {
                 model.logicalName().equals(selected.getLogicalModelName())).toList();
         if (matching.size() != 1) throw invalid("Native generated receipt requires its single original model");
         var model = matching.get(0);
+        String deployment = model.deploymentVersion();
+        String digestPrefix = "sha256:";
+        String deploymentDigest = deployment.startsWith(digestPrefix)
+                ? deployment.substring(digestPrefix.length()) : deployment;
         if (!Sha256Digests.equalSha256(model.signature(), receipt.modelSignatureSha256())
-                || !(model.deploymentVersion().equals(modelSha256)
-                        || model.deploymentVersion().equals("sha256:" + modelSha256))) {
+                || !Sha256Digests.equalSha256(deploymentDigest, modelSha256)) {
             throw invalid("Native generated receipt differs from original model artifact or signature");
         }
         var stages = graph.stages().stream()
