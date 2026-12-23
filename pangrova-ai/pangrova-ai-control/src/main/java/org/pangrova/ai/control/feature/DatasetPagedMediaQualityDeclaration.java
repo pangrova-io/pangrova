@@ -29,14 +29,25 @@ public final class DatasetPagedMediaQualityDeclaration {
     public record Header(String format, String revision, List<String> allowedUses, Map<String, Integer> minimumCounts,
             int memberCount, String rootSha256,
             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-            ValidatorPlan validatorPlan) {
+            ValidatorPlan validatorPlan,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            DatasetSimilarityReviewEvidence similarityEvidence) {
         public Header(String format, String revision, List<String> allowedUses, Map<String, Integer> minimumCounts,
                 int memberCount, String rootSha256) {
-            this(format, revision, allowedUses, minimumCounts, memberCount, rootSha256, null);
+            this(format, revision, allowedUses, minimumCounts, memberCount, rootSha256, null, null);
+        }
+
+        public Header(String format, String revision, List<String> allowedUses, Map<String, Integer> minimumCounts,
+                int memberCount, String rootSha256, ValidatorPlan validatorPlan) {
+            this(format, revision, allowedUses, minimumCounts, memberCount, rootSha256, validatorPlan, null);
         }
 
         public Header {
             requireIdentifier(revision);
+            if (similarityEvidence != null) {
+                similarityEvidence.requireCanonicalDigests();
+                similarityEvidence.requireSourceBinding();
+            }
             allowedUses = List.copyOf(allowedUses).stream().sorted().toList();
             minimumCounts = Map.copyOf(minimumCounts);
             if (!FORMAT.equals(format) || memberCount < 1 || memberCount > DatasetMediaPageDeclaration.MAX_MEMBERS
@@ -273,6 +284,7 @@ public final class DatasetPagedMediaQualityDeclaration {
                 Sha256Digests.updateUtf8Frame(digest, Long.toString(value));
             }
         }
+        if (header.similarityEvidence() != null) header.similarityEvidence().framePagedPolicy(digest);
         return HexFormat.of().formatHex(digest.digest());
     }
 
@@ -288,6 +300,12 @@ public final class DatasetPagedMediaQualityDeclaration {
             normalized.putNull("validatorPlan");
         } else if (!normalized.path("validatorPlan").isObject()) {
             throw new IllegalArgumentException("Invalid original paged validator plan");
+        }
+        if (!normalized.has("similarityEvidence")) {
+            normalized.putNull("similarityEvidence");
+        } else {
+            var review = DatasetSimilarityReviewEvidence.read(normalized.get("similarityEvidence"));
+            review.requireSourceBinding();
         }
         var header = CanonicalJsonMapper.readExactValueUnchecked(normalized.toString(), Header.class);
         if (header.memberCount() != media.memberCount()) {

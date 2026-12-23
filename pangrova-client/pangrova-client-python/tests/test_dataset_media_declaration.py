@@ -1,3 +1,4 @@
+import hashlib
 import copy
 import unittest
 from unittest.mock import Mock
@@ -206,6 +207,34 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
                                          page, siblings, quality_header=quality.header, quality_page=foreign,
                                          quality_siblings=wrong_siblings)
             self.assertEqual(client._request_json.call_count, 3)
+
+    def test_paged_similarity_actual_byte_roster_golden_no_eager_collection(self):
+        from pangrova.dataset_media_declaration import build_paged_similarity_source_binding, build_quality_declaration
+        review = {"modelSha256": "a" * 64, "reportSha256": "b" * 64, "indexGeneration": "generation-1",
+                  "metric": "COSINE_DISTANCE_PPM", "threshold": 100000, "modalities": ["IMAGE", "TEXT"]}
+        def selected_pages():
+            for page in range(17):
+                yield {f"sample-{i:06d}": hashlib.sha256(bytes([i])).hexdigest()
+                       for i in range(page * 8, min(129, (page + 1) * 8))}
+        fingerprint = build_paged_similarity_source_binding(review, selected_pages())
+        self.assertEqual(fingerprint, "54590439b56e4962d45f5cf82f3f0e023ac81375938417dd5a5cb8bab05ff42d")
+        self.assertNotEqual(build_paged_similarity_source_binding({**review, "indexGeneration": "generation-2"},
+                                                               selected_pages()), fingerprint)
+        self.assertNotEqual(build_paged_similarity_source_binding({**review, "modelSha256": "c" * 64},
+                                                               selected_pages()), fingerprint)
+        with self.assertRaises(ValueError):
+            build_paged_similarity_source_binding(review, [{"b": "a" * 64}, {"a": "b" * 64}])
+        with self.assertRaises(ValueError):
+            build_paged_similarity_source_binding(review, [])
+        page = {"assignments": [{"memberId": "member", "groupId": "group", "split": "TRAIN"}]}
+        with build_quality_declaration([page], revision="quality", allowed_uses=["TRAINING"],
+                                       minimum_counts={"TRAIN": 1},
+                                       similarity_evidence={**review, "sourceBindingSha256": fingerprint}) as built:
+            self.assertEqual(built.header["similarityEvidence"]["sourceBindingSha256"], fingerprint)
+        with self.assertRaises(ValueError):
+            with build_quality_declaration([page], revision="quality", allowed_uses=["TRAINING"],
+                                           minimum_counts={"TRAIN": 1}, similarity_evidence=review):
+                pass
 
     def test_producer_validator_page_plan_binds_exact_observations(self):
         from pangrova.dataset_media_declaration import canonical_quality_declaration, build_quality_declaration

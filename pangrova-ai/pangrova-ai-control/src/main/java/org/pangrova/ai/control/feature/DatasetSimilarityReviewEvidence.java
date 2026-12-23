@@ -85,6 +85,60 @@ public record DatasetSimilarityReviewEvidence(String modelSha256, String reportS
         return HexFormat.of().formatHex(digest.digest());
     }
 
+    /** Canonical independent bounded page of actual selected slice digests, not a physical proof digest. */
+    public static String pagedSourcePage(int ordinal, Map<String, String> selected) {
+        if (ordinal < 0 || ordinal >= DatasetMediaPageDeclaration.MAX_MEMBERS
+                / DatasetExternalMediaManifest.MAX_PAGE_MEMBERS || selected.isEmpty()
+                || selected.size() > DatasetExternalMediaManifest.MAX_PAGE_MEMBERS
+                || selected.values().stream().anyMatch(value -> !Sha256Digests.isSha256Hex(value))) {
+            throw invalid();
+        }
+        var digest = Sha256Digests.sha256();
+        frame(digest, "dataset-paged-similarity-slice-page-v1", Integer.toString(ordinal),
+                Integer.toString(selected.size()));
+        selected.entrySet().stream().sorted(Map.Entry.comparingByKey(
+                org.pangrova.common.text.Utf8Order::compareUnsigned)).forEach(entry ->
+                        frame(digest, entry.getKey(), entry.getValue()));
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    /** Each original page advances precisely once; the producer can precompute the same content commitment. */
+    public static String pagedSourceChain(String previous, String page) {
+        if (previous == null) previous = framedHash("dataset-paged-similarity-slice-seed-v1");
+        if (!Sha256Digests.isSha256Hex(previous) || !Sha256Digests.isSha256Hex(page)) throw invalid();
+        return framedHash("dataset-paged-similarity-slice-chain-v1", previous, page);
+    }
+
+    /** Source-bound application-attested review, never formal ANN execution evidence. */
+    public String pagedSourceFingerprint(int members, String chain) {
+        requireCanonicalDigests();
+        if (members < 1 || members > DatasetMediaPageDeclaration.MAX_MEMBERS
+                || !Sha256Digests.isSha256Hex(chain)) throw invalid();
+        var digest = Sha256Digests.sha256();
+        frame(digest, "dataset-paged-similarity-source-binding-v1", modelSha256, reportSha256, indexGeneration,
+                metric, Integer.toString(threshold), Integer.toString(modalities.size()));
+        modalities.forEach(modality -> frame(digest, modality));
+        frame(digest, Integer.toString(members), chain);
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    void framePagedPolicy(java.security.MessageDigest digest) {
+        frame(digest, "application-attested-paged-similarity-v1", modelSha256, reportSha256, indexGeneration,
+                metric, Integer.toString(threshold), Integer.toString(modalities.size()));
+        modalities.forEach(modality -> frame(digest, modality));
+        frame(digest, sourceBindingSha256);
+    }
+
+    private static String framedHash(String... values) {
+        var digest = Sha256Digests.sha256();
+        frame(digest, values);
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static void frame(java.security.MessageDigest digest, String... values) {
+        for (String value : values) Sha256Digests.updateUtf8Frame(digest, value);
+    }
+
     /** Parses one optional immutable producer-supplied review identity without rewriting historical digests. */
     public static DatasetSimilarityReviewEvidence read(JsonNode value) {
         if (value == null) {

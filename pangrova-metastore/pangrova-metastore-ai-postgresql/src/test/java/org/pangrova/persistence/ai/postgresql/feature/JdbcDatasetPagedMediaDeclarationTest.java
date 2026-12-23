@@ -6,6 +6,7 @@ import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
+import org.pangrova.ai.control.feature.DatasetSimilarityReviewEvidence;
 import org.pangrova.governance.api.quality.FrozenMediaValidatorReport;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetMediaPagedProof;
@@ -708,6 +709,11 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
 
     private static CommittedQuality qualityPages(CommittedPages media, boolean splitGroup, boolean overlap,
             String cohortMode, String validatorMode) {
+        return qualityPages(media, splitGroup, overlap, cohortMode, validatorMode, "NONE");
+    }
+
+    private static CommittedQuality qualityPages(CommittedPages media, boolean splitGroup, boolean overlap,
+            String cohortMode, String validatorMode, String similarityMode) {
         var assignments = media.pages().stream().map(page -> page.declaration().members().stream()
                 .map(member -> {
                     boolean first = member.memberId().equals("sample-000000");
@@ -756,7 +762,31 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         }
         return new CommittedQuality(new DatasetPagedMediaQualityDeclaration.Header(
                 DatasetPagedMediaQualityDeclaration.FORMAT, "quality-v2", List.of("TRAINING"), Map.of("TRAIN", 1),
-                media.header().memberCount(), nodes.get(depth).get(0), validatorPlan(validatorMode)), pages);
+                media.header().memberCount(), nodes.get(depth).get(0), validatorPlan(validatorMode),
+                similarityReview(media, similarityMode)), pages);
+    }
+
+    private static DatasetSimilarityReviewEvidence similarityReview(CommittedPages media, String mode) {
+        if (mode.equals("NONE")) return null;
+        var review = new DatasetSimilarityReviewEvidence("a".repeat(64), "b".repeat(64), "generation-1",
+                "COSINE_DISTANCE_PPM", 100_000, List.of("IMAGE", "TEXT"));
+        String chain = null;
+        for (var page : media.pages()) {
+            var slices = new java.util.HashMap<String, String>();
+            for (var member : page.declaration().members()) {
+                byte[] bytes = fixtureBytes(false, Math.toIntExact(member.object().sizeBytes()));
+                var slice = java.util.Arrays.copyOfRange(bytes, Math.toIntExact(member.offset()),
+                        Math.toIntExact(member.offset() + member.length()));
+                slices.put(member.memberId(), Sha256Digests.sha256Hex(slice));
+            }
+            chain = DatasetSimilarityReviewEvidence.pagedSourceChain(chain,
+                    DatasetSimilarityReviewEvidence.pagedSourcePage(page.ordinal(), slices));
+        }
+        String binding = review.pagedSourceFingerprint(media.header().memberCount(), chain);
+        return new DatasetSimilarityReviewEvidence(mode.equals("WRONG_MODEL") ? "c".repeat(64) : review.modelSha256(),
+                review.reportSha256(), mode.equals("WRONG_GENERATION") ? "generation-2" : review.indexGeneration(),
+                review.metric(), review.threshold(), review.modalities(),
+                mode.equals("WRONG_SOURCE") ? "0".repeat(64) : binding);
     }
 
     private static DatasetPagedMediaQualityDeclaration.ValidatorPlan validatorPlan(String mode) {
@@ -888,6 +918,92 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         store.markPagedSnapshotPublished(large.key(), large.publication(), large.intent(), largeChecked, large.now());
         verifyPagedQualityLeak(db, store, "qualitycopy", true, false, "DUPLICATE_SLICE_CONTENT");
         verifyPagedQualityLeak(db, store, "qualitygroup", false, true, "CROSS_SPLIT_GROUP");
+    }
+
+    @Test
+    void completeOriginalPagedSimilarityReviewBindsActualSourceModelAndGeneration() throws Exception {
+        verifyCompletePagedSimilarityReview(SharedPostgresContainer.migratedDataSource("media_quality_similarity"));
+    }
+
+    static void verifyCompletePagedSimilarityReview(DataSource db) throws Exception {
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        for (String mode : List.of("PASS", "WRONG_SOURCE", "WRONG_MODEL", "WRONG_GENERATION")) {
+            String name = "similarity" + mode.toLowerCase(Locale.ROOT).replace("_", "");
+            int members = mode.equals("PASS") ? 129 : 9;
+            int pages = (members + 7) / 8;
+            var input = prepareQualityProof(store, name, members, false, false, false, "NONE", "NONE", mode);
+            for (int ordinal = 0; ordinal < pages; ordinal++) {
+                var observed = proveQualityMediaPage(store, input, ordinal);
+                var slices = qualityFixtureSlices(observed.page().retained());
+                store.recordPagedQualityProof(input.key(), input.intent(), observed.authority(), ordinal,
+                        slices, input.now());
+                // Exact receipt repeat cannot advance the independent source chain twice.
+                store.recordPagedQualityProof(input.key(), input.intent(), observed.authority(), ordinal,
+                        slices, input.now());
+            }
+            var current = store.beginPagedMediaAuthority(input.key(), input.intent(), "d".repeat(64), input.now());
+            int scanPages = (members + 127) / 128;
+            for (int scan = 0; scan < scanPages; scan++) {
+                assertThat(store.advancePagedQualityScan(input.key(), input.intent(), current, input.now()))
+                        .isEqualTo(scan + 1 == scanPages);
+            }
+            if (!mode.equals("PASS")) {
+                assertThatThrownBy(() -> store.markPagedSnapshotPublished(input.key(), input.publication(),
+                        input.intent(), current, input.now()))
+                        .hasStackTraceContaining("External similarity evidence differs from complete verified");
+                continue;
+            }
+            store.markPagedSnapshotPublished(input.key(), input.publication(), input.intent(), current, input.now());
+            var receipt = store.externalMediaQuality(input.key()).orElseThrow();
+            assertThat(receipt.similarityEvidence()).isNotNull();
+            assertThat(receipt.similarityEvidence().sourceBindingSha256())
+                    .isEqualTo("54590439b56e4962d45f5cf82f3f0e023ac81375938417dd5a5cb8bab05ff42d");
+            var document = CanonicalJsonMapper.readValueUnchecked(input.logical().definitionJson(),
+                    com.fasterxml.jackson.databind.JsonNode.class);
+            var media = DatasetMediaPageDeclaration.readHeader(document.get("external_media"));
+            var policy = DatasetPagedMediaQualityDeclaration.readHeader(document.get("external_media_quality"), media);
+            assertThat(receipt.similarityEvidence()).isEqualTo(policy.similarityEvidence());
+            assertThat(receipt.policySha256()).isEqualTo(DatasetPagedMediaQualityDeclaration.policySha256(policy));
+            receipt.requirePolicy(document.get("external_media_quality"));
+            try (var c = db.getConnection(); var q = c.createStatement(); var rows = q.executeQuery("""
+                    SELECT media_similarity_pages,media_similarity_roster_sha256
+                    FROM training_dataset_lifecycle WHERE dataset_name='similaritypass'
+                    """)) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isEqualTo(pages);
+                assertThat(receipt.similarityEvidence().pagedSourceFingerprint(members, rows.getString(2)))
+                        .isEqualTo(receipt.similarityEvidence().sourceBindingSha256());
+                assertThatThrownBy(() -> q.executeUpdate("""
+                        UPDATE training_dataset_lifecycle SET media_similarity_roster_sha256=repeat('a',64)
+                        WHERE dataset_name='similaritypass'
+                        """)).hasMessageContaining("advances only from its exact verified page");
+            }
+        }
+    }
+
+    @Test
+    void priorValidatorQualityReceiptRemainsExactAcrossSimilarityUpgrade() throws Exception {
+        verifyPriorValidatorSimilarityUpgrade(SharedPostgresContainer.isolatedDataSource("media_similarity_upgrade"));
+    }
+
+    static void verifyPriorValidatorSimilarityUpgrade(DataSource db) throws Exception {
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("423").load().migrate();
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        var input = prepareQualityProof(store, "priorvalidator", 9, false, false, false, "NONE", "PASS");
+        for (int ordinal = 0; ordinal < 2; ordinal++) {
+            var observed = proveQualityMediaPage(store, input, ordinal);
+            store.recordPagedQualityProof(input.key(), input.intent(), observed.authority(), ordinal,
+                    qualityFixtureSlices(observed.page().retained()), input.now());
+        }
+        var current = store.beginPagedMediaAuthority(input.key(), input.intent(), "d".repeat(64), input.now());
+        assertThat(store.advancePagedQualityScan(input.key(), input.intent(), current, input.now())).isTrue();
+        store.markPagedSnapshotPublished(input.key(), input.publication(), input.intent(), current, input.now());
+        var receipt = store.externalMediaQuality(input.key()).orElseThrow();
+        var page = store.externalMediaPage(input.key(), 1).orElseThrow();
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("424").load().migrate();
+        assertThat(store.externalMediaQuality(input.key())).contains(receipt);
+        assertThat(store.externalMediaPage(input.key(), 1)).contains(page);
+        assertThat(receipt.similarityEvidence()).isNull();
     }
 
     @Test
@@ -1149,9 +1265,16 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
 
     private static QualityInput prepareQualityProof(JdbcTrainingDatasetLifecycleStore store, String name, int count,
             boolean copiedSlice, boolean splitGroup, boolean overlap, String cohortMode, String validatorMode) {
+        return prepareQualityProof(store, name, count, copiedSlice, splitGroup, overlap, cohortMode, validatorMode,
+                "NONE");
+    }
+
+    private static QualityInput prepareQualityProof(JdbcTrainingDatasetLifecycleStore store, String name, int count,
+            boolean copiedSlice, boolean splitGroup, boolean overlap, String cohortMode, String validatorMode,
+            String similarityMode) {
         var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", name), 1);
         var media = pages(count, false, true, copiedSlice, overlap);
-        var quality = qualityPages(media, splitGroup, overlap, cohortMode, validatorMode);
+        var quality = qualityPages(media, splitGroup, overlap, cohortMode, validatorMode, similarityMode);
         var logical = enroll(store, key, media.header(), quality.header());
         var now = logical.createdAt();
         for (var page : media.pages()) {

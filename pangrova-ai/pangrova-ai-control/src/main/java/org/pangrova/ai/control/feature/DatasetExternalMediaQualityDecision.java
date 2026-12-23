@@ -46,8 +46,12 @@ public record DatasetExternalMediaQualityDecision(String algorithm, String defin
         boolean outOfRange = splitCounts.values().stream()
                 .anyMatch(count -> count < 1 || count > (EXACT_MEDIA_V2.equals(algorithm)
                         ? DatasetMediaPageDeclaration.MAX_MEMBERS : DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS));
-        if (EXACT_MEDIA_V2.equals(algorithm) && (sliceDigestsSha256 == null || similarityEvidence != null)) {
+        if (EXACT_MEDIA_V2.equals(algorithm) && sliceDigestsSha256 == null) {
             throw new IllegalArgumentException("Incomplete original paged quality receipt");
+        }
+        if (EXACT_MEDIA_V2.equals(algorithm) && similarityEvidence != null) {
+            similarityEvidence.requireCanonicalDigests();
+            similarityEvidence.requireSourceBinding();
         }
         if (allowedUses.isEmpty() || !USES.containsAll(allowedUses) || splitCounts.isEmpty()
                 || !SPLITS.containsAll(splitCounts.keySet()) || outOfRange) {
@@ -102,7 +106,9 @@ public record DatasetExternalMediaQualityDecision(String algorithm, String defin
         var allowed = new java.util.TreeSet<String>();
         document.path("allowedUses").forEach(element -> allowed.add(element.textValue()));
         if (EXACT_MEDIA_V2.equals(algorithm)) {
-            if (!allowed.equals(Set.copyOf(allowedUses))
+            if (!java.util.Objects.equals(similarityEvidence,
+                    DatasetSimilarityReviewEvidence.read(document.get("similarityEvidence")))
+                    || !allowed.equals(Set.copyOf(allowedUses))
                     || splitCounts.values().stream().mapToInt(Integer::intValue).sum()
                             != document.path("memberCount").intValue()) {
                 throw new IllegalStateException("Original paged quality receipt differs from its policy");

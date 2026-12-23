@@ -463,8 +463,7 @@ def get_external_media_quality(
         if (type(decision) is not dict or set(decision) - {"similarityEvidence", "sliceDigestsSha256"} != fields
                 or decision["algorithm"] != ("dataset-media-exact-v2" if manifest.proof_format == _PAGED_PROOF_FORMAT
                     else "dataset-media-exact-v1")
-                or (manifest.proof_format == _PAGED_PROOF_FORMAT and ("sliceDigestsSha256" not in decision
-                    or "similarityEvidence" in decision))
+                or (manifest.proof_format == _PAGED_PROOF_FORMAT and "sliceDigestsSha256" not in decision)
                 or not _digest(decision["definitionSha256"]) or not _digest(decision["policySha256"])
                 or ("sliceDigestsSha256" in decision and not _digest(decision["sliceDigestsSha256"]))
                 or decision["proofRootSha256"] != manifest.media_root_sha256):
@@ -479,6 +478,8 @@ def get_external_media_quality(
                 or sum(counts.values()) != (manifest.member_count if manifest.proof_format else len(manifest.members))):
             raise ValueError
         review = _similarity_review(decision["similarityEvidence"]) if "similarityEvidence" in decision else None
+        if manifest.proof_format == _PAGED_PROOF_FORMAT and review is not None and review.source_binding_sha256 is None:
+            raise ValueError("Original paged similarity review requires verified retained content binding")
         if review is not None and review.source_binding_sha256 is not None and "sliceDigestsSha256" not in decision:
             raise ValueError("Source-bound similarity evidence requires its verified slice roster")
         return ExternalMediaQualityDecision(decision["algorithm"], decision["definitionSha256"],

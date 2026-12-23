@@ -81,6 +81,19 @@ class DatasetPagedMediaReadTest(unittest.TestCase):
         self.client._request_json.side_effect = [(202, pending), (202, {**pending, "authorizationCheckedPages": 2}),
                 (200, {"manifestSha256": self.dataset.manifest_sha256, "decision": receipt})]
         self.assertEqual(get_external_media_quality(self.client, selected).split_counts, (("TRAIN", 257),))
+        reviewed = {"modelSha256": "a" * 64, "reportSha256": "b" * 64, "indexGeneration": "generation-1",
+                    "metric": "COSINE_DISTANCE_PPM", "threshold": 100000, "modalities": ["IMAGE", "TEXT"],
+                    "sourceBindingSha256": "c" * 64}
+        self.client._request_json.side_effect = [(200, {"manifestSha256": self.dataset.manifest_sha256,
+                                                       "decision": {**receipt, "similarityEvidence": reviewed}})]
+        self.assertEqual(get_external_media_quality(self.client, selected).similarity_evidence.index_generation,
+                         "generation-1")
+        self.client._request_json.side_effect = [(200, {"manifestSha256": self.dataset.manifest_sha256,
+                "decision": {**receipt, "similarityEvidence": {k: v for k, v in reviewed.items()
+                                                              if k != "sourceBindingSha256"}}})]
+        with self.assertRaises(ProtocolError):
+            get_external_media_quality(self.client, selected)
+
         self.client._request_json.side_effect = [(202, pending), (202, pending)]
         with self.assertRaisesRegex(ProtocolError, "did not advance"):
             get_external_media_quality(self.client, selected)

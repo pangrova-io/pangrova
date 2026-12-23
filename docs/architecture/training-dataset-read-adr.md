@@ -1290,7 +1290,14 @@ An assignment can additionally commit up to 16 overlapping typed DOCUMENT,
 EPISODE, DRIVE or REVIEWED_NEAR_DUPLICATE cohort memberships. Every cohort
 requires at least two independently proved members with the same split, kind
 and immutable review digest. A typed reviewed near-duplicate group is not an
-ANN calculation; its producer-supplied digest is a review identity only.
+ANN calculation; its producer-supplied digest is a review identity only. An
+optional application-attested similarity review may now bind the exact original
+selected-byte digest roster, using a streaming source commitment separate from
+the physical proof hash. The original owner recomputes this commitment from
+every independently verified retained slice; altered source, report/model,
+index generation, metric or threshold cannot pass against the same binding.
+The receipt binds the reviewed metadata, not server-side ANN execution or a
+proof that the retained model/index generation is itself authoritative.
 
 An optional frozen producer-attested validator plan commits the authenticated
 original producer, validator artifact and explicit member/aggregate/coverage

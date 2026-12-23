@@ -260,10 +260,51 @@ def quality_empty_sha256(level: int) -> str:
     return digest
 
 
+def _hash_frames(*values: str) -> str:
+    digest = hashlib.sha256()
+    for value in values:
+        data = value.encode("utf-8")
+        digest.update(struct.pack(">I", len(data)))
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def build_paged_similarity_source_binding(review: dict, selected_pages: Iterable[dict[str, str]]) -> str:
+    """Source content commitment for an application-attested report, not executed ANN evidence.
+
+    Pass one ordered original declaration page of actual selected-byte digests at a time.
+    The original server independently computes the same commitment from verified retained bytes.
+    """
+    from .dataset_external_media import _similarity_review
+    metadata = _similarity_review(review)
+    chain = _hash_frames("dataset-paged-similarity-slice-seed-v1")
+    count, prior_width, prior_member = 0, _PAGE_MEMBERS, None
+    for ordinal, selected in enumerate(selected_pages):
+        if (type(selected) is not dict or not 1 <= len(selected) <= _PAGE_MEMBERS or prior_width != _PAGE_MEMBERS
+                or count + len(selected) > MAX_MEMBERS
+                or any(not _bounded_text(member, 128) or not _digest(digest) for member, digest in selected.items())):
+            raise ValueError("Invalid bounded original similarity source page")
+        frames = ["dataset-paged-similarity-slice-page-v1", str(ordinal), str(len(selected))]
+        for member, digest in sorted(selected.items(), key=lambda item: item[0].encode("utf-8")):
+            encoded = member.encode("utf-8")
+            if prior_member is not None and encoded <= prior_member:
+                raise ValueError("Original similarity source pages must be globally ordered and unique")
+            prior_member = encoded
+            frames.extend((member, digest))
+        chain = _hash_frames("dataset-paged-similarity-slice-chain-v1", chain, _hash_frames(*frames))
+        count += len(selected)
+        prior_width = len(selected)
+    if not count:
+        raise ValueError("Original similarity source roster is empty")
+    return _hash_frames("dataset-paged-similarity-source-binding-v1", metadata.model_sha256,
+                        metadata.report_sha256, metadata.index_generation, metadata.metric, str(metadata.threshold),
+                        str(len(metadata.modalities)), *metadata.modalities, str(count), chain)
+
+
 def _validate_quality_header(header: dict) -> None:
     if (type(header) is not dict or not {"format", "revision", "allowedUses", "minimumCounts",
             "memberCount", "rootSha256"} <= set(header) <= {"format", "revision", "allowedUses", "minimumCounts",
-            "memberCount", "rootSha256", "validatorPlan"}
+            "memberCount", "rootSha256", "validatorPlan", "similarityEvidence"}
             or header["format"] != QUALITY_FORMAT or not _bounded_text(header["revision"], 128)
             or type(header["memberCount"]) is not int or not 1 <= header["memberCount"] <= MAX_MEMBERS
             or not _digest(header["rootSha256"]) or type(header["allowedUses"]) is not list
@@ -278,6 +319,10 @@ def _validate_quality_header(header: dict) -> None:
         raise ValueError("Invalid immutable paged quality policy")
     if "validatorPlan" in header:
         _validate_validator_plan(header["validatorPlan"])
+    if "similarityEvidence" in header:
+        from .dataset_external_media import _similarity_review
+        if _similarity_review(header["similarityEvidence"]).source_binding_sha256 is None:
+            raise ValueError("Original similarity review requires exact retained source content")
 
 
 def _quality_request(header, ordinal, declaration, siblings, media_header, media_declaration):
@@ -447,7 +492,7 @@ def build_media_declaration(pages: Iterable[dict], *, scratch_directory: Path | 
 @contextmanager
 def build_quality_declaration(pages: Iterable[dict], *, revision: str, allowed_uses: list[str],
                               minimum_counts: dict[str, int], scratch_directory: Path | None = None,
-                              validator_plan: dict | None = None
+                              validator_plan: dict | None = None, similarity_evidence: dict | None = None
                               ) -> Iterator[BuiltMediaDeclaration]:
     """Prepare the immutable original quality assignment commitment, not a passing quality decision."""
     def make_header(count, root):
@@ -455,6 +500,8 @@ def build_quality_declaration(pages: Iterable[dict], *, revision: str, allowed_u
                   "minimumCounts": dict(minimum_counts), "memberCount": count, "rootSha256": root}
         if validator_plan is not None:
             header["validatorPlan"] = validator_plan
+        if similarity_evidence is not None:
+            header["similarityEvidence"] = similarity_evidence
         _validate_quality_header(header)
         return header
     def observed_pages():
