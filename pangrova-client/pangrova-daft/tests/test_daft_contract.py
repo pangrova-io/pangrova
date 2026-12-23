@@ -25,6 +25,73 @@ class DaftContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _convert(batch, pa.schema([pa.field("id", pa.int32()), pa.field("value", pa.int64())]))
 
+    def test_original_arrow_type_and_value_admission_matrix(self):
+        # Actual pinned Daft conversion, not a fake framework or a live
+        # production Dataset. Preserve the selected Arrow physical type and
+        # value exactly or classify it as unqualified at empty preflight.
+        # A supported type changing content is an actual failing regression.
+        f32 = pa.array([0x7FC00021, -(1 << 31), 0x7F800000, None], type=pa.int32()).view(pa.float32())
+        f64 = pa.array([0x7FF8000000000021, -(1 << 63), 0x7FF0000000000000, None],
+                       type=pa.int64()).view(pa.float64())
+        vector_field = pa.field("value", pa.list_(pa.float32(), 2),
+                                metadata={b"ARROW:extension:name": b"pangrova.vector",
+                                          b"ARROW:extension:metadata": b"2"})
+        arrays = [
+            ("bool", pa.field("value", pa.bool_()), pa.array([True, False, None], pa.bool_())),
+            ("int8", pa.field("value", pa.int8()), pa.array([-128, 127, None], pa.int8())),
+            ("uint8", pa.field("value", pa.uint8()), pa.array([0, 255, None], pa.uint8())),
+            ("int16", pa.field("value", pa.int16()), pa.array([-32768, 32767, None], pa.int16())),
+            ("int32", pa.field("value", pa.int32()), pa.array([-(1 << 31), (1 << 31)-1, None], pa.int32())),
+            ("int64", pa.field("value", pa.int64()), pa.array([(1 << 53)+1, -(1 << 63), None], pa.int64())),
+            ("float32", pa.field("value", pa.float32()), f32),
+            ("float64", pa.field("value", pa.float64()), f64),
+            ("binary", pa.field("value", pa.binary()), pa.array([b"\x00\xff", b"", None], pa.binary())),
+            ("large_binary", pa.field("value", pa.large_binary()),
+             pa.array([b"\x00\xff", b"", None], pa.large_binary())),
+            ("fixed_binary", pa.field("value", pa.binary(4)),
+             pa.array([b"\x00\x01\xff\xfe", None], pa.binary(4))),
+            ("string", pa.field("value", pa.string()), pa.array(["文本😀", "", None], pa.string())),
+            ("large_string", pa.field("value", pa.large_string()),
+             pa.array(["文本😀", "", None], pa.large_string())),
+            ("list", pa.field("value", pa.list_(pa.int32())),
+             pa.array([[1, -2], None, []], pa.list_(pa.int32()))),
+            ("large_list", pa.field("value", pa.large_list(pa.int32())),
+             pa.array([[1, -2], None, []], pa.large_list(pa.int32()))),
+            ("vector_metadata", vector_field, pa.array([[1.0, -0.0], None], vector_field.type)),
+        ]
+        qualified, unsupported = [], []
+        for name, field, original in arrays:
+            with self.subTest(name=name):
+                schema = pa.schema([field])
+                try:
+                    _schema(schema)
+                except ValueError as error:
+                    if str(error) != "Pinned Daft conversion cannot preserve this exact Arrow schema":
+                        raise
+                    unsupported.append(name)
+                    continue
+                batch = pa.RecordBatch.from_arrays([original], schema=schema)
+                # Never classify a data-dependent failure as a harmless empty
+                # schema incompatibility. Exact source contents must be intact.
+                restored = _convert(batch, schema).to_arrow_record_batch()
+                self.assertTrue(restored.schema.equals(schema, check_metadata=True))
+                actual = restored.column(0)
+                if name in ("float32", "float64"):
+                    bits = pa.int32() if name == "float32" else pa.int64()
+                    self.assertTrue(actual.view(bits).equals(original.view(bits)))
+                elif name == "vector_metadata":
+                    self.assertEqual(actual.is_valid().to_pylist(), original.is_valid().to_pylist())
+                    for a, b in zip(actual, original, strict=True):
+                        if b.is_valid:
+                            self.assertTrue(a.values.view(pa.int32()).equals(b.values.view(pa.int32())))
+                else:
+                    self.assertTrue(actual.equals(original))
+                qualified.append(name)
+        self.assertIn("int64", qualified)
+        self.assertEqual(len(qualified) + len(unsupported), len(arrays))
+        print("Daft exact conversion qualified:", ",".join(qualified))
+        print("Daft exact conversion unqualified at preflight:", ",".join(unsupported))
+
     def test_exact_empty_and_logical_tasks(self):
         schema = pa.schema([pa.field("id", pa.int64())])
         factory = WorkerClientFactory("my_worker", "factory")

@@ -2,6 +2,17 @@
 
 Install PyTorch separately in the application's environment. Each loader
 worker owns its own Client and one caller-assigned query or Dataset range.
+
+A Flight frame is not an optimizer-step boundary. Equal logical shard row
+counts can produce different numbers of frames per rank. For synchronous DDP,
+the application must explicitly group bounded training steps, reconcile
+sample identities and tails, and separately qualify its collective policy.
+Do not drop, duplicate or pad input merely to match the frame count. For an
+uneven-input workload, PyTorch DDP.join is an application choice; additional
+non-DDP collectives require its fail-on-early-termination policy. The torchrun
+launcher alone does not establish equal optimizer steps or a durable commit.
+See https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html
+and https://docs.pytorch.org/docs/stable/distributed/elastic/run.html.
 """
 
 import argparse

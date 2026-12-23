@@ -289,8 +289,7 @@ class TorchDistributedFixtureContractTest(unittest.TestCase):
 
 
 class TorchCrossFrameworkParityTest(unittest.TestCase):
-    def test_cpu_torch_same_frozen_bigint_tls_range_as_ray_and_daft(self):
-        from collections import Counter
+    def _frozen_tls_fixture(self, flight_class=FixtureFlight):
         from pathlib import Path
         import test_dataset_client
 
@@ -301,7 +300,7 @@ class TorchCrossFrameworkParityTest(unittest.TestCase):
             "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls")
         cert, key = tls / "localhost-cert.pem", tls / "localhost-key.pem"
         expected = [(1 << 53) + 1 + i for i in range(7)]
-        flight = FixtureFlight((cert.read_bytes(), key.read_bytes()))
+        flight = flight_class((cert.read_bytes(), key.read_bytes()))
         flight.rows = expected
         thread = Thread(target=flight.serve)
         thread.start()
@@ -324,6 +323,11 @@ class TorchCrossFrameworkParityTest(unittest.TestCase):
             "PANGROVA_ECOSYSTEM_TEST_CERT": str(cert),
             "WORLD_SIZE": "2",
         }
+        return flight, rest, expected, selection, factory, environment
+
+    def test_cpu_torch_same_frozen_bigint_tls_range_as_ray_and_daft(self):
+        from collections import Counter
+        flight, rest, expected, selection, factory, environment = self._frozen_tls_fixture()
         acceptance = Path(__file__).resolve().parents[1] / "acceptance"
         sys.path.insert(0, str(acceptance))
         try:
@@ -346,6 +350,73 @@ class TorchCrossFrameworkParityTest(unittest.TestCase):
         self.assertEqual(rest.opened, 2)
         self.assertEqual(rest.opened, sum(event[0] == "DELETE" and
                          event[1].startswith("/v1/training-datasets/reads/") for event in rest.events))
+
+
+    def test_equal_logical_shards_may_have_unequal_streaming_dataloader_yield_counts(self):
+        from collections import Counter
+        import pyarrow.flight as arrow_flight
+
+        class DifferentlyFramedFlight(FixtureFlight):
+            def do_get(self, context, ticket):
+                self.calls += 1
+                prefix, start, stop = ticket.ticket.decode().split(":")
+                if prefix != "fixture-range-ticket":
+                    raise ValueError("Unexpected original fixture ticket")
+                start, stop = int(start), int(stop)
+                schema = pa.schema([("id", pa.int64())])
+                if (start, stop) == (1, 4):
+                    frames = ((start, stop),)
+                elif (start, stop) == (4, 7):
+                    frames = ((start, start + 1), (start + 1, stop))
+                else:
+                    raise ValueError("Unexpected logical shard range")
+                # GeneratorStream preserves the deliberately distinct transport
+                # boundaries without changing a single original sample.
+                return arrow_flight.GeneratorStream(schema, (
+                    pa.record_batch([pa.array(self.rows[a:b], pa.int64())], schema=schema)
+                    for a, b in frames))
+
+        flight, rest, expected, selection, factory, environment = self._frozen_tls_fixture(DifferentlyFramedFlight)
+        observed = {}
+        counts, frame_ranges = [], []
+        for rank in (0, 1):
+            shard = selection.shard(rank, 2)
+            self.assertEqual(shard.request.stop - shard.request.start, 3)
+            with patch.dict(os.environ, environment | {"RANK": str(rank)}):
+                loader = torch.utils.data.DataLoader(
+                    PangrovaIterableDataset(selection, factory, shard_count=2),
+                    batch_size=None, num_workers=0)
+                frames = []
+                cursor = shard.request.start
+                for draft in loader:
+                    self.assertEqual(draft["shard_id"], shard.shard_id)
+                    self.assertEqual(draft["start"], cursor)
+                    self.assertEqual(draft["previous"].next_position, draft["start"])
+                    self.assertEqual(draft["candidate"].next_position, draft["stop"])
+                    values = draft["columns"]["id"]["values"]
+                    self.assertEqual(values.dtype, torch.int64)
+                    self.assertTrue(draft["columns"]["id"]["valid"].all())
+                    frames.append((draft["start"], draft["stop"]))
+                    for ordinal, value in zip(range(draft["start"], draft["stop"]),
+                                              values.tolist(), strict=True):
+                        self.assertNotIn(ordinal, observed)
+                        observed[ordinal] = value
+                    cursor = draft["stop"]
+                self.assertEqual(cursor, shard.request.stop)
+                counts.append(len(frames))
+                frame_ranges.append(frames)
+        self.assertEqual(counts, [1, 2])
+        self.assertEqual(frame_ranges, [[(1, 4)], [(4, 5), (5, 7)]])
+        self.assertEqual(sorted(observed.items()), [(i, expected[i]) for i in range(1, 7)])
+        intervals = Counter((event[2]["start"], event[2]["stop"]) for event in rest.events
+                            if event[0] == "POST" and event[1] == "/v1/training-datasets/open-range")
+        self.assertEqual(intervals, Counter({(1, 4): 1, (4, 7): 1}))
+        self.assertEqual(flight.calls, 2)
+        self.assertEqual(rest.opened, 2)
+        self.assertEqual(rest.opened, sum(event[0] == "DELETE" and
+                         event[1].startswith("/v1/training-datasets/reads/") for event in rest.events))
+        self.assertTrue(rest.authorizations)
+        self.assertTrue(all(token == "Bearer framework-token" for _, token in rest.authorizations))
 
 
 class TorchTypedTlsParityTest(unittest.TestCase):

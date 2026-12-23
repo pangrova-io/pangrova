@@ -183,6 +183,17 @@ named worker-local factory, independent expected Arrow table and unique
 original INT64 ID column. This is not a driver-wide corpus materialization,
 credential transport or proof of a multi-host deployment.
 
+The installed Ray 2.60.1 qualification also reads the original variable
+tensor snapshot with binary payload and int32 list shape: big-endian int16
+and float32, original null and zero-size rows, and exact NaN payload,
+negative zero and infinity bytes. The local PyTorch adapter reconstructs
+the same values and metadata. Changed published byte order is refused
+before a new read. The pinned Daft 0.7.26 preflight rejects this exact
+binary/list Arrow schema before opening any source scope; it is **not**
+qualified for that physical representation. Use the original SDK or the
+Ray/PyTorch path for those tested layouts. Do not silently widen offsets
+or coerce nested types to make the Daft gate pass.
+
 The shared narrow cross-framework fixture freezes the same ordered dataset
 identity, two Paimon/Lance source snapshots and the six BIGINT rows above
 2^53. Each adapter reads two original stable logical shards through exact
@@ -272,7 +283,11 @@ fenced ownership or a failing callback cannot advance the cursor. A local
 rollback does not undo an admitted external Dataset publication; the
 helper does not recover an unknown SQL result, and the caller must not
 blindly repeat the operation. This same-row local reference is not a
-distributed exactly-once or atomic authorization protocol.
+distributed exactly-once or atomic authorization protocol. The checkpoint
+control table has one transactional owner; its schema and primary-key
+identity are validated, and application triggers on that table are not
+supported. Ordinary application-owned tables may still have their own
+triggers and participate in the same transaction.
 
 ## Storage acceleration and production admission
 
