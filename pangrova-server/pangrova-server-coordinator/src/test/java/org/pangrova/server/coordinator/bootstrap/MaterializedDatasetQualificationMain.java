@@ -14,6 +14,10 @@ import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
+import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
+import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.lifecycle.QueryDispatchOutcome;
@@ -72,6 +76,7 @@ public final class MaterializedDatasetQualificationMain {
             Map<String, String> snapshots, Probe probe) {}
 
     public record MixedInput(UserIdentity actor, String tenant, Map<String, String> snapshots) {}
+
     public record MixedPublication(String manifest, long rows, String job, String generation) {}
 
     private MaterializedDatasetQualificationMain() {}
@@ -92,8 +97,11 @@ public final class MaterializedDatasetQualificationMain {
         Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdown, "coordinator-shutdown"));
         try {
             bootstrap.start();
-            if (probe == null) qualify(bootstrap, directory);
-            else if (probe.probe() != Probe.SINGLETON_TERMINAL) qualifyMixed(bootstrap, directory, probe);
+            if (probe == null) {
+                qualify(bootstrap, directory);
+            } else if (probe.probe() != Probe.SINGLETON_TERMINAL) {
+                qualifyMixed(bootstrap, directory, probe);
+            }
             bootstrap.awaitShutdown();
         } finally {
             bootstrap.shutdown();
@@ -149,6 +157,7 @@ public final class MaterializedDatasetQualificationMain {
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var services = bootstrap.datasetQualificationServices();
+        var observed = persistedReceipts(bootstrap);
         String dataset = DATASET + "_" + probe.probe().name().toLowerCase(java.util.Locale.ROOT);
         var name = Identifier.of("lake", "db", dataset);
         var key = TrainingDatasetStatementService.key(name, 1, caller);
@@ -168,12 +177,12 @@ public final class MaterializedDatasetQualificationMain {
         var export = published.export().orElseThrow();
         long rows = published.published().orElseThrow().rowCount();
         String manifest = published.readManifestSha256().orElseThrow();
-        if (rows != (compute ? 6 : 7) || services.statements().lifecycle().sourceHolds(key).size() != 3) {
+        if (rows != (compute ? 6 : 7) || observed.sourceHolds(key).size() != 3) {
             throw new IllegalStateException("Mixed export lost retained members or rows");
         }
         write(directory.resolve("published.json"), new MixedPublication(manifest, rows, export.jobId(), export.generation()));
-        read(services, caller, directory, "lake", "db", dataset, manifest, 0, rows, "full");
-        read(services, caller, directory, "lake", "db", dataset, manifest, 1, rows - 1, "range");
+        read(services, observed, caller, directory, "lake", "db", dataset, manifest, 0, rows, "full");
+        read(services, observed, caller, directory, "lake", "db", dataset, manifest, 1, rows - 1, "range");
         Files.createFile(directory.resolve("complete"));
     }
 
@@ -187,6 +196,7 @@ public final class MaterializedDatasetQualificationMain {
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var services = bootstrap.datasetQualificationServices();
+        var observed = persistedReceipts(bootstrap);
         var name = Identifier.of(input.destination(), SCHEMA, DATASET);
         var key = TrainingDatasetStatementService.key(name, 1, caller);
         var query = bootstrap.getQueryManager();
@@ -209,11 +219,11 @@ public final class MaterializedDatasetQualificationMain {
             write(directory.resolve("published.json"), new Publication(manifest, rows));
             waitFor(() -> Files.isRegularFile(directory.resolve("publication.observed")), "exact provider observation");
         }
-        read(services, caller, directory, input.destination(), SCHEMA, DATASET, manifest, 0, rows, "full");
-        read(services, caller, directory, input.destination(), SCHEMA, DATASET, manifest, 1, 3, "range");
-        read(services, caller, directory, input.destination(), SCHEMA, DATASET, manifest, 0, rows, "close");
-        if (services.statements().lifecycle().sourceHolds(key).size() != 2
-                || services.statements().lifecycle().sourceHolds(key).stream()
+        read(services, observed, caller, directory, input.destination(), SCHEMA, DATASET, manifest, 0, rows, "full");
+        read(services, observed, caller, directory, input.destination(), SCHEMA, DATASET, manifest, 1, 3, "range");
+        read(services, observed, caller, directory, input.destination(), SCHEMA, DATASET, manifest, 0, rows, "close");
+        if (observed.sourceHolds(key).size() != 2
+                || observed.sourceHolds(key).stream()
                         .anyMatch(member -> member.state()
                             != org.pangrova.ai.control.enums.TrainingDatasetPinState.PINNED)) {
             throw new IllegalStateException("Published generation lost its retained input ownership");
@@ -257,7 +267,19 @@ public final class MaterializedDatasetQualificationMain {
         return result.get();
     }
 
-    private static void read(QueryBootstrap.DatasetQualificationServices services, QuerySession caller,
+    private static TrainingDatasetLifecycleStore persistedReceipts(CoordinatorBootstrap bootstrap) {
+        var database = java.util.Objects.requireNonNull(bootstrap.metadataDataSource(),
+                "Materialized qualification requires its original PostgreSQL metadata store");
+        // Use the same production database and store composition as the Coordinator.
+        // This process fixture only observes source holds and terminal read receipts.
+        var artifacts = new PostgresGenerationStores(new JdbcCurrentModelAuthority(),
+                CoordinatorTableWriteAuthority.create());
+        return DataCatalogStores.trainingDatasets(database, artifacts.builds(database), artifacts.authority(),
+                new JdbcExecutionTransactionFence());
+    }
+
+    private static void read(QueryBootstrap.DatasetQualificationServices services,
+            TrainingDatasetLifecycleStore observed, QuerySession caller,
             Path directory, String destination, String schema, String dataset, String manifest,
             long start, long stop, String kind)
             throws Exception {
@@ -270,7 +292,7 @@ public final class MaterializedDatasetQualificationMain {
         write(directory.resolve(kind + ".json"), opened);
         waitFor(() -> Files.isRegularFile(directory.resolve(kind + ".consumed")), kind + " Flight consumer");
         services.reads().close(caller.tenantId(), opened.readId(), caller.userIdentity().principal());
-        waitFor(() -> services.statements().lifecycle().findRead(caller.tenantId(), opened.readId())
+        waitFor(() -> observed.findRead(caller.tenantId(), opened.readId())
                 .filter(lease -> lease.state() == TrainingDatasetReadState.DRAINED).isPresent(),
                 kind + " exact physical drain");
         Files.createFile(directory.resolve(kind + ".drained"));
