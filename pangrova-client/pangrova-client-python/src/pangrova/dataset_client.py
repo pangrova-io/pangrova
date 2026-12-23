@@ -593,11 +593,18 @@ def iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRan
 
 @contextmanager
 def _iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRangeRequest,
-                        deadline: float | None):
+                        deadline: float | None, max_pages: int | None = None):
+    if max_pages is not None and (type(max_pages) is not int or max_pages < 1):
+        raise ValueError("Dataset page budget must be positive")
+
     def batches():
         position = request.start
         schema = None
+        pages = 0
         while position < request.stop:
+            if max_pages is not None and pages >= max_pages:
+                raise DatasetReadError("Dataset logical page budget exhausted")
+            pages += 1
             with _open_planned_page(client_factory, replace(request, start=position), deadline) as session:
                 # Flight fixes the schema within a stream. Compare the first
                 # batch of each new nonempty admitted page, not every row or
@@ -665,7 +672,7 @@ def export_logical_dataset_range_arrow_ipc(client_factory: Callable[[], Client],
 @contextmanager
 def iter_dataset_batches(client_factory: Callable[[], Client],
                          selection: SnapshotDatasetManifest | DatasetRangeRequest, *,
-                         timeout: float | None = None
+                         timeout: float | None = None, max_pages: int | None = None
                          ) -> Iterator[Iterator[tuple[int | None, int | None, RecordBatch]]]:
     """Supply Arrow batches to framework-owned consumers using the exact published read contract.
 
@@ -675,8 +682,10 @@ def iter_dataset_batches(client_factory: Callable[[], Client],
     The consumer owns distribution, training, transformation and checkpoint persistence.
     """
     deadline = _dataset_deadline(timeout)
+    if max_pages is not None and (type(max_pages) is not int or max_pages < 1):
+        raise ValueError("Dataset page budget must be positive")
     if isinstance(selection, DatasetRangeRequest):
-        with _iter_dataset_range(client_factory, selection, deadline) as stream:
+        with _iter_dataset_range(client_factory, selection, deadline, max_pages) as stream:
             yield stream
         return
     if not isinstance(selection, SnapshotDatasetManifest):

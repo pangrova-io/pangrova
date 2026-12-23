@@ -145,3 +145,47 @@ class InputShard:
     @property
     def original(self):
         return self.request if self.request is not None else self.selection.manifest
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerClientFactory:
+    """Serializable name of a worker-local, no-argument Client constructor.
+
+    No callable closure, password, token, live stream or session is carried in
+    the task. The application installs this trusted factory on every worker;
+    it obtains credentials locally at each call. Not a remotely supplied name.
+    """
+    module: str
+    function: str
+
+    def __post_init__(self):
+        if (type(self.module) is not str or type(self.function) is not str
+                or not all(part.isidentifier() for part in self.module.split("."))
+                or not self.function.isidentifier() or self.module == "__main__"):
+            raise ValueError("An importable named worker-local client factory is required")
+
+    def __call__(self):
+        from importlib import import_module
+        from ..client import Client
+        constructor = getattr(import_module(self.module), self.function)
+        client = constructor()
+        if not isinstance(client, Client):
+            raise TypeError("Worker factory must return a Pangrova Client")
+        return client
+
+
+@dataclass(frozen=True, slots=True)
+class PhysicalInputShard:
+    """One original qualified locator member, never mapped to a row interval."""
+    selection: InputSelection
+    start: object
+    shard_id: str = field(init=False)
+
+    def __post_init__(self):
+        from ..dataset_physical import PhysicalDatasetCheckpoint
+        if (self.selection.mode != "PHYSICAL" or not isinstance(self.start, PhysicalDatasetCheckpoint)
+                or self.start.plan_sha256 != self.selection.manifest.physical_read.plan_sha256
+                or self.start.confirmed_position != -1 or self.start.exhausted):
+            raise ValueError("Expected an original unconsumed qualified member")
+        object.__setattr__(self, "shard_id", _identity("pangrova.physical-input-shard.v1",
+                                                      self.selection.selection_digest, self.start.member_id))
