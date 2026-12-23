@@ -1,4 +1,7 @@
 #include <arrow/io/file.h>
+#include <arrow/array/array_nested.h>
+#include <arrow/io/memory.h>
+#include <arrow/util/key_value_metadata.h>
 #include "TestTempDirectory.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
 #include <arrow/ipc/reader.h>
@@ -32,6 +35,7 @@
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/FunctionContractEncoding.h"
 #include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/columnar/StorageLogicalTypeContract.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
 #include "jni/RuntimeInitializer.h"
 #include "indexing/text/bm25/Bm25Analyzer.h"
@@ -801,20 +805,34 @@ TEST_F(ArtifactBuildExecutionTest, PublishesSchemaBearingZeroRowTabularExport) {
 
 TEST_F(ArtifactBuildExecutionTest, OrderedTabularSchemaProofRequiresExactPhysicalRows) {
   for (const auto& scenario : {"valid", "empty", "wrong-name", "required-null", "bad-revision-scope",
-                               "missing-multipart-owner"}) {
+                               "missing-multipart-owner", "typed-valid", "typed-empty", "typed-wrong-dimension"}) {
     SCOPED_TRACE(scenario);
     pangrova::test::TestTempDirectory directory;
     facebook::velox::test::VectorMaker maker(pool_.get());
     const std::string kind = scenario;
+    const bool typed = kind.rfind("typed-", 0) == 0;
     std::vector<std::optional<int64_t>> ids;
     if (kind != "empty") ids = {kind == "required-null" ? std::nullopt : std::optional<int64_t>(17)};
-    auto input = maker.rowVector({"customer_id"}, {maker.flatVectorNullable<int64_t>(ids)});
+    facebook::velox::RowVectorPtr input;
+    if (typed) {
+      std::vector<std::vector<float>> rows;
+      if (kind == "typed-valid") rows.push_back({1.0F, 2.0F, 3.0F});
+      if (kind == "typed-wrong-dimension") rows.push_back({1.0F, 2.0F});
+      if (rows.empty()) {
+        input = maker.rowVector({"embedding"}, {facebook::velox::BaseVector::create(
+            facebook::velox::ARRAY(facebook::velox::REAL()), 0, pool_.get())});
+      } else {
+        input = maker.rowVector({"embedding"}, {maker.arrayVector<float>(rows)});
+      }
+    } else {
+      input = maker.rowVector({"customer_id"}, {maker.flatVectorNullable<int64_t>(ids)});
+    }
     auto values = std::make_shared<facebook::velox::core::ValuesNode>(
         "training-export-values", std::vector<facebook::velox::RowVectorPtr>{input}, true);
 
     ArtifactBuildConfig config;
     config.kind = ArtifactBuildKind::TABULAR_EXPORT;
-    config.output.set_artifact_id("training-export");
+    config.output.set_artifact_id(typed ? "training-dataset/" + std::string(64, 'a') : "training-export");
     config.output.set_artifact_type("TABULAR_EXPORT");
     config.output.set_generation("13");
     config.output.set_source_id("lake.raw.customers");
@@ -828,10 +846,28 @@ TEST_F(ArtifactBuildExecutionTest, OrderedTabularSchemaProofRequiresExactPhysica
     config.output.set_idempotency_key("job-training:page-training:generation-13");
     config.output.set_tabular_output_cohort(protocol::v2::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1);
     auto* frozen = config.output.mutable_tabular_output_schema();
-    frozen->add_names(kind == "wrong-name" ? "another_id" : "customer_id");
+    frozen->add_names(typed ? "embedding" : kind == "wrong-name" ? "another_id" : "customer_id");
     frozen->mutable_struct_()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
-    frozen->mutable_struct_()->add_types()->mutable_i64()->set_nullability(
-        substrait::Type::NULLABILITY_REQUIRED);
+    if (typed) {
+      auto* column = config.output.add_tabular_output_logical_types();
+      column->set_column_index(0);
+      auto* logical = column->mutable_logical_type();
+      logical->set_canonical_sql("VECTOR(3)");
+      auto* list = logical->mutable_substrait_type()->mutable_list();
+      list->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+      list->mutable_type()->mutable_fp32()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+      auto* dimension = logical->add_constraints();
+      dimension->set_name("dimension");
+      dimension->set_integer_value(3);
+      auto* element = logical->add_constraints();
+      element->set_name("element_type");
+      element->set_string_value("FLOAT32");
+      *frozen->mutable_struct_()->add_types() = logical->substrait_type();
+      config.output.set_include_tabular_arrow_schema_ipc(true);
+    } else {
+      frozen->mutable_struct_()->add_types()->mutable_i64()->set_nullability(
+          substrait::Type::NULLABILITY_REQUIRED);
+    }
     auto* authority = config.output.mutable_storage_authority();
     authority->set_root_uri(config.output.staging_uri());
     authority->mutable_catalog()->set_catalog_name("lake");
@@ -882,7 +918,8 @@ TEST_F(ArtifactBuildExecutionTest, OrderedTabularSchemaProofRequiresExactPhysica
       EXPECT_FALSE(std::filesystem::exists(directory.path() / "objects"));
       continue;
     }
-    if (kind == "wrong-name" || kind == "required-null" || kind == "bad-revision-scope") {
+    if (kind == "wrong-name" || kind == "required-null" || kind == "bad-revision-scope" ||
+        kind == "typed-wrong-dimension") {
       EXPECT_TRUE(task->error());
       EXPECT_FALSE(report.has_value());
       continue;
@@ -890,7 +927,43 @@ TEST_F(ArtifactBuildExecutionTest, OrderedTabularSchemaProofRequiresExactPhysica
     ASSERT_FALSE(task->error()) << task->errorMessage();
     ASSERT_TRUE(report.has_value());
     ASSERT_EQ(report->outputs_size(), 1);
-    EXPECT_EQ(report->outputs(0).row_count(), ids.size());
+    EXPECT_EQ(report->outputs(0).row_count(), input->size());
+    if (typed) {
+      EXPECT_EQ(report->tabular_output_logical_types_sha256(),
+          capability::tabularVectorSchemaCommitment(*frozen, config.output.tabular_output_logical_types()));
+      ASSERT_FALSE(report->tabular_arrow_schema_ipc().empty());
+      auto bytes = arrow::Buffer::FromString(report->tabular_arrow_schema_ipc());
+      auto reader = arrow::ipc::RecordBatchStreamReader::Open(std::make_shared<arrow::io::BufferReader>(bytes));
+      ASSERT_TRUE(reader.ok()) << reader.status().ToString();
+      const auto& field = (*reader)->schema()->field(0);
+      ASSERT_NE(field->metadata(), nullptr);
+      EXPECT_EQ(field->metadata()->Get("ARROW:extension:name").ValueOrDie(), "pangrova.vector");
+      EXPECT_EQ(field->metadata()->Get("ARROW:extension:metadata").ValueOrDie(), "3");
+      EXPECT_TRUE(field->nullable());
+      const auto child = std::static_pointer_cast<arrow::ListType>(field->type())->value_field();
+      EXPECT_FALSE(child->nullable());
+      EXPECT_EQ(child->type()->id(), arrow::Type::FLOAT);
+      auto next = (*reader)->Next();
+      ASSERT_TRUE(next.ok());
+      EXPECT_EQ(*next, nullptr);
+      // Readback uses the existing physical chunk, not the representative typed schema bytes.
+      auto physical = arrow::io::ReadableFile::Open(report->outputs(0).opaque_uri());
+      ASSERT_TRUE(physical.ok()) << physical.status().ToString();
+      auto chunk = arrow::ipc::RecordBatchStreamReader::Open(*physical);
+      ASSERT_TRUE(chunk.ok()) << chunk.status().ToString();
+      auto batch = (*chunk)->Next();
+      ASSERT_TRUE(batch.ok()) << batch.status().ToString();
+      if (kind == "typed-empty") {
+        EXPECT_EQ(*batch, nullptr);
+      } else {
+        ASSERT_NE(*batch, nullptr);
+        EXPECT_EQ((*batch)->num_rows(), 1);
+        const auto list = std::static_pointer_cast<arrow::ListArray>((*batch)->column(0));
+        EXPECT_EQ(list->value_length(0), 3);
+      }
+    } else {
+      EXPECT_TRUE(report->tabular_output_logical_types_sha256().empty());
+    }
     EXPECT_EQ(report->tabular_output_schema_sha256(), capability::functionContractDigest(*frozen));
     EXPECT_NE(report->tabular_output_schema_sha256(), config.output.format().schema_sha256());
   }
