@@ -222,6 +222,25 @@ class DatasetExternalMediaProofsTest {
             assertThat(observedProofs.get()).isEqualTo(2);
             assertThat(largeProof.members()).containsExactly(
                     largeMember.prove(large, largeMember.objectSha256(), HORIZON));
+            var expectedLargeSlice = new StageObjectRetention.Window(123, 4);
+            byte[] largeSlice = {7, 6, 5, 4};
+            windowBody.set(JsonMapperFactory.create().writeValueAsBytes(new StageObjectRetention.JoinedWindow(
+                    largeChallenge, expectedLargeSlice, largeSlice, Sha256Digests.sha256Hex(largeSlice))));
+            int sliceReadsBefore = observed.get();
+            var qualified = access.verifyQualitySliceDigests(CALLER, TENANT, managed, largeProof, () -> {});
+            qualified.requireDistinct(largeProof);
+            assertThat(qualified.sha256(largeProof)).hasSize(64);
+            assertThat(observed.get()).isEqualTo(sliceReadsBefore + 1);
+            privileges.rejectAt = privileges.readProfileChecks.get() + 1;
+            assertThatThrownBy(() -> access.verifyQualitySliceDigests(CALLER, TENANT, managed, largeProof, () -> {}))
+                    .isInstanceOf(AccessDeniedException.class);
+            assertThat(observed.get()).isEqualTo(sliceReadsBefore + 1);
+            privileges.rejectAt = Integer.MAX_VALUE;
+            windowBody.set(JsonMapperFactory.create().writeValueAsBytes(new StageObjectRetention.JoinedWindow(
+                    largeChallenge, boundedProbe, probeBytes, Sha256Digests.sha256Hex(probeBytes))));
+            assertThatThrownBy(() -> access.verifyQualitySliceDigests(CALLER, TENANT, managed, largeProof, () -> {}))
+                    .hasMessageContaining("Worker could not prove immutable Stage object retention");
+            assertThat(observed.get()).isEqualTo(sliceReadsBefore + 2);
 
         } finally {
             server.stop(0);

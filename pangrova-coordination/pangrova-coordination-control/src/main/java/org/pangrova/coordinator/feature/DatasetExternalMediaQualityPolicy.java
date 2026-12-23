@@ -62,6 +62,33 @@ final class DatasetExternalMediaQualityPolicy {
     }
 
     static Optional<DatasetExternalMediaQualityDecision> requirePublication(
+            TrainingDatasetDefinitionValidator.Definition definition, DatasetExternalMediaManifest proof,
+            java.util.function.Supplier<DatasetMediaSliceDigests> verifiedSlices) {
+        return evaluatePolicy(definition, proof).map(decision -> {
+            try {
+                var slices = verifiedSlices.get();
+                slices.requireDistinct(proof);
+                return decision.withSliceDigests(slices.sha256(proof));
+            } catch (IllegalArgumentException failure) {
+                throw invalid(failure.getMessage());
+            }
+        });
+    }
+
+    /** Replay only the original receipt. Never manufacture slice evidence for historical publications. */
+    static void requireOriginalDecision(TrainingDatasetDefinitionValidator.Definition definition,
+            DatasetExternalMediaManifest proof, Optional<DatasetExternalMediaQualityDecision> original) {
+        var observed = evaluatePolicy(definition, proof);
+        var sliceDigest = original.map(DatasetExternalMediaQualityDecision::sliceDigestsSha256);
+        if (sliceDigest.isPresent()) {
+            observed = observed.map(decision -> decision.withSliceDigests(sliceDigest.orElseThrow()));
+        }
+        if (!original.equals(observed)) {
+            throw invalid("Original Dataset external-media quality decision no longer matches its publication");
+        }
+    }
+
+    private static Optional<DatasetExternalMediaQualityDecision> evaluatePolicy(
             TrainingDatasetDefinitionValidator.Definition definition, DatasetExternalMediaManifest proof) {
         return TrainingDatasetDefinitionValidator.externalMediaQuality(definition).map(policy -> {
             if (!definition.sha256().equals(proof.definitionSha256())) {

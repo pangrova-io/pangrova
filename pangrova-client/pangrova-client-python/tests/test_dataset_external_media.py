@@ -241,7 +241,8 @@ class DatasetExternalMediaTest(unittest.TestCase):
                     "allowedUses": ["TRAINING"], "splitCounts": {"TRAIN": 1}}
         evidence = {"modelSha256": "c" * 64, "reportSha256": "d" * 64, "indexGeneration": "qualified-1",
                     "metric": "COSINE_DISTANCE_PPM", "threshold": 250000, "modalities": ["AUDIO", "TEXT"]}
-        replies = iter(((200, accepted), (200, {**accepted, "similarityEvidence": evidence}),
+        replies = iter(((200, accepted), (200, {**accepted, "similarityEvidence": evidence, "sliceDigestsSha256": "1" * 64}),
+                        (200, {**accepted, "sliceDigestsSha256": "not-a-digest"}),
                         (200, {**accepted, "similarityEvidence": {**evidence, "threshold": True}}),
                         (200, {**accepted, "proofRootSha256": "a" * 64}),
                         (200, {**accepted, "splitCounts": {"TRAIN": 2}}),
@@ -264,13 +265,16 @@ class DatasetExternalMediaTest(unittest.TestCase):
             self.assertEqual(quality.allowed_uses, ("TRAINING",))
             self.assertEqual(quality.split_counts, (("TRAIN", 1),))
             self.assertIsNone(quality.similarity_evidence)
-            review = get_external_media_quality(client, retained).similarity_evidence
+            self.assertIsNone(quality.slice_digests_sha256)
+            qualified = get_external_media_quality(client, retained)
+            self.assertEqual(qualified.slice_digests_sha256, "1" * 64)
+            review = qualified.similarity_evidence
             self.assertEqual(review.modalities, ("AUDIO", "TEXT"))
             self.assertEqual(review.model_sha256, "c" * 64)
             self.assertEqual(review.threshold, 250000)
-            for _ in range(4):
+            for _ in range(5):
                 with self.assertRaisesRegex(ProtocolError, "original immutable proof"):
                     get_external_media_quality(client, retained)
             with self.assertRaises(PangrovaError):
                 get_external_media_quality(client, retained)
-        self.assertEqual(len(fixture.requests), 8)
+        self.assertEqual(len(fixture.requests), 9)

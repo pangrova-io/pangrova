@@ -343,6 +343,7 @@ class ExternalMediaQualityDecision:
     allowed_uses: tuple[str, ...]
     split_counts: tuple[tuple[str, int], ...]
     similarity_evidence: ExternalMediaSimilarityReview | None = None
+    slice_digests_sha256: str | None = None
 
 
 def get_external_media_quality(
@@ -365,9 +366,10 @@ def get_external_media_quality(
             raise ValueError
         decision = response["decision"]
         fields = {"algorithm", "definitionSha256", "proofRootSha256", "policySha256", "allowedUses", "splitCounts"}
-        if (type(decision) is not dict or set(decision) - {"similarityEvidence"} != fields
+        if (type(decision) is not dict or set(decision) - {"similarityEvidence", "sliceDigestsSha256"} != fields
                 or decision["algorithm"] != "dataset-media-exact-v1"
                 or not _digest(decision["definitionSha256"]) or not _digest(decision["policySha256"])
+                or ("sliceDigestsSha256" in decision and not _digest(decision["sliceDigestsSha256"]))
                 or decision["proofRootSha256"] != manifest.media_root_sha256):
             raise ValueError
         uses, counts = decision["allowedUses"], decision["splitCounts"]
@@ -380,6 +382,7 @@ def get_external_media_quality(
             raise ValueError
         return ExternalMediaQualityDecision(decision["algorithm"], decision["definitionSha256"],
                 decision["proofRootSha256"], decision["policySha256"], tuple(uses), tuple(sorted(counts.items())),
-                _similarity_review(decision["similarityEvidence"]) if "similarityEvidence" in decision else None)
+                _similarity_review(decision["similarityEvidence"]) if "similarityEvidence" in decision else None,
+                decision.get("sliceDigestsSha256"))
     except (ValueError, TypeError) as exc:
         raise ProtocolError("Dataset media quality response differs from its original immutable proof") from exc

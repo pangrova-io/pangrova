@@ -88,6 +88,32 @@ public final class DatasetExternalMediaProofs {
         return requests.stream().map(request -> Objects.requireNonNull(parts.get(request.requestId()))).toList();
     }
 
+    /** Reopens only the selected partial members under their original Stage authorization. */
+    DatasetMediaSliceDigests verifyQualitySliceDigests(UserIdentity subject, String tenant,
+            DatasetExternalMediaManifest.Declaration declaration, DatasetExternalMediaManifest root,
+            Runnable requireCurrent) {
+        var originals = new HashMap<String, DatasetExternalMediaManifest.DeclaredMember>();
+        declaration.members().forEach(member -> originals.put(member.memberId(), member));
+        if (originals.size() != root.members().size()) {
+            throw new IllegalArgumentException("Slice digest roster differs from original media declaration");
+        }
+        for (var retained : root.members()) {
+            var declared = originals.get(retained.memberId());
+            if (declared == null || !declared.prove(retained.object(), retained.objectSha256(),
+                    retained.retainedUntil()).equals(retained)) {
+                throw new IllegalArgumentException("Slice digest member differs from original retained media root");
+            }
+        }
+        requireCurrent.run();
+        requireCurrentStages(subject, tenant, declaration.members());
+        var results = DatasetMediaSliceDigests.verify(root, (member, window) ->
+                read(subject, tenant, originals.get(member.memberId()), member, root.retainThrough(),
+                        window, requireCurrent));
+        requireCurrentStages(subject, tenant, declaration.members());
+        requireCurrent.run();
+        return results;
+    }
+
     void requireCurrentStages(UserIdentity subject, String tenant,
             java.util.List<DatasetExternalMediaManifest.DeclaredMember> declarations) {
         declarations.forEach(member ->

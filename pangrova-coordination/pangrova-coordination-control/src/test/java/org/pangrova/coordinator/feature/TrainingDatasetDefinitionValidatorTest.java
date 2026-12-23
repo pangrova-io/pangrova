@@ -218,10 +218,23 @@ class TrainingDatasetDefinitionValidatorTest {
         assignments.addObject().put("memberId", "b").put("groupId", "episode-2").put("split", "TEST");
         var permitted = validator.validate(json.toString());
         var approved = DatasetExternalMediaQualityPolicy.requirePublication(
-                permitted, provedMedia(permitted)).orElseThrow();
+                permitted, provedMedia(permitted), () -> qualifiedSlices(provedMedia(permitted))).orElseThrow();
         assertThat(approved.policySha256())
                 .isEqualTo(TrainingDatasetDefinitionValidator.externalMediaQualityFingerprint(permitted));
         assertThat(approved.splitCounts()).containsEntry("TRAIN", 1).containsEntry("TEST", 1);
+        assertThat(approved.sliceDigestsSha256()).isEqualTo(qualifiedSlices(provedMedia(permitted))
+                .sha256(provedMedia(permitted)));
+        DatasetExternalMediaQualityPolicy.requireOriginalDecision(permitted, provedMedia(permitted),
+                java.util.Optional.of(approved));
+        var historical = new org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision(
+                approved.algorithm(), approved.definitionSha256(), approved.proofRootSha256(), approved.policySha256(),
+                approved.allowedUses(), approved.splitCounts(), approved.similarityEvidence());
+        DatasetExternalMediaQualityPolicy.requireOriginalDecision(permitted, provedMedia(permitted),
+                java.util.Optional.of(historical));
+        assertThat(historical.sliceDigestsSha256()).isNull();
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(
+                permitted, provedMedia(permitted), () -> qualifiedSlices(provedMedia(permitted), true)))
+                .hasMessageContaining("DUPLICATE_SLICE_CONTENT");
         var last = assignments.remove(1);
         assignments.insert(0, last);
         assertThat(validator.validate(json.toString()).sha256()).isEqualTo(permitted.sha256());
@@ -230,7 +243,7 @@ class TrainingDatasetDefinitionValidatorTest {
                 .put("kind", "REVIEWED_NEAR_DUPLICATE").put("evidenceSha256", "e".repeat(64));
         var nearMembers = cohort.putArray("members").add("b").add("a");
         var cross = validator.validate(json.toString());
-        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(cross, provedMedia(cross)))
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(cross, provedMedia(cross), TrainingDatasetDefinitionValidatorTest::unexpectedSliceRead))
                 .hasMessageContaining("CROSS_SPLIT_COHORT");
         nearMembers.remove(0);
         nearMembers.add("b");
@@ -242,12 +255,33 @@ class TrainingDatasetDefinitionValidatorTest {
 
         first.put("groupId", "episode-2");
         var invalid = validator.validate(json.toString());
-        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(invalid, provedMedia(invalid)))
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(invalid, provedMedia(invalid), TrainingDatasetDefinitionValidatorTest::unexpectedSliceRead))
                 .hasMessageContaining("CROSS_SPLIT_GROUP");
-        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(invalid, provedMedia(permitted)))
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(invalid, provedMedia(permitted), TrainingDatasetDefinitionValidatorTest::unexpectedSliceRead))
                 .hasMessageContaining("immutable Dataset definition");
         assignments.remove(0);
         assertThatThrownBy(() -> validator.validate(json.toString())).hasMessageContaining("exact roster");
+    }
+
+    private static DatasetMediaSliceDigests unexpectedSliceRead() {
+        throw new AssertionError("Unqualified publication must not read slices");
+    }
+
+    private static DatasetMediaSliceDigests qualifiedSlices(
+            org.pangrova.ai.control.feature.DatasetExternalMediaManifest proof) {
+        return qualifiedSlices(proof, false);
+    }
+
+    private static DatasetMediaSliceDigests qualifiedSlices(
+            org.pangrova.ai.control.feature.DatasetExternalMediaManifest proof, boolean duplicate) {
+        return DatasetMediaSliceDigests.verify(proof, (member, window) -> {
+            byte[] bytes = new byte[window.length()];
+            java.util.Arrays.fill(bytes, (byte) (duplicate ? 'a' : member.memberId().charAt(0)));
+            var challenge = new org.pangrova.file.api.access.StageObjectRetention.Challenge(
+                    member.object(), member.objectSha256(), proof.retainThrough().toEpochMilli());
+            return new org.pangrova.file.api.access.StageObjectRetention.JoinedWindow(challenge, window, bytes,
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes));
+        });
     }
 
     private static org.pangrova.ai.control.feature.DatasetExternalMediaManifest provedMedia(

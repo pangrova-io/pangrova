@@ -247,7 +247,18 @@ the **Worker-proved** roster. Duplicate exact content/range, a business group
 shared between splits, overlapping intervals of the same proved content across
 splits, empty media, and missing minimum split coverage all reject publication.
 Changing the assignment changes the frozen definition; it does not amend a
-published version. The original proof-root transaction stores passing
+published version. New quality-enabled publications also compare the digest of
+each member's exact selected bytes, including clips copied into different
+outer objects. Whole-object members reuse their original proved content digest.
+Partial members reopen only the admitted retained ranges through the existing
+Stage authority in ordered 64 KiB windows and stream SHA-256 over the actual
+bytes. The sum of partial-range verification bytes is capped at 64 MiB per
+quality publication; over-budget verification fails before any of these range
+requests. This bound is additional to the original whole-object proof work
+bound and does not restrict ordinary large-object Dataset reads. The quality
+decision seals the resulting ordered member digest roster against the original
+media root as `sliceDigestsSha256`. Historical decisions without this evidence
+are not upgraded; replay retains their original meaning and receipt. The original proof-root transaction stores passing
 metadata with the immutable definition, proof and policy digests, the
 declared usage and measured split counts. An absent or mismatched decision
 cannot publish a quality-enabled version, and retries cannot replace

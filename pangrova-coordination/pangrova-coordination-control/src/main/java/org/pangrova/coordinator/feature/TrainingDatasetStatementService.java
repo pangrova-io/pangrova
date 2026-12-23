@@ -674,10 +674,8 @@ public final class TrainingDatasetStatementService {
                 requireDerivedPublicationAvailable(key, version.readManifestSha256().orElseThrow(), definition);
                 TrainingDatasetDefinitionValidator.externalMediaDerivation(definition).ifPresent(input ->
                         requireDerivedMediaInput(key, session, definition.retentionUntil(), input));
-                var observed = DatasetExternalMediaQualityPolicy.requirePublication(definition, root);
-                if (!lifecycle.externalMediaQuality(key).equals(observed)) {
-                    throw invalid("Original Dataset external-media quality decision no longer matches its publication");
-                }
+                DatasetExternalMediaQualityPolicy.requireOriginalDecision(definition, root,
+                        lifecycle.externalMediaQuality(key));
                 var declaration = TrainingDatasetDefinitionValidator.externalMedia(definition).orElseThrow();
                 var originals = declaration.members();
                 mediaRole.requireCurrentStages(session.userIdentity(), key.id().tenantId(), originals);
@@ -744,12 +742,20 @@ public final class TrainingDatasetStatementService {
         if (externalMedia.isPresent()) {
             var recipe = TrainingDatasetDefinitionValidator.externalMediaDerivation(definition);
             recipe.ifPresent(input -> requireDerivedMediaInput(key, session, definition.retentionUntil(), input));
-            var proof = requireExternalMediaRole().prove(session.userIdentity(), key.id().tenantId(),
-                    externalMedia.orElseThrow(), candidate.definitionSha256(),
-                    version.definition().retentionUntil(), checkOwner,
-                    () -> lifecycle.requireManagedExternalMediaPublication(
-                            key, intent, candidate.definitionSha256(), clock.instant()));
-            var decision = DatasetExternalMediaQualityPolicy.requirePublication(definition, proof);
+            var mediaRole = requireExternalMediaRole();
+            var declaration = externalMedia.orElseThrow();
+            Runnable checkCustody = () -> lifecycle.requireManagedExternalMediaPublication(
+                    key, intent, candidate.definitionSha256(), clock.instant());
+            var proof = mediaRole.prove(session.userIdentity(), key.id().tenantId(), declaration,
+                    candidate.definitionSha256(), version.definition().retentionUntil(), checkOwner, checkCustody);
+            var decision = DatasetExternalMediaQualityPolicy.requirePublication(definition, proof,
+                    () -> mediaRole.verifyQualitySliceDigests(session.userIdentity(), key.id().tenantId(),
+                            declaration, proof, () -> {
+                                checkOwner.run();
+                                if (!declaration.managedPublications().isEmpty()) {
+                                    checkCustody.run();
+                                }
+                            }));
             String observedSchema = version.definition().outputSchemaSha256();
             recipe.ifPresent(derived -> {
                 derived.requireOutput(observedSchema, proof);

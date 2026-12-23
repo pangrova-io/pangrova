@@ -711,7 +711,12 @@ policy: `modelSha256`, `reportSha256`, `indexGeneration`, `metric`, integer
 Publish a new version when the model, review report or index generation changes.
 
 The passing decision and authorized metadata-only quality response preserve the
-same evidence. Pangrova checks the evidence identity; it does not run the
+same evidence. For newly quality-qualified publications, `slice_digests_sha256`
+is the digest of the original retained media root and ordered verified member
+slice-digest roster; historical responses omit this field. Partial member
+verification has a distinct 64 MiB total work bound and fails closed before
+opening its range requests when exceeded. It does not cap ordinary file reads.
+Pangrova checks the evidence identity; it does not run the
 external model, verify its labels, or promote candidate pairs. Include only
 independently reviewed positives in explicit reviewed cohorts. The existing
 cross-split block still applies, whether or not similarity evidence is present.

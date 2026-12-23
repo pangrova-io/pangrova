@@ -369,15 +369,16 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         assertThatThrownBy(() -> lifecycle.markSnapshotPublishedWithExternalMedia(
                 key, frozen.publication(), intent, root, Optional.empty(), NOW)).hasMessageContaining("passing");
         assertThat(lifecycle.externalMedia(key)).isEmpty();
-        try (var connection = db.getConnection()) {
-            assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.insert(connection, key, root, Optional.empty(), Optional.empty(), NOW))
-                    .hasMessageContaining("passing decision");
-        }
-        var decision = new DatasetExternalMediaQualityDecision(DatasetExternalMediaQualityDecision.EXACT_MEDIA_V1,
+        assertRootRejectedByDatabase(db, key, root, Optional.empty(), "passing decision");
+        var historical = new DatasetExternalMediaQualityDecision(DatasetExternalMediaQualityDecision.EXACT_MEDIA_V1,
                 frozen.logical().definitionSha256(), root.sha256(), DatasetDefinitionJson.fragmentSha256(policy),
                 List.of("TRAINING"), Map.of("TRAIN", 1));
+        assertThat(DatasetExternalMediaQualityDecision.readStored(
+                CanonicalJsonMapper.writeValueAsStringUnchecked(historical))).isEqualTo(historical);
+        assertRootRejectedByDatabase(db, key, root, Optional.of(historical), "original exact slice digest roster");
+        var decision = historical.withSliceDigests("1".repeat(64));
         var forged = new DatasetExternalMediaQualityDecision(decision.algorithm(), decision.definitionSha256(),
-                decision.proofRootSha256(), "0".repeat(64), decision.allowedUses(), decision.splitCounts());
+                decision.proofRootSha256(), "0".repeat(64), decision.allowedUses(), decision.splitCounts()).withSliceDigests(decision.sliceDigestsSha256());
         assertThatThrownBy(() -> lifecycle.markSnapshotPublishedWithExternalMedia(
                 key, frozen.publication(), intent, root, Optional.of(forged), NOW)).hasMessageContaining("candidate");
         assertThat(lifecycle.externalMediaQuality(key)).isEmpty();
@@ -391,11 +392,32 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                 key, frozen.publication(), intent, root, Optional.of(decision), NOW).snapshot())
                 .contains(frozen.publication());
         var changedUse = new DatasetExternalMediaQualityDecision(decision.algorithm(), decision.definitionSha256(),
-                decision.proofRootSha256(), decision.policySha256(), List.of("EVALUATION"), decision.splitCounts());
+                decision.proofRootSha256(), decision.policySha256(), List.of("EVALUATION"), decision.splitCounts())
+                .withSliceDigests(decision.sliceDigestsSha256());
         assertThatThrownBy(() -> restarted.markSnapshotPublishedWithExternalMedia(
                 key, frozen.publication(), intent, root, Optional.of(changedUse), NOW))
                 .hasMessageContaining("does not match its immutable policy");
         assertThat(restarted.externalMediaQuality(key)).contains(decision);
+        var changedSlice = new DatasetExternalMediaQualityDecision(decision.algorithm(), decision.definitionSha256(),
+                decision.proofRootSha256(), decision.policySha256(), decision.allowedUses(), decision.splitCounts(),
+                decision.similarityEvidence(), "2".repeat(64));
+        assertThatThrownBy(() -> restarted.markSnapshotPublishedWithExternalMedia(
+                key, frozen.publication(), intent, root, Optional.of(changedSlice), NOW))
+                .hasMessageContaining("quality");
+        assertThat(restarted.externalMediaQuality(key)).contains(decision);
+    }
+
+    private static void assertRootRejectedByDatabase(DataSource db, Key key, DatasetExternalMediaManifest root,
+            Optional<DatasetExternalMediaQualityDecision> quality, String message) throws Exception {
+        try (var connection = db.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.insert(
+                        connection, key, root, quality, Optional.empty(), NOW)).hasMessageContaining(message);
+            } finally {
+                connection.rollback();
+            }
+        }
     }
 
     @Test
@@ -436,21 +458,19 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         var decision = new DatasetExternalMediaQualityDecision(DatasetExternalMediaQualityDecision.EXACT_MEDIA_V1,
                 frozen.logical().definitionSha256(), root.sha256(), DatasetDefinitionJson.fragmentSha256(policy),
                 List.of("TRAINING"), "TRAIN".equals(secondSplit) ? Map.of("TRAIN", 2) : Map.of("TRAIN", 1, "TEST", 1),
-                org.pangrova.ai.control.feature.DatasetSimilarityReviewEvidence.read(policy.get("similarityEvidence")));
+                org.pangrova.ai.control.feature.DatasetSimilarityReviewEvidence.read(policy.get("similarityEvidence")))
+                .withSliceDigests("1".repeat(64));
         if ("TRAIN".equals(secondSplit)) {
             var changed = new DatasetExternalMediaQualityDecision(decision.algorithm(), decision.definitionSha256(),
                     decision.proofRootSha256(), decision.policySha256(), decision.allowedUses(), decision.splitCounts(),
                     new org.pangrova.ai.control.feature.DatasetSimilarityReviewEvidence(
                             "f".repeat(64), "d".repeat(64), "frozen-1", "COSINE_DISTANCE_PPM", 250000,
-                            List.of("AUDIO", "TEXT")));
+                            List.of("AUDIO", "TEXT"))).withSliceDigests(decision.sliceDigestsSha256());
             assertThatThrownBy(() -> lifecycle.markSnapshotPublishedWithExternalMedia(
                     key, frozen.publication(), frozen.cohort().intent(), root, Optional.of(changed), NOW))
                     .hasMessageContaining("does not match its immutable policy");
-            try (var connection = db.getConnection()) {
-                assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.insert(connection, key, root,
-                        Optional.of(changed), Optional.empty(), NOW))
-                        .hasMessageContaining("Similarity review evidence differs from its original Dataset policy");
-            }
+            assertRootRejectedByDatabase(db, key, root, Optional.of(changed),
+                    "Similarity review evidence differs from its original Dataset policy");
             assertThat(lifecycle.externalMedia(key)).isEmpty();
             lifecycle.markSnapshotPublishedWithExternalMedia(
                     key, frozen.publication(), frozen.cohort().intent(), root, Optional.of(decision), NOW);
@@ -643,7 +663,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                         .map(m -> m.prove(staged, m.objectSha256(), cohort.definition().retentionUntil())).toList());
         var quality = new DatasetExternalMediaQualityDecision(DatasetExternalMediaQualityDecision.EXACT_MEDIA_V1,
                 frozen.logical().definitionSha256(), root.sha256(), DatasetDefinitionJson.fragmentSha256(policy),
-                List.of("TRAINING"), Map.of("TRAIN", 129));
+                List.of("TRAINING"), Map.of("TRAIN", 129)).withSliceDigests("1".repeat(64));
         store.markSnapshotPublishedWithExternalMedia(
                 key, frozen.publication(), cohort.intent(), root, Optional.of(quality), NOW);
         assertThat(store(db).externalMediaQuality(key)).contains(quality);

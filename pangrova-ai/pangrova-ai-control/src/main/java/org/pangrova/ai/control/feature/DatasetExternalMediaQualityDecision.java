@@ -13,10 +13,18 @@ import java.util.Set;
 /** Immutable passing evidence stored with the original Dataset media proof, without business payloads. */
 public record DatasetExternalMediaQualityDecision(String algorithm, String definitionSha256, String proofRootSha256,
         String policySha256, List<String> allowedUses, Map<String, Integer> splitCounts,
-        @JsonInclude(JsonInclude.Include.NON_NULL) DatasetSimilarityReviewEvidence similarityEvidence) {
+        @JsonInclude(JsonInclude.Include.NON_NULL) DatasetSimilarityReviewEvidence similarityEvidence,
+        @JsonInclude(JsonInclude.Include.NON_NULL) String sliceDigestsSha256) {
     public DatasetExternalMediaQualityDecision(String algorithm, String definitionSha256, String proofRootSha256,
             String policySha256, List<String> allowedUses, Map<String, Integer> splitCounts) {
-        this(algorithm, definitionSha256, proofRootSha256, policySha256, allowedUses, splitCounts, null);
+        this(algorithm, definitionSha256, proofRootSha256, policySha256, allowedUses, splitCounts, null, null);
+    }
+
+    public DatasetExternalMediaQualityDecision(String algorithm, String definitionSha256, String proofRootSha256,
+            String policySha256, List<String> allowedUses, Map<String, Integer> splitCounts,
+            DatasetSimilarityReviewEvidence similarityEvidence) {
+        this(algorithm, definitionSha256, proofRootSha256, policySha256, allowedUses, splitCounts,
+                similarityEvidence, null);
     }
     public static final String EXACT_MEDIA_V1 = "dataset-media-exact-v1";
     private static final Set<String> USES = Set.of("TRAINING", "EVALUATION");
@@ -29,6 +37,9 @@ public record DatasetExternalMediaQualityDecision(String algorithm, String defin
         Sha256Digests.requireSha256(definitionSha256, "quality definition identity");
         Sha256Digests.requireSha256(proofRootSha256, "quality proof identity");
         Sha256Digests.requireSha256(policySha256, "quality policy identity");
+        if (sliceDigestsSha256 != null && !Sha256Digests.isSha256Hex(sliceDigestsSha256)) {
+            throw new IllegalArgumentException("Invalid exact media slice digest roster evidence");
+        }
         allowedUses = List.copyOf(allowedUses).stream().distinct().sorted().toList();
         splitCounts = Map.copyOf(splitCounts);
         boolean outOfRange = splitCounts.values().stream()
@@ -37,6 +48,17 @@ public record DatasetExternalMediaQualityDecision(String algorithm, String defin
                 || !SPLITS.containsAll(splitCounts.keySet()) || outOfRange) {
             throw new IllegalArgumentException("Invalid external Dataset media quality evidence");
         }
+    }
+
+    /** Adds evidence only while producing or replaying the original passing decision. */
+    public DatasetExternalMediaQualityDecision withSliceDigests(String verifiedRosterSha256) {
+        if (!Sha256Digests.isSha256Hex(verifiedRosterSha256)
+                || (sliceDigestsSha256 != null
+                        && !Sha256Digests.equalSha256(sliceDigestsSha256, verifiedRosterSha256))) {
+            throw new IllegalArgumentException("Invalid or changed exact media slice digest roster");
+        }
+        return new DatasetExternalMediaQualityDecision(algorithm, definitionSha256, proofRootSha256, policySha256,
+                allowedUses, splitCounts, similarityEvidence, verifiedRosterSha256);
     }
 
     @Override public List<String> allowedUses() { return List.copyOf(allowedUses); }
@@ -51,9 +73,17 @@ public record DatasetExternalMediaQualityDecision(String algorithm, String defin
         }
         if (object.has("similarityEvidence")) {
             DatasetSimilarityReviewEvidence.read(object.get("similarityEvidence"));
-            return CanonicalJsonMapper.readExactValueUnchecked(json, DatasetExternalMediaQualityDecision.class);
+        } else {
+            object.putNull("similarityEvidence");
         }
-        object.putNull("similarityEvidence");
+        if (object.has("sliceDigestsSha256")) {
+            if (!Sha256Digests.isSha256Hex(object.path("sliceDigestsSha256").textValue())) {
+                throw new IllegalArgumentException("Invalid exact media slice digest roster evidence");
+            }
+        } else {
+            // Historical receipts remain readable and are not upgraded to claimed slice proof.
+            object.putNull("sliceDigestsSha256");
+        }
         return CanonicalJsonMapper.readExactValueUnchecked(CanonicalJsonMapper.writeValueAsStringUnchecked(object),
                 DatasetExternalMediaQualityDecision.class);
     }
