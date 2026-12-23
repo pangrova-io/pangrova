@@ -486,6 +486,36 @@ is generated locally only after verifying those facts; it contains the new
 absolute local WAV path and duration from the sample count. This is a development
 utterance, not a training split. It does not run ASR or measure model accuracy.
 
+### Verify an actual published OCR scan
+
+The [OCRmyPDF scan fixture](https://github.com/ocrmypdf/OCRmyPDF/blob/aa861978b181dcb65ad4224efe024f132c6dacec/tests/resources/c03-29.pdf)
+wraps a real digitized page of [Adventures of Huckleberry Finn](https://www.gutenberg.org/ebooks/76).
+The upstream [asset-specific license](https://github.com/ocrmypdf/OCRmyPDF/blob/aa861978b181dcb65ad4224efe024f132c6dacec/REUSE.toml)
+marks this fixture public domain. The exact 167,938-byte PDF has one raster page and no
+selectable original text. Preserve the upstream PDF unchanged; do not replace it with a
+retyped PDF or generate a new scan from HTML.
+
+```bash
+curl --fail --location --max-filesize 167938 --output c03-29.pdf \
+  https://raw.githubusercontent.com/ocrmypdf/OCRmyPDF/aa861978b181dcb65ad4224efe024f132c6dacec/tests/resources/c03-29.pdf
+python examples/python/multimodal_published_scan.py prepare --source c03-29.pdf \
+  --directory scan-input --manifest scan-files.json
+```
+
+Use the [versioned FILE corpus workflow](#run-a-complete-file-plane-corpus-example) with `scan-input` as the source,
+`scan-files.json` as the manifest, and a fresh prefix. Restore the output into a new
+`scan-restored` directory, then verify the unchanged PDF and its citation:
+
+```bash
+python examples/python/multimodal_published_scan.py verify --directory scan-restored
+```
+
+Run both commands with the same Poppler, Tesseract, and English language data versions.
+The example rerenders page 1 at 144 DPI, checks a source-anchored two-word citation and
+its in-page pixel rectangles, and compares the restored canonical citation with the
+recomputed evidence. It does not claim whole-document OCR accuracy or support for
+all scanning workflows. CI does not download the upstream PDF.
+
 ### Opt-in: reopen a real 60-frame MP4 window
 
 The original [MDN flower clip](https://github.com/mdn/shared-assets/blob/bce59dcddb61940e27bb690b1298b1b311a4a7cf/videos/flower.mp4)

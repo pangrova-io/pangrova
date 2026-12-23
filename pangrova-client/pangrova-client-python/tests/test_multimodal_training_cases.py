@@ -122,6 +122,17 @@ class MultimodalTrainingCaseTest(unittest.TestCase):
     def test_video_reopens_exact_half_open_frame_window(self):
         self.roundtrip("video", {"source_frames": 40, "clip_frames": 20, "clip_id": "motion-01"})
 
+    def test_published_scan_refuses_lookalike_without_invoking_external_ocr(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            substitute = directory / "c03-29.pdf"
+            substitute.write_bytes(b"%PDF-" + b"0" * (167_938 - 5))
+            result = self.invoke("multimodal_published_scan.py",
+                                 ["prepare", "--source", substitute, "--directory", directory / "prepared",
+                                  "--manifest", directory / "files.json"], expect_success=False)
+            self.assertIn("Expected the exact published OCRmyPDF historical scan", result.stderr)
+            self.assertFalse((directory / "prepared").exists())
+
     def test_pinned_mdn_video_case_refuses_non_original_container(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
