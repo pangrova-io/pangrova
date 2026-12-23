@@ -597,6 +597,37 @@ root, and rejects a substituted root. That transport uses a loopback TLS
 fixture: it does not qualify deployed Coordinator/Worker, native readers,
 production storage, or full-dataset throughput.
 
+### Opt-in: reopen an original 13-band EuroSAT GeoTIFF
+
+Use the pinned [AnnualCrop multispectral TIFF](https://github.com/kai-tub/rico-hdl/blob/dc41c07dee68b0574ccec71f535424a09486eb68/integration_tests/tiffs/EuroSAT_MS/AnnualCrop/AnnualCrop_1.tif)
+from the [EuroSAT dataset](https://github.com/phelber/EuroSAT/blob/353fc2ff01447cbcf84c4496dd98e82f197515bd/README.md#license)
+by Patrick Helber, Benjamin Bischke, Andreas Dengel, and Damian Borth. EuroSAT
+is distributed under MIT; the imagery contains modified Copernicus Sentinel data
+and is subject to the [Copernicus Sentinel data terms](https://ewds.climate.copernicus.eu/licences/ec-sentinel).
+The pinned TIFF is verified independently of the separately archived dataset.
+Install NumPy and tifffile in the example environment.
+
+```bash
+curl --fail --location --max-filesize 107244 --output AnnualCrop_1.tif \
+  https://raw.githubusercontent.com/kai-tub/rico-hdl/dc41c07dee68b0574ccec71f535424a09486eb68/integration_tests/tiffs/EuroSAT_MS/AnnualCrop/AnnualCrop_1.tif
+python examples/python/multimodal_eurosat.py prepare --source AnnualCrop_1.tif \
+  --directory eurosat-input --manifest eurosat-files.json
+```
+
+Use the same two `multimodal_corpus.py` commands above with a new Stage prefix,
+`--source-dir eurosat-input --manifest eurosat-files.json`, then
+`--restore-to eurosat-restored` in a fresh process.
+
+```bash
+python examples/python/multimodal_eurosat.py verify --directory eurosat-restored
+```
+
+Both the original TIFF bytes and the decoded `64 × 64 × 13` UInt16 pixels are
+checked by SHA-256. The verifier also checks the original EPSG:32635 projection,
+tiepoint, pixel scale, and source-declared band order. This is an opt-in sample
+check, not a deployed storage, cross-format GeoTIFF, or model evaluation.
+The original sample is not bundled or downloaded by default CI.
+
 ## Consume retained media manifests a page at a time
 
 The original Snapshot media root supports up to 256 members in 32 immutable
