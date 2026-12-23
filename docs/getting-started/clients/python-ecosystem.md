@@ -183,6 +183,16 @@ named worker-local factory, independent expected Arrow table and unique
 original INT64 ID column. This is not a driver-wide corpus materialization,
 credential transport or proof of a multi-host deployment.
 
+The actual pinned Daft conversion fixture qualifies exact nullable bool,
+int8/uint8/int16/int32/int64, float32/float64 (including bitwise special
+floating values), large_binary, fixed-size binary, large_string and
+large_list of int32. Its exact empty-schema preflight rejects the tested
+binary, string, list with 32-bit offsets, and Pangrova vector field
+metadata. This is an observed finite conversion matrix, not a blanket
+Arrow type guarantee. Large-offset representations qualify only when
+the original authorized schema is itself exact; the adapter never casts
+an incompatible original type to make the check pass.
+
 The installed Ray 2.60.1 qualification also reads the original variable
 tensor snapshot with binary payload and int32 list shape: big-endian int16
 and float32, original null and zero-size rows, and exact NaN payload,
@@ -252,6 +262,42 @@ checkpoint. After exact framework completion, the caller's existing
 `LocalCheckpointStore.submit_stage_output` handles the original Stage
 submission or GET-only recovery. Confirm the application's cursor
 separately through the original published receipt reconciliation.
+
+A separate bounded, application-driver-owned path can prepare one ordinary
+octet-stream artifact using the same local owner before the first FILE
+write. It requires a caller-owned dedicated Stage output namespace and
+the same original authenticated Client for `FileClient` and `StageClient`.
+
+```python
+from pangrova.integrations import FileOutputIntent
+
+# candidate is the exact application-confirmed draft, payload is immutable bytes.
+intent = FileOutputIntent.for_payload(
+    candidate, transform_sha256, stage_id, destination_table_id,
+    authorized_stage_space, "dedicated-application-output", payload,
+)
+stage_intent, status = store.submit_file_output(previous, files, stage, intent, payload)
+# Confirm only after exact original terminal Stage receipt reconciliation.
+```
+
+This local reference accepts one nonempty octet-stream payload up to 64 MiB.
+Its filename is bound to the exact application output key and content SHA-256.
+It saves an immutable original attempt in the existing checkpoint row before
+the first authorized PUT. An actual ACK is saved before the original HEAD
+and conditional full-byte verification. Only an already saved positive
+ACK can be reverified through the original read route. A verified attempt
+transitions atomically to the unchanged Stage v1 pending receipt contract;
+an ambiguous Stage result thereafter uses its existing authorized GET-only
+recovery. The existing Stage confirmation callback still owns application
+progress. If no positive FILE ACK was saved, `FileOutputOutcomeUncertain`
+means never repeat the PUT, reuse that path or clear the attempt by guessing
+from HEAD. Drain old processes before handoff; a replacement must not
+launch an unresolved FILE write or first Stage publication. Old binaries
+must not be used concurrently with this tagged pending state. The original
+single PUT is **not** a conditional create: the dedicated exclusive output
+namespace is the caller's responsibility. This is not an automatic
+multipart/framework-worker payload writer, distributed exactly-once or
+provider authorship proof.
 
 These are adapters for already verified ordinary Stage output receipts,
 not framework payload writers. They do not infer FILE write success,

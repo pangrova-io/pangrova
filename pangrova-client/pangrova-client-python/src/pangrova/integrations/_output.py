@@ -11,10 +11,10 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from math import isfinite
 from time import monotonic
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from ..dataset import DatasetReadError
-from ..files import FileClient, FileRangeCheckpoint, FileSpace, FileVersion
+from ..files import FileClient, FileLocation, FileRangeCheckpoint, FileSpace, FileVersion
 from ..stage import StageClient, StageImportRequest, StageSource
 from ._checkpoint import ApplicationCheckpoint, _sha
 from ._input import _identity
@@ -109,6 +109,117 @@ def verify_acknowledged_stage_artifact(files: FileClient, uploaded: FileVersion,
     location = uploaded.location
     return VerifiedStageArtifact(FileSpace(location.kind, location.catalog, location.schema, location.space),
                                  source, expected_sha256, mime_type)
+
+
+_MAX_DRIVER_PUT_BYTES = 64 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class FileOutputIntent:
+    """One bounded application-owned octet-stream attempt, not a provider grant.
+
+    The caller owns the dedicated Stage output namespace. The basename is
+    bound to its exact application progress and payload digest, never a
+    mutable alias. This does not make the original PUT a conditional create.
+    """
+    candidate: ApplicationCheckpoint
+    transform_sha256: str
+    stage_id: str
+    destination_table_id: str
+    location: FileLocation
+    size: int
+    content_sha256: str
+
+    def __post_init__(self):
+        if (not isinstance(self.candidate, ApplicationCheckpoint) or not _sha(self.candidate.output_key)
+                or not _sha(self.transform_sha256) or not _sha(self.content_sha256)
+                or type(self.size) is not int or not 0 < self.size <= _MAX_DRIVER_PUT_BYTES
+                or not isinstance(self.location, FileLocation) or self.location.kind != "stages"
+                or "/" not in self.location.path
+                or self.location.path.rsplit("/", 1)[1] != self.candidate.output_key + "-" + self.content_sha256 + ".bin"):
+            raise ValueError("Exact bounded single FILE output intent and application-owned content path required")
+        for value in (self.stage_id, self.destination_table_id):
+            if type(value) is not str or str(UUID(value)) != value:
+                raise ValueError("Original canonical Stage and destination identifiers required")
+
+    @classmethod
+    def for_payload(cls, candidate, transform_sha256, stage_id, destination_table_id, space, prefix, payload):
+        if (not isinstance(space, FileSpace) or isinstance(space, FileLocation) or space.kind != "stages"
+                or type(prefix) is not str or not prefix or type(payload) is not bytes
+                or not 0 < len(payload) <= _MAX_DRIVER_PUT_BYTES
+                or not isinstance(candidate, ApplicationCheckpoint) or not _sha(candidate.output_key)):
+            raise ValueError("Choose a dedicated original Stage namespace and bounded immutable output bytes")
+        digest = sha256(payload).hexdigest()
+        location = FileLocation(space.kind, space.catalog, space.schema, space.space,
+                                prefix + "/" + candidate.output_key + "-" + digest + ".bin")
+        return cls(candidate, transform_sha256, stage_id, destination_table_id, location, len(payload), digest)
+
+    def require_payload(self, payload):
+        if type(payload) is not bytes or len(payload) != self.size or sha256(payload).hexdigest() != self.content_sha256:
+            raise ValueError("Actual FILE output bytes differ from the frozen application attempt")
+
+    def wire(self):
+        location = self.location
+        return {"version": 1, "candidate": self.candidate.wire(), "transform_sha256": self.transform_sha256,
+                "stage_id": self.stage_id, "destination_table_id": self.destination_table_id,
+                "location": {"kind": location.kind, "catalog": location.catalog, "schema": location.schema,
+                             "space": location.space, "path": location.path},
+                "size": self.size, "content_sha256": self.content_sha256}
+
+    @classmethod
+    def from_wire(cls, value):
+        if (type(value) is not dict or set(value) != {"version", "candidate", "transform_sha256", "stage_id",
+                                                     "destination_table_id", "location", "size", "content_sha256"}
+                or type(value["version"]) is not int or value["version"] != 1
+                or type(value["location"]) is not dict
+                or set(value["location"]) != {"kind", "catalog", "schema", "space", "path"}):
+            raise ValueError("Invalid original FILE output intent")
+        restored = cls(ApplicationCheckpoint.from_wire(value["candidate"]), value["transform_sha256"],
+                       value["stage_id"], value["destination_table_id"], FileLocation(**value["location"]),
+                       value["size"], value["content_sha256"])
+        if restored.wire() != value:
+            raise ValueError("FILE output intent differs from exact saved evidence")
+        return restored
+
+
+@dataclass(frozen=True, slots=True)
+class FileOutputAttempt:
+    """The original one-row attempt: unknown PUT or a saved actual positive ACK."""
+    intent: FileOutputIntent
+    acknowledged: FileVersion | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.intent, FileOutputIntent):
+            raise ValueError("Exact original FILE output attempt required")
+        ack = self.acknowledged
+        if ack is not None and (not isinstance(ack, FileVersion) or ack.location != self.intent.location
+                                or ack.size != self.intent.size
+                                or ack.content_type not in (None, "application/octet-stream")):
+            raise ValueError("Original FILE receipt differs from the frozen output attempt")
+
+    def wire(self):
+        return {"version": 2, "kind": "single_put_stage_output", "intent": self.intent.wire(),
+                "acknowledged": self.acknowledged.to_dict() if self.acknowledged is not None else None}
+
+    @classmethod
+    def from_wire(cls, value):
+        if (type(value) is not dict or set(value) != {"version", "kind", "intent", "acknowledged"}
+                or type(value["version"]) is not int or value["version"] != 2
+                or value["kind"] != "single_put_stage_output"):
+            raise ValueError("Invalid saved single-PUT attempt")
+        restored = cls(FileOutputIntent.from_wire(value["intent"]),
+                       FileVersion.from_dict(value["acknowledged"]) if value["acknowledged"] is not None else None)
+        if restored.wire() != value:
+            raise ValueError("Saved FILE attempt is not exact canonical evidence")
+        return restored
+
+
+class FileOutputOutcomeUncertain(DatasetReadError):
+    """No positive FILE ACK was durably saved. Never repeat this PUT automatically."""
+
+    def __init__(self, attempt: FileOutputAttempt):
+        super().__init__("Original FILE PUT outcome is UNKNOWN; no automatic retry, path reuse or clearing")
+        self.attempt = attempt
 
 
 @dataclass(frozen=True, slots=True)

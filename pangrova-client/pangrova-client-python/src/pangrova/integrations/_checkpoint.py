@@ -323,6 +323,170 @@ class LocalCheckpointStore:
             raise DatasetReadError("Stage output intent differs from exact current application progression")
         return candidate
 
+    @staticmethod
+    def _file_attempt_wire(attempt):
+        return json.dumps(attempt.wire(), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    def _replace_pending(self, con, identity, row, encoded):
+        changed = con.execute("""UPDATE main.pangrova_application_checkpoint SET pending_stage_output=?
+                              WHERE selection=? AND shard=? AND epoch=? AND wire=? AND pending_stage_output IS ?""",
+                              (encoded, *identity, *row))
+        self._require_exact_write(con, changed, identity, (row[0], encoded))
+
+    def _owned_pending(self, con, previous):
+        identity = self._key(previous)
+        row = self._lookup(con, identity)
+        if row is None or row[0] != previous.wire():
+            raise DatasetReadError("Application progress changed or original owner was fenced")
+        return identity, row
+
+    def pending_file_output(self, previous: ApplicationCheckpoint):
+        """Read the exact application-owned FILE attempt, not a proof of provider outcome."""
+        from ._output import FileOutputAttempt, StageOutputIntent
+        with closing(sqlite3.connect(self.database)) as con, con:
+            con.execute("BEGIN")
+            self._require_owner_schema(con)
+            _, row = self._owned_pending(con, previous)
+        if row[1] is None:
+            return None
+        value = json.loads(row[1])
+        if type(value) is not dict:
+            raise DatasetReadError("Stored pending output is not a canonical application attempt")
+        if type(value.get("version")) is not int:
+            raise DatasetReadError("Stored pending output has no supported application version")
+        if value["version"] == 1:
+            # Existing Stage v1 stays the exact historical submission contract.
+            stage = StageOutputIntent.from_wire(value)
+            self._intent_candidate(previous, stage)
+            if self._intent_wire(stage) != row[1]:
+                raise DatasetReadError("Stored Stage intent differs from exact canonical attempt")
+            return None
+        if value["version"] != 2:
+            raise DatasetReadError("Stored pending output has no supported application version")
+        attempt = FileOutputAttempt.from_wire(value)
+        self._intent_candidate(previous, attempt.intent)
+        if self._file_attempt_wire(attempt) != row[1]:
+            raise DatasetReadError("Stored FILE attempt differs from exact saved evidence")
+        return attempt
+
+    def _reserve_file_output(self, previous, intent):
+        from ._output import FileOutputAttempt, FileOutputOutcomeUncertain
+        fresh = FileOutputAttempt(intent)
+        candidate = self._intent_candidate(previous, intent)
+        with closing(sqlite3.connect(self.database)) as con, con:
+            self._begin_mutation(con)
+            identity, row = self._owned_pending(con, previous)
+            if row[1] is not None:
+                value = json.loads(row[1])
+                if type(value) is not dict:
+                    raise DatasetReadError("Stored pending output is not a canonical application attempt")
+                if value.get("version") != 2:
+                    raise DatasetReadError("Use the exact saved Stage attempt; no FILE write is admitted")
+                saved = FileOutputAttempt.from_wire(value)
+                if self._file_attempt_wire(saved) != row[1] or saved.intent != intent:
+                    raise DatasetReadError("Changed original durable FILE output attempt")
+                if saved.acknowledged is None:
+                    raise FileOutputOutcomeUncertain(saved)
+                if candidate != intent.candidate:
+                    raise DatasetReadError("Drain the previous FILE owner; replacement may not start publication")
+                return saved, False
+            if candidate != intent.candidate:
+                raise DatasetReadError("Only the current original owner may reserve a fresh FILE output")
+            self._replace_pending(con, identity, row, self._file_attempt_wire(fresh))
+        return fresh, True
+
+    def _record_file_ack(self, previous, unacknowledged, ack):
+        from ._output import FileOutputAttempt
+        saved = FileOutputAttempt(unacknowledged.intent, ack)
+        with closing(sqlite3.connect(self.database)) as con, con:
+            self._begin_mutation(con)
+            identity, row = self._owned_pending(con, previous)
+            if (unacknowledged.acknowledged is not None or
+                    row[1] != self._file_attempt_wire(unacknowledged)
+                    or self._intent_candidate(previous, saved.intent) != saved.intent.candidate):
+                raise DatasetReadError("Exact current first FILE attempt required to save its actual ACK")
+            self._replace_pending(con, identity, row, self._file_attempt_wire(saved))
+        return saved
+
+    def _transition_file_to_stage(self, previous, saved, stage_intent):
+        # Only called after the existing conditional full read verifies the
+        # original saved actual ACK and frozen bytes. It reserves the original
+        # v1 Stage POST before dispatch, preserving GET-only crash recovery.
+        if saved.acknowledged is None:
+            raise DatasetReadError("An actual durable FILE ACK is required")
+        intent = saved.intent
+        if (stage_intent.candidate != intent.candidate or stage_intent.transform_sha256 != intent.transform_sha256
+                or stage_intent.stage_id != intent.stage_id or stage_intent.destination_table_id != intent.destination_table_id
+                or len(stage_intent.artifacts) != 1):
+            raise DatasetReadError("Stage request differs from the saved bounded FILE attempt")
+        artifact = stage_intent.artifacts[0]
+        location = intent.location
+        if ((artifact.space.kind, artifact.space.catalog, artifact.space.schema, artifact.space.space)
+                != (location.kind, location.catalog, location.schema, location.space)
+                or artifact.source.relative_path != location.path
+                or artifact.source.immutable_version_id != saved.acknowledged.version
+                or artifact.source.size_bytes != intent.size or artifact.content_sha256 != intent.content_sha256
+                or artifact.mime_type != "application/octet-stream"):
+            raise DatasetReadError("Stage artifact differs from the exact verified saved FILE ACK")
+        with closing(sqlite3.connect(self.database)) as con, con:
+            self._begin_mutation(con)
+            identity, row = self._owned_pending(con, previous)
+            if (row[1] != self._file_attempt_wire(saved)
+                    or self._intent_candidate(previous, intent) != intent.candidate):
+                raise DatasetReadError("Exact current original FILE owner and durable ACK required")
+            self._replace_pending(con, identity, row, self._intent_wire(stage_intent))
+        return True
+
+    def submit_file_output(self, previous, files, stage, intent, payload, *, verification_timeout=60,
+                           window_bytes=64 * 1024 * 1024):
+        """One bounded driver-owned single PUT then original Stage submission.
+
+        Only a dedicated application output namespace and the same original
+        authenticated client may be used. Crash/unknown before ACK persistence
+        never authorizes a repeated PUT; a saved known ACK can only be read
+        and verified, never replaced. The external write is not transactional
+        with the application DB. Drain old owners before takeover.
+        """
+        from io import BytesIO
+        from math import isfinite
+        from ..files import FileClient
+        from ..stage import StageClient
+        from ._output import (FileOutputIntent, FileOutputOutcomeUncertain, StageOutputIntent,
+                              submit_or_observe_stage_output, verify_acknowledged_stage_artifact)
+        if (not isinstance(files, FileClient) or not isinstance(stage, StageClient)
+                or files._client is not stage._client or not isinstance(intent, FileOutputIntent)
+                or type(verification_timeout) not in (int, float) or not isfinite(verification_timeout)
+                or not 0 < verification_timeout <= 600
+                or type(window_bytes) is not int or not 1 <= window_bytes <= 64 * 1024 * 1024):
+            raise ValueError("Use one original authenticated client, exact FILE intent and bounded verification")
+        intent.require_payload(payload)
+        attempt, first = self._reserve_file_output(previous, intent)
+        if first:
+            # Refence after durable reservation before the original PUT.
+            if self.pending_file_output(previous) != attempt:
+                raise DatasetReadError("Original FILE attempt changed before dispatch")
+            try:
+                ack = files.put_file(intent.location, BytesIO(payload), size=intent.size)
+                attempt = self._record_file_ack(previous, attempt, ack)
+            except Exception as failure:
+                # A lost socket or local ACK persistence error must not
+                # authorize a HEAD-based guess, clear, or repeat.
+                raise FileOutputOutcomeUncertain(attempt) from failure
+        artifact = verify_acknowledged_stage_artifact(
+            files, attempt.acknowledged, intent.content_sha256, "application/octet-stream",
+            max_bytes=intent.size, timeout=verification_timeout, window_bytes=window_bytes)
+        stage_intent = StageOutputIntent(intent.candidate, intent.transform_sha256, intent.stage_id,
+                                         intent.destination_table_id, (artifact,))
+
+        def mark(value):
+            exact = StageOutputIntent.from_wire(value)
+            first_stage = self._transition_file_to_stage(previous, attempt, exact)
+            if self.pending_stage_output(previous) != exact:
+                raise DatasetReadError("Original Stage attempt changed before dispatch")
+            return first_stage
+
+        return stage_intent, submit_or_observe_stage_output(stage, stage_intent, mark)
+
     def pending_stage_output(self, previous: ApplicationCheckpoint):
         """Load only the current owner's exact durable attempt; no network I/O."""
         from ._output import StageOutputIntent
@@ -334,7 +498,12 @@ class LocalCheckpointStore:
             raise DatasetReadError("Application progress changed or original owner was fenced")
         if row[1] is None:
             return None
-        intent = StageOutputIntent.from_wire(json.loads(row[1]))
+        value = json.loads(row[1])
+        if type(value) is not dict:
+            raise DatasetReadError("Stored pending output is not a canonical application attempt")
+        if value.get("version") == 2:
+            raise DatasetReadError("Original FILE attempt is pending; Stage requires a verified immutable ACK")
+        intent = StageOutputIntent.from_wire(value)
         self._intent_candidate(previous, intent)
         if self._intent_wire(intent) != row[1]:
             raise DatasetReadError("Stored Stage intent differs from exact canonical attempt")
@@ -361,10 +530,7 @@ class LocalCheckpointStore:
                 return False
             if candidate != intent.candidate:
                 raise DatasetReadError("Only the current original owner may reserve a fresh Stage output")
-            changed = con.execute("""UPDATE main.pangrova_application_checkpoint SET pending_stage_output=?
-                                  WHERE selection=? AND shard=? AND epoch=? AND wire=? AND pending_stage_output IS NULL""",
-                                  (encoded, *identity, row[0]))
-            self._require_exact_write(con, changed, identity, (row[0], encoded))
+            self._replace_pending(con, identity, row, encoded)
         return True
 
     def submit_stage_output(self, previous: ApplicationCheckpoint, stage, intent):
