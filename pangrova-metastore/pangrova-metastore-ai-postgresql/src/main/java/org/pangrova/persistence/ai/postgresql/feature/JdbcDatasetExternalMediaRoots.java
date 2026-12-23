@@ -293,6 +293,68 @@ final class JdbcDatasetExternalMediaRoots {
         }
     }
 
+    /**
+     * Stage the original immutable declaration on its existing Dataset pages before any provider proof.
+     * Historical pre-intake versions keep their existing published receipt format.
+     */
+    static void stageInlineDeclaration(Connection connection, Key key, String definitionJson) throws SQLException {
+        var document = CanonicalJsonMapper.readValueUnchecked(definitionJson, JsonNode.class);
+        var declared = document.get("external_media");
+        if (declared == null) return;
+        var declaration = DatasetExternalMediaManifest.Declaration.readExact(declared.toString());
+        try (var marker = connection.prepareStatement("UPDATE training_dataset_lifecycle "
+                + "SET external_media_intake_required=true" + WHERE_KEY + " AND state='DEFINED'")) {
+            bindKey(marker, key, 1);
+            one(marker, "enroll original immutable media declaration pages");
+        }
+        try (var insert = connection.prepareStatement("INSERT INTO " + PAGES
+                + " (tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,declaration,declaration_sha256)"
+                + " SELECT ?,?,?,?,?,?,payload,encode(sha256(convert_to(payload::text,'UTF8')),'hex')"
+                + " FROM (VALUES (CAST(? AS jsonb))) AS page(payload)")) {
+            var members = declaration.members();
+            for (int start = 0; start < members.size(); start += MAX_PAGE_MEMBERS) {
+                int i = bindKey(insert, key, 1);
+                insert.setInt(i++, start / MAX_PAGE_MEMBERS);
+                var page = members.subList(start, Math.min(start + MAX_PAGE_MEMBERS, members.size()));
+                var managed = new java.util.HashMap<String, java.util.UUID>();
+                page.forEach(member -> Optional.ofNullable(declaration.managedPublications().get(member.memberId()))
+                        .ifPresent(publication -> managed.put(member.memberId(), publication)));
+                insert.setString(i, CanonicalJsonMapper.writeValueAsStringUnchecked(
+                        new DatasetExternalMediaManifest.Declaration(page, managed)));
+                one(insert, "record exact immutable Dataset media declaration page");
+            }
+        }
+    }
+
+    private static boolean hasIntake(Connection connection, Key key) throws SQLException {
+        try (var query = connection.prepareStatement(
+                "SELECT external_media_intake_required FROM training_dataset_lifecycle" + WHERE_KEY)) {
+            bindKey(query, key, 1);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw invalidPages();
+                return rows.getBoolean(1);
+            }
+        }
+    }
+
+    private static void requireDeclaredPage(Connection connection, Key key, int ordinal,
+            DatasetExternalMediaManifest manifest, List<DatasetExternalMediaManifest.Member> members)
+            throws SQLException {
+        try (var query = connection.prepareStatement("SELECT declaration::text,declaration_sha256 FROM "
+                + PAGES + WHERE_KEY + " AND ordinal=? AND members IS NULL")) {
+            query.setInt(bindKey(query, key, 1), ordinal);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next() || rows.getString(1) == null
+                        || !Sha256Digests.equalSha256(Sha256Digests.sha256Hex(rows.getString(1)), rows.getString(2))) {
+                    throw invalidPages();
+                }
+                var original = DatasetExternalMediaManifest.Declaration.readExact(rows.getString(1));
+                original.require(new DatasetExternalMediaManifest(manifest.definitionSha256(),
+                        manifest.retainThrough(), members));
+            }
+        }
+    }
+
     static void insert(Connection connection, Key key, DatasetExternalMediaManifest manifest,
             Optional<DatasetExternalMediaQualityDecision> quality, Optional<DerivationReceipt> derivation, Instant now)
             throws SQLException {
@@ -326,17 +388,45 @@ final class JdbcDatasetExternalMediaRoots {
         } finally {
             commitments.free();
         }
+        if (hasIntake(connection, key)) {
+            fillStagedProofPages(connection, key, manifest, pages);
+        } else {
+            insertHistoricalProofPages(connection, key, members, pages);
+        }
+    }
+
+    private static void fillStagedProofPages(Connection connection, Key key, DatasetExternalMediaManifest manifest,
+            List<String> commitments) throws SQLException {
+        var members = manifest.members();
+        try (var statement = connection.prepareStatement("UPDATE " + PAGES
+                + " SET members=CAST(? AS jsonb),page_sha256=?" + WHERE_KEY
+                + " AND ordinal=? AND members IS NULL AND declaration IS NOT NULL")) {
+            for (int ordinal = 0; ordinal < commitments.size(); ordinal++) {
+                int start = ordinal * MAX_PAGE_MEMBERS;
+                var page = members.subList(start, Math.min(start + MAX_PAGE_MEMBERS, members.size()));
+                requireDeclaredPage(connection, key, ordinal, manifest, page);
+                statement.setString(1, CanonicalJsonMapper.writeValueAsStringUnchecked(page));
+                statement.setString(2, commitments.get(ordinal));
+                statement.setInt(bindKey(statement, key, 3), ordinal);
+                one(statement, "record original verified Dataset media page");
+            }
+        }
+    }
+
+    private static void insertHistoricalProofPages(Connection connection, Key key,
+            List<DatasetExternalMediaManifest.Member> members, List<String> commitments) throws SQLException {
+        // Only definitions created before this intake migration have no durable declaration pages.
         try (var statement = connection.prepareStatement("INSERT INTO " + PAGES
                 + "(tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,members,page_sha256) "
                 + "VALUES(?,?,?,?,?,?,CAST(? AS jsonb),?)")) {
-            for (int ordinal = 0; ordinal < pages.size(); ordinal++) {
+            for (int ordinal = 0; ordinal < commitments.size(); ordinal++) {
                 int start = ordinal * MAX_PAGE_MEMBERS;
                 var page = members.subList(start, Math.min(start + MAX_PAGE_MEMBERS, members.size()));
                 int i = bindKey(statement, key, 1);
                 statement.setInt(i++, ordinal);
                 statement.setString(i++, CanonicalJsonMapper.writeValueAsStringUnchecked(page));
-                statement.setString(i, pages.get(ordinal));
-                one(statement, "record immutable external Dataset media page");
+                statement.setString(i, commitments.get(ordinal));
+                one(statement, "record immutable historical Dataset media page");
             }
         }
     }

@@ -658,6 +658,22 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         var frozen = enroll(store, "tenant-a", "paged", Optional.of(declaration), Optional.of(policy));
         var cohort = frozen.cohort();
         var key = cohort.definition().key();
+        assertThat(store(db).externalMediaPage(key, 0)).isEmpty();
+        try (var c = db.getConnection(); var statement = c.createStatement()) {
+            try (var rows = statement.executeQuery("""
+                    SELECT count(*),count(members),count(declaration_sha256)
+                    FROM training_dataset_external_media_pages WHERE dataset_name='paged'
+                    """)) {
+                rows.next();
+                assertThat(rows.getInt(1)).isEqualTo(17);
+                assertThat(rows.getInt(2)).isZero();
+                assertThat(rows.getInt(3)).isEqualTo(17);
+            }
+            assertThatThrownBy(() -> statement.executeUpdate("""
+                    UPDATE training_dataset_external_media_pages SET declaration='{}'::jsonb
+                    WHERE dataset_name='paged' AND ordinal=0
+                    """)).hasMessageContaining("page is immutable");
+        }
         var root = new DatasetExternalMediaManifest(frozen.logical().definitionSha256(),
                 cohort.definition().retentionUntil(), originals.stream()
                         .map(m -> m.prove(staged, m.objectSha256(), cohort.definition().retentionUntil())).toList());

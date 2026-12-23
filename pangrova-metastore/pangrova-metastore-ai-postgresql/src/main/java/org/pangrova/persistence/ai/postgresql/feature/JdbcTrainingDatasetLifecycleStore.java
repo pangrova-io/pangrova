@@ -99,6 +99,8 @@ public final class JdbcTrainingDatasetLifecycleStore
                 JdbcFeatureCatalogStore.insertTrainingDataset(connection, catalogVersion);
                 JdbcDatasetDefinitions.insertDefinition(connection, definition, now);
                 JdbcDatasetSourceHolds.insert(connection, definition.key(), holds);
+                JdbcDatasetExternalMediaRoots.stageInlineDeclaration(
+                        connection, definition.key(), catalogVersion.definitionJson());
                 return require(connection, definition.key(), false);
             });
         } catch (AiControlException possibleRace) {
