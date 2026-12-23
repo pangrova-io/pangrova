@@ -155,6 +155,67 @@ class TorchFlightTest(unittest.TestCase):
         self.assertEqual(self.rest.opened, sum(event[0] == "DELETE" for event in self.rest.events))
 
 
+    def test_confirmed_resume_after_rank_reassignment_and_real_optimizer_checkpoint(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from pangrova.integrations._checkpoint import ApplicationCheckpoint, LocalCheckpointStore
+        from pangrova.integrations.torch_checkpoint import LocalTorchCheckpoint, TorchCPUState
+        from pangrova.dataset import DatasetReadError
+        selection = InputSelection(self.manifest, "MATERIALIZED", ("id",), self.budget, 0, 7)
+        shard = selection.shard(0, 2)
+        initial = ApplicationCheckpoint.begin(shard, "rank-0", epoch=7)
+        with patch.dict(os.environ, self.env), TemporaryDirectory() as directory:
+            model = torch.nn.Linear(1, 1)
+            optimizer = torch.optim.SGD(model.parameters(), lr=0.2, momentum=0.9)
+            store = LocalCheckpointStore(Path(directory) / "app.sqlite")
+            local = LocalTorchCheckpoint(store, max_bytes=65536)
+            store.enroll(initial)
+            reader = iter(PangrovaIterableDataset(selection, self.factory, shard_count=2, epoch=7))
+            draft = next(reader)
+            reader.close()
+            self.assertEqual(draft["previous"], initial.cursor)
+            # Perform a real deterministic CPU optimizer step. Arrival alone
+            # leaves the original persisted cursor unchanged.
+            optimizer.zero_grad()
+            model(torch.ones((2, 1))).square().mean().backward()
+            optimizer.step()
+            self.assertEqual(store.read(initial), initial)
+            payload = TorchCPUState.capture(model, optimizer, max_bytes=65536)
+            with self.assertRaises(ValueError):
+                TorchCPUState.capture(model, optimizer, max_bytes=8)
+            committed = local.acknowledge(initial, draft["candidate"], payload)
+            expected = torch.rand(3)
+            recovered = store.handoff(committed, "replacement")
+            with self.assertRaisesRegex(DatasetReadError, "fenced"):
+                local.acknowledge(initial, draft["candidate"], payload)
+            checkpoint, restored = local.read(recovered)
+            restored_model = torch.nn.Linear(1, 1)
+            restored_optimizer = torch.optim.SGD(restored_model.parameters(), lr=1.0, momentum=0.9)
+            restored.restore(checkpoint, restored_model, restored_optimizer, max_bytes=65536)
+            self.assertTrue(torch.equal(torch.rand(3), expected))
+            for actual, wanted in zip(restored_model.parameters(), model.parameters(), strict=True):
+                self.assertTrue(torch.equal(actual, wanted))
+            self.assertEqual(restored_optimizer.param_groups[0]["lr"], 0.2)
+            self.assertTrue(torch.equal(next(iter(restored_optimizer.state.values()))["momentum_buffer"],
+                                        next(iter(optimizer.state.values()))["momentum_buffer"]))
+            with self.assertRaises(DatasetReadError):
+                replace(restored, torch_rng=b"invalid").restore(checkpoint, restored_model,
+                                                               restored_optimizer, max_bytes=65536)
+            with self.assertRaises(ValueError):
+                PangrovaIterableDataset(selection, self.factory, shard_count=2,
+                                        epoch=8, application_checkpoints=(checkpoint,))
+            with patch.dict(os.environ, {"RANK": "0", "WORLD_SIZE": "2"}):
+                remaining = list(PangrovaIterableDataset(selection, self.factory, shard_count=2,
+                                                         epoch=7, application_checkpoints=(checkpoint,)))
+            self.assertEqual([x["start"] for x in remaining],
+                             [] if checkpoint.cursor.complete else [checkpoint.cursor.next_position])
+            with patch.dict(os.environ, {"RANK": "1", "WORLD_SIZE": "2"}):
+                other = list(PangrovaIterableDataset(selection, self.factory, shard_count=2,
+                                                     epoch=7, application_checkpoints=(checkpoint,)))
+            self.assertEqual(sum(x["stop"] - x["start"] for x in other), selection.shard(1, 2).request.stop
+                             - selection.shard(1, 2).request.start)
+
+
 class TorchPhysicalFlightTest(unittest.TestCase):
     def test_physical_verified_draft_keeps_the_original_cursor_uncommitted(self):
         from test_dataset_locator import _Flight, _batch, INITIAL, SCHEMA, WIRE

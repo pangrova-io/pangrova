@@ -17,6 +17,8 @@ import pyarrow.compute as pc
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
 
+from ._checkpoint import ApplicationCheckpoint
+from ..dataset import DatasetRangeCheckpoint
 from ._input import InputSelection, PhysicalInputShard, WorkerClientFactory
 from ._numeric import dense_column
 from ._reader import open_physical_shard_pages, open_shard_batches
@@ -213,7 +215,7 @@ class PangrovaIterableDataset(IterableDataset):
     def __init__(self, selection: InputSelection, client_factory: WorkerClientFactory, *,
                  shard_count=1, worker_slots=1, columns=None, media_columns=(),
                  output_max_bytes=16 * 1024 * 1024, physical_shards=(),
-                 physical_schema=None, physical_checkpoints=()):
+                 physical_schema=None, physical_checkpoints=(), application_checkpoints=(), epoch=0):
         super().__init__()
         if not isinstance(selection, InputSelection) or not isinstance(client_factory, WorkerClientFactory):
             raise ValueError("Use an exact input selection and a named worker-local client factory")
@@ -245,6 +247,7 @@ class PangrovaIterableDataset(IterableDataset):
                            or shard.selection != selection for shard in self.physical_shards)
                     or len({shard.shard_id for shard in self.physical_shards}) != len(self.physical_shards)):
                 raise ValueError("Physical work requires bounded original members and their exact schema")
+            self.physical_shards = tuple(sorted(self.physical_shards, key=lambda shard: shard.shard_id))
             self.physical_checkpoints = dict(cursors)
             if (len(self.physical_checkpoints) != len(cursors)
                     or not self.physical_checkpoints.keys() <= {s.shard_id for s in self.physical_shards}
@@ -254,6 +257,25 @@ class PangrovaIterableDataset(IterableDataset):
             raise ValueError("Physical arguments require qualified physical mode")
         else:
             self.physical_checkpoints = {}
+        checkpoints = tuple(application_checkpoints)
+        if type(epoch) is not int or not 0 <= epoch < 1 << 63:
+            raise ValueError("Epoch must be a canonical nonnegative integer")
+        if any(not isinstance(c, ApplicationCheckpoint) or c.epoch != epoch for c in checkpoints):
+            raise ValueError("Only exact application checkpoints from the selected epoch may resume")
+        self.application_checkpoints = {c.shard_id: c for c in checkpoints}
+        if len(self.application_checkpoints) != len(checkpoints) or (checkpoints and cursors):
+            raise ValueError("Supply one confirmed checkpoint authority per shard")
+        if selection.mode == "PHYSICAL":
+            assigned = {s.shard_id: s for s in self.physical_shards}
+        else:
+            assigned = {s.shard_id: s for i in range(shard_count)
+                        if (s := selection.shard(i, shard_count)) is not None}
+        if checkpoints and selection.mode == "SNAPSHOT":
+            raise ValueError("Unordered snapshot cannot resume at application ordinals")
+        for key, value in self.application_checkpoints.items():
+            if key not in assigned:
+                raise ValueError("Checkpoint does not belong to this selection/shard plan")
+            value.require_shard(assigned[key])
 
     def __iter__(self):
         slot = local_loader_slot(self.worker_slots, self.rank)
@@ -261,7 +283,9 @@ class PangrovaIterableDataset(IterableDataset):
         if self.selection.mode == "PHYSICAL":
             for index in range(slot, len(self.physical_shards), slots):
                 shard = self.physical_shards[index]
-                start = self.physical_checkpoints.get(shard.shard_id, shard.start)
+                application = self.application_checkpoints.get(shard.shard_id)
+                start = (application.cursor if application else
+                         self.physical_checkpoints.get(shard.shard_id, shard.start))
                 with open_physical_shard_pages(self.factory, shard, start, self.physical_schema) as pages:
                     for previous, batches, candidate in pages:
                         # One atomic original page draft. Bound converted output
@@ -276,9 +300,17 @@ class PangrovaIterableDataset(IterableDataset):
             shard = self.selection.shard(index, self.shard_count)
             if shard is None:
                 continue
-            with open_shard_batches(self.factory, shard) as batches:
+            application = self.application_checkpoints.get(shard.shard_id)
+            cursor = (application.cursor if application else
+                      DatasetRangeCheckpoint.begin(shard.request) if shard.request is not None else None)
+            with open_shard_batches(self.factory, shard, checkpoint=cursor) as batches:
                 for start, stop, batch in batches:
+                    previous = cursor
+                    # Delivered position is only a draft, not committed output.
+                    candidate = previous.advance(start, stop) if previous is not None else None
                     yield {"shard_id": shard.shard_id, "start": start, "stop": stop,
+                           "previous": previous, "candidate": candidate,
                            "columns": convert_arrow_batch(batch, self.selection.manifest, self.columns,
                                                           output_max_bytes=self.output_max_bytes,
                                                           media_columns=self.media_columns)}
+                    cursor = candidate
