@@ -2659,6 +2659,7 @@ artifacts:
         - pangrova-metastore-jdbc-support
         - pangrova-metastore-query-api
         - pangrova-metastore-security-postgresql
+        - pangrova-protocol
         - pangrova-query
         - pangrova-security-api
         - pangrova-security-codec
@@ -4632,6 +4633,7 @@ artifacts:
         - pangrova-config
         - pangrova-connector-api
         - pangrova-filesystem-api
+        - pangrova-generation-api
         - pangrova-protocol
         - pangrova-security-access
         - pangrova-server-bootstrap
