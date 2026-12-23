@@ -186,6 +186,7 @@ final class FeatureExportStageGraph {
             OperatorBinding sink, int maxAttempts,
             Optional<TrainingExportPartitionPlanner.Allocation> independentAllocation,
             Optional<FixedAllocation> fixedAllocation, long retainedComputeSourceReadBytesPerTask) {
+        requirePhysicalGeneratedInputs(graph);
         requireSourceAllocations(graph, sources);
         if (retainedComputeSourceReadBytesPerTask < 0) {
             throw new IllegalArgumentException("Negative source read budget");
@@ -305,6 +306,47 @@ final class FeatureExportStageGraph {
         return job + ":stage:" + stage + ":partition:" + partition;
     }
 
+    /**
+     * Until the durable export owns an actual retained generated-publication input, an ASYNC
+     * virtual column must not be exported as the underlying physical placeholder.
+     */
+    private static void requirePhysicalGeneratedInputs(AuthorizedStageGraph graph) {
+        for (var stage : graph.stages()) {
+            var deferred = new java.util.HashMap<List<String>, Set<String>>();
+            for (var source : stage.sources()) {
+                if (source.readBinding().isEmpty()) continue;
+                var declaration = source.readBinding().orElseThrow().declaration().requireExactDeclaration();
+                var definitions = org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec.decode(
+                        declaration.properties());
+                var columns = definitions.getDefinitionsList().stream().filter(definition ->
+                        definition.getExecutionMode() == org.pangrova.protocol.v2.ExecutionMode.EXECUTION_MODE_ASYNC)
+                        .map(org.pangrova.protocol.v2.GeneratedColumnDefinition::getTargetColumn)
+                        .collect(java.util.stream.Collectors.toUnmodifiableSet());
+                var table = List.of(source.catalogName(), source.schemaName(), source.tableName());
+                var existing = deferred.putIfAbsent(table, columns);
+                if (existing != null && !existing.equals(columns)) {
+                    throw new IllegalArgumentException("Durable export has conflicting generated declarations");
+                }
+            }
+            if (deferred.values().stream().allMatch(Set::isEmpty)) continue;
+            try {
+                var plan = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(stage.serializedPlan().planBytes());
+                org.pangrova.protocol.generation.GeneratedValuesOverlayPlanBinder.resolve(plan, reads -> {
+                    for (var site : reads) {
+                        var columns = deferred.get(site.read().getNamedTable().getNamesList());
+                        if (columns != null && columns.stream().anyMatch(site::usesColumn)) {
+                            throw new IllegalArgumentException(
+                                    "Durable export requires its retained generated-value publication for ASYNC input");
+                        }
+                    }
+                    return List.of();
+                });
+            } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                throw new IllegalArgumentException("Durable export has invalid generated-column scan plan", malformed);
+            }
+        }
+    }
+
     static void requireAdmitted(AuthorizedStageGraph graph, String sourceId) {
         requireAdmitted(graph, Set.of(sourceId));
     }
@@ -328,6 +370,7 @@ final class FeatureExportStageGraph {
             }
             stage.sources().forEach(source -> observed.add(source.qualifiedName()));
         }
+        requirePhysicalGeneratedInputs(graph);
         if (!observed.equals(sourceIds)) {
             throw new IllegalArgumentException("Protected Dataset stage graph omits an enrolled source");
         }
