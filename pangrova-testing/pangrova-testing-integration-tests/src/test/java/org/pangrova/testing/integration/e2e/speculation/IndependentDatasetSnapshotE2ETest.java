@@ -76,25 +76,31 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                     processes.command("CREATE SCHEMA IF NOT EXISTS dataset_lance.default", FLIGHT);
                 }
                 processes.startSecondWorker();
-                processes.command("CREATE TABLE " + source + " (id BIGINT, tensor VARBINARY, empty_tensor VARBINARY)",
+                processes.command("CREATE TABLE " + source
+                        + " (id BIGINT, tensor VARBINARY, empty_tensor VARBINARY, tensor_shape ARRAY(INTEGER))",
                         FLIGHT);
                 processes.command("INSERT INTO " + source
-                        + " VALUES (1, X'000000003f800000c020000040500000', X''),"
-                        + " (2, CAST(NULL AS VARBINARY), CAST(NULL AS VARBINARY)),"
-                        + " (3, X'41100000000000004100000040e00000', X'')", FLIGHT);
+                        + " VALUES (1, X'000000003f800000c020000040500000', X'', ARRAY[1,4]),"
+                        + " (2, CAST(NULL AS VARBINARY), CAST(NULL AS VARBINARY), CAST(NULL AS ARRAY(INTEGER))),"
+                        + " (3, X'41100000000000004100000040e00000', X'', ARRAY[4,1])", FLIGHT);
                 long snapshot = lance ? metadataScalar(processes, "SELECT visible_version FROM managed_source_heads "
                         + "WHERE table_id=?", lanceIncarnation(processes))
                         : scalar(processes, "SELECT snapshot_id FROM " + source + "$refs WHERE name='main'");
                 assertThat(snapshot).isPositive();
                 processes.command("INSERT INTO " + source
-                        + " VALUES (4, X'3f8000003f8000003f8000003f800000', X'')", FLIGHT);
+                        + " VALUES (4, X'3f8000003f8000003f8000003f800000', X'', ARRAY[2,2])", FLIGHT);
 
                 var definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
                         "source_snapshots", Map.of(source, Long.toString(snapshot)),
-                        "source_query", "SELECT id, tensor, empty_tensor FROM " + source,
-                        "schema", Map.of("id", "BIGINT", "tensor", "VARBINARY", "empty_tensor", "VARBINARY"),
+                        "source_query", "SELECT id, tensor, empty_tensor, tensor AS variable_tensor, tensor_shape FROM "
+                                + source,
+                        "schema", Map.of("id", "BIGINT", "tensor", "VARBINARY", "empty_tensor", "VARBINARY",
+                                "variable_tensor", "VARBINARY", "tensor_shape", "ARRAY(INTEGER)"),
                         "lineage", List.of(source), "retention_until_epoch_ms",
                         Instant.now().plus(Duration.ofMinutes(4)).toEpochMilli(), "read_strategy", "SNAPSHOT",
+                        "variable_tensor_columns", Map.of("variable_tensor",
+                                Map.of("shape_column", "tensor_shape", "dtype", "float32",
+                                        "axes", List.of("height", "width"), "byte_order", "big", "unit", "mm")),
                         "tensor_columns", Map.of(
                                 "tensor", Map.of("dtype", "float32", "shape", List.of(2, 2),
                                         "axes", List.of("height", "width"), "byte_order", "big", "unit", "mm"),
@@ -106,6 +112,7 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                 var metadata = new Api(processes).get(API);
                 assertThat(metadata.path("state").asText()).isEqualTo("PUBLISHED");
                 assertThat(metadata.path("tensorColumns").size()).isEqualTo(2);
+                assertThat(metadata.path("variableTensorColumns").size()).isEqualTo(1);
                 processes.verifyInstalledFixedTensorClient(metadata.path("manifestSha256").asText(),
                         catalog, Long.toString(snapshot));
                 processes.query("ALTER TRAINING DATASET " + DATASET + " RETIRE VERSION 1", FLIGHT);

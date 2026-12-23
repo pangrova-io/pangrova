@@ -4,7 +4,11 @@ import os
 import sys
 
 from pangrova import Client
-from pangrova.dataset_client import get_snapshot_dataset_manifest, iter_dataset_tensor_batches
+from pangrova.dataset_client import (
+    get_snapshot_dataset_manifest,
+    iter_dataset_tensor_batches,
+    iter_dataset_variable_tensor_batches,
+)
 
 
 def connect():
@@ -45,6 +49,27 @@ def verify(manifest_sha, source_catalog, snapshot):
     expected = [(0.0, 1.0, -2.5, 3.25), (9.0, 0.0, 8.0, 7.0)]
     if len(observed) != 3 or observed.count(None) != 1 or sorted(row for row in observed if row is not None) != expected:
         raise AssertionError("Native Flight tensor values differ from the original SQL fixtures")
+    variable, = manifest.variable_tensor_columns
+    if (variable.column, variable.shape_column, variable.axes, variable.unit, variable.byte_order) != (
+        "variable_tensor", "tensor_shape", ("height", "width"), "mm", "big",
+    ):
+        raise AssertionError("Variable tensor declaration differs from the published original")
+    variable_values = []
+    nulls = 0
+    with iter_dataset_variable_tensor_batches(connect, manifest, timeout=60) as batches:
+        for columns in batches:
+            for tensor in columns["variable_tensor"]:
+                if tensor is None:
+                    nulls += 1
+                else:
+                    if tensor.flags.writeable:
+                        raise AssertionError("Variable tensor view must be readonly")
+                    variable_values.append((tensor.shape, tuple(tensor.flat)))
+    if nulls != 1 or sorted(variable_values) != [
+        ((1, 4), (0.0, 1.0, -2.5, 3.25)),
+        ((4, 1), (9.0, 0.0, 8.0, 7.0)),
+    ]:
+        raise AssertionError("Variable Native Flight shapes or values differ from the retained SQL rows")
     print(f"Fixed tensor manifest={manifest_sha} rows=3")
 
 

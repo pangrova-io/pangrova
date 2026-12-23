@@ -1075,6 +1075,24 @@ class DatasetClientTest(unittest.TestCase):
                     next(stream)
             self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
 
+    def test_variable_tensor_rejects_caller_override_and_changed_publication_before_open(self):
+        with self.rest.client() as client:
+            self._snapshot(client)
+            self.rest.manifest.update(columns=["tensor", "shape"], variableTensorColumns=[{
+                "column": "tensor", "shapeColumn": "shape", "dtype": "int16", "axes": ["height", "width"],
+                "byteOrder": "big", "unit": "mm",
+            }])
+            snapshot = get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
+        alternate = DatasetVariableTensorLayout("tensor", "shape", "int16", ("height", "width"), "big", "cm")
+        with self.assertRaisesRegex(ValueError, "differ from the original"):
+            with iter_dataset_variable_tensor_batches(self.rest.client, snapshot, (alternate,)):
+                self.fail("Unexpected variable tensor grant")
+        self.rest.manifest["variableTensorColumns"][0]["byteOrder"] = "little"
+        with self.assertRaisesRegex(ProtocolError, "differs from the exact published"):
+            with iter_dataset_variable_tensor_batches(self.rest.client, snapshot):
+                self.fail("Unexpected variable tensor grant")
+        self.assertFalse(any(method == "POST" for method, _ in self.rest.events))
+
     def test_fixed_tensor_uses_original_rest_and_flight_and_rejects_bad_lengths(self):
         import struct
 
