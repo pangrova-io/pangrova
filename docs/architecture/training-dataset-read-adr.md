@@ -341,6 +341,24 @@ root, and compares the observed output schema and Worker-proved digests with
 the recipe. Inputs are checked again before the original publication commits.
 This records which program/version and inputs the submitter declares; it does
 not execute an external program or independently certify an external review.
+
+For an already-published native ASYNC embedding column, a recipe can also
+name its exact generated-value receipt with `nativeGeneratedValue`:
+`artifactId`, `generation`, `sourceId`, `sourceSnapshot`,
+`manifestSha256`, `targetColumn` and `modelSignatureSha256`.
+The existing generated-value owner must resolve the single primary source
+and its retained direct-projection VECTOR column, complete source split
+coverage, original dispatch/model artifact and signature, ordered input
+columns and physical row-locator contract. Admission, fresh publication and
+data delivery fail closed on a missing or unauthorized original receipt.
+Recipes without this optional contract retain their earlier external
+derivation semantics and are not upgraded to native model evidence.
+The native-generated derivation form is not yet admitted for new creation
+or data delivery: a valid original generation is necessary but insufficient.
+An authorized, fenced Worker must return the original immutable per-row input
+witnesses and the Stage owner must reconcile the exact selected-byte roster
+before this form can publish. The current implementation fails closed rather
+than treating a correct model receipt as input provenance.
 The existing annotation controls can restrict a derived release to specific
 approved revisions. Subsequent withdrawal blocks further protected media
 delivery along that data lineage without mutating or deleting its immutable receipts.

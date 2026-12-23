@@ -22,7 +22,28 @@ import java.util.stream.Collectors;
 /** References an already published original input and an immutable proved derived-media output roster. */
 record DatasetExternalMediaDerivation(Input original, Input supersedes, String programVersion, String programSha256,
         String parametersSha256, String modelSha256, String outputSchemaSha256, Map<String, String> outputMembers,
-        @JsonInclude(JsonInclude.Include.NON_EMPTY) List<Approval> annotationApprovals) {
+        @JsonInclude(JsonInclude.Include.NON_EMPTY) List<Approval> annotationApprovals,
+        @JsonInclude(JsonInclude.Include.NON_NULL) NativeGeneratedValue nativeGeneratedValue) {
+
+    /** Caller nominates the exact existing generated publication; this is not proof by itself. */
+    record NativeGeneratedValue(String artifactId, String generation, String sourceId, String sourceSnapshot,
+            String manifestSha256, String targetColumn, String modelSignatureSha256) {
+        private static final int MAX_ID_BYTES = 2048;
+
+        NativeGeneratedValue {
+            if (!bounded(artifactId, MAX_ID_BYTES) || !bounded(sourceId, MAX_ID_BYTES)
+                    || !bounded(sourceSnapshot, 1024) || !bounded(targetColumn, 128)
+                    || !Sha256Digests.isSha256Hex(generation) || !Sha256Digests.isSha256Hex(manifestSha256)
+                    || !Sha256Digests.isSha256Hex(modelSignatureSha256)) {
+                throw invalid("Native generated media requires exact bounded publication identity");
+            }
+        }
+
+        private static boolean bounded(String value, int maximum) {
+            return value != null && !value.isBlank() && value.getBytes(
+                    java.nio.charset.StandardCharsets.UTF_8).length <= maximum;
+        }
+    }
 
     record Approval(UUID annotationId, UUID eventId, String annotationSha256) {
         Approval {
@@ -35,7 +56,14 @@ record DatasetExternalMediaDerivation(Input original, Input supersedes, String p
     DatasetExternalMediaDerivation(Input original, Input supersedes, String programVersion, String programSha256,
             String parametersSha256, String modelSha256, String outputSchemaSha256, Map<String, String> outputMembers) {
         this(original, supersedes, programVersion, programSha256, parametersSha256, modelSha256, outputSchemaSha256,
-                outputMembers, List.of());
+                outputMembers, List.of(), null);
+    }
+
+    DatasetExternalMediaDerivation(Input original, Input supersedes, String programVersion, String programSha256,
+            String parametersSha256, String modelSha256, String outputSchemaSha256, Map<String, String> outputMembers,
+            List<Approval> annotationApprovals) {
+        this(original, supersedes, programVersion, programSha256, parametersSha256, modelSha256, outputSchemaSha256,
+                outputMembers, annotationApprovals, null);
     }
     record Input(String catalog, String schema, String dataset, long version, String manifestSha256,
             String mediaRootSha256) {
@@ -67,6 +95,9 @@ record DatasetExternalMediaDerivation(Input original, Input supersedes, String p
         if (modelSha256 != null) {
             Sha256Digests.requireSha256(modelSha256, "derivation model");
         }
+        if (nativeGeneratedValue != null && !Sha256Digests.isSha256Hex(modelSha256)) {
+            throw invalid("Native generated media requires an exact model artifact digest");
+        }
         Sha256Digests.requireSha256(outputSchemaSha256, "derivation output schema");
         outputMembers = Map.copyOf(outputMembers);
         if (outputMembers.isEmpty() || outputMembers.size() > DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS) {
@@ -90,9 +121,12 @@ record DatasetExternalMediaDerivation(Input original, Input supersedes, String p
 
     static DatasetExternalMediaDerivation read(JsonNode node, DatasetExternalMediaManifest.Declaration declaration) {
         try {
-            if (!(node instanceof ObjectNode recipe) || !(recipe.size() == 8 && !recipe.has("annotationApprovals")
-                    || recipe.size() == 9 && recipe.path("annotationApprovals").isArray()
-                            && !recipe.path("annotationApprovals").isEmpty())
+            if (!(node instanceof ObjectNode recipe)
+                    || recipe.size() != 8 + (recipe.has("annotationApprovals") ? 1 : 0)
+                            + (recipe.has("nativeGeneratedValue") ? 1 : 0)
+                    || (recipe.has("annotationApprovals") && (!recipe.path("annotationApprovals").isArray()
+                            || recipe.path("annotationApprovals").isEmpty()))
+                    || (recipe.has("nativeGeneratedValue") && !recipe.path("nativeGeneratedValue").isObject())
                     || !node.path("outputMembers").isObject()
                     || node.path("outputMembers").size() != declaration.members().size()) {
                 throw new IllegalArgumentException("Derived output does not cover its declaration");
@@ -100,6 +134,9 @@ record DatasetExternalMediaDerivation(Input original, Input supersedes, String p
             var normalized = recipe.deepCopy();
             if (!normalized.has("annotationApprovals")) {
                 normalized.putArray("annotationApprovals");
+            }
+            if (!normalized.has("nativeGeneratedValue")) {
+                normalized.putNull("nativeGeneratedValue");
             }
             var bound = CanonicalJsonMapper.readExactValueUnchecked(
                     normalized.toString(), DatasetExternalMediaDerivation.class);

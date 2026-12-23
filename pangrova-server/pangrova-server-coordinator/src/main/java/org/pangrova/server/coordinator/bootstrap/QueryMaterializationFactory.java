@@ -151,7 +151,8 @@ final class QueryMaterializationFactory {
                 dependencies.releasePolicies().datasetPhysicalServing()
                         .orElseGet(DatasetPhysicalServingPolicy::unavailable),
                 dependencies.config().trainingDatasetSourceReadBytesPerTask(), publicOssBlobRest,
-                externalMediaProofs(database, audit), publicOssTensor);
+                externalMediaProofs(database, audit), publicOssTensor,
+                java.util.Optional.of(artifactStores.generatedPublications(database)));
         return compiler -> new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                 lifecycle, dependencies.artifactBuildStore(), dependencies.accessControl(), compiler,
                 new SnapshotGenerationSplitPlanner(catalog), storage, catalog, dependencies.secretResolver(),

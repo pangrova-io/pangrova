@@ -111,6 +111,32 @@ class DatasetExternalMediaDerivationTest {
                 .hasMessageContaining("derived-media recipe");
     }
 
+    @Test
+    void nativeReceiptExtendsOnlyNewRecipesWithoutChangingHistoricalCanonicalIdentity() throws Exception {
+        var old = recipe();
+        var historical = DatasetExternalMediaDerivation.read(old, declaration());
+        assertThat(historical.nativeGeneratedValue()).isNull();
+        assertThat(CanonicalJsonMapper.readTree(CanonicalJsonMapper.writeValueAsString(historical))).isEqualTo(old);
+        var extended = old.deepCopy().put("modelSha256", "1".repeat(64));
+        var nativeReceipt = extended.putObject("nativeGeneratedValue").put("artifactId", "generation-artifact")
+                .put("generation", "2".repeat(64)).put("sourceId", "lake.training.generated")
+                .put("sourceSnapshot", "42").put("manifestSha256", "3".repeat(64))
+                .put("targetColumn", "embedding").put("modelSignatureSha256", "4".repeat(64));
+        var current = DatasetExternalMediaDerivation.read(extended, declaration());
+        assertThat(current.nativeGeneratedValue().targetColumn()).isEqualTo("embedding");
+        assertThat(CanonicalJsonMapper.readTree(CanonicalJsonMapper.writeValueAsString(current))).isEqualTo(extended);
+        nativeReceipt.put("generation", "not-digest");
+        assertThatThrownBy(() -> DatasetExternalMediaDerivation.read(extended, declaration()))
+                .hasMessageContaining("recipe");
+        nativeReceipt.put("generation", "2".repeat(64));
+        extended.putNull("modelSha256");
+        assertThatThrownBy(() -> DatasetExternalMediaDerivation.read(extended, declaration()))
+                .hasMessageContaining("recipe");
+        extended.putNull("nativeGeneratedValue");
+        assertThatThrownBy(() -> DatasetExternalMediaDerivation.read(extended, declaration()))
+                .hasMessageContaining("recipe");
+    }
+
     private static com.fasterxml.jackson.databind.node.ObjectNode recipe() throws Exception {
         return (com.fasterxml.jackson.databind.node.ObjectNode) CanonicalJsonMapper.readTree("""
                 {"original":{"catalog":"lake","schema":"training","dataset":"original","version":3,

@@ -85,6 +85,7 @@ public final class TrainingDatasetStatementService {
     private final FeatureSourceCompiler compiler;
     private final DurableTabularExportPlanner planner;
     private final TrainingDatasetSourceRetention retention;
+    private final Optional<DatasetNativeGeneratedValueAuthority> nativeGeneratedValues;
     private final DatasetRetainedSourceAuthority.QualificationPlanner qualification;
     private final StorageAuthorityResolver storageAuthority;
     private final DatasetPhysicalServingPolicy servingPolicy;
@@ -153,7 +154,17 @@ public final class TrainingDatasetStatementService {
             DatasetPhysicalServingPolicy servingPolicy, long sourceReadBytesPerComputeTask,
             Optional<TrainingDatasetReadService.OssBlobRestRole> publicOssBlobRest,
             Optional<DatasetExternalMediaProofs> externalMediaProofs,
-            Optional<org.pangrova.protocol.catalog.LanceOssTensorReadQualification> publicOssTensor) {
+            Optional<org.pangrova.protocol.catalog.LanceOssTensorReadQualification> publicOssTensor,
+            Optional<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildMetadataStore>
+                    generatedValues) {
+        public ExportStorage(String artifactUri, CurrentStorageProfile profiles,
+                DatasetPhysicalServingPolicy servingPolicy, long sourceReadBytesPerComputeTask,
+                Optional<TrainingDatasetReadService.OssBlobRestRole> publicOssBlobRest,
+                Optional<DatasetExternalMediaProofs> externalMediaProofs,
+                Optional<org.pangrova.protocol.catalog.LanceOssTensorReadQualification> publicOssTensor) {
+            this(artifactUri, profiles, servingPolicy, sourceReadBytesPerComputeTask, publicOssBlobRest,
+                    externalMediaProofs, publicOssTensor, Optional.empty());
+        }
         public ExportStorage(String artifactUri, CurrentStorageProfile profiles,
                 DatasetPhysicalServingPolicy servingPolicy, long sourceReadBytesPerComputeTask,
                 Optional<TrainingDatasetReadService.OssBlobRestRole> publicOssBlobRest,
@@ -190,6 +201,7 @@ public final class TrainingDatasetStatementService {
         public ExportStorage {
             Objects.requireNonNull(publicOssBlobRest);
             Objects.requireNonNull(publicOssTensor);
+            Objects.requireNonNull(generatedValues);
             Objects.requireNonNull(externalMediaProofs);
             Objects.requireNonNull(artifactUri);
             Objects.requireNonNull(profiles);
@@ -245,6 +257,8 @@ public final class TrainingDatasetStatementService {
         publicOssBlobRest = storage.publicOssBlobRest();
         publicOssTensor = storage.publicOssTensor();
         externalMediaProofs = storage.externalMediaProofs();
+        nativeGeneratedValues = storage.generatedValues().map(metadata ->
+                new DatasetNativeGeneratedValueAuthority(jobs, metadata, splitPlanner));
         planner = new DurableTabularExportPlanner(splitPlanner, storage.artifactUri(), catalogs, storage.profiles(),
                 storage.sourceReadBytesPerComputeTask());
         retention = new TrainingDatasetSourceRetention(catalogs, paimonSourceAuthority);
@@ -574,6 +588,7 @@ public final class TrainingDatasetStatementService {
         originalOss.ifPresent(original -> requirePublicOssProjection(definition, compiled, original));
         checkOwner.run();
         var output = validator.verifyCompiled(definition, compiled);
+        requireNativeGeneratedReceipt(key.id().tenantId(), definition, compiled, contexts);
         var members = originalOss.map(original -> List.of(original.member()))
                 .orElseGet(() -> enrollMembers(definition.strategy(), compiled, contexts, versionOwner, checkOwner));
         if (mode == DatasetCreationMode.PUBLIC && members.size() > 1
@@ -816,6 +831,7 @@ public final class TrainingDatasetStatementService {
         }
         var externalMedia = TrainingDatasetDefinitionValidator.externalMedia(definition);
         if (externalMedia.isPresent()) {
+            requireNativeGeneratedReceipt(key.id().tenantId(), definition, compiled, publication.contexts());
             var recipe = TrainingDatasetDefinitionValidator.externalMediaDerivation(definition);
             recipe.ifPresent(input -> requireDerivedMediaInput(key, session, definition.retentionUntil(), input));
             var mediaRole = requireExternalMediaRole();
@@ -897,6 +913,22 @@ public final class TrainingDatasetStatementService {
                 "principal", subject.principal(), "groups", subject.groups().stream().sorted().toList(),
                 "attributes", subject.attributes())), com.fasterxml.jackson.databind.JsonNode.class);
         return org.pangrova.ai.control.feature.DatasetDefinitionJson.fragmentSha256(canonical);
+    }
+
+    private void requireNativeGeneratedReceipt(String tenant, TrainingDatasetDefinitionValidator.Definition definition,
+            AuthorizedRelation relation, List<TrainingDatasetSourceRetention.SourceContext> contexts) {
+        TrainingDatasetDefinitionValidator.externalMediaDerivation(definition).ifPresent(recipe -> {
+            if (recipe.nativeGeneratedValue() == null) return;
+            if (contexts.size() != 1) throw invalid("Native generated receipt requires one retained Dataset source");
+            var authority = nativeGeneratedValues.orElseThrow(
+                    () -> invalid("Native generated receipt requires its original publication owner"));
+            try {
+                authority.require(tenant, recipe, definition, relation, contexts.get(0),
+                        exactSelection(relation, definition.primary()));
+            } catch (IllegalArgumentException malformedReceipt) {
+                throw invalid(malformedReceipt.getMessage());
+            }
+        });
     }
 
     private void requireDerivedMediaInput(Key target, QuerySession session, Instant outputHorizon,
@@ -2423,6 +2455,10 @@ public final class TrainingDatasetStatementService {
                                 ? vectorFingerprint(version.definition(), candidate, intent, compiled.members())
                                 : snapshotFingerprint(version.definition(), candidate, intent, sourceIdentity))) {
             throw invalid("Dataset snapshot manifest or policy identity changed");
+        }
+        if (deliveringData) {
+            requireNativeGeneratedReceipt(key.id().tenantId(), compiled.definition(), compiled.relation(),
+                    compiled.contexts());
         }
         var fence = DatasetRetainedSourceAuthority.pinnedFence(version, candidate, members, compiled.relation(),
                 validateOwner);
