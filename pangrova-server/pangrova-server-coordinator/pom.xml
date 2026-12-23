@@ -50,13 +50,11 @@
 
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-openai</artifactId><scope>runtime</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-server-bootstrap</artifactId></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-materialization-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-indexing-postgresql</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-indexing-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-catalog-postgresql</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-jdbc-support</artifactId></dependency>
 
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-catalog-api</artifactId></dependency>
 
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metadata-api</artifactId></dependency>
 
@@ -99,18 +97,15 @@
 
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-query-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-connector-api</artifactId></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-scheduler-strategies-builtin</artifactId><scope>runtime</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-scheduler-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-observability-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-observability-instrumentation</artifactId></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-observability-noop</artifactId></dependency>
 
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-transport-flight</artifactId><version>${project.version}</version><type>test-jar</type><classifier>tests</classifier><scope>test</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-transport-flight</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-coordination-control</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-coordination-control</artifactId>
             <version>${project.version}</version><type>test-jar</type><classifier>tests</classifier><scope>test</scope></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-streaming-worker</artifactId><scope>test</scope></dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-ai-api</artifactId>
@@ -181,10 +176,6 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-config</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-operations</artifactId>
         </dependency>
         <dependency>
             <groupId>io.github.resilience4j</groupId>
@@ -307,10 +298,6 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-governance-runtime</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-governance-quality-sql</artifactId>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
@@ -621,6 +608,7 @@
                                 <include>org/pangrova/server/coordinator/bootstrap/LanceIndexedCompactionFixtureManifest*.class</include>
                                 <include>org/pangrova/server/coordinator/bootstrap/ExternalIcebergPlanningFixture*.class</include>
                                 <include>org/pangrova/server/coordinator/bootstrap/SdkCompactionFixtureManifest*.class</include>
+                                <include>org/pangrova/server/coordinator/bootstrap/CoordinatorCdcTestDriver*.class</include>
                             </includes>
                             <archive>
                                 <manifestEntries>

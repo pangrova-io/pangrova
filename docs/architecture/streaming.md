@@ -241,7 +241,7 @@ Flink-style barrier checkpointing is not needed for CDC offset-based recovery.
 
 ## 1. Unified Batch-Streaming Architecture Overview
 
-![Streaming and CDC pipeline with Worker ingestion and the streaming-only local path](../../website/static/img/diagrams/streaming-pipeline.svg)
+![Streaming and CDC pipeline with COMBINED Worker staging and MAINTENANCE local staging](../../website/static/img/diagrams/streaming-pipeline.svg)
 
 ---
 
@@ -933,8 +933,9 @@ See [14 §7](./observability.md) for structured logging format.
 
 
 
-> **CDC execution boundary.** A Coordinator hosting both roles dispatches bounded
-> CDC tasks to Worker JVMs. A streaming-only Coordinator stages those ranges locally. Kafka supplies partition inventory and
+> **CDC execution boundary.** A `COMBINED` Coordinator with CDC enabled dispatches
+> bounded tasks to Worker JVMs. A `MAINTENANCE` Coordinator with CDC enabled stages
+> those ranges locally. Kafka supplies partition inventory and
 > ZooKeeper remains an optional coordination backend. Catalog publication precedes
 > source acknowledgement, with a failure window between the two operations.
 

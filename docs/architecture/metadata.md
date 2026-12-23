@@ -1272,16 +1272,16 @@ public record ValidationResult(boolean compatible, List<String> errors, List<Str
 
 ```text
 pangrova-metadata/
-  pangrova-metadata-api/       # metadata.api values and provider contracts
+  pangrova-metadata-api/       # metadata.api values, public provider contracts and internal Catalog ports
+    .../persistence/catalog/api/catalog/          # deployment authority
+    .../persistence/catalog/api/projection/       # table and schema projection ports
+    .../persistence/catalog/api/synchronization/  # checkpoints and run receipts
+    .../persistence/catalog/api/source/           # authoritative snapshot registry
+    .../persistence/catalog/api/exception/        # synchronization and metadata errors
+    .../persistence/catalog/api/invalidation/     # maintenance port
   pangrova-metadata-codec/     # shared table metadata encoding
-  pangrova-metadata-catalog/      # domain orchestration, caches and remaining adapters
+  pangrova-metadata-catalog/   # domain orchestration, caches and remaining adapters
 pangrova-metastore/
-  pangrova-metastore-catalog-api/
-    .../api/catalog/          # deployment authority
-    .../api/projection/       # table and schema projection ports
-    .../api/synchronization/  # checkpoints and run receipts
-    .../api/dependency/       # dependency graph port
-    .../api/invalidation/     # maintenance port
   pangrova-metastore-catalog-postgresql/
     .../postgresql/catalog/
     .../postgresql/projection/

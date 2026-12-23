@@ -36,7 +36,7 @@ class StateEnumUniquenessPropertyTest {
             "pangrova-coordination-control:MaterializationSourceFreshnessState",
             "pangrova-materialization-lifecycle:ScheduleSettlementStatus",
             "pangrova-metastore-indexing-api:ScalarGenerationCoverageState",
-            "pangrova-metastore-materialization-api:RetainedReadHoldState",
+            "pangrova-materialization-api:RetainedReadHoldState",
             "pangrova-protocol:CatalogWriteObjectState",
             "pangrova-streaming-api:CdcWatermarkState",
             "pangrova-common:DatasetVersionState", // Public immutable SDK observation.

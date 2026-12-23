@@ -112,7 +112,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     private org.pangrova.persistence.security.api.tenant.TenantStore tenantStore;
 
     // Operations
-    private org.pangrova.operations.recovery.RecoveryPlaybook recoveryPlaybook;
+    private org.pangrova.server.coordinator.recovery.RecoveryPlaybook recoveryPlaybook;
 
     // Indexing
     private IndexingBootstrap indexingBootstrap;
@@ -425,7 +425,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             LOG.info("Phase skipped: operations not enabled");
             return;
         }
-        recoveryPlaybook = new org.pangrova.operations.recovery.RecoveryPlaybook();
+        recoveryPlaybook = new org.pangrova.server.coordinator.recovery.RecoveryPlaybook();
         LOG.info("Phase: operations — initialized (unhandled incidents are escalated)");
     }
 
@@ -439,7 +439,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     ResilienceRegistry getResilienceRegistry() { return resilienceRegistry; }
     TenantResolver getTenantResolver() { return tenantResolver; }
     QuotaChecker getQuotaChecker() { return quotaChecker; }
-    org.pangrova.operations.recovery.RecoveryPlaybook getRecoveryPlaybook() { return recoveryPlaybook; }
+    org.pangrova.server.coordinator.recovery.RecoveryPlaybook getRecoveryPlaybook() { return recoveryPlaybook; }
     IndexingBootstrap getIndexingBootstrap() { return indexingBootstrap; }
     IndexQueryBootstrap getIndexQueryBootstrap() { return indexQueryBootstrap; }
     synchronized org.pangrova.persistence.coordination.api.lease.DistributedLease getDistributedLease() {

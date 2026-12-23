@@ -557,8 +557,9 @@ matching fingerprint instead of re-attempting the commit, and a different intent
 id is not skipped by an older decision. If the quarantine decision cannot be persisted, the intent
 stays eligible and the next pass retries it; recovery still reports the intent as quarantined.
 
-Both streaming roles use the same journal and connector commit context.
-The streaming-only role stages the admitted ranges with a local page sink.
+The `COMBINED` and `MAINTENANCE` roles share the journal and connector commit
+context when CDC is enabled. `MAINTENANCE` stages admitted ranges with a local
+page sink.
 Its recovery acquires the exact execution anchor before consulting the catalog
 reconciler. Recovered offsets advance only while the PostgreSQL stream revision
 matches the running definition.
