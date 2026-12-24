@@ -8,7 +8,7 @@ stage="${2:-}"
 bundle="${3:-}"
 root="${PANGROVA_HOME:-$HOME/.pangrova}"
 case "$operation" in
-    pack|restore|verify-local) [[ $# == 3 ]] || die "Usage: $0 $operation core|sdk BUNDLE_DIR" ;;
+    pack|restore|restore-staged|verify-local) [[ $# == 3 ]] || die "Usage: $0 $operation core|sdk BUNDLE_DIR" ;;
     restore-cached) [[ $# == 3 && "$stage" == sdk ]] || die "Usage: $0 restore-cached sdk BUNDLE_DIR" ;;
     cache-key) [[ $# == 2 && "$stage" == sdk ]] || die "Usage: $0 cache-key sdk" ;;
     *) die "Unknown operation: $operation" ;;
@@ -46,7 +46,7 @@ cache_identity() (
     cd "$GITHUB_WORKSPACE"
     git ls-files -z -- .pangrova/scripts/macos-native-stage.sh \
         .github/actions/setup-native-build .github/actions/setup-macos-native-cache \
-        .github/actions/prepare-macos-native-sdk \
+        .github/actions/prepare-macos-native-sdk .github/workflows/macos-native-sdk.yml \
         pangrova-velox/dependency-versions.txt pangrova-velox/arrow_unexported_symbols_macos.list \
         pangrova-velox/patch_flight_types.py pangrova-velox/patches \
         pangrova-velox/bin/setup-native-build-env.sh \
@@ -156,9 +156,7 @@ if [[ "$operation" == pack ]]; then
     verify_outputs
     mkdir -p "$bundle"
     same_run_identity > "$bundle/identity.txt"
-    if [[ "$stage" == sdk ]]; then
-        cache_identity > "$bundle/cache-identity.txt"
-    fi
+    cache_identity > "$bundle/cache-identity.txt"
     exclusions=(--exclude='*.o' --exclude='*.obj')
     # The scheduled baseline publishes its source archive cache for diagnostics.
     # Ordinary SDK and test consumers require only installed and generated files.
@@ -172,7 +170,7 @@ if [[ "$operation" == pack ]]; then
     fi
     tar -czf "$bundle/prefix.tar.gz" "${exclusions[@]}" -C "$root" native-deps velox
     if [[ "${PANGROVA_MACOS_LOCAL_STAGE:-0}" == 1 ]]; then
-        (cd "$bundle" && shasum -a 256 prefix.tar.gz local-prefix.identity > prefix.sha256)
+        (cd "$bundle" && shasum -a 256 prefix.tar.gz local-prefix.identity identity.txt cache-identity.txt > prefix.sha256)
     else
         (cd "$bundle" && shasum -a 256 prefix.tar.gz > prefix.sha256)
     fi
@@ -186,6 +184,18 @@ else
         fi
     elif ! same_run_identity | diff -u "$bundle/identity.txt" - >&2; then
         die "Stage $stage revision, run, architecture or toolchain does not match"
+    fi
+    if [[ "$operation" == restore-staged || "$operation" == restore-cached ]]; then
+        [[ -s "$bundle/cache-identity.txt" ]] || die "Staged dependency identity is absent"
+        cache_identity | diff -u "$bundle/cache-identity.txt" - >&2 \
+            || die "Staged dependency inputs, runner image or toolchain do not match"
+        # Require every sealed receipt, not merely whatever entries happen to exist.
+        [[ "$(wc -l < "$bundle/prefix.sha256" | tr -d ' ')" == 4 ]] \
+            || die "Staged checksum receipt has an unexpected number of entries"
+        for member in prefix.tar.gz local-prefix.identity identity.txt cache-identity.txt; do
+            [[ "$(awk -v name="$member" '$2 == name && length($1) == 64 && $1 !~ /[^0-9a-f]/ {count++} END {print count+0}' "$bundle/prefix.sha256")" == 1 ]] \
+                || die "Staged checksum receipt does not bind $member"
+        done
     fi
     (cd "$bundle" && shasum -a 256 -c prefix.sha256)
     if [[ "$operation" == verify-local ]]; then
@@ -202,5 +212,9 @@ else
         || die "Stage $stage requires a fresh dependency prefix"
     mkdir -p "$root"
     tar -xzf "$bundle/prefix.tar.gz" -C "$root"
+    if [[ "$operation" == restore-staged || "$operation" == restore-cached ]]; then
+        local_prefix_identity | cmp -s "$bundle/local-prefix.identity" - \
+            || die "Restored stage members differ from the sealed prefix"
+    fi
     verify_outputs
 fi

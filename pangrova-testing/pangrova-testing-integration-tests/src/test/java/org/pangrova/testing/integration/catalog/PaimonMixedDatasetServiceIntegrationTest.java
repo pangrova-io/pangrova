@@ -146,6 +146,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
         verify(db, directory, endpoint, includeLance, Optional.empty());
     }
 
+    @org.junit.jupiter.api.Tag("native-runtime-owner")
     @Test
     @Timeout(180)
     void originalStageWorkerVersionsDriveOrdinaryDerivedDatasetPublication() throws Exception {

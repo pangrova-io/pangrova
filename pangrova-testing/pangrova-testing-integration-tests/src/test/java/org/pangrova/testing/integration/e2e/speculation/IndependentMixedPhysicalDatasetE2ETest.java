@@ -72,21 +72,25 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
 
     @TempDir Path drafts;
 
+    @org.junit.jupiter.api.Tag("native-runtime-owner")
     @Test
     void exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses() throws Exception {
         qualify(Map.of("lake", "iceberg"));
     }
 
+    @org.junit.jupiter.api.Tag("native-runtime-owner")
     @Test
     void exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses() throws Exception {
         qualify(Map.of("lake", "paimon"));
     }
 
+    @org.junit.jupiter.api.Tag("native-runtime-owner")
     @Test
     void threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs() throws Exception {
         qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"));
     }
 
+    @org.junit.jupiter.api.Tag("native-runtime-owner")
     @Test
     void threeFormatMaterializationRetainsTheOriginalSelections() throws Exception {
         qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"), Scenario.TERMINAL);

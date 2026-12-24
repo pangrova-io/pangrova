@@ -429,6 +429,28 @@ darwin_folly_has_release_archive() {
   [[ -f "$prefix/lib/libfolly.a" && -f "$stamp" && "$(< "$stamp")" == "Release $digest" ]]
 }
 
+checkout_velox_source() {
+  local checkout
+  checkout="$(mktemp -d "$WORK_DIR/velox-checkout.XXXXXX")"
+  checkout_dependency "https://github.com/facebookincubator/velox.git" "$VELOX_REF" "$checkout/repository"
+  # Reject a moved tag or unexpected source before publishing into the dependency cache.
+  bash "$PANGROVA_BOOTSTRAP_SCRIPT_DIR/apply-velox-patches.sh" apply "$checkout/repository" \
+    || die "Velox source did not match the reviewed patch contract"
+
+  if [[ -d "$VELOX_DIR" ]]; then
+    # The cache may contain deps-install without a source checkout. Preserve those dependencies.
+    (
+      shopt -s dotglob
+      mv "$checkout/repository"/* "$VELOX_DIR"/
+    ) || die "Could not populate restored Velox dependencies with verified source"
+    rmdir "$checkout/repository"
+  else
+    mkdir -p "$(dirname "$VELOX_DIR")"
+    mv "$checkout/repository" "$VELOX_DIR"
+  fi
+  rmdir "$checkout"
+}
+
 prepare_velox_dependencies() {
   log "Preparing Velox $VELOX_REF dependencies"
   local GRPC_VERSION="$GRPC_VERSION"
@@ -446,25 +468,11 @@ prepare_velox_dependencies() {
       done
       git checkout "$VELOX_REF"
     fi
-  elif [[ -d "$VELOX_DIR" ]]; then
-    # The dependency cache restores deps-install without the source checkout.
-    # Clone beside it and move the source in, preserving the restored prefixes.
-    step "Populating Velox source into the restored dependency prefix"
-    local checkout
-    checkout="$(mktemp -d "$WORK_DIR/velox-checkout.XXXXXX")"
-    git clone --depth 1 --branch "$VELOX_REF" \
-      https://github.com/facebookincubator/velox.git "$checkout/repository"
-    shopt -s dotglob
-    mv "$checkout/repository"/* "$VELOX_DIR"/
-    shopt -u dotglob
-    rm -rf "$checkout"
+    bash "$PANGROVA_BOOTSTRAP_SCRIPT_DIR/apply-velox-patches.sh" apply "$VELOX_DIR"
   else
-    step "Cloning Velox"
-    git clone --depth 1 --branch "$VELOX_REF" \
-      https://github.com/facebookincubator/velox.git "$VELOX_DIR"
+    checkout_velox_source
   fi
   cd "$VELOX_DIR"
-  bash "$PANGROVA_BOOTSTRAP_SCRIPT_DIR/apply-velox-patches.sh" apply "$VELOX_DIR"
 
   # Velox's own dependency build downloads and compiles Folly. Apply the
   # reviewed Folly source fix and skip its examples, which fail to link on
