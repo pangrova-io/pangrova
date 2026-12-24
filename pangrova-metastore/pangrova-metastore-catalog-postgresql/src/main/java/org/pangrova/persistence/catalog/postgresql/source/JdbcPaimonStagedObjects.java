@@ -262,7 +262,9 @@ final class JdbcPaimonStagedObjects {
 
     /** Validate the retained rows as a set, in the same transaction as the closure seal. */
     static void requireProvenance(Connection c, PaimonCatalogProposal p) throws SQLException {
-        if (!Sha256Digests.isSha256Hex(p.scope().namespaceId())) return; // Unrouted legacy fixtures only.
+        if (!Sha256Digests.isSha256Hex(p.scope().namespaceId())) {
+            throw new IllegalArgumentException("Paimon publication requires its exact provider revision scope");
+        }
         try (var query = c.prepareStatement("""
                 SELECT EXISTS (
                   SELECT 1 FROM paimon_catalog_members m WHERE m.fingerprint=?
