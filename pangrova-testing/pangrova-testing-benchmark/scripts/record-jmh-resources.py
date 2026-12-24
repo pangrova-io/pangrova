@@ -123,16 +123,47 @@ class Markers:
             self.stage = None
 
 
-def capture(args, out):
-    selected = sorted(os.sched_getaffinity(0))
-    if args.cpu not in selected:
+def measurement_topology(cpu, allowed, read_topology=read):
+    if cpu not in allowed:
         raise ValueError("selected measurement CPU is not allowed")
+    raw = read_topology(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+    if raw is None or not raw.strip():
+        raise ValueError("measurement CPU sibling topology is unavailable")
+    siblings = set()
+    for part in raw.strip().split(","):
+        match = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if match is None:
+            raise ValueError("invalid measurement CPU sibling topology")
+        start, stop = int(match[1]), int(match[2] or match[1])
+        if not 0 <= start <= stop <= 1048575 or stop - start >= 4096:
+            raise ValueError("invalid measurement CPU sibling topology")
+        selected_range = set(range(start, stop + 1))
+        if siblings & selected_range or len(siblings | selected_range) > 4096:
+            raise ValueError("invalid measurement CPU sibling topology")
+        siblings.update(selected_range)
+    if cpu not in siblings:
+        raise ValueError("measurement CPU is missing from its sibling topology")
+    collector = set(allowed) - siblings
+    if not collector:
+        raise ValueError("no collector CPU outside the measurement core")
+    return sorted(siblings), [min(collector)]
+
+
+def capture(args, out):
+    allowed = sorted(os.sched_getaffinity(0))
+    siblings, selected = measurement_topology(args.cpu, allowed)
+    # The recorder polls /proc and forwards JMH output during every fork.
+    # Keep this owned work off both logical CPUs of the benchmark core.
+    os.sched_setaffinity(0, set(selected))
+    if sorted(os.sched_getaffinity(0)) != selected:
+        raise ValueError("collector affinity differs from its isolated CPU set")
     cgroup = cgroup_path()
     state = Markers()
     start = time.monotonic()
     with args.jar.open("rb") as jar:
         digest = hashlib.file_digest(jar, "sha256").hexdigest()
-    meta = {"schema": 1, "phase": args.phase, "expected_cpu": args.cpu,
+    meta = {"schema": 2, "phase": args.phase, "expected_cpu": args.cpu,
+            "launcher_allowed_affinity": allowed, "measurement_thread_siblings": siblings,
             "collector_affinity": selected, "jar_sha256": digest, "case_id": args.case_id,
             "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
             "sampling_interval_seconds": 1}

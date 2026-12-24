@@ -146,8 +146,21 @@ def validate_receipt(path, entry, expected_hash, cpu, begin, end, *, qualify):
     if (metadata["phase"] != entry["phase"] or metadata["case_id"] != entry["id"]
             or metadata["jar_sha256"] != expected_hash or summary["status"] != 0):
         raise ValueError(f"{path.name}: invalid phase, executable or completion")
-    if metadata["expected_cpu"] != cpu or cpu not in metadata["collector_affinity"]:
+    if metadata.get("schema") != 2 or metadata.get("expected_cpu") != cpu:
         raise ValueError(f"{path.name}: different or invalid logical CPU")
+    def cpu_set(field):
+        values = metadata.get(field)
+        if (type(values) is not list or not values
+                or any(type(value) is not int or value < 0 for value in values)
+                or values != sorted(set(values))):
+            raise ValueError(f"{path.name}: invalid {field} CPU evidence")
+        return set(values)
+    allowed = cpu_set("launcher_allowed_affinity")
+    siblings = cpu_set("measurement_thread_siblings")
+    collector = cpu_set("collector_affinity")
+    spare = allowed - siblings
+    if cpu not in allowed or cpu not in siblings or not spare or collector != {min(spare)}:
+        raise ValueError(f"{path.name}: collector overlaps measurement core or differs from its isolated CPU set")
     samples = [row["sample"] for row in rows[1:-1]]
     count = len(samples)
     if count < 2 or summary["sample_count"] != count:
@@ -161,6 +174,7 @@ def validate_receipt(path, entry, expected_hash, cpu, begin, end, *, qualify):
     times = [sample["time_ns"] for sample in samples]
     if any(type(value) is not int or not begin <= value <= end for value in times) or times != sorted(times):
         raise ValueError(f"{path.name}: impossible resource chronology")
+    return (tuple(sorted(allowed)), tuple(sorted(siblings)), tuple(sorted(collector)))
 
 
 def read_harness_hashes(directory):
@@ -191,6 +205,7 @@ def reconstruct(directory, expected_count=CASE_COUNT, *, qualify=True):
         raise ValueError("incomplete or repeated paired JMH fork execution")
     grouped = {phase: [] for phase in PHASES}
     previous_end = 0
+    placement = None
     forks = directory / "forks"
     expected_files = set()
     for entry, receipt in zip(entries, completed, strict=True):
@@ -205,7 +220,10 @@ def reconstruct(directory, expected_count=CASE_COUNT, *, qualify=True):
                 or receipt["receipt_sha256"] != digest(evidence)):
             raise ValueError("wrong, duplicate, failed or incomplete paired JMH receipt")
         previous_end = end
-        validate_receipt(evidence, entry, hashes[role + ".jar"], cpu, begin, end, qualify=qualify)
+        observed_placement = validate_receipt(evidence, entry, hashes[role + ".jar"], cpu, begin, end, qualify=qualify)
+        if placement is not None and observed_placement != placement:
+            raise ValueError("paired JMH collector or measurement topology changed during the campaign")
+        placement = observed_placement
         grouped[entry["phase"]].append(exact_row(result, cases[entry["case"]]))
     if {item.name for item in forks.iterdir()} != expected_files:
         raise ValueError("unexpected or unrecorded JMH fork file")

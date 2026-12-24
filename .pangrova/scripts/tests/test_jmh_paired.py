@@ -46,8 +46,9 @@ class PairedCampaign(unittest.TestCase):
             result, resource = self.paths(entry)
             p.write_json(result, [row])
             begin, end = 100 * (i+1), 100 * (i+1)+80
-            metadata = {"phase": entry["phase"], "case_id": entry["id"], "expected_cpu": self.cpu,
-                        "collector_affinity": [0, 1], "jar_sha256": self.hashes[entry["phase"].split("-",1)[1]+".jar"]}
+            metadata = {"schema": 2, "phase": entry["phase"], "case_id": entry["id"], "expected_cpu": self.cpu,
+                        "launcher_allowed_affinity": [0, 1, 2, 3], "measurement_thread_siblings": [0, 1],
+                        "collector_affinity": [2], "jar_sha256": self.hashes[entry["phase"].split("-",1)[1]+".jar"]}
             summary = {"status": 0, "sample_count": 2,
                        "available_samples": {"cpu_ticks": 2, "throttled_usec": 2}}
             self.write_lines(resource, [{"metadata": metadata},
@@ -103,7 +104,10 @@ class PairedCampaign(unittest.TestCase):
         _, resource = self.paths(self.entries[0])
         original = p.read_lines(resource)
         for column, value in (("phase", "phase2-candidate"), ("case_id", "wrong"),
-                              ("jar_sha256", "b"*64), ("expected_cpu", 1)):
+                              ("jar_sha256", "b"*64), ("expected_cpu", 1), ("schema", 1),
+                              ("collector_affinity", [0, 2, 3]), ("collector_affinity", [1, 2, 3]),
+                              ("collector_affinity", [3]), ("measurement_thread_siblings", [1]),
+                              ("launcher_allowed_affinity", [0, 1, 2])):
             entries = p.read_lines(resource)
             entries[0]["metadata"][column] = value
             self.write_lines(resource, entries)
@@ -112,6 +116,14 @@ class PairedCampaign(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.validate()
             self.write_lines(resource, original)
+        entries = p.read_lines(resource)
+        entries[0]["metadata"]["launcher_allowed_affinity"] = [0, 1, 2, 3, 4]
+        self.write_lines(resource, entries)
+        self.events[0]["receipt_sha256"] = p.digest(resource)
+        self.write_lines(self.journal, self.events)
+        with self.assertRaisesRegex(ValueError, "topology changed"):
+            self.validate()
+        self.write_lines(resource, original)
         for field, value in (("throttled_usec", None), ("time_ns", -1)):
             entries = p.read_lines(resource)
             entries[1]["sample"][field] = value
