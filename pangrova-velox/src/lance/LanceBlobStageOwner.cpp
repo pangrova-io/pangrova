@@ -29,7 +29,7 @@ std::string LanceBlobStageOwner::prepare(const LanceBlobStageInvocation& origina
     const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& workerStorage,
     const LanceCBlobStageOptions& localGrant, std::shared_ptr<arrow::MemoryPool> pool,
     std::shared_ptr<resource::TaskObjectReadBudget> readBudget, std::function<bool()> stopped,
-    uint64_t deadlineEpochMs) {
+    uint64_t deadlineEpochMs, const protocol::v2::LanceBlobExtentSuccessorWitness* successor) {
   resource::FileContentDigest hash;
   hash.append(request.SerializeAsString());
   if (original.executionId.empty() || !invocationNonce(original.invocationId) ||
@@ -74,7 +74,7 @@ std::string LanceBlobStageOwner::prepare(const LanceBlobStageInvocation& origina
   return slot_.prepare(original, [&] {
     return LanceBlobStageTransfer::fromElectedArrowInput(request, catalog, tenant, workerStorage, localGrant,
         std::move(pool), std::move(readBudget), std::move(stopped), deadlineEpochMs,
-        original.datasetUri, original.requestSha256);
+        original.datasetUri, original.requestSha256, successor);
   });
 }
 

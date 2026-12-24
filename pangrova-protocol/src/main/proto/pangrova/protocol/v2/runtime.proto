@@ -147,6 +147,8 @@ enum RuntimeCommandType {
   // Finalize the same live original P2 stage after every original prefix receipt is VERIFIED.
   RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_FINALIZE_EXTENT = 59;
   RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT = 60;
+  // Original typed accepted extent member proof, no provider grant.
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_EXTENT_PROOF = 61;
 }
 
 // Read-only format observation of an already selected immutable external manifest.
@@ -1027,6 +1029,62 @@ message LanceBlobReadRequest {
   uint64 range_offset = 10;
   uint32 range_length = 11;
   LanceOssBlobReadTarget original_oss_blob_target = 12;
+  LanceBlobMemberProof payload_member_proof = 13;
+}
+// Original exact accepted extent pack, not a new storage authority.
+message LanceBlobExtentPackReference {
+  AcceptedSourceSnapshotRef snapshot = 1;
+  LanceBlobExtentRoot root = 2;
+  LanceReadObjectReceipt pack = 3;
+}
+message LanceBlobExtentPriorNeed {
+  uint64 version = 1;
+  bytes receipt_sha256 = 2;
+  uint64 offset = 3;
+  uint32 length = 4;
+  bytes page_sha256 = 5;
+}
+// Exact accepted manifest-only observation: a page or one physical Blob
+// candidate. Descriptor requirements do not grant object access.
+message LanceBlobExtentManifestPlan {
+  LanceReadObjectReceipt manifest = 1;
+  optional uint64 stable_row_id = 2;
+  uint32 page_size = 3;
+  bool has_cursor = 4;
+  uint64 after_partition_id = 5;
+  uint32 max_fragments = 6;
+}
+message LanceBlobExtentManifestResult {
+  DatasetScanPartitionsResult scan = 1;
+  repeated LancePartitionObjectRequirement descriptor_objects = 2;
+  bytes semantic_schema_sha256 = 3;
+  string blob_field_name = 4;
+}
+// One bounded path-proof request under the original pinned Query owner.
+message LanceBlobExtentProofRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string execution_id = 3;
+  ExecutionOwnerIdentity execution_owner = 4;
+  uint64 control_epoch = 5;
+  uint64 deadline_epoch_ms = 6;
+  LanceBlobExtentPackReference current = 7;
+  repeated LanceBlobExtentPackReference ancestors = 8;
+  string relative_path = 9;
+  LanceOssBlobReadTarget original_oss_blob_target = 10;
+  LanceBlobExtentManifestPlan manifest_plan = 11;
+  bytes extent_role_sha256 = 12;
+  bool successor_dependencies = 13;
+}
+// Exactly one of member, prior, or absent. Absence is not read authority.
+message LanceBlobExtentProofResult {
+  bytes request_sha256 = 1;
+  LanceBlobMemberProof member = 2;
+  LanceBlobExtentPriorNeed prior = 3;
+  bool absent = 4;
+  bool sdk_joined = 5;
+  LanceBlobExtentManifestResult manifest_plan = 6;
+  bool dependencies_complete = 7;
 }
 message LanceBlobReadResult {
   Checksum selection_sha256 = 1;
@@ -1088,6 +1146,12 @@ message LanceBlobAppendBase {
 
 // Original elected input set reopened from the write and task journals.
 // Its canonical bytes bind the V269 stage dispatch to the actual receipts.
+// Exact original accepted parent tail and authenticated ancestor packs.
+message LanceBlobExtentSuccessorWitness {
+  repeated LanceReadObjectReceipt tail_receipts = 1;
+  repeated LanceBlobMemberProof tail_proofs = 2;
+  repeated LanceBlobExtentPackReference ancestors = 3;
+}
 message LanceBlobStageInputRequest {
   bytes publication_intent_sha256 = 1;
   bytes transaction_uuid = 2;
@@ -1121,6 +1185,7 @@ message LanceBlobStageControlRequest {
   bytes exact_revision_scope_sha256 = 13;
   LanceSourceClosureProfile closure_profile = 14;
   LanceBlobExtentFinalizeInput extent_finalize = 15;
+  LanceBlobExtentSuccessorWitness extent_successor_witness = 16;
 }
 
 // Only actual verified original prefix receipts, never a predicted provider version.

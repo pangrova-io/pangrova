@@ -220,6 +220,7 @@ impl PriorPage {
         Some(Self{receipt,offset,bytes:bytes.len().try_into().ok()?,page_sha:expected,
             page:Page::decode(bytes,scope,version,intent,index,expected)?})
     }
+    pub(super) fn has_legacy_import(&self)->bool{self.page.has_legacy_import()}
     pub(super) fn verifies_prior(&self,expected:&MemberPriorRef)->bool {
         if self.page.scope!=expected.scope||self.receipt!=expected.receipt||self.page.version!=expected.version
             ||self.offset!=expected.offset||self.bytes!=expected.bytes||self.page_sha!=expected.page_sha
@@ -276,6 +277,59 @@ pub(super) fn verify_local_graph(scope:Hash,version:u64,intent:Hash,pages:&[Page
     }
     visit(root,scope,version,pages,&mut local,&mut previous,&mut verify_prior)?;
     (local.len()==pages.iter().map(|p|p.nodes.len()).sum::<usize>()).then_some(())
+}
+
+/// Discover only the older references reachable from one exact retained node.
+/// The caller has already reopened all local pages of that accepted pack;
+/// unrelated siblings/roots in the same pack are deliberately not traversed.
+/// This returns coordinates, never an authorization or proof of the older bytes.
+pub(super) fn retained_subtree_references(expected:&MemberPriorRef,accepted_root:&Link,
+        pages:&[PriorPage])->Option<Vec<MemberPriorRef>>{
+    let mut candidates=pages.iter().filter(|p|p.verifies_prior(expected));
+    let root=candidates.next()?;
+    if candidates.next().is_some(){return None}
+    let scope=root.page.scope;let version=root.page.version;let intent=root.page.intent;let receipt=root.receipt;
+    let link=root.page.link(expected.slot)?;
+    // Verify the precise ancestor-root path to this local node. An older
+    // external subtree cannot establish reachability of a local page in this pack.
+    let mut cursor=accepted_root.clone();let mut path=BTreeSet::new();
+    loop{
+        let Location::Local{page,slot}=cursor.location else{return None};
+        let mut candidates=pages.iter().filter(|p|p.receipt==receipt&&p.page.scope==scope
+            &&p.page.version==version&&p.page.intent==intent&&p.page.index==page);
+        let p=candidates.next()?;
+        if candidates.next().is_some()||!p.page.matches(slot,&cursor)||!path.insert((page,slot))
+            ||link.depth<cursor.depth||masked(link.prefix,cursor.depth)!=cursor.prefix{return None}
+        if cursor==link{break}
+        let Node::Branch{depth,left,right}=p.page.nodes.get(slot as usize)? else{return None};
+        if link.depth<=*depth||path.len()>DEPTH as usize{return None}
+        cursor=if proof::bit(&link.prefix,*depth as usize){right.clone()}else{left.clone()};
+    }
+    let mut visited=BTreeSet::new();let mut prior=BTreeSet::new();
+    fn visit(link:&Link,scope:Hash,version:u64,intent:Hash,receipt:Hash,pages:&[PriorPage],
+            visited:&mut BTreeSet<(u16,u16)>,prior:&mut BTreeSet<MemberPriorRef>)->Option<()>{
+        match link.location{
+            Location::Local{page,slot}=>{
+                let mut candidates=pages.iter().filter(|p|p.receipt==receipt&&p.page.scope==scope
+                    &&p.page.version==version&&p.page.intent==intent&&p.page.index==page);
+                let p=candidates.next()?;
+                if candidates.next().is_some()||!p.page.matches(slot,link)||!visited.insert((page,slot))
+                    ||visited.len()>MAX_PAGES*MAX_NODES{return None}
+                if let Node::Branch{left,right,..}=p.page.nodes.get(slot as usize)?{
+                    visit(left,scope,version,intent,receipt,pages,visited,prior)?;
+                    visit(right,scope,version,intent,receipt,pages,visited,prior)?;
+                }
+            }
+            Location::Prior{version:older,..}=>{
+                if older>=version||!prior.insert(link.prior_reference(scope)?)||prior.len()>MAX_PAGES*MAX_NODES{
+                    return None
+                }
+            }
+        }
+        Some(())
+    }
+    visit(&link,scope,version,intent,receipt,pages,&mut visited,&mut prior)?;
+    Some(prior.into_iter().collect())
 }
 
 /// One immutable directory context. A retained receipt is the original accepted
@@ -894,4 +948,34 @@ fn selected_member_single_page_budget_and_proven_absence() {
     assert!(proof::verifies_selection(scope, 1, intent, 1, member.size, accepted.commitment,
         tree, "data/part=2.lance", None, &absent.proof));
     assert!(select_member(accepted, &root, "data/part=2.lance", budget, |_, _| None).is_none());
+}
+
+#[test]
+fn exact_retained_member_subtree_does_not_discover_unrelated_old_root_links(){
+    let scope=digest(b"scope");let v1=digest(b"v1");let v2=digest(b"v2");
+    let make=|path:&str,version:u64,intent:Hash|Member{relative_path:path.into(),role:3,created_version:version,
+        created_intent:intent,size:123,receipt:digest(path.as_bytes())};
+    let a=make("data/a",1,v1);let b=make("data/b",1,v1);let c=make("data/c",2,v2);
+    let mut first=Plan::new(scope,1,v1,MAX_PACK).unwrap();
+    let link=first.insert(None,&a,&[]).unwrap();let link=first.insert(Some(link),&b,&[]).unwrap();
+    let (bytes,link)=first.finalize(&link).unwrap();let receipt=digest(b"test accepted first receipt");
+    let old=bytes.iter().enumerate().map(|(i,p)|PriorPage::reopen(receipt,(i as u64)*MAX_PAGE as u64,
+        p,scope,1,v1,i as u16,digest(p)).unwrap()).collect::<Vec<_>>();
+    let retained=retain(&link,&old,receipt,scope,1,v1).unwrap();
+    let mut next=Plan::new(scope,2,v2,MAX_PACK).unwrap();let root=next.insert(Some(retained),&c,&old).unwrap();
+    let (bytes,root)=next.finalize(&root).unwrap();let receipt2=digest(b"test accepted second receipt");
+    let pages=bytes.iter().enumerate().map(|(i,p)|PriorPage::reopen(receipt2,(i as u64)*MAX_PAGE as u64,
+        p,scope,2,v2,i as u16,digest(p)).unwrap()).collect::<Vec<_>>();
+    let current=bytes.iter().enumerate().map(|(i,p)|Page::decode(p,scope,2,v2,i as u16,digest(p)).unwrap()).collect::<Vec<_>>();
+    let mut total=Vec::new();verify_local_graph(scope,2,v2,&current,&root,|r|{total.push(r.clone());true}).unwrap();
+    assert!(!total.is_empty());
+    let p=pages.iter().find(|p|p.page.nodes.iter().any(|n|matches!(n,Node::Leaf(m) if m==&c))).unwrap();
+    let slot=p.page.nodes.iter().position(|n|matches!(n,Node::Leaf(m) if m==&c)).unwrap() as u16;
+    let leaf=p.page.link(slot).unwrap();let expected=p.prior_link(&leaf,slot).unwrap().prior_reference(scope).unwrap();
+    assert!(retained_subtree_references(&expected,&root,&pages).unwrap().is_empty());
+    assert!(retained_subtree_references(&expected,&link,&pages).is_none());
+    let root_link=retain(&root,&pages,receipt2,scope,2,v2).unwrap().prior_reference(scope).unwrap();
+    let actual=retained_subtree_references(&root_link,&root,&pages).unwrap();
+    assert_eq!(actual.into_iter().collect::<BTreeSet<_>>(),total.into_iter().collect());
+    let mut bad=expected.clone();bad.page_sha=[0;32];assert!(retained_subtree_references(&bad,&root,&pages).is_none());
 }

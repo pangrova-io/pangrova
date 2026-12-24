@@ -16,6 +16,7 @@ import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec;
 import org.pangrova.protocol.catalog.NativeOfficialIndexReadCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec;
@@ -47,6 +48,7 @@ final class NativePartitionReadPlanner {
             NativeReadReceiptPorts ports) {
         this.catalogs = catalogs;
         this.ports = ports;
+        if (catalogs != null && ports != null) ports.bindExtentCatalogLookup(catalogs);
     }
 
     record ScalarPlan(List<QuerySplit> splits, NativeDatasetReadReceiptPort.ScalarReadTarget target) {}
@@ -172,7 +174,8 @@ final class NativePartitionReadPlanner {
                 && ports.hasScalarQualification() && session.snapshotReadFence().isEmpty()
                 && boundPlan.operatorBindings().isEmpty() && !splits.isEmpty()
                 && splits.size() <= NativeScalarIndexReadCodec.MAX_SELECTED_OBJECTS
-                && splits.stream().allMatch(split -> requiresPartitionReceiptPlanning(split.data()));
+                && splits.stream().allMatch(split -> requiresPartitionReceiptPlanning(split.data())
+                        && !NativeLanceExtentPartitionCodec.isCandidate(split.data()));
     }
 
     private static Optional<RetainedIndexSource> singleRetainedIndexSource(List<QuerySplit> splits) {
@@ -218,6 +221,15 @@ final class NativePartitionReadPlanner {
     /** A hidden row projection or an independent selected reader does not grant SQL access to OSS. */
     static void requireOssMutationOwner(String execution, boolean terminal,
             org.pangrova.execution.stage.QueryExecutionScope scope, DataSplit split) {
+        if (NativeLanceExtentPartitionCodec.isCandidate(split)) {
+            if (scope == null || scope.writeConfig() != null
+                    || !(scope.execution() instanceof org.pangrova.execution.authority.StageExecutionContext.Live live)
+                    || !execution.equals(live.executionId()) || live.materializationScan().isPresent()
+                    || live.sdkWrite().isPresent() || !requiresPartitionReceiptPlanning(split)) {
+                throw new IllegalArgumentException("Typed extent requires its original live ordinary SELECT");
+            }
+            return;
+        }
         if (!org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract.isCandidate(split)) return;
         if (terminal || scope == null || scope.writeConfig() == null
                 || !(scope.execution() instanceof org.pangrova.execution.authority.StageExecutionContext.Live live)
@@ -258,15 +270,17 @@ final class NativePartitionReadPlanner {
             return splits;
         }
         boolean retainedDataset = session.snapshotReadFence().isPresent();
+        boolean exactRequired = retainedDataset || splits.stream()
+                .anyMatch(split -> NativeLanceExtentPartitionCodec.isCandidate(split.data()));
         if (catalogs == null || ports == null || !boundPlan.operatorBindings().isEmpty()) {
-            if (retainedDataset) {
-                throw new IllegalStateException("Retained Dataset requires its ordinary Native receipt planner");
+            if (exactRequired) {
+                throw new IllegalStateException("Retained source requires its ordinary Native receipt planner");
             }
             return splits;
         }
-        var projected = projection(boundPlan, splits, retainedDataset);
+        var projected = projection(boundPlan, splits, exactRequired);
         if (projected.isEmpty()) return splits;
-        var resolved = authorities(splits, retainedDataset);
+        var resolved = authorities(splits, exactRequired);
         if (resolved.isEmpty()) return splits;
         var projection = projected.orElseThrow();
         var authorities = resolved.orElseThrow();

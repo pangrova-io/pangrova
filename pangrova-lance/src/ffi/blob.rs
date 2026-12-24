@@ -20,14 +20,14 @@ use crate::{
         lance_blob_candidate_observe_result::FieldRows,
         LanceBlobAppendBase, LanceBlobCandidateObserveRequest, LanceBlobCandidateObserveResult, LanceBlobRowSegmentSeal,
         LanceBlobRowTreeSeal, LanceBlobStageInventory,
-        OriginalArrowRetainedMediaInput,
+        OriginalArrowRetainedMediaInput, LanceBlobExtentSuccessorWitness, LanceBlobExtentProofRequest, LanceBlobExtentProofResult, LanceBlobExtentPackReference, LanceBlobExtentManifestResult,
     },
     storage::exact_object::ExactObject,
     storage::joined_owner::{complete_command, native_owner::{take_joined_source, LanceCJoinedReadOwner},
         JoinedReadSource, JoinedReadTask, JOINED_RANGE_BYTES},
     blob::retained_source::{digest32, joined_source, joined_source_at, manifest_input, RetainedSource},
     blob::managed_write::{digest_object_window, observe_managed_blob_candidate_with_parent,
-        ManagedBlobCandidateExpectation, ManagedBlobParent, ManagedBlobParentExpectation, ObservedManagedBlobCandidate,
+        ManagedBlobCandidateExpectation, ManagedBlobParent, ManagedBlobParentExpectation, ManagedBlobExtentParentExpectation, ObservedManagedBlobCandidate,
         require_parent_segment_manifest,
         ResolvedManagedBlobSource, RetainedBlobAppendInput},
     table::managed_reference::{lance_object_membership_digest, remaining_commit_time, validate, validate_joined_ordinary, ordinary_provider},
@@ -55,7 +55,10 @@ fn require_blob_selection<'a>(
     selection: &'a LanceBlobSelection, catalog: &CatalogExecutionBinding, security: &SecurityContext,
 ) -> Result<&'a AcceptedSourceSnapshotRef, String> {
     let accepted = selection.accepted_snapshot.as_ref().ok_or("Blob requires accepted source membership")?;
-    crate::table::managed_reference::require_legacy_blob_selection(selection)?;
+    if selection.closure_profile==2 {
+        crate::table::managed_reference::validate_extent_snapshot(accepted)?;
+        crate::blob::extent_pack_read::require_selection(selection)?;
+    }else{crate::table::managed_reference::require_legacy_blob_selection(selection)?;}
     if accepted.catalog.as_ref() != Some(catalog)
         || accepted.tenant_id != security.tenant_id || security.principal.is_empty()
         || accepted.exact_revision_scope_sha256.len() != 32
@@ -64,13 +67,13 @@ fn require_blob_selection<'a>(
         || selection.decoded_byte_budget == 0 || selection.decoded_byte_budget > MAX_DECODED_BYTES as u64
         || selection.object_read_budget_bytes == 0 || selection.object_read_budget_bytes > MAX_BACKEND_BYTES
         || selection.descriptor_objects.is_empty() || selection.descriptor_objects.len() > 3
-        || selection.complete_data_objects < selection.descriptor_objects.len() as u64
+        || (selection.closure_profile==0 && selection.complete_data_objects < selection.descriptor_objects.len() as u64)
     {
         return Err("Blob requires its bounded exact retained root-local selection".into());
     }
     digest32(selection.semantic_schema_sha256.as_ref())?;
     digest32(selection.selected_membership_sha256.as_ref())?;
-    digest32(selection.complete_membership_sha256.as_ref())?;
+    if selection.closure_profile==0{digest32(selection.complete_membership_sha256.as_ref())?;}
     Ok(accepted)
 }
 
@@ -80,7 +83,8 @@ fn admitted_source<'a>(
     task: Arc<JoinedReadTask>,
 ) -> Result<RetainedSource<'a>, String> {
     let accepted = require_blob_selection(selection, catalog, security)?;
-    validate(accepted, &accepted.dataset_uri, accepted.version)?;
+    if selection.closure_profile==2{crate::table::managed_reference::validate_extent_snapshot(accepted)?}
+    else{validate(accepted, &accepted.dataset_uri, accepted.version)?;}
     if !accepted.dataset_uri.starts_with("s3://") {
         return Err("Original Rust Blob provider is S3 only".into());
     }
@@ -240,7 +244,8 @@ pub(crate) async fn manifest_requirements(
 async fn plan(
     source: &impl BlobReadSource, selection: &LanceBlobSelection,
 ) -> Result<(LanceBlobPlanResult, Option<PreparedBlob>), String> {
-    crate::table::managed_reference::require_legacy_blob_selection(selection)?;
+    if selection.closure_profile==2{crate::blob::extent_pack_read::require_selection(selection)?;}
+    else{crate::table::managed_reference::require_legacy_blob_selection(selection)?;}
     let accepted = selection.accepted_snapshot.as_ref().ok_or("Missing accepted Blob snapshot")?;
     let manifest_receipt = selection.manifest.as_ref().ok_or("Missing original Blob manifest receipt")?;
     let manifest_sha = digest32(accepted.manifest_sha256.as_ref())?;
@@ -361,6 +366,13 @@ async fn run_read(storage: &StorageContext, request: LanceBlobReadRequest) -> Re
 
 async fn read_selected(source: &impl BlobReadSource, request: &LanceBlobReadRequest,
         selection: &LanceBlobSelection) -> Result<LanceBlobReadResult, String> {
+    if selection.closure_profile==2{
+        crate::blob::extent_pack_read::require_member(
+            selection.accepted_snapshot.as_ref().ok_or("Missing typed extent snapshot")?,
+            selection.extent_root.as_ref().ok_or("Missing typed extent root")?,
+            request.payload.as_ref().ok_or("Missing exact typed Blob payload")?,
+            request.payload_member_proof.as_ref().ok_or("Missing exact typed Blob payload proof")?)?;
+    }else if request.payload_member_proof.is_some(){return Err("Legacy Blob cannot consume a typed member proof".into())}
     let (observed, prepared) = plan(source, selection).await?;
     let original = request.original_plan.as_ref().ok_or("Missing original joined Blob plan")?;
     if original != &observed || original.is_null || !original.sdk_joined {
@@ -537,17 +549,26 @@ fn original_tree_root(base: &LanceBlobAppendBase) -> Result<Option<(u32, [u8; 32
 fn require_extent_candidate_request(request:&LanceBlobCandidateObserveRequest)->Result<bool,String>{
     let stage=request.stage.as_ref().ok_or("Missing original candidate stage")?;
     let selection=request.selection.as_ref().ok_or("Missing original candidate selection")?;
-    if selection.closure_profile==0 { require_legacy_candidate_request(request)?; return Ok(false); }
+    if selection.closure_profile==0 { if stage.extent_successor_witness.is_some(){return Err("Legacy candidate carries typed successor witness".into())} require_legacy_candidate_request(request)?; return Ok(false); }
     let inventory=selection.inventory.as_ref().ok_or("Missing original extent inventory")?;
     let base=selection.append_base.as_ref().ok_or("Missing original extent parent")?;
     if stage.closure_profile!=2 || selection.closure_profile!=2 || stage.extent_finalize.is_some()
         || selection.extent_pack.is_none() || selection.segment_manifest.is_some()
         || selection.retained_file.is_some() || selection.retained_media.is_some()
         || inventory.producer_extent_root.is_none() || inventory.producer_segment_seal.is_some()
-        || inventory.producer_tree_seal.is_some() || inventory.rows>4096 {
+        || inventory.producer_tree_seal.is_some() || inventory.rows>1u64<<32 {
         return Err("Invalid original first extent conversion observer".into());
     }
-    crate::blob::extent_stage::LegacyExtentPrior::from_base(base)?;
+    let successor=stage.extent_successor_witness.as_ref();
+    if let Some(witness)=successor{
+        successor_receipts(base,witness)?;
+        if inventory.rows<=base.rows || inventory.rows-base.rows>4096 {
+            return Err("Typed successor row delta exceeds original bound".into())
+        }
+    }else{
+        crate::blob::extent_stage::LegacyExtentPrior::from_base(base)?;
+        if inventory.rows>4096{return Err("First conversion exceeds frozen legacy rows".into())}
+    }
     crate::blob::extent_stage::recover_initial(inventory)?;
     let root=inventory.producer_extent_root.as_ref().ok_or("Missing producer extent root")?;
     let terminal=inventory.members.last().ok_or("Missing terminal extent member")?;
@@ -560,7 +581,9 @@ fn require_extent_candidate_request(request:&LanceBlobCandidateObserveRequest)->
         || root.version!=inventory.version || root.rows!=inventory.rows
         || inventory.blob_field_ids.as_slice()!=root.blob_field_id.as_slice()
         || root.row_root_sha256!=inventory.producer_extent_row_root_sha256
-        || !root.parent_pack_sha256.is_empty() {
+        || if successor.is_some(){
+            base.extent_root.as_ref().is_none_or(|parent|root.parent_pack_sha256!=parent.pack_sha256)
+        }else{!root.parent_pack_sha256.is_empty()} {
         return Err("Original extent terminal descriptor differs from exact producer root".into());
     }
     Ok(true)
@@ -583,16 +606,13 @@ async fn read_extent_pack(object:&ExactObject)->Result<Vec<u8>,String>{
 
 fn observed_extent_field(observation:&ObservedManagedBlobCandidate,
         selection:&crate::canonical::pangrova::protocol::v2::LanceBlobCandidateSelection,
-        pack:&[u8])->Result<Vec<crate::canonical::pangrova::protocol::v2::lance_blob_candidate_observe_result::FieldRows>,String>{
-    use crate::blob::extent_stage::{FirstExtent,LegacyExtentPrior,recover_initial,verified_prefix_digest};
+        pack:&[u8],successor:Option<ExtentPacks>)->Result<Vec<crate::canonical::pangrova::protocol::v2::lance_blob_candidate_observe_result::FieldRows>,String>{
+    use crate::blob::extent_stage::{FirstExtent,SuccessorExtent,LegacyExtentPrior,recover_initial,verified_prefix_digest};
     use crate::canonical::pangrova::protocol::v2::{LanceBlobExtentFinalizeInput,lance_blob_stage_inventory::member::Role};
     let inventory=selection.inventory.as_ref().ok_or("Missing original extent inventory")?;
-    let prior=LegacyExtentPrior::from_base(selection.append_base.as_ref().ok_or("Missing extent parent")?)?;
+    let base=selection.append_base.as_ref().ok_or("Missing extent parent")?;
     let field=*inventory.blob_field_ids.first().ok_or("Missing extent field")?;
-    let facts=observation.extent_rows(field).map_err(|e|e.to_string())?;
-    let row_root=observation.tree_root(field).map_err(|e|e.to_string())?.1;
-    let mut first=FirstExtent::from_observed(prior,inventory.publication_intent_sha256.as_slice().try_into().map_err(|_|"Invalid original extent intent")?,
-        observation.manifest.version,observation.manifest.next_row_id,row_root,facts)?;
+    let intent=inventory.publication_intent_sha256.as_slice().try_into().map_err(|_|"Invalid original extent intent")?;
     let initial=recover_initial(inventory)?;
     let mut data=selection.data_and_media.iter();
     let mut verified=Vec::with_capacity(initial.members.len());
@@ -611,8 +631,21 @@ fn observed_extent_field(observation:&ObservedManagedBlobCandidate,
     if verified_prefix_digest(&input)?.as_slice()!=inventory.verified_prefix_receipts_sha256{
         return Err("Original extent verified prefix changed".into());
     }
-    first.preflight(&initial,selection.metadata_budget_bytes)?;
-    let (independently_built,root)=first.final_pack(&initial,&input)?;
+    let (independently_built,root)=if let Some((prior,ancestors))=successor{
+        let facts=observation.extent_successor().map_err(|e|e.to_string())?;
+        let mut builder=SuccessorExtent::from_observed(base.snapshot.as_ref().unwrap().clone(),prior,ancestors,
+            intent,observation.manifest.version,observation.manifest.next_row_id,facts.old_tail.clone(),facts.suffix.clone())?;
+        builder.preflight(&initial,selection.metadata_budget_bytes)?;
+        builder.final_pack(&initial,&input)?
+    }else{
+        let prior=LegacyExtentPrior::from_base(base)?;
+        let facts=observation.extent_rows(field).map_err(|e|e.to_string())?;
+        let row_root=observation.tree_root(field).map_err(|e|e.to_string())?.1;
+        let mut first=FirstExtent::from_observed(prior,intent,observation.manifest.version,
+            observation.manifest.next_row_id,row_root,facts)?;
+        first.preflight(&initial,selection.metadata_budget_bytes)?;
+        first.final_pack(&initial,&input)?
+    };
     if independently_built!=pack || inventory.producer_extent_root.as_ref()!=Some(&root){
         return Err("Independent retained extent pack differs from producer".into());
     }
@@ -625,7 +658,7 @@ fn require_legacy_candidate_request(request: &LanceBlobCandidateObserveRequest) 
     let stage = request.stage.as_ref().ok_or("Missing original candidate stage")?;
     let selection = request.selection.as_ref().ok_or("Missing original candidate selection")?;
     let inventory = selection.inventory.as_ref().ok_or("Missing original candidate inventory")?;
-    if stage.closure_profile != 0 || stage.extent_finalize.is_some()
+    if stage.closure_profile != 0 || stage.extent_finalize.is_some() || stage.extent_successor_witness.is_some()
         || selection.closure_profile != 0 || selection.extent_pack.is_some()
         || inventory.closure_profile != 0 || inventory.producer_extent_root.is_some()
         || !inventory.producer_extent_row_root_sha256.is_empty()
@@ -723,6 +756,139 @@ fn original_segment_root(base: &LanceBlobAppendBase) -> Result<Option<(u32, [u8;
             .map_err(|_| "Missing original Blob parent segment root".to_owned())?;
         Ok((seal.segment_count, root))
     }).transpose()
+}
+
+/// A typed accepted successor carries only the original current metadata and
+/// authenticated partial tail, never the complete historical DATA/MEDIA roster.
+pub(crate) type ExtentPacks = (crate::blob::extent_pack_read::AcceptedPack, Vec<crate::blob::extent_pack_read::AcceptedPack>);
+pub(crate) fn successor_receipts<'a>(base:&'a LanceBlobAppendBase,witness:&'a LanceBlobExtentSuccessorWitness)
+        ->Result<Vec<&'a LanceReadObjectReceipt>,String>{
+    use crate::table::managed_reference::{validate_extent_snapshot,blob_extent_scope};
+    use crate::blob::extent_pack_read::require_member;
+    let accepted=base.snapshot.as_ref().ok_or("Missing typed original APPEND parent")?;
+    validate_extent_snapshot(accepted)?;
+    let scope=blob_extent_scope(accepted)?;
+    let root=base.extent_root.as_ref().ok_or("Missing typed parent root")?;
+    let pack=base.extent_pack.as_ref().ok_or("Missing typed parent pack")?;
+    let selected=base.receipts.as_ref().ok_or("Missing typed parent manifest cohort")?;
+    let manifest=selected.manifest.as_ref().ok_or("Missing typed parent manifest")?;
+    if base.closure_profile!=2 || selected.closure_profile!=2 || !selected.objects.is_empty()
+        || selected.selected_membership_sha256.is_some() || selected.complete_membership_sha256.is_some()
+        || selected.complete_data_objects!=0 || !selected.physical_projection.is_empty()
+        || selected.extent_root.is_some() || selected.extent_pack.is_some() || !selected.member_proofs.is_empty()
+        || !selected.extent_role_sha256.is_empty()
+        || base.rows==0 || base.rows>=1u64<<32 || base.rows!=root.rows || base.blob_field_id!=root.blob_field_id
+        || base.blob_field_id.is_none_or(|id|id<0) || base.semantic_schema_sha256.len()!=32
+        || !base.field_rows_sha256.is_empty() || base.field_segment_seal.is_some() || base.field_tree_seal.is_some()
+        || base.segment_manifest.is_some() || !base.legacy_origins.is_empty()
+        || root.version!=accepted.version || root.source_scope_sha256!=scope
+        || root.pack_bytes==0 || root.pack_bytes>1024*1024
+        || manifest.relative_path!=accepted.manifest_relative_path
+        || manifest.content_sha256!=accepted.manifest_sha256
+        || manifest.revision.as_ref().and_then(|r|r.size_bytes)!=Some(accepted.size_bytes)
+        || witness.tail_receipts.len()!=witness.tail_proofs.len() || witness.tail_receipts.len()>512
+        || (base.rows%256==0)!=witness.tail_receipts.is_empty() || witness.ancestors.len()>128
+    { return Err("Original typed APPEND parent or bounded tail differs".into()) }
+    fn check_pack(source:&AcceptedSourceSnapshotRef,root:&crate::canonical::pangrova::protocol::v2::LanceBlobExtentRoot,
+            receipt:&LanceReadObjectReceipt)->Result<(),String>{
+        let digest=digest32(receipt.content_sha256.as_ref())?;
+        let intent=crate::write::write_identity::hex_digest(&root.publication_intent_sha256);
+        let expected=format!("_pangrova/blob-extents/{}/{}.bin",source.membership_id,
+            crate::write::write_identity::hex_digest(&digest));
+        if root.format_version!=1 || root.publication_intent_sha256.len()!=32 || intent!=source.membership_id
+            || root.pack_sha256!=digest || receipt.relative_path!=expected
+            || receipt.revision.as_ref().and_then(|r|r.size_bytes)!=Some(root.pack_bytes){
+            return Err("Typed pack differs from exact accepted receipt".into())
+        }
+        Ok(())
+    }
+    check_pack(accepted,root,pack)?;
+    let mut receipts=vec![manifest,pack];
+    let mut paths=HashSet::from([manifest.relative_path.as_str(),pack.relative_path.as_str()]);
+    let mut previous="";
+    let mut tail_bytes=0u64;
+    for (receipt,proof) in witness.tail_receipts.iter().zip(&witness.tail_proofs){
+        if receipt.relative_path.as_str()<=previous || !paths.insert(receipt.relative_path.as_str()){
+            return Err("Typed parent tail must be exact ordered distinct paths".into())
+        }
+        previous=&receipt.relative_path;
+        require_member(accepted,root,receipt,proof)?;
+        tail_bytes=tail_bytes.checked_add(receipt.revision.as_ref().and_then(|r|r.size_bytes)
+            .ok_or("Missing typed tail bytes")?).filter(|b|*b<=256*1024*1024).ok_or("Typed parent tail exceeds bound")?;
+        receipts.push(receipt);
+    }
+    let mut versions=HashSet::new();
+    let mut pack_bytes=root.pack_bytes;
+    for reference in &witness.ancestors{
+        let snapshot=reference.snapshot.as_ref().ok_or("Missing typed ancestor snapshot")?;
+        validate_extent_snapshot(snapshot)?;
+        let ancestor_root=reference.root.as_ref().ok_or("Missing typed ancestor root")?;
+        let ancestor_pack=reference.pack.as_ref().ok_or("Missing typed ancestor pack")?;
+        if blob_extent_scope(snapshot)?!=scope || snapshot.version>=accepted.version
+            || !versions.insert(snapshot.version) || !paths.insert(ancestor_pack.relative_path.as_str())
+            || ancestor_root.version!=snapshot.version || ancestor_root.source_scope_sha256!=scope
+            || ancestor_root.pack_bytes==0 || ancestor_root.pack_bytes>1024*1024
+        { return Err("Typed ancestor differs from exact accepted source".into()) }
+        check_pack(snapshot,ancestor_root,ancestor_pack)?;
+        pack_bytes=pack_bytes.checked_add(ancestor_root.pack_bytes).filter(|b|*b<=8*1024*1024)
+            .ok_or("Typed ancestor pack budget exhausted")?;
+        receipts.push(ancestor_pack);
+    }
+    Ok(receipts)
+}
+
+async fn reopen_extent_parent(source:&impl BlobReadSource,base:&LanceBlobAppendBase,witness:&LanceBlobExtentSuccessorWitness,
+        metadata_budget:u64)->Result<(ManagedBlobParent,ExtentPacks),String>{
+    successor_receipts(base,witness)?;
+    let accepted=base.snapshot.as_ref().unwrap();
+    let root=base.extent_root.as_ref().unwrap();
+    let pack=base.extent_pack.as_ref().unwrap();
+    let prior=crate::blob::extent_pack_read::AcceptedPack::open(accepted,root,pack,&source.open(pack).await?).await?;
+    let mut ancestors=Vec::with_capacity(witness.ancestors.len());
+    for reference in &witness.ancestors{
+        ancestors.push(open_extent_reference(source,reference).await?);
+    }
+    let mut selected=HashMap::new();
+    for receipt in &witness.tail_receipts{
+        let exact=source.open(receipt).await?;
+        if digest_object_window(&exact,1024*1024).await.map_err(|e|e.to_string())?!=digest32(receipt.content_sha256.as_ref())?
+            || selected.insert((None,exact.location().clone()),exact).is_some(){
+            return Err("Original partial parent tail differs from its exact receipt".into())
+        }
+    }
+    let manifest=source.open(base.receipts.as_ref().unwrap().manifest.as_ref().unwrap()).await?;
+    let original=ManagedBlobExtentParentExpectation{
+        membership:&accepted.membership_id,version:accepted.version,rows:base.rows,
+        manifest_sha256:digest32(accepted.manifest_sha256.as_ref())?,
+        physical_schema_sha256:digest32(accepted.physical_schema_sha256.as_ref())?,
+        semantic_schema_sha256:base.semantic_schema_sha256.as_slice().try_into()
+            .map_err(|_|"Missing original typed semantic identity")?,
+        field_id:base.blob_field_id.unwrap(),metadata_budget,
+    };
+    let parent=ManagedBlobParent::reopen_extent(source.root().clone(),manifest,selected,&original).await
+        .map_err(|e|e.to_string())?;
+    Ok((parent,(prior,ancestors)))
+}
+pub(crate) async fn reopen_s3_extent_parent(storage:&StorageContext,source:&RetainedSource<'_>,
+        base:&LanceBlobAppendBase,witness:&LanceBlobExtentSuccessorWitness,catalog:&CatalogExecutionBinding,
+        tenant:&str,dataset:&str,scope:&[u8],metadata_budget:u64)->Result<(ManagedBlobParent,ExtentPacks),String>{
+    let accepted=base.snapshot.as_ref().ok_or("Missing original typed parent")?;
+    if accepted.catalog.as_ref()!=Some(catalog)||accepted.tenant_id!=tenant||accepted.dataset_uri!=dataset
+        ||accepted.exact_revision_scope_sha256!=scope||!dataset.starts_with("s3://"){
+        return Err("Typed parent differs from its exact catalog and provider owner".into())
+    }
+    storage.require_binding(catalog,tenant)?;
+    storage.require_source_revision_scope(dataset,scope)?;
+    reopen_extent_parent(source,base,witness,metadata_budget).await
+}
+pub(crate) async unsafe fn reopen_oss_extent_parent(base:&LanceBlobAppendBase,witness:&LanceBlobExtentSuccessorWitness,
+        owners:&mut[LanceCJoinedReadOwner],task:Arc<JoinedReadTask>,metadata_budget:u64)
+        ->Result<(ManagedBlobParent,ExtentPacks),String>{
+    let roster=successor_receipts(base,witness)?;
+    let accepted=base.snapshot.as_ref().unwrap();
+    let source=unsafe{NativeJoinedBlobSource::take_root(&accepted.dataset_uri,&accepted.exact_revision_scope_sha256,
+        &roster,owners,task,642)}?;
+    reopen_extent_parent(&source,base,witness,metadata_budget).await
 }
 
 /// Reopen the original accepted V289 parent on the already admitted joined
@@ -930,7 +1096,7 @@ async fn run_candidate(
         || inventory.version != selection.append_base.as_ref()
             .and_then(|base| base.snapshot.as_ref()).map(|snapshot| snapshot.version)
             .unwrap_or(0).checked_add(1).ok_or("Blob candidate version overflow")?
-        || inventory.rows == 0 || inventory.rows > 4096
+        || inventory.rows == 0 || inventory.rows > if stage.extent_successor_witness.is_some(){1u64<<32}else{4096}
         || inventory.blob_field_ids.len() != 1 || inventory.blob_field_ids[0] < 0
         || selection.metadata_budget_bytes < 64 * 1024 || selection.metadata_budget_bytes > 8 * MIB
         || selection.data_and_media.is_empty() || selection.data_and_media.len() > 256
@@ -948,11 +1114,17 @@ async fn run_candidate(
     let result = async {
         let source = joined_source_at(storage, &stage.dataset_uri, &stage.exact_revision_scope_sha256,
             stage.deadline_epoch_ms, MAX_CANDIDATE_READ, task.clone())?;
-        let parent = if let Some(base) = selection.append_base.as_ref() {
-            let mut original=base.clone(); if extent { original.legacy_origins.clear(); }
-            Some(reopen_blob_append_parent(storage, &source, &original, catalog, &security.tenant_id,
-                &stage.dataset_uri, &stage.exact_revision_scope_sha256, selection.metadata_budget_bytes).await?)
-        } else { None };
+        let (parent,packs)=if let Some(base)=selection.append_base.as_ref(){
+            if let Some(witness)=stage.extent_successor_witness.as_ref(){
+                let (parent,packs)=reopen_s3_extent_parent(storage,&source,base,witness,catalog,&security.tenant_id,
+                    &stage.dataset_uri,&stage.exact_revision_scope_sha256,selection.metadata_budget_bytes).await?;
+                (Some(parent),Some(packs))
+            }else{
+                let mut original=base.clone(); if extent{original.legacy_origins.clear();}
+                (Some(reopen_blob_append_parent(storage,&source,&original,catalog,&security.tenant_id,
+                    &stage.dataset_uri,&stage.exact_revision_scope_sha256,selection.metadata_budget_bytes).await?),None)
+            }
+        }else{(None,None)};
         let mut seal = Sha256::new();
         seal.update(if extent {b"pangrova.lance.managed-blob.members.v2\0"} else {b"pangrova.lance.managed-blob.members.v1\0"});
         seal.update((inventory.members.len() as u32).to_be_bytes());
@@ -1107,7 +1279,7 @@ async fn run_candidate(
             physical_schema_sha256: crate::read::physical_file::physical_shape_digest(&schema)
                 .map_err(|error| error.to_string())?.to_vec(),
             semantic_schema_sha256: SemanticSchemaIdentityV3::from_arrow(&schema).digest().to_vec(),
-            field_rows: if let Some(pack)=extent_pack.as_ref(){observed_extent_field(&observation,selection,pack)?}else{observed_field_rows(&observation, inventory)?},
+            field_rows: if let Some(pack)=extent_pack.as_ref(){observed_extent_field(&observation,selection,pack,packs)?}else{observed_field_rows(&observation, inventory)?},
             rows: observation.manifest.next_row_id, sdk_joined: true,
             original_observer: request.original_observer.clone(), closure_profile: if extent {2}else{0},
         })
@@ -1197,7 +1369,7 @@ fn validate_oss_append_candidate(request: &LanceBlobCandidateObserveRequest, ret
             .and_then(|base| base.snapshot.as_ref()).map(|snapshot| snapshot.version)
             .ok_or("Missing original OSS Blob APPEND parent")?.checked_add(1)
             .ok_or("Blob candidate version overflow")?
-        || inventory.rows == 0 || inventory.rows > 4096
+        || inventory.rows == 0 || inventory.rows > if stage.extent_successor_witness.is_some(){1u64<<32}else{4096}
         || inventory.blob_field_ids.len() != 1 || inventory.blob_field_ids[0] < 0
         || selection.metadata_budget_bytes < 64 * 1024 || selection.metadata_budget_bytes > 8 * MIB
         || selection.data_and_media.is_empty() || selection.data_and_media.len() > 256
@@ -1208,18 +1380,24 @@ fn validate_oss_append_candidate(request: &LanceBlobCandidateObserveRequest, ret
     }
     let base = selection.append_base.as_ref().ok_or("Missing original OSS Blob APPEND parent")?;
     let accepted = base.snapshot.as_ref().ok_or("Missing original accepted OSS Blob APPEND parent")?;
-    if base.closure_profile != 0 || base.extent_root.is_some() || base.extent_pack.is_some() || (!extent && !base.legacy_origins.is_empty()) {
-        return Err("Extent-pack parent is not admitted by the original flat Blob APPEND".into());
+    if accepted.catalog!=stage.catalog || accepted.tenant_id!=security.tenant_id
+        || accepted.dataset_uri!=stage.dataset_uri || accepted.exact_revision_scope_sha256!=stage.exact_revision_scope_sha256
+        || base.rows==0 || base.rows>=inventory.rows{
+        return Err("Original OSS Blob APPEND differs from its same source".into())
     }
-    let receipts = base.receipts.as_ref().ok_or("Missing original OSS Blob APPEND parent receipts")?;
-    crate::table::managed_reference::require_legacy_receipts(receipts)?;
-    if accepted.catalog != stage.catalog || accepted.tenant_id != security.tenant_id
-        || accepted.dataset_uri != stage.dataset_uri
-        || accepted.exact_revision_scope_sha256 != stage.exact_revision_scope_sha256
-        || base.rows == 0 || base.rows >= inventory.rows
-        || receipts.objects.is_empty() || receipts.objects.len() >= 256
-        || receipts.objects.len() + selection.data_and_media.len() > 256 {
-        return Err("Original OSS Blob APPEND differs from its exact same-source parent".into());
+    if let Some(witness)=stage.extent_successor_witness.as_ref(){
+        successor_receipts(base,witness)?;
+    }else{
+        if base.closure_profile!=0 || base.extent_root.is_some() || base.extent_pack.is_some()
+            || (!extent&&!base.legacy_origins.is_empty()){
+            return Err("Legacy APPEND requires its exact original parent".into())
+        }
+        let receipts=base.receipts.as_ref().ok_or("Missing original OSS Blob APPEND parent receipts")?;
+        crate::table::managed_reference::require_legacy_receipts(receipts)?;
+        if receipts.objects.is_empty()||receipts.objects.len()>=256
+            || receipts.objects.len()+selection.data_and_media.len()>256{
+            return Err("Original OSS Blob APPEND differs from its exact same-source parent".into())
+        }
     }
     if !extent {require_tree_profile(inventory, selection.append_base.as_ref(), selection.segment_manifest.is_some())?;}
     Ok(())
@@ -1227,11 +1405,11 @@ fn validate_oss_append_candidate(request: &LanceBlobCandidateObserveRequest, ret
 
 async fn observe_initial_oss_candidate(source: &NativeJoinedBlobSource,
         request: &LanceBlobCandidateObserveRequest) -> Result<LanceBlobCandidateObserveResult, String> {
-    observe_oss_candidate(source, request, None).await
+    observe_oss_candidate(source, request, None, None).await
 }
 
 async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceBlobCandidateObserveRequest,
-        parent: Option<&ManagedBlobParent>) -> Result<LanceBlobCandidateObserveResult, String> {
+        parent: Option<&ManagedBlobParent>,packs:Option<ExtentPacks>) -> Result<LanceBlobCandidateObserveResult, String> {
     let extent=require_extent_candidate_request(request)?;
     use crate::canonical::pangrova::protocol::v2::lance_blob_stage_inventory::member::Role;
     const MIB: u64 = 1024 * 1024;
@@ -1375,7 +1553,7 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
         physical_schema_sha256: crate::read::physical_file::physical_shape_digest(&schema)
             .map_err(|error| error.to_string())?.to_vec(),
         semantic_schema_sha256: SemanticSchemaIdentityV3::from_arrow(&schema).digest().to_vec(),
-        field_rows: if let Some(pack)=extent_pack.as_ref(){observed_extent_field(&observation,selection,pack)?}else{observed_field_rows(&observation, inventory)?},
+        field_rows: if let Some(pack)=extent_pack.as_ref(){observed_extent_field(&observation,selection,pack,packs)?}else{observed_field_rows(&observation, inventory)?},
         rows: observation.manifest.next_row_id, sdk_joined: true,
         original_observer: request.original_observer.clone(), closure_profile: if extent {2}else{0},
     })
@@ -1423,6 +1601,203 @@ pub unsafe extern "C" fn lance_ffi_blob_read(
     })
 }
 
+
+fn extent_proof_roster(request:&LanceBlobExtentProofRequest)
+        ->Result<(&AcceptedSourceSnapshotRef,Vec<&LanceReadObjectReceipt>),String>{
+    let current=request.current.as_ref().ok_or("Missing original current extent pack")?;
+    let source=current.snapshot.as_ref().ok_or("Missing original accepted extent snapshot")?;
+    let catalog=request.catalog.as_ref().ok_or("Missing original extent catalog")?;
+    let security=request.security.as_ref().ok_or("Missing original extent security")?;
+    crate::table::managed_reference::validate_extent_snapshot(source)?;
+    if source.catalog.as_ref()!=Some(catalog)||source.tenant_id!=security.tenant_id||security.principal.is_empty()
+        ||request.execution_id.is_empty()||request.execution_owner.is_none()||request.control_epoch==0
+        ||request.relative_path.len()>1024||request.ancestors.len()>128||request.extent_role_sha256.len()!=32{return Err("Invalid original extent proof owner or path".into())}
+    let scope=crate::table::managed_reference::blob_extent_scope(source)?;
+    if let Some(mode)=request.manifest_plan.as_ref(){
+        let root=current.root.as_ref().ok_or("Missing original typed manifest root")?;
+        let manifest=mode.manifest.as_ref().ok_or("Missing exact typed manifest receipt")?;
+        if current.pack.is_some()||!request.relative_path.is_empty()||!request.ancestors.is_empty()||request.successor_dependencies
+            ||root.source_scope_sha256!=scope||root.version!=source.version||root.rows==0||root.rows>1u64<<32
+            ||root.blob_field_id.is_none_or(|v|v<0)||!(1..=256).contains(&mode.page_size)
+            ||(!mode.has_cursor&&mode.after_partition_id!=0)||mode.max_fragments>100_000
+            ||mode.stable_row_id.is_some_and(|row|row>=root.rows||mode.page_size!=1||mode.has_cursor||mode.max_fragments==0)
+            ||manifest.relative_path!=source.manifest_relative_path
+            ||digest32(manifest.content_sha256.as_ref())?!=digest32(source.manifest_sha256.as_ref())?
+            ||manifest.revision.as_ref().and_then(|r|r.size_bytes)!=Some(source.size_bytes)
+            ||source.size_bytes>8*1024*1024{
+            return Err("Original typed manifest metadata grant differs".into())
+        }
+        remaining_commit_time(request.deadline_epoch_ms)?;
+        return Ok((source,vec![manifest]))
+    }
+    if (request.successor_dependencies&&!request.relative_path.is_empty())||(!request.successor_dependencies&&
+        (request.relative_path.is_empty()||(!request.relative_path.starts_with("data/")&&!request.relative_path.starts_with("_blobs/"))
+        ||request.relative_path.split('/').any(|p|p.is_empty()||p=="."||p==".."))){return Err("Invalid original extent proof path".into())}
+
+    let mut receipts=Vec::new();let mut versions=HashSet::new();let mut total=0u64;
+    for reference in std::iter::once(current).chain(request.ancestors.iter()){
+        let accepted=reference.snapshot.as_ref().ok_or("Missing original extent ancestor snapshot")?;
+        crate::table::managed_reference::validate_extent_snapshot(accepted)?;
+        let root=reference.root.as_ref().ok_or("Missing original extent ancestor root")?;
+        let pack=reference.pack.as_ref().ok_or("Missing original extent ancestor receipt")?;
+        if crate::table::managed_reference::blob_extent_scope(accepted)?!=scope
+            ||accepted.version>source.version||!versions.insert(accepted.version)||root.version!=accepted.version
+            ||root.source_scope_sha256!=scope||root.pack_bytes==0||root.pack_bytes>1024*1024
+            ||pack.revision.as_ref().and_then(|r|r.size_bytes)!=Some(root.pack_bytes)
+            ||root.pack_sha256.as_slice()!=digest32(pack.content_sha256.as_ref())?
+            ||pack.relative_path!=format!("_pangrova/blob-extents/{}/{}.bin",accepted.membership_id,
+                crate::write::write_identity::hex_digest(&digest32(pack.content_sha256.as_ref())?)){
+            return Err("Original extent ancestor roster differs from accepted exact packs".into())
+        }
+        total=total.checked_add(root.pack_bytes).filter(|n|*n<=8*1024*1024).ok_or("Original extent pack grant exhausted")?;
+        receipts.push(pack);
+    }
+    remaining_commit_time(request.deadline_epoch_ms)?;
+    Ok((source,receipts))
+}
+
+async fn open_extent_reference(source:&impl BlobReadSource,reference:&LanceBlobExtentPackReference)
+        ->Result<crate::blob::extent_pack_read::AcceptedPack,String>{
+    let snapshot=reference.snapshot.as_ref().ok_or("Missing original extent reference snapshot")?;
+    let receipt=reference.pack.as_ref().ok_or("Missing original extent reference receipt")?;
+    let object=source.open(receipt).await?;
+    crate::blob::extent_pack_read::AcceptedPack::open(snapshot,
+        reference.root.as_ref().ok_or("Missing original extent reference root")?,receipt,&object).await
+}
+async fn extent_manifest_observation(source:&impl BlobReadSource,request:&LanceBlobExtentProofRequest)
+        ->Result<LanceBlobExtentManifestResult,String>{
+    use crate::canonical::pangrova::protocol::v2::{DatasetScanPartitionsResult,LanceOssBlobLocationResult,
+        ScanPartitionDetail,LancePartitionObjectRequirement};
+    let current=request.current.as_ref().ok_or("Missing original typed manifest scope")?;
+    let accepted=current.snapshot.as_ref().ok_or("Missing original typed manifest snapshot")?;
+    let root=current.root.as_ref().ok_or("Missing original typed manifest root")?;
+    let mode=request.manifest_plan.as_ref().ok_or("Missing original typed manifest mode")?;
+    let manifest=mode.manifest.as_ref().ok_or("Missing original typed manifest receipt")?;
+    let (page,location,requirements,semantic,field_name)=SnapshotReadSession::extent_manifest_plan(SnapshotReadInput{
+        membership:ReadMembership::CatalogV1{id:accepted.membership_id.clone(),schema_sha256:digest32(accepted.physical_schema_sha256.as_ref())?},
+        version:accepted.version,manifest_sha256:digest32(accepted.manifest_sha256.as_ref())?,
+        manifest:source.open(manifest).await?,dataset_root:source.root().clone(),bases:HashMap::new(),objects:HashMap::new(),
+    },root.blob_field_id.ok_or("Missing typed field")?,root.rows,
+        mode.stable_row_id.map(|row|(row,mode.max_fragments as usize)),mode.has_cursor.then_some(mode.after_partition_id),
+        mode.page_size as usize,8*1024*1024).await.map_err(|e|e.to_string())?;
+    let observed=Some(Checksum{algorithm:Algorithm::Sha256 as i32,digest:page.manifest_sha256.to_vec()});
+    let partitions=page.partitions.into_iter().map(|entry|ScanPartitionDetail{
+        partition_id:entry.partition_id,physical_rows:entry.physical_rows,manifest_sha256:observed.clone(),
+        physical_schema_sha256:accepted.physical_schema_sha256.clone(),accepted_snapshot:Some(accepted.clone()),
+        exact_read_receipts:None,external_lance:None,visible_rows:entry.visible_rows,
+    }).collect();
+    let mut descriptor_objects=Vec::new();
+    for needed in requirements{
+        descriptor_objects.push(LancePartitionObjectRequirement{relative_path:source.relative(&needed.path)?,
+            expected_size_bytes:needed.expected_bytes});
+    }
+    descriptor_objects.sort_by(|a,b|a.relative_path.cmp(&b.relative_path));
+    let location_result=location.map(|(physical_offset,inspected)|LanceOssBlobLocationResult{
+        row_ordinal:mode.stable_row_id.unwrap_or_default(),physical_offset,inspected_fragments:inspected as u32});
+    Ok(LanceBlobExtentManifestResult{scan:Some(DatasetScanPartitionsResult{version:page.version,manifest_sha256:observed,
+        physical_schema_sha256:accepted.physical_schema_sha256.clone(),total_partitions:page.total_partitions as u64,
+        partitions,has_more:page.next_partition_id.is_some(),next_partition_id:page.next_partition_id.unwrap_or(0),
+        accepted_snapshot:Some(accepted.clone()),retained_manifest:Some(manifest.clone()),retained_metadata_read_bytes:None,
+        original_fields:vec![],next_field_id:None,selected_rows:None,original_oss_blob_location:location_result}),
+        descriptor_objects,semantic_schema_sha256:semantic.digest().to_vec(),blob_field_name:field_name})
+}
+
+async fn prove_extent(source:&impl BlobReadSource,request:&LanceBlobExtentProofRequest)
+        ->Result<LanceBlobExtentProofResult,String>{
+    use crate::blob::extent_pack_read::WireSelect;
+    let mut response=LanceBlobExtentProofResult{request_sha256:Sha256::digest(request.encode_to_vec()).to_vec(),
+        sdk_joined:true,..Default::default()};
+    if request.manifest_plan.is_some(){
+        response.manifest_plan=Some(extent_manifest_observation(source,request).await?);return Ok(response)
+    }
+    let current=open_extent_reference(source,request.current.as_ref().ok_or("Missing current extent")?).await?;
+    let mut ancestors=Vec::new();let mut used=HashSet::new();
+    loop{
+        let selected=if request.successor_dependencies{
+            match current.next_successor_prior(&ancestors)?{
+                Some(prior)=>WireSelect::Prior(prior),
+                None=>{if used.len()!=request.ancestors.len(){return Err("Original extent contains unrelated ancestor authority".into())}
+                    response.dependencies_complete=true;return Ok(response)}
+            }
+        }else{current.select_wire(&request.relative_path,&ancestors)?};
+        match selected{
+            WireSelect::Member(member)=>{
+                if used.len()!=request.ancestors.len(){return Err("Original extent contains unused ancestor authority".into())}
+                response.member=Some(member);return Ok(response)
+            }
+            WireSelect::Absent=>{
+                if used.len()!=request.ancestors.len(){return Err("Original extent contains unused ancestor authority".into())}
+                response.absent=true;return Ok(response)
+            }
+            WireSelect::Prior(prior)=>{
+                let selected=request.ancestors.iter().enumerate().find(|(_,v)|v.snapshot.as_ref().is_some_and(|s|s.version==prior.version)
+                    &&v.pack.as_ref().is_some_and(|p|Sha256::digest(p.encode_to_vec()).as_slice()==prior.receipt_sha256));
+                if let Some((index,reference))=selected{
+                    if !used.insert(index){return Err("Original extent prior page could not be authenticated".into())}
+                    ancestors.push(open_extent_reference(source,reference).await?);
+                }else{
+                    if used.len()!=request.ancestors.len(){return Err("Original extent contains unrelated ancestor authority".into())}
+                    response.prior=Some(prior);return Ok(response)
+                }
+            }
+        }
+    }
+}
+
+/// Original selected extent proof on the same exact S3 storage owner. No
+/// selected DATA/MEDIA receipt or payload is opened by this command.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_extent_proof(storage:*const LanceCStorage,
+        bytes:*const u8,len:usize,out:*mut LanceCBuffer)->i32{
+    ffi(-1,||{
+        let request:LanceBlobExtentProofRequest=unsafe{decode_request(bytes,len,out)}?;
+        let (accepted,_)=extent_proof_roster(&request)?;
+        if ordinary_provider(&accepted.dataset_uri)?!=Provider::S3||request.original_oss_blob_target.is_some(){
+            return Err("Original S3 extent proof requires its exact provider".into())
+        }
+        let context=unsafe{storage.as_ref()}.ok_or("Missing original extent storage owner")?.context();
+        context.require_binding(request.catalog.as_ref().ok_or("Missing catalog")?,&accepted.tenant_id)?;
+        context.require_source_revision_scope(&accepted.dataset_uri,&accepted.exact_revision_scope_sha256)?;
+        let task=Arc::new(JoinedReadTask::default());
+        let result=complete_command(request.deadline_epoch_ms,async{
+            let result=async{
+                let source=joined_source(context,accepted,request.deadline_epoch_ms,8*1024*1024,task.clone())?;
+                prove_extent(&source,&request).await
+            }.await;
+            task.close().await.map_err(|e|e.to_string())?;result
+        })?;
+        unsafe{*out=into_c_buffer(result.encode_to_vec());}Ok(0)
+    })
+}
+
+/// Same finite exact-version joined owner roster for OSS (and S3 joined
+/// hosts). The Native host still owns its original storage lease.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_extent_proof_from_joined(bytes:*const u8,len:usize,
+        owners:*mut LanceCJoinedReadOwner,owner_count:usize,out:*mut LanceCBuffer)->i32{
+    ffi(-1,||{
+        let request:LanceBlobExtentProofRequest=unsafe{decode_request(bytes,len,out)}?;
+        let (accepted,receipts)=extent_proof_roster(&request)?;
+        let provider=ordinary_provider(&accepted.dataset_uri)?;
+        if provider==Provider::Oss{require_native_oss_target(request.original_oss_blob_target.as_ref())?;}
+        else if request.original_oss_blob_target.is_some(){return Err("S3 extent has no OSS target".into())}
+        if owners.is_null()||owner_count!=receipts.len()||owner_count==0||owner_count>129{
+            return Err("Original joined extent owner roster differs".into())
+        }
+        let slots=unsafe{std::slice::from_raw_parts_mut(owners,owner_count)};
+        let task=Arc::new(JoinedReadTask::default());
+        let result=complete_command(request.deadline_epoch_ms,async{
+            let result=async{
+                let source=unsafe{NativeJoinedBlobSource::take_root_for(provider,&accepted.dataset_uri,
+                    &accepted.exact_revision_scope_sha256,&receipts,slots,task.clone(),129)}?;
+                prove_extent(&source,&request).await
+            }.await;
+            task.close().await.map_err(|e|e.to_string())?;result
+        })?;
+        unsafe{*out=into_c_buffer(result.encode_to_vec());}Ok(0)
+    })
+}
+
 fn require_native_oss_target(target: Option<&LanceOssBlobReadTarget>) -> Result<(), String> {
     let target = target.ok_or("Missing original registered OSS Blob target")?;
     let worker = target.worker.as_ref().ok_or("Missing original OSS Blob worker identity")?;
@@ -1458,7 +1833,13 @@ pub unsafe extern "C" fn lance_ffi_blob_plan_from_joined(
                     request.catalog.as_ref().ok_or("Missing Blob catalog")?,
                     request.security.as_ref().ok_or("Missing Blob security")?)?;
                 let receipts = blob_read_roster(selection, None)?;
-                let source = if let Some(target) = request.original_oss_blob_target.as_ref() {
+                let source = if selection.closure_profile==2 {
+                    let provider=ordinary_provider(&accepted.dataset_uri)?;
+                    if provider==Provider::Oss{require_native_oss_target(request.original_oss_blob_target.as_ref())?;}
+                    else if request.original_oss_blob_target.is_some(){return Err("S3 extent has no OSS target".into())}
+                    unsafe { NativeJoinedBlobSource::take_root_for(provider,&accepted.dataset_uri,
+                        &accepted.exact_revision_scope_sha256,&receipts,slots,task.clone(),5) }?
+                }else if let Some(target) = request.original_oss_blob_target.as_ref() {
                     require_native_oss_target(Some(target))?;
                     unsafe { NativeJoinedBlobSource::take(accepted, &receipts, slots, task.clone()) }?
                 } else {
@@ -1491,7 +1872,13 @@ pub unsafe extern "C" fn lance_ffi_blob_read_from_joined(
                     request.security.as_ref().ok_or("Missing Blob security")?)?;
                 let payload = request.payload.as_ref().ok_or("Missing original Blob payload")?;
                 let receipts = blob_read_roster(selection, Some(payload))?;
-                let source = if let Some(target) = request.original_oss_blob_target.as_ref() {
+                let source = if selection.closure_profile==2 {
+                    let provider=ordinary_provider(&accepted.dataset_uri)?;
+                    if provider==Provider::Oss{require_native_oss_target(request.original_oss_blob_target.as_ref())?;}
+                    else if request.original_oss_blob_target.is_some(){return Err("S3 extent has no OSS target".into())}
+                    unsafe { NativeJoinedBlobSource::take_root_for(provider,&accepted.dataset_uri,
+                        &accepted.exact_revision_scope_sha256,&receipts,slots,task.clone(),5) }?
+                }else if let Some(target) = request.original_oss_blob_target.as_ref() {
                     require_native_oss_target(Some(target))?;
                     unsafe { NativeJoinedBlobSource::take(accepted, &receipts, slots, task.clone()) }?
                 } else {
@@ -1730,7 +2117,9 @@ pub unsafe extern "C" fn lance_ffi_plan_oss_selected_manifest_from_joined(
         let accepted = partition.accepted_snapshot.as_ref().ok_or("Missing original OSS Dataset snapshot")?;
         let security = request.security.as_ref().ok_or("Missing original OSS Dataset principal")?;
         let receipts = partition.exact_read_receipts.as_ref().ok_or("Missing original OSS Dataset receipts")?;
-        crate::table::managed_reference::require_legacy_receipts(receipts)?;
+        let typed=accepted.closure_profile==2;
+        if typed{crate::ffi::partition_plan::require_extent_partition_receipts(accepted,receipts,Provider::Oss,false)?;}
+        else{crate::table::managed_reference::require_legacy_receipts(receipts)?;}
         let manifest = receipts.manifest.as_ref().ok_or("Missing original OSS Dataset manifest")?;
         let manifest_hash = digest32(accepted.manifest_sha256.as_ref())?;
         let schema = digest32(accepted.physical_schema_sha256.as_ref())?;
@@ -1750,7 +2139,9 @@ pub unsafe extern "C" fn lance_ffi_plan_oss_selected_manifest_from_joined(
         let task = Arc::new(JoinedReadTask::default());
         let result = complete_command(request.deadline_epoch_ms, async {
             let result = async {
-                let source = unsafe { NativeJoinedBlobSource::take(accepted, &[manifest], slots, task.clone()) }?;
+                let source=if typed{unsafe{NativeJoinedBlobSource::take_root(&accepted.dataset_uri,
+                    &accepted.exact_revision_scope_sha256,&[manifest],slots,task.clone(),1)}?}
+                else{unsafe{NativeJoinedBlobSource::take(accepted,&[manifest],slots,task.clone())}?};
                 let session = SnapshotReadSession::open(SnapshotReadInput {
                     membership: ReadMembership::CatalogV1 { id: accepted.membership_id.clone(), schema_sha256: schema },
                     version: accepted.version, manifest_sha256: manifest_hash,
@@ -1761,6 +2152,7 @@ pub unsafe extern "C" fn lance_ffi_plan_oss_selected_manifest_from_joined(
                 let mut reader = session.partition(partition.partition_id, partition.physical_rows, manifest_hash, schema)
                     .map_err(|error| error.to_string())?;
                 let projection: Vec<&str> = request.physical_projection.iter().map(String::as_str).collect();
+                if typed{crate::ffi::partition_plan::require_extent_scalar_projection(&reader,&projection)?;}
                 reader.set_projection(&projection).map_err(|error| error.to_string())?;
                 let required = reader.required_objects().map_err(|error| error.to_string())?;
                 crate::ffi::partition_plan::encode_plan(&request, &source.root, required, None)
@@ -1835,7 +2227,7 @@ unsafe fn observe_oss_append_joined(
     ffi(-1, || {
         let request: LanceBlobCandidateObserveRequest = unsafe { decode_request(bytes, len, out) }?;
         validate_oss_append_candidate(&request, retained)?;
-        if parent_owners.is_null() || parent_count < 2 || parent_count > 257
+        if parent_owners.is_null() || parent_count < 2 || parent_count > if request.stage.as_ref().is_some_and(|s|s.extent_successor_witness.is_some()){642}else{257}
             || candidate_owners.is_null() || candidate_count < 3 || candidate_count > 259 {
             return Err("Original OSS Blob APPEND candidate requires its two bounded verified rosters".into());
         }
@@ -1852,12 +2244,19 @@ unsafe fn observe_oss_append_joined(
         let task = Arc::new(JoinedReadTask::default());
         let result = complete_command(stage.deadline_epoch_ms, async {
             let result = async {
-                let mut original=base.clone(); if selection.closure_profile==2 {original.legacy_origins.clear();}
-                let (parent, _parent_source) = unsafe { reopen_oss_blob_append_parent(&original, parent_slots,
-                    task.clone(), selection.metadata_budget_bytes).await }?;
+                let (parent,packs)=if let Some(witness)=stage.extent_successor_witness.as_ref(){
+                    let (parent,packs)=unsafe{reopen_oss_extent_parent(base,witness,parent_slots,task.clone(),
+                        selection.metadata_budget_bytes).await}?;
+                    (parent,Some(packs))
+                }else{
+                    let mut original=base.clone(); if selection.closure_profile==2 {original.legacy_origins.clear();}
+                    let (parent,_)=unsafe{reopen_oss_blob_append_parent(&original,parent_slots,task.clone(),
+                        selection.metadata_budget_bytes).await}?;
+                    (parent,None)
+                };
                 let source = unsafe { NativeJoinedBlobSource::take_root(&stage.dataset_uri,
                     &stage.exact_revision_scope_sha256, &receipts, candidate_slots, task.clone(), 258 + usize::from(selection.segment_manifest.is_some()) + usize::from(selection.extent_pack.is_some())) }?;
-                observe_oss_candidate(&source, &request, Some(&parent)).await
+                observe_oss_candidate(&source, &request, Some(&parent),packs).await
             }.await;
             task.close().await.map_err(|error| error.to_string())?;
             result
@@ -1966,6 +2365,55 @@ mod original_append_owner_tests {
         digest.finalize().into()
     }
 
+    // Structural pre-I/O control only; actual pack contents and the SDK
+    // partial-tail observation are independently proved by the successor builder.
+    #[test]
+    fn typed_successor_accepts_aligned_exact_roster_and_rejects_transplants_before_io(){
+        use crate::canonical::pangrova::protocol::v2::LanceBlobExtentRoot;
+        let intent=[17u8;32];
+        let membership=crate::write::write_identity::hex_digest(&intent);
+        let manifest_path=format!("_pangrova/prepared/{membership}.manifest");
+        let manifest_receipt=receipt(&manifest_path,b"manifest");
+        let catalog=CatalogExecutionBinding{catalog_name:"fixture".into(),connector_provider:"lance".into(),
+            catalog_incarnation_id:"fixture-incarnation".into(),catalog_revision:1,
+            configuration_fingerprint:Some(checksum(b"fixture"))};
+        let accepted=AcceptedSourceSnapshotRef{closure_profile:2,catalog:Some(catalog),table_id:"fixture-table".into(),
+            table_generation:1,dataset_uri:format!("oss://fixture-bucket/{ROOT}"),version:2,
+            manifest_relative_path:manifest_path,manifest_sha256:manifest_receipt.content_sha256.clone(),
+            physical_schema_sha256:Some(checksum(b"schema")),size_bytes:8,naming_scheme:"V2".into(),
+            membership_id:membership.clone(),tenant_id:"fixture-tenant".into(),accepted_origin_catalog_revision:1,
+            exact_revision_scope_sha256:SCOPE.to_vec()};
+        let scope=crate::table::managed_reference::blob_extent_scope(&accepted).unwrap();
+        let pack_bytes=b"not a decoded pack";
+        let pack_hash=Sha256::digest(pack_bytes).to_vec();
+        let pack_path=format!("_pangrova/blob-extents/{membership}/{}.bin",
+            crate::write::write_identity::hex_digest(&pack_hash));
+        let pack_receipt=receipt(&pack_path,pack_bytes);
+        let root=LanceBlobExtentRoot{format_version:1,source_scope_sha256:scope.to_vec(),
+            publication_intent_sha256:intent.to_vec(),version:2,rows:256,data_objects:1,data_bytes:1,
+            blob_field_id:Some(0),row_root_sha256:vec![1;32],member_root_sha256:vec![2;32],
+            pack_index_sha256:vec![3;32],pack_index_bytes:1,pack_bytes:pack_bytes.len() as u64,
+            pack_sha256:pack_hash,parent_pack_sha256:vec![]};
+        let base=LanceBlobAppendBase{closure_profile:2,snapshot:Some(accepted),rows:256,
+            semantic_schema_sha256:vec![4;32],blob_field_id:Some(0),extent_root:Some(root),
+            extent_pack:Some(pack_receipt),receipts:Some(LancePartitionReadReceipts{closure_profile:2,
+                manifest:Some(manifest_receipt),..Default::default()}),..Default::default()};
+        let witness=LanceBlobExtentSuccessorWitness::default();
+        assert_eq!(successor_receipts(&base,&witness).unwrap().len(),2);
+        let mut bad=base.clone();bad.extent_pack.as_mut().unwrap().relative_path="foreign/pack.bin".into();
+        assert!(successor_receipts(&bad,&witness).is_err());
+        let mut bad=base.clone();bad.rows=255;bad.extent_root.as_mut().unwrap().rows=255;
+        assert!(successor_receipts(&bad,&witness).is_err());
+        let mut bad=base.clone();bad.closure_profile=0;
+        assert!(successor_receipts(&bad,&witness).is_err());
+        let mut bad=witness.clone();bad.tail_receipts.push(receipt("data/foreign",b"x"));
+        assert!(successor_receipts(&base,&bad).is_err());
+        let mut bad=witness.clone();
+        bad.ancestors.push(LanceBlobExtentPackReference{snapshot:base.snapshot.clone(),
+            root:base.extent_root.clone(),pack:base.extent_pack.clone()});
+        assert!(successor_receipts(&base,&bad).is_err());
+    }
+
     #[test]
     fn official_blob_append_reopens_exact_joined_oss_parent_and_preserves_history() {
         exercise_oss_append(None);
@@ -2032,7 +2480,7 @@ mod original_append_owner_tests {
             closure_profile: 0, extent_root: None, extent_pack: None,
                 legacy_origins: Vec::new(),
                 snapshot: Some(accepted.clone()), receipts: Some(LancePartitionReadReceipts {
-            closure_profile: 0, extent_root: None, extent_pack: None, member_proofs: vec![],
+            closure_profile: 0, extent_root: None, extent_pack: None, member_proofs: vec![], extent_role_sha256: vec![],
                     manifest: Some(manifest_receipt.clone()), complete_data_objects: objects.len() as u64,
                     objects, selected_membership_sha256: Some(membership.clone()),
                     complete_membership_sha256: Some(membership), physical_projection: vec![],
@@ -2068,7 +2516,7 @@ mod original_append_owner_tests {
                 let descriptor_digest = lance_object_membership_digest(&root, &SCOPE, &descriptors).unwrap();
                 let row = if inline { 2 } else { 3 };
                 let selected_cell = LanceBlobSelection {
-            closure_profile: 0, extent_root: None, extent_pack: None, member_proofs: vec![],
+            closure_profile: 0, extent_root: None, extent_pack: None, member_proofs: vec![], extent_role_sha256: vec![],
                     accepted_snapshot: Some(accepted.clone()), semantic_schema_sha256: Some(Checksum {
                         algorithm: Algorithm::Sha256 as i32, digest: old.semantic_schema_sha256.to_vec() }),
                     partition_id: page.partitions[0].partition_id, physical_offset: row, stable_row_id: u64::from(row),

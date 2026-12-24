@@ -742,6 +742,10 @@ public final class CanonicalTaskRequests {
     /** The full original task contract is required for retained export stages, never the task kind alone. */
     public static void requireTaskReadersSupported(TaskRequest request) {
         PaimonAcceptedSnapshotReadContract.requireTask(request);
+        if (request.getSplitsList().stream().anyMatch(NativeLanceExtentPartitionCodec::isCandidate)) {
+            NativeLanceExtentPartitionCodec.requireTask(request);
+            return;
+        }
         if (request.getSplitsList().stream().anyMatch(ExactSourceReadContract::isManagedOssParquetRead)) {
             if (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_BUILD) {
                 IcebergOssGeneratedSourceQualification.requireTask(request);

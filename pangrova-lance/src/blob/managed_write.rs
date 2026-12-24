@@ -273,6 +273,7 @@ pub(crate) struct PreparedManagedBlob {
     tree_proofs: BTreeMap<i32, super::segment_tree_seal::TreeProof>,
     // Only the explicitly requested bounded first extent conversion retains actual row facts.
     extent_rows: Option<FieldMedia<i32>>,
+    extent_successor: Option<ExtentSuccessorFacts>,
     pub(crate) segment_manifest: Option<PreparedBlobSegmentManifest>,
     pub(crate) transaction_relative_path: String,
     pub(crate) transaction_bytes: Vec<u8>,
@@ -299,6 +300,11 @@ impl PreparedManagedBlob {
         self.extent_rows.as_ref().and_then(|rows| rows.get(&field))
             .map(|rows| rows.iter().map(|fact| fact.as_ref().map(|v| (v.size, v.digest))).collect())
             .ok_or_else(|| invalid("Original Blob extent conversion row facts are absent"))
+    }
+
+    /// Independently re-opened selected old tail and actual new SDK suffix.
+    pub(crate) fn extent_successor(&self) -> Result<&ExtentSuccessorFacts> {
+        self.extent_successor.as_ref().ok_or_else(|| invalid("Missing original typed extent successor facts"))
     }
 
     /// Stable field IDs in the immutable SDK manifest schema order.
@@ -481,7 +487,8 @@ pub(crate) struct ManagedBlobParent {
     pub(crate) manifest: Manifest,
     pub(crate) manifest_object: ExactObject,
     pub(crate) receipts: HashMap<(Option<u32>, Path), ExactObject>,
-    rows_digest: [u8; 32],
+    rows_digest: Option<[u8; 32]>,
+    extent: bool,
     segment_root: Option<(u32, [u8; 32])>,
     tree_root: Option<(u32, [u8; 32])>,
     field_id: i32,
@@ -498,6 +505,19 @@ pub(crate) struct ManagedBlobParentExpectation<'a> {
     pub(crate) rows_digest: [u8; 32],
     pub(crate) segment_root: Option<(u32, [u8; 32])>,
     pub(crate) tree_root: Option<(u32, [u8; 32])>,
+    pub(crate) metadata_budget: u64,
+}
+
+/// The exact original typed accepted manifest, after the caller verifies
+/// the current original accepted extent pack and selected sparse tail receipts.
+pub(crate) struct ManagedBlobExtentParentExpectation<'a> {
+    pub(crate) membership: &'a str,
+    pub(crate) version: u64,
+    pub(crate) rows: u64,
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) physical_schema_sha256: [u8; 32],
+    pub(crate) semantic_schema_sha256: [u8; 32],
+    pub(crate) field_id: i32,
     pub(crate) metadata_budget: u64,
 }
 
@@ -518,6 +538,42 @@ impl ManagedBlobParent {
                 || !path.prefix_matches(&root)) {
             return Err(invalid("Managed Blob parent differs from its original bounded receipt set"));
         }
+        let expectation = ManagedBlobExtentParentExpectation {
+            membership: original.membership, version: original.version, rows: original.rows,
+            manifest_sha256: original.manifest_sha256, physical_schema_sha256: original.physical_schema_sha256,
+            semantic_schema_sha256: original.semantic_schema_sha256, field_id: original.field_id,
+            metadata_budget: original.metadata_budget,
+        };
+        let manifest = Self::reopen_manifest(&manifest_object, &expectation).await?;
+        Ok(Self { root, manifest, manifest_object, receipts, extent: false,
+            rows_digest: Some(original.rows_digest), segment_root: original.segment_root,
+            tree_root: original.tree_root, field_id: original.field_id })
+    }
+
+    /// Explicit typed parent; no fabricated legacy full membership or row seal.
+    /// The admitted receipts are only the selected old partial semantic leaf.
+    pub(crate) async fn reopen_extent(root: Path, manifest_object: ExactObject,
+            receipts: HashMap<(Option<u32>, Path), ExactObject>,
+            original: &ManagedBlobExtentParentExpectation<'_>) -> Result<Self> {
+        let bytes = receipts.values().try_fold(0u64, |sum, object| sum.checked_add(object.size()))
+            .ok_or_else(|| invalid("Typed Blob parent selected receipt size overflow"))?;
+        if original.version < 2 || original.rows == 0 || original.rows >= 1u64 << 32
+            || original.field_id < 0 || receipts.len() > 512 || bytes > MAX_STAGE_BYTES
+            || original.metadata_budget < CHUNK as u64 || original.metadata_budget > 8 * 1024 * 1024
+            || (original.rows % 256 == 0) != receipts.is_empty()
+            || manifest_object.size() > original.metadata_budget
+            || digest_object_window(&manifest_object, CHUNK).await? != original.manifest_sha256
+            || receipts.iter().any(|((base, path), object)| base.is_some() || path != object.location()
+                || !path.prefix_matches(&root)) {
+            return Err(invalid("Typed Blob parent differs from its original bounded selected tail"));
+        }
+        let manifest = Self::reopen_manifest(&manifest_object, original).await?;
+        Ok(Self { root, manifest, manifest_object, receipts, extent: true,
+            rows_digest: None, segment_root: None, tree_root: None, field_id: original.field_id })
+    }
+
+    async fn reopen_manifest(manifest_object: &ExactObject,
+            original: &ManagedBlobExtentParentExpectation<'_>) -> Result<Manifest> {
         let sdk = scoped_lance_store(Arc::new(ExactReadOnlyStore::new(
             manifest_object.clone(), original.metadata_budget)));
         let manifest = read_manifest(&sdk, manifest_object.location(), Some(manifest_object.size())).await?;
@@ -536,10 +592,10 @@ impl ManagedBlobParent {
             return Err(invalid("Managed Blob parent differs from its original accepted manifest"));
         }
         require_managed_blob_table_policy(schema.metadata())?;
-        Ok(Self { root, manifest, manifest_object, receipts,
-            rows_digest: original.rows_digest, segment_root: original.segment_root,
-            tree_root: original.tree_root, field_id: original.field_id })
+        Ok(manifest)
     }
+
+    pub(crate) fn is_extent(&self) -> bool { self.extent }
 
     fn overlay(&self, stage: Arc<GeneratedStageStore>, metadata_budget: u64)
             -> Result<Arc<GeneratedStageOverlay>> {
@@ -640,8 +696,24 @@ pub(crate) async fn prepare_managed_blob_extent_migration(
     input_budget: usize, stage_budget: u64, metadata_budget: u64,
     intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128, parent: &ManagedBlobParent,
 ) -> Result<PreparedManagedBlob> {
-    if managed_schema_fields(&input.schema())?.len() != 1 || metadata_budget < 1024 * 1024 {
-        return Err(invalid("Blob extent conversion requires original singleton and reserved pack budget"));
+    if parent.is_extent() || managed_schema_fields(&input.schema())?.len() != 1
+        || metadata_budget < 1024 * 1024 {
+        return Err(invalid("Blob extent conversion requires original legacy singleton and reserved pack budget"));
+    }
+    prepare_managed_blob_fields(spill, input, input_budget, stage_budget, metadata_budget,
+        intent_id, transaction_id, timestamp_nanos, Some(parent), None, true).await
+}
+
+/// Explicit original typed successor, sharing the actual SDK write and
+/// candidate transaction path but consuming only a verified selected tail.
+pub(crate) async fn prepare_managed_blob_extent_successor(
+    spill: &FsPath, input: Box<dyn RecordBatchReader + Send>,
+    input_budget: usize, stage_budget: u64, metadata_budget: u64,
+    intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128, parent: &ManagedBlobParent,
+) -> Result<PreparedManagedBlob> {
+    if !parent.is_extent() || managed_schema_fields(&input.schema())?.len() != 1
+        || metadata_budget < 1024 * 1024 {
+        return Err(invalid("Blob extent successor requires original typed singleton and reserved pack budget"));
     }
     prepare_managed_blob_fields(spill, input, input_budget, stage_budget, metadata_budget,
         intent_id, transaction_id, timestamp_nanos, Some(parent), None, true).await
@@ -660,6 +732,10 @@ async fn prepare_managed_blob_fields(
         || metadata_budget < CHUNK as u64 || metadata_budget > 8 * 1024 * 1024
     {
         return Err(invalid("Managed Blob CREATE requires bounded original write authority and intent"));
+    }
+    let typed_successor = base.is_some_and(|prior| prior.extent);
+    if typed_successor && (!capture_extent || media.is_some()) {
+        return Err(invalid("Typed Blob successor requires the explicitly selected eager append profile"));
     }
     let schema = input.schema();
     let fields = managed_schema_fields(&schema)?;
@@ -760,7 +836,8 @@ async fn prepare_managed_blob_fields(
     };
     let read_version = base.map(|prior| prior.manifest.version).unwrap_or(0);
     let preceding_rows = base.map(|prior| prior.manifest.next_row_id).unwrap_or(0);
-    let total_rows = preceding_rows.checked_add(rows as u64).filter(|rows| *rows <= MAX_ROWS as u64)
+    let total_limit = if typed_successor { 1u64 << 32 } else { MAX_ROWS as u64 };
+    let total_rows = preceding_rows.checked_add(rows as u64).filter(|rows| *rows <= total_limit)
         .ok_or_else(|| invalid("Managed Blob candidate exceeds original total row grant"))?;
     if sdk_read_version != read_version {
         return Err(invalid("Managed Blob SDK returned a different original source version"));
@@ -906,7 +983,7 @@ async fn prepare_managed_blob_fields(
     // V3 independently combines the observed whole original prefix
     // (including its partial tail) with the original input suffix. It
     // corroborates V1/V2 and never skips the original inherited I/O.
-    {
+    if !typed_successor {
         use super::segment_tree_seal::SegmentTreeSeal;
         for (&field, input_facts) in &expected {
             let mut tree = if preceding_rows == 0 {
@@ -947,7 +1024,7 @@ async fn prepare_managed_blob_fields(
             }
         }
     }
-    let segment_manifest = if let [field] = blob_field_ids.as_slice() {
+    let segment_manifest = if typed_successor { None } else if let [field] = blob_field_ids.as_slice() {
         let bytes = actual.segment_manifests.get(field).cloned()
             .ok_or_else(|| invalid("Missing actual original segment manifest"))?;
         let sha256: [u8; 32] = Sha256::digest(&bytes).into();
@@ -970,7 +1047,7 @@ async fn prepare_managed_blob_fields(
         manifest: reopened, manifest_bytes, manifest_sha256, physical_schema_sha256, semantic_schema_sha256,
         blob_field_ids, segment_roots: actual.segment_roots,
         tree_proofs: actual.tree_proofs, extent_rows: actual.extent_rows,
-        segment_manifest,
+        extent_successor: actual.extent_successor, segment_manifest,
         transaction_relative_path, transaction_bytes,
         transaction_sha256, members, objects, stage,
     })
@@ -1013,6 +1090,14 @@ fn update_rows_sha256(hash: &mut Sha256, fact: &Option<MediaFact>) {
     }
 }
 
+/// Actual stable-order Blob bytes; old complete rows are represented only
+/// through their separately authenticated accepted extent, never a fake hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExtentSuccessorFacts {
+    pub(crate) old_tail: Vec<Option<(u64, [u8; 32])>>,
+    pub(crate) suffix: Vec<Option<(u64, [u8; 32])>>,
+}
+
 pub(crate) struct ObservedManagedBlobCandidate {
     pub(crate) manifest: Manifest,
     /// Original unmodified V1 seal of the complete verified stable-ID domain.
@@ -1022,6 +1107,7 @@ pub(crate) struct ObservedManagedBlobCandidate {
     segment_manifests: BTreeMap<i32, Vec<u8>>,
     tree_proofs: BTreeMap<i32, super::segment_tree_seal::TreeProof>,
     extent_rows: Option<FieldMedia<i32>>,
+    extent_successor: Option<ExtentSuccessorFacts>,
     // Independently observed original parent proof and bounded partial
     // tail, which the original input-side accumulator must independently feed.
     inherited_tree: Option<(i32, super::segment_tree_seal::TreeProof, MediaRows)>,
@@ -1033,6 +1119,10 @@ pub(crate) struct ObservedManagedBlobCandidate {
 }
 
 impl ObservedManagedBlobCandidate {
+    pub(crate) fn extent_successor(&self) -> Result<&ExtentSuccessorFacts> {
+        self.extent_successor.as_ref().ok_or_else(|| invalid("Missing actual observed extent successor facts"))
+    }
+
     pub(crate) fn extent_rows(&self, field: i32) -> Result<Vec<Option<(u64, [u8;32])>>> {
         self.extent_rows.as_ref().and_then(|rows| rows.get(&field))
             .map(|rows| rows.iter().map(|fact| fact.as_ref().map(|v| (v.size, v.digest))).collect())
@@ -1121,18 +1211,28 @@ pub(crate) async fn observe_managed_blob_candidate_profile(
     if capture_extent && (parent.is_none() || original.blob_field_ids.len() != 1) {
         return Err(invalid("Blob extent conversion must retain its original singleton parent"));
     }
+    let typed_successor = parent.is_some_and(|prior| prior.extent);
+    if typed_successor && (!capture_extent || original.external.is_some()) {
+        return Err(invalid("Typed Blob observer requires original eager extent successor"));
+    }
     let metadata_budget = original.metadata_budget;
     let read_version = parent.map(|prior| prior.manifest.version).unwrap_or(0);
     let preceding_rows = parent.map(|prior| prior.manifest.next_row_id).unwrap_or(0);
     let total_bytes = receipts.values().try_fold(0u64, |sum, object| sum.checked_add(object.size()))
         .ok_or_else(|| invalid("Managed Blob candidate member size overflow"))?;
-    if original.rows <= preceding_rows || total_bytes > MAX_STAGE_BYTES || original.rows == 0 || original.rows > MAX_ROWS as u64
-        || !media_fact_capacity(original.rows as usize, original.blob_field_ids.len())
+    let delta = original.rows.saturating_sub(preceding_rows);
+    let total_limit = if typed_successor { 1u64 << 32 } else { MAX_ROWS as u64 };
+    let bytes_limit = if typed_successor { 2 * MAX_STAGE_BYTES } else { MAX_STAGE_BYTES };
+    let receipt_limit = if typed_successor { 768 } else { 256 };
+    let fact_rows = if typed_successor { delta } else { original.rows };
+    if original.rows <= preceding_rows || total_bytes > bytes_limit || original.rows == 0
+        || original.rows > total_limit || fact_rows > MAX_ROWS as u64
+        || !media_fact_capacity(fact_rows as usize, original.blob_field_ids.len())
         || original.blob_field_ids.iter().any(|id| *id < 0)
         || original.blob_field_ids.iter().copied().collect::<HashSet<_>>().len() != original.blob_field_ids.len()
         || original.transaction_id.is_nil()
         || original.timestamp_nanos == 0 || metadata_budget < CHUNK as u64
-        || metadata_budget > 8 * 1024 * 1024 || receipts.is_empty() || receipts.len() > 256
+        || metadata_budget > 8 * 1024 * 1024 || receipts.is_empty() || receipts.len() > receipt_limit
         || manifest_object.size().checked_add(transaction_object.size())
             .is_none_or(|size| size > metadata_budget)
     {
@@ -1237,6 +1337,10 @@ pub(crate) async fn observe_managed_blob_candidate_profile(
             .map(|field| field.id).collect::<Vec<_>>() != original.blob_field_ids {
         return Err(invalid("Managed Blob observed schema differs from original physical/semantic identity"));
     }
+    if typed_successor {
+        return observe_extent_successor_rows(root, manifest_object, receipts, original,
+            parent.expect("typed successor parent"), actual, original_fragments).await;
+    }
     let first = actual.fragments.first().ok_or_else(|| invalid("Missing managed Blob fragment"))?;
     let rows = first.physical_rows.ok_or_else(|| invalid("Missing managed Blob first fragment row bound"))?;
     let (observed, needs) = SnapshotReadSession::observe_blob_manifest(
@@ -1265,7 +1369,11 @@ pub(crate) async fn observe_managed_blob_candidate_profile(
         dataset_root: root.clone(), bases: HashMap::new(), objects: receipts,
     }, original.rows, metadata_budget, MAX_BATCH_BYTES).await?;
     let mut selected = HashSet::new();
-    let rows = accepted.managed_blob_rows().await?;
+    // New typed roots require append-order physical stable IDs. Certify
+    // the complete first conversion (still bounded by the old cohort);
+    // ordinary historical legacy observations continue using their own index.
+    let rows = if capture_extent { accepted.managed_blob_extent_window(0,original.rows).await? }
+        else { accepted.managed_blob_rows().await? };
     let suffix_rows = usize::try_from(original.rows - preceding_rows)
         .map_err(|_| invalid("Managed Blob suffix row count overflow"))?;
     let mut media = original.blob_field_ids.iter().map(|&field| {
@@ -1305,7 +1413,10 @@ pub(crate) async fn observe_managed_blob_candidate_profile(
             if path.as_ref().is_empty() || path.as_ref() != file.path {
                 return Err(invalid("Managed Blob file path is not canonical"));
             }
-            selected.insert(Path::from_iter(root.clone().join("data").parts().chain(path.parts())));
+            let unique = selected.insert(Path::from_iter(root.clone().join("data").parts().chain(path.parts())));
+            if capture_extent && !unique {
+                return Err(invalid("Typed Blob first conversion requires distinct original DATA carriers"));
+            }
         }
     }
     // Stable-ID order, not physical order, defines the original V1 digest.
@@ -1380,7 +1491,7 @@ pub(crate) async fn observe_managed_blob_candidate_profile(
     if let Some(prior) = parent {
         let (field, hash) = inherited.ok_or_else(|| invalid("Missing original Blob field facts"))?;
         if field != prior.field_id || !seals.contains_key(&field)
-            || <[u8; 32]>::from(hash.finalize()) != prior.rows_digest {
+            || Some(<[u8; 32]>::from(hash.finalize())) != prior.rows_digest {
             return Err(invalid("Managed Blob APPEND differs from the independently observed inherited row seal"));
         }
     }
@@ -1414,9 +1525,139 @@ pub(crate) async fn observe_managed_blob_candidate_profile(
         }
     }
     Ok(ObservedManagedBlobCandidate { manifest: actual, seals, segment_roots, segment_manifests,
-        tree_proofs, extent_rows,
+        tree_proofs, extent_rows, extent_successor: None,
         inherited_tree,
         first_row: preceding_rows, media })
+}
+
+/// Reopen selected actual SDK output using the same independent accepted
+/// manifest and descriptor reader, but never enumerate or read the old
+/// complete prefix. Its exact prior manifest fragments were checked above;
+/// its immutable row/member commitment is supplied by the original pack owner.
+async fn observe_extent_successor_rows(
+        root: &Path, manifest_object: ExactObject,
+        receipts: HashMap<(Option<u32>, Path), ExactObject>,
+        original: &ManagedBlobCandidateExpectation<'_>, parent: &ManagedBlobParent,
+        actual: Manifest, original_fragments: usize) -> Result<ObservedManagedBlobCandidate> {
+    let first = parent.manifest.next_row_id;
+    let tail_start = first - first % 256;
+    let field = parent.field_id;
+    let old_paths = parent.receipts.keys().map(|(base,path)| {
+        if base.is_some() { return Err(invalid("Typed old tail contains a foreign member")); }
+        Ok(path.clone())
+    }).collect::<Result<HashSet<_>>>()?;
+    let mut new_paths = HashSet::new();
+    let mut new_bytes = 0u64;
+    for ((base,path),object) in &receipts {
+        if base.is_some() || path != object.location() || !path.prefix_matches(root) {
+            return Err(invalid("Typed Blob successor contains a foreign member"));
+        }
+        if let Some(old) = parent.receipts.get(&(*base,path.clone())) {
+            // Authenticated provider receipts bind the complete exact revision
+            // and digest; the subsequent descriptor read verifies actual bytes.
+            // The private local SDK fixture lacks a provider receipt digest.
+            if old.blob_receipt() != object.blob_receipt() || old.size() != object.size()
+                || (old.blob_receipt().is_none() && old.verify().await? != object.verify().await?) {
+                return Err(invalid("Typed Blob successor changed an original selected tail receipt"));
+            }
+        } else {
+            new_paths.insert(path.clone());
+            new_bytes = new_bytes.checked_add(object.size())
+                .filter(|bytes| *bytes <= MAX_STAGE_BYTES)
+                .ok_or_else(|| invalid("Typed Blob successor delta exceeds original byte grant"))?;
+        }
+    }
+    if old_paths.iter().any(|path| !receipts.contains_key(&(None,path.clone())))
+        || new_paths.is_empty() || new_paths.len() > 256 || new_bytes == 0 {
+        return Err(invalid("Typed Blob successor lacks its exact bounded delta and selected tail"));
+    }
+    let accepted = SnapshotReadSession::open(SnapshotReadInput {
+        membership: ReadMembership::CatalogV3 { id: original.intent.to_owned(),
+            schema_identity: SemanticSchemaIdentityV3::from_digest(original.semantic_schema_sha256) },
+        version: actual.version, manifest_sha256: original.manifest_sha256, manifest: manifest_object,
+        dataset_root: root.clone(), bases: HashMap::new(), objects: receipts.clone(),
+    // This is the physical partition bound, not an allocation for a dense
+    // global index. The selected window allocates at most 4351 row entries.
+    }, crate::read::row_lineage::MAX_PARTITION_ROWS, original.metadata_budget, MAX_BATCH_BYTES).await?;
+    let rows = accepted.managed_blob_extent_window(tail_start, original.rows).await?;
+    let mut old_selected = HashSet::new();
+    let mut new_selected = HashSet::new();
+    let mut at = 0u64;
+    // Original prefix fragment identity is verified by the exact transaction
+    // comparison. Revalidate the old DATA path namespace without any old
+    // provider I/O, so no new stage may replace an untouched old carrier.
+    for (index, fragment) in actual.fragments.iter().enumerate() {
+        if index == original_fragments && at != first {
+            return Err(invalid("Typed Blob exact original fragment boundary differs"));
+        }
+        let count = fragment.physical_rows.ok_or_else(|| invalid("Missing typed original fragment rows"))? as u64;
+        let next = at.checked_add(count).ok_or_else(|| invalid("Typed Blob fragment rows overflow"))?;
+        for file in &fragment.files {
+            let relative = Path::parse(&file.path)?;
+            if file.base_id.is_some() || relative.as_ref().is_empty() || relative.as_ref() != file.path {
+                return Err(invalid("Invalid typed Blob physical DATA path"));
+            }
+            let path = Path::from_iter(root.clone().join("data").parts().chain(relative.parts()));
+            if index < original_fragments {
+                if new_paths.contains(&path) {
+                    return Err(invalid("Typed Blob delta replaces an original physical carrier"));
+                }
+            } else if !new_selected.insert(path.clone()) || !new_paths.contains(&path) {
+                return Err(invalid("Typed Blob new DATA closure differs from original delta"));
+            }
+        }
+        // Only descriptor carriers actually required by the selected old
+        // partial leaf participate in the inherited exact read roster.
+        if index < original_fragments && next > tail_start {
+            for need in accepted.blob_descriptor_requirements(original.manifest_sha256, fragment.id, field)? {
+                if need.base.is_some() || receipts.get(&(None,need.path.clone())).is_none_or(
+                    |object| need.expected_bytes.is_some_and(|bytes| bytes != object.size())) {
+                    return Err(invalid("Typed Blob selected old descriptor dependency differs"));
+                }
+                old_selected.insert(need.path);
+            }
+        }
+        at = next;
+    }
+    if at != original.rows || old_selected.iter().any(|path| !old_paths.contains(path)) {
+        return Err(invalid("Typed Blob original tail descriptor cohort differs"));
+    }
+    let mut old_tail = Vec::with_capacity((first-tail_start) as usize);
+    let mut suffix = Vec::with_capacity((original.rows-first) as usize);
+    let mut media = Vec::with_capacity((original.rows-first) as usize);
+    for id in tail_start..original.rows {
+        let fact = if let Some(prepared) = accepted.prepare_managed_blob_at(&rows,id,field).await? {
+            let required = prepared.requirement();
+            if required.base_id.is_some()
+                || !matches!(required.placement, BlobPlacement::Inline | BlobPlacement::Managed) {
+                return Err(invalid("Typed Blob successor requires original eager managed payload"));
+            }
+            let selected = if id < first { &mut old_selected } else { &mut new_selected };
+            let authority = if id < first { &old_paths } else { &new_paths };
+            if !authority.contains(&required.object_path) {
+                return Err(invalid("Typed Blob payload is outside its original selected delta or tail"));
+            }
+            selected.insert(required.object_path.clone());
+            let blob = prepared.open().await?;
+            let mut cursor = blob.cursor(0..blob.size(),CHUNK).await?;
+            let mut digest = Sha256::new();
+            while let Some(bytes) = cursor.next().await? { digest.update(bytes); }
+            Some(MediaFact { size: blob.size(), digest: digest.finalize().into() })
+        } else { None };
+        let entry = fact.as_ref().map(|value| (value.size,value.digest));
+        if id < first { old_tail.push(entry); } else { suffix.push(entry); media.push(fact); }
+    }
+    if old_selected != old_paths || new_selected != new_paths
+        || old_tail.len() as u64 != first-tail_start || suffix.len() as u64 != original.rows-first {
+        return Err(invalid("Typed Blob exact selected SDK member closure differs"));
+    }
+    // No legacy row, segment, or tree digest is synthesized for typed roots.
+    // Their complete semantic and member commitments are produced only by the
+    // separately authenticated prior extent + actual observed delta COW owner.
+    Ok(ObservedManagedBlobCandidate { manifest: actual, seals: BTreeMap::new(),
+        segment_roots: BTreeMap::new(), segment_manifests: BTreeMap::new(), tree_proofs: BTreeMap::new(),
+        extent_rows: None, extent_successor: Some(ExtentSuccessorFacts { old_tail,suffix }),
+        inherited_tree: None, first_row: first, media: BTreeMap::from([(field,media)]) })
 }
 
 #[cfg(test)]
@@ -1587,7 +1828,8 @@ pub(crate) mod tests {
             semantic_schema_sha256: prepared.semantic_schema_sha256,
             blob_field_ids: prepared.blob_field_ids.clone(), metadata_budget,
         };
-        observe_managed_blob_candidate_with_parent(&root, manifest, transaction, receipts, &original, parent).await
+        observe_managed_blob_candidate_profile(&root, manifest, transaction, receipts, &original, parent,
+            parent.is_some_and(ManagedBlobParent::is_extent)).await
     }
 
     fn qualification_tree_facts(field: i32, facts: &[Option<MediaFact>]) -> super::super::segment_tree_seal::TreeProof {
@@ -1793,6 +2035,108 @@ pub(crate) mod tests {
         assert_eq!(found,1);
     }
 
+    fn null_media(rows: usize) -> Box<dyn RecordBatchReader + Send> {
+        let schema = ordinary_media(false).schema();
+        let DataType::Struct(fields) = schema.field(1).data_type() else { panic!("original Blob shape"); };
+        let blob = StructArray::new(fields.clone(), vec![
+            Arc::new(LargeBinaryArray::from_iter(vec![None::<&[u8]>; rows])),
+            Arc::new(StringArray::from(vec![None::<&str>; rows])),
+        ], Some(NullBuffer::from(vec![false; rows])));
+        let batch = RecordBatch::try_new(schema.clone(),vec![
+            Arc::new(Int64Array::from_iter_values((0..rows).map(|i| i as i64))),
+            Arc::new(blob),
+        ]).unwrap();
+        Box::new(RecordBatchIterator::new([Ok(batch)],schema))
+    }
+
+    async fn exact_prepared_manifest(prepared: &PreparedManagedBlob, root: &Path) -> ExactObject {
+        let path = root.clone().join("_pangrova").join("prepared").join(
+            format!("{}.manifest",prepared.manifest.tag.as_deref().unwrap()));
+        let store = Arc::new(crate::write::physical_stage::BoundedStore::private_metadata(
+            path.clone(),prepared.manifest_bytes.len() as u64));
+        store.put(&path,prepared.manifest_bytes.clone().into()).await.unwrap();
+        ExactObject::new(store.clone(),observe(store.as_ref(),&path,None).await.unwrap(),
+            4 * 1024 * 1024).unwrap()
+    }
+
+    async fn exact_delta_objects(prepared:&PreparedManagedBlob,parent:&ManagedBlobParent)
+            -> HashMap<(Option<u32>,Path),ExactObject> {
+        let overlay=parent.overlay(prepared.stage.clone(),4 * 1024 * 1024).unwrap();
+        let mut receipts=HashMap::new();
+        for member in &prepared.members {
+            let relative=Path::parse(&member.relative_path).unwrap();
+            let path=Path::from_iter(parent.root.parts().chain(relative.parts()));
+            let object=ExactObject::new(overlay.clone(),observe(overlay.as_ref(),&path,None).await.unwrap(),
+                4 * 1024 * 1024).unwrap();
+            assert_eq!(digest_object(&object).await.unwrap(),member.sha256);
+            receipts.insert((None,path),object);
+        }
+        receipts
+    }
+
+    #[test]
+    fn original_typed_successor_observes_only_real_sdk_tail_and_delta_beyond_old_capacity() {
+        let runtime=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        runtime.block_on(async {
+            let spill=std::env::temp_dir();
+            let budget=4 * 1024 * 1024;
+            let old_intent="31".repeat(32);
+            let old=prepare_managed_blob_create(&spill,null_media(4092),budget,budget as u64,budget as u64,
+                &old_intent,Uuid::new_v4(),1000).await.unwrap();
+            let field=old.qualified_blob_field_id().unwrap();
+            let root=old.stage.root().clone();
+            let expectation=ManagedBlobParentExpectation { membership:&old_intent,version:1,rows:4092,
+                manifest_sha256:old.manifest_sha256,physical_schema_sha256:old.physical_schema_sha256,
+                semantic_schema_sha256:old.semantic_schema_sha256,field_id:field,
+                rows_digest:ObservedManagedBlobCandidate::rows_sha256(&vec![None;4092]),
+                segment_root:Some(old.segment_root(field).unwrap()),tree_root:Some(old.tree_root(field).unwrap()),
+                metadata_budget:budget as u64 };
+            let old_receipts=old.objects.values().map(|o|((None,o.location().clone()),o.clone())).collect();
+            let prior=ManagedBlobParent::reopen(root.clone(),exact_prepared_manifest(&old,&root).await,
+                old_receipts,&expectation).await.unwrap();
+            let migrated_intent="32".repeat(32);
+            let migrated=prepare_managed_blob_extent_migration(&spill,null_media(4),budget,budget as u64,
+                budget as u64,&migrated_intent,Uuid::new_v4(),2000,&prior).await.unwrap();
+            assert_eq!(migrated.manifest.next_row_id,4096);
+            assert_eq!(migrated.extent_rows(field).unwrap().len(),4096);
+            let base=ManagedBlobExtentParentExpectation { membership:&migrated_intent,version:2,rows:4096,
+                manifest_sha256:migrated.manifest_sha256,physical_schema_sha256:migrated.physical_schema_sha256,
+                semantic_schema_sha256:migrated.semantic_schema_sha256,field_id:field,metadata_budget:budget as u64 };
+            // No old data receipts are supplied for the complete prior leaf.
+            // The real official SDK APPEND must use only the exact old manifest.
+            let aligned=ManagedBlobParent::reopen_extent(root.clone(),
+                exact_prepared_manifest(&migrated,&root).await,HashMap::new(),&base).await.unwrap();
+            let next_intent="33".repeat(32);
+            let next_tx=Uuid::new_v4();
+            let next=prepare_managed_blob_extent_successor(&spill,ordinary_media(false),budget,8 * budget as u64,
+                budget as u64,&next_intent,next_tx,3000,&aligned).await.unwrap();
+            assert_eq!(next.manifest.next_row_id,4100);
+            assert!(next.extent_successor().unwrap().old_tail.is_empty());
+            assert_eq!(next.extent_successor().unwrap().suffix.len(),4);
+            assert_eq!(next.extent_successor().unwrap(),reopen_qualification_tree(&next,Some(&aligned),
+                next_tx,3000).await.unwrap().extent_successor().unwrap());
+            assert!(next.segment_manifest.is_none());
+            assert!(next.extent_rows(field).is_err());
+            let next_base=ManagedBlobExtentParentExpectation { membership:&next_intent,version:3,rows:4100,
+                manifest_sha256:next.manifest_sha256,physical_schema_sha256:next.physical_schema_sha256,
+                semantic_schema_sha256:next.semantic_schema_sha256,field_id:field,metadata_budget:budget as u64 };
+            let exact_tail=exact_delta_objects(&next,&aligned).await;
+            assert!(ManagedBlobParent::reopen_extent(root.clone(),exact_prepared_manifest(&next,&root).await,
+                HashMap::new(),&next_base).await.is_err());
+            let partial=ManagedBlobParent::reopen_extent(root.clone(),exact_prepared_manifest(&next,&root).await,
+                exact_tail,&next_base).await.unwrap();
+            let final_tx=Uuid::new_v4();
+            let final_stage=prepare_managed_blob_extent_successor(&spill,ordinary_media(false),budget,
+                8 * budget as u64,budget as u64,&"34".repeat(32),final_tx,4000,&partial).await.unwrap();
+            assert_eq!(final_stage.manifest.next_row_id,4104);
+            assert_eq!(final_stage.extent_successor().unwrap().old_tail,next.extent_successor().unwrap().suffix);
+            assert_eq!(final_stage.extent_successor().unwrap(),reopen_qualification_tree(&final_stage,
+                Some(&partial),final_tx,4000).await.unwrap().extent_successor().unwrap());
+            assert!(final_stage.manifest.fragments.iter().take(next.manifest.fragments.len())
+                .eq(next.manifest.fragments.iter()));
+        });
+    }
+
     /// Exercise the same production uncommitted APPEND preparation against
     /// actual exact local CREATE output, not a synthetic manifest. This
     /// fixture is private SDK evidence; provider/PG ownership is separate.
@@ -1950,7 +2294,7 @@ pub(crate) mod tests {
                 .all(|prior| prior.relative_path != member.relative_path)));
             assert_eq!(parent.manifest.version, 1);
             let original_parent_digest = parent.rows_digest;
-            parent.rows_digest[0] ^= 1;
+            parent.rows_digest.as_mut().unwrap()[0] ^= 1;
             let rejected = prepare_managed_blob_append(&std::env::temp_dir(), ordinary_media(false),
                 8 * 1024 * 1024, 16 * 1024 * 1024, 4 * 1024 * 1024, &"2d".repeat(32),
                 Uuid::new_v4(), 2100, &parent).await;

@@ -2554,6 +2554,49 @@ TEST(ParseTaskConfigTest, ParsesIssuedPrivateOriginalArrowProducerWithExactScope
   ASSERT_TRUE(parsed.write_config.lance_output.has_value());
   ASSERT_TRUE(parsed.write_config.lance_output->original_input.has_value());
   EXPECT_EQ(parsed.write_config.lance_output->original_input->SerializeAsString(), output->SerializeAsString());
+
+  // The eager input producer only writes its original private Arrow slots.
+  // An accepted P2 base uses the same producer, while the stage independently
+  // proves the actual extent successor. No ordinary/retained input may borrow it.
+  output->set_operation(proto::LANCE_WRITE_OPERATION_APPEND);
+  output->set_expected_read_version(42);
+  auto* base = output->mutable_base_snapshot();
+  base->set_closure_profile(proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK);
+  base->set_dataset_uri(output->dataset_uri());
+  base->set_version(output->expected_read_version());
+  *base->mutable_catalog() = output->catalog();
+  *base->mutable_physical_schema_sha256() = output->schema_fence_sha256();
+  base->set_exact_revision_scope_sha256(std::string(32, 's'));
+  base->set_tenant_id(request.security().tenant_id());
+  parsed = parseTaskConfig(serializeRaw(request));
+  ASSERT_TRUE(parsed.write_config.lance_output->original_input.has_value());
+  EXPECT_EQ(parsed.write_config.lance_output->expected_read_version, 42);
+  EXPECT_EQ(parsed.write_config.lance_output->accepted_base_snapshot, base->SerializeAsString());
+  EXPECT_EQ(parsed.write_config.lance_output->original_input->SerializeAsString(), output->SerializeAsString());
+
+  const auto reject = [&](auto mutate) {
+    auto bad = request;
+    auto* target = bad.mutable_execution_options()->mutable_write()->mutable_output_binding()->mutable_lance();
+    mutate(target);
+    EXPECT_THROW(parseTaskConfig(serializeRaw(bad)), std::invalid_argument);
+  };
+  reject([](auto* target) { target->clear_original_input_allocation(); });
+  reject([](auto* target) { target->clear_original_input_task(); });
+  reject([](auto* target) {
+    target->clear_original_input_allocation();
+    target->clear_original_input_task();
+  });
+  reject([](auto* target) { target->mutable_ordinary_file(); });
+  reject([](auto* target) { target->mutable_original_input_allocation()->mutable_retained_media(); });
+  reject([](auto* target) { target->mutable_original_input_allocation()->mutable_retained_file(); });
+  reject([](auto* target) { target->set_operation(proto::LANCE_WRITE_OPERATION_OVERWRITE); });
+  reject([](auto* target) { target->set_expected_read_version(0); });
+  reject([](auto* target) { target->mutable_base_snapshot()->set_version(41); });
+  reject([](auto* target) { target->mutable_base_snapshot()->set_tenant_id("foreign-tenant"); });
+  reject([](auto* target) { target->mutable_base_snapshot()->clear_exact_revision_scope_sha256(); });
+  reject([](auto* target) {
+    target->mutable_base_snapshot()->set_closure_profile(static_cast<proto::LanceSourceClosureProfile>(1));
+  });
 }
 
 TEST(ParseTaskConfigTest, LanceWriteBindingFailsClosed) {

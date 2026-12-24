@@ -498,6 +498,24 @@ signed declaration alone is not evidence of the required linked Native,
 provider, and read-path acceptance. Do not enable this candidate from
 component-only test reports. The existing public legacy limits remain exact.
 
+A qualified successor reopens the exact accepted parent and only
+root-reachable prior pack references. Discovery and verification reject
+unrelated or missing ancestors, incomplete row frontiers, inconsistent
+partial tails and any exhausted structural or byte budget. At most 128
+ancestor packs may be supplied, and the current and ancestor packs share
+an 8 MiB total byte budget. Each newly sealed pack binds the same source
+scope, next version, current intent, prior pack and exact member receipts.
+Deep lineages that exceed these proof bounds remain rejected.
+
+The signed, source-scoped extent read route is separate from legacy reads.
+It retains the original exact authorization, Worker lease, immutable
+version and object/byte grant. Each scalar read task is limited to 128
+selected partitions and each partition to 256 member proofs; an exhausted
+bound cannot relax the original grant. Public Dataset and SQL use still
+require their corresponding same-revision linked Native and provider
+qualification, including historical reads and cross-Worker recovery. A
+source implementation or component result alone does not qualify a deployment.
+
 Extent-pack retirement is separately disabled by default. After all older Coordinator writers
 have been stopped or isolated and every active writer is from the same release containing the
 shared reserved-pack custody fences, an operator may explicitly supply

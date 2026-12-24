@@ -233,6 +233,12 @@ public final class VerifiedRoleDeployment {
     /** Verify the independently signed original Blob extent role against the same release artifact owner. */
     public static VerifiedRole verifiedBlobExtent(Path key, Path manifest, Path coordinator)
             throws IOException, GeneralSecurityException {
+        return verifiedBlobExtent(key, manifest, coordinator, Optional.empty());
+    }
+
+    /** Worker startup must verify that the same signed artifact is the actual running Worker. */
+    public static VerifiedRole verifiedBlobExtent(Path key, Path manifest, Path coordinator,
+            Optional<Path> runningWorker) throws IOException, GeneralSecurityException {
         var role = TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK;
         if (!Files.isRegularFile(manifest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Missing original Blob extent qualification");
@@ -240,7 +246,7 @@ public final class VerifiedRoleDeployment {
         try (var input = Files.newInputStream(manifest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             var bytes = input.readNBytes(MAX_BYTES + 1);
             if (bytes.length == 0 || bytes.length > MAX_BYTES) throw new IOException("Invalid role deployment size");
-            return verify(trustedKey(key), bytes, coordinator, Optional.empty(), Set.of(role)).get(role);
+            return verify(trustedKey(key), bytes, coordinator, runningWorker, Set.of(role)).get(role);
         }
     }
 

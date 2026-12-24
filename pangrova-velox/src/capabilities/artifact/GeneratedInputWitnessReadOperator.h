@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "engine/velox/plan/CanonicalPlanSchema.h"
 #include "pangrova/protocol/v2/plan_extension.pb.h"
 #include "velox/core/PlanNode.h"
 
@@ -25,7 +26,8 @@ struct GeneratedInputWitnessReadContext {
   std::string storage_binding;
 };
 
-const substrait::NamedStruct& generatedInputWitnessReadSchema();
+// Compatibility name; the canonical engine schema owns these fixed fields.
+using pangrova::velox::schema::generatedInputWitnessReadSchema;
 // Metadata and exact filesystem scope verification, never a provider authority.
 void requireGeneratedInputWitnessRead(const protocol::v2::GeneratedInputWitnessReadDetail& detail,
     const std::string& original_root, const std::string& tenant);

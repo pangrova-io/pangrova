@@ -99,7 +99,7 @@ public final class LanceBlobExtentProfile {
     /** The legacy complete membership digest never represents an extent-pack root. */
     public static void requireLegacyReceipts(LancePartitionReadReceipts value) {
         if (value.getClosureProfileValue() != 0 || value.hasExtentRoot() || value.hasExtentPack()
-                || value.getMemberProofsCount() != 0) {
+                || value.getMemberProofsCount() != 0 || !value.getExtentRoleSha256().isEmpty()) {
             throw unsupported();
         }
     }
@@ -107,7 +107,7 @@ public final class LanceBlobExtentProfile {
     static void requireLegacyBlobSelection(LanceBlobSelection value) {
         requireLegacySnapshot(value.getAcceptedSnapshot());
         if (value.getClosureProfileValue() != 0 || value.hasExtentRoot() || value.hasExtentPack()
-                || value.getMemberProofsCount() != 0) {
+                || value.getMemberProofsCount() != 0 || !value.getExtentRoleSha256().isEmpty()) {
             throw unsupported();
         }
     }

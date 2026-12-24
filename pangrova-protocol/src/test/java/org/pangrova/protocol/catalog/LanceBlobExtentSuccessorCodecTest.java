@@ -19,6 +19,10 @@ import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
 import org.pangrova.protocol.v2.LanceBlobExtentFinalizeInput;
 import org.pangrova.protocol.v2.LanceBlobExtentRoot;
+import org.pangrova.protocol.v2.LanceBlobExtentPackReference;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.v2.LanceBlobExtentSuccessorWitness;
+import org.pangrova.protocol.v2.LanceBlobMemberProof;
 import org.pangrova.protocol.v2.LanceBlobLegacyMemberOrigin;
 import org.pangrova.protocol.v2.LanceBlobStageControlRequest;
 import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
@@ -137,9 +141,79 @@ class LanceBlobExtentSuccessorCodecTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void originalSuccessorWitnessIsExactAndOnlyPreparationOrCandidateMayCarryIt() {
+        for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
+            var f = fixture(provider, 8193);
+            var request = prepare(f, f.input());
+            var witness = f.witness();
+            LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
+                    request);
+            assertThat(request.getRequestSha256()).isEqualTo(ProtocolChecksums.sha256(f.input().toByteArray()).getDigest());
+            var ancestor = ancestor(f, "earlier pack");
+            var withAncestor = request.toBuilder().setExtentSuccessorWitness(witness.toBuilder()
+                    .addAncestors(ancestor)).build();
+            LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
+                    withAncestor);
+            assertThatThrownBy(() -> LanceBlobStageControlCodec.requireRequest(
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
+                    withAncestor.toBuilder().setExtentSuccessorWitness(withAncestor.getExtentSuccessorWitness()
+                            .toBuilder().addAncestors(ancestor)).build())).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> LanceBlobStageControlCodec.requireRequest(
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
+                    request.toBuilder().setExtentSuccessorWitness(witness.toBuilder()
+                            .addAncestors(ancestor(f, "unaccepted earlier pack"))).build()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            for (var invalid : List.of(request.toBuilder().clearExtentSuccessorWitness().build(),
+                    request.toBuilder().setExtentSuccessorWitness(witness.toBuilder().clearTailProofs()).build(),
+                    request.toBuilder().setExtentSuccessorWitness(witness.toBuilder().setTailReceipts(0,
+                            witness.getTailReceipts(0).toBuilder().setRevision(witness.getTailReceipts(0).getRevision()
+                                    .toBuilder().setVersionId("unaccepted")))).build(),
+                    request.toBuilder().setExtentSuccessorWitness(witness.toBuilder().addTailProofs(
+                            witness.getTailProofs(0)).addTailReceipts(witness.getTailReceipts(0))).build())) {
+                assertThatThrownBy(() -> LanceBlobStageControlCodec.requireRequest(
+                        RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE, invalid))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            assertThatThrownBy(() -> LanceBlobStageControlCodec.requireRequest(
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
+                    request.toBuilder().clearInput().build())).isInstanceOf(IllegalArgumentException.class);
+            var candidate = candidate(f);
+            LanceBlobCandidateCodec.requireRequest(candidate);
+            assertThatThrownBy(() -> LanceBlobCandidateCodec.requireRequest(candidate.toBuilder()
+                    .setStage(candidate.getStage().toBuilder().clearExtentSuccessorWitness()).build()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            var aligned = fixture(provider, 8192);
+            var alignedRequest = prepare(aligned, aligned.input());
+            LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
+                    alignedRequest);
+            assertThatThrownBy(() -> LanceBlobStageControlCodec.requireRequest(
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
+                    alignedRequest.toBuilder().setExtentSuccessorWitness(witness).build()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    private static LanceBlobExtentPackReference ancestor(Fixture f, String content) {
+        var current = f.parent().snapshot();
+        String intent = Sha256Digests.sha256Hex("earlier intent");
+        var reference = new AcceptedSourceSnapshot(current.deployment(), current.tenant(), current.tableId(),
+                current.generation(), current.datasetUri(), 2, "_pangrova/prepared/" + intent + ".manifest",
+                digest("earlier manifest").toByteArray(), current.schemaSha256(), 64, "V2", intent,
+                current.acceptedOriginRevision(), current.exactRevisionScopeSha256());
+        var root = f.parent().closure().extentPack().root().toBuilder().setVersion(2).setRows(8192)
+                .setPublicationIntentSha256(ByteString.fromHex(intent)).clearParentPackSha256()
+                .setPackSha256(digest(content)).build();
+        var receipt = exact(f.provider(), reference.datasetUri(), "_pangrova/blob-extents/" + intent + "/"
+                + Sha256Digests.sha256Hex(content) + ".bin", root.getPackBytes(), root.getPackSha256(), 4);
+        return LanceBlobExtentPackReference.newBuilder().setSnapshot(SourceSnapshotCodec.encodeExtent(
+                reference, f.catalog())).setRoot(root)
+                .setPack(NativeDatasetReadReceiptCodec.encodeObject(reference.datasetUri(), receipt)).build();
+    }
+
     private record Fixture(StorageType provider, CatalogExecutionBinding catalog,
             SourcePublicationReservation reservation, LanceBlobExtentSuccessorParent parent,
-            LanceBlobStageInputRequest input) {}
+            LanceBlobStageInputRequest input, LanceBlobExtentSuccessorWitness witness) {}
 
     private static Fixture fixture(StorageType provider, long rows) {
         String uri = provider.name().toLowerCase(java.util.Locale.ROOT) + "://bucket/db/t";
@@ -150,11 +224,20 @@ class LanceBlobExtentSuccessorCodecTest {
         var source = new AcceptedSourceSnapshot(deployment, "tenant", "table", 9, uri, 3,
                 "_pangrova/prepared/" + PREVIOUS + ".manifest", digest("parent manifest").toByteArray(),
                 SCHEMA.toByteArray(), 64, "V2", PREVIOUS, 3, SCOPE);
+        var data = exact(provider, uri, "data/old-carrier.lance", 2000, digest("old carrier"), 2);
+        var dataWire = NativeDatasetReadReceiptCodec.encodeObject(uri, data);
+        var memberProof = LanceBlobMemberProof.newBuilder().setRelativePath(dataWire.getRelativePath())
+                .setRole(3).setCreatedVersion(3).setCreatedIntentSha256(ByteString.fromHex(PREVIOUS))
+                .setSparseProof(ByteString.copyFrom(new byte[]{0, 0})).build();
+        var memberRoot = LanceBlobMemberProofVerifier.commitment(LanceBlobExtentProfile.sourceScope(source), 3,
+                ByteString.fromHex(PREVIOUS).toByteArray(), 1, 2000, memberProof, 2000, dataWire);
+        var witness = LanceBlobExtentSuccessorWitness.newBuilder();
+        if (rows % 256 != 0) witness.addTailProofs(memberProof).addTailReceipts(dataWire);
         var root = LanceBlobExtentRoot.newBuilder().setFormatVersion(1).setVersion(3).setRows(rows)
                 .setSourceScopeSha256(ByteString.copyFrom(LanceBlobExtentProfile.sourceScope(source)))
                 .setPublicationIntentSha256(ByteString.fromHex(PREVIOUS)).setBlobFieldId(0)
-                .setDataObjects(12).setDataBytes(2000).setRowRootSha256(digest("old rows"))
-                .setMemberRootSha256(digest("old members")).setPackIndexSha256(digest("old index"))
+                .setDataObjects(1).setDataBytes(2000).setRowRootSha256(digest("old rows"))
+                .setMemberRootSha256(ByteString.copyFrom(memberRoot)).setPackIndexSha256(digest("old index"))
                 .setPackIndexBytes(530).setPackBytes(4096).setPackSha256(digest("old pack"))
                 .setParentPackSha256(digest("earlier pack")).build();
         var manifest = exact(provider, uri, source.manifestRelativePath(), 64, digest("parent manifest"), 0);
@@ -173,7 +256,7 @@ class LanceBlobExtentSuccessorCodecTest {
                 .setMetadataBytes(GRANT.metadataBytes()).setRows(2).setInputObjectBytes(16)
                 .setAppendBase(parent.wire()).setAllocation(OriginalArrowInputAllocation.newBuilder()
                         .setMaximumRows(4096)).build();
-        return new Fixture(provider, catalog, reservation, parent, input);
+        return new Fixture(provider, catalog, reservation, parent, input, witness.build());
     }
 
     private static LanceBlobStageControlRequest prepare(Fixture f, LanceBlobStageInputRequest input) {
@@ -184,7 +267,8 @@ class LanceBlobExtentSuccessorCodecTest {
                         .setOwnerIncarnation("incarnation").setFencingToken(1))
                 .setInvocationId("b".repeat(32)).setRequestSha256(ProtocolChecksums.sha256(input.toByteArray()).getDigest())
                 .setPublicationIntentSha256(ByteString.fromHex(NEXT)).setExactRevisionScopeSha256(ByteString.fromHex(SCOPE))
-                .setDatasetUri(f.reservation().base().datasetUri()).setInput(input).build();
+                .setDatasetUri(f.reservation().base().datasetUri()).setInput(input)
+                .setExtentSuccessorWitness(f.witness()).build();
     }
 
     private static LanceBlobCandidateObserveRequest candidate(Fixture f) {
@@ -208,7 +292,8 @@ class LanceBlobExtentSuccessorCodecTest {
         }
         var root = LanceBlobExtentRoot.newBuilder().setFormatVersion(1).setVersion(4).setRows(prior.rows() + 2)
                 .setSourceScopeSha256(prior.stableScope()).setPublicationIntentSha256(ByteString.fromHex(NEXT))
-                .setBlobFieldId(0).setDataObjects(13).setDataBytes(2010).setRowRootSha256(digest("new rows"))
+                .setBlobFieldId(0).setDataObjects(prior.objects() + 1).setDataBytes(2010)
+                .setRowRootSha256(digest("new rows"))
                 .setMemberRootSha256(digest("new members")).setPackIndexSha256(digest("new index"))
                 .setPackIndexBytes(530).setPackBytes(4096).setPackSha256(digest("new pack"))
                 .setParentPackSha256(prior.packSha256());

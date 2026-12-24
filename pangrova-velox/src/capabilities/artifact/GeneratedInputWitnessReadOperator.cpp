@@ -317,24 +317,6 @@ class GeneratedInputWitnessReadTranslator final : public vx::exec::Operator::Pla
 };
 }  // namespace
 
-const substrait::NamedStruct& generatedInputWitnessReadSchema() {
-  static const auto output = [] {
-    substrait::NamedStruct schema;
-    for (auto name : {"source_object_id", "ordinal", "physical_position",
-                     "input_sha256", "input_present", "output_present"}) schema.add_names(name);
-    auto* fields = schema.mutable_struct_();
-    fields->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
-    fields->add_types()->mutable_string()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
-    fields->add_types()->mutable_i64()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
-    fields->add_types()->mutable_i64()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
-    fields->add_types()->mutable_binary()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
-    fields->add_types()->mutable_bool_()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
-    fields->add_types()->mutable_bool_()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
-    return schema;
-  }();
-  return output;
-}
-
 void requireGeneratedInputWitnessRead(const proto::GeneratedInputWitnessReadDetail& detail,
     const std::string& original_root, const std::string& tenant) {
   (void)prepare(detail, original_root, tenant);

@@ -113,6 +113,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private volatile org.pangrova.worker.catalog.NativePaimonSnapshotHistoryQualification paimonSnapshotHistory;
 
     private volatile org.pangrova.worker.catalog.NativeLanceOssSelectedReadTask ossSelectedRead;
+    private volatile org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.ExtentEnrollment extentRead;
 
     /** Explicit private qualification only; ordinary bootstrap never installs this owner. */
     @org.pangrova.common.api.annotation.Internal
@@ -169,6 +170,13 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             throw new IllegalStateException("Original Lance OSS Dataset read is already installed");
         }
         ossSelectedRead = java.util.Objects.requireNonNull(qualification);
+    }
+
+    /** Same independently verified local extent role, no generic provider fallback. */
+    public synchronized void installQualifiedExtentRead(
+            org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.ExtentEnrollment role) {
+        if (extentRead != null) throw new IllegalStateException("Original extent read is already installed");
+        extentRead = java.util.Objects.requireNonNull(role);
     }
 
     /** Installs the independently qualified retained history owner once. */
@@ -343,6 +351,19 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     private TaskRequest prepareOriginalLocalStorage(ValidatedTaskSubmission admission) {
         var request = admission.submission().taskRequest();
+        if (request.getSplitsList().stream().anyMatch(
+                org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec::isCandidate)) {
+            var role = java.util.Optional.ofNullable(extentRead).orElseThrow(() ->
+                    new IllegalStateException("Original typed extent task lacks its signed local Worker"));
+            var source = org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec.requireTask(request);
+            if (source.datasetUri().startsWith("oss://")) {
+                return java.util.Optional.ofNullable(ossSelectedRead).orElseThrow(() ->
+                        new IllegalStateException("Original typed OSS extent lacks its selected source qualification"))
+                        .prepareExtent(request, catalogRuntime, role);
+            }
+            return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareQualifiedExtent(
+                    request, catalogRuntime, role);
+        }
         if (request.getSplitsList().stream().anyMatch(
                 org.pangrova.protocol.source.ExactSourceReadContract::isManagedOssParquetRead)) {
             return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareManagedOssRead(

@@ -167,6 +167,15 @@ pub(super) fn verifies_selection(scope: Hash, version: u64, intent: Hash, count:
     }
 }
 
+/// Verify a selected exact member independently without requiring any stored tree
+/// digest other than the original typed accepted root commitment.
+pub(super) fn verify_committed_member(scope:Hash,version:u64,intent:Hash,count:u64,bytes:u64,
+        expected:Hash,member:&Member,proof:&Proof)->bool {
+    member.created_version<=version && member.size<=bytes && key(scope,&member.relative_path)
+        .and_then(|k|reconstruct(k,leaf(scope,member)?,proof))
+        .and_then(|tree|commitment_for(scope,version,intent,count,bytes,tree))==Some(expected)
+}
+
 /// Pure original member append proof. Current private transaction authority
 /// would separately pin the actual original scope, parent/version and intent.
 pub(super) struct Append {

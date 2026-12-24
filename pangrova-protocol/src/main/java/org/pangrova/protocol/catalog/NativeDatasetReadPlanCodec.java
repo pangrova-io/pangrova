@@ -100,11 +100,25 @@ public final class NativeDatasetReadPlanCodec {
             requireProjection(request.getPhysicalProjectionList());
         }
         var partition = request.getManifestPartition();
-        var source = SourceSnapshotCodec.decode(partition.getAcceptedSnapshot(), request.getCatalog());
-        var original = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
+        boolean extent = partition.getAcceptedSnapshot().getClosureProfileValue() == 2;
+        AcceptedSourceSnapshot source;
+        boolean empty;
+        if (extent) {
+            if (request.hasBlobFieldId() || mode == NativeDatasetReadMode.OSS_BLOB
+                    || request.getSecurity().getPrincipal().isBlank()
+                    || !partition.getAcceptedSnapshot().getCatalog().equals(request.getCatalog())) {
+                throw new IllegalArgumentException(
+                        "Original extent scalar planning requires its exact ordinary projection");
+            }
+            source = NativeLanceExtentPartitionCodec.requireManifest(partition);
+            empty = true;
+        } else {
+            source = SourceSnapshotCodec.decode(partition.getAcceptedSnapshot(), request.getCatalog());
+            empty = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition).objects().isEmpty();
+        }
         if (!request.getSecurity().getTenantId().equals(source.tenant())
                 || !source.datasetUri().startsWith(mode == NativeDatasetReadMode.ORDINARY ? "s3://" : "oss://")
-                || !original.objects().isEmpty()
+                || !empty
                 || partition.getExactReadReceipts().getPhysicalProjectionCount() != 0
                 || source.manifestSize() > request.getMetadataBudgetBytes()) {
             throw new IllegalArgumentException("Read plan requires its exact original manifest-only selection");

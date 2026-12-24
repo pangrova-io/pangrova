@@ -117,6 +117,52 @@ public final class NativeLanceOssSelectedReadTask {
         }
     }
 
+    /** The same actual qualified OSS source reader, with the independently enrolled P2 role. */
+    public TaskRequest prepareExtent(TaskRequest original, WorkerCatalogRuntime catalogs,
+            NativeRetainedBlobResultQualification.ExtentEnrollment extent) {
+        CanonicalTaskRequests.validateForAdmission(original);
+        requireOwner(original);
+        var selected = org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec.requireTask(original);
+        var first = original.getSplits(0);
+        var partition = first.getFileDetail().getScanPartition();
+        extent.requireSource(partition.getAcceptedSnapshot(), partition.getExactReadReceipts().getExtentRoleSha256());
+        if (catalogs == null || !selected.datasetUri().startsWith("oss://")
+                || !qualification.supports(selected, first.getCatalog(), owner.workerExecutionIdentity(), inventory)) {
+            throw new IllegalStateException("Original Worker lacks its exact typed OSS source read role");
+        }
+        var digest = ByteString.copyFrom(CanonicalTaskAdmissionSeals.digest(original));
+        try (var lease = catalogs.leaseQualifiedOssSelectedTask(
+                partition.getAcceptedSnapshot(), original.getSecurity(), digest)) {
+            lease.requireDatasetLocation(selected.datasetUri());
+            for (var split : original.getSplitsList()) {
+                var exact = split.getFileDetail().getScanPartition();
+                var receipts = org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec.requireSelected(exact);
+                requireExtentOssTaskLease(exact.getAcceptedSnapshot(), lease.storageBinding(), digest);
+                lease.requireDatasetLocation(receipts.manifest().uri());
+                receipts.objects().forEach(object -> lease.requireDatasetLocation(object.uri()));
+            }
+            requireOwner(original);
+            return original.toBuilder().addWorkerLocalStorageBindings(lease.storageBinding()).build();
+        }
+    }
+
+    /** The dedicated OSS route supplies the actual task/scope evidence; generic S3 verification is not applicable. */
+    static void requireExtentOssTaskLease(org.pangrova.protocol.v2.AcceptedSourceSnapshotRef source,
+            org.pangrova.protocol.v2.ObjectStoreExecutionBinding storage, ByteString taskSha256) {
+        var original = storage.getQualifiedLanceOssSelectedRead();
+        if (source.getClosureProfileValue() != 2 || !source.getDatasetUri().startsWith("oss://")
+                || !source.hasCatalog() || !source.getCatalog().equals(storage.getCatalog())
+                || !source.getTenantId().equals(storage.getTenantId()) || !storage.hasOss() || storage.hasS3()
+                || !storage.hasQualifiedLanceOssSelectedRead() || storage.hasOrdinaryOssWritePolicy()
+                || storage.hasQualifiedLanceOssBlobRead() || storage.hasQualifiedLanceOssBlobWrite()
+                || !original.getTensorAcceptanceSha256().isEmpty()
+                || taskSha256.size() != 32 || !taskSha256.equals(original.getTaskSha256())
+                || source.getExactRevisionScopeSha256().size() != 32
+                || !source.getExactRevisionScopeSha256().equals(original.getScopeSha256())) {
+            throw new SecurityException("Original typed OSS extent differs from its exact selected task lease");
+        }
+    }
+
     private void requireOwner(TaskRequest original) {
         var attempt = original.getAttempt();
         if (!owner.workerExecutionIdentity().toProto().equals(attempt.getWorkerExecutionIdentity())

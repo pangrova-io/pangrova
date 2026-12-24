@@ -902,11 +902,9 @@ public final class TrainingDatasetReadService {
                 session.tenantId(), source));
         var key = new SourceTableKey(session.tenantId(), new SchemaTableName(source.schema(), source.table()));
         var digest = com.google.protobuf.ByteString.copyFrom(java.util.HexFormat.of().parseHex(lease.manifestSha256()));
-        var planned = oss
-                ? port.planRetainedOssBlobResult(context.connector(), key, selected.publication(), window, identity,
-                        target, digest, org.pangrova.connector.api.index.SnapshotPinOwner.fromId(held.owner()))
-                : org.pangrova.coordinator.metadata.RetainedBlobReads.planPinnedS3(port, metadata,
-                        context.connector(), source, key, selected.publication(), window, identity, target, digest);
+        var planned = org.pangrova.coordinator.metadata.RetainedBlobReads.planHeldDataset(port, metadata,
+                context.connector(), source, key, selected.publication(), window, identity, target, digest,
+                org.pangrova.connector.api.index.SnapshotPinOwner.fromId(held.owner()).requireTrainingDataset());
         selected.requireReadableAt(clock.instant());
         var task = DatasetReadPageTasks.retainedBlob(session, planned, placement.grant(), lease, clock.instant());
         var pending = Objects.requireNonNull(localReads.get(lease.readId()));
@@ -953,10 +951,12 @@ public final class TrainingDatasetReadService {
         return runAdmittedDatasetOperation(caller, "DATASET RETAINED BLOB",
                 (id, label, session, operation) -> submitRead.submit(id, label, session, operation::dispatch),
                 (session, state) -> {
-                    var selected = publicAdmission.isPresent()
-                            ? authorizePublicBlobWindow(key, manifestSha256, window, session)
-                            : statements.retainedBlobSource(key, session, manifestSha256, window.column(),
-                                    Optional.empty());
+                    Optional<BlobWindowAdmission> admission = publicAdmission.isPresent()
+                            ? Optional.of(authorizePublicBlobWindow(key, manifestSha256, window, session))
+                            : Optional.empty();
+                    var selected = admission.isPresent() ? admission.orElseThrow().selected()
+                            : statements.retainedBlobSource(
+                                    key, session, manifestSha256, window.column(), Optional.empty());
                     var context = selected.context();
                     var source = context.selector().name();
                     var target = new SourceTableKey(session.tenantId(), new SchemaTableName(source.schema(),
@@ -970,8 +970,9 @@ public final class TrainingDatasetReadService {
                     var port = nativeReadReceipts.apply(context.deployment().descriptor()).orElseThrow();
                     state.bindOriginalInputDefinition(new OriginalInputDefinitionScope(session.queryId(),
                             session.tenantId(), source));
-                    var page = publicAdmission.isPresent()
-                            ? readPublicBlobPage(port, selected, target, window, identity)
+                    var page = admission.isPresent()
+                            ? readPublicBlobPage(port, selected, target, window, identity,
+                                    admission.orElseThrow().heldOwner())
                             : port.readOriginalBlobWindow(context.connector(), target, selected.publication(),
                                     window, identity);
                     selected.requireReadableAt(clock.instant());
@@ -981,26 +982,33 @@ public final class TrainingDatasetReadService {
                 });
     }
 
-    private TrainingDatasetSourceRetention.RetainedBlobSource authorizePublicBlobWindow(Key key,
+    private record BlobWindowAdmission(TrainingDatasetSourceRetention.RetainedBlobSource selected,
+            org.pangrova.connector.api.index.SnapshotPinOwner heldOwner) {}
+
+    private BlobWindowAdmission authorizePublicBlobWindow(Key key,
             String manifestSha256, NativeDatasetReadReceiptPort.BlobWindow window, QuerySession session) {
         var read = statements.publicOssBlobSnapshotRead(key, session, manifestSha256);
         var hold = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
+        var heldOwner = org.pangrova.connector.api.index.SnapshotPinOwner.fromId(hold.owner()).requireTrainingDataset();
         if (DatasetBlobStorage.OSS.matches(hold.source().location())) {
             var role = ossBlobRestRole.orElseThrow(
                     () -> new IllegalStateException("Public OSS Blob has no independently signed REST role"));
-            return statements.publicRetainedBlobSource(key, session, manifestSha256, window.column(),
+            return new BlobWindowAdmission(statements.publicRetainedBlobSource(
+                    key, session, manifestSha256, window.column(),
                     DatasetBlobStorage.OSS,
                     authorized -> workerPlacement.get().selectMatching(authorized.session().tenantId(),
-                            role::supports));
+                            role::supports)), heldOwner);
         }
-        return statements.publicRetainedBlobSource(key, session, manifestSha256, window.column(),
-                DatasetBlobStorage.S3, this::requirePublicPhysical);
+        return new BlobWindowAdmission(statements.publicRetainedBlobSource(
+                    key, session, manifestSha256, window.column(),
+                DatasetBlobStorage.S3, this::requirePublicPhysical), heldOwner);
     }
 
     private Optional<NativeDatasetReadReceiptPort.BlobPage> readPublicBlobPage(
             NativeDatasetReadReceiptPort port, TrainingDatasetSourceRetention.RetainedBlobSource selected,
             SourceTableKey target, NativeDatasetReadReceiptPort.BlobWindow window,
-            org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+            org.pangrova.connector.api.metadata.table.TableIdentity identity,
+            org.pangrova.connector.api.index.SnapshotPinOwner heldOwner) {
         var context = selected.context();
         var connector = context.connector();
         var source = context.selector();
@@ -1012,7 +1020,8 @@ public final class TrainingDatasetReadService {
             var exact = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
                     worker.workerId(), incarnation.admissionDomainId(), incarnation.incarnationId(),
                     role.nativeInventorySha256());
-            return port.readPublicOssBlobWindow(connector, target, selected.publication(), window, identity, exact);
+            return org.pangrova.coordinator.metadata.RetainedBlobReads.readHeldDataset(port, metadata, connector,
+                    source.name(), target, selected.publication(), window, identity, exact, heldOwner);
         }
         var policy = statements.servingPolicy();
         var worker = workerPlacement.get().selectMatching(target.tenant(),
@@ -1022,8 +1031,8 @@ public final class TrainingDatasetReadService {
         var selectedWorker = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
                 worker.workerId(), incarnation.admissionDomainId(), incarnation.incarnationId(),
                 org.pangrova.common.crypto.Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()));
-        return org.pangrova.coordinator.metadata.RetainedBlobReads.readPinnedS3(port, metadata, connector,
-                source.name(), target, selected.publication(), window, identity, Optional.of(selectedWorker));
+        return org.pangrova.coordinator.metadata.RetainedBlobReads.readHeldDataset(port, metadata, connector,
+                source.name(), target, selected.publication(), window, identity, selectedWorker, heldOwner);
     }
 
     /** Discover immutable media membership without exposing Stage coordinates, grants or provider versions. */
@@ -1425,6 +1434,15 @@ public final class TrainingDatasetReadService {
                         entered.worker().workerExecutionIdentity(), entered.worker().capabilityInventory())).isEmpty()
                 || retained.getDeadlineEpochMs() <= clock.millis()) {
             throw new IllegalStateException("Original Blob result proof has no exact entered live task");
+        }
+        if (binding.prepared().getSelection().getClosureProfile()
+                == org.pangrova.protocol.v2.LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK) {
+            var port = nativeReadReceipts.apply(binding.source().context().deployment().descriptor()).orElseThrow();
+            var target = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
+                    entered.worker().workerId(), peer.admissionDomainId(), peer.incarnationId(),
+                    binding.admittedRelease().nativeInventorySha256());
+            port.requireCurrentRetainedExtentBlobResult(binding.source().publication(), target,
+                    binding.prepared().getExtentRoleSha256());
         }
         return binding;
     }

@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use prost::Message;
-use crate::canonical::pangrova::protocol::v2::{LanceBlobExtentFinalizeInput,LanceBlobStageInventory,
+use crate::canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef,LanceBlobExtentFinalizeInput,LanceBlobStageInventory,
     lance_blob_stage_inventory::Member as WireMember};
-use super::extent_stage::{FirstExtent,LegacyExtentPrior,inventory_digest,verified_prefix_digest};
+use super::extent_stage::{ExtentDraft,FirstExtent,LegacyExtentPrior,SuccessorExtent,inventory_digest,verified_prefix_digest};
+use super::extent_pack_read::AcceptedPack;
 use tokio::runtime::Runtime;
 
 use crate::blob::managed_write::{ManagedBlobMember, PreparedManagedBlob};
@@ -40,7 +41,7 @@ pub(crate) struct LanceCBlobStage {
     extent: Option<ExtentState>,
 }
 struct ExtentState {
-    draft: FirstExtent,
+    draft: ExtentDraft,
     initial: LanceBlobStageInventory,
     final_request: Option<Vec<u8>>,
     final_inventory: Option<Vec<u8>>,
@@ -120,7 +121,19 @@ impl LanceCBlobStage {
     /// historical proof was independently checked by the original SDK observer.
     pub(crate) fn new_extent(runtime:Arc<Runtime>,prepared:PreparedManagedBlob,prior:LegacyExtentPrior,
             intent:[u8;32],transaction:[u8;16],timestamp:u64,metadata_budget:u64)->Result<Self,String>{
-        let mut draft=FirstExtent::new(prior,&prepared,intent)?;
+        let draft=ExtentDraft::First(FirstExtent::new(prior,&prepared,intent)?);
+        Self::new_extent_draft(runtime,prepared,draft,intent,transaction,timestamp,metadata_budget)
+    }
+
+    pub(crate) fn new_extent_successor(runtime:Arc<Runtime>,prepared:PreparedManagedBlob,
+            source:AcceptedSourceSnapshotRef,prior:AcceptedPack,ancestors:Vec<AcceptedPack>,intent:[u8;32],
+            transaction:[u8;16],timestamp:u64,metadata_budget:u64)->Result<Self,String>{
+        let draft=ExtentDraft::Successor(SuccessorExtent::new(source,prior,ancestors,&prepared,intent)?);
+        Self::new_extent_draft(runtime,prepared,draft,intent,transaction,timestamp,metadata_budget)
+    }
+
+    fn new_extent_draft(runtime:Arc<Runtime>,prepared:PreparedManagedBlob,mut draft:ExtentDraft,
+            intent:[u8;32],transaction:[u8;16],timestamp:u64,metadata_budget:u64)->Result<Self,String>{
         let mut stage=Self::new_common(runtime,prepared,true)?;
         let initial=LanceBlobStageInventory{
             publication_intent_sha256:intent.to_vec(),transaction_uuid:transaction.to_vec(),

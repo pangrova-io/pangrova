@@ -48,7 +48,7 @@ public final class GeneratedAnnIndexInputResolver {
                 if (!binding.hasOriginalGeneratedValuesStorage() || !artifact.equals(binding.getArtifactId())
                         || !generation.equals(binding.getGeneration()) || !source.equals(binding.getSourceId())
                         || !snapshot.equals(binding.getSourceSnapshot())
-                        || !manifestSha256.equals(binding.getReadEpoch())) {
+                        || !Sha256Digests.equalSha256(manifestSha256, binding.getReadEpoch())) {
                     throw new IllegalArgumentException(
                             "Generated ANN measurement differs from its original remote input");
                 }
@@ -179,7 +179,7 @@ public final class GeneratedAnnIndexInputResolver {
                 || !snapshot.equals(writer.getSourceSnapshot()) || !expected.artifactId().equals(input.getArtifactId())
                 || !expected.generation().equals(input.getGeneration()) || !source.equals(input.getSourceId())
                 || !snapshot.equals(input.getSourceSnapshot())
-                || !expected.manifestSha256().equals(input.getReadEpoch())
+                || !Sha256Digests.equalSha256(expected.manifestSha256(), input.getReadEpoch())
                 || writer.hasStorageAuthority() != input.hasOriginalGeneratedValuesStorage()
                 || !writer.getStorageAuthority().equals(input.getOriginalGeneratedValuesStorage())
                 || input.hasOriginalIndexStorage() || input.getSplitObjectsCount() != 0 || input.hasBindingChecksum()) {

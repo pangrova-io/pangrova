@@ -77,7 +77,8 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
             String path = "data/" + candidate.id() + ".lance";
             String uri = ref.datasetUri();
             String objectKey = uri.substring(uri.indexOf('/', uri.indexOf("://") + 3) + 1) + "/" + path;
-            var deltaReceipt = new ExactReceipt(uri + "/" + path, new ExactObjectRevision(oss ? StorageType.OSS : StorageType.S3,
+            var deltaReceipt = new ExactReceipt(uri + "/" + path, new ExactObjectRevision(
+                    oss ? StorageType.OSS : StorageType.S3,
                     ref.exactRevisionScopeSha256(), objectKey, candidate.execution() + "-version-2", DELTA_BYTES),
                     Sha256Digests.sha256Hex(new byte[]{3}));
             byte[] intent = HEX.parseHex(candidate.id());
@@ -108,19 +109,20 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
             var excessive = new ArrayList<>(proofs);
             excessive.add(extra);
             var tooMany = JdbcLanceBlobExtentClosureMigrationTest.probe(c);
-            assertThatThrownBy(() -> JdbcLanceBlobExtentSelectedMembers.selected(tooMany.connection(), accepted, excessive))
+            assertThatThrownBy(() -> JdbcLanceBlobExtentSelectedMembers.selected(
+                    tooMany.connection(), accepted, excessive))
                     .isInstanceOf(IllegalStateException.class);
             assertThat(tooMany.statements()).hasSize(2);
             c.rollback();
             c.setAutoCommit(true);
-            verifyOriginalOwner(ds, reservation, accepted, proofs, selected);
+            verifyOriginalOwner(ds, reservation, accepted, proofs, selected, prior.semanticSchema());
         }
     }
 
     private static void verifyOriginalOwner(DataSource ds,
             org.pangrova.connector.api.metadata.SourcePublicationReservation reservation,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted,
-            List<LanceBlobMemberProof> proofs, List<LanceReadObjectReceipt> expected) {
+            List<LanceBlobMemberProof> proofs, List<LanceReadObjectReceipt> expected, ByteString originalSemantic) {
         String read = "fixture-extent-original-read";
         String other = "fixture-extent-independent-read";
         var anchors = new JdbcExecutionAnchorStore(ds);
@@ -145,10 +147,13 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
         var scope = new OriginalInputDefinitionScope(read, key.tenant(), name);
         var another = new OriginalInputDefinitionScope(other, key.tenant(), name);
         var identity = SourceRetentionIdentity.from(accepted);
+        verifyTrainingOwnerProfile(authority, scope, key, reservation.baseSnapshot().orElseThrow(), accepted,
+                originalSemantic);
         assertThatThrownBy(() -> authority.selectOriginalExtent(scope, identity, proofs))
                 .isInstanceOf(IllegalStateException.class);
         var held = authority.pinOriginalExtent(scope, identity);
         assertThat(held.snapshot().reference().membershipId()).isEqualTo(accepted.membershipId());
+        assertThat(held.semanticSchemaSha256()).isEqualTo(originalSemantic);
         var selected = authority.selectOriginalExtent(scope, identity, proofs);
         assertThat(selected.receipts()).containsExactlyElementsOf(expected);
         assertThat(Sha256Digests.isSha256Hex(selected.selectedMembershipSha256())).isTrue();
@@ -178,10 +183,66 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
                 .isInstanceOf(ExecutionOwnerLostException.class);
     }
 
+    /** Actual catalog owner contracts on synthetic accepted metadata; no signed provider operation is implied. */
+    private static void verifyTrainingOwnerProfile(JdbcManagedSourceCatalog authority,
+            OriginalInputDefinitionScope scope, org.pangrova.connector.api.metadata.SourceTableKey key,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot legacy,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot typed, ByteString originalSemantic) {
+        var identity = SourceRetentionIdentity.from(typed);
+        var prior = SourceRetentionIdentity.from(legacy);
+        var table = new org.pangrova.connector.api.metadata.table.TableIdentity("LANCE", typed.tableId(),
+                typed.datasetUri(), HEX.formatHex(typed.schemaSha256()));
+        var owner = SnapshotPinOwner.forTrainingDataset("f".repeat(64));
+        assertThat(authority.retainedExtentTrainingDeclaration(scope, legacy.version(), table)).isEmpty();
+        var declared = authority.retainedExtentTrainingDeclaration(scope, typed.version(), table).orElseThrow();
+        assertThat(declared.snapshot().reference().membershipId()).isEqualTo(typed.membershipId());
+        assertThat(declared.semanticSchemaSha256()).isEqualTo(originalSemantic);
+        var wrongTable = new org.pangrova.connector.api.metadata.table.TableIdentity("LANCE", "wrong-table",
+                typed.datasetUri(), HEX.formatHex(typed.schemaSha256()));
+        assertThatThrownBy(() -> authority.retainedExtentTrainingDeclaration(scope, typed.version(), wrongTable))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> authority.retainedBlobProfile(scope, identity, owner))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> authority.pinRetainedSnapshot(key, identity, owner))
+                .hasMessageContaining("independently qualified owner");
+        assertThatThrownBy(() -> authority.retainedExtentTrainingValidation(key, identity, owner))
+                .isInstanceOf(IllegalStateException.class);
+        var pinned = authority.pinOriginalExtentTraining(scope, identity, owner);
+        assertThat(pinned.snapshot().reference().membershipId()).isEqualTo(typed.membershipId());
+        assertThat(pinned.semanticSchemaSha256()).isEqualTo(originalSemantic);
+        var validated = authority.retainedExtentTrainingValidation(key, identity, owner).orElseThrow();
+        assertThat(validated.snapshot().reference().membershipId())
+                .isEqualTo(pinned.snapshot().reference().membershipId());
+        assertThat(validated.closure().extentPack().root()).isEqualTo(pinned.closure().extentPack().root());
+        assertThat(validated.semanticSchemaSha256()).isEqualTo(originalSemantic);
+        assertThat(authority.retainedBlobProfile(scope, identity, owner))
+                .isEqualTo(org.pangrova.protocol.catalog.AcceptedSourceClosure.Profile.EXTENT_PACK);
+        assertThatThrownBy(() -> authority.retainedBlobProfile(scope, prior, owner))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> authority.retainedBlobProfile(scope, identity,
+                SnapshotPinOwner.forTrainingDataset("d".repeat(64))))
+                .isInstanceOf(IllegalStateException.class);
+        if (typed.datasetUri().startsWith("s3://")) {
+            // The actual old held historical source is independently classified as legacy, even
+            // though the current visible table head is a newer typed extent.
+            var legacyOwner = SnapshotPinOwner.forTrainingDataset("b".repeat(64));
+            authority.pinRetainedSnapshot(key, prior, legacyOwner);
+            assertThat(authority.retainedBlobProfile(scope, prior, legacyOwner))
+                    .isEqualTo(org.pangrova.protocol.catalog.AcceptedSourceClosure.Profile.LEGACY);
+            authority.unpinRetainedSnapshot(key, prior, legacyOwner);
+        }
+        authority.unpinRetainedSnapshot(key, identity, owner);
+        assertThatThrownBy(() -> authority.retainedExtentTrainingValidation(key, identity, owner))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> authority.retainedBlobProfile(scope, identity, owner))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
     private static void assertOrdinaryMismatches(Connection c,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted,
             List<LanceBlobMemberProof> proofs, long formerVersion, String formerIntent) {
-        var current = proofs.stream().filter(proof -> proof.getCreatedVersion() > formerVersion).findFirst().orElseThrow();
+        var current = proofs.stream().filter(proof -> proof.getCreatedVersion() > formerVersion)
+                .findFirst().orElseThrow();
         var outdated = current.toBuilder().setCreatedVersion(formerVersion)
                 .setCreatedIntentSha256(ByteString.fromHex(formerIntent)).build();
         assertThatThrownBy(() -> JdbcLanceBlobExtentSelectedMembers.selected(c, accepted, List.of(outdated)))
@@ -191,12 +252,12 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
-    private record Fact(LanceReadObjectReceipt wire, int role, long version, byte[] creator) {}
+    record Fact(LanceReadObjectReceipt wire, int role, long version, byte[] creator) {}
 
     private record Entry(byte[] key, byte[] leaf) {}
 
     /** Independent recursive trie oracle, unlike the production verifier's compressed bottom-up reconstruction. */
-    private static final class SparseOracle {
+    static final class SparseOracle {
         private final byte[] scope;
         private final List<Entry> entries;
         private final byte[][] empty = new byte[DEPTH + 1][];
@@ -211,6 +272,11 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
         }
 
         List<Entry> entries() { return entries; }
+
+        ByteString commitment(long version, byte[] intent, long totalBytes) {
+            return ByteString.copyFrom(hash(domain("member-root"), scope, number(version), intent,
+                    number(entries.size()), number(totalBytes), subtree(entries, 0)));
+        }
 
         Entry entry(Fact fact) {
             byte[] path = fact.wire().getRelativePath().getBytes(StandardCharsets.UTF_8);
@@ -262,7 +328,7 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
         }
     }
 
-    private static LanceReadObjectReceipt wire(String uri, ExactReceipt receipt) {
+    static LanceReadObjectReceipt wire(String uri, ExactReceipt receipt) {
         return LanceReadObjectReceipt.newBuilder().setRelativePath(receipt.uri().substring(uri.length() + 1))
                 .setRevision(ObjectRevisionCodec.encode(receipt.revision()))
                 .setContentSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)

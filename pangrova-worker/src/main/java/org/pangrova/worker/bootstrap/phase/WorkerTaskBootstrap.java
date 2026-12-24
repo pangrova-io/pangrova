@@ -235,6 +235,13 @@ public final class WorkerTaskBootstrap {
                             tm.currentAdmissionOwner(), role, actual, reporter::requireExternalIcebergProof));
         });
         installPaimonSnapshotHistoryQualification(config.workerId(), refs, ordinaryFileOwner, tm);
+        refs.retainedBlobExtentEnrollment().ifPresent(role -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered Native extent READ owner");
+            }
+            role.requireInventory(refs.nativeCapabilityInventory());
+            ordinaryFileOwner.installQualifiedExtentRead(role);
+        });
         refs.originalOssSelectedQualification().ifPresent(role -> {
             if (ordinaryFileOwner == null) {
                 throw new IllegalStateException("No original registered Native OSS Dataset read owner");

@@ -1818,6 +1818,29 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         || detail.scan_partition().physical_schema_sha256().digest().size() != 32) {
       throw std::runtime_error("Lance DataSplit requires exact catalog and manifest partition, not a byte range");
     }
+    if (detail.has_scan_partition() && !pangrova::lance::closure_profile::legacy(detail.scan_partition())) {
+      const auto& partition = detail.scan_partition();
+      const auto& accepted = partition.accepted_snapshot();
+      const auto& receipts = partition.exact_read_receipts();
+      if (!pangrova::lance::closure_profile::extentScalarPartition(partition, true) ||
+          request.task_kind() != proto::TASK_KIND_READ || originalAdmissionDigest.size() != 32 ||
+          request.operator_bindings_size() != 0 || request.execution_options().has_write() ||
+          request.has_worker_local_copy_input() || request.has_cdc_ingest() || request.has_compaction_stage() ||
+          request.has_lance_oss_tensor_snapshot() || request.resource_grant().object_store_read_bytes() == 0 ||
+          request.resource_grant().object_store_write_bytes() != 0 || !receipts.manifest().has_revision() ||
+          accepted.tenant_id() != request.security().tenant_id() || accepted.dataset_uri() != split.opaque_location() ||
+          accepted.catalog().SerializeAsString() != split.catalog().SerializeAsString() ||
+          split.source_snapshot() != std::to_string(accepted.version()) ||
+          split.data_object_id() != accepted.table_id() + ":" + std::to_string(accepted.version()) + ":" +
+              std::to_string(partition.partition_id())) {
+        throw std::invalid_argument("Typed extent requires the original admitted ordinary scalar READ");
+      }
+      // Source storage remains the existing versioned S3/OSS local authority;
+      // the Java Worker already checked the exact signed role digest. No
+      // direct Native admission, mutation or index fallback is introduced.
+      (void)pangrova::resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(), split.catalog(),
+          request.security().tenant_id(), accepted.dataset_uri());
+    }
     if (detail.has_scan_partition() && detail.scan_partition().has_external_lance()) {
       config.selected_oss_qualified = true;
     }
@@ -1825,7 +1848,8 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         && detail.scan_partition().accepted_snapshot().dataset_uri().starts_with("oss://")) {
       const auto& partition = detail.scan_partition();
       const auto& accepted = partition.accepted_snapshot();
-      if (!pangrova::lance::closure_profile::legacy(partition)) {
+      if (!pangrova::lance::closure_profile::legacy(partition) &&
+          !pangrova::lance::closure_profile::extentScalarPartition(partition, true)) {
         throw std::invalid_argument("Extent-pack partition requires a qualified original reader");
       }
       const auto& receipts = partition.exact_read_receipts();
@@ -1842,6 +1866,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         throw std::runtime_error("Original OSS mutation requires one protected scan of the same parent");
       }
       const bool tensor = request.has_lance_oss_tensor_snapshot();
+      const bool typedScalar = pangrova::lance::closure_profile::extentScalarPartition(partition, true);
       if (tensor) {
         const auto& admission = request.lance_oss_tensor_snapshot();
         const auto& options = request.execution_options();
@@ -1858,7 +1883,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
 
       }
       if (originalAdmissionDigest.size() != 32 || request.task_kind() != proto::TASK_KIND_READ
-          || (!stableTarget && !tensor && request.splits_size() != 1) || request.operator_bindings_size() != 0
+          || (!stableTarget && !tensor && !typedScalar && request.splits_size() != 1) || request.operator_bindings_size() != 0
           || request.has_worker_local_copy_input() || request.has_cdc_ingest() || request.has_compaction_stage()
           || request.execution_options().has_write() || request.resource_grant().object_store_read_bytes() == 0
           || request.resource_grant().object_store_write_bytes() != 0
@@ -2957,12 +2982,21 @@ executor::WriteConfigInfo parseWriteOptions(
         "Lance write requires connector-owned WriteOutputBinding.lance");
   }
   const auto& lance = options.output_binding().lance();
-  if (lance.has_base_snapshot() && !pangrova::lance::closure_profile::legacy(lance.base_snapshot())) {
-    throw std::invalid_argument("Extent-pack snapshot cannot describe an original legacy write");
-  }
   const bool originalInput = lance.has_original_input_allocation() || lance.has_original_input_task();
   if (originalInput && (!lance.has_original_input_allocation() || !lance.has_original_input_task())) {
     throw std::invalid_argument("Original Arrow input requires its complete private retained task");
+  }
+  if (lance.has_base_snapshot() && !pangrova::lance::closure_profile::legacy(lance.base_snapshot())) {
+    // Eager Arrow input only spools new rows. The separately admitted stage
+    // and observer own the exact extent successor and reopen the accepted base.
+    if (lance.base_snapshot().closure_profile() != proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK ||
+        !originalInput || lance.operation() != proto::LANCE_WRITE_OPERATION_APPEND ||
+        lance.expected_read_version() == 0 || lance.has_ordinary_file() ||
+        lance.original_input_allocation().has_retained_media() ||
+        lance.original_input_allocation().has_retained_file() ||
+        lance.base_snapshot().exact_revision_scope_sha256().size() != 32) {
+      throw std::invalid_argument("Extent-pack base requires its original eager Arrow APPEND task");
+    }
   }
   const auto& catalog = lance.catalog();
   const auto& handle = lance.output_handle();
@@ -3457,9 +3491,63 @@ void requireOriginalOssTensorTask(const proto::TaskRequest& request, std::string
   }
 }
 
+// Ordinary typed extent SELECT keeps its own bounded grouping; the legacy
+// OSS single-partition and signed tensor routes remain independently closed.
+// The exact original task seal covers this entire physical split roster.
+void requireTypedExtentScalarGroup(const proto::TaskRequest& request) {
+  const auto typed = [](const auto& split) {
+    return split.has_file_detail() && split.file_detail().has_scan_partition() &&
+        split.file_detail().scan_partition().accepted_snapshot().closure_profile() ==
+            proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK;
+  };
+  if (std::none_of(request.splits().begin(), request.splits().end(), typed)) return;
+  if (request.splits_size() > 128 || !typed(request.splits(0)) || request.task_kind() != proto::TASK_KIND_READ ||
+      request.has_lance_oss_tensor_snapshot() || request.operator_bindings_size() != 0 ||
+      request.execution_options().has_write() || request.resource_grant().object_store_write_bytes() != 0) {
+    throw std::invalid_argument("Original typed scalar requires one bounded source-local READ roster");
+  }
+  const auto& first = request.splits(0);
+  const auto& source = first.file_detail().scan_partition();
+  const auto& accepted = source.accepted_snapshot();
+  const auto& original = source.exact_read_receipts();
+  std::unordered_set<uint64_t> partitions;
+  uint64_t remaining = request.resource_grant().object_store_read_bytes();
+  auto consume = [&](const proto::LanceReadObjectReceipt& receipt) {
+    if (!receipt.has_revision() || !receipt.revision().has_size_bytes() || receipt.revision().size_bytes() == 0 ||
+        receipt.revision().size_bytes() > remaining) {
+      throw std::invalid_argument("Typed scalar roster exceeds its original cumulative task read grant");
+    }
+    remaining -= receipt.revision().size_bytes();
+  };
+  for (const auto& split : request.splits()) {
+    const auto& partition = split.file_detail().scan_partition();
+    const auto& receipts = partition.exact_read_receipts();
+    if (!typed(split) || !pangrova::lance::closure_profile::extentScalarPartition(partition, true) ||
+        split.file_detail().file_format() != proto::FILE_FORMAT_LANCE ||
+        partition.accepted_snapshot().SerializeAsString() != accepted.SerializeAsString() ||
+        split.catalog().SerializeAsString() != first.catalog().SerializeAsString() ||
+        split.source_id() != first.source_id() || !partitions.insert(partition.partition_id()).second ||
+        receipts.extent_role_sha256() != original.extent_role_sha256() ||
+        receipts.extent_root().SerializeAsString() != original.extent_root().SerializeAsString() ||
+        receipts.extent_pack().SerializeAsString() != original.extent_pack().SerializeAsString() ||
+        receipts.manifest().SerializeAsString() != original.manifest().SerializeAsString() ||
+        receipts.physical_projection_size() != original.physical_projection_size() ||
+        !std::equal(receipts.physical_projection().begin(), receipts.physical_projection().end(),
+            original.physical_projection().begin())) {
+      throw std::invalid_argument("Typed scalar roster contains another accepted source, projection or partition");
+    }
+    // Each partition independently reopens its manifest and selected carrier.
+    // Count repeated immutable objects again rather than assume cache reuse;
+    // the original live I/O grant still enforces actual repeated range bytes.
+    consume(receipts.manifest());
+    for (const auto& object : receipts.objects()) consume(object);
+  }
+}
+
 executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
     std::string_view originalAdmissionDigest = {}) {
   requireOriginalOssTensorTask(request, originalAdmissionDigest);
+  requireTypedExtentScalarGroup(request);
   validateWorkerCopyInput(request);
   const auto& lanceWrite = request.execution_options().write().output_binding().lance();
   if (request.has_worker_local_retained_file() != lanceWrite.original_input_allocation().has_retained_file() ||
@@ -3741,6 +3829,11 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
           const auto& input = original.original_input_allocation();
           const auto& issued = original.original_input_task();
           const auto& authority = issued.storage_authority();
+          if (original.has_base_snapshot() &&
+              original.base_snapshot().closure_profile() == proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
+              original.base_snapshot().tenant_id() != request.security().tenant_id()) {
+            throw std::invalid_argument("Extent-pack eager APPEND differs from its original tenant");
+          }
           if (request.task_kind() != proto::TASK_KIND_WRITE || config.resource_limit.max_object_store_write_bytes <= 0 ||
               config.resource_limit.max_spill_bytes <= 0 ||
               static_cast<uint64_t>(config.resource_limit.max_spill_bytes) < input.maximum_total_bytes() ||
@@ -3906,8 +3999,15 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       const auto& read = envelope.retained_blob_read();
       const auto& selection = read.selection();
       const auto& snapshot = selection.accepted_snapshot();
-      if (!pangrova::lance::closure_profile::legacy(selection)) {
+      if (!pangrova::lance::closure_profile::legacy(selection) &&
+          !pangrova::lance::closure_profile::extentSelection(selection)) {
         throw std::invalid_argument("Extent-pack Blob selection requires a qualified original reader");
+      }
+      if (pangrova::lance::closure_profile::extentSelection(selection)
+              ? read.has_payload() != read.has_payload_member_proof() || read.extent_role_sha256().size() != 32 ||
+                  read.extent_role_sha256() != selection.extent_role_sha256()
+              : read.has_payload_member_proof() || !read.extent_role_sha256().empty()) {
+        throw std::invalid_argument("Retained Blob payload lacks its original selected member proof");
       }
       const auto& task_grant = request.resource_grant();
       const auto& expected = lance::retainedBlobResultSchema();

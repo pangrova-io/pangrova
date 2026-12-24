@@ -272,7 +272,9 @@ public final class WorkerHttpBootstrap {
         }
         var memory = refs.nativeAllocationListener();
         var transport = refs.ordinaryPublicationTransport();
-        if (transport.isEmpty()) return new NativeDatasetControlService(refs.taskManager(), catalogs, memory);
+        if (transport.isEmpty()) {
+            return installExtentRead(new NativeDatasetControlService(refs.taskManager(), catalogs, memory), refs);
+        }
         if (!refs.nativeAvailable() || memory == null) {
             throw new IllegalStateException("Enrolled ordinary publication requires its real Native memory owner");
         }
@@ -350,14 +352,20 @@ public final class WorkerHttpBootstrap {
                                     refs.nativeCapabilityInventory()),
                             refs.originalOssMutationQualification(), scalarSchema, refs.scalarIndexProof(),
                             scalarReader) : null;
-            return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary,
+            return installExtentRead(new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary,
                     scalarIndex, scalarRead,
-                    realtime, officialIndex, officialRead, ossBlobRead, history, selectedOss);
+                    realtime, officialIndex, officialRead, ossBlobRead, history, selectedOss), refs);
         } catch (RuntimeException | Error failure) {
             closeAfterFailure(failure, history, officialRead, officialIndex, scalarRead, scalarIndex,
                     realtime, ordinary);
             throw failure;
         }
+    }
+
+    private static NativeDatasetControlService installExtentRead(NativeDatasetControlService control,
+            WorkerComponentRefs refs) {
+        refs.retainedBlobExtentEnrollment().ifPresent(control::installQualifiedExtentRead);
+        return control;
     }
 
     /** Uses the actual started port and the same advertised host sent by the heartbeat registration. */

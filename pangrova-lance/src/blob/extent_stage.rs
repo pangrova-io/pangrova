@@ -15,12 +15,16 @@ use crate::{
     write::write_identity::hex_digest,
 };
 use super::{
-    extent_directory::{self as directory, Identity, Kind, Entry, Payload, Peak, RowLeaf},
+    extent_directory::{self as directory, Identity, Kind, Entry, Payload, Peak, PriorRow, RowLeaf},
+    extent_pack_read::AcceptedPack,
     hierarchical_extent::{Extent, Child},
-    member_page::Plan,
+    member_page::{Link, Plan, PriorPage},
     member_root::{self, Member},
     managed_write::PreparedManagedBlob,
 };
+
+#[path="extent_successor_pack.rs"]
+pub(super) mod extent_successor_pack;
 
 const MAX_PACK: usize = 1024 * 1024;
 const MAX_MEMBER: u64 = 64 * 1024 * 1024;
@@ -80,7 +84,7 @@ impl LegacyExtentPrior {
     }
 }
 
-fn exact_receipt(source: &AcceptedSourceSnapshotRef, receipt: &LanceReadObjectReceipt)
+pub(super) fn exact_receipt(source: &AcceptedSourceSnapshotRef, receipt: &LanceReadObjectReceipt)
         -> Result<(u64,[u8;32]),String> {
     let provider=ordinary_provider(&source.dataset_uri)?;
     let revision=receipt.revision.as_ref().ok_or("Original extent receipt lacks an exact revision")?;
@@ -138,37 +142,6 @@ impl FirstExtent {
 
     pub(crate) fn row_root(&self)->[u8;32]{self.row_root}
 
-    fn current_members(&self,inventory:&LanceBlobStageInventory,verified:Option<&LanceBlobExtentFinalizeInput>)
-            -> Result<Vec<Member>,String>{
-        if inventory.closure_profile!=2 || inventory.version!=self.version || inventory.rows!=self.rows
-            || inventory.publication_intent_sha256!=self.intent
-            || inventory.producer_extent_row_root_sha256!=self.row_root || inventory.producer_extent_root.is_some()
-            || verified.is_some_and(|v|v.verified_prefix.len()!=inventory.members.len()) {
-            return Err("Original extent stage differs from its frozen prefix".into());
-        }
-        let mut members=Vec::new();
-        for (ordinal,fact) in inventory.members.iter().enumerate(){
-            let receipt=if let Some(verified)=verified{
-                let receipt=&verified.verified_prefix[ordinal];
-                let (size,digest)=exact_receipt(&self.prior.source,receipt)?;
-                if receipt.relative_path!=fact.relative_path || size!=fact.size_bytes || digest.as_slice()!=fact.sha256{
-                    return Err("Original verified extent receipt differs from its frozen ordinal".into());
-                }
-                hash(&receipt.encode_to_vec())
-            }else{
-                // Fixed-width placeholder for shape accounting only. This
-                // digest is never returned, stored or used as an actual receipt.
-                hash(fact.relative_path.as_bytes())
-            };
-            if fact.role==Role::Data as i32 || fact.role==Role::Media as i32{
-                members.push(Member{relative_path:fact.relative_path.clone(),role:fact.role as u8,
-                    created_version:self.version,created_intent:self.intent,size:fact.size_bytes,receipt});
-            }
-        }
-        if members.is_empty() || members.len()>256{return Err("Extent delta member count differs".into())}
-        Ok(members)
-    }
-
     /// The full P1 import plus actual new paths must fit before any member PUT.
     pub(crate) fn preflight(&mut self,inventory:&LanceBlobStageInventory,metadata_budget:u64)->Result<(),String>{
         if self.preflight.is_some(){return Err("Original extent preflight is already frozen".into())}
@@ -177,7 +150,7 @@ impl FirstExtent {
         if metadata.checked_add(MAX_PACK as u64).is_none_or(|v|v>metadata_budget){
             return Err("Original extent metadata cannot reserve the entire bounded pack".into());
         }
-        let members=self.current_members(inventory,None)?;
+        let members=current_members(&self.prior.source,self.version,self.rows,self.intent,self.row_root,inventory,None)?;
         let (_,seal)=self.build(&members)?;
         self.preflight=Some((seal.index_bytes,seal.object_bytes));
         Ok(())
@@ -188,20 +161,12 @@ impl FirstExtent {
         if verified.initial_inventory_sha256!=hash(&inventory.encode_to_vec()){
             return Err("Original extent initial inventory digest differs".into());
         }
-        let members=self.current_members(inventory,Some(verified))?;
+        let members=current_members(&self.prior.source,self.version,self.rows,self.intent,self.row_root,inventory,Some(verified))?;
         let (bytes,seal)=self.build(&members)?;
         if self.preflight!=Some((seal.index_bytes,seal.object_bytes)){
             return Err("Original actual receipt pack exceeds or differs from its pre-PUT shape".into());
         }
-        let id=seal.identity;
-        let root=LanceBlobExtentRoot{format_version:1,source_scope_sha256:id.scope.to_vec(),
-            publication_intent_sha256:id.intent.to_vec(),version:id.version,rows:id.rows,
-            data_objects:id.members,data_bytes:id.member_bytes,blob_field_id:Some(id.field as i32),
-            row_root_sha256:id.row_root.to_vec(),member_root_sha256:id.member_root.to_vec(),
-            pack_index_sha256:seal.index_sha.to_vec(),pack_index_bytes:u64::from(seal.index_bytes),
-            pack_bytes:u64::from(seal.object_bytes),pack_sha256:seal.object_sha.to_vec(),
-            parent_pack_sha256:Vec::new()};
-        Ok((bytes,root))
+        Ok((bytes,extent_root(seal)))
     }
 
     fn build(&self,current:&[Member])->Result<(Vec<u8>,directory::Seal),String>{
@@ -248,6 +213,175 @@ impl FirstExtent {
             .ok_or_else(||"Original extent directory exceeds its independently verified bounded pack".into())
     }
 }
+
+/// Only independently reopened accepted packs may be carried into a typed APPEND.
+/// All present ancestor bytes are bounded before the private COW plan is built.
+pub(crate) struct SuccessorExtent {
+    source: AcceptedSourceSnapshotRef,
+    prior: AcceptedPack,
+    ancestors: Vec<AcceptedPack>,
+    previous_rows: Vec<PriorRow>,
+    member_pages: Vec<PriorPage>,
+    member_link: Link,
+    intent: [u8;32],
+    version: u64,
+    rows: u64,
+    row_root: [u8;32],
+    old_tail: Vec<Option<(u64,[u8;32])>>,
+    suffix: Vec<Option<(u64,[u8;32])>>,
+    preflight: Option<(u32,u32)>,
+}
+impl SuccessorExtent {
+    pub(crate) fn new(source:AcceptedSourceSnapshotRef,prior:AcceptedPack,ancestors:Vec<AcceptedPack>,
+            prepared:&PreparedManagedBlob,intent:[u8;32])->Result<Self,String>{
+        if prepared.qualified_blob_field_id()? as u32!=prior.directory().identity.field{
+            return Err("Original typed successor field differs".into())
+        }
+        let facts=prepared.extent_successor().map_err(|e|e.to_string())?;
+        Self::from_observed(source,prior,ancestors,intent,prepared.manifest.version,
+            prepared.manifest.next_row_id,facts.old_tail.clone(),facts.suffix.clone())
+    }
+
+    pub(crate) fn from_observed(source:AcceptedSourceSnapshotRef,prior:AcceptedPack,ancestors:Vec<AcceptedPack>,
+            intent:[u8;32],version:u64,rows:u64,old_tail:Vec<Option<(u64,[u8;32])>>,
+            suffix:Vec<Option<(u64,[u8;32])>>)->Result<Self,String>{
+        let previous=&prior.directory().identity;
+        crate::table::managed_reference::validate_extent_snapshot(&source)?;
+        if source.version!=previous.version||source.membership_id!=hex_digest(&previous.intent)
+            ||blob_extent_scope(&source)?!=previous.scope||source.closure_profile!=2
+            ||version!=previous.version.checked_add(1).ok_or("Original typed successor version overflow")?
+            ||old_tail.len() as u64!=previous.rows%256||suffix.is_empty()||suffix.len()>4096
+            ||rows!=previous.rows.checked_add(suffix.len() as u64).ok_or("Original typed successor row overflow")?
+            ||rows>1u64<<32||ancestors.len()>128{
+            return Err("Original typed successor differs from its exact accepted parent".into())
+        }
+        let mut receipts=std::collections::BTreeSet::from([prior.receipt()]);
+        let mut versions=std::collections::BTreeSet::from([previous.version]);
+        let mut total=prior.pack_bytes();
+        for parent in &ancestors{
+            let id=&parent.directory().identity;
+            if id.scope!=previous.scope||id.field!=previous.field||id.version>=previous.version
+                ||id.rows>=previous.rows||!receipts.insert(parent.receipt())||!versions.insert(id.version){
+                return Err("Original typed successor ancestor roster differs".into())
+            }
+            total=total.checked_add(parent.pack_bytes()).ok_or("Original typed successor ancestor bytes overflow")?;
+        }
+        if total>8*MAX_PACK{return Err("Original typed successor ancestor proof exceeds its bounded grant".into())}
+        if prior.next_successor_prior(&ancestors)?.is_some(){
+            return Err("Original typed successor requires its exact discovered ancestor pack".into())
+        }
+        let previous_rows=prior.complete_row_ranges(&ancestors).ok_or("Original typed successor row ancestry incomplete")?;
+        let mut member_pages=prior.retained_member_pages().ok_or("Original typed successor member page invalid")?;
+        let member_link=prior.retained_member_root(&member_pages).ok_or("Original typed successor member root invalid")?;
+        if member_root::commitment_for(previous.scope,previous.version,previous.intent,previous.members,
+                previous.member_bytes,member_link.root_digest().ok_or("Original typed parent root invalid")?)
+                !=Some(previous.member_root){
+            return Err("Original typed successor accepted member commitment differs".into())
+        }
+        for parent in &ancestors{
+            member_pages.extend(parent.retained_member_pages().ok_or("Original ancestor member page invalid")?);
+        }
+        let row_root=extent_successor_pack::row_root(prior.directory(),&previous_rows,version,rows,&old_tail,&suffix)
+            .ok_or("Original independently observed successor row root differs")?;
+        Ok(Self{source,prior,ancestors,previous_rows,member_pages,member_link,intent,version,rows,row_root,
+            old_tail,suffix,preflight:None})
+    }
+
+    pub(crate) fn row_root(&self)->[u8;32]{self.row_root}
+
+    pub(crate) fn preflight(&mut self,inventory:&LanceBlobStageInventory,metadata_budget:u64)->Result<(),String>{
+        if self.preflight.is_some(){return Err("Original extent preflight is already frozen".into())}
+        let metadata=inventory.members.iter().filter(|m|m.role==Role::Manifest as i32||m.role==Role::Transaction as i32)
+            .try_fold(0_u64,|sum,m|sum.checked_add(m.size_bytes)).ok_or("Extent metadata overflow")?;
+        if metadata.checked_add(MAX_PACK as u64).is_none_or(|v|v>metadata_budget){
+            return Err("Original extent metadata cannot reserve the entire bounded pack".into());
+        }
+        let members=current_members(&self.source,self.version,self.rows,self.intent,self.row_root,inventory,None)?;
+        let (_,seal)=self.build(&members)?;
+        self.preflight=Some((seal.index_bytes,seal.object_bytes));
+        Ok(())
+    }
+
+    pub(crate) fn final_pack(&self,inventory:&LanceBlobStageInventory,verified:&LanceBlobExtentFinalizeInput)
+            ->Result<(Vec<u8>,LanceBlobExtentRoot),String>{
+        if verified.initial_inventory_sha256!=hash(&inventory.encode_to_vec()){
+            return Err("Original extent initial inventory digest differs".into());
+        }
+        let members=current_members(&self.source,self.version,self.rows,self.intent,self.row_root,inventory,Some(verified))?;
+        let (bytes,seal)=self.build(&members)?;
+        if self.preflight!=Some((seal.index_bytes,seal.object_bytes)){
+            return Err("Original actual receipt pack exceeds or differs from its pre-PUT shape".into());
+        }
+        Ok((bytes,extent_root(seal)))
+    }
+
+    fn build(&self,current:&[Member])->Result<(Vec<u8>,directory::Seal),String>{
+        let previous=&self.prior.directory().identity;
+        let scope=previous.scope;let field=previous.field;
+        let verify_row=|row:&PriorRow|std::iter::once(&self.prior).chain(&self.ancestors)
+            .any(|pack|pack.verifies_row_prior(row,scope,field));
+        extent_successor_pack::build(self.prior.directory(),self.prior.pack_sha(),&self.previous_rows,
+            &self.member_pages,&self.member_link,self.intent,self.version,self.rows,self.row_root,
+            &self.old_tail,&self.suffix,current,verify_row)
+    }
+}
+
+pub(crate) enum ExtentDraft { First(FirstExtent), Successor(SuccessorExtent) }
+impl ExtentDraft {
+    pub(crate) fn row_root(&self)->[u8;32]{match self{Self::First(v)=>v.row_root(),Self::Successor(v)=>v.row_root()}}
+    pub(crate) fn preflight(&mut self,inventory:&LanceBlobStageInventory,budget:u64)->Result<(),String>{
+        match self{Self::First(v)=>v.preflight(inventory,budget),Self::Successor(v)=>v.preflight(inventory,budget)}
+    }
+    pub(crate) fn final_pack(&self,inventory:&LanceBlobStageInventory,verified:&LanceBlobExtentFinalizeInput)
+            ->Result<(Vec<u8>,LanceBlobExtentRoot),String>{
+        match self{Self::First(v)=>v.final_pack(inventory,verified),Self::Successor(v)=>v.final_pack(inventory,verified)}
+    }
+}
+
+/// Original same prefix receipt-to-member conversion for first and successor profiles.
+fn current_members(source:&AcceptedSourceSnapshotRef,version:u64,rows:u64,intent:[u8;32],row_root:[u8;32],inventory:&LanceBlobStageInventory,verified:Option<&LanceBlobExtentFinalizeInput>)
+        -> Result<Vec<Member>,String>{
+    if inventory.closure_profile!=2 || inventory.version!=version || inventory.rows!=rows
+        || inventory.publication_intent_sha256!=intent
+        || inventory.producer_extent_row_root_sha256!=row_root || inventory.producer_extent_root.is_some()
+        || verified.is_some_and(|v|v.verified_prefix.len()!=inventory.members.len()) {
+        return Err("Original extent stage differs from its frozen prefix".into());
+    }
+    let mut members=Vec::new();
+    for (ordinal,fact) in inventory.members.iter().enumerate(){
+        let receipt=if let Some(verified)=verified{
+            let receipt=&verified.verified_prefix[ordinal];
+            let (size,digest)=exact_receipt(source,receipt)?;
+            if receipt.relative_path!=fact.relative_path || size!=fact.size_bytes || digest.as_slice()!=fact.sha256{
+                return Err("Original verified extent receipt differs from its frozen ordinal".into());
+            }
+            hash(&receipt.encode_to_vec())
+        }else{
+            // Fixed-width placeholder for shape accounting only. This
+            // digest is never returned, stored or used as an actual receipt.
+            hash(fact.relative_path.as_bytes())
+        };
+        if fact.role==Role::Data as i32 || fact.role==Role::Media as i32{
+            members.push(Member{relative_path:fact.relative_path.clone(),role:fact.role as u8,
+                created_version:version,created_intent:intent,size:fact.size_bytes,receipt});
+        }
+    }
+    if members.is_empty() || members.len()>256{return Err("Extent delta member count differs".into())}
+    Ok(members)
+}
+
+
+fn extent_root(seal:directory::Seal)->LanceBlobExtentRoot{
+    let id=seal.identity;
+    LanceBlobExtentRoot{format_version:1,source_scope_sha256:id.scope.to_vec(),
+            publication_intent_sha256:id.intent.to_vec(),version:id.version,rows:id.rows,
+            data_objects:id.members,data_bytes:id.member_bytes,blob_field_id:Some(id.field as i32),
+            row_root_sha256:id.row_root.to_vec(),member_root_sha256:id.member_root.to_vec(),
+            pack_index_sha256:seal.index_sha.to_vec(),pack_index_bytes:u64::from(seal.index_bytes),
+            pack_bytes:u64::from(seal.object_bytes),pack_sha256:seal.object_sha.to_vec(),
+            parent_pack_sha256:id.parent_pack.map(|value|value.to_vec()).unwrap_or_default()}
+}
+
 
 /// Same canonical receipt digest as the original Java phase owner.
 pub(crate) fn verified_prefix_digest(input:&LanceBlobExtentFinalizeInput)->Result<[u8;32],String>{
@@ -296,4 +430,137 @@ pub(crate) fn recover_initial(value:&LanceBlobStageInventory)->Result<LanceBlobS
         return Err("Terminal extent changed the original initial inventory".into());
     }
     Ok(initial)
+}
+
+#[cfg(test)]
+mod successor_stage_tests {
+    use super::*;
+    use crate::canonical::pangrova::protocol::v2::{CatalogExecutionBinding,Checksum,checksum::Algorithm,
+        ExactObjectRevisionRef,exact_object_revision_ref::Provider,lance_blob_stage_inventory::Member as WireMember};
+    use crate::{storage::exact_object::ExactObject,table::control_metadata::observe};
+    use object_store::{memory::InMemory,ObjectStoreExt};
+    use std::sync::Arc;
+
+    fn checksum(digest:[u8;32])->Checksum{Checksum{algorithm:Algorithm::Sha256 as i32,digest:digest.to_vec()}}
+    fn source(version:u64,intent:[u8;32],profile:i32)->AcceptedSourceSnapshotRef{
+        let member=hex_digest(&intent);
+        AcceptedSourceSnapshotRef{catalog:Some(CatalogExecutionBinding{catalog_name:"lake".into(),
+            catalog_incarnation_id:"incarnation".into(),catalog_revision:3,..Default::default()}),
+            table_id:"table".into(),table_generation:9,dataset_uri:"s3://bucket/db/t".into(),version,
+            membership_id:member.clone(),manifest_relative_path:format!("_pangrova/prepared/{member}.manifest"),
+            tenant_id:"tenant".into(),manifest_sha256:Some(checksum(hash(b"manifest"))),
+            physical_schema_sha256:Some(checksum(hash(b"schema"))),size_bytes:64,naming_scheme:"V2".into(),
+            accepted_origin_catalog_revision:3,exact_revision_scope_sha256:hash(b"provider scope").to_vec(),
+            closure_profile:profile}
+    }
+    fn fact(i:u64)->Option<(u64,[u8;32])>{if i%3==0{None}else{Some((i,hash(&i.to_be_bytes())))}}
+    fn oracle(scope:[u8;32],version:u64,rows:u64)->[u8;32]{
+        let facts=(0..rows).map(fact).collect::<Vec<_>>();let leaves=facts.chunks(256).enumerate().map(|(i,c)|{
+            let leaf=RowLeaf{scope,field:7,version,first:i as u64*256,facts:c.to_vec()};
+            Peak{first:leaf.first,rows:c.len() as u64,digest:leaf.semantic().unwrap()}
+        }).collect::<Vec<_>>();let peaks=directory::frontier_from_leaves(7,rows,&leaves).unwrap();
+        directory::semantic_row_root(7,rows,&peaks).unwrap()
+    }
+    fn prefix(version:u64,intent:[u8;32],rows:u64,root:[u8;32])->LanceBlobStageInventory{
+        let paths=[(Role::Manifest,format!("_pangrova/prepared/{}.manifest",hex_digest(&intent))),
+            (Role::Transaction,format!("_transactions/test-{version}.txn")),
+            (Role::Data,format!("data/member-{version}.lance"))];
+        let members=paths.into_iter().map(|(role,relative_path)|WireMember{role:role as i32,
+            sha256:hash(relative_path.as_bytes()).to_vec(),relative_path,size_bytes:32}).collect::<Vec<_>>();
+        LanceBlobStageInventory{version,rows,closure_profile:2,publication_intent_sha256:intent.to_vec(),
+            producer_extent_row_root_sha256:root.to_vec(),blob_field_ids:vec![7],
+            inventory_sha256:inventory_digest(&members,false).unwrap().to_vec(),total_bytes:96,members,
+            ..Default::default()}
+    }
+    fn receipt(source:&AcceptedSourceSnapshotRef,path:&str,size:u64,digest:[u8;32],version:&str)->LanceReadObjectReceipt{
+        LanceReadObjectReceipt{relative_path:path.into(),revision:Some(ExactObjectRevisionRef{
+            provider:Provider::S3 as i32,scope_sha256:source.exact_revision_scope_sha256.clone(),
+            object_key:format!("db/t/{path}"),version_id:version.into(),size_bytes:Some(size)}),
+            content_sha256:Some(checksum(digest))}
+    }
+    fn verified(source:&AcceptedSourceSnapshotRef,inventory:&LanceBlobStageInventory)->LanceBlobExtentFinalizeInput{
+        LanceBlobExtentFinalizeInput{initial_inventory_sha256:hash(&inventory.encode_to_vec()).to_vec(),
+            verified_prefix:inventory.members.iter().enumerate().map(|(i,m)|receipt(source,&m.relative_path,
+                m.size_bytes,m.sha256.as_slice().try_into().unwrap(),&format!("fixture-{}-{i}",inventory.version))).collect()}
+    }
+    async fn reopen(source:&AcceptedSourceSnapshotRef,root:&LanceBlobExtentRoot,bytes:&[u8])->AcceptedPack{
+        let relative=format!("_pangrova/blob-extents/{}/{}.bin",hex_digest(&root.publication_intent_sha256),
+            hex_digest(&root.pack_sha256));
+        // Private in-memory bytes with a synthetic S3 receipt: actual original
+        // AcceptedPack canonical decoding and exact stream run, no cloud claim.
+        let wire=receipt(source,&relative,bytes.len() as u64,hash(bytes),&format!("fixture-pack-{}",root.version));
+        let store=Arc::new(InMemory::new());let path=Path::parse(format!("db/t/{relative}")).unwrap();
+        store.put(&path,bytes.to_vec().into()).await.unwrap();
+        let meta=observe(store.as_ref(),&path,None).await.unwrap();
+        let object=ExactObject::new(store,meta,64*1024).unwrap().with_blob_receipt(hash(&wire.encode_to_vec()));
+        AcceptedPack::open(source,root,&wire,&object).await.unwrap()
+    }
+    fn first(rows:u64)->(Vec<u8>,LanceBlobExtentRoot,AcceptedSourceSnapshotRef){
+        let old=source(1,[1;32],0);let scope=blob_extent_scope(&old).unwrap();
+        let legacy=LegacyExtentPrior{scope,field:7,source:old.clone(),members:vec![Member{
+            relative_path:"data/legacy.lance".into(),role:3,created_version:1,created_intent:[1;32],size:32,
+            receipt:hash(b"private historical receipt")}],total_bytes:32};
+        let row_root=oracle(scope,2,rows);let mut stage=FirstExtent::from_observed(legacy,[2;32],2,rows,row_root,
+            (0..rows).map(fact).collect()).unwrap();let inventory=prefix(2,[2;32],rows,row_root);
+        stage.preflight(&inventory,(MAX_PACK+128) as u64).unwrap();
+        let (bytes,root)=stage.final_pack(&inventory,&verified(&old,&inventory)).unwrap();
+        (bytes,root,source(2,[2;32],2))
+    }
+
+    #[test]
+    fn accepted_pack_reader_and_stage_finalize_exact_256_512_1024_2048_4096_boundaries(){
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async{
+            for old_count in [256,512,1024,2048,4096]{
+                let (old_bytes,old_root,parent)=first(old_count);let accepted=reopen(&parent,&old_root,&old_bytes).await;
+                let mut draft=SuccessorExtent::from_observed(parent.clone(),accepted,vec![],[3;32],3,old_count+1,
+                    vec![],vec![fact(old_count)]).unwrap();
+                let inventory=prefix(3,[3;32],old_count+1,draft.row_root());
+                assert!(draft.preflight(&inventory,64).is_err());
+                draft.preflight(&inventory,(MAX_PACK+128) as u64).unwrap();
+                let mut bad=verified(&parent,&inventory);bad.verified_prefix[2].revision.as_mut().unwrap().object_key+="-bad";
+                assert!(draft.final_pack(&inventory,&bad).is_err());
+                let (bytes,root)=draft.final_pack(&inventory,&verified(&parent,&inventory)).unwrap();
+                assert_eq!(root.parent_pack_sha256,old_root.pack_sha256);
+                assert_eq!(root.row_root_sha256,oracle(blob_extent_scope(&parent).unwrap(),3,old_count+1));
+                let actual=reopen(&source(3,[3;32],2),&root,&bytes).await;
+                assert_eq!(actual.directory().entries.iter().filter(|e|e.kind==Kind::RowLeaf).count(),1);
+            }
+        });
+    }
+
+    #[test]
+    fn accepted_successor_requires_actual_partial_tail_and_required_ancestor_pack(){
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async{
+            let (first_bytes,first_root,parent)=first(512);let accepted=reopen(&parent,&first_root,&first_bytes).await;
+            let mut draft=SuccessorExtent::from_observed(parent.clone(),accepted,vec![],[3;32],3,513,
+                vec![],vec![fact(512)]).unwrap();let inventory=prefix(3,[3;32],513,draft.row_root());
+            draft.preflight(&inventory,(MAX_PACK+128) as u64).unwrap();
+            let (second_bytes,second_root)=draft.final_pack(&inventory,&verified(&parent,&inventory)).unwrap();
+            let second_source=source(3,[3;32],2);
+            let second=reopen(&second_source,&second_root,&second_bytes).await;
+            let missing=second.next_successor_prior(&[]).unwrap().unwrap();
+            let complete=reopen(&parent,&first_root,&first_bytes).await;
+            assert_eq!(missing.version,2);assert_eq!(missing.receipt_sha256,complete.receipt());
+            assert!(complete.directory().entries.iter().any(|e|e.offset==missing.offset&&e.len==missing.length
+                &&e.sha==missing.page_sha256.as_slice()));
+            assert!(second.next_successor_prior(std::slice::from_ref(&complete)).unwrap().is_none());
+            let (wrong_bytes,wrong_root,wrong_parent)=first(1024);
+            let wrong=reopen(&wrong_parent,&wrong_root,&wrong_bytes).await;
+            assert!(second.next_successor_prior(&[wrong]).is_err());
+            assert!(SuccessorExtent::from_observed(second_source.clone(),second,vec![],[4;32],4,514,
+                vec![fact(512)],vec![fact(513)]).is_err());
+            let second=reopen(&second_source,&second_root,&second_bytes).await;
+            let ancestor=reopen(&parent,&first_root,&first_bytes).await;
+            assert!(SuccessorExtent::from_observed(second_source.clone(),second,vec![ancestor],[4;32],4,514,
+                vec![None],vec![fact(513)]).is_err());
+            let second=reopen(&second_source,&second_root,&second_bytes).await;
+            let ancestor=reopen(&parent,&first_root,&first_bytes).await;
+            let mut next=SuccessorExtent::from_observed(second_source.clone(),second,vec![ancestor],[4;32],4,514,
+                vec![fact(512)],vec![fact(513)]).unwrap();
+            let inventory=prefix(4,[4;32],514,next.row_root());next.preflight(&inventory,(MAX_PACK+128) as u64).unwrap();
+            let (_,root)=next.final_pack(&inventory,&verified(&second_source,&inventory)).unwrap();
+            assert_eq!(root.parent_pack_sha256,second_root.pack_sha256);
+            assert_eq!(root.row_root_sha256,oracle(blob_extent_scope(&second_source).unwrap(),4,514));
+        });
+    }
 }

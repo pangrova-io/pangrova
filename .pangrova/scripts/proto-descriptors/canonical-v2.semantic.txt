@@ -2468,6 +2468,7 @@ file {
     field { name: "extent_root" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobExtentRoot" json_name: "extentRoot" }
     field { name: "extent_pack" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "extentPack" }
     field { name: "member_proofs" number: 10 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobMemberProof" json_name: "memberProofs" }
+    field { name: "extent_role_sha256" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "extentRoleSha256" }
   }
   message_type {
     name: "LanceScalarIndexReadSelection"
@@ -2694,6 +2695,7 @@ file {
     field { name: "extent_root" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobExtentRoot" json_name: "extentRoot" }
     field { name: "extent_pack" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "extentPack" }
     field { name: "member_proofs" number: 19 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobMemberProof" json_name: "memberProofs" }
+    field { name: "extent_role_sha256" number: 20 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "extentRoleSha256" }
   }
   message_type {
     name: "LanceBlobDescriptor"
@@ -4507,6 +4509,8 @@ file {
     field { name: "range_offset" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rangeOffset" }
     field { name: "range_length" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "rangeLength" }
     field { name: "output_schema" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "outputSchema" }
+    field { name: "payload_member_proof" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobMemberProof" json_name: "payloadMemberProof" }
+    field { name: "extent_role_sha256" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "extentRoleSha256" }
   }
   message_type {
     name: "TemporalMatchKey"
@@ -6134,6 +6138,64 @@ file {
     field { name: "range_offset" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rangeOffset" }
     field { name: "range_length" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "rangeLength" }
     field { name: "original_oss_blob_target" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssBlobReadTarget" json_name: "originalOssBlobTarget" }
+    field { name: "payload_member_proof" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobMemberProof" json_name: "payloadMemberProof" }
+  }
+  message_type {
+    name: "LanceBlobExtentPackReference"
+    field { name: "snapshot" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "snapshot" }
+    field { name: "root" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobExtentRoot" json_name: "root" }
+    field { name: "pack" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "pack" }
+  }
+  message_type {
+    name: "LanceBlobExtentPriorNeed"
+    field { name: "version" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
+    field { name: "receipt_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "receiptSha256" }
+    field { name: "offset" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "offset" }
+    field { name: "length" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "length" }
+    field { name: "page_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "pageSha256" }
+  }
+  message_type {
+    name: "LanceBlobExtentManifestPlan"
+    field { name: "manifest" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "manifest" }
+    field { name: "stable_row_id" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "stableRowId" proto3_optional: true }
+    field { name: "page_size" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "pageSize" }
+    field { name: "has_cursor" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "hasCursor" }
+    field { name: "after_partition_id" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "afterPartitionId" }
+    field { name: "max_fragments" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "maxFragments" }
+    oneof_decl { name: "_stable_row_id" }
+  }
+  message_type {
+    name: "LanceBlobExtentManifestResult"
+    field { name: "scan" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.DatasetScanPartitionsResult" json_name: "scan" }
+    field { name: "descriptor_objects" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionObjectRequirement" json_name: "descriptorObjects" }
+    field { name: "semantic_schema_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "semanticSchemaSha256" }
+    field { name: "blob_field_name" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "blobFieldName" }
+  }
+  message_type {
+    name: "LanceBlobExtentProofRequest"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
+    field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "execution_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "current" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobExtentPackReference" json_name: "current" }
+    field { name: "ancestors" number: 8 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobExtentPackReference" json_name: "ancestors" }
+    field { name: "relative_path" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "relativePath" }
+    field { name: "original_oss_blob_target" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssBlobReadTarget" json_name: "originalOssBlobTarget" }
+    field { name: "manifest_plan" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobExtentManifestPlan" json_name: "manifestPlan" }
+    field { name: "extent_role_sha256" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "extentRoleSha256" }
+    field { name: "successor_dependencies" number: 13 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "successorDependencies" }
+  }
+  message_type {
+    name: "LanceBlobExtentProofResult"
+    field { name: "request_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestSha256" }
+    field { name: "member" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobMemberProof" json_name: "member" }
+    field { name: "prior" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobExtentPriorNeed" json_name: "prior" }
+    field { name: "absent" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "absent" }
+    field { name: "sdk_joined" number: 5 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+    field { name: "manifest_plan" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobExtentManifestResult" json_name: "manifestPlan" }
+    field { name: "dependencies_complete" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "dependenciesComplete" }
   }
   message_type {
     name: "LanceBlobReadResult"
@@ -6182,6 +6244,12 @@ file {
     oneof_decl { name: "_blob_field_id" }
   }
   message_type {
+    name: "LanceBlobExtentSuccessorWitness"
+    field { name: "tail_receipts" number: 1 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "tailReceipts" }
+    field { name: "tail_proofs" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobMemberProof" json_name: "tailProofs" }
+    field { name: "ancestors" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobExtentPackReference" json_name: "ancestors" }
+  }
+  message_type {
     name: "LanceBlobStageInputRequest"
     field { name: "publication_intent_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "publicationIntentSha256" }
     field { name: "transaction_uuid" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transactionUuid" }
@@ -6212,6 +6280,7 @@ file {
     field { name: "exact_revision_scope_sha256" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "exactRevisionScopeSha256" }
     field { name: "closure_profile" number: 14 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceSourceClosureProfile" json_name: "closureProfile" }
     field { name: "extent_finalize" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobExtentFinalizeInput" json_name: "extentFinalize" }
+    field { name: "extent_successor_witness" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobExtentSuccessorWitness" json_name: "extentSuccessorWitness" }
   }
   message_type {
     name: "LanceBlobExtentFinalizeInput"
@@ -6558,6 +6627,7 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_REALTIME_MERGE" number: 58 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_FINALIZE_EXTENT" number: 59 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT" number: 60 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_EXTENT_PROOF" number: 61 }
     reserved_range { start: 2 end: 2 }
     reserved_name: "RUNTIME_COMMAND_TYPE_UPDATE_RESOURCE_GRANT"
   }

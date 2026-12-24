@@ -51,13 +51,24 @@ class TrustedBlobExtentReleaseTest {
                     .setKind(CapabilityKind.CAPABILITY_KIND_MATERIALIZER)
                     .setPlacement(ExecutionPlacement.EXECUTION_PLACEMENT_NATIVE)
                     .addExecutionModes(ExecutionMode.EXECUTION_MODE_BATCH).setRequiredPrivilege("SELECT")
-                    .setLimits(CapabilityLimits.newBuilder().setMaxInputBytes(1024 * 1024).setMaxOutputBytes(1024 * 1024))
+                    .setLimits(CapabilityLimits.newBuilder().setMaxInputBytes(1024 * 1024)
+                            .setMaxOutputBytes(1024 * 1024))
                     .addSupportedArtifactFormats(BuiltInCapabilityCatalog.generatedValuesArtifactFormat().toBuilder()
                             .setWriterBuildId("native-test")));
         }
         var inventory = candidate.setImmutableArtifactCacheCapacityBytes(1024 * 1024).build();
         var deployment = fixture(root, source, inventory);
         var qualification = deployment.current();
+        var verifiedWorker = org.pangrova.server.bootstrap.VerifiedRoleDeployment.verifiedBlobExtent(
+                deployment.key(), deployment.release(), deployment.coordinator(),
+                java.util.Optional.of(root.resolve("worker")));
+        assertThat(verifiedWorker.acceptance().cohorts()).containsExactly(
+                LanceBlobExtentQualification.cohort(source));
+        assertThat(verifiedWorker.observedArtifacts().inventorySha256()).isEqualTo(qualification.inventorySha256());
+        var otherWorker = Files.writeString(root.resolve("other-worker"), "fixture worker artifact");
+        assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedRoleDeployment.verifiedBlobExtent(
+                deployment.key(), deployment.release(), deployment.coordinator(), java.util.Optional.of(otherWorker)))
+                .isInstanceOf(java.security.GeneralSecurityException.class);
         assertThat(qualification.retirementEnabled()).isFalse();
         var option = "--lance-blob-extent-retire-homogeneous-writers";
         var enabled = CoordinatorBlobExtentDeployment.load(new String[]{
@@ -120,7 +131,8 @@ class TrustedBlobExtentReleaseTest {
         var artifacts = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(worker),
                 digest(nativeArtifact), digest(inventoryFile));
         var acceptance = new TrustedReleaseEvidence.Acceptance(TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK,
-                release, artifacts, "fixture-extent", digest(report), Set.of(LanceBlobExtentQualification.cohort(source)));
+                release, artifacts, "fixture-extent", digest(report),
+                Set.of(LanceBlobExtentQualification.cohort(source)));
         var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         Path key = Files.write(root.resolve("key"), keys.getPublic().getEncoded());
         var signer = Signature.getInstance("Ed25519");

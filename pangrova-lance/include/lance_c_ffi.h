@@ -135,6 +135,11 @@ LanceCBlobStage* lance_ffi_blob_stage_append_retained(struct ArrowArrayStream* s
 LanceCBlobStage* lance_ffi_blob_stage_append_extent_migration(struct ArrowArrayStream* stream,
     const LanceCBlobStageOptions* options, const LanceCStorage* storage,
     const uint8_t* base, size_t base_len, uint64_t deadline, LanceCBlobStageInfo* info);
+/* Explicit typed successor: original accepted metadata, sparse tail and ancestor witness. */
+LanceCBlobStage* lance_ffi_blob_stage_append_extent_successor(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const LanceCStorage* storage,
+    const uint8_t* base, size_t base_len, const uint8_t* witness, size_t witness_len,
+    uint64_t deadline, LanceCBlobStageInfo* info);
 /* Read one stable SDK field ID from sealed schema order. No borrowed
  * array or caller-supplied field name crosses the ABI. */
 int32_t lance_ffi_blob_stage_field_id(const LanceCBlobStage* stage, uint32_t ordinal, int32_t* field_id);
@@ -1038,6 +1043,10 @@ int32_t lance_ffi_observe_row_deletion(
 
 /** Private bounded canonical Blob descriptor plan and exact range read.
  * Each call returns only after its original selected provider task joins. */
+/* Original exact selected extent-member proof, no data/payload grant. */
+int32_t lance_ffi_blob_extent_proof(const LanceCStorage* storage, const uint8_t* bytes, size_t len, LanceCBuffer* out);
+int32_t lance_ffi_blob_extent_proof_from_joined(const uint8_t* bytes, size_t len,
+    LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out);
 int32_t lance_ffi_blob_plan(
     const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
 int32_t lance_ffi_blob_read(
@@ -1065,6 +1074,10 @@ LanceCBlobStage* lance_ffi_blob_stage_append_from_joined(struct ArrowArrayStream
 LanceCBlobStage* lance_ffi_blob_stage_append_extent_migration_from_joined(struct ArrowArrayStream* stream,
     const LanceCBlobStageOptions* options, const uint8_t* parent_proof, size_t parent_len,
     LanceCJoinedReadOwner* parent_owners, size_t parent_count, uint64_t deadline_epoch_ms, LanceCBlobStageInfo* info);
+LanceCBlobStage* lance_ffi_blob_stage_append_extent_successor_from_joined(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const uint8_t* base, size_t base_len,
+    const uint8_t* witness, size_t witness_len, LanceCJoinedReadOwner* parent_owners,
+    size_t parent_count, uint64_t deadline_epoch_ms, LanceCBlobStageInfo* info);
 /** Independent APPEND observation; two finite exact rosters share the original host read lease. */
 int32_t lance_ffi_oss_blob_observe_append_from_joined(const uint8_t* request_bytes, size_t request_len,
     LanceCJoinedReadOwner* parent_owners, size_t parent_count,

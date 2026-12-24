@@ -293,11 +293,25 @@ proto::RuntimeCommandResponse NativeDatasetControl::observeRowDeletion(const pro
     catch (const std::exception& error) { return failure(error, false); }
 }
 
+proto::RuntimeCommandResponse NativeDatasetControl::proveBlobExtent(const proto::RuntimeCommand& command) {
+  try {
+    const auto request = unpack<proto::LanceBlobExtentProofRequest>(command);
+    if (!request.has_current() || !request.current().has_snapshot()) {
+      throw std::invalid_argument("Original typed extent proof requires its accepted current pack");
+    }
+    const auto storage = pangrova::resource::workerLocalStorage(command.worker_local_storage_bindings(),
+        request.catalog(), request.security().tenant_id(), request.current().snapshot().dataset_uri());
+    return success(lance::LanceDatasetPublication::proveBlobExtent(request, storage));
+  } catch (const std::invalid_argument& error) { return failure(error, true); }
+    catch (const std::exception& error) { return failure(error, false); }
+}
+
 proto::RuntimeCommandResponse NativeDatasetControl::planBlob(const proto::RuntimeCommand& command) {
   try {
     const auto request = unpack<proto::LanceBlobPlanRequest>(command);
     if (!request.has_selection() || !request.selection().has_accepted_snapshot() ||
-        !pangrova::lance::closure_profile::legacy(request.selection())) {
+        (!pangrova::lance::closure_profile::legacy(request.selection()) &&
+         !pangrova::lance::closure_profile::extentSelection(request.selection()))) {
       throw std::invalid_argument("Blob plan requires its exact accepted selection");
     }
     const auto storage = pangrova::resource::workerLocalStorage(command.worker_local_storage_bindings(), request.catalog(),
@@ -311,7 +325,8 @@ proto::RuntimeCommandResponse NativeDatasetControl::readBlob(const proto::Runtim
   try {
     const auto request = unpack<proto::LanceBlobReadRequest>(command);
     if (!request.has_selection() || !request.selection().has_accepted_snapshot() ||
-        !pangrova::lance::closure_profile::legacy(request.selection())) {
+        (!pangrova::lance::closure_profile::legacy(request.selection()) &&
+         !pangrova::lance::closure_profile::extentSelection(request.selection()))) {
       throw std::invalid_argument("Blob read requires its exact accepted selection");
     }
     const auto storage = pangrova::resource::workerLocalStorage(command.worker_local_storage_bindings(), request.catalog(),
@@ -336,7 +351,12 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStage(
         type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT;
     const bool profileValid = extent
         ? request.has_extent_finalize() == finalize &&
-            (!prepare || pangrova::lance::closure_profile::firstExtentMigration(request.input())) &&
+            (!prepare || (request.has_extent_successor_witness()
+                ? pangrova::lance::closure_profile::extentSuccessor(request.input()) &&
+                    pangrova::lance::closure_profile::successorWitness(request.input().append_base(),
+                        request.extent_successor_witness())
+                : pangrova::lance::closure_profile::firstExtentMigration(request.input()))) &&
+            (prepare || !request.has_extent_successor_witness()) &&
             request.GetReflection()->GetUnknownFields(request).empty()
         : !finalize && pangrova::lance::closure_profile::legacy(request);
     if (!profileValid || request.execution_id().empty() || request.invocation_id().size() != 32 ||
@@ -385,7 +405,8 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStage(
         const auto deadline = request.deadline_epoch_ms();
         inventory = owner.prepare(invocation, input, request.catalog(), request.security().tenant_id(),
             command.worker_local_storage_bindings(), local, std::move(arrowPool), budget,
-            [now, deadline] { return deadline <= static_cast<uint64_t>(now()); }, deadline);
+            [now, deadline] { return deadline <= static_cast<uint64_t>(now()); }, deadline,
+            request.has_extent_successor_witness() ? &request.extent_successor_witness() : nullptr);
         break;
       }
       case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE:
@@ -565,7 +586,8 @@ proto::RuntimeCommandResponse NativeDatasetControl::observeBlobCandidate(const p
   try {
     const auto request = unpack<proto::LanceBlobCandidateObserveRequest>(command);
     if (!pangrova::lance::closure_profile::legacy(request) &&
-        !pangrova::lance::closure_profile::firstExtentObserver(request)) {
+        !pangrova::lance::closure_profile::firstExtentObserver(request) &&
+        !pangrova::lance::closure_profile::extentSuccessorObserver(request)) {
       throw std::invalid_argument("Extent-pack candidate requires a qualified original observer");
     }
     const auto& stage = request.stage();

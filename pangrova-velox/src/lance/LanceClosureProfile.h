@@ -12,15 +12,31 @@ inline bool legacy(const protocol::v2::AcceptedSourceSnapshotRef& value) {
 
 inline bool legacy(const protocol::v2::LancePartitionReadReceipts& value) {
   return value.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_LEGACY &&
-      !value.has_extent_root() && !value.has_extent_pack() && value.member_proofs_size() == 0;
+      !value.has_extent_root() && !value.has_extent_pack() && value.member_proofs_size() == 0 &&
+      value.extent_role_sha256().empty();
 }
 
 inline bool legacy(const protocol::v2::LanceBlobSelection& value) {
   return legacy(value.accepted_snapshot()) &&
       value.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_LEGACY &&
-      !value.has_extent_root() && !value.has_extent_pack() && value.member_proofs_size() == 0;
+      !value.has_extent_root() && !value.has_extent_pack() && value.member_proofs_size() == 0 &&
+      value.extent_role_sha256().empty();
 }
 
+// Only the explicit original typed Blob read may use this structural
+// envelope; Rust independently verifies every exact member proof before I/O.
+inline bool extentSelection(const protocol::v2::LanceBlobSelection& value) {
+  using namespace protocol::v2;
+  return value.has_accepted_snapshot() &&
+      value.accepted_snapshot().closure_profile() == LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
+      value.closure_profile() == LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
+      value.has_extent_root() && value.has_extent_pack() && value.extent_role_sha256().size() == 32 &&
+      !value.has_complete_membership_sha256() && value.complete_data_objects() == 0 &&
+      value.descriptor_objects_size() > 0 && value.descriptor_objects_size() <= 3 &&
+      value.member_proofs_size() == value.descriptor_objects_size() &&
+      value.extent_root().version() == value.accepted_snapshot().version() &&
+      value.extent_root().has_blob_field_id() && value.extent_root().blob_field_id() == value.field_id();
+}
 inline bool legacy(const protocol::v2::LanceBlobAppendBase& value) {
   return legacy(value.snapshot()) && legacy(value.receipts()) &&
       value.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_LEGACY &&
@@ -48,9 +64,40 @@ inline bool firstExtentMigration(const protocol::v2::LanceBlobStageInputRequest&
   return legacy(parent);
 }
 
+inline bool successorParent(const protocol::v2::LanceBlobAppendBase& value) {
+  using namespace protocol::v2;
+  const auto& receipts = value.receipts();
+  return value.closure_profile() == LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
+      value.has_snapshot() && value.snapshot().closure_profile() == LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
+      value.has_extent_root() && value.has_extent_pack() && value.has_receipts() && receipts.has_manifest() &&
+      receipts.closure_profile() == LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
+      receipts.objects_size() == 0 && receipts.member_proofs_size() == 0 && receipts.extent_role_sha256().empty() &&
+      !receipts.has_selected_membership_sha256() && !receipts.has_complete_membership_sha256() &&
+      receipts.complete_data_objects() == 0 && !receipts.has_extent_root() && !receipts.has_extent_pack() &&
+      receipts.physical_projection_size() == 0 && value.rows() > 0 && value.rows() < (1ULL << 32) &&
+      value.has_blob_field_id() && value.blob_field_id() >= 0 && value.semantic_schema_sha256().size() == 32 &&
+      value.rows() == value.extent_root().rows() && value.blob_field_id() == value.extent_root().blob_field_id() &&
+      value.legacy_origins_size() == 0 && !value.has_segment_manifest() && !value.has_field_tree_seal() &&
+      !value.has_field_segment_seal() && value.field_rows_sha256().empty();
+}
+
+inline bool successorWitness(const protocol::v2::LanceBlobAppendBase& base,
+    const protocol::v2::LanceBlobExtentSuccessorWitness& value) {
+  return successorParent(base) && value.tail_receipts_size() <= 512 &&
+      value.tail_receipts_size() == value.tail_proofs_size() && value.ancestors_size() <= 128 &&
+      (base.rows() % 256 == 0) == (value.tail_receipts_size() == 0) &&
+      value.ByteSizeLong() <= 16ULL * 1024 * 1024;
+}
+
+inline bool extentSuccessor(const protocol::v2::LanceBlobStageInputRequest& value) {
+  return value.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
+      value.has_append_base() && successorParent(value.append_base()) &&
+      !value.allocation().has_retained_media() && !value.allocation().has_retained_file();
+}
+
 inline bool legacy(const protocol::v2::LanceBlobStageControlRequest& value) {
   return value.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_LEGACY &&
-      !value.has_extent_finalize() && (!value.has_input() || legacy(value.input()));
+      !value.has_extent_finalize() && !value.has_extent_successor_witness() && (!value.has_input() || legacy(value.input()));
 }
 
 inline bool legacy(const protocol::v2::LanceBlobStageInventory& value) {
@@ -82,7 +129,8 @@ inline bool firstExtentObserver(const protocol::v2::LanceBlobCandidateObserveReq
   const auto& inventory = selection.inventory();
   if (stage.closure_profile() != protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK ||
       selection.closure_profile() != stage.closure_profile() || inventory.closure_profile() != stage.closure_profile() ||
-      stage.has_input() || stage.has_extent_finalize() || !selection.has_append_base() ||
+      stage.has_input() || stage.has_extent_finalize() || stage.has_extent_successor_witness() ||
+      !selection.has_append_base() ||
       !selection.has_extent_pack() || selection.has_segment_manifest() || selection.has_retained_media() ||
       selection.has_retained_file() || !inventory.has_producer_extent_root() ||
       inventory.members_size() < 4 || inventory.members_size() > 259 ||
@@ -93,6 +141,54 @@ inline bool firstExtentObserver(const protocol::v2::LanceBlobCandidateObserveReq
   if (parent.legacy_origins_size() == 0 || parent.legacy_origins_size() != parent.receipts().objects_size()) return false;
   parent.clear_legacy_origins();
   return legacy(parent);
+}
+
+inline bool extentSuccessorObserver(const protocol::v2::LanceBlobCandidateObserveRequest& value) {
+  const auto& stage = value.stage();
+  const auto& selection = value.selection();
+  const auto& inventory = selection.inventory();
+  const auto& base = selection.append_base();
+  return stage.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
+      selection.closure_profile() == stage.closure_profile() && inventory.closure_profile() == stage.closure_profile() &&
+      !stage.has_input() && !stage.has_extent_finalize() && stage.has_extent_successor_witness() &&
+      selection.has_append_base() && successorWitness(base, stage.extent_successor_witness()) &&
+      selection.has_extent_pack() && !selection.has_segment_manifest() && !selection.has_retained_media() &&
+      !selection.has_retained_file() && inventory.has_producer_extent_root() &&
+      inventory.producer_extent_root().parent_pack_sha256() == base.extent_root().pack_sha256() &&
+      inventory.rows() > base.rows() && inventory.rows() <= (1ULL << 32) && inventory.rows() - base.rows() <= 4096 &&
+      inventory.members_size() >= 4 && inventory.members_size() <= 259 &&
+      inventory.members(inventory.members_size() - 1).role() == protocol::v2::LanceBlobStageInventory::Member::EXTENT_PACK;
+}
+
+// Exact scalar partition proof. Java's original Worker admission verifies the
+// already signed extent role before constructing the ordinary Native source
+// binding; Rust independently checks immutable sparse membership before I/O.
+inline bool extentScalarPartition(const protocol::v2::ScanPartitionDetail& value, bool selected) {
+  using namespace protocol::v2;
+  const auto& accepted = value.accepted_snapshot();
+  const auto& receipts = value.exact_read_receipts();
+  if (!value.has_accepted_snapshot() || value.has_external_lance() || !value.has_exact_read_receipts() ||
+      accepted.closure_profile() != LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK ||
+      receipts.closure_profile() != accepted.closure_profile() || receipts.extent_role_sha256().size() != 32 ||
+      !receipts.has_extent_root() || !receipts.has_extent_pack() || !receipts.has_manifest() ||
+      receipts.has_complete_membership_sha256() || receipts.complete_data_objects() != 0 ||
+      receipts.extent_root().version() != accepted.version() || receipts.extent_root().rows() == 0 ||
+      receipts.extent_root().rows() > (1ULL << 32) || value.physical_rows() > receipts.extent_root().rows() ||
+      receipts.extent_root().pack_sha256().size() != 32 ||
+      receipts.manifest().relative_path() != accepted.manifest_relative_path()) return false;
+  if (!selected) return receipts.objects_size() == 0 && receipts.member_proofs_size() == 0 &&
+      receipts.physical_projection_size() == 0 && !receipts.has_selected_membership_sha256();
+  if (receipts.objects_size() > 256 || receipts.member_proofs_size() != receipts.objects_size() ||
+      receipts.physical_projection_size() == 0 || receipts.physical_projection_size() > 256 ||
+      !receipts.has_selected_membership_sha256()) return false;
+  for (const auto& name : receipts.physical_projection()) {
+    if (name.empty() || name.starts_with("$")) return false;
+  }
+  for (int i = 0; i < receipts.objects_size(); ++i) {
+    if (receipts.member_proofs(i).role() != 3 || !receipts.objects(i).relative_path().starts_with("data/") ||
+        receipts.member_proofs(i).relative_path() != receipts.objects(i).relative_path()) return false;
+  }
+  return true;
 }
 
 inline bool legacy(const protocol::v2::ScanPartitionDetail& value) {

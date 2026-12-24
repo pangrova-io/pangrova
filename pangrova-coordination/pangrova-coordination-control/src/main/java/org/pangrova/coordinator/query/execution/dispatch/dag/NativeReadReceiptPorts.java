@@ -32,6 +32,7 @@ import org.pangrova.query.api.session.QuerySession;
 public final class NativeReadReceiptPorts {
     private volatile Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> resolver;
     private final NativeWritePlacement writePlacement = new NativeWritePlacement();
+    private volatile Function<String, CatalogDescriptor> extentCatalogLookup;
 
     private record FileCopy(Function<String, ExecutionAnchor> executions,
             Function<SourceCatalogDeployment, StageFileSnapshotAuthority> catalogs) {}
@@ -79,6 +80,25 @@ public final class NativeReadReceiptPorts {
                         worker.workerExecutionIdentity(), worker.capabilityInventory())
                 && reader.supports(source, split.getCatalog(), worker.workerExecutionIdentity(),
                         worker.capabilityInventory());
+    }
+
+    void bindExtentCatalogLookup(Function<String, CatalogDescriptor> catalogs) {
+        extentCatalogLookup = Objects.requireNonNull(catalogs);
+    }
+
+    boolean supportsExtentRead(org.pangrova.protocol.v2.DataSplit split, String tenant, WorkerInfo worker) {
+        var source = org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec.requireSelected(
+                split.getFileDetail().getScanPartition()).snapshot();
+        if (!source.tenant().equals(tenant)
+                || worker.healthState() != org.pangrova.scheduler.api.enums.HealthState.ACTIVE
+                || worker.workerExecutionIdentity() == null || worker.capabilityInventory() == null) return false;
+        var identity = worker.workerExecutionIdentity();
+        var target = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
+                worker.workerId(), identity.admissionDomainId(), identity.incarnationId(),
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()));
+        var catalogs = extentCatalogLookup;
+        return catalogs != null && forCatalog(catalogs.apply(source.deployment().catalog()))
+                .filter(port -> port.supportsOriginalExtentPartitionWorker(split, target)).isPresent();
     }
 
     /** Binds only operation-specific signed OSS row mutations to their terminal writer. */

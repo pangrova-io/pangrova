@@ -1085,6 +1085,43 @@ impl SnapshotReadSession {
         Ok((session.partition_page(None, 1)?, original_fields, next_field_id))
     }
 
+    /// Original exact typed Blob metadata-only selected page. No component
+    /// receipt or payload may be opened until the independent selected member proof.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) async fn extent_manifest_plan(input:SnapshotReadInput,field:i32,rows:u64,
+            target:Option<(u64,usize)>,after:Option<u64>,page_size:usize,metadata_budget:u64)
+            ->Result<(ManifestPartitionPage,Option<(u32,usize)>,Vec<PartitionObjectRequirement>,SemanticSchemaIdentityV3,String)>{
+        let session=Self::open_retained_metadata(input,metadata_budget).await?;
+        let ReadMembership::CatalogV3{schema_identity,..}=&session.membership else{
+            return Err(invalid("Missing original typed semantic manifest identity"))
+        };
+        if !session.manifest.has_managed_blobs()||!session.manifest.uses_stable_row_ids()
+            ||!session.manifest.uses_non_reusable_field_ids()||!session.manifest.base_paths.is_empty()
+            ||session.manifest.index_section.is_some()||session.manifest.next_row_id!=rows
+            ||session.manifest.schema.fields.iter().filter(|f|f.is_blob_v2()).map(|f|f.id).collect::<Vec<_>>()!=vec![field]
+            ||session.manifest.fragments.iter().any(|f|f.deletion_file.is_some()||!f.overlays.is_empty()){
+            return Err(invalid("Original typed extent manifest does not preserve the append-only field and extent"))
+        }
+        let field_name=session.manifest.schema.fields.iter().find(|f|f.id==field).ok_or_else(||invalid("Missing original typed field"))?.name.clone();
+        if field_name.is_empty(){return Err(invalid("Missing original typed field name"))}
+        if let Some((row,max_fragments))=target{
+            if after.is_some()||page_size!=1{return Err(invalid("Typed Blob coordinate requires its exact first selection"))}
+            let (fragment,offset,inspected)=crate::read::fragment_page::locate_append_only_row(
+                &session.manifest.fragments,row,rows,max_fragments).map_err(invalid)?;
+            let physical_rows=fragment.physical_rows.ok_or_else(||invalid("Missing typed physical rows"))? as u64;
+            let selected=session.blob_descriptor_requirements(session.manifest_sha256,fragment.id,field)?;
+            if !(1..=3).contains(&selected.len())||selected.iter().any(|r|r.base.is_some()){
+                return Err(invalid("Typed descriptor selection requires exact original root-local carriers"))
+            }
+            let page=ManifestPartitionPage{version:session.manifest.version,manifest_sha256:session.manifest_sha256,
+                total_partitions:session.manifest.fragments.len(),partitions:vec![ManifestPartition{
+                    partition_id:fragment.id,physical_rows,visible_rows:Some(physical_rows)}],next_partition_id:None};
+            Ok((page,Some((offset,inspected)),selected,*schema_identity,field_name))
+        }else{
+            Ok((session.partition_page(after,page_size)?,None,Vec::new(),*schema_identity,field_name))
+        }
+    }
+
     async fn open_retained_metadata(input: SnapshotReadInput, metadata_budget: u64) -> Result<Arc<Self>> {
         if !input.objects.is_empty() || !input.bases.is_empty() {
             return Err(invalid("Retained metadata observation requires only its root-local manifest"));
@@ -1316,6 +1353,16 @@ impl SnapshotReadSession {
             selection,
             session: self.clone(),
         }))
+    }
+
+    /// The typed successor observer uses only the original independently
+    /// admitted partial old leaf and suffix, never a whole-table row index.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) async fn managed_blob_extent_window(&self, first: u64, end: u64)
+            -> Result<crate::read::row_lineage::ManagedBlobRows> {
+        self.manifest_object.verify().await?;
+        crate::read::row_lineage::ManagedBlobRows::open_extent_window(&self.manifest, &self.objects,
+            self.membership.id(), first, end, self.metadata_budget)
     }
 
     /// Resolve one qualified Blob through exact stable visibility and the

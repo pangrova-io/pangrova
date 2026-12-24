@@ -10,10 +10,10 @@ use prost::Message;
 use crate::{
     blob::stage_lease::{LanceCBlobStage, TRANSFER_WINDOW},
     blob::extent_stage::LegacyExtentPrior,
-    canonical::pangrova::protocol::v2::{LanceBlobAppendBase, OriginalArrowRetainedMediaInput},
+    canonical::pangrova::protocol::v2::{LanceBlobAppendBase, LanceBlobExtentSuccessorWitness, OriginalArrowRetainedMediaInput},
     blob::managed_write::{prepare_managed_blob_append, prepare_managed_blob_append_resolved, prepare_managed_blob_create,
-        managed_blob_input_schema, PreparedManagedBlob, prepare_managed_blob_extent_migration},
-    ffi::blob::{reopen_blob_append_parent, reopen_oss_blob_append_parent, resolve_retained_append_input, resolve_oss_retained_append_input},
+        managed_blob_input_schema, PreparedManagedBlob, prepare_managed_blob_extent_migration,prepare_managed_blob_extent_successor},
+    ffi::blob::{reopen_blob_append_parent, reopen_oss_blob_append_parent, reopen_s3_extent_parent,reopen_oss_extent_parent,successor_receipts,resolve_retained_append_input, resolve_oss_retained_append_input},
     blob::retained_source::joined_source,
     ffi::storage::{LanceCStorage,LanceCBuffer,into_c_buffer},
     storage::joined_owner::{JoinedReadTask, native_owner::LanceCJoinedReadOwner},
@@ -316,6 +316,85 @@ unsafe fn blob_stage_append_joined(
             stage_result_value(LanceCBlobStage::new_extent(runtime,prepared,prior,options.intent_sha256,
                 options.transaction_uuid,options.timestamp_nanos,options.metadata_bytes)?,info)
         }else{stage_result(runtime,prepared,info)}
+    })
+}
+
+/// Additive ABI49 successor. Legacy conversion and ordinary APPEND keep their
+/// original entry points; only the independently frozen typed parent is accepted.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_append_extent_successor(
+    stream:*mut FFI_ArrowArrayStream,options:*const LanceCBlobStageOptions,storage:*const LanceCStorage,
+    base:*const u8,base_len:usize,witness:*const u8,witness_len:usize,deadline:u64,info:*mut LanceCBlobStageInfo,
+)->*mut LanceCBlobStage{
+    unsafe{blob_stage_successor(stream,options,storage,base,base_len,witness,witness_len,
+        ptr::null_mut(),0,deadline,info)}
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_append_extent_successor_from_joined(
+    stream:*mut FFI_ArrowArrayStream,options:*const LanceCBlobStageOptions,
+    base:*const u8,base_len:usize,witness:*const u8,witness_len:usize,
+    owners:*mut LanceCJoinedReadOwner,count:usize,deadline:u64,info:*mut LanceCBlobStageInfo,
+)->*mut LanceCBlobStage{
+    unsafe{blob_stage_successor(stream,options,ptr::null(),base,base_len,witness,witness_len,
+        owners,count,deadline,info)}
+}
+
+unsafe fn blob_stage_successor(
+    stream:*mut FFI_ArrowArrayStream,options:*const LanceCBlobStageOptions,storage:*const LanceCStorage,
+    base:*const u8,base_len:usize,witness:*const u8,witness_len:usize,
+    owners:*mut LanceCJoinedReadOwner,count:usize,deadline:u64,info:*mut LanceCBlobStageInfo,
+)->*mut LanceCBlobStage{
+    ffi(ptr::null_mut(),||{
+        if stream.is_null(){return Err("Missing typed successor Arrow stream".into())}
+        let moved=unsafe{FFI_ArrowArrayStream::from_raw(stream)};
+        let options=unsafe{options.as_ref()}.ok_or("Missing typed successor stage options")?;
+        if info.is_null()||base.is_null()||base_len==0||base_len>16*1024*1024
+            ||witness.is_null()||witness_len>16*1024*1024||(!storage.is_null())!=owners.is_null(){
+            return Err("Missing original bounded typed successor parent and authority".into())
+        }
+        remaining_commit_time(deadline)?;
+        let raw_base=unsafe{slice::from_raw_parts(base,base_len)};
+        let base=LanceBlobAppendBase::decode(raw_base).map_err(|e|e.to_string())?;
+        let raw_witness=unsafe{slice::from_raw_parts(witness,witness_len)};
+        let witness=LanceBlobExtentSuccessorWitness::decode(raw_witness).map_err(|e|e.to_string())?;
+        if base.encode_to_vec()!=raw_base||witness.encode_to_vec()!=raw_witness{
+            return Err("Original typed successor parent or witness is not canonical".into())
+        }
+        let roster=successor_receipts(&base,&witness)?;
+        let accepted=base.snapshot.as_ref().unwrap();
+        let catalog=accepted.catalog.as_ref().unwrap();
+        let directory=parse_required_string(options.spill_directory,"spill_directory",4096)?;
+        let input=ArrowArrayStreamReader::try_new(moved).map_err(|e|e.to_string())?;
+        let runtime=runtime()?;
+        let task=Arc::new(JoinedReadTask::default());
+        let (prepared,(prior,ancestors))=runtime.block_on(async{
+            let result=async{
+                let (parent,packs)=if let Some(storage)=unsafe{storage.as_ref()}{
+                    if count!=0{return Err("S3 successor has unexpected joined authorities".into())}
+                    let context=storage.context();
+                    let source=joined_source(context,accepted,deadline,768*1024*1024,task.clone())?;
+                    reopen_s3_extent_parent(context,&source,&base,&witness,catalog,&accepted.tenant_id,
+                        &accepted.dataset_uri,&accepted.exact_revision_scope_sha256,options.metadata_bytes).await?
+                }else{
+                    if owners.is_null()||count!=roster.len()||count>642{
+                        return Err("Typed successor differs from its exact joined roster".into())
+                    }
+                    let slots=unsafe{slice::from_raw_parts_mut(owners,count)};
+                    unsafe{reopen_oss_extent_parent(&base,&witness,slots,task.clone(),options.metadata_bytes).await}?
+                };
+                let prepared=prepare_managed_blob_extent_successor(Path::new(&directory),Box::new(input),
+                    usize::try_from(options.input_bytes).map_err(|e|e.to_string())?,options.stage_bytes,
+                    options.metadata_bytes,&hex_digest(&options.intent_sha256),Uuid::from_bytes(options.transaction_uuid),
+                    u128::from(options.timestamp_nanos),&parent).await.map_err(|e|e.to_string())?;
+                Ok::<_,String>((prepared,packs))
+            }.await;
+            task.close().await.map_err(|e|e.to_string())?;
+            remaining_commit_time(deadline)?;
+            result
+        })?;
+        stage_result_value(LanceCBlobStage::new_extent_successor(runtime,prepared,accepted.clone(),prior,ancestors,
+            options.intent_sha256,options.transaction_uuid,options.timestamp_nanos,options.metadata_bytes)?,info)
     })
 }
 

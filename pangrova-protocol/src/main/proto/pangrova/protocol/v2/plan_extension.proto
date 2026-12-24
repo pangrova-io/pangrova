@@ -198,6 +198,8 @@ message RetainedBlobReadDetail {
   uint64 range_offset = 6;
   uint32 range_length = 7;
   substrait.NamedStruct output_schema = 8;
+  LanceBlobMemberProof payload_member_proof = 9;
+  bytes extent_role_sha256 = 10;
 }
 
 // Exact signed-BIGINT nanosecond alignment; all fields refer to direct input ordinals.

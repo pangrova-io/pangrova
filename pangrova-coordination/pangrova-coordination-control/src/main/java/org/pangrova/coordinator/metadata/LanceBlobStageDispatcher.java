@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.protocol.v2.LanceBlobExtentSuccessorWitness;
+import java.util.function.Supplier;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -103,17 +105,25 @@ final class LanceBlobStageDispatcher {
             SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,
             Execution execution, LongFunction<URI> worker, Function<URI, ObserverTarget> observer,
             Runnable requireCurrent) {
+        return completeExtentPublication(reservation, expected, execution, worker, observer, requireCurrent,
+                Optional::empty);
+    }
+
+    Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> completeExtentPublication(
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,
+            Execution execution, LongFunction<URI> worker, Function<URI, ObserverTarget> observer,
+            Runnable requireCurrent, Supplier<Optional<LanceBlobExtentSuccessorWitness>> witness) {
         requireExtentTenant(reservation, execution, requireCurrent);
         if (authority.reopenExtentBlobCandidate(reservation).isEmpty()) {
             var stage = authority.reopenExtentBlobStage(reservation);
             boolean retired = stage.isPresent() && authority.reopenExtentBlobRetirement(reservation).isPresent();
-            if (!retired && (prepareExtent(reservation, expected, execution, worker, requireCurrent).isEmpty()
+            if (!retired && (prepareExtent(reservation, expected, execution, worker, requireCurrent, witness).isEmpty()
                     || transferExtentMembers(reservation, execution, producer -> observer.apply(producer).endpoint(),
                             requireCurrent).isEmpty())) {
                 return Optional.empty();
             }
             if ((!retired && retireExtent(reservation, execution, requireCurrent).isEmpty())
-                    || observeExtentCandidate(reservation, execution, observer, requireCurrent).isEmpty()) {
+                    || observeExtentCandidate(reservation, execution, observer, requireCurrent, witness).isEmpty()) {
                 return Optional.empty();
             }
         }
@@ -172,11 +182,18 @@ final class LanceBlobStageDispatcher {
     Optional<ExtentPrepared> prepareExtent(SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected expected, Execution execution, LongFunction<URI> selectWorker,
             Runnable requireCurrent) {
+        return prepareExtent(reservation, expected, execution, selectWorker, requireCurrent, Optional::empty);
+    }
+
+    private Optional<ExtentPrepared> prepareExtent(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected expected, Execution execution, LongFunction<URI> selectWorker,
+            Runnable requireCurrent, Supplier<Optional<LanceBlobExtentSuccessorWitness>> witness) {
         requireExtentTenant(reservation, execution, requireCurrent);
         var existing = authority.reopenExtentBlobStage(reservation);
         var original = authority.originalExtentBlobInputRequest(reservation,
                 existing.map(LanceBlobStageAuthority.StageGrant::expected).orElse(expected)).request();
         byte[] digest = original.sha256();
+        var parentWitness = existing.isEmpty() ? witness.get() : Optional.<LanceBlobExtentSuccessorWitness>empty();
         var issued = existing.orElseGet(() -> authority.issueExtentBlobStage(reservation, expected,
                 selectWorker.apply(original.wireRequest().getInputObjectBytes()).toString(), digest));
         var invocation = issued.invocation();
@@ -190,7 +207,10 @@ final class LanceBlobStageDispatcher {
         var request = extentRequest(reservation, issued, execution);
         var type = issued.firstDispatch() ? RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE
                 : RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE;
-        if (issued.firstDispatch()) request.setInput(original.wireRequest());
+        if (issued.firstDispatch()) {
+            request.setInput(original.wireRequest());
+            parentWitness.ifPresent(request::setExtentSuccessorWitness);
+        }
         requireCurrent.run();
         try {
             var result = call(issued, type, request.build(), execution.deadline());
@@ -423,6 +443,12 @@ final class LanceBlobStageDispatcher {
     /** Independently observe the same retired original extent through one existing observer issuance. */
     Optional<LanceBlobCandidateObserveResult> observeExtentCandidate(SourcePublicationReservation reservation,
             Execution execution, Function<URI, ObserverTarget> selectWorker, Runnable requireCurrent) {
+        return observeExtentCandidate(reservation, execution, selectWorker, requireCurrent, Optional::empty);
+    }
+
+    private Optional<LanceBlobCandidateObserveResult> observeExtentCandidate(SourcePublicationReservation reservation,
+            Execution execution, Function<URI, ObserverTarget> selectWorker, Runnable requireCurrent,
+            Supplier<Optional<LanceBlobExtentSuccessorWitness>> witness) {
         requireExtentTenant(reservation, execution, requireCurrent);
         var durable = authority.reopenExtentBlobCandidate(reservation);
         if (durable.isPresent()) return durable;
@@ -432,9 +458,10 @@ final class LanceBlobStageDispatcher {
         if (proof.isEmpty()) return Optional.empty();
         LanceBlobStageRetirement.verify(issued.invocation(), proof.orElseThrow());
         var selection = authority.originalExtentCandidateSelection(reservation);
-        var candidate = LanceBlobCandidateObserveRequest.newBuilder()
-                .setStage(extentRequest(reservation, issued, execution))
-                    .setSelection(selection.wireSelection()).build();
+        var stage = extentRequest(reservation, issued, execution);
+        witness.get().ifPresent(stage::setExtentSuccessorWitness);
+        var candidate = LanceBlobCandidateObserveRequest.newBuilder().setStage(stage)
+                .setSelection(selection.wireSelection()).build();
         LanceBlobCandidateCodec.requireRequest(candidate);
         try {
             var producer = URI.create(issued.invocation().workerEndpoint());

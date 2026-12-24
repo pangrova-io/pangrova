@@ -96,6 +96,8 @@ public final class PangrovaWorkerMain {
                 }
                 datasets.blobFlightEnrollment(config.workerId())
                         .ifPresent(bootstrap::installQualifiedRetainedBlobFlight);
+                WorkerBlobExtentReleaseDeployment.load(args, workerArtifact)
+                        .ifPresent(bootstrap::installQualifiedBlobExtent);
                 datasets.tensorEnrollment().ifPresent(bootstrap::installQualifiedOriginalOssTensorRead);
                 VerifiedRoleDeployment.icebergOssGeneratedSourceWorker(args, workerArtifact)
                         .ifPresent(bootstrap::installQualifiedIcebergOssGeneratedSource);

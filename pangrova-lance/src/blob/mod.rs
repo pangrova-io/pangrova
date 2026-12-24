@@ -51,3 +51,8 @@ pub(crate) mod retained_source;
 
 #[cfg(feature = "official-candidate")]
 pub(crate) mod extent_stage;
+
+#[cfg(feature = "official-candidate")]
+mod extent_successor_rows;
+#[cfg(feature = "official-candidate")]
+pub(crate) mod extent_pack_read;

@@ -32,6 +32,11 @@ public final class LanceBlobStageControlCodec {
 
     /** Require the complete original invocation and the input only for its single preparation call. */
     public static void requireRequest(RuntimeCommandType type, LanceBlobStageControlRequest request) {
+        if (request.hasExtentSuccessorWitness()
+                && (type != RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE
+                        || request.getClosureProfileValue() != 2)) {
+            throw new IllegalArgumentException("Original extent witness is only admitted for its typed preparation");
+        }
         if (isExtentFinalization(type)) {
             requireInvocation(request);
             if (request.hasInput() || !request.getRetirementResponseSha256().isEmpty()
@@ -110,6 +115,86 @@ public final class LanceBlobStageControlCodec {
                     || !parent.permitsDelta(input.getRows())) {
                 throw new IllegalArgumentException("Extent stage differs from the original bounded APPEND parent");
             }
+            requireExtentSuccessorWitness(stage, input.getAppendBase(), parent);
+        }
+    }
+
+    /** Same original selected typed parent for producer preparation and independent candidate observation. */
+    static void requireExtentSuccessorWitness(LanceBlobStageControlRequest stage,
+            org.pangrova.protocol.v2.LanceBlobAppendBase base, LanceBlobExtentProfile.ExtentAppendParent parent) {
+        boolean successor = base.getClosureProfileValue() == 2;
+        if (successor != stage.hasExtentSuccessorWitness()) {
+            throw new IllegalArgumentException(
+                    "Original extent successor witness differs from accepted parent profile");
+        }
+        if (!successor) return;
+        var witness = stage.getExtentSuccessorWitness();
+        int size = witness.getTailReceiptsCount();
+        if (!witness.getUnknownFields().asMap().isEmpty() || size != witness.getTailProofsCount()
+                || size > 512 || size > parent.prior().objects() || witness.getAncestorsCount() > 128
+                || witness.getSerializedSize() > LanceBlobCandidateCodec.MAX_METADATA_BYTES
+                || (parent.prior().rows() % 256 == 0) != (size == 0)) {
+            throw new IllegalArgumentException("Original extent witness exceeds the bounded old partial leaf");
+        }
+        requireExtentTail(base, parent, witness);
+        requireExtentAncestors(stage, base, parent, witness);
+    }
+
+    private static void requireExtentTail(org.pangrova.protocol.v2.LanceBlobAppendBase base,
+            LanceBlobExtentProfile.ExtentAppendParent parent,
+            org.pangrova.protocol.v2.LanceBlobExtentSuccessorWitness witness) {
+        String previous = "";
+        long bytes = 0;
+        boolean descriptor = false;
+        for (int ordinal = 0; ordinal < witness.getTailProofsCount(); ordinal++) {
+            var proof = witness.getTailProofs(ordinal);
+            var receipt = witness.getTailReceipts(ordinal);
+            if (proof.getRelativePath().compareTo(previous) <= 0) {
+                throw new IllegalArgumentException("Original extent witness requires uniquely sorted tail receipts");
+            }
+            previous = proof.getRelativePath();
+            var exact = NativeDatasetReadReceiptCodec.decodeObject(parent.snapshot().datasetUri(), receipt);
+            if (!LanceBlobMemberProofVerifier.requireExact(parent.snapshot(), base.getExtentRoot(), proof, exact)
+                    .equals(receipt)) {
+                throw new IllegalArgumentException("Original extent tail differs from authenticated selected receipt");
+            }
+            descriptor |= proof.getRole() == 3;
+            bytes = Math.addExact(bytes, exact.revision().sizeBytes());
+            if (bytes > LanceBlobCandidateCodec.MAX_STAGE_BYTES) {
+                throw new IllegalArgumentException("Original extent selected old tail exceeds its byte grant");
+            }
+        }
+        if (witness.getTailProofsCount() > 0 && !descriptor) {
+            throw new IllegalArgumentException("Original extent tail requires an actual DATA descriptor carrier");
+        }
+    }
+
+    private static void requireExtentAncestors(LanceBlobStageControlRequest stage,
+            org.pangrova.protocol.v2.LanceBlobAppendBase base,
+            LanceBlobExtentProfile.ExtentAppendParent parent,
+            org.pangrova.protocol.v2.LanceBlobExtentSuccessorWitness witness) {
+        long priorVersion = parent.snapshot().version();
+        long bytes = base.getExtentRoot().getPackBytes();
+        var root = base.getExtentRoot();
+        if (root.getParentPackSha256().isEmpty() && witness.getAncestorsCount() != 0) {
+            throw new IllegalArgumentException("Original first extent root has no typed prior packs");
+        }
+        for (var ancestor : witness.getAncestorsList()) {
+            var reference = NativeLanceBlobCodec.requirePackReference(ancestor, stage.getCatalog(),
+                    parent.snapshot().datasetUri().startsWith("oss://"));
+            var previousRoot = ancestor.getRoot();
+            if (reference.version() >= priorVersion
+                    || !previousRoot.getSourceScopeSha256().equals(root.getSourceScopeSha256())
+                    || previousRoot.getBlobFieldId() != root.getBlobFieldId()
+                    || (reference.version() == parent.snapshot().version() - 1
+                            && !previousRoot.getPackSha256().equals(root.getParentPackSha256()))) {
+                throw new IllegalArgumentException("Original extent witness ancestor differs from its accepted scope");
+            }
+            priorVersion = reference.version();
+            bytes = Math.addExact(bytes, previousRoot.getPackBytes());
+            if (bytes > LanceBlobCandidateCodec.MAX_METADATA_BYTES) {
+                throw new IllegalArgumentException("Original extent witness exceeds its aggregate pack grant");
+            }
         }
     }
 
@@ -117,7 +202,8 @@ public final class LanceBlobStageControlCodec {
     static void requireExtentMemberStage(LanceBlobStageControlRequest stage) {
         requireInvocation(stage);
         if (stage.getClosureProfileValue() != 2 || stage.hasInput() || stage.hasExtentFinalize()
-                || !stage.getRetirementResponseSha256().isEmpty() || !stage.getUnknownFields().asMap().isEmpty()) {
+                || stage.hasExtentSuccessorWitness() || !stage.getRetirementResponseSha256().isEmpty()
+                || !stage.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Extent member differs from the same original stage invocation");
         }
     }

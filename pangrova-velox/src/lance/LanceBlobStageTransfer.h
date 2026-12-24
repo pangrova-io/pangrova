@@ -12,7 +12,7 @@
 #include "pangrova/protocol/v2/result.pb.h"
 
 namespace arrow { class Schema; class MemoryPool; }
-namespace pangrova::protocol::v2 { class LanceBlobStageInputRequest; class LanceBlobExtentFinalizeInput; }
+namespace pangrova::protocol::v2 { class LanceBlobStageInputRequest; class LanceBlobExtentFinalizeInput; class LanceBlobExtentSuccessorWitness; }
 
 namespace pangrova::lance {
 class LanceBlobInputSchema;
@@ -73,7 +73,7 @@ class LanceBlobStageTransfer final {
   LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options,
       const LanceCStorage* parentStorage = nullptr, std::string_view parentProof = {}, uint64_t deadlineEpochMs = 0,
       std::string_view retainedMediaProof = {}, std::span<LanceCJoinedReadOwner> joinedParent = {},
-      bool extentMigration = false);
+      bool extentMigration = false, std::optional<std::string_view> extentSuccessor = std::nullopt);
   // Read the exact ordered V269 cohort reopened by the publisher. Each
   // producer retains its independent immutable storage scope. The Worker
   // host supplies its own catalog, tenant, resource grant and private spill
@@ -87,7 +87,8 @@ class LanceBlobStageTransfer final {
       std::shared_ptr<arrow::MemoryPool> pool,
       std::shared_ptr<resource::TaskObjectReadBudget> readBudget,
       std::function<bool()> stopped, uint64_t deadlineEpochMs,
-      const std::string& datasetUri, const std::string& ownerSha256);
+      const std::string& datasetUri, const std::string& ownerSha256,
+      const protocol::v2::LanceBlobExtentSuccessorWitness* successor = nullptr);
   // Metadata and schema preflight of the complete bounded elected cohort.
   // Does not open objects, resolve storage credentials or grant a stage.
   static LanceBlobInputSchema requireElectedInput(

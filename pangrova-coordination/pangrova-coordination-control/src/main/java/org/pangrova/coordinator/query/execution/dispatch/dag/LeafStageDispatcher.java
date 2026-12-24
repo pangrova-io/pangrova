@@ -612,6 +612,17 @@ final class LeafStageDispatcher {
             return Optional.of(worker -> retainedReadPlacement.supportsIcebergEqualityRead(
                     original, input.session().tenantId(), worker));
         }
+        if (splits.stream().anyMatch(org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec::isCandidate)) {
+            if (input.writeConfig() != null || input.indexReadWorker().isPresent()
+                    || !input.boundPlan().operatorBindings().isEmpty()
+                    || !(input.execution() instanceof StageExecutionContext.Live)
+                    || splits.stream().anyMatch(split ->
+                            !org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec.isCandidate(split))) {
+                throw new IllegalArgumentException("Original extent requires a separate ordinary selected stage");
+            }
+            return Optional.of(worker -> splits.stream().allMatch(split ->
+                    retainedReadPlacement.supportsExtentRead(split, input.session().tenantId(), worker)));
+        }
         if (splits.stream().anyMatch(org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract::isCandidate)) {
             if (input.writeConfig() != null || input.indexReadWorker().isPresent()
                     || !input.boundPlan().operatorBindings().isEmpty()
@@ -795,11 +806,14 @@ final class LeafStageDispatcher {
         boolean lanceOssRead = taskSplits.stream().anyMatch(split ->
                 org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract.isCandidate(split)
                         || org.pangrova.protocol.catalog.ExternalLanceReadQualification.isCandidate(split));
-        if (lanceOssRead && !retainedFormatPlacement(input, prepared, partition).orElseThrow().test(selectedWorker)) {
+        boolean extentRead = taskSplits.stream().anyMatch(
+                org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec::isCandidate);
+        if ((lanceOssRead || extentRead)
+                && !retainedFormatPlacement(input, prepared, partition).orElseThrow().test(selectedWorker)) {
             throw new IllegalStateException("Original OSS target Worker is no longer qualified");
         }
-        var grant = lanceOssRead ? limit.toBuilder().clearObjectStoreWriteBytes().build() : limit;
-        return stampMaterialization(input.execution(), TaskRequestFactory.buildLeafTaskRequest(
+        var grant = lanceOssRead || extentRead ? limit.toBuilder().clearObjectStoreWriteBytes().build() : limit;
+        var result = stampMaterialization(input.execution(), TaskRequestFactory.buildLeafTaskRequest(
                 new TaskRequestFactory.LeafTask(
                         input.execution(), prepared.stagePlan(),
                         new TaskStage(input.plan().stageId(), TaskPurpose.valueOf(input.plan().taskType())),
@@ -810,6 +824,10 @@ final class LeafStageDispatcher {
                         attempt, taskBindings,
                         shuffleHandle(input.dag(), input.plan().stageId()),
                         resultColumnTypes(input, taskSplits)), input.buildKeyOrdinals()));
+        if (extentRead) {
+            org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec.requireTask(result.taskRequest());
+        }
+        return result;
     }
 
     private static List<ResultColumnLogicalType> resultColumnTypes(LeafDispatch input, List<DataSplit> taskSplits) {

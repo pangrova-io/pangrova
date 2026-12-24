@@ -388,6 +388,7 @@ message LancePartitionReadReceipts {
   LanceBlobExtentRoot extent_root = 8;
   LanceReadObjectReceipt extent_pack = 9;
   repeated LanceBlobMemberProof member_proofs = 10;
+  bytes extent_role_sha256 = 11;
 }
 
 // Private typed, original accepted scalar selection. An earlier manifest-only
@@ -672,6 +673,7 @@ message LanceBlobSelection {
   LanceBlobExtentRoot extent_root = 17;
   LanceReadObjectReceipt extent_pack = 18;
   repeated LanceBlobMemberProof member_proofs = 19;
+  bytes extent_role_sha256 = 20;
 }
 
 enum LanceBlobPlacement {

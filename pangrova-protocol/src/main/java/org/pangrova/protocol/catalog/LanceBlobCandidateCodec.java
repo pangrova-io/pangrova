@@ -152,13 +152,21 @@ public final class LanceBlobCandidateCodec {
     /** Validate one original qualified candidate and exact member receipts. */
     private static void requireBaseRequest(LanceBlobCandidateObserveRequest request) {
         var stage = request.getStage();
-        LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
-                stage);
         var selection = request.getSelection();
         if (selection.getClosureProfileValue() == 2) {
+            // The independent observer's actual canonical request retains the
+            // exact witness; only check the base stage envelope separately.
+            // Standalone stage OBSERVE never carries this witness.
+            LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
+                    stage.toBuilder().clearExtentSuccessorWitness().build());
             requireExtentRequest(request);
             return;
         }
+        if (stage.getClosureProfileValue() != 0) {
+            throw new IllegalArgumentException("Original typed observer cannot fall back to a legacy candidate");
+        }
+        LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
+                stage);
         LanceBlobExtentProfile.requireLegacyCandidate(selection);
         if (!request.hasSelection() || !selection.hasInventory() || !selection.hasManifest()
                 || !selection.hasTransaction() || selection.getRetirementResponseSha256().size() != 32
@@ -261,6 +269,7 @@ public final class LanceBlobCandidateCodec {
         }
         var parent = LanceBlobExtentProfile.requireExtentParent(selection.getAppendBase(), stage.getCatalog(),
                 stage.getDatasetUri(), HexFormat.of().formatHex(stage.getExactRevisionScopeSha256().toByteArray()));
+        LanceBlobStageControlCodec.requireExtentSuccessorWitness(stage, selection.getAppendBase(), parent);
         var prior = parent.prior();
         var root = inventory.getProducerExtentRoot();
         LanceBlobExtentProfile.requireSuccessorRoot(root, parent.snapshot(),
@@ -285,6 +294,8 @@ public final class LanceBlobCandidateCodec {
         var selection = request.getSelection();
         var inventory = selection.getInventory();
         var data = selection.getDataAndMediaList().iterator();
+        var oldTail = request.getStage().getExtentSuccessorWitness().getTailReceiptsList().stream()
+                .map(LanceReadObjectReceipt::getRelativePath).collect(java.util.stream.Collectors.toSet());
         var prefix = org.pangrova.protocol.v2.LanceBlobExtentFinalizeInput.newBuilder()
                 .setInitialInventorySha256(inventory.getOriginalInitialInventorySha256());
         long metadata = 0;
@@ -329,7 +340,7 @@ public final class LanceBlobCandidateCodec {
                     }
                     receipt = data.next();
                     bytes = Math.addExact(bytes, member.getSizeBytes());
-                    if (parent.replacesLegacyMember(
+                    if (oldTail.contains(member.getRelativePath()) || parent.replacesLegacyMember(
                             request.getStage().getDatasetUri() + "/" + member.getRelativePath())) {
                         throw new IllegalArgumentException("Extent candidate replaces original retained member");
                     }
@@ -480,8 +491,12 @@ public final class LanceBlobCandidateCodec {
                 || !NativeDatasetReadReceiptCodec.checksum(decoded.sha256()).getDigest().equals(member.getSha256())) {
             throw new IllegalArgumentException("Retired candidate receipt differs from original SDK member");
         }
+        // The member's original producer invocation is unchanged; the
+        // candidate's separately authenticated successor witness is not a
+        // standalone member operation. Project only this validation envelope.
         LanceBlobStageMemberCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY,
-                LanceBlobStageMemberRequest.newBuilder().setStage(request.getStage()).setOrdinal(ordinal)
+                LanceBlobStageMemberRequest.newBuilder()
+                        .setStage(request.getStage().toBuilder().clearExtentSuccessorWitness()).setOrdinal(ordinal)
                         .setMember(member).setInventorySha256(inventory.getInventorySha256())
                         .setAcknowledgedRevision(receipt.getRevision()).build());
     }

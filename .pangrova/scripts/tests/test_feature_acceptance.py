@@ -71,6 +71,69 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write(outcome="failure", runtime="2" * 64)
         self.assertEqual(self.row()["status"], "different-runtime")
 
+    def test_extent_first_conversion_requires_its_own_two_worker_case(self):
+        feature = "Lance managed Blob extent migration on S3"
+        _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == feature)
+        self.name = capture.PACKAGE + suite
+        self.path = self.root / f"TEST-{self.name}.xml"
+
+        def status():
+            return next(row["status"] for row in capture.matrix(self.args)["features"]
+                        if row["feature"] == feature)
+
+        self.method = "managedBlobSqlPreservesNullAndEmptyAcrossAppend"
+        self.write()
+        self.assertEqual(status(), "not-run")
+        self.method = method
+        self.write(roles=self.roles[:-1])
+        self.assertEqual(status(), "unverified-topology")
+        self.write(outcome="failure")
+        self.assertEqual(status(), "failed")
+        self.write()
+        self.assertEqual(status(), "observed-local")
+
+    def test_extent_successor_requires_its_own_two_worker_case(self):
+        feature = "Lance managed Blob extent successive append beyond dense capacity on S3"
+        _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == feature)
+        self.name = capture.PACKAGE + suite
+        self.path = self.root / f"TEST-{self.name}.xml"
+
+        def status():
+            return next(row["status"] for row in capture.matrix(self.args)["features"]
+                        if row["feature"] == feature)
+
+        self.method = "ordinaryBlobExtentMigrationPreservesExactVersionAndHistoricalRows"
+        self.write()
+        self.assertEqual(status(), "not-run")
+        self.method = method
+        self.write(roles=self.roles[:-1])
+        self.assertEqual(status(), "unverified-topology")
+        self.write(outcome="failure")
+        self.assertEqual(status(), "failed")
+        self.write()
+        self.assertEqual(status(), "observed-local")
+
+    def test_typed_extent_dataset_requires_its_own_two_worker_case(self):
+        feature = "Retained typed Lance Blob Dataset REST and Native Flight on S3"
+        _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == feature)
+        self.name = capture.PACKAGE + suite
+        self.path = self.root / f"TEST-{self.name}.xml"
+
+        def status():
+            return next(row["status"] for row in capture.matrix(self.args)["features"]
+                        if row["feature"] == feature)
+
+        self.method = "ordinaryBlobExtentMigrationPreservesExactVersionAndHistoricalRows"
+        self.write()
+        self.assertEqual(status(), "not-run")
+        self.method = method
+        self.write(roles=self.roles[:-1])
+        self.assertEqual(status(), "unverified-topology")
+        self.write(outcome="failure")
+        self.assertEqual(status(), "failed")
+        self.write()
+        self.assertEqual(status(), "observed-local")
+
     def test_ann_evidence_requires_exact_case_and_its_independent_runtime_topology(self):
         rows = [row for row in capture.FEATURES if (row[2], row[3]) in capture.ANN_METHODS]
         self.assertEqual(len(rows), 5)

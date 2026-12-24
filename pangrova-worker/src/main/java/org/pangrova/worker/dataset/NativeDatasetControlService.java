@@ -23,6 +23,9 @@ import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
 import org.pangrova.protocol.v2.LanceBlobStageMemberRequest;
 import org.pangrova.protocol.v2.LanceBlobStageControlRequest;
 import org.pangrova.protocol.catalog.NativeRetainedManifestScan;
+import org.pangrova.protocol.v2.LanceBlobExtentProofRequest;
+import org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.ExtentEnrollment;
+import org.pangrova.protocol.v2.LanceBlobExtentProofResult;
 import org.pangrova.protocol.v2.LanceBlobPlanRequest;
 import org.pangrova.protocol.v2.LanceBlobPlanResult;
 import org.pangrova.protocol.v2.LanceBlobReadRequest;
@@ -83,6 +86,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private final NativeScalarIndexReadControl scalarRead;
     private final NativeRealtimeEventControl realtimeEvents;
     private final NativeRealtimeHistoryControl realtimeHistory;
+    private volatile Optional<ExtentEnrollment> localExtentRole = Optional.empty();
 
     /** Creates the synchronous control service with the production catalog authority. */
     public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs) {
@@ -187,6 +191,80 @@ public final class NativeDatasetControlService implements AutoCloseable {
         this.blobStages = new NativeLanceStageControl(tasks, catalogs, nativeAllocationListener);
     }
 
+    /** Trusted startup owner only; no request can install or replace the signed local role. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installQualifiedExtentRead(ExtentEnrollment role) {
+        if (localExtentRole.isPresent()) throw new IllegalStateException("Original extent control already enrolled");
+        localExtentRole = Optional.of(Objects.requireNonNull(role));
+    }
+
+    static void requireLocalExtentRole(RuntimeCommand command, Optional<ExtentEnrollment> admitted)
+            throws InvalidProtocolBufferException {
+        if (requireLocalExtentStageRole(command, admitted)) return;
+        if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ) {
+            var partition = command.getPayload().unpack(DatasetPlanPartitionReadRequest.class).getManifestPartition();
+            if (partition.getAcceptedSnapshot().getClosureProfileValue() == 2) {
+                admitted.orElseThrow(() -> new IllegalStateException(
+                        "Original typed extent planning requires an independently signed ABI49 Worker"))
+                        .requireSource(partition.getAcceptedSnapshot(),
+                                partition.getExactReadReceipts().getExtentRoleSha256());
+            }
+            return;
+        }
+        if (!isTypedBlobRead(command)) return;
+        var role = admitted.orElseThrow(() -> new IllegalStateException(
+                "Original typed extent control requires an independently signed ABI49 Worker"));
+        if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_EXTENT_PROOF) {
+            var request = command.getPayload().unpack(LanceBlobExtentProofRequest.class);
+            role.requireSource(request.getCurrent().getSnapshot(), request.getExtentRoleSha256());
+        } else {
+            var selection = command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN
+                    ? command.getPayload().unpack(LanceBlobPlanRequest.class).getSelection()
+                    : command.getPayload().unpack(LanceBlobReadRequest.class).getSelection();
+            role.requireSource(selection.getAcceptedSnapshot(), selection.getExtentRoleSha256());
+        }
+    }
+
+    private static boolean requireLocalExtentStageRole(RuntimeCommand command, Optional<ExtentEnrollment> admitted)
+            throws InvalidProtocolBufferException {
+        LanceBlobStageControlRequest stage;
+        org.pangrova.protocol.v2.LanceBlobAppendBase parent = null;
+        switch (command.getCommandType()) {
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE, RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
+                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE, RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
+                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_FINALIZE_EXTENT,
+                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT -> {
+                stage = command.getPayload().unpack(LanceBlobStageControlRequest.class);
+                if (stage.hasInput()) parent = stage.getInput().getAppendBase();
+            }
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT,
+                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE,
+                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY ->
+                stage = command.getPayload().unpack(LanceBlobStageMemberRequest.class).getStage();
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE -> {
+                var request = command.getPayload().unpack(LanceBlobCandidateObserveRequest.class);
+                stage = request.getStage();
+                parent = request.getSelection().getAppendBase();
+            }
+            default -> {
+                return false;
+            }
+        }
+        if (stage.getClosureProfileValue() != 2) return false;
+        var role = admitted.orElseThrow(() -> new IllegalStateException(
+                "Original typed extent stage requires an independently signed ABI49 Worker"));
+        if (parent != null) {
+            role.requireStageSource(parent.getSnapshot(), parent.getClosureProfileValue() == 2);
+        } else {
+            String expectedProvider = stage.getDatasetUri().startsWith("oss://") ? "LANCE:OSS:"
+                    : stage.getDatasetUri().startsWith("s3://") ? "LANCE:S3:" : "";
+            if (expectedProvider.isEmpty() || !role.cohort().startsWith(expectedProvider)) {
+                throw new IllegalStateException("Original extent stage differs from its signed provider");
+            }
+        }
+        return true;
+    }
+
     /** Acquires admission before buffering a bounded binary request body. */
     public byte[] execute(InputStream body) throws IOException {
         Objects.requireNonNull(body, "body");
@@ -197,6 +275,8 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         "Native dataset control body exceeds metadata limits");
             }
             RuntimeCommand command = parse(bytes);
+            // Both ordinary and dedicated OSS paths must prove the local signed exact source before provider access.
+            requireLocalExtentRole(command, localExtentRole);
             if (NativeLanceOssSelectedPlanningControl.isOriginal(command)) {
                 requireMetadataEnvelope(command);
                 if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE
@@ -210,6 +290,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         executeJoined(command, lease, memory, deadline));
             }
             if (NativeOssBlobReadControl.isOriginal(command)) {
+                if (isTypedBlobRead(command)) requireMetadataEnvelope(command);
                 if (ossBlobRead == null) throw new IllegalStateException("No qualified original OSS Blob read");
                 return ossBlobRead.execute(command, catalogs, (lease, memory, deadline) ->
                         executeJoined(command, lease, memory, deadline));
@@ -363,6 +444,18 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     catalog.storageBinding());
             return executeMutation(command, catalog, source, intent.deadline());
         }
+        if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_EXTENT_PROOF) {
+            var request = command.getPayload().unpack(LanceBlobExtentProofRequest.class);
+            var current = request.getCurrent().getSnapshot();
+            catalog.requireDatasetLocation(current.getDatasetUri());
+            WorkerStorageRevisionScope.requireSourceSnapshot(current, catalog.storageBinding());
+            for (var ancestor : request.getAncestorsList()) {
+                var source = ancestor.getSnapshot();
+                catalog.requireDatasetLocation(source.getDatasetUri());
+                WorkerStorageRevisionScope.requireSourceSnapshot(source, catalog.storageBinding());
+            }
+            return executeJoined(command, catalog, NativeLanceBlobCodec.MAX_METADATA_BYTES, intent.deadline());
+        }
         if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN) {
             var request = command.getPayload().unpack(LanceBlobPlanRequest.class);
             return executeBlob(command, catalog, request.getSelection(), intent.deadline());
@@ -405,9 +498,11 @@ public final class NativeDatasetControlService implements AutoCloseable {
         var request = command.getPayload().unpack(DatasetPlanPartitionReadRequest.class);
         var source = NativeDatasetReadPlanCodec.requireRequest(request);
         var partition = request.getManifestPartition();
-        var original = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
+        var manifest = partition.getAcceptedSnapshot().getClosureProfileValue() == 2
+                ? source.datasetUri() + "/" + source.manifestRelativePath()
+                : NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition).manifest().uri();
         catalog.requireDatasetLocation(source.datasetUri());
-        catalog.requireDatasetLocation(original.manifest().uri());
+        catalog.requireDatasetLocation(manifest);
         WorkerStorageRevisionScope.requireSourceSnapshot(partition.getAcceptedSnapshot(), catalog.storageBinding());
         if (nativeAllocationListener == null || nativeDrainUnconfirmed.get()) {
             throw new IllegalStateException("Retained read planning requires a confirmed original Native memory owner");
@@ -523,7 +618,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
         };
     }
 
-    private static void requireNativeResponse(byte[] bytes, RuntimeCommand command) {
+    static void requireNativeResponse(byte[] bytes, RuntimeCommand command) {
         if (bytes.length == 0 || bytes.length > MAX_REQUEST_BYTES) {
             throw new IllegalStateException(
                     "Native metadata response exceeds its canonical envelope bound");
@@ -563,6 +658,8 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     ObserveRowDeletionResult.getDescriptor().getFullName();
                 case RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE ->
                     LanceExternalManifestObservationResult.getDescriptor().getFullName();
+                case RUNTIME_COMMAND_TYPE_LANCE_BLOB_EXTENT_PROOF ->
+                    LanceBlobExtentProofResult.getDescriptor().getFullName();
                 case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> LanceBlobPlanResult.getDescriptor().getFullName();
                 case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> LanceBlobReadResult.getDescriptor().getFullName();
                 default ->
@@ -602,13 +699,21 @@ public final class NativeDatasetControlService implements AutoCloseable {
                 case RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE -> LanceExternalManifestCodec.requireResult(
                         command.getPayload().unpack(LanceExternalManifestObservationRequest.class),
                         result.getPayload().unpack(LanceExternalManifestObservationResult.class));
+                case RUNTIME_COMMAND_TYPE_LANCE_BLOB_EXTENT_PROOF -> {
+                    var request = command.getPayload().unpack(LanceBlobExtentProofRequest.class);
+                    NativeLanceBlobCodec.requireExtentProofResult(request,
+                            result.getPayload().unpack(LanceBlobExtentProofResult.class),
+                            request.hasOriginalOssBlobTarget());
+                }
                 case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> NativeLanceBlobCodec.requirePlan(
                         command.getPayload().unpack(LanceBlobPlanRequest.class).getSelection(),
                         result.getPayload().unpack(LanceBlobPlanResult.class));
                 case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> {
                     var request = command.getPayload().unpack(LanceBlobReadRequest.class);
                     var actual = result.getPayload().unpack(LanceBlobReadResult.class);
-                    if (request.hasOriginalOssBlobTarget()) {
+                    if (request.getSelection().getClosureProfileValue() == 2) {
+                        NativeLanceBlobCodec.requireExtentResult(request, actual, request.hasOriginalOssBlobTarget());
+                    } else if (request.hasOriginalOssBlobTarget()) {
                         NativeLanceBlobCodec.requireQualifiedOssResult(request, actual);
                     } else {
                         NativeLanceBlobCodec.requireResult(request, actual);
@@ -641,6 +746,17 @@ public final class NativeDatasetControlService implements AutoCloseable {
         }
     }
 
+    private static boolean isTypedBlobRead(RuntimeCommand command) throws InvalidProtocolBufferException {
+        return switch (command.getCommandType()) {
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_EXTENT_PROOF -> true;
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> command.getPayload().unpack(LanceBlobPlanRequest.class)
+                    .getSelection().getClosureProfileValue() == 2;
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> command.getPayload().unpack(LanceBlobReadRequest.class)
+                    .getSelection().getClosureProfileValue() == 2;
+            default -> false;
+        };
+    }
+
     private Intent validate(RuntimeCommand command) throws InvalidProtocolBufferException {
         requireMetadataEnvelope(command);
         return switch (command.getCommandType()) {
@@ -654,6 +770,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
             case RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION -> validateObserveSchemaMutation(command);
             case RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION -> validateObserveRowDeletion(command);
             case RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE -> validateExternalObservation(command);
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_EXTENT_PROOF -> validateBlobExtentProof(command);
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> validateBlobPlan(command);
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> validateBlobRead(command);
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE, RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
@@ -896,10 +1013,25 @@ public final class NativeDatasetControlService implements AutoCloseable {
                 request.getDeadlineEpochMs());
     }
 
+    private Intent validateBlobExtentProof(RuntimeCommand command) throws InvalidProtocolBufferException {
+        requirePayload(command, LanceBlobExtentProofRequest.getDescriptor().getFullName());
+        var request = command.getPayload().unpack(LanceBlobExtentProofRequest.class);
+        NativeLanceBlobCodec.requireExtentProofRequest(request, false);
+        tasks.verifyControlEpochForAdmission(request.getControlEpoch());
+        tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getExecutionOwner());
+        requireDeadline(request.getDeadlineEpochMs());
+        requireCatalog(request.getCatalog());
+        return new Intent(request.getCatalog(), request.getSecurity(), Optional.empty(), request.getDeadlineEpochMs());
+    }
+
     private Intent validateBlobPlan(RuntimeCommand command) throws InvalidProtocolBufferException {
         requirePayload(command, LanceBlobPlanRequest.getDescriptor().getFullName());
         var request = command.getPayload().unpack(LanceBlobPlanRequest.class);
-        NativeLanceBlobCodec.requireRequest(request);
+        if (request.getSelection().getClosureProfileValue() == 2) {
+            NativeLanceBlobCodec.requireExtentPlanRequest(request, false);
+        } else {
+            NativeLanceBlobCodec.requireRequest(request);
+        }
         tasks.verifyControlEpochForAdmission(request.getControlEpoch());
         tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getExecutionOwner());
         requireDeadline(request.getDeadlineEpochMs());
@@ -910,7 +1042,11 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private Intent validateBlobRead(RuntimeCommand command) throws InvalidProtocolBufferException {
         requirePayload(command, LanceBlobReadRequest.getDescriptor().getFullName());
         var request = command.getPayload().unpack(LanceBlobReadRequest.class);
-        NativeLanceBlobCodec.requireRequest(request);
+        if (request.getSelection().getClosureProfileValue() == 2) {
+            NativeLanceBlobCodec.requireExtentReadRequest(request, false);
+        } else {
+            NativeLanceBlobCodec.requireRequest(request);
+        }
         tasks.verifyControlEpochForAdmission(request.getControlEpoch());
         tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getExecutionOwner());
         requireDeadline(request.getDeadlineEpochMs());

@@ -13,6 +13,7 @@ import io.substrait.proto.Type;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.protocol.substrait.SubstraitProtocolVersion;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.LanceSourceClosureProfile;
 import org.pangrova.protocol.v2.RelationDetailEnvelope;
 import org.pangrova.protocol.v2.RetainedBlobReadDetail;
 import org.pangrova.protocol.v2.TaskKind;
@@ -47,7 +48,22 @@ public final class RetainedBlobReadContract {
         }
         var selection = read.getSelection();
         var catalog = selection.getAcceptedSnapshot().getCatalog();
-        var snapshot = NativeLanceBlobCodec.requireSelection(selection, catalog);
+        boolean extent = selection.getClosureProfile()
+                == LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK;
+        var snapshot = extent ? NativeLanceBlobCodec.requireExtentSelection(selection, catalog,
+                selection.getAcceptedSnapshot().getDatasetUri().startsWith("oss://"))
+                : NativeLanceBlobCodec.requireSelection(selection, catalog);
+        if (extent ? read.getExtentRoleSha256().size() != 32
+                || !read.getExtentRoleSha256().equals(selection.getExtentRoleSha256())
+                : !read.getExtentRoleSha256().isEmpty() || read.hasPayloadMemberProof()) {
+            throw new IllegalArgumentException("Retained Blob result differs from its original typed release");
+        }
+        requireWindow(read, snapshot, extent);
+        return snapshot;
+    }
+
+    private static void requireWindow(RetainedBlobReadDetail read, AcceptedSourceSnapshot snapshot, boolean extent) {
+        var selection = read.getSelection();
         var original = read.getOriginalPlan();
         NativeLanceBlobCodec.requirePlan(selection, original);
         if (selection.getFieldName().isBlank()) {
@@ -57,18 +73,25 @@ public final class RetainedBlobReadContract {
                 read.getRangeOffset(), read.getRangeLength());
         if (original.getIsNull()) {
             window.requireJoined(Optional.empty());
-            if (read.hasPayload()) {
+            if (read.hasPayload() || read.hasPayloadMemberProof()) {
                 throw new IllegalArgumentException("NULL retained Blob cannot carry a payload receipt");
             }
         } else {
             var descriptor = original.getBlobDescriptor();
             boolean needsPayload = window.length() != 0 || window.offset() == descriptor.getLength();
-            if (!window.fits(descriptor.getLength()) || needsPayload != read.hasPayload()) {
+            if (!window.fits(descriptor.getLength()) || needsPayload != read.hasPayload()
+                    || (extent && needsPayload != read.hasPayloadMemberProof())) {
                 throw new IllegalArgumentException("Retained Blob result requires its exact range and carrier");
             }
-            if (needsPayload) NativeLanceBlobCodec.requirePayload(snapshot, descriptor, read.getPayload());
+            if (needsPayload) {
+                if (extent) {
+                    NativeLanceBlobCodec.requireExtentPayload(snapshot, selection, descriptor,
+                            read.getPayload(), read.getPayloadMemberProof());
+                } else {
+                    NativeLanceBlobCodec.requirePayload(snapshot, descriptor, read.getPayload());
+                }
+            }
         }
-        return snapshot;
     }
 
     /** Freeze the one exact leaf using the canonical protocol version and field order. */

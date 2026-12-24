@@ -28,6 +28,9 @@ import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.v2.WriteTaskOptions;
 import org.pangrova.protocol.catalog.NativeWriteBinder;
 import org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 
 import java.util.HexFormat;
 import java.util.List;
@@ -35,6 +38,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class OriginalOssBlobAppendStorageAuthorityTest {
     private static final String ENDPOINT = "https://storage.example.invalid";
@@ -81,9 +85,108 @@ class OriginalOssBlobAppendStorageAuthorityTest {
                 ByteString.copyFrom(HexFormat.of().parseHex(expected.revisionScopeSha256())));
     }
 
+    @Test
+    void originalTypedAppendUsesSamePrivateAllocationAndParentOnBothProviders() {
+        for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
+            var fixture = extentFixture(provider);
+            var authority = OriginalArrowInputStorageAuthority.resolve(fixture.descriptor(), fixture.task());
+            var binding = lance(fixture.task());
+            String root = binding.getDatasetUri() + "/" + NativeWriteBinder.attemptPrefix(
+                    binding.getAllocationStagingPrefix(), fixture.task().getAttempt()) + "/original-arrow";
+            var expected = ObjectLocation.forRoot(ArtifactStorageAuthorityContract.REVISION_PROFILE,
+                    provider, root, ENDPOINT, fixture.region(), Map.of(), fixture.options());
+            assertThat(authority.getRootUri()).isEqualTo(root);
+            assertThat(authority.getRequireS3Version()).isEqualTo(provider == StorageType.S3);
+            assertThat(authority.getExactRevisionScopeSha256())
+                    .isEqualTo(ByteString.fromHex(expected.revisionScopeSha256()));
+            var issued = OriginalArrowInputTaskPlan.bind(fixture.task(), binding.getOriginalInputAllocation(), authority);
+            assertThat(lance(issued).getBaseSnapshot()).isEqualTo(binding.getBaseSnapshot());
+            assertThat(OriginalArrowInputTaskPlan.require(issued).getObjectUrisList())
+                    .containsExactly(root + "/segment-0.arrow", root + "/segment-1.arrow");
+        }
+    }
+
+    @Test
+    void unknownOrInconsistentTypedAppendNeverFallsBackOrIssuesInputAuthority() {
+        for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
+            var fixture = extentFixture(provider);
+            var task = fixture.task();
+            var binding = lance(task);
+            var parent = binding.getBaseSnapshot();
+            var wrongSchema = ProtocolChecksums.sha256(new byte[]{99});
+            var invalid = List.of(
+                    binding.toBuilder().setBaseSnapshot(parent.toBuilder().setClosureProfileValue(1)).build(),
+                    binding.toBuilder().setBaseSnapshot(parent.toBuilder().setClosureProfileValue(77)).build(),
+                    binding.toBuilder().setBaseSnapshot(parent.toBuilder().setTenantId("other")).build(),
+                    binding.toBuilder().setBaseSnapshot(parent.toBuilder()
+                            .setExactRevisionScopeSha256(ByteString.copyFrom(new byte[32]))).build(),
+                    binding.toBuilder().setBaseSnapshot(parent.toBuilder().setPhysicalSchemaSha256(wrongSchema)).build(),
+                    binding.toBuilder().setExpectedReadVersion(3).build(),
+                    binding.toBuilder().setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE).build(),
+                    binding.toBuilder().setOriginalInputAllocation(binding.getOriginalInputAllocation().toBuilder()
+                            .setWriteId("different")).build(),
+                    binding.toBuilder().setOriginalInputAllocation(binding.getOriginalInputAllocation().toBuilder()
+                            .setLogicalSchemaSha256(wrongSchema)).build(),
+                    binding.toBuilder().setOriginalInputAllocation(binding.getOriginalInputAllocation().toBuilder()
+                            .setRetainedMedia(org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput.getDefaultInstance()))
+                            .build());
+            for (var wrong : invalid) {
+                assertThatThrownBy(() -> OriginalArrowInputStorageAuthority.resolve(fixture.descriptor(),
+                        bind(task, wrong))).isInstanceOf(IllegalArgumentException.class);
+            }
+        }
+    }
+
+    private record ExtentFixture(CatalogDescriptor descriptor, TaskRequest task, String region,
+            Map<String, String> options) {}
+
+    private static ExtentFixture extentFixture(StorageType provider) {
+        String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
+        String dataset = scheme + "://warehouse/db/media.lance";
+        String region = provider == StorageType.OSS ? "cn-hangzhou" : "test-region";
+        String prefix = "native.storage." + scheme + ".";
+        var properties = new java.util.HashMap<>(Map.of("warehouse", scheme + "://warehouse/db",
+                prefix + "endpoint", ENDPOINT, prefix + "region", region,
+                prefix + "path-style-access", "true", prefix + "tls-enabled", "true"));
+        if (provider == StorageType.OSS) properties.put(prefix + "sse-type", "AES256");
+        var descriptor = new CatalogDescriptor("catalog", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
+                properties, "", Set.of("tenant"), "incarnation", 3);
+        var task = task(descriptor, dataset, NativeWriteOperation.APPEND, 2);
+        var binding = lance(task);
+        var options = provider == StorageType.OSS ? CatalogStorageRoutingContract.ordinaryOssWriteOptions(properties)
+                : Map.of("path-style-access", "true");
+        var route = ObjectLocation.forRoot(org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
+                provider, dataset, ENDPOINT, region, Map.of(), options);
+        var hash = binding.getSchemaFenceSha256().getDigest().toByteArray();
+        String membership = "ab".repeat(32);
+        var accepted = new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(
+                new org.pangrova.connector.api.metadata.SourceCatalogDeployment("catalog", "incarnation", 3),
+                "tenant", "table-id", 1, dataset, 2, "_pangrova/prepared/" + membership + ".manifest",
+                hash, hash, 7, "V2", membership, 3, route.revisionScopeSha256());
+        return new ExtentFixture(descriptor, bind(task, binding.toBuilder()
+                .setBaseSnapshot(SourceSnapshotCodec.encodeExtent(accepted, binding.getCatalog())).build()),
+                region, options);
+    }
+
+    private static LanceWriteBinding lance(TaskRequest task) {
+        return task.getExecutionOptions().getWrite().getOutputBinding().getLance();
+    }
+
+    private static TaskRequest bind(TaskRequest task, LanceWriteBinding lance) {
+        var options = task.getExecutionOptions();
+        var write = options.getWrite();
+        return task.toBuilder().setExecutionOptions(options.toBuilder().setWrite(write.toBuilder()
+                .setOutputBinding(write.getOutputBinding().toBuilder().setLance(lance)))).build();
+    }
+
     private static TaskRequest task(CatalogDescriptor descriptor, String dataset) {
+        return task(descriptor, dataset, NativeWriteOperation.CREATE, 0);
+    }
+
+    private static TaskRequest task(CatalogDescriptor descriptor, String dataset,
+            NativeWriteOperation operation, long readVersion) {
         var fence = ProtocolChecksums.sha256(new byte[]{1});
-        var allocation = new NativeWriteAllocation(dataset, NativeWriteOperation.CREATE, 0,
+        var allocation = new NativeWriteAllocation(dataset, operation, readVersion,
                 fence.getDigest().toByteArray(), "write", "_pangrova/write-staging/write", "generation",
                 List.of("id"));
         var schema = new Schema(List.of(new Field("id",
@@ -95,7 +198,8 @@ class OriginalOssBlobAppendStorageAuthorityTest {
         handle.setPayloadChecksum(ProtocolChecksums.sha256(handle.getPayload()));
         var binding = LanceWriteBinding.newBuilder().setCatalog(CatalogExecutionBindingFactory.from(descriptor))
                 .setOutputHandle(handle).setDatasetUri(dataset).setWriteId(allocation.writeId())
-                .setGeneration(allocation.generation()).setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE)
+                .setGeneration(allocation.generation()).setOperation(
+                        org.pangrova.protocol.write.LanceWriteOperationCodec.encode(operation)).setExpectedReadVersion(readVersion)
                 .setSchemaFenceSha256(fence).setAllocationStagingPrefix(allocation.stagingPrefix())
                 .setOriginalInputAllocation(original).addAllWriteColumnNames(allocation.writeColumnNames());
         return TaskRequest.newBuilder().setAttempt(TaskAttemptId.newBuilder().setTaskId("task")

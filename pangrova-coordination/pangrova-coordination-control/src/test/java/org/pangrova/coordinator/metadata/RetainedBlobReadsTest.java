@@ -38,6 +38,13 @@ class RetainedBlobReadsTest {
     }
 
     @Test
+    void originalDirectLegacyS3StillUsesOneOrdinaryPinAndReleasesAfterJoin() {
+        var fixture = new Fixture(false);
+        assertThat(fixture.read(true)).contains(new BlobPage(5, ByteString.copyFromUtf8("ab")));
+        assertThat(fixture.calls).containsExactly("profile", "pinRetainedSnapshot", "worker", "unpinRetainedSnapshot");
+    }
+
+    @Test
     void pendingWorkerOutcomeKeepsOriginalPinUntilIndependentDrain() {
         var fixture = new Fixture(true);
         assertThatThrownBy(fixture::read).isInstanceOf(IllegalStateException.class)
@@ -135,7 +142,9 @@ class RetainedBlobReadsTest {
             this.admittedWorker = admittedWorker;
         }
 
-        private Optional<BlobPage> read() {
+        private Optional<BlobPage> read() { return read(false); }
+
+        private Optional<BlobPage> read(boolean direct) {
             String query = UUID.randomUUID().toString();
             var owner = SnapshotPinOwner.forBlobRead(query);
             var accepted = selectedSnapshot();
@@ -161,6 +170,13 @@ class RetainedBlobReadsTest {
             });
             var target = new SourceTableKey("tenant", new SchemaTableName("raw", "media"));
             var port = stub(NativeDatasetReadReceiptPort.class, (self, method, args) -> {
+                if ("originalRetainedBlobProfile".equals(method.getName())) {
+                    assertThat(args[0]).isSameAs(session);
+                    assertThat(java.util.Arrays.copyOfRange(args, 1, args.length))
+                            .containsExactly(target, accepted, identity);
+                    calls.add("profile");
+                    return org.pangrova.protocol.catalog.AcceptedSourceClosure.Profile.LEGACY;
+                }
                 assertThat(method.getName()).isEqualTo("readBlobWindow");
                 assertThat(args[0]).isSameAs(session);
                 assertThat(java.util.Arrays.copyOfRange(args, 1, args.length))
@@ -169,8 +185,10 @@ class RetainedBlobReadsTest {
                 if (workerFailure != null) throw workerFailure;
                 return Optional.of(new BlobPage(5, ByteString.copyFromUtf8("ab")));
             });
-            return RetainedBlobReads.readPinnedS3(port, metadata, session,
-                    new QualifiedTableName("lake", "raw", "media"), target, accepted, window, identity, admittedWorker);
+            var name = new QualifiedTableName("lake", "raw", "media");
+            return direct ? RetainedBlobReads.readOriginalSelected(port, metadata, session, name, target,
+                    accepted, window, identity, false) : RetainedBlobReads.readPinnedS3(port, metadata, session,
+                    name, target, accepted, window, identity, admittedWorker);
         }
     }
 

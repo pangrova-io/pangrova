@@ -192,8 +192,10 @@ protocol::v2::LanceOriginalArrowInputFragment retainedBlobInputFragment(
 
 LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options,
     const LanceCStorage* parentStorage, std::string_view parentProof, uint64_t deadlineEpochMs,
-    std::string_view retainedMediaProof, std::span<LanceCJoinedReadOwner> joinedParent, bool extentMigration) {
-  extentMigration_ = extentMigration;
+    std::string_view retainedMediaProof, std::span<LanceCJoinedReadOwner> joinedParent, bool extentMigration,
+    std::optional<std::string_view> extentSuccessor) {
+  extentMigration_ = extentMigration || extentSuccessor.has_value();
+  if (extentMigration && extentSuccessor) throw std::invalid_argument("Blob extent profiles are exclusive");
   if (extentMigration_ && (parentProof.empty() || !retainedMediaProof.empty())) {
     throw std::invalid_argument("Original extent conversion requires a complete legacy parent");
   }
@@ -207,7 +209,12 @@ LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const La
     if (parentStorage || parentProof.empty() || deadlineEpochMs == 0) {
       throw std::invalid_argument("Original OSS Blob APPEND requires only its exact joined parent");
     }
-    if (extentMigration_) {
+    if (extentSuccessor) {
+      stage_.reset(lance_ffi_blob_stage_append_extent_successor_from_joined(&input, &options,
+          reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(),
+          reinterpret_cast<const uint8_t*>(extentSuccessor->data()), extentSuccessor->size(),
+          joinedParent.data(), joinedParent.size(), deadlineEpochMs, &info_));
+    } else if (extentMigration_) {
       stage_.reset(lance_ffi_blob_stage_append_extent_migration_from_joined(&input, &options,
           reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(),
           joinedParent.data(), joinedParent.size(), deadlineEpochMs, &info_));
@@ -228,7 +235,11 @@ LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const La
     if (!parentStorage || deadlineEpochMs == 0) {
       throw std::invalid_argument("Managed Blob APPEND requires its original retained parent lease");
     }
-    if (extentMigration_) {
+    if (extentSuccessor) {
+      stage_.reset(lance_ffi_blob_stage_append_extent_successor(&input, &options, parentStorage,
+          reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(),
+          reinterpret_cast<const uint8_t*>(extentSuccessor->data()), extentSuccessor->size(), deadlineEpochMs, &info_));
+    } else if (extentMigration_) {
       stage_.reset(lance_ffi_blob_stage_append_extent_migration(&input, &options, parentStorage,
           reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(), deadlineEpochMs, &info_));
     } else if (retainedMediaProof.empty()) {
@@ -286,7 +297,8 @@ LanceBlobInputSchema LanceBlobStageTransfer::requireElectedInput(
   constexpr uint64_t kMaxMetadata = 8ULL * 1024 * 1024;
   const auto& allocation = request.allocation();
   if ((!pangrova::lance::closure_profile::legacy(request) &&
-       !pangrova::lance::closure_profile::firstExtentMigration(request)) || !pool || request.ByteSizeLong() > kMaxWire || request.publication_intent_sha256().size() != 32 ||
+       !pangrova::lance::closure_profile::firstExtentMigration(request) &&
+       !pangrova::lance::closure_profile::extentSuccessor(request)) || !pool || request.ByteSizeLong() > kMaxWire || request.publication_intent_sha256().size() != 32 ||
       request.transaction_uuid().size() != 16 || request.transaction_uuid() == std::string(16, '\0') ||
       request.timestamp_nanos() == 0 || request.stage_bytes() == 0 ||
       request.stage_bytes() > blob_input::kMaxInputBytes || request.metadata_bytes() < kWindow ||
@@ -405,9 +417,14 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
     const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& workerStorage,
     const LanceCBlobStageOptions& localGrant, std::shared_ptr<arrow::MemoryPool> pool,
     std::shared_ptr<resource::TaskObjectReadBudget> readBudget, std::function<bool()> stopped,
-    uint64_t deadlineEpochMs, const std::string& datasetUri, const std::string& ownerSha256) {
+    uint64_t deadlineEpochMs, const std::string& datasetUri, const std::string& ownerSha256,
+    const protocol::v2::LanceBlobExtentSuccessorWitness* successor) {
   if (!pool || !readBudget || !stopped || !localGrant.spill_directory || !*localGrant.spill_directory) {
     throw std::invalid_argument("Managed Blob stage requires its local execution grant");
+  }
+  if ((successor != nullptr) != closure_profile::extentSuccessor(request) ||
+      (successor && !closure_profile::successorWitness(request.append_base(), *successor))) {
+    throw std::invalid_argument("Original typed successor witness differs from elected profile");
   }
   const auto logicalSchema = requireElectedInput(request, catalog, pool.get());
   if (tenant.empty() || readBudget->tenantId() != tenant ||
@@ -486,12 +503,15 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
   uint64_t totalRows = request.rows();
   if (request.has_append_base()) {
     const auto& parent = request.append_base();
-    if (parent.rows() == 0 || parent.rows() >= blob_input::kMaxRows ||
-        request.rows() > blob_input::kMaxRows - parent.rows() || !parent.has_snapshot() ||
+    const uint64_t maxRows = successor ? (1ULL << 32) : blob_input::kMaxRows;
+    if (parent.rows() == 0 || parent.rows() >= maxRows ||
+        request.rows() > maxRows - parent.rows() || !parent.has_snapshot() ||
         deadlineEpochMs == 0) {
       throw std::invalid_argument("Managed Blob APPEND exceeds its original total row grant");
     }
     totalRows += parent.rows();
+    const auto witnessBytes = successor ? successor->SerializeAsString() : std::string{};
+    const auto witness = successor ? std::optional<std::string_view>(witnessBytes) : std::nullopt;
     if (oss) {
       const auto bytes = parent.SerializeAsString();
       auto admittedParent = parent;
@@ -501,15 +521,15 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
             stage = std::make_unique<LanceBlobStageTransfer>(stream, options, nullptr, bytes,
                 deadlineEpochMs, request.allocation().has_retained_media()
                     ? request.allocation().retained_media().SerializeAsString() : std::string{}, joined,
-                closure_profile::firstExtentMigration(request));
-          });
+                closure_profile::firstExtentMigration(request), witness);
+          }, successor);
     } else {
       LanceStorageContext retainedStorage(storage);
       stage = std::make_unique<LanceBlobStageTransfer>(stream, options,
           retainedStorage.get(), parent.SerializeAsString(), deadlineEpochMs,
           request.allocation().has_retained_media() ? request.allocation().retained_media().SerializeAsString()
                                                     : std::string{}, std::span<LanceCJoinedReadOwner>{},
-          closure_profile::firstExtentMigration(request));
+          closure_profile::firstExtentMigration(request), witness);
     }
   } else {
     stage = std::make_unique<LanceBlobStageTransfer>(stream, options);

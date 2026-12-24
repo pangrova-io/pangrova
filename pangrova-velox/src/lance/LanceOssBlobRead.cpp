@@ -41,7 +41,7 @@ static std::string runOriginalJoinedOssRead(
     uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
     const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes, bool selected,
     const std::shared_ptr<resource::TaskObjectReadBudget>& originalTaskBudget = {},
-    bool retainedResult = false, bool rowDelete = false) {
+    bool retainedResult = false, bool rowDelete = false, bool typed = false, bool extentProof = false) {
 #if !defined(PANGROVA_LINK_OSS_READER)
   (void)accepted;
   (void)members;
@@ -57,10 +57,14 @@ static std::string runOriginalJoinedOssRead(
   (void)originalTaskBudget;
   (void)retainedResult;
   (void)rowDelete;
+  (void)typed;
+  (void)extentProof;
   throw std::invalid_argument("Original OSS Blob requires the explicitly linked V4 read owner");
 #else
   pb::ObjectStoreExecutionBinding storage;
-  require(pangrova::lance::closure_profile::legacy(accepted)
+  require((typed ? accepted.closure_profile() == pb::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK
+          : pangrova::lance::closure_profile::legacy(accepted))
+      && (!extentProof || (typed && !selected && !retainedResult && !rowDelete && readBytes <= 8 * 1024 * 1024))
       && storage.ParseFromString(localStorage) && storage.GetReflection()->GetUnknownFields(storage).empty()
       && selected == storage.has_qualified_lance_oss_selected_read()
       && (!selected && !retainedResult) == storage.has_qualified_lance_oss_blob_read()
@@ -70,7 +74,7 @@ static std::string runOriginalJoinedOssRead(
       && storage.has_oss() && !storage.has_s3() && accepted.has_catalog()
       && security.tenant_id() == accepted.tenant_id() && !security.principal().empty()
       && (!rowDelete || (selected && !retainedResult && !originalTaskBudget))
-      && !members.empty() && members.size() <= (rowDelete ? 259u : 5u) && members.front()
+      && !members.empty() && members.size() <= (extentProof ? 129u : rowDelete ? 259u : 5u) && members.front()
       && readBytes > 0 && readBytes <= kMaxReadBytes && requestSha256.size() == 32
       && !canonicalRequest.empty() && canonicalRequest.size() <= kMaxResponseBytes && call);
   const auto& blob = storage.qualified_lance_oss_blob_read();
@@ -117,7 +121,10 @@ static std::string runOriginalJoinedOssRead(
           revision.size_bytes(), encryption);
       return std::make_unique<BoundedCallVersionReader>(std::move(reader), calls);
     };
-    auto owners = selected
+    auto owners = extentProof
+        ? std::make_unique<LanceOriginalReadOwners>(LanceOriginalReadOwners::OssExtentProofTag{}, accepted,
+              members, storage, security.tenant_id(), lease, deadlineEpochMs, StorageReadLease::Deadline::max(), factory)
+        : selected
         ? std::make_unique<LanceOriginalReadOwners>(LanceOriginalReadOwners::OssSelectedReadTag{}, accepted,
               members, storage, security.tenant_id(), lease, deadlineEpochMs, StorageReadLease::Deadline::max(),
               factory, requestSha256, true, rowDelete)
@@ -156,6 +163,17 @@ std::string runQualifiedOssBlobRead(
       requestSha256, localStorage, call, requestedBytes, false, originalTaskBudget);
 }
 
+std::string runQualifiedOssExtentBlobRead(
+    const protocol::v2::AcceptedSourceSnapshotRef& accepted,
+    std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+    const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs, uint64_t readBytes,
+    std::string_view canonicalRequest, std::string_view requestSha256, const std::string& localStorage,
+    const OssBlobJoinedCall& call, bool proof,
+    const std::shared_ptr<resource::TaskObjectReadBudget>& originalTaskBudget, bool retainedResult) {
+  return runOriginalJoinedOssRead(accepted, members, security, deadlineEpochMs, readBytes, canonicalRequest,
+      requestSha256, localStorage, call, nullptr, false, originalTaskBudget, retainedResult, false, true, proof);
+}
+
 std::string runQualifiedOssBlobResultRead(
     const protocol::v2::AcceptedSourceSnapshotRef& accepted,
     std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
@@ -171,9 +189,9 @@ std::string runQualifiedOssSelectedMetadata(
     std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
     const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs,
     uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
-    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes) {
+    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes, bool typedScalar) {
   return runOriginalJoinedOssRead(accepted, members, security, deadlineEpochMs, readBytes, canonicalRequest,
-      requestSha256, localStorage, call, requestedBytes, true);
+      requestSha256, localStorage, call, requestedBytes, true, {}, false, false, typedScalar);
 }
 
 // A DELETE command binds every original member to its own exact canonical request.
@@ -278,19 +296,21 @@ std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateO
 void withQualifiedOssBlobAppendParent(const protocol::v2::LanceBlobAppendBase& base,
     const protocol::v2::CatalogExecutionBinding& catalog, const std::string& tenant,
     const std::string& datasetUri, const std::string& ownerSha256, uint64_t deadlineEpochMs,
-    const std::string& localStorage, const std::function<void(std::span<LanceCJoinedReadOwner>)>& call) {
+    const std::string& localStorage, const std::function<void(std::span<LanceCJoinedReadOwner>)>& call,
+    const protocol::v2::LanceBlobExtentSuccessorWitness* successor) {
 #if !defined(PANGROVA_LINK_OSS_READER)
   (void)base; (void)catalog; (void)tenant; (void)datasetUri; (void)ownerSha256;
-  (void)deadlineEpochMs; (void)localStorage; (void)call;
+  (void)deadlineEpochMs; (void)localStorage; (void)call; (void)successor;
   throw std::invalid_argument("Original OSS Blob APPEND requires the linked V4 read owner");
 #else
   pb::ObjectStoreExecutionBinding storage;
-  require(pangrova::lance::closure_profile::legacy(base) && call && storage.ParseFromString(localStorage) && storage.GetReflection()->GetUnknownFields(storage).empty()
+  require((successor ? pangrova::lance::closure_profile::successorWitness(base, *successor)
+                     : pangrova::lance::closure_profile::legacy(base)) && call && storage.ParseFromString(localStorage) && storage.GetReflection()->GetUnknownFields(storage).empty()
       && storage.has_qualified_lance_oss_blob_write() && !storage.has_ordinary_oss_write_policy()
       && !storage.has_qualified_lance_oss_blob_read() && storage.has_oss() && !storage.has_s3()
       && base.has_snapshot() && base.has_receipts() && base.receipts().has_manifest()
-      && base.receipts().objects_size() > 0 && base.receipts().objects_size() < 256
-      && base.receipts().complete_data_objects() == static_cast<uint64_t>(base.receipts().objects_size())
+      && (successor || (base.receipts().objects_size() > 0 && base.receipts().objects_size() < 256
+          && base.receipts().complete_data_objects() == static_cast<uint64_t>(base.receipts().objects_size())))
       && base.snapshot().catalog().SerializeAsString() == catalog.SerializeAsString()
       && base.snapshot().dataset_uri() == datasetUri && base.snapshot().tenant_id() == tenant);
   const resource::OriginalOssBlobRoute original{datasetUri, ownerSha256,
@@ -307,8 +327,14 @@ void withQualifiedOssBlobAppendParent(const protocol::v2::LanceBlobAppendBase& b
   using Lease = resource::StorageReadLease;
   const auto lease = std::make_shared<Lease>(budget, Lease::Deadline::max(), 1, resource::kExactReadRangeBytes);
   std::vector<const pb::LanceReadObjectReceipt*> parent{&base.receipts().manifest()};
-  for (const auto& member : base.receipts().objects()) parent.push_back(&member);
-  if (base.has_segment_manifest()) parent.push_back(&base.segment_manifest());
+  if (successor) {
+    parent.push_back(&base.extent_pack());
+    for (const auto& member : successor->tail_receipts()) parent.push_back(&member);
+    for (const auto& ancestor : successor->ancestors()) parent.push_back(&ancestor.pack());
+  } else {
+    for (const auto& member : base.receipts().objects()) parent.push_back(&member);
+    if (base.has_segment_manifest()) parent.push_back(&base.segment_manifest());
+  }
   try {
     LanceOriginalReadOwners owners(LanceOriginalReadOwners::OssBlobAppendParentTag{}, base.snapshot(), original,
         parent, storage, tenant, lease, deadlineEpochMs, Lease::Deadline::max(),
@@ -317,7 +343,7 @@ void withQualifiedOssBlobAppendParent(const protocol::v2::LanceBlobAppendBase& b
           auto reader = session->openVersion(datasetUri + "/" + receipt.relative_path(), revision.version_id(),
               revision.size_bytes(), encryption);
           return std::make_unique<BoundedCallVersionReader>(std::move(reader), calls);
-        });
+        }, successor != nullptr);
     call(owners.slots());
   } catch (...) {
     lease->revokeAndDrain();
@@ -336,13 +362,15 @@ std::string runQualifiedOssBlobAppendCandidate(const protocol::v2::LanceBlobCand
   throw std::invalid_argument("Original OSS Blob APPEND observer requires the linked V4 read owner");
 #else
   if (!pangrova::lance::closure_profile::legacy(request) &&
-      !pangrova::lance::closure_profile::firstExtentObserver(request)) {
+      !pangrova::lance::closure_profile::firstExtentObserver(request) &&
+      !pangrova::lance::closure_profile::extentSuccessorObserver(request)) {
     throw std::invalid_argument("Extent-pack candidate requires its qualified original OSS observer");
   }
   const auto& stage = request.stage();
   const auto& selection = request.selection();
   const auto& observer = request.original_observer();
   const auto& base = selection.append_base();
+  const auto* successor = stage.has_extent_successor_witness() ? &stage.extent_successor_witness() : nullptr;
   pb::ObjectStoreExecutionBinding storage;
   require(storage.ParseFromString(localStorage) && storage.GetReflection()->GetUnknownFields(storage).empty()
       && storage.has_qualified_lance_oss_blob_write() && !storage.has_ordinary_oss_write_policy()
@@ -351,10 +379,10 @@ std::string runQualifiedOssBlobAppendCandidate(const protocol::v2::LanceBlobCand
       && observer.request_sha256().size() == 32 && selection.has_manifest() && selection.has_transaction()
       && selection.data_and_media_size() > 0 && selection.data_and_media_size() <= 256
       && selection.has_append_base() && base.has_snapshot()
-      && base.has_receipts() && base.receipts().has_manifest() && base.receipts().objects_size() > 0
-      && base.receipts().objects_size() < 256
-      && base.receipts().objects_size() + selection.data_and_media_size() <= 256
-      && base.receipts().complete_data_objects() == static_cast<uint64_t>(base.receipts().objects_size())
+      && base.has_receipts() && base.receipts().has_manifest() &&
+      (successor || (base.receipts().objects_size() > 0 && base.receipts().objects_size() < 256
+          && base.receipts().objects_size() + selection.data_and_media_size() <= 256
+          && base.receipts().complete_data_objects() == static_cast<uint64_t>(base.receipts().objects_size())))
       && base.snapshot().catalog().SerializeAsString() == stage.catalog().SerializeAsString()
       && base.snapshot().dataset_uri() == stage.dataset_uri()
       && base.snapshot().tenant_id() == stage.security().tenant_id()
@@ -375,8 +403,14 @@ std::string runQualifiedOssBlobAppendCandidate(const protocol::v2::LanceBlobCand
   using Lease = resource::StorageReadLease;
   const auto lease = std::make_shared<Lease>(budget, Lease::Deadline::max(), 1, resource::kExactReadRangeBytes);
   std::vector<const pb::LanceReadObjectReceipt*> parent{&base.receipts().manifest()};
-  for (const auto& member : base.receipts().objects()) parent.push_back(&member);
-  if (base.has_segment_manifest()) parent.push_back(&base.segment_manifest());
+  if (successor) {
+    parent.push_back(&base.extent_pack());
+    for (const auto& member : successor->tail_receipts()) parent.push_back(&member);
+    for (const auto& ancestor : successor->ancestors()) parent.push_back(&ancestor.pack());
+  } else {
+    for (const auto& member : base.receipts().objects()) parent.push_back(&member);
+    if (base.has_segment_manifest()) parent.push_back(&base.segment_manifest());
+  }
   std::vector<const pb::LanceReadObjectReceipt*> candidate{&selection.manifest(), &selection.transaction()};
   for (const auto& member : selection.data_and_media()) candidate.push_back(&member);
   if (selection.has_segment_manifest()) candidate.push_back(&selection.segment_manifest());
@@ -390,11 +424,12 @@ std::string runQualifiedOssBlobAppendCandidate(const protocol::v2::LanceBlobCand
   ResponseBuffer buffer;
   try {
     LanceOriginalReadOwners parentOwners(LanceOriginalReadOwners::OssBlobAppendParentTag{}, base.snapshot(), original,
-        parent, storage, stage.security().tenant_id(), lease, stage.deadline_epoch_ms(), Lease::Deadline::max(), factory);
+        parent, storage, stage.security().tenant_id(), lease, stage.deadline_epoch_ms(), Lease::Deadline::max(), factory,
+        successor != nullptr);
     LanceOriginalReadOwners candidateOwners(LanceOriginalReadOwners::OssBlobCandidateTag{}, stage.catalog(), original,
         stage.exact_revision_scope_sha256(), candidate, storage, stage.security().tenant_id(), lease,
         stage.deadline_epoch_ms(), Lease::Deadline::max(), factory,
-        pangrova::lance::closure_profile::firstExtentObserver(request));
+        pangrova::lance::closure_profile::firstExtentObserver(request) || successor != nullptr);
     auto parentSlots = parentOwners.slots();
     auto candidateSlots = candidateOwners.slots();
     const auto observe = selection.has_retained_media()

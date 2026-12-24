@@ -17,7 +17,7 @@ pub(crate) fn require_legacy_snapshot(reference: &AcceptedSourceSnapshotRef) -> 
 pub(crate) fn require_legacy_receipts(receipts: &crate::canonical::pangrova::protocol::v2::LancePartitionReadReceipts)
         -> Result<(), String> {
     if receipts.closure_profile != 0 || receipts.extent_root.is_some() || receipts.extent_pack.is_some()
-        || !receipts.member_proofs.is_empty() {
+        || !receipts.member_proofs.is_empty() || !receipts.extent_role_sha256.is_empty() {
         return Err("Extent-pack receipt proof is not admitted by the original flat reader".into());
     }
     Ok(())
@@ -29,7 +29,7 @@ pub(crate) fn require_legacy_blob_selection(selection: &crate::canonical::pangro
     let accepted = selection.accepted_snapshot.as_ref().ok_or("Blob requires accepted source membership")?;
     require_legacy_snapshot(accepted)?;
     if selection.closure_profile != 0 || selection.extent_root.is_some() || selection.extent_pack.is_some()
-        || !selection.member_proofs.is_empty() {
+        || !selection.member_proofs.is_empty() || !selection.extent_role_sha256.is_empty() {
         return Err("Extent-pack selection is not admitted by the original flat Blob reader".into());
     }
     Ok(())
@@ -126,6 +126,20 @@ pub(crate) fn validate_joined_ordinary(reference: &AcceptedSourceSnapshotRef, ur
 fn validate_membership(reference: &AcceptedSourceSnapshotRef, uri: &str, version: u64,
         provider_allowed: bool) -> Result<(), String> {
     require_legacy_snapshot(reference)?;
+    validate_membership_fields(reference,uri,version,provider_allowed)
+}
+
+/// Explicit typed Blob extent only; legacy generic readers still require profile zero.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn validate_extent_snapshot(reference:&AcceptedSourceSnapshotRef)->Result<(),String>{
+    if reference.closure_profile!=2 || blob_extent_scope(reference).is_err(){
+        return Err("Original typed Blob snapshot is not an exact accepted extent".into());
+    }
+    validate_membership_fields(reference,&reference.dataset_uri,reference.version,true)
+}
+
+fn validate_membership_fields(reference:&AcceptedSourceSnapshotRef,uri:&str,version:u64,
+        provider_allowed:bool)->Result<(),String>{
     if reference.dataset_uri != uri || reference.version != version || version == 0
         || reference.table_id.is_empty() || reference.table_generation == 0 || reference.tenant_id.is_empty()
         || reference.catalog.is_none() || reference.accepted_origin_catalog_revision == 0

@@ -171,6 +171,22 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Independently signed extent control; the existing provider Flight role remains separate. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedBlobExtent(
+            org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.ExtentEnrollment enrollment) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+                throw new IllegalStateException("Original extent requires its authenticated Worker control owner");
+            }
+            refs.setRetainedBlobExtentEnrollment(enrollment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Explicit independent readonly release injection; never inferred from active storage or write authority. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedOriginalOssBlobRead(String enrolledWorkerId,
@@ -585,6 +601,7 @@ public final class WorkerBootstrap {
                 qualification.requireInventory(refs.nativeCapabilityInventory()));
         refs.retainedBlobEnrollment().ifPresent(role ->
                 role.requireInventory(config.workerId(), refs.nativeCapabilityInventory()));
+        refs.retainedBlobExtentEnrollment().ifPresent(role -> role.requireInventory(refs.nativeCapabilityInventory()));
         if (refs.catalogResourceResolver() instanceof WorkerCatalogRuntime catalogs) {
             catalogs.requireSdkWriteInventory(refs.nativeCapabilityInventory());
             catalogs.requireTypedOssTargetInventory(config.workerId(), refs.nativeCapabilityInventory());

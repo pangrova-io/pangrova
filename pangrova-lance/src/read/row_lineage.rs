@@ -448,6 +448,117 @@ pub(crate) fn stable_blob_row_addresses(fragments: &[Fragment], rows: u64)
 #[cfg(feature = "official-candidate")]
 pub(crate) const MAX_DENSE_BLOB_ROWS: usize = 4096;
 
+/// Exact bounded physical stable-row window, using the original Lance row-ID
+/// codec. This is not a read grant; the immutable accepted session supplies
+/// authority separately. Only intersecting fragments are decoded.
+#[cfg(feature = "official-candidate")]
+fn stable_blob_extent_window_addresses(fragments: &[Fragment], total_rows: u64,
+        first: u64, end: u64, metadata_budget: u64)
+        -> Result<(Vec<Option<BlobRowAddress>>, HashMap<u64,u64>)> {
+    if total_rows == 0 || total_rows > 1u64 << 32 || end > total_rows || first >= end
+        || end-first > MAX_DENSE_BLOB_ROWS as u64 + 255 || metadata_budget == 0 {
+        return Err(invalid("Invalid original extent bounded row window"));
+    }
+    crate::read::fragment_page::require_ordered_fragments(fragments)
+        .map_err(Error::invalid_input)?;
+    let mut addresses = Vec::with_capacity((end - first) as usize);
+    let mut inline_bytes = HashMap::new();
+    let mut at = 0u64;
+    let mut read_bytes = 0u64;
+    for fragment in fragments.iter() {
+        let count = fragment.physical_rows
+            .filter(|count| *count > 0 && *count <= MAX_DENSE_BLOB_ROWS)
+            .ok_or_else(|| invalid("Invalid original extent fragment row count"))? as u64;
+        let next = at.checked_add(count).ok_or_else(|| invalid("Original extent row overflow"))?;
+        let Some(RowIdMeta::Inline(ids)) = fragment.row_id_meta.as_ref() else {
+            return Err(invalid("Original extent requires immutable inline stable IDs"));
+        };
+        if fragment.deletion_file.is_some() || !fragment.overlays.is_empty()
+            || fragment.files.iter().any(|file| file.base_id.is_some()) {
+            return Err(invalid("Original extent observation requires append-only root-local fragments"));
+        }
+        let lo = first.max(at);
+        let hi = end.min(next);
+        if lo < hi {
+            read_bytes = read_bytes.checked_add(ids.len() as u64)
+                .filter(|bytes| *bytes <= metadata_budget)
+                .ok_or_else(|| invalid("Original extent inline identity exceeds metadata budget"))?;
+            let sequence = read_row_ids(ids)?;
+            if sequence.len() != count {
+                return Err(invalid("Original extent stable ID sequence length differs"));
+            }
+            // Verify actual stable IDs in the selected old/suffix slots,
+            // not their physical ordinal by assumption. All new slots
+            // participate; earlier complete slots are prior immutable facts.
+            for (offset, id) in sequence.iter().enumerate().skip((lo - at) as usize)
+                    .take((hi - lo) as usize) {
+                let expected = at + offset as u64;
+                if id != expected {
+                    return Err(invalid("Original extent selected stable ID differs from append order"));
+                }
+                addresses.push(Some(BlobRowAddress { fragment_id: fragment.id,
+                    offset: offset as u32 }));
+            }
+            inline_bytes.insert(fragment.id, ids.len() as u64);
+        }
+        at = next;
+    }
+    if at != total_rows || addresses.len() as u64 != end - first {
+        return Err(invalid("Original extent observation window is incomplete"));
+    }
+    Ok((addresses,inline_bytes))
+}
+
+#[cfg(all(test, feature = "official-candidate"))]
+mod extent_window_tests {
+    use super::*;
+    use lance_table::rowids::write_row_ids;
+
+    fn fragment(id:u64,ids:impl Iterator<Item=u64>,count:usize)->Fragment {
+        // Keep the deliberately malformed duplicate/reordered IDs available
+        // to the new locator, using the same actual codec construction as
+        // the original legacy duplicate tests.
+        let mut sequence=RowIdSequence::new();
+        for id in ids {
+            sequence.extend(RowIdSequence::try_from_iter(std::iter::once(id)).unwrap());
+        }
+        let mut value=Fragment::new(id).with_physical_rows(count);
+        value.row_id_meta=Some(RowIdMeta::Inline(write_row_ids(&sequence).into()));
+        value
+    }
+
+    #[test]
+    fn typed_window_crosses_old_ceiling_without_allocating_original_complete_rows() {
+        let first=fragment(7,0..4096,4096);
+        let second=fragment(11,4096..4100,4);
+        let third=fragment(12,4100..4104,4);
+        let fragments=[first.clone(),second.clone(),third.clone()];
+        let (rows,charged)=stable_blob_extent_window_addresses(&fragments,4104,4096,4104,1024*1024).unwrap();
+        assert_eq!(rows.len(),8);
+        assert_eq!(rows[0],Some(BlobRowAddress { fragment_id:11,offset:0 }));
+        assert_eq!(rows[7],Some(BlobRowAddress { fragment_id:12,offset:3 }));
+        assert_eq!(charged.len(),2);
+        assert!(!charged.contains_key(&7));
+        // No dense row allocation and no re-decoding prior complete leaf:
+        // its immutable prior identity must be authenticated by the caller.
+        let mut prefix_with_unreadable_ids=first.clone();
+        prefix_with_unreadable_ids.row_id_meta=Some(RowIdMeta::Inline(vec![0].into()));
+        assert!(stable_blob_extent_window_addresses(&[prefix_with_unreadable_ids,second.clone(),third.clone()],
+            4104,4096,4104,1024*1024).is_ok());
+        for changed in [fragment(11,[4096,4098,4097,4099].into_iter(),4),
+                fragment(11,[4096,4097,4097,4099].into_iter(),4),
+                fragment(11,4096..4100,5)] {
+            assert!(stable_blob_extent_window_addresses(&[first.clone(),changed,third.clone()],
+                4104,4096,4104,1024*1024).is_err());
+        }
+        assert!(stable_blob_extent_window_addresses(&fragments,4104,4096,4104,1).is_err());
+        assert!(stable_blob_extent_window_addresses(&fragments,4105,4096,4104,1024*1024).is_err());
+        assert!(stable_blob_extent_window_addresses(&fragments,4104,4104,4104,1024*1024).is_err());
+        assert!(stable_blob_extent_window_addresses(&fragments,4500,0,4500,1024*1024).is_err());
+        assert!(stable_blob_extent_window_addresses(&[first,third,second],4104,4096,4104,1024*1024).is_err());
+    }
+}
+
 /// One bounded dense managed-Blob row population, proved from the same
 /// immutable accepted manifest as the descriptor reader. The original
 /// selected-point reader remains unchanged for arbitrary retained snapshots.
@@ -455,6 +566,7 @@ pub(crate) const MAX_DENSE_BLOB_ROWS: usize = 4096;
 pub(crate) struct ManagedBlobRows {
     authority: SnapshotAuthority,
     snapshot: String,
+    first: u64,
     addresses: Vec<Option<BlobRowAddress>>,
     inline_bytes: HashMap<u64, u64>,
 }
@@ -482,11 +594,33 @@ impl ManagedBlobRows {
             inline_bytes.insert(fragment.id, ids.len() as u64);
         }
         let addresses = stable_blob_row_addresses(&manifest.fragments, row_budget)?;
-        Ok(Self { authority: objects.authority.clone(), snapshot: snapshot.to_owned(), addresses, inline_bytes })
+        Ok(Self { authority: objects.authority.clone(), snapshot: snapshot.to_owned(),
+            first: 0, addresses, inline_bytes })
+    }
+
+    /// Prove only the selected partial old leaf and newly appended rows.
+    /// Immutable complete prefix fragments were already accepted under the
+    /// exact previous manifest, whose identity is checked by the caller.
+    /// The address vector therefore has at most 255 + 4096 entries.
+    pub(crate) fn open_extent_window(manifest: &Manifest, objects: &AcceptedObjects,
+            snapshot: &str, first: u64, end: u64, metadata_budget: u64) -> Result<Self> {
+        objects.require_manifest(manifest)?;
+        require_readable_fragments(manifest)?;
+        if snapshot.is_empty() || !manifest.has_managed_blobs() || !manifest.uses_stable_row_ids()
+            || !manifest.base_paths.is_empty() || manifest.next_row_id == 0
+            || manifest.next_row_id > 1u64 << 32 || end > manifest.next_row_id
+            || first >= end || end - first > MAX_DENSE_BLOB_ROWS as u64 + 255 {
+            return Err(invalid("Invalid original extent observation window"));
+        }
+        let (addresses, inline_bytes) = stable_blob_extent_window_addresses(
+            &manifest.fragments, manifest.next_row_id, first, end, metadata_budget)?;
+        Ok(Self { authority: objects.authority.clone(), snapshot: snapshot.to_owned(),
+            first, addresses, inline_bytes })
     }
 
     pub(crate) fn resolve(&self, stable_id: u64, metadata: &MetadataReadBudget) -> Result<SnapshotRow> {
-        let address = usize::try_from(stable_id).ok().and_then(|id| self.addresses.get(id))
+        let address = stable_id.checked_sub(self.first).and_then(|id| usize::try_from(id).ok())
+            .and_then(|id| self.addresses.get(id))
             .and_then(|address| *address)
             .ok_or_else(|| invalid("Managed Blob stable ID is absent from its accepted scope"))?;
         // Preserve the original per-point descriptor grant accounting even

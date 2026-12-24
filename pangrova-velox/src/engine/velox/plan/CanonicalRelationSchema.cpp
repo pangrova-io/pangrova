@@ -1,5 +1,4 @@
 #include "lance/LanceRetainedBlobResultOperator.h"
-#include "capabilities/artifact/GeneratedInputWitnessReadOperator.h"
 #include "engine/velox/plan/CanonicalPlanSchema.h"
 
 #include <algorithm>
@@ -10,6 +9,25 @@
 #include "pangrova/protocol/v2/plan_extension.pb.h"
 
 namespace pangrova::velox::schema {
+
+const substrait::NamedStruct& generatedInputWitnessReadSchema() {
+  static const auto output = [] {
+    substrait::NamedStruct schema;
+    for (auto name : {"source_object_id", "ordinal", "physical_position",
+                     "input_sha256", "input_present", "output_present"}) schema.add_names(name);
+    auto* fields = schema.mutable_struct_();
+    fields->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+    fields->add_types()->mutable_string()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+    fields->add_types()->mutable_i64()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+    fields->add_types()->mutable_i64()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+    fields->add_types()->mutable_binary()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+    fields->add_types()->mutable_bool_()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+    fields->add_types()->mutable_bool_()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+    return schema;
+  }();
+  return output;
+}
+
 namespace {
 using Type = substrait::Type;
 using NamedStruct = substrait::NamedStruct;
@@ -190,10 +208,10 @@ NamedStruct extension(const substrait::Rel& relation, const std::vector<NamedStr
     case protocol::v2::RelationDetailEnvelope::kGeneratedInputWitnessRead:
       if (!relation.has_extension_leaf() || !inputs.empty() || relation.extension_leaf().has_common() ||
           envelope.generated_input_witness_read().output_schema().SerializeAsString() !=
-              artifact::generatedInputWitnessReadSchema().SerializeAsString()) {
+              generatedInputWitnessReadSchema().SerializeAsString()) {
         throw std::invalid_argument("Generated input witness requires its fixed direct digest-only output");
       }
-      result = artifact::generatedInputWitnessReadSchema();
+      result = generatedInputWitnessReadSchema();
       break;
     case protocol::v2::RelationDetailEnvelope::kRetainedBlobRead:
       if (!relation.has_extension_leaf() || !inputs.empty() || relation.extension_leaf().has_common() ||

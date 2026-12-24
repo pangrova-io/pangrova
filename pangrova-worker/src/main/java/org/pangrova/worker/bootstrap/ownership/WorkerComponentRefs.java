@@ -196,15 +196,32 @@ public final class WorkerComponentRefs {
 
     private org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment retainedBlobEnrollment;
 
+    /** A public provider role can use typed Flight only with the same independently enrolled typed source. */
     public java.util.Optional<org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment>
             retainedBlobEnrollment() {
-        return java.util.Optional.ofNullable(retainedBlobEnrollment);
+        return java.util.Optional.ofNullable(retainedBlobEnrollment).map(original ->
+                retainedBlobExtentEnrollment().filter(extent -> extent.cohort().startsWith("LANCE:OSS:")
+                        ? original.ossAcceptanceSha256().isPresent() : original.s3AcceptanceSha256().isPresent())
+                        .map(original::withExtent).orElse(original));
     }
 
     public void setRetainedBlobEnrollment(
             org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment enrolled) {
         if (retainedBlobEnrollment != null) throw new IllegalStateException("Retained Blob Flight already enrolled");
         retainedBlobEnrollment = java.util.Objects.requireNonNull(enrolled);
+    }
+
+    private org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.ExtentEnrollment retainedBlobExtent;
+
+    public java.util.Optional<org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.ExtentEnrollment>
+            retainedBlobExtentEnrollment() {
+        return java.util.Optional.ofNullable(retainedBlobExtent);
+    }
+
+    public void setRetainedBlobExtentEnrollment(
+            org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.ExtentEnrollment enrolled) {
+        if (retainedBlobExtent != null) throw new IllegalStateException("Original extent Worker already enrolled");
+        retainedBlobExtent = java.util.Objects.requireNonNull(enrolled);
     }
 
     /** Install the existing independently qualified history read owner. */

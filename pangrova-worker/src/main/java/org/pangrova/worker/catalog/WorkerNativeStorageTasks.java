@@ -34,6 +34,35 @@ public final class WorkerNativeStorageTasks {
         return prepare(request, catalogs, Optional.empty());
     }
 
+    /** Same registered S3 catalog lease, but only for the locally signed exact typed ordinary source. */
+    @org.pangrova.common.api.annotation.Internal
+    public static TaskRequest prepareQualifiedExtent(TaskRequest request, WorkerCatalogRuntime catalogs,
+            NativeRetainedBlobResultQualification.ExtentEnrollment role) {
+        CanonicalTaskRequests.validateForAdmission(request);
+        var source = org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec.requireTask(request);
+        var partition = request.getSplits(0).getFileDetail().getScanPartition();
+        role.requireSource(partition.getAcceptedSnapshot(), partition.getExactReadReceipts().getExtentRoleSha256());
+        if (catalogs == null || !source.datasetUri().startsWith("s3://")) {
+            throw new IllegalStateException("Original typed extent S3 catalog route is unavailable");
+        }
+        try (var lease = catalogs.leaseControl(request.getSplits(0).getCatalog(), request.getSecurity(),
+                Optional.empty())) {
+            if (!lease.storageBinding().hasS3() || lease.storageBinding().hasOss()) {
+                throw new SecurityException("Original extent differs from its actual S3 route");
+            }
+            for (var split : request.getSplitsList()) {
+                var original = split.getFileDetail().getScanPartition();
+                var selected = org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec.requireSelected(original);
+                WorkerStorageRevisionScope.requireSourceSnapshot(
+                        original.getAcceptedSnapshot(), lease.storageBinding());
+                lease.requireDatasetLocation(source.datasetUri());
+                lease.requireDatasetLocation(selected.manifest().uri());
+                selected.objects().forEach(object -> lease.requireDatasetLocation(object.uri()));
+            }
+            return request.toBuilder().addWorkerLocalStorageBindings(lease.storageBinding()).build();
+        }
+    }
+
     /** Only the registered Worker may project its one local read grant for the original task. */
     @org.pangrova.common.api.annotation.Internal
     public static TaskRequest prepareManagedOssRead(TaskRequest request, WorkerCatalogRuntime catalogs,

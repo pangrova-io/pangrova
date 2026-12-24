@@ -8,6 +8,9 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogReadAccess;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.ExactObjectRevisionRef;
@@ -50,7 +53,8 @@ public final class OriginalArrowInputStorageAuthority {
         }
         var properties = descriptor.properties();
         boolean oss = output.getDatasetUri().startsWith("oss://");
-        if (oss) {
+        boolean typed = output.hasBaseSnapshot() && output.getBaseSnapshot().getClosureProfileValue() != 0;
+        if (oss && !typed) {
             boolean create = output.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
                     && output.getExpectedReadVersion() == 0 && !output.hasBaseSnapshot();
             boolean append = output.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
@@ -76,9 +80,10 @@ public final class OriginalArrowInputStorageAuthority {
         String prefix = "native.storage." + scheme + ".";
         var options = oss ? CatalogStorageRoutingContract.ordinaryOssWriteOptions(properties)
                 : Map.of("path-style-access", properties.get(prefix + "path-style-access"));
-        if (oss && output.hasBaseSnapshot()) {
-            var accepted = org.pangrova.protocol.source.SourceSnapshotCodec.decode(output.getBaseSnapshot(),
-                    output.getCatalog());
+        if (typed) {
+            requireExtentParent(output, tenant, oss, properties, prefix, options);
+        } else if (oss && output.hasBaseSnapshot()) {
+            var accepted = SourceSnapshotCodec.decode(output.getBaseSnapshot(), output.getCatalog());
             var source = ObjectLocation.forRoot(
                     org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
                     StorageType.OSS, output.getDatasetUri(), properties.get(prefix + "endpoint"),
@@ -101,6 +106,34 @@ public final class OriginalArrowInputStorageAuthority {
         if (oss) ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(authority);
         else ArtifactStorageAuthorityContract.validate(authority);
         return authority;
+    }
+
+    /** Same original typed accepted source, never a generic flat or retained-media allocation. */
+    private static void requireExtentParent(LanceWriteBinding output, String tenant, boolean oss,
+            Map<String, String> properties, String prefix, Map<String, String> options) {
+        var allocation = output.getOriginalInputAllocation();
+        if (!output.getUnknownFields().asMap().isEmpty() || !allocation.getUnknownFields().asMap().isEmpty()
+                || output.hasOrdinaryFile() || allocation.hasRetainedMedia() || allocation.hasRetainedFile()
+                || output.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                || output.getExpectedReadVersion() < 2) {
+            throw new IllegalArgumentException("Original typed Blob input requires its exact eager APPEND");
+        }
+        var accepted = SourceSnapshotCodec.decodeExtent(output.getBaseSnapshot(), output.getCatalog());
+        // Revalidate the original stable source and actual accepted provider route, not just the marker.
+        LanceBlobExtentProfile.sourceScope(accepted);
+        var source = ObjectLocation.forRoot(
+                org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
+                oss ? StorageType.OSS : StorageType.S3, output.getDatasetUri(), properties.get(prefix + "endpoint"),
+                properties.get(prefix + "region"), Map.of(), options);
+        if (!accepted.tenant().equals(tenant) || !accepted.datasetUri().equals(output.getDatasetUri())
+                || accepted.version() != output.getExpectedReadVersion()
+                || !output.getBaseSnapshot().getPhysicalSchemaSha256().equals(output.getSchemaFenceSha256())
+                || !SourceSnapshotCodec.encodeExtent(accepted, output.getCatalog()).equals(output.getBaseSnapshot())
+                || !org.pangrova.common.crypto.Sha256Digests.equalSha256(
+                        accepted.exactRevisionScopeSha256(), source.revisionScopeSha256())) {
+            throw new IllegalArgumentException("Original typed Blob input differs from its accepted parent route");
+        }
+        OriginalArrowInputTaskPlan.requireUnissuedAllocation(output);
     }
 
     private static LanceWriteBinding original(TaskRequest task) {

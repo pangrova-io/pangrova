@@ -1,6 +1,8 @@
 package org.pangrova.protocol.catalog;
 
+import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.OriginalInputDefinitionScope;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
@@ -42,13 +44,15 @@ public interface SourceExactClosureAuthority extends AcceptedSourceClosure.Looku
     }
 
     /** A typed accepted extent under the original Query retention owner; not a provider grant. */
-    record ExtentReadSnapshot(SourceSnapshot snapshot, AcceptedSourceClosure closure) {
+    record ExtentReadSnapshot(SourceSnapshot snapshot, AcceptedSourceClosure closure,
+            ByteString semanticSchemaSha256) {
         public ExtentReadSnapshot {
             Objects.requireNonNull(snapshot);
             Objects.requireNonNull(closure);
             var reference = snapshot.reference();
             var table = snapshot.table();
-            if (closure.profile() != AcceptedSourceClosure.Profile.EXTENT_PACK
+            if (semanticSchemaSha256 == null || semanticSchemaSha256.size() != 32
+                    || closure.profile() != AcceptedSourceClosure.Profile.EXTENT_PACK
                     || !closure.publication().equals(SourceRetentionIdentity.from(reference))
                     || table.version() != reference.version() || table.rows() != closure.extentPack().root().getRows()
                     || !table.tableId().equals(reference.tableId()) || table.generation() != reference.generation()
@@ -133,9 +137,42 @@ public interface SourceExactClosureAuthority extends AcceptedSourceClosure.Looku
         throw new UnsupportedOperationException("Original Blob APPEND profile is not qualified");
     }
 
+    /** Exact profile of the already held historical Dataset publication; no new query pin or fallback. */
+    default AcceptedSourceClosure.Profile retainedBlobProfile(OriginalInputDefinitionScope scope,
+            SourceRetentionIdentity identity, SnapshotPinOwner heldSourceOwner) {
+        throw new UnsupportedOperationException("Original retained Blob profile is not qualified");
+    }
+
+    /** Observe the exact historical source before typed Dataset enrollment. Empty is an authoritative non-extent. */
+    default java.util.Optional<ExtentReadSnapshot> retainedExtentTrainingDeclaration(OriginalInputDefinitionScope scope,
+            long version, org.pangrova.connector.api.metadata.table.TableIdentity expected) {
+        throw new UnsupportedOperationException("Original typed Dataset declaration is not qualified");
+    }
+
+    /** Revalidate the original already-held typed Dataset metadata; no provider admission or query pin. */
+    default java.util.Optional<ExtentReadSnapshot> retainedExtentTrainingValidation(
+            org.pangrova.connector.api.metadata.SourceTableKey key, SourceRetentionIdentity identity,
+            SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Original typed Dataset metadata validation is not qualified");
+    }
+
+    /** Same original Dataset lifecycle pin; the original signed Worker admission must precede this operation. */
+    default ExtentReadSnapshot pinOriginalExtentTraining(OriginalInputDefinitionScope scope,
+            SourceRetentionIdentity identity, SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Original typed Dataset pin is not qualified");
+    }
+
     /** Pin only the exact typed extent using the original Query Blob owner. No implicit legacy fallback. */
     default ExtentReadSnapshot pinOriginalExtent(OriginalInputDefinitionScope scope, SourceRetentionIdentity identity) {
         throw new UnsupportedOperationException("Original typed extent read is not qualified");
+    }
+
+    /** Exact metadata only for a reached ancestor link from the original current pinned extent Worker. */
+    default org.pangrova.protocol.v2.LanceBlobExtentPackReference resolveOriginalExtentAncestor(
+            OriginalInputDefinitionScope scope, SourceRetentionIdentity identity,
+            org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
+            org.pangrova.protocol.v2.LanceBlobExtentPriorNeed need) {
+        throw new UnsupportedOperationException("No original retained extent ancestor owner");
     }
 
     /** Validate the same original active Query pin and resolve official selected proofs in the same transaction. */

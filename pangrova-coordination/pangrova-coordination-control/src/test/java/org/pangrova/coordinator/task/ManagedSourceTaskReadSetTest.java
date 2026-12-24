@@ -148,4 +148,53 @@ class ManagedSourceTaskReadSetTest {
                         ScanPartitionDetail.newBuilder().setAcceptedSnapshot(altered)))).build()))
                 .isInstanceOf(IllegalArgumentException.class);
     }
+    @Test
+    void typedOriginalAppendKeepsAcceptedBaseAndRejectsOtherWriteContracts() {
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("catalog").setConnectorProvider("lance")
+                .setCatalogIncarnationId("incarnation").setCatalogRevision(1)
+                .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[]{1})).build();
+        var sha = ProtocolChecksums.sha256(new byte[]{2});
+        String member = "a".repeat(64);
+        for (var provider : java.util.List.of("s3", "oss")) {
+            var source = new AcceptedSourceSnapshot(new SourceCatalogDeployment("catalog", "incarnation", 1),
+                    "tenant", "table", 1, provider + "://bucket/warehouse", 2,
+                    "_pangrova/prepared/" + member + ".manifest", sha.getDigest().toByteArray(),
+                    sha.getDigest().toByteArray(), 1024, "V2", member, 1, "b".repeat(64));
+            var typed = LanceWriteBinding.newBuilder().setCatalog(catalog).setDatasetUri(source.datasetUri())
+                    .setExpectedReadVersion(2).setSchemaFenceSha256(sha)
+                    .setOperation(org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND)
+                    .setBaseSnapshot(SourceSnapshotCodec.encodeExtent(source, catalog))
+                    .setOriginalInputAllocation(
+                            org.pangrova.protocol.v2.OriginalArrowInputAllocation.getDefaultInstance())
+                    .setOriginalInputTask(org.pangrova.protocol.v2.OriginalArrowInputTaskIssuance.getDefaultInstance())
+                    .build();
+            var request = TaskRequest.newBuilder().setAttempt(TaskAttemptId.newBuilder().setTaskId("task"))
+                    .setTaskKind(org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE)
+                    .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("writer")).build();
+            assertThat(CoordinatorTaskTracker.managedSourceReads(writeTask(request, typed)).memberships())
+                    .containsExactly(org.pangrova.query.api.journal.ManagedSourceReadSet.Membership.from(source));
+            for (var invalid : java.util.List.of(typed.toBuilder().clearOriginalInputAllocation().build(),
+                    typed.toBuilder().clearOriginalInputTask().build(),
+                    typed.toBuilder().setExpectedReadVersion(3).build(),
+                    typed.toBuilder().setDatasetUri(provider + "://bucket/other").build(),
+                    typed.toBuilder().setSchemaFenceSha256(ProtocolChecksums.sha256(new byte[]{3})).build(),
+                    typed.toBuilder().setOperation(
+                            org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_OVERWRITE).build(),
+                    typed.toBuilder().setOrdinaryFile(
+                            org.pangrova.protocol.v2.OrdinaryDatasetFileIssuance.getDefaultInstance()).build())) {
+                assertThatThrownBy(() -> CoordinatorTaskTracker.managedSourceReads(writeTask(request, invalid)))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            assertThatThrownBy(() -> CoordinatorTaskTracker.managedSourceReads(writeTask(request.toBuilder()
+                    .setSecurity(request.getSecurity().toBuilder().setTenantId("other")).build(), typed)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    private static TaskRequest writeTask(TaskRequest request, LanceWriteBinding write) {
+        return request.toBuilder().setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(
+                WriteTaskOptions.newBuilder().setOutputBinding(WriteOutputBinding.newBuilder().setLance(write))))
+                .build();
+    }
+
 }

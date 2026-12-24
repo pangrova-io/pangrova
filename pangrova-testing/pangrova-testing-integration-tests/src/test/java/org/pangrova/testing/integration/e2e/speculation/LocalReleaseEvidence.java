@@ -23,6 +23,7 @@ import java.util.Set;
 /** Test-only signer over completed private checks. No deployment key or production release is created. */
 enum LocalReleaseEvidence {
     DATASET("dataset"),
+    BLOB_EXTENT("lance-blob-extent"),
     OSS_STABLE_MUTATION("lance-oss-stable-mutation"),
     NATIVE_INDEX_OUTPUT("native-index-output"),
     NATIVE_INDEX_READ("native-index-read"),

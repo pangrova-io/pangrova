@@ -105,6 +105,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private CoordinatorQualification coordinatorQualification;
     private boolean canonicalFrozenStageCoordinator;
     private List<String> stageWorkerReleaseArguments = List.of();
+    private Map<String, Integer> blobExtentWorkerPorts = Map.of();
     private Map<String, LocalCompactionWorker> compactionWorkers = Map.of();
     private Path compactionManifest;
     private boolean originalSdkWrites;
@@ -363,6 +364,108 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     void enrollOrdinaryWorkers() throws Exception {
         enrollOrdinaryWorkers(() -> {});
+    }
+
+    void enableBlobExtentFixtureWorkers() throws IOException {
+        if (coordinator != null || ordinaryReceiptPort <= 0 || !blobExtentWorkerPorts.isEmpty()) {
+            throw new IllegalStateException("Configure extent mTLS ports before starting any process");
+        }
+        int firstPort = availablePort();
+        int secondPort = availablePort();
+        if (firstPort == secondPort || firstPort == ordinaryReceiptPort || secondPort == ordinaryReceiptPort) {
+            throw new IllegalStateException("Extent fixture requires three distinct original mTLS ports");
+        }
+        blobExtentWorkerPorts = Map.of(workerId(1), firstPort, workerId(2), secondPort);
+    }
+
+    /** Fixture admission only: sign the measured legacy parent and both actual ABI49 Worker artifacts. */
+    void enrollBlobExtentFixture(String cohort, Path legacyEvidence) throws Exception {
+        if (ordinaryReceiptPort <= 0 || blobExtentWorkerPorts.size() != 2) {
+            throw new IllegalStateException("Extent fixture needs original ordinary mTLS receipt owner");
+        }
+        String producer = workerId(1);
+        String observer = workerId(2);
+        var first = acceptedWorkers.get(producer).request();
+        var second = acceptedWorkers.get(observer).request();
+        var inventory = CapabilityInventoryCodec.decode(first.capabilityInventory());
+        if (first.copyTaskTlsPort() != blobExtentWorkerPorts.get(producer)
+                || second.copyTaskTlsPort() != blobExtentWorkerPorts.get(observer)
+                || first.workerExecutionIdentity().equals(second.workerExecutionIdentity())
+                || inventory.getImmutableArtifactCacheCapacityBytes() <= 0
+                || !inventory.equals(CapabilityInventoryCodec.decode(second.capabilityInventory()))) {
+            throw new IllegalStateException("Extent fixture needs two real independently registered Workers");
+        }
+        var root = Files.createDirectory(workspace.resolve("blob-extent-fixture"));
+        var signed = LocalReleaseEvidence.BLOB_EXTENT.signedArguments(root, artifacts,
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), cohort,
+                Map.of(TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK, legacyEvidence), inventory.toByteArray());
+        stopWorkers();
+        var workerArgs = new ArrayList<>(workerReleaseArguments);
+        workerArgs.addAll(signed);
+        workerArgs.addAll(List.of("--lance-blob-extent-coordinator-artifact",
+                artifacts.roleArtifact("coordinator").toString()));
+        workerReleaseArguments = List.copyOf(workerArgs);
+        startWorker(producer);
+        startWorker(observer);
+        for (var previous : List.of(first, second)) {
+            var live = acceptedWorkers.get(previous.workerId()).request();
+            if (live.copyTaskTlsPort() != blobExtentWorkerPorts.get(previous.workerId())
+                    || !inventory.equals(CapabilityInventoryCodec.decode(live.capabilityInventory()))
+                    || !previous.workerExecutionIdentity().admissionDomainId().equals(
+                            live.workerExecutionIdentity().admissionDomainId())
+                    || previous.workerExecutionIdentity().incarnationId().equals(
+                            live.workerExecutionIdentity().incarnationId())) {
+                throw new IllegalStateException("Extent fixture did not enroll exact replacement Worker");
+            }
+        }
+        if (acceptedWorkers.get(producer).request().workerExecutionIdentity().equals(
+                acceptedWorkers.get(observer).request().workerExecutionIdentity())) {
+            throw new IllegalStateException("Extent observer must be independent from producer");
+        }
+        var coordinatorArgs = new ArrayList<>(coordinatorReleaseArguments);
+        coordinatorArgs.addAll(signed);
+        coordinatorReleaseArguments = List.copyOf(coordinatorArgs);
+        enrollOrdinaryWorkers();
+    }
+
+    /** Fixture-only Dataset grant, composed with (never replacing) the independently signed extent role. */
+    org.pangrova.protocol.v2.WorkerExecutionIdentity enrollExtentDatasetFixture(Path pageReport, Path blobReport,
+            Path flightReport) throws Exception {
+        if (!workerReleaseArguments.contains("--lance-blob-extent-release")
+                || !coordinatorReleaseArguments.contains("--lance-blob-extent-release")
+                || workerReleaseArguments.contains("--dataset-release")) {
+            throw new IllegalStateException("Extent and Dataset fixture roles must be enrolled independently once");
+        }
+        String id = workerId(1);
+        var previous = acceptedWorkers.get(id).request();
+        var inventory = CapabilityInventoryCodec.decode(previous.capabilityInventory()).toByteArray();
+        var dir = Files.createDirectory(workspace.resolve("extent-dataset-fixture"));
+        var args = LocalReleaseEvidence.DATASET.signedArguments(dir, artifacts,
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(),
+                role -> role == TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT
+                        ? "LANCE:S3:RETAINED_BLOB_FLIGHT_V1:" + id : "LANCE",
+                Map.of(TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON, pageReport,
+                        TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ, blobReport,
+                        TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT, flightReport), inventory);
+        var workerArgs = new ArrayList<>(workerReleaseArguments);
+        workerArgs.addAll(args);
+        workerArgs.addAll(List.of("--dataset-coordinator-artifact",
+                artifacts.roleArtifact("coordinator").toString()));
+        stopWorkers();
+        workerReleaseArguments = List.copyOf(workerArgs);
+        startWorker(id);
+        startWorker(workerId(2));
+        var coordinatorArgs = new ArrayList<>(coordinatorReleaseArguments);
+        coordinatorArgs.addAll(args);
+        coordinatorReleaseArguments = List.copyOf(coordinatorArgs);
+        enrollOrdinaryWorkers();
+        var live = acceptedWorkers.get(id).request();
+        if (!java.util.Arrays.equals(CapabilityInventoryCodec.decode(live.capabilityInventory()).toByteArray(),
+                inventory) || live.workerExecutionIdentity().equals(previous.workerExecutionIdentity())
+                || live.copyTaskTlsPort() != blobExtentWorkerPorts.get(id)) {
+            throw new IllegalStateException("Extent Dataset fixture did not enroll the actual replacement Worker");
+        }
+        return live.workerExecutionIdentity().toProto();
     }
 
     void enrollRealtimeEventWorkers() throws Exception {
@@ -3106,6 +3209,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                         """.formatted(JsonMapperFactory.shared().writeValueAsString(
                                 dataPageDirectory(id).toString())) : "")
                 + aiWorkerYaml() + stageStorageYaml(id)
+                + (blobExtentWorkerPorts.containsKey(id)
+                        ? "worker.copy.task-tls-port: " + blobExtentWorkerPorts.get(id) + "\n" : "")
                 + (compactionWorkers.containsKey(id) ? compactionWorkers.get(id).yaml() : "")
                 + (ordinaryReceiptPort == 0 ? "" : "worker.task.file-custody.coordinator-tls-port: "
                         + ordinaryReceiptPort + "\n")

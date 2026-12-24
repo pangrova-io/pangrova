@@ -9,6 +9,7 @@ import org.pangrova.protocol.catalog.NativeLanceBlobCodec;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.DatasetPlanPartitionReadRequest;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.LanceBlobExtentProofRequest;
 import org.pangrova.protocol.v2.LanceBlobPlanRequest;
 import org.pangrova.protocol.v2.LanceBlobReadRequest;
 import org.pangrova.protocol.v2.LanceOssBlobReadTarget;
@@ -46,6 +47,8 @@ public final class NativeOssBlobReadControl {
                     .unpack(org.pangrova.protocol.v2.DatasetScanPartitionsRequest.class).hasOriginalOssBlobOwner();
             case RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ -> command.getPayload()
                     .unpack(DatasetPlanPartitionReadRequest.class).hasOriginalOssBlobOwner();
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_EXTENT_PROOF -> command.getPayload()
+                    .unpack(LanceBlobExtentProofRequest.class).hasOriginalOssBlobTarget();
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> command.getPayload()
                     .unpack(LanceBlobPlanRequest.class).hasOriginalOssBlobTarget();
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> command.getPayload()
@@ -68,6 +71,8 @@ public final class NativeOssBlobReadControl {
                     catalogs, joined);
             case RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ -> manifest(
                     command.getPayload().unpack(DatasetPlanPartitionReadRequest.class), catalogs, joined);
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_EXTENT_PROOF -> proof(
+                    command.getPayload().unpack(LanceBlobExtentProofRequest.class), catalogs, joined);
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> plan(
                     command.getPayload().unpack(LanceBlobPlanRequest.class), catalogs, joined);
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> read(
@@ -102,9 +107,25 @@ public final class NativeOssBlobReadControl {
         return result;
     }
 
+    private byte[] proof(LanceBlobExtentProofRequest request, WorkerCatalogRuntime catalogs, JoinedExecution joined)
+            throws InvalidProtocolBufferException {
+        NativeLanceBlobCodec.requireExtentProofRequest(request, true);
+        requireCurrent(request.getOriginalOssBlobTarget(), request.getExecutionId(), request.getExecutionOwner(),
+                request.getControlEpoch(), request.getDeadlineEpochMs());
+        var result = execute(request, request.getCurrent().getSnapshot(), request.getSecurity(),
+                NativeLanceBlobCodec.MAX_METADATA_BYTES, request.getDeadlineEpochMs(), catalogs, joined);
+        requireCurrent(request.getOriginalOssBlobTarget(), request.getExecutionId(), request.getExecutionOwner(),
+                request.getControlEpoch(), request.getDeadlineEpochMs());
+        return result;
+    }
+
     private byte[] plan(LanceBlobPlanRequest request, WorkerCatalogRuntime catalogs, JoinedExecution joined)
             throws InvalidProtocolBufferException {
-        NativeLanceBlobCodec.requireQualifiedOssRequest(request);
+        if (request.getSelection().getClosureProfileValue() == 2) {
+            NativeLanceBlobCodec.requireExtentPlanRequest(request, true);
+        } else {
+            NativeLanceBlobCodec.requireQualifiedOssRequest(request);
+        }
         requireCurrent(request.getOriginalOssBlobTarget(), request.getExecutionId(), request.getExecutionOwner(),
                 request.getControlEpoch(), request.getDeadlineEpochMs());
         var selection = request.getSelection();
@@ -118,7 +139,11 @@ public final class NativeOssBlobReadControl {
 
     private byte[] read(LanceBlobReadRequest request, WorkerCatalogRuntime catalogs, JoinedExecution joined)
             throws InvalidProtocolBufferException {
-        NativeLanceBlobCodec.requireQualifiedOssRequest(request);
+        if (request.getSelection().getClosureProfileValue() == 2) {
+            NativeLanceBlobCodec.requireExtentReadRequest(request, true);
+        } else {
+            NativeLanceBlobCodec.requireQualifiedOssRequest(request);
+        }
         requireCurrent(request.getOriginalOssBlobTarget(), request.getExecutionId(), request.getExecutionOwner(),
                 request.getControlEpoch(), request.getDeadlineEpochMs());
         var selection = request.getSelection();

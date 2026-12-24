@@ -478,6 +478,12 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     @Override public Optional<OriginalRetainedMediaSelection> originalRetainedBlobReadSelection(
             ConnectorSession session, ConnectorTableHandle handle, long version) {
         var table = requireTable(session, handle);
+        var extent = snapshots.originalTypedBlobReadSelection(session, table, version);
+        if (extent.isPresent()) {
+            var original = extent.orElseThrow();
+            return Optional.of(new OriginalRetainedMediaSelection(
+                    LanceReadSelection.capture(original), original.publication().orElseThrow()));
+        }
         if (!table.datasetUri().startsWith("oss://")) return Optional.empty();
         var scope = LanceOriginalInputDefinitions.require(session, table.catalog(), table.tenantId(), table.table());
         var original = store.get().originalOssBlobReadDefinition(scope, table, version);

@@ -166,6 +166,27 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
         throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
     }
 
+    /** Private typed parent witness under the existing PREPARING write reservation, not a Query read pin. */
+    default SourceExactClosureAuthority.ExtentReadSnapshot originalExtentAppendParent(
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant) {
+        throw new UnsupportedOperationException("Original extent append parent witness is unavailable");
+    }
+
+    /** Resolve bounded exact selected tail receipts only through their original accepted member owner. */
+    default SourceExactClosureAuthority.ExtentSelectedMembers selectOriginalExtentAppendMembers(
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant,
+            List<org.pangrova.protocol.v2.LanceBlobMemberProof> proofs) {
+        throw new UnsupportedOperationException("Original extent append member witness is unavailable");
+    }
+
+    /** Resolve an authenticated prior pack link within the same original write owner. */
+    default org.pangrova.protocol.v2.LanceBlobExtentPackReference resolveOriginalExtentAppendAncestor(
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant,
+            org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
+            org.pangrova.protocol.v2.LanceBlobExtentPriorNeed need) {
+        throw new UnsupportedOperationException("Original extent append ancestor witness is unavailable");
+    }
+
     default StageGrant issueExtentBlobStage(SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected expected, String workerEndpoint, byte[] requestSha256) {
         throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
