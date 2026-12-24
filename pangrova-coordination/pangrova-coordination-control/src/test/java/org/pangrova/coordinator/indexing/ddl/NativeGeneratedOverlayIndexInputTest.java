@@ -37,6 +37,60 @@ class NativeGeneratedOverlayIndexInputTest {
     }
 
     @Test
+    void generatedAnnRecoveryAndQueryRetainTheOriginalSeparateReaderScope() {
+        String source = "catalog.schema.table";
+        String snapshot = "41";
+        String generation = "1".repeat(64);
+        String manifest = "2".repeat(64);
+        var expected = new org.pangrova.generation.api.dependency.GenerationDependencySet.GeneratedVectorPublication(
+                "generated", generation, manifest, "embedding", "3".repeat(64), "4".repeat(64),
+                "5".repeat(64), "6".repeat(64));
+        var authority = org.pangrova.protocol.v2.ArtifactStorageAuthority.newBuilder().setRequireS3Version(true)
+                .setRootUri("s3://bucket/original").build();
+        var writer = org.pangrova.protocol.v2.ArtifactWriteBinding.newBuilder().setArtifactId(expected.artifactId())
+                .setArtifactType("GENERATED_COLUMN_VALUES").setGeneration(generation).setSourceId(source)
+                .setSourceSnapshot(snapshot).setStorageAuthority(authority)
+                .setFormat(BuiltInCapabilityCatalog.generatedValuesArtifactFormat())
+                .setRowLocator(BuiltInCapabilityCatalog.physicalRowLocatorContract()).build();
+        var sink = org.pangrova.protocol.v2.OperatorBinding.newBuilder().setOutputArtifact(writer).build();
+        var template = org.pangrova.protocol.v2.ArtifactBinding.newBuilder().setArtifactId(expected.artifactId())
+                .setArtifactType(writer.getArtifactType()).setGeneration(generation).setSourceId(source)
+                .setSourceSnapshot(snapshot).setReadEpoch(manifest).setFormat(writer.getFormat()).setRowLocator(writer.getRowLocator())
+                .setOriginalGeneratedValuesStorage(authority).build();
+        var overlay = org.pangrova.protocol.v2.OperatorBinding.newBuilder().addArtifacts(template)
+                .setCapability(BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef()).build();
+        assertThat(GeneratedAnnIndexInputResolver.requireOriginalRemoteInput(List.of(sink), List.of(overlay),
+                source, snapshot, expected)).contains(template);
+        var stripped = overlay.toBuilder().setArtifacts(0, template.toBuilder().clearOriginalGeneratedValuesStorage()).build();
+        assertThatThrownBy(() -> GeneratedAnnIndexInputResolver.requireOriginalRemoteInput(List.of(sink), List.of(stripped),
+                source, snapshot, expected)).hasMessageContaining("original published generated owner");
+        var local = sink.toBuilder().setOutputArtifact(writer.toBuilder().clearStorageAuthority()).build();
+        assertThat(GeneratedAnnIndexInputResolver.requireOriginalRemoteInput(List.of(local), List.of(stripped),
+                source, snapshot, expected)).isEmpty();
+        assertThatThrownBy(() -> GeneratedAnnIndexInputResolver.requireOriginalRemoteInput(List.of(local), List.of(overlay),
+                source, snapshot, expected)).hasMessageContaining("original published generated owner");
+        var moved = overlay.toBuilder().setArtifacts(0, template.toBuilder().setOriginalGeneratedValuesStorage(
+                authority.toBuilder().setRootUri("s3://bucket/other"))).build();
+        assertThatThrownBy(() -> GeneratedAnnIndexInputResolver.requireOriginalRemoteInput(List.of(sink), List.of(moved),
+                source, snapshot, expected)).hasMessageContaining("original published generated owner");
+        var stale = overlay.toBuilder().setArtifacts(0, template.toBuilder().setReadEpoch("7".repeat(64))).build();
+        assertThatThrownBy(() -> GeneratedAnnIndexInputResolver.requireOriginalRemoteInput(List.of(sink), List.of(stale),
+                source, snapshot, expected)).hasMessageContaining("original published generated owner");
+        assertThatThrownBy(() -> GeneratedAnnIndexInputResolver.requireOriginalRemoteInput(List.of(sink),
+                List.of(overlay.toBuilder().setCapability(BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef()).build()),
+                source, snapshot, expected)).hasMessageContaining("background overlay");
+        var model = new org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot(
+                "model", "original", 3, "sha256:" + expected.modelArtifactSha256(), expected.modelSignatureSha256());
+        var measurement = new GeneratedAnnIndexInputResolver.Measurement("tenant", "catalog", "8".repeat(64), source,
+                snapshot, expected.targetColumn(), expected.artifactId(), generation, manifest, model,
+                java.util.Optional.of(template));
+        assertThat(measurement.remoteInput()).contains(template);
+        assertThatThrownBy(() -> new GeneratedAnnIndexInputResolver.Measurement("tenant", "catalog", "8".repeat(64),
+                source, snapshot, expected.targetColumn(), expected.artifactId(), generation, manifest, model,
+                java.util.Optional.of(stale.getArtifacts(0)))).hasMessageContaining("original remote input");
+    }
+
+    @Test
     void selectedConnectorPhysicalBuildRejectsAsyncOverlayButAcceptsStoredSyncColumn() {
         for (var mode : List.of(ExecutionMode.EXECUTION_MODE_ASYNC, ExecutionMode.EXECUTION_MODE_SYNC)) {
             var definition = GeneratedColumnDefinition.newBuilder().setTargetColumn("embedding")

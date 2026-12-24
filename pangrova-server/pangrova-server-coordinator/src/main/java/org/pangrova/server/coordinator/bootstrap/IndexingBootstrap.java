@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment;
 import org.pangrova.persistence.generation.api.publication.GenerationPublicationStore;
 
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
@@ -105,12 +106,13 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
 
     synchronized void installGeneratedAnnInput(
             org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildMetadataStore publications,
-            org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver.MeasurementAuthority measurement) {
+            org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver.MeasurementAuthority measurement,
+            java.util.Optional<Enrollment> reader) {
         if (nativeIndexBuildService == null || artifactBuildStore == null) {
             throw new IllegalStateException("Generated ANN needs the original durable indexing service");
         }
         var resolver = new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
-                publications, artifactBuildStore, nativeIndexBuildService::validateSnapshotPin);
+                publications, artifactBuildStore, nativeIndexBuildService::validateSnapshotPin, reader);
         nativeIndexBuildService.installGeneratedAnnInput(
                 new org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver(
                         resolver, artifactBuildStore, measurement));

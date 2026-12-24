@@ -15,6 +15,10 @@ import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.protocol.capability.CapabilityIdentities;
 import org.pangrova.protocol.v2.CapabilityRef;
+import org.pangrova.protocol.v2.ArtifactBinding;
+import org.pangrova.protocol.v2.OperatorBinding;
+import org.pangrova.generation.api.job.GenerationDispatchSpec;
+import java.util.Optional;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.ExecutionMode;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
@@ -37,7 +41,20 @@ public final class GeneratedAnnIndexInputResolver {
     /** Fully resolved source and producer coordinates; none are caller-supplied DDL options. */
     public record Measurement(String tenant, String catalog, String catalogDeploymentSha256, String source,
             String snapshot, String target, String artifact, String generation, String manifestSha256,
-            ModelSnapshot model) {}
+            ModelSnapshot model, Optional<ArtifactBinding> remoteInput) {
+        public Measurement {
+            Objects.requireNonNull(remoteInput);
+            remoteInput.ifPresent(binding -> {
+                if (!binding.hasOriginalGeneratedValuesStorage() || !artifact.equals(binding.getArtifactId())
+                        || !generation.equals(binding.getGeneration()) || !source.equals(binding.getSourceId())
+                        || !snapshot.equals(binding.getSourceSnapshot())
+                        || !manifestSha256.equals(binding.getReadEpoch())) {
+                    throw new IllegalArgumentException(
+                            "Generated ANN measurement differs from its original remote input");
+                }
+            });
+        }
+    }
 
     public GeneratedAnnIndexInputResolver(GeneratedValueGenerationBindingResolver publications,
             GenerationJobStore jobs, MeasurementAuthority measurements) {
@@ -86,7 +103,8 @@ public final class GeneratedAnnIndexInputResolver {
         }
         var model = models.get(0);
         var identity = new Measurement(tenant, table.catalog(), catalogDeployment, source, snapshot, target,
-                manifest.artifactId(), manifest.generation(), manifest.manifestSha256(), model);
+                manifest.artifactId(), manifest.generation(), manifest.manifestSha256(), model,
+                Optional.of(template).filter(ArtifactBinding::hasOriginalGeneratedValuesStorage));
         var measured = measurements.require(identity, annBuild);
         var declaration = publication.definitionSnapshot().orElseThrow().declaration();
         var input = new GeneratedVectorPublication(manifest.artifactId(), manifest.generation(),
@@ -121,10 +139,55 @@ public final class GeneratedAnnIndexInputResolver {
         var measured = measurements.require(new Measurement(job.tenantId(), catalog,
                 pin.reservation().source().catalogDeploymentSha256(), job.sourceId(), job.sourceSnapshot(),
                 expected.targetColumn(), expected.artifactId(), expected.generation(), expected.manifestSha256(),
-                models.get(0)), bindings.get(0).getCapability());
+                models.get(0), requireOriginalRemoteInput(original, consumer, job.sourceId(), job.sourceSnapshot(),
+                        expected)), bindings.get(0).getCapability());
         if (!Sha256Digests.equalSha256(expected.modelArtifactSha256(), measured)) {
             throw new IllegalStateException("Generated ANN loaded model measurement changed");
         }
+    }
+
+    /** Same original generated writer/overlay pointer on build recovery and already-published query admission. */
+    public static Optional<ArtifactBinding> requireOriginalRemoteInput(GenerationDispatchSpec original,
+            GenerationDispatchSpec consumer, String source, String snapshot, GeneratedVectorPublication expected) {
+        var producer = original.stageGraph();
+        var build = consumer.stageGraph();
+        return requireOriginalRemoteInput(GenerationStageTemplateCodec.read(producer.requireStage(0),
+                producer.modelSnapshots()).operatorBindings(), GenerationStageTemplateCodec.read(build.requireStage(0),
+                        build.modelSnapshots()).operatorBindings(), source, snapshot, expected);
+    }
+
+    static Optional<ArtifactBinding> requireOriginalRemoteInput(List<OperatorBinding> producer,
+            List<OperatorBinding> consumer, String source, String snapshot, GeneratedVectorPublication expected) {
+        var writers = producer.stream().filter(OperatorBinding::hasOutputArtifact)
+                .map(OperatorBinding::getOutputArtifact).toList();
+        var reads = consumer.stream().filter(binding -> binding.getArtifactsList().stream().anyMatch(artifact ->
+                "GENERATED_COLUMN_VALUES".equals(artifact.getArtifactType()))).toList();
+        if (writers.size() != 1 || reads.size() != 1 || reads.get(0).getArtifactsCount() != 1
+                || !reads.get(0).getCapability().equals(
+                        BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef())) {
+            throw new IllegalStateException("Generated ANN lost its exact original writer and background overlay");
+        }
+        var writer = writers.get(0);
+        var input = reads.get(0).getArtifacts(0);
+        if (!"GENERATED_COLUMN_VALUES".equals(writer.getArtifactType())
+                || !expected.artifactId().equals(writer.getArtifactId())
+                || !writer.getFormat().equals(BuiltInCapabilityCatalog.generatedValuesArtifactFormat())
+                || !writer.getRowLocator().equals(BuiltInCapabilityCatalog.physicalRowLocatorContract())
+                || !writer.getFormat().equals(input.getFormat())
+                || !writer.getRowLocator().equals(input.getRowLocator())
+                || !expected.generation().equals(writer.getGeneration()) || !source.equals(writer.getSourceId())
+                || !snapshot.equals(writer.getSourceSnapshot()) || !expected.artifactId().equals(input.getArtifactId())
+                || !expected.generation().equals(input.getGeneration()) || !source.equals(input.getSourceId())
+                || !snapshot.equals(input.getSourceSnapshot())
+                || !expected.manifestSha256().equals(input.getReadEpoch())
+                || writer.hasStorageAuthority() != input.hasOriginalGeneratedValuesStorage()
+                || !writer.getStorageAuthority().equals(input.getOriginalGeneratedValuesStorage())
+                || input.hasOriginalIndexStorage() || input.getSplitObjectsCount() != 0 || input.hasBindingChecksum()) {
+            throw new IllegalStateException(
+                    "Generated ANN overlay differs from its original published generated owner");
+        }
+        // The original materializer independently verifies this immutable writer graph and every versioned pair.
+        return input.hasOriginalGeneratedValuesStorage() ? Optional.of(input) : Optional.empty();
     }
 
     static List<GenerationSplit> bindCatalog(List<GenerationSplit> splits,

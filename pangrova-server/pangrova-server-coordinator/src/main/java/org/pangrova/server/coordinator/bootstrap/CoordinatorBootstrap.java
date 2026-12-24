@@ -876,7 +876,8 @@ public final class CoordinatorBootstrap {
                         "Generated ANN requires a combined Coordinator and signed Native writer");
             }
             indexing.installGeneratedAnnInput(artifactStores.generatedPublications(metadataDataSource),
-                    this::measureGeneratedAnnModel);
+                    this::measureGeneratedAnnModel, java.util.Optional.ofNullable(snapshotGeneratedValuesRead())
+                            .map(CoordinatorGeneratedValuesReadDeployment::enrollment));
         }
         if (nativeIndexRetirement != null) {
             indexing.installNativeIndexRetirement(nativeIndexRetirement.proof(), nativeIndexRetirement.geometry(),
@@ -1445,7 +1446,9 @@ public final class CoordinatorBootstrap {
                 new org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver.Measurement(
                         index.tenantId(), table.catalog(), deployment, index.sourceId(), index.sourceSnapshot(),
                         input.targetColumn(), input.artifactId(), input.generation(), input.manifestSha256(),
-                        models.get(0)), outputs.get(0).getCapability());
+                        models.get(0), org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver
+                                .requireOriginalRemoteInput(inputDispatch, indexDispatch, index.sourceId(),
+                                        index.sourceSnapshot(), input)), outputs.get(0).getCapability());
         if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(input.modelArtifactSha256(), measured)) {
             throw new IllegalStateException("Generated ANN query model changed after original publication");
         }
@@ -1466,9 +1469,14 @@ public final class CoordinatorBootstrap {
         if (writer == null || workerManager == null || !writer.geometry().tenant().equals(request.tenant())) {
             throw new IllegalStateException("Generated ANN requires the original signed registered Native writer");
         }
+        var remoteDeployment = request.remoteInput().isPresent() ? snapshotGeneratedValuesRead() : null;
+        var remoteReader = remoteDeployment == null ? null : remoteDeployment.enrollment();
         var writers = workerManager.getActiveWorkers().stream().filter(worker -> writer.enrolledWriters().stream()
                 .anyMatch(entry -> entry.workerId().equals(worker.workerId())
-                        && entry.executionIdentity().equals(worker.workerExecutionIdentity()))).toList();
+                        && entry.executionIdentity().equals(worker.workerExecutionIdentity())))
+                .filter(worker -> request.remoteInput().map(input -> remoteReader != null
+                        && remoteReader.supportsDurableTemplate(request.tenant(), input, worker))
+                        .orElse(true)).toList();
         var model = request.model();
         var scope = new org.pangrova.server.bootstrap.GeneratedAnnModelMeasurement.Scope(request.tenant(),
                 request.catalog(), request.catalogDeploymentSha256(), request.source(), request.snapshot(),
