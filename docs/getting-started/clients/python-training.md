@@ -1099,50 +1099,60 @@ use the existing retained Dataset Blob path when historical media is required.
 
 ## Ray Data from an ordered materialized range
 
-The external example `examples/python/ray_dataset.py` builds a Ray Data
-`Datasource` over an existing `DatasetRangeRequest`. Install the same SDK
-wheel with Arrow support and make the example module importable on each
-Ray worker. The application provides Ray Data. The SDK has no Ray runtime
-dependency.
+The independent optional `pangrova-ray` package builds a Ray Data
+`Datasource` over the original immutable Dataset selection. Install its
+wheel (Ray Data 2.60.1) and the matching Pangrova SDK on each worker.
+The base SDK does not import or depend on Ray. For the separately configured
+live RGB-D fixture, install the adapter wheel and Ray Data 2.60.1 in the
+interpreter supplied as `pangrova.e2e.ray.python`; the test rejects a missing
+or mismatched package. This adapter's full
+framework and multi-node qualification remains a separate release gate.
 
-Use a top-level factory that obtains authentication and transport settings
-inside the worker. Keep credentials and live clients out of serialized tasks.
-In this example each worker has its own configured environment. Run the driver
-with a frozen `manifest` obtained as shown under
-[ordered materialized range](#ordered-materialized-range).
+Install a trusted worker-local module (for example `my_worker.py`) on each
+worker, with a no-argument `connect()` that constructs an authorized Pangrova
+Client from that worker's local workload identity and transport settings.
+Only its module/function name is serialized; never serialize credentials,
+a Client, a grant or live Flight reader. Use the published manifest and
+the exact projected Arrow schema of your source.
 
 ```python
-import os
-import ray.data
-from pangrova import Client
-from pangrova.dataset import DatasetRangeRequest
-from ray_dataset import datasource, ORDINAL
+import pyarrow as pa
+from pangrova.integrations._input import InputSelection, ReadBudget, WorkerClientFactory
+from pangrova_ray import RayReadPlan, read_dataset, ORDINAL
 
-def connect():
-    return Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"],
-                  max_batch_bytes=8 * 1024 * 1024)
-
-request = DatasetRangeRequest(manifest, 0, manifest.row_count, ("id", "label"))
-source = datasource(connect, request, timeout=120, max_block_bytes=16 * 1024 * 1024)
-dataset = ray.data.read_datasource(source, override_num_blocks=8, concurrency=2)
+# Example projection contract: verify types, nullability and metadata
+# against the actual immutable published source schema.
+expected_schema = pa.schema([("id", pa.int64()), ("label", pa.string())])
+selection = InputSelection(manifest, "MATERIALIZED", ("id", "label"),
+                           ReadBudget(100_000, 64 * 1024 * 1024, 16, 2, 120),
+                           0, manifest.row_count)
+plan = RayReadPlan(selection, WorkerClientFactory("my_worker", "connect"),
+                   expected_schema, logical_shards=8, max_block_bytes=16 * 1024 * 1024)
+dataset = read_dataset(plan, concurrency=2)
 for block in dataset.iter_batches(batch_format="pyarrow", batch_size=256, prefetch_batches=0):
     print(block.column(ORDINAL), block.column("id"))
 ```
 
-Choose a nonempty interval and 1 to 4,096 tasks. The SDK partitions that
-interval into disjoint ranges. Each task opens its own Flight reads with a
-single observation timeout and emits typed Arrow tables with a signed 64-bit
-`__pangrova_ordinal` column. Reserve that name outside the input projection.
+Choose a fixed logical roster of 1 to 4,096 shards, independent of Ray's
+runtime parallelism. Each ordered task opens its own bounded Flight
+reads and emits a signed 64-bit global `__pangrova_ordinal`; reserve
+that name outside the projection. Logical SNAPSHOT reads are unordered
+and use one task, without invented offsets. Qualified physical reads
+discover one original bounded member page at a time using
+`discover_ray_physical_plans`; metadata continuation is not a consumption
+checkpoint. Physical output and snapshots do not manufacture stable ordinals.
+
 A block whose retained Arrow buffers plus ordinals exceed the configured
-limit fails before delivery. Ray's object store, task scheduling, transformed
-data and application memory have separate budgets.
+limit fails before delivery. Configure Ray's object store, task scheduling,
+transformed data and application memory separately.
 
 Ray can reorder or re-execute tasks. Keep transformations free of writes.
-Commit outputs and progress together using the immutable version, manifest,
-projection and ordinal. A retry can return the same ordinal again. The
-`ray_rgbd.py` acceptance driver uses two local CPUs, checks a bounded set of
-12 positions and frame IDs, then writes features from the driver and queries
-Lance. Its in-process duplicate check is scoped to this single execution.
+Only the consuming application may atomically commit durable outputs and
+progress. A retry can return the same ordinal; arrival or read completion
+is not application consumption. The existing `ray_rgbd.py` acceptance driver
+checks a bounded set of 12 positions and frame IDs, then uses its fixture's
+ordinary SQL output and retrieval path after tasks finish. This one
+in-process duplicate check is not a distributed sink or exactly-once claim.
 
 ## External typed Parquet interchange
 

@@ -127,7 +127,7 @@ public final class StageImportJobService implements AutoCloseable {
 
     /** Public response does not expose object paths, FILE grants or internal execution authority. */
     public record Status(UUID importId, String state, int requestedSources, int discoveredSources,
-                         String manifestSha256, String failureCode) {}
+                         String manifestSha256, String failureCode, String requestSha256) {}
 
     /** Bounded, live source observations from a single metadata snapshot, never a FILE read grant. */
     public record SourcePage(Status status, int offset, Integer nextOffset,
@@ -623,7 +623,11 @@ public final class StageImportJobService implements AutoCloseable {
             state = "FAILED";
             if (failure == null) failure = "STAGE_CHILD_WRITE_FAILED";
         }
-        return new Status(job.submission().importId(), state, job.submission().relativePaths().size(),
-                job.discovered().size(), job.manifest().map(StageImportManifest::sha256).orElse(null), failure);
+        var submission = job.submission();
+        var request = new StageImportRequest(submission.importId(), submission.stageId(),
+                UUID.fromString(submission.destination().tableId()), submission.selection());
+        return new Status(submission.importId(), state, submission.relativePaths().size(),
+                job.discovered().size(), job.manifest().map(StageImportManifest::sha256).orElse(null), failure,
+                request.requestSha256());
     }
 }

@@ -100,6 +100,41 @@ class StageImportClientTest {
     }
 
     @Test
+    void lostSubmitResponseCanOnlyRecoverMatchingOriginalRequestByGet() throws Exception {
+        var request = new StageImportRequest(IMPORT, STAGE, TABLE,
+                StageSourceSelection.expectedExact(List.of(new StageSourceSelection.Source("a.jpg", "v7", 9L))));
+        var calls = new CopyOnWriteArrayList<String>();
+        var receivedIntent = new java.util.concurrent.atomic.AtomicReference<StageImportRequest>();
+        var replyDigest = new java.util.concurrent.atomic.AtomicReference<>(request.requestSha256());
+        var server = server(exchange -> {
+            var received = capture(exchange);
+            calls.add(received.method());
+            if ("POST".equals(received.method())) {
+                receivedIntent.set(JsonMapperFactory.create().readValue(received.body(), StageImportRequest.class));
+                exchange.close(); // Actual lost transport acknowledgement.
+                return;
+            }
+            var response = wire(IMPORT, "DISCOVERING", 1, 0, null, null);
+            response.put("requestSha256", replyDigest.get());
+            send(exchange, 200, response);
+        });
+        try (var client = client(server, Duration.ofSeconds(2))) {
+            var stage = client.stageImports();
+            assertThatThrownBy(() -> stage.submitImport(request)).isInstanceOf(PangrovaConnectionException.class);
+            assertThat(receivedIntent.get()).isEqualTo(request);
+            assertThat(stage.statusFor(request).requestSha256()).isEqualTo(request.requestSha256());
+            replyDigest.set("b".repeat(64));
+            assertThatThrownBy(() -> stage.statusFor(request)).isInstanceOf(PangrovaProtocolException.class);
+            replyDigest.set(null);
+            assertThatThrownBy(() -> stage.statusFor(request)).isInstanceOf(PangrovaProtocolException.class);
+            assertThat(stage.status(IMPORT).requestSha256()).isNull();
+            assertThat(calls).containsExactly("POST", "GET", "GET", "GET", "GET");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void exactSelectionSendsOneCanonicalIntentWithoutFallback() throws Exception {
         var requests = new CopyOnWriteArrayList<Request>();
         var server = server(exchange -> {

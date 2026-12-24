@@ -11,9 +11,11 @@ ROBOT_CASE = ("test_multimodal_training_cases.MultimodalTrainingCaseTest."
               "test_lerobot_v3_actual_reader_reopens_two_cameras_across_episode_boundary")
 CORE_SUITES = frozenset({
     "test_client.py", "test_flight.py", "test_sql.py",
-    "test_dataset_client.py", "test_files.py", "test_stage.py",
+    "test_dataset_client.py", "test_files.py", "test_stage.py", "test_dataset_locator.py",
+    "test_integration_contract.py", "test_integration_checkpoint.py", "test_integration_output.py", "test_stage_receipt_roster.py", "test_torch_integration.py",
+    "test_storage_acceleration_authority.py", "test_storage_acceleration_mount_preflight.py",
     "test_external_training_framework_examples.py", TRAINING_CASES_SUITE,
-    "test_multimodal_temporal_live.py",
+    "test_multimodal_temporal_live.py", "test_multimodal_derivation_plan.py",
     "test_multimodal_typed_snapshot.py",
     "test_multimodal_file_campaign.py", "test_multimodal_file_campaign_faults.py",
     "test_multimodal_ros2_range.py",

@@ -321,6 +321,14 @@ class FileRangeCheckpoint:
             raise ValueError("Malformed FILE checkpoint") from exc
 
 
+def _validate_immutable_version(provider_version, immutable_version):
+    """The original FILE metadata contract treats immutable identity as optional, never contradictory."""
+    if immutable_version is not None and (
+            type(immutable_version) is not str or not immutable_version.strip()
+            or immutable_version == "null" or immutable_version != provider_version):
+        raise ProtocolError("Immutable FILE version differs from provider metadata")
+
+
 @dataclass(frozen=True, slots=True)
 class FileEntry:
     """Observed metadata; a provider version may be absent from listings."""
@@ -347,9 +355,7 @@ class FileEntry:
             if any(value is not None and not bounded_identity_text(value) for value in values):
                 raise ProtocolError("Invalid FILE metadata field")
             immutable = body.get("immutableVersionId")
-            if immutable is not None and (type(immutable) is not str or not immutable.strip()
-                                          or immutable == "null" or immutable != values[2]):
-                raise ProtocolError("Immutable FILE version differs from provider metadata")
+            _validate_immutable_version(values[2], immutable)
             return cls(location, size, text(body.get("lastModified"), "FILE modification time"), *values,
                        head_observed, immutable)
         except ValueError as exc:
@@ -1142,9 +1148,11 @@ class SeekableFileReader(io.RawIOBase):
 def _version_from_stat(location: FileLocation, body: dict) -> FileVersion:
     if body.get("path") != location.path:
         raise ProtocolError("FILE metadata path differs from authorized path")
+    provider_version = text(body.get("providerVersion"), "FILE provider version")
+    _validate_immutable_version(provider_version, body.get("immutableVersionId"))
     try:
-        return FileVersion(location, text(body.get("providerVersion"), "FILE provider version"),
-                           integer(body.get("size"), "FILE size"), body.get("etag"), body.get("contentType"))
+        return FileVersion(location, provider_version, integer(body.get("size"), "FILE size"),
+                           body.get("etag"), body.get("contentType"))
     except ValueError as exc:
         raise ProtocolError("FILE backend did not prove a current conditional version") from exc
 

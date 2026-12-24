@@ -99,7 +99,78 @@ def _batch(positions):
                             pa.array([f"row-{p}" for p in positions])], schema=WIRE)
 
 
+_integration_locator_rest = None
+
+
+def integration_locator_factory():
+    return _integration_locator_rest.client()
+
+
 class LocatorPageTest(unittest.TestCase):
+    def test_integration_qualified_physical_page_is_uncommitted_actual_flight(self):
+        from pangrova.integrations._input import InputSelection, ReadBudget, WorkerClientFactory
+        from pangrova.integrations._reader import (discover_physical_shards, open_physical_shard_pages,
+                                                    open_complete_physical_shard_batches)
+        global _integration_locator_rest
+        server = _Flight([_batch([7])], WIRE)
+        thread = Thread(target=server.serve)
+        thread.start()
+        rest = FixtureRest(server)
+        _integration_locator_rest = rest
+        try:
+            manifest = SnapshotDatasetManifest("lake", "training", "samples", 7, "a" * 64,
+                                               "c" * 64, ("body",), rest.retention,
+                                               (DatasetSourceVersion("lake.raw.samples", "ICEBERG", "1"),),
+                                               DatasetPhysicalRead("source-occurrence-locator-v1", INITIAL.plan_sha256, 2))
+            rest.manifest.update(readStrategy="SNAPSHOT", readCapability="SNAPSHOT_SQL",
+                                 manifestSha256=manifest.manifest_sha256, schemaSha256=manifest.schema_sha256,
+                                 columns=list(manifest.columns), retentionUntilEpochMs=manifest.retention_until_epoch_ms,
+                                 sourceVersions=[{"sourceId": "lake.raw.samples", "format": "ICEBERG", "snapshot": "1"}],
+                                 physicalRead={"contractVersion": manifest.physical_read.contract_version,
+                                               "planSha256": INITIAL.plan_sha256, "maxPageRows": 2})
+            rest.manifest.pop("splitRowCounts", None)
+            rest.manifest.pop("orderVersion", None)
+            rest.manifest.update(epoch=None, generation=None, jobId=None)
+            selected = InputSelection(manifest, "PHYSICAL", manifest.columns, ReadBudget(2, 4096, 1, 1, 5))
+            factory = WorkerClientFactory(__name__, "integration_locator_factory")
+            rest.physical_member_pages = [
+                {"manifestSha256": manifest.manifest_sha256, "planSha256": INITIAL.plan_sha256,
+                 "checkpointTokens": [INITIAL.to_token()], "nextMemberId": None}]
+            [(cursor, (shard,))] = list(discover_physical_shards(factory, selected))
+            self.assertIsNone(cursor)
+            self.assertEqual(shard.start, INITIAL)
+            endpoint = {"host": "127.0.0.1", "port": server.port, "ticket": "admitted", "protocol": "grpc"}
+            rest.range_endpoints["fixture-read-1"] = endpoint
+            rest.physical_pages = [{"read": {
+                "manifestSha256": manifest.manifest_sha256, "readId": "fixture-read-1",
+                "admissionDeadlineEpochMs": rest.read_expiry, "resultEndpoint": endpoint},
+                "scope": {"catalog": manifest.catalog, "schema": manifest.schema, "name": manifest.name,
+                          "version": manifest.version, "schemaSha256": manifest.schema_sha256,
+                          "columns": list(manifest.columns), "checkpointToken": INITIAL.to_token(), "maxRows": 2}}]
+            import copy
+            replay = copy.deepcopy(rest.physical_pages[0])
+            replay["read"]["readId"] = "fixture-read-2"
+            with open_physical_shard_pages(factory, shard, INITIAL, SCHEMA) as pages:
+                before, batches, candidate = next(pages)
+                self.assertEqual(before, INITIAL)
+                self.assertEqual([row for batch in batches for row in batch.column(0).to_pylist()], ["row-7"])
+                self.assertEqual(candidate.confirmed_position, 7)
+                self.assertIn(("fixture-read-1", "FINISHED"), rest.range_observations)
+                self.assertEqual(rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
+                self.assertEqual(shard.start.confirmed_position, -1)
+                self.assertEqual(list(pages), [])
+            rest.physical_pages = [replay]
+            with open_complete_physical_shard_batches(factory, shard, SCHEMA) as batches:
+                observed = [(start, stop, batch.column(0).to_pylist()) for start, stop, batch in batches]
+            self.assertEqual(observed, [(None, None, ["row-7"])])
+            self.assertEqual(shard.start, INITIAL)
+            self.assertEqual(rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-2"))
+        finally:
+            _integration_locator_rest = None
+            rest.close()
+            server.shutdown()
+            thread.join()
+
     def _read(self, batches, checkpoint=INITIAL, rows=3, size=4096, terminal="FINISHED", wire=WIRE):
         server = _Flight(batches, wire)
         thread = Thread(target=server.serve, daemon=True)

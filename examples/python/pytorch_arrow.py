@@ -1,13 +1,23 @@
-"""Optional application-side PyTorch consumption; not part of Pangrova SDK.
+"""Optional application-side PyTorch consumption using the SDK adapter.
 
 Install PyTorch separately in the application's environment. Each loader
 worker owns its own Client and one caller-assigned query or Dataset range.
+
+A Flight frame is not an optimizer-step boundary. Equal logical shard row
+counts can produce different numbers of frames per rank. For synchronous DDP,
+the application must explicitly group bounded training steps, reconcile
+sample identities and tails, and separately qualify its collective policy.
+Do not drop, duplicate or pad input merely to match the frame count. For an
+uneven-input workload, PyTorch DDP.join is an application choice; additional
+non-DDP collectives require its fail-on-early-termination policy. The torchrun
+launcher alone does not establish equal optimizer steps or a durable commit.
+See https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html
+and https://docs.pytorch.org/docs/stable/distributed/elastic/run.html.
 """
 
 import argparse
 import json
 import os
-import sys
 from pathlib import Path
 
 import torch
@@ -15,8 +25,8 @@ from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 from pangrova import Client
 from pangrova.dataset import DatasetRangeRequest
-from pangrova.dataset_client import get_materialized_dataset_manifest, iter_dataset_range
-from arrow_numeric import dense_column
+from pangrova.dataset_client import get_materialized_dataset_manifest
+from pangrova.integrations.torch import iter_numeric_materialized_batches, local_loader_slot, numeric_tensors
 from trainer_rank import RankAssignment, RankCursors, RankLayout
 
 
@@ -32,22 +42,6 @@ def _connect(max_batch_rows=8192, max_batch_bytes=16 * 1024 * 1024):
                   max_batch_rows=max_batch_rows, max_batch_bytes=max_batch_bytes)
 
 
-def _worker_index(layout):
-    worker = get_worker_info()
-    if worker is not None and sys.platform == "darwin":
-        # Spawn passes the rank's tracker pipe to this worker. The native
-        # torch_shm_manager executable must not keep it alive after rank exit.
-        from multiprocessing import resource_tracker
-        os.set_inheritable(resource_tracker.getfd(), False)
-    return layout.global_slot(0, 1) if worker is None else layout.global_slot(worker.id, worker.num_workers)
-
-
-def _numeric_tensors(batch, columns):
-    # The Arrow view is read-only. Give PyTorch owned, writable tensors,
-    # preserving feature precision and large integral identifiers as supplied.
-    return tuple(torch.tensor(dense_column(batch, column)) for column in columns)
-
-
 class NumericArrowBatches(IterableDataset):
     def __init__(self, queries, columns):
         self.queries = tuple(queries)
@@ -55,14 +49,14 @@ class NumericArrowBatches(IterableDataset):
         self.columns = tuple(columns)
 
     def __iter__(self):
-        index = _worker_index(self.layout)
+        index = local_loader_slot(self.layout.slots, self.layout.rank)
         # Do not serialize a Client or Flight reader into another process.
         with _connect() as client:
             # A managed Query requests logical cancellation if a graceful
             # consumer shutdown abandons this generator before terminal EOF.
             with client.submit(self.queries[index]) as query, query.batches() as batches:
                 for batch in batches:
-                    yield _numeric_tensors(batch, self.columns)
+                    yield numeric_tensors(batch, self.columns)
                 if batches.terminal_status.state != "FINISHED":
                     raise RuntimeError("Query did not finish successfully")
 
@@ -84,16 +78,16 @@ class DatasetOrdinalBatches(IterableDataset):
         self.max_batch_bytes = max_batch_bytes
 
     def __iter__(self):
-        slot = _worker_index(self.layout) - self.layout.rank * self.layout.slots
+        slot = local_loader_slot(self.layout.slots, self.layout.rank) - self.layout.rank * self.layout.slots
         checkpoint = self.progress.cursors[slot]
         request = None if checkpoint is None else checkpoint.remaining_request()
         if request is None:
             return
         # Every immutable page reauthorizes through a new process-local Client.
         # The external application, not this iterator, owns durable progress.
-        with iter_dataset_range(lambda: _connect(self.max_batch_rows, self.max_batch_bytes), request) as batches:
-            for start, stop, batch in batches:
-                values = (start, stop, *_numeric_tensors(batch, request.columns))
+        with iter_numeric_materialized_batches(
+                lambda: _connect(self.max_batch_rows, self.max_batch_bytes), request) as batches:
+            for values in batches:
                 yield (slot, *values) if self.with_slot else values
 
 

@@ -1,0 +1,220 @@
+"""Shared exact original FILE/Stage loopback protocol fixture, no deployment."""
+from hashlib import sha256
+from pathlib import Path
+import sqlite3
+
+from pangrova import Client
+from pangrova.files import FileClient, FileSpace
+from pangrova.integrations import FileOutputIntent, LocalCheckpointStore, StageOutputIntent, VerifiedStageArtifact
+from pangrova.stage import StageClient, StageSource
+
+
+def single_put_stage_driver_fixture(directory, expected_intent, expected_stage, *, tls_dir=None):
+    """Actual TLS HTTP Worker + original Coordinator fixture; no fake SDK calls."""
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta, timezone
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    import socket
+    import ssl
+    from threading import Thread
+    from urllib.parse import parse_qs, urlsplit
+    if tls_dir is None:
+        import test_client as protocol
+        tls_dir = Path(protocol.__file__).resolve().parents[3] / (
+            "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls")
+    else:
+        # Installed framework lane copies only the exact original protocol
+        # fixture and its TLS test assets; never import the SDK source.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "_original_file_driver_protocol_fixture", tls_dir.parent / "test_client.py")
+        protocol = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(protocol)
+
+    @contextmanager
+    def run():
+        cert, key = tls_dir / "localhost-cert.pem", tls_dir / "localhost-key.pem"
+        state = {"put": 0, "head": 0, "get": 0, "stage": 0, "stage_get": 0, "grants": {},
+                 "lost_ack": False, "deny_write": False, "deny_read": False, "bad_head": False,
+                 "bad_get": False, "stage_lost": False,
+                 "before_put": None, "before_ack": None}
+        local = directory / "actual-put-bytes"
+        version = "actual-single-put-v1"
+        etag = '"' + expected_intent.content_sha256 + '"'
+
+        class Worker(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def result(self, body):
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def metadata(self, *, head=False):
+                actual = "changed-version" if head and state["bad_head"] else version
+                return {"path": expected_intent.location.path, "providerVersion": actual,
+                        "immutableVersionId": actual, "size": local.stat().st_size,
+                        "etag": etag, "contentType": "application/octet-stream",
+                        "lastModified": "2026-11-30T00:00:00Z"}
+
+            def require_grant(self, descriptor, signature, operation):
+                if (signature != "fixture-signature" or state["grants"].get(descriptor)
+                        != (expected_intent.location.path, operation)
+                        or self.headers.get("Authorization") is not None):
+                    self.send_error(403)
+                    return False
+                return True
+
+            def do_PUT(self):
+                query = parse_qs(urlsplit(self.path).query)
+                if (urlsplit(self.path).path != "/v1/file-space/object" or
+                        not self.require_grant(self.headers.get("X-Pangrova-File-Descriptor"),
+                                               self.headers.get("X-Pangrova-File-Signature"), "write")):
+                    return
+                count = int(self.headers["Content-Length"])
+                if query.get("length") != [str(count)]:
+                    self.send_error(400)
+                    return
+                state["put"] += 1
+                if state["before_put"] is not None:
+                    state["before_put"]()
+                data = self.rfile.read(count)
+                local.write_bytes(data)
+                if state["before_ack"] is not None:
+                    state["before_ack"]()
+                if state["lost_ack"]:
+                    # Bytes have actually reached the Worker; the response
+                    # is deliberately lost on the connected socket.
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    self.close_connection = True
+                    return
+                self.result(self.metadata())
+
+            def do_POST(self):
+                query = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+                if (urlsplit(self.path).path != "/v1/file-space/head" or
+                        not self.require_grant(query.get("descriptor"), query.get("signature"), "head")):
+                    return
+                state["head"] += 1
+                self.result(self.metadata(head=True))
+
+            def do_GET(self):
+                query = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+                if (urlsplit(self.path).path != "/v1/file-space/object" or
+                        not self.require_grant(query.get("descriptor"), query.get("signature"), "read")):
+                    return
+                if query.get("version") != version or self.headers.get("If-Match") != etag:
+                    self.send_error(412)
+                    return
+                state["get"] += 1
+                start, last = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
+                payload = local.read_bytes()[start:last+1]
+                if state["bad_get"]:
+                    payload = bytes([payload[0] ^ 1]) + payload[1:]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{last}/{local.stat().st_size}")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("ETag", etag)
+                self.end_headers()
+                self.wfile.write(payload)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Worker)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        origin = f"https://localhost:{server.server_port}"
+        control = protocol.CoordinatorFixture()
+        status = dict(importId=expected_stage.request.import_id, state="PUBLISHED", requestedSources=1,
+                      discoveredSources=1, manifestSha256="b"*64, requestSha256=expected_stage.request.request_sha256())
+
+        def respond(method, path, body):
+            if method == "POST" and path.endswith("/files/access"):
+                if ((state["deny_write"] and body["operation"] == "write")
+                        or (state["deny_read"] and body["operation"] == "read")):
+                    return 403, {"message": "Original FILE authority denied"}
+                token = f"grant-{len(state['grants'])+1}"
+                state["grants"][token] = (body["path"], body["operation"])
+                return 200, {"workerUrl": origin, "descriptor": token, "signature": "fixture-signature",
+                             "path": body["path"], "operation": body["operation"],
+                             "expiresAtEpochMillis": int((datetime.now(timezone.utc) +
+                                                           timedelta(minutes=5)).timestamp()*1000)}
+            if method == "POST" and path == "/v1/stage-imports":
+                if (body != expected_stage.request.to_wire()
+                        or sha256(local.read_bytes()).hexdigest() != expected_intent.content_sha256):
+                    raise AssertionError("Stage must receive the exact original verified FILE request")
+                state["stage"] += 1
+                if state["stage_lost"]:
+                    return 503, {"message": "Ambiguous Stage response after original admission"}
+                return 202, status
+            if "/sources?" in path:
+                return 200, {"status": status, "offset": 0, "nextOffset": None, "sources": [
+                    {"ordinal": 0, "relativePath": expected_intent.location.path, "phase": "PUBLISHED",
+                     "sourceSha256": "c"*64, "sizeBytes": expected_intent.size,
+                     "contentSha256": expected_intent.content_sha256, "mimeType": "application/octet-stream",
+                     "discoveryFailureCode": None}]}
+            if method == "GET" and path == "/v1/stage-imports/" + expected_stage.request.import_id:
+                state["stage_get"] += 1
+                return 200, status
+            return 404, {}
+
+        control.override = respond
+        try:
+            with protocol.coordinator(control, (str(cert), str(key))) as endpoint:
+                yield endpoint, origin, str(cert), state, local
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+    return run()
+
+
+def submit_exact_bounded_framework_payload(previous, candidate, payload, expected_payload, directory, tls_dir):
+    """Known-size independent fixture; never a general framework collect/write sink.
+
+    The caller has verified the exact bounded original source result. This
+    application driver owns one tiny octet-stream artifact and its original
+    local receipt transaction. No model, framework worker, or data-plane
+    credential is passed to the original FILE output route.
+    """
+    if (type(payload) is not bytes or type(expected_payload) is not bytes
+            or not 0 < len(expected_payload) <= 1024 or payload != expected_payload):
+        raise ValueError("Framework output differs from the independent bounded artifact oracle")
+    space = FileSpace("stages", "lake", "data", "incoming")
+    intent = FileOutputIntent.for_payload(
+        candidate, sha256(b"original-fixture-prediction-v1: id-origin times3 plus7").hexdigest(),
+        "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222",
+        space, "dedicated-framework-fixture", payload)
+    artifact = VerifiedStageArtifact(space, StageSource(intent.location.path, "actual-single-put-v1",
+                                                       len(expected_payload)), sha256(expected_payload).hexdigest(),
+                                     "application/octet-stream")
+    expected = StageOutputIntent(candidate, intent.transform_sha256, intent.stage_id,
+                                 intent.destination_table_id, (artifact,))
+    db = directory / "driver.db"
+    store = LocalCheckpointStore(db)
+    store.enroll(previous)
+    with single_put_stage_driver_fixture(directory, intent, expected, tls_dir=tls_dir) as (
+            endpoint, origin, cert, state, local):
+        with Client(endpoint, token="test-only-driver", ca_file=cert) as client:
+            files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+            actual, status = store.submit_file_output(previous, files, stage, intent, payload)
+            if (actual != expected or status.state != "PUBLISHED"
+                    or local.read_bytes() != expected_payload or store.read(previous) != previous):
+                raise AssertionError("Exact original driver output/Stage receipt differs")
+            def confirm(con, output_key, receipt):
+                con.execute("CREATE TABLE application_output (key TEXT PRIMARY KEY, manifest TEXT)")
+                con.execute("INSERT INTO application_output VALUES (?,?)", (output_key, receipt.manifest_sha256))
+            committed = store.confirm_stage_output(previous, stage, actual, confirm)
+            if committed != candidate or store.pending_stage_output(committed) is not None:
+                raise AssertionError("Original application transaction did not commit exact receipt")
+        if state["put"] != 1 or state["stage"] != 1 or state["head"] != 1 or state["get"] < 1:
+            raise AssertionError("Unexpected original bounded driver write/read counts")
+    with sqlite3.connect(db) as con:
+        if con.execute("SELECT key, manifest FROM application_output").fetchall() != [(candidate.output_key, "b"*64)]:
+            raise AssertionError("Original verified Stage application receipt missing")
+    return committed, state

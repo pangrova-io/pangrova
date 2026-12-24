@@ -272,6 +272,13 @@ class FixtureRest:
                       ca_file=cert, flight_ca_file=cert)
 
 
+_integration_rest = None
+
+
+def integration_client_factory():
+    return _integration_rest.client()
+
+
 class DatasetClientTest(unittest.TestCase):
     def setUp(self):
         self.flight_server = FixtureFlight()
@@ -289,6 +296,59 @@ class DatasetClientTest(unittest.TestCase):
         with self.rest.client() as client:
             manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
         return DatasetRangeRequest(manifest, 0, manifest.row_count, ("id",))
+
+    def test_integration_bounded_original_reader_through_actual_http_flight(self):
+        from pangrova.integrations._input import InputSelection, ReadBudget, WorkerClientFactory
+        from pangrova.integrations._reader import open_shard_batches
+        import pickle
+        global _integration_rest
+        _integration_rest = self.rest
+        try:
+            mib = 1024 * 1024
+            self._configure_segments(5, [(0, 2, 40 * mib), (2, 5, 40 * mib)])
+            request = self._request()
+            selection = InputSelection(request.manifest, "MATERIALIZED", request.columns,
+                                       ReadBudget(5, 1024, 2, 1, 10), request.start, request.stop)
+            shard = selection.shard(0, 1)
+            factory = pickle.loads(pickle.dumps(WorkerClientFactory(__name__, "integration_client_factory")))
+            with open_shard_batches(factory, shard) as stream:
+                self.assertEqual([x for _, _, b in stream for x in b.column("id").to_pylist()], list(range(5)))
+            self.assertEqual(self.flight_server.calls, 2)
+            self.assertEqual(len([event for event in self.rest.events if event[0] == "DELETE"]), 2)
+            page_limited = replace(selection, budget=ReadBudget(5, 1024, 1, 1, 10))
+            with self.assertRaisesRegex(DatasetReadError, "page budget"):
+                with open_shard_batches(factory, page_limited.shard(0, 1)) as stream:
+                    list(stream)
+            self.assertEqual(self.flight_server.calls, 3)
+            limited = replace(selection, budget=ReadBudget(5, 1, 2, 1, 10))
+            with self.assertRaisesRegex(DatasetReadError, "byte budget"):
+                with open_shard_batches(factory, limited.shard(0, 1)) as stream:
+                    next(stream)
+            self.assertEqual(self.flight_server.calls, 4)
+            self.assertEqual(len([event for event in self.rest.events if event[0] == "DELETE"]), 4)
+            row_limited = replace(selection, budget=ReadBudget(4, 1024, 2, 1, 10))
+            with self.assertRaisesRegex(DatasetReadError, "row budget"):
+                with open_shard_batches(factory, row_limited.shard(0, 1)):
+                    self.fail("oversized shard opened")
+            self.assertEqual(self.flight_server.calls, 4)
+            forged = replace(selection, manifest=replace(selection.manifest, schema_sha256="f" * 64))
+            with self.assertRaisesRegex(DatasetReadError, "exact original publication"):
+                with open_shard_batches(factory, forged.shard(0, 1)):
+                    self.fail("forged manifest opened")
+            self.assertEqual(self.flight_server.calls, 4)
+            with open_shard_batches(factory, shard) as stream:
+                next(stream)
+            self.assertEqual(self.flight_server.calls, 5)
+            self.assertEqual(len([event for event in self.rest.events if event[0] == "DELETE"]), 5)
+            confirmed = DatasetRangeCheckpoint.begin(shard.request).advance(0, 2)
+            with open_shard_batches(factory, shard, checkpoint=confirmed) as stream:
+                self.assertEqual([x for _, _, b in stream for x in b.column("id").to_pylist()], [2, 3, 4])
+            self.assertEqual(self.flight_server.calls, 6)
+            with open_shard_batches(factory, shard, checkpoint=confirmed.advance(2, 5)) as stream:
+                self.assertEqual(list(stream), [])
+            self.assertEqual(self.flight_server.calls, 6)
+        finally:
+            _integration_rest = None
 
     def test_exact_manifest_read_and_close_intent_via_real_http_flight(self):
         request = self._request()

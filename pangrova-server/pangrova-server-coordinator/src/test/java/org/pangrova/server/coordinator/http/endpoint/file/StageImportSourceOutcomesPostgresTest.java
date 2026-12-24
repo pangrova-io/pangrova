@@ -95,6 +95,17 @@ class StageImportSourceOutcomesPostgresTest {
                 assertThat(page.sources()).containsExactly(new StageImportJobStore.SourceObservation(
                         0, fixture.source.relativePath(), StoredStageSourcePhase.DISCOVERED,
                         fixture.source.sha256(), fixture.source.sizeBytes(), null, null, null));
+                var request = new org.pangrova.common.client.stage.StageImportRequest(
+                        fixture.submission.importId(), fixture.submission.stageId(),
+                        UUID.fromString(fixture.submission.destination().tableId()), fixture.submission.selection());
+                assertThat(page.status().requestSha256()).isEqualTo(request.requestSha256());
+                try (var status = resource.describe(id, context(ALICE))) {
+                    assertThat(status.getStatus()).isEqualTo(200);
+                    assertThat(((StageImportJobService.Status) status.getEntity()).requestSha256())
+                            .isEqualTo(request.requestSha256());
+                }
+                assertThatThrownBy(() -> resource.describe(id, context(BOB)))
+                        .isInstanceOf(AccessDeniedException.class);
                 var mapper = JsonMapperFactory.create();
                 String json = mapper.writeValueAsString(page);
                 var observed = mapper.readTree(json).get("sources").get(0);

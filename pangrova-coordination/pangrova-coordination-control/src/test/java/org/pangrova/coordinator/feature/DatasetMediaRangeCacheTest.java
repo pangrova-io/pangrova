@@ -66,6 +66,94 @@ class DatasetMediaRangeCacheTest {
         assertThat(cache.get(first)).isNull();
     }
 
+    @Test
+    void memoryBackingDoesNotRepeatTheAlreadyCurrentOriginalAuthorization() {
+        var cache = new DatasetMediaRangeCache(System::nanoTime, 2050, 1025);
+        var key = key("a", "1", "v1");
+        var checks = new java.util.concurrent.atomic.AtomicInteger();
+        cache.put(key, proof(key), checks::incrementAndGet, () -> {
+            throw new AssertionError("Default immutable in-memory store must not perform additional authority I/O");
+        });
+        assertThat(checks.get()).isEqualTo(2);
+        assertThat(cache.get(key)).isNotNull();
+    }
+
+    @Test
+    void localReferenceBackingRemainsBoundedAndRejectsPollutionOrCrossTenantReuse(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path parent) throws Exception {
+        var ticks = new AtomicLong();
+        var original = key("a", "1", "v1");
+        var wrongTenant = key("b", "1", "v1");
+        try (var backend = new LocalReferenceMediaRangeBackend(parent)) {
+            var cache = new DatasetMediaRangeCache(ticks::get, 2050, 1025, backend);
+            var bytes = proof(original);
+            cache.put(original, bytes);
+            assertThat(cache.get(original).bytes()).containsExactly((byte) 1);
+            assertThat(cache.get(wrongTenant)).isNull();
+            var wrongStage = new StageHeadScope(STAGE.stageId(), STAGE.stageRevision(), STAGE.profileName(),
+                    STAGE.profileIncarnationId(), STAGE.profileRevision() + 1);
+            var differentScope = new DatasetMediaRangeCache.Key(original.identity(), wrongStage,
+                    original.memberId(), original.object(), original.interval());
+            var differentRange = new DatasetMediaRangeCache.Key(original.identity(), original.stage(),
+                    original.memberId(), original.object(), new Window(1, 1));
+            assertThat(cache.get(differentScope)).isNull();
+            assertThat(cache.get(differentRange)).isNull();
+            java.nio.file.Path path;
+            try (var files = java.nio.file.Files.walk(parent)) {
+                path = files.filter(item -> item.getFileName().toString().endsWith(".bytes")).findFirst().orElseThrow();
+            }
+            // Same length and maliciously changed payload cannot replace the original in-memory digest.
+            java.nio.file.Files.write(path, new byte[] {42});
+            assertThat(cache.get(original)).isNull();
+            assertThat(java.nio.file.Files.exists(path)).isFalse();
+            cache.put(original, bytes);
+            var successor = key("a", "2", "v1");
+            cache.put(successor, proof(successor));
+            assertThat(cache.get(original)).isNull();
+            assertThat(cache.get(successor)).isNotNull();
+            ticks.set(Duration.ofSeconds(30).toNanos());
+            assertThat(cache.get(successor)).isNull();
+        }
+        try (var children = java.nio.file.Files.list(parent)) {
+            assertThat(children.count()).isZero();
+        }
+        // A new process/owner gets a fresh private directory and no persisted eligibility index.
+        try (var restarted = new LocalReferenceMediaRangeBackend(parent)) {
+            var cold = new DatasetMediaRangeCache(ticks::get, 2050, 1025, restarted);
+            assertThat(cold.get(original)).isNull();
+        }
+    }
+
+    @Test
+    void failedReplicaEvictionDisablesFurtherReferenceWrites(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path parent) throws Exception {
+        try (var backend = new LocalReferenceMediaRangeBackend(parent)) {
+            var cache = new DatasetMediaRangeCache(System::nanoTime, 2050, 1025, backend);
+            var first = key("a", "1", "v1");
+            cache.put(first, proof(first));
+            java.nio.file.Path path;
+            try (var files = java.nio.file.Files.walk(parent)) {
+                path = files.filter(item -> item.getFileName().toString().endsWith(".bytes")).findFirst().orElseThrow();
+            }
+            java.nio.file.Files.delete(path);
+            java.nio.file.Files.createDirectory(path);
+            var blocker = java.nio.file.Files.write(path.resolve("fixture"), new byte[] {1});
+            try {
+                assertThat(cache.get(first)).isNull();
+                var second = key("b", "2", "v1");
+                cache.put(second, proof(second));
+                assertThat(cache.get(second)).isNull();
+                try (var files = java.nio.file.Files.walk(parent)) {
+                    assertThat(files.filter(item -> item.getFileName().toString().endsWith(".bytes")).count())
+                            .isOne();
+                }
+            } finally {
+                java.nio.file.Files.delete(blocker);
+                java.nio.file.Files.delete(path);
+            }
+        }
+    }
+
     private static DatasetMediaRangeCache.Key key(String tenant, String root, String version) {
         var object = new ObjectLocation(PROFILE, "stage").exactRevision("object", version, 3);
         return new DatasetMediaRangeCache.Key(new DatasetMediaRangeCache.Identity(tenant, "tester", "manifest", root),

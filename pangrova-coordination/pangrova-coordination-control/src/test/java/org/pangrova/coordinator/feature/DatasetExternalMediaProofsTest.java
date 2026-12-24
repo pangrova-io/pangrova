@@ -75,6 +75,43 @@ class DatasetExternalMediaProofsTest {
     }
 
     void verifyExactWindow(FileSpaceAuthority authority) throws Exception {
+        verifyExactWindow(authority, new DatasetMediaRangeCache(), null, null);
+    }
+
+    @Test
+    void referenceLocalCacheUsesTheOriginalWorkerAndCurrentBoundedAuthority(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path parent) throws Exception {
+        // Explicit isolated authority fixture only, not a substitute for the unchanged PostgreSQL test.
+        FileSpaceAuthority authority = new FileSpaceAuthority() {
+            @Override public <T> T read(java.util.function.Supplier<T> operation) { return operation.get(); }
+            @Override public UserIdentity resolve(UserIdentity authenticated, FileSpace space) {
+                if (!CALLER.equals(authenticated)) throw new AccessDeniedException("Fixture principal denied");
+                return CALLER;
+            }
+        };
+        var backingDelay = new AtomicReference<Runnable>(() -> {});
+        try (var backing = new LocalReferenceMediaRangeBackend(parent)) {
+            DatasetMediaRangeCache.Backend controlled = exact -> {
+                var original = backing.store(exact);
+                backingDelay.get().run();
+                return new DatasetMediaRangeCache.Stored() {
+                    @Override public StageObjectRetention.JoinedWindow read() throws java.io.IOException {
+                        var result = original.read();
+                        backingDelay.get().run();
+                        return result;
+                    }
+
+                    @Override public void discard() throws java.io.IOException { original.discard(); }
+                };
+            };
+            verifyExactWindow(authority, new DatasetMediaRangeCache(System::nanoTime,
+                    DatasetMediaRangeCache.TOTAL_BYTES, DatasetMediaRangeCache.TENANT_BYTES, controlled),
+                    parent, backingDelay);
+        }
+    }
+
+    private void verifyExactWindow(FileSpaceAuthority authority, DatasetMediaRangeCache rangeCache,
+            java.nio.file.Path referenceDirectory, AtomicReference<Runnable> backingDelay) throws Exception {
         var stage = new FileSpace(UUID.randomUUID(), FileSpaceType.STAGE, "media", "raw", "landing",
                 true, "media", "s3://acme/stage/landing", "", false, "", "alice", Instant.EPOCH, Instant.EPOCH);
         var profile = new StorageProfile("media", StorageType.S3, "acme", "",
@@ -132,7 +169,7 @@ class DatasetExternalMediaProofsTest {
                             () -> List.of("http://127.0.0.1:" + server.getAddress().getPort()),
                             new FileGrantAudit(event -> {}), SECRET, authority));
             var access = new DatasetExternalMediaProofs(issuer,
-                    new WorkerFileClient(HttpClient.newHttpClient(), SECRET, grantClock::get));
+                    new WorkerFileClient(HttpClient.newHttpClient(), SECRET, grantClock::get), rangeCache);
             assertThatThrownBy(() -> access.read(CALLER, TENANT, declared, admitted, HORIZON,
                     new StageObjectRetention.Window(9, 3), () -> {})).hasMessageContaining("admitted member interval");
             assertThat(observed.get()).isZero();
@@ -158,6 +195,7 @@ class DatasetExternalMediaProofsTest {
             assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
                     List.of(head, outside), () -> {}, binaryRoot)).hasMessageContaining("admitted member interval");
             assertThat(observed.get()).isEqualTo(2);
+            long coldStart = System.nanoTime();
             var batch = access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
                     List.of(tail, head), () -> {}, binaryRoot);
             assertThat(batch).extracting(DatasetExternalMediaWindowBatch.Part::requestId)
@@ -166,12 +204,24 @@ class DatasetExternalMediaProofsTest {
             assertThat(batch.get(1).data()).containsExactly((byte) 1);
             assertThat(batch.get(0).windowSha256()).isEqualTo(Sha256Digests.sha256Hex(new byte[] {2, 3}));
             assertThat(observed.get()).isEqualTo(3);
+            long coldNanos = System.nanoTime() - coldStart;
+            long warmStart = System.nanoTime();
             int readChecksBeforeHit = privileges.readProfileChecks.get();
             var permittedReplay = access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
                     List.of(tail, head), () -> {}, binaryRoot);
             assertThat(permittedReplay.get(0).data()).containsExactly((byte) 2, (byte) 3);
             assertThat(observed.get()).isEqualTo(3);
             assertThat(privileges.readProfileChecks.get()).isGreaterThan(readChecksBeforeHit);
+            long warmNanos = System.nanoTime() - warmStart;
+            org.slf4j.LoggerFactory.getLogger(DatasetExternalMediaProofsTest.class).info(
+                    "Original media cache cold/warm Worker requests=1/0 bytes=3/0 nanos={}/{}", coldNanos, warmNanos);
+            assertThatThrownBy(() -> access.readBatch(CALLER, "tenant-b", declared, admitted, HORIZON, HORIZON,
+                    List.of(tail, head), () -> {}, binaryRoot)).isInstanceOf(AccessDeniedException.class);
+            var forgedPrincipal = new DatasetMediaRangeCache.Identity(
+                    TENANT, "unrelated-principal", "a".repeat(64), "b".repeat(64));
+            assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                    List.of(tail, head), () -> {}, forgedPrincipal)).isInstanceOf(AccessDeniedException.class);
+            assertThat(observed.get()).isEqualTo(3);
             privileges.rejectAt = privileges.readProfileChecks.get() + 1;
             assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
                     List.of(tail, head), () -> {}, binaryRoot)).isInstanceOf(AccessDeniedException.class);
@@ -261,6 +311,98 @@ class DatasetExternalMediaProofsTest {
             assertThatThrownBy(() -> access.verifyQualitySliceDigests(CALLER, TENANT, managed, largeProof, () -> {}))
                     .hasMessageContaining("Worker could not prove immutable Stage object retention");
             assertThat(observed.get()).isEqualTo(sliceReadsBefore + 2);
+
+            if (referenceDirectory != null) {
+                // Actual same original signed Worker path: corrupted local backing is only a miss,
+                // and a denied subject cannot make it a new read or a detached local delivery.
+                windowBody.set(JsonMapperFactory.create().writeValueAsBytes(
+                        new StageObjectRetention.JoinedWindow(challenge, window, content,
+                                Sha256Digests.sha256Hex(content))));
+                var faultRoot = new DatasetMediaRangeCache.Identity(
+                        TENANT, CALLER.principal(), "a".repeat(64), "1".repeat(64));
+                int before = observed.get();
+                var original = access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), () -> {}, faultRoot);
+                assertThat(observed.get()).isEqualTo(before + 1);
+                try (var files = java.nio.file.Files.walk(referenceDirectory)) {
+                    for (var cached : files.filter(path -> path.getFileName().toString().endsWith(".bytes")).toList()) {
+                        java.nio.file.Files.write(cached, new byte[] {6, 6, 6});
+                    }
+                }
+                privileges.rejectAt = privileges.readProfileChecks.get() + 1;
+                assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), () -> {}, faultRoot)).isInstanceOf(AccessDeniedException.class);
+                assertThat(observed.get()).isEqualTo(before + 1);
+                privileges.rejectAt = Integer.MAX_VALUE;
+                var recovered = access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), () -> {}, faultRoot);
+                assertThat(recovered).extracting(DatasetExternalMediaWindowBatch.Part::windowSha256)
+                        .isEqualTo(original.stream().map(DatasetExternalMediaWindowBatch.Part::windowSha256).toList());
+                assertThat(observed.get()).isEqualTo(before + 2);
+
+                var stageRevokedRoot = new DatasetMediaRangeCache.Identity(
+                        TENANT, CALLER.principal(), "a".repeat(64), "3".repeat(64));
+                int stageBefore = observed.get();
+                backingDelay.set(() -> privileges.rejectAt = privileges.readProfileChecks.get() + 1);
+                try {
+                    assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                            List.of(tail, head), () -> {}, stageRevokedRoot))
+                            .isInstanceOf(AccessDeniedException.class);
+                    assertThat(observed.get()).isEqualTo(stageBefore + 1);
+                } finally {
+                    backingDelay.set(() -> {});
+                    privileges.rejectAt = Integer.MAX_VALUE;
+                }
+                assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), () -> {}, stageRevokedRoot)).hasSize(2);
+                assertThat(observed.get()).isEqualTo(stageBefore + 2);
+
+                var datasetRevokedRoot = new DatasetMediaRangeCache.Identity(
+                        TENANT, CALLER.principal(), "a".repeat(64), "4".repeat(64));
+                var revoked = new AtomicBoolean();
+                Runnable currentDataset = () -> {
+                    if (revoked.get()) throw new AccessDeniedException("Dataset revoked during backing store");
+                };
+                int datasetBefore = observed.get();
+                backingDelay.set(() -> revoked.set(true));
+                try {
+                    assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                            List.of(tail, head), currentDataset, datasetRevokedRoot))
+                            .hasMessageContaining("Dataset revoked during backing store");
+                    assertThat(observed.get()).isEqualTo(datasetBefore + 1);
+                } finally {
+                    backingDelay.set(() -> {});
+                    revoked.set(false);
+                }
+                assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), currentDataset, datasetRevokedRoot)).hasSize(2);
+                assertThat(observed.get()).isEqualTo(datasetBefore + 2);
+
+                var deadlineRoot = new DatasetMediaRangeCache.Identity(
+                        TENANT, CALLER.principal(), "a".repeat(64), "2".repeat(64));
+                int deadlineBefore = observed.get();
+                // Only the backing clock moves; no new issuance or provider retry may hide a late result.
+                backingDelay.set(() -> grantClock.addAndGet(StageObjectRetention.IO_TIMEOUT.toMillis()));
+                try {
+                    assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                            List.of(tail, head), () -> {}, deadlineRoot)).isInstanceOf(PangrovaException.class);
+                    assertThat(observed.get()).isEqualTo(deadlineBefore + 1);
+                } finally {
+                    backingDelay.set(() -> {});
+                }
+                // A deadline-expired store was never indexed, so fresh authorized retry reads the Worker.
+                assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), () -> {}, deadlineRoot)).hasSize(2);
+                assertThat(observed.get()).isEqualTo(deadlineBefore + 2);
+                backingDelay.set(() -> grantClock.addAndGet(StageObjectRetention.IO_TIMEOUT.toMillis()));
+                try {
+                    assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                            List.of(tail, head), () -> {}, deadlineRoot)).isInstanceOf(PangrovaException.class);
+                    assertThat(observed.get()).isEqualTo(deadlineBefore + 2);
+                } finally {
+                    backingDelay.set(() -> {});
+                }
+            }
 
         } finally {
             server.stop(0);

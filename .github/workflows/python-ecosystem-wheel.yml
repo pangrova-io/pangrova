@@ -1,0 +1,107 @@
+name: Python ecosystem wheels
+
+# Use full ancestry to select scope rather than GitHub's paths filter (which
+# may use a truncated changed-file list). Stacked PRs are included.
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scope:
+    name: Select ecosystem wheel scope
+    runs-on: ubuntu-24.04
+    outputs:
+      selected: ${{ steps.scope.outputs.selected }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, subprocess
+          selected = True
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              names = subprocess.check_output([
+                  "git", "diff", "--name-only", "-z", "--no-renames",
+                  os.environ["BASE_SHA"] + "..." + os.environ["HEAD_SHA"], "--"])
+              roots = (b"pangrova-client/pangrova-client-python/",
+                       b"pangrova-client/pangrova-ray/",
+                       b"pangrova-client/pangrova-daft/",
+                       b".pangrova/scripts/test-python-ecosystem-wheel.sh",
+                       b".pangrova/scripts/run_python_ecosystem_contracts.py",
+                       b".github/workflows/python-ecosystem-wheel.yml")
+              selected = any(path.startswith(roots) for path in names.split(b"\0"))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("selected=" + str(selected).lower() + "\n")
+          PY
+
+  installed:
+    name: Installed ecosystem wheel (${{ matrix.adapter }})
+    needs: scope
+    if: needs.scope.outputs.selected == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        adapter: [ray, daft]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          # Cache only pip download artifacts; fresh isolated env and both
+          # project wheels are still built and verified on every exact SHA.
+          cache: pip
+          cache-dependency-path: |
+            pangrova-client/pangrova-client-python/pyproject.toml
+            pangrova-client/pangrova-${{ matrix.adapter }}/pyproject.toml
+            .pangrova/scripts/test-python-ecosystem-wheel.sh
+      - name: Verify exact checkout
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Build, install and qualify pinned official framework
+        env:
+          ADAPTER: ${{ matrix.adapter }}
+        run: bash .pangrova/scripts/test-python-ecosystem-wheel.sh "$ADAPTER"
+
+  validation:
+    name: Python ecosystem wheel validation
+    needs: [scope, installed]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all selected wheel checks
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          SELECTED: ${{ needs.scope.outputs.selected }}
+          INSTALLED_RESULT: ${{ needs.installed.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$SCOPE_RESULT" = success
+          case "$SELECTED" in
+            true) test "$INSTALLED_RESULT" = success
+                  echo 'Selected Ray and Daft installed-wheel jobs passed.' ;;
+            false) test "$INSTALLED_RESULT" = skipped
+                   echo 'Not selected: no ecosystem wheel qualification performed.' ;;
+            *) exit 1 ;;
+          esac
