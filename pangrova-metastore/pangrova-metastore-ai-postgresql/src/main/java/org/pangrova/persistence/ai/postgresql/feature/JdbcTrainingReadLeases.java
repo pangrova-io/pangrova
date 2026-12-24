@@ -1,6 +1,7 @@
 package org.pangrova.persistence.ai.postgresql.feature;
 
 import org.pangrova.persistence.ai.postgresql.enums.TrainingReadLeasePurpose;
+import org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
@@ -82,6 +83,13 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
             var version = require(connection, request.key(), true);
             requireIntent(version, intent);
             var definition = version.definition();
+            boolean typedCandidate = definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED
+                    && !definition.publicSourceVector()
+                    && DatasetTypedMaterializedQualification.inventory(
+                            JdbcDatasetDefinitions.requireLogical(connection, request.key())).isPresent();
+            if (typedCandidate && purpose != TrainingReadLeasePurpose.MATERIALIZED_QUALIFICATION) {
+                throw new IllegalStateException("Private typed qualification has no public read lease");
+            }
             if (definition.privateSingletonQualification() || version.state() != TrainingDatasetState.PUBLISHED
                     || !definition.retentionUntil().isAfter(now)
                     || !request.expiresAt().isAfter(now) || request.expiresAt().isAfter(definition.retentionUntil())
@@ -92,7 +100,7 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
             }
             requireDerivedMediaApproval(connection, request, now);
             if (purpose == TrainingReadLeasePurpose.MATERIALIZED_QUALIFICATION) {
-                requireMaterializedQualification(connection, version, request.key());
+                requireMaterializedQualification(connection, version, request.key(), typedCandidate);
             } else if (definition.publicSourceVector()
                     && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
                 var members = JdbcDatasetSourceHolds.find(connection, request.key());
@@ -144,9 +152,13 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
     }
 
     private static void requireMaterializedQualification(Connection connection,
-            TrainingDatasetLifecycleStore.Version version, Key key) throws SQLException {
+            TrainingDatasetLifecycleStore.Version version, Key key, boolean typedCandidate) throws SQLException {
         var members = JdbcDatasetSourceHolds.find(connection, key);
-        if (!version.definition().privateMaterializedVector(members.size())
+        boolean privateSingleton = typedCandidate && members.size() == 1
+                && !version.definition().publicSourceVector()
+                && !version.definition().privateSingletonQualification()
+                && version.definition().source().location().startsWith("s3://");
+        if (!(privateSingleton || version.definition().privateMaterializedVector(members.size()))
                 || members.stream().anyMatch(member -> member.state()
                         != org.pangrova.ai.control.enums.TrainingDatasetPinState.PINNED)) {
             throw new IllegalStateException("Materialized qualification requires all retained source members");

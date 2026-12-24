@@ -380,6 +380,29 @@ class PhysicalLocatorPagePlanTest {
     }
 
     @Test
+    void observedTypedCandidateIsNotSignedPublicMaterialization() {
+        String artifact = "1".repeat(64);
+        String inventory = "3".repeat(64);
+        var format = org.pangrova.connector.api.enums.ConnectorFormat.ICEBERG;
+        var base = DatasetPhysicalServingPolicy.unavailable();
+        var observed = base.withObservedTypedCandidate(artifact, inventory, Set.of(format));
+        var source = List.of(new TrainingDatasetStatementService.SourceVersion("lake.db.docs", "ICEBERG", "7"));
+        assertThat(observed.observedTypedInventory()).contains(inventory);
+        assertThat(observed.matchesObservedTypedCandidate(inventory, "ICEBERG")).isTrue();
+        assertThat(observed.matchesObservedTypedCandidate("4".repeat(64), "ICEBERG")).isFalse();
+        assertThat(observed.matchesObservedTypedCandidate(inventory, "LANCE")).isFalse();
+        assertThat(observed.typedMaterializedEnabled()).isFalse();
+        assertThat(observed.typedMaterializedInventory(source)).isEmpty();
+        var signed = new DatasetPhysicalServingPolicy.Qualification(artifact, "2".repeat(64), inventory,
+                Set.of(Set.of(format)));
+        assertThatThrownBy(() -> observed.withQualifiedTypedMaterialized(artifact, signed))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> base.withQualifiedTypedMaterialized(artifact, signed)
+                .withObservedTypedCandidate(artifact, inventory, Set.of(format)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void publicMaterializedReleaseUsesIndependentComputeTerminalAndReadEvidence() {
         var sources = List.of(new TrainingDatasetStatementService.SourceVersion("lake.raw.events", "PAIMON", "4"),
                 new TrainingDatasetStatementService.SourceVersion("media.raw.events", "LANCE", "7"));

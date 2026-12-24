@@ -4,7 +4,8 @@ package org.pangrova.coordinator.enums;
 public enum DatasetCreationMode {
     PUBLIC,
     QUALIFICATION,
-    MATERIALIZED_QUALIFICATION;
+    MATERIALIZED_QUALIFICATION,
+    TYPED_MATERIALIZED_QUALIFICATION;
 
     /** Only retained SNAPSHOT metadata uses private connector-side observation. */
     public boolean metadataQualification() { return this == QUALIFICATION; }

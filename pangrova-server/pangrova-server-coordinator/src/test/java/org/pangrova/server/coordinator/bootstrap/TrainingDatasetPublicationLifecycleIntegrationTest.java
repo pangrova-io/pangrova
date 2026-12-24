@@ -489,7 +489,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 .setFileDetail(FileSplitDetail.newBuilder()).build().toByteArray());
     }
 
-    private enum Cohort { FOREIGN_MEDIA, CURRENT, ZERO_ROWS, UNPUBLISHED, FAILED_PAGE, HISTORICAL, BOUNDED, PROTECTED_VECTOR }
+    private enum Cohort { FOREIGN_MEDIA, CURRENT, ZERO_ROWS, UNPUBLISHED, FAILED_PAGE, HISTORICAL, BOUNDED, PROTECTED_VECTOR, PRIVATE_TYPED }
 
     @Test
     void scheduledReclaimChecksFourOf257OriginalsAndResumesAtDurableDueTime() throws Exception {
@@ -532,6 +532,15 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
     @Test
     void publishedZeroRowObjectHasAnExactReclaimReceipt() throws Exception {
         verifyEmptySchemaLifecycle(MigratedPostgres.create());
+    }
+
+    @Test
+    void privateTypedPublicationCannotAcquirePublicReadLease() throws Exception {
+        verifyPrivateTypedReadLifecycle(MigratedPostgres.create());
+    }
+
+    static void verifyPrivateTypedReadLifecycle(DataSource dataSource) throws Exception {
+        verifyPublicationLifecycle(dataSource, true, Cohort.PRIVATE_TYPED);
     }
 
     static void verifyEmptySchemaLifecycle(DataSource dataSource) throws Exception {
@@ -629,6 +638,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         var id = new TrainingDatasetId("training-tenant", "lake", "ml", "dataset");
         var key = new Key(id, 1);
         boolean vector = cohort == Cohort.PROTECTED_VECTOR;
+        boolean privateTyped = cohort == Cohort.PRIVATE_TYPED;
         var scope = sourceScope(vector);
         GenerationAuthorityFixtures.provision(ds, id.tenantId(), "alice", scope);
         var artifacts = ModelAuthorityFixtures.artifacts();
@@ -636,7 +646,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         var lifecycle = DataCatalogStores.trainingDatasets(ds, jobs, artifacts.authority(),
                 new JdbcExecutionTransactionFence());
         var intent = new Intent("alice", scope);
-        byte[] schema = trainingSchema().toByteArray();
+        byte[] schema = (privateTyped ? typedTrainingSchema() : trainingSchema()).toByteArray();
         var definition = new Definition(key, new Source("lake.raw.source", "42", "ICEBERG", "source-uuid",
                 "s3://warehouse/source", "schema-fingerprint"), List.of("label"),
                 Base64.getEncoder().encodeToString(schema), Sha256Digests.sha256Hex(schema),
@@ -659,18 +669,26 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                      "retention_until_epoch_ms":1893456000000,"read_strategy":"MATERIALIZED"}
                     """;
         }
+        if (privateTyped) {
+            definitionJson = definitionJson.replace("BIGINT", "VECTOR(3)")
+                    .replace("\"source_query\"", "\"private_typed_materialized_inventory_sha256\":\"" + SHA + "\",\"source_query\"");
+        }
         var catalogVersion = new TrainingDatasetVersion(id, 1, "alice", snapshots,
                 Map.of(), null, new byte[]{1}, SHA, FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
-                "{\"label\":\"BIGINT\"}", "[\"lake.raw.source\"]", definitionJson, SHA, now);
+                privateTyped ? "{\"label\":\"VECTOR(3)\"}" : "{\"label\":\"BIGINT\"}",
+                "[\"lake.raw.source\"]", definitionJson, SHA, now);
         lifecycle.createWithSources(catalogVersion, definition, vector ? List.of(tags, hold) : List.of(hold), false, now);
         lifecycle.reservePublication(key, intent, now);
         lifecycle.confirmSourceHold(key, intent, hold, ignored -> {}, now);
         int partitions = cohort == Cohort.FAILED_PAGE ? 2 : 1;
-        var job = job(id, now, partitions, snapshots);
+        var job = privateTyped ? typedTrainingJob(id, now, partitions, snapshots) : job(id, now, partitions, snapshots);
         var binding = binding(job, typed);
-        var bindings = OperatorBindingSet.newBuilder().addBindings(OperatorBinding.newBuilder()
-                .setOutputArtifact(binding).setResources(OperatorResourceRequirement.newBuilder()
-                        .setObjectStoreWriteBytes(4096))).build();
+        var operator = OperatorBinding.newBuilder().setOutputArtifact(binding)
+                .setResources(OperatorResourceRequirement.newBuilder().setObjectStoreWriteBytes(4096));
+        if (privateTyped) {
+            operator.setCapability(org.pangrova.protocol.capability.BuiltInCapabilityCatalog.tabularExportTypedVectorPlanRef());
+        }
+        var bindings = OperatorBindingSet.newBuilder().addBindings(operator).build();
         var stage = GenerationStageGraph.StagePlan.of(0, partitions, GenerationPageKind.RELATIONAL_PARTITION,
                 new byte[]{1}, GenerationStageTemplate.of(bindings.toByteArray(), List.of(), List.of()),
                 vector ? snapshots.keySet().stream().sorted().toList() : List.of(), List.of(), true);
@@ -812,6 +830,28 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 artifacts.tabularPublications(ds).publishClaimed(claim, "publisher", 2, Instant.now());
                 var manifest = jobs.findPublishedGeneration(id.tenantId(), job.artifactId(), job.stagingGeneration(),
                         job.sourceSnapshot()).orElseThrow();
+                if (privateTyped) {
+                    lifecycle.markPublished(key, manifest, intent, ignored -> {}, now);
+                    var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(ds);
+                    var anchorRead = anchors.tryAcquireLimitedQuery("typed-private-read", "coordinator", "qualification",
+                            Duration.ofMinutes(1), id.tenantId(), 4).orElseThrow().anchor();
+                    var read = new TrainingDatasetLifecycleStore.ReadRequest(key, manifest.manifestSha256(), "alice",
+                            "typed-private-read", 0, 2, List.of("label"), "worker", "worker-incarnation",
+                            anchorRead.ownerId(), anchorRead.ownerIncarnation(), anchorRead.fencingToken(), now.plusSeconds(30));
+                    assertThatThrownBy(() -> lifecycle.prepareRead(read, intent, now))
+                            .hasMessageContaining("no public read lease");
+                    assertThat(lifecycle.prepareMaterializedQualificationRead(read, intent, now).state())
+                            .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.PREPARING);
+                    try (var connection = ds.getConnection(); var statement = connection.prepareStatement(
+                            "UPDATE training_dataset_read_leases SET read_purpose='PUBLIC' WHERE read_id=?")) {
+                        statement.setString(1, read.readId());
+                        assertThatThrownBy(statement::executeUpdate).hasMessageContaining("no public read lease");
+                    }
+                    assertThat(lifecycle.activateRead(read, now)).isTrue();
+                    assertThat(lifecycle.findReadByExecution(read.readId()).orElseThrow().state())
+                            .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.ACTIVE);
+                    return;
+                }
                 if (cohort == Cohort.BOUNDED) {
                     lifecycle.markPublished(key, manifest, intent, ignored -> {}, now);
                     verifyOrdinaryBoundedIndexedRanges(lifecycle, key, manifest, intent, expected, now);
@@ -1297,6 +1337,9 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                         .setMinorVersion(job.formatMinor()).setSchemaSha256(ByteString.copyFrom(
                                 java.util.HexFormat.of().parseHex(job.schemaSha256()))).setWriterBuildId(job.writerBuildId()))
                 .setDependencySetChecksum(checksum(java.util.HexFormat.of().parseHex(job.dependencySet().sha256())));
+        if (job.dependencySet().tabularInputs().orElseThrow().logicalTypesSha256().isPresent()) {
+            output.setTabularOutputSchema(typedTrainingSchema()).addAllTabularOutputLogicalTypes(typedColumns());
+        }
         if (typed) {
             output.getStorageAuthorityBuilder().setExactRevisionScopeSha256(
                     ByteString.copyFrom(java.util.HexFormat.of().parseHex(SHA)));
@@ -1315,11 +1358,16 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
     private static byte[] report(GenerationJob job, GenerationLease lease, GenerationExecutionOwner owner,
             List<GenerationOutput> outputs) {
         String execution = new GenerationJobKey(job.tenantId(), job.jobId()).executionId();
+        boolean logical = job.dependencySet().tabularInputs().orElseThrow().logicalTypesSha256().isPresent();
         var work = ArtifactWorkReport.newBuilder().setJobId(execution).setPageId(lease.pageId())
                 .setFencingToken(lease.fencingToken()).setSourceId(job.sourceId())
                 .setSourceSnapshot(job.sourceSnapshot()).setStagingGeneration(job.stagingGeneration())
                 .setTabularOutputSchemaSha256(ByteString.copyFrom(
-                        Sha256Digests.sha256().digest(trainingSchema().toByteArray())));
+                        Sha256Digests.sha256().digest((logical ? typedTrainingSchema() : trainingSchema()).toByteArray())));
+        if (logical) {
+            work.setTabularOutputLogicalTypesSha256(ByteString.copyFrom(java.util.HexFormat.of().parseHex(
+                    job.dependencySet().tabularInputs().orElseThrow().logicalTypesSha256().orElseThrow())));
+        }
         for (var output : outputs) {
             var object = ArtifactObject.newBuilder().setObjectId(output.objectId()).setOpaqueUri(output.opaqueUri())
                     .setObjectRole(output.objectRole()).setSourceObjectId(output.sourceObjectId())
@@ -1331,11 +1379,11 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     object.setExactRevision(org.pangrova.protocol.storage.ObjectRevisionCodec.encode(revision)));
             work.addOutputs(object);
         }
-        if (outputs.size() == 1 && outputs.get(0).rowCount() == 0) {
+        if (logical || outputs.size() == 1 && outputs.get(0).rowCount() == 0) {
             var encoded = new java.io.ByteArrayOutputStream();
             try (var channel = new org.apache.arrow.vector.ipc.WriteChannel(
                     java.nio.channels.Channels.newChannel(encoded))) {
-                org.apache.arrow.vector.ipc.message.MessageSerializer.serialize(channel, fixtureArrowSchema());
+                org.apache.arrow.vector.ipc.message.MessageSerializer.serialize(channel, logical ? typedArrowSchema() : fixtureArrowSchema());
                 org.apache.arrow.vector.ipc.ArrowStreamWriter.writeEndOfStream(channel,
                         org.apache.arrow.vector.ipc.message.IpcOption.DEFAULT);
             } catch (java.io.IOException failed) {
@@ -1381,6 +1429,46 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
     private static org.apache.arrow.vector.types.pojo.Schema fixtureArrowSchema() {
         return new org.apache.arrow.vector.types.pojo.Schema(List.of(org.apache.arrow.vector.types.pojo.Field.nullable(
                 "label", new org.apache.arrow.vector.types.pojo.ArrowType.Int(64, true))));
+    }
+
+    private static List<org.pangrova.protocol.v2.ResultColumnLogicalType> typedColumns() {
+        return List.of(org.pangrova.protocol.v2.ResultColumnLogicalType.newBuilder().setColumnIndex(0)
+                .setLogicalType(org.pangrova.protocol.type.VectorLogicalType.create(3)).build());
+    }
+
+    private static io.substrait.proto.NamedStruct typedTrainingSchema() {
+        return io.substrait.proto.NamedStruct.newBuilder().addNames("label")
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder()
+                        .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED)
+                        .addTypes(typedColumns().get(0).getLogicalType().getSubstraitType())).build();
+    }
+
+    private static org.apache.arrow.vector.types.pojo.Schema typedArrowSchema() {
+        var child = org.apache.arrow.vector.types.pojo.Field.notNullable("item",
+                new org.apache.arrow.vector.types.pojo.ArrowType.FloatingPoint(
+                        org.apache.arrow.vector.types.FloatingPointPrecision.SINGLE));
+        var field = new org.apache.arrow.vector.types.pojo.Field("label",
+                new org.apache.arrow.vector.types.pojo.FieldType(true,
+                        org.apache.arrow.vector.types.pojo.ArrowType.List.INSTANCE, null,
+                        Map.of("ARROW:extension:name", "pangrova.vector", "ARROW:extension:metadata", "3")),
+                List.of(child));
+        return new org.apache.arrow.vector.types.pojo.Schema(List.of(field));
+    }
+
+    private static GenerationJob typedTrainingJob(TrainingDatasetId id, Instant now, int expectedPages,
+            Map<String, String> snapshots) {
+        var schema = typedTrainingSchema();
+        String logical = java.util.HexFormat.of().formatHex(org.pangrova.protocol.type.TabularVectorSchemaContract.commitment(
+                schema, typedColumns()).toByteArray());
+        return new GenerationJob(id.tenantId(), "training-export-job", "training-dataset/" + SHA,
+                GenerationOutputTypeIds.TABULAR_EXPORT, "generation", "lake.raw.source", "42",
+                GenerationExecutionKind.EXPORT, GenerationDependencySet.sourceSnapshotsWithTypedOutputSchema(snapshots,
+                        Sha256Digests.sha256Hex(schema.toByteArray()), logical),
+                GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, "s3://warehouse/training-generation",
+                "pangrova.tabular-export.arrow-stream", 1, 0, java.util.HexFormat.of().formatHex(
+                        org.pangrova.protocol.capability.BuiltInCapabilityCatalog.tabularExportFormat()
+                                .getSchemaSha256().toByteArray()),
+                "native-build", "", "training-export-job", expectedPages, 0, GenerationJobState.QUEUED, 0, now, now, now);
     }
 
     private static io.substrait.proto.NamedStruct trainingSchema() {

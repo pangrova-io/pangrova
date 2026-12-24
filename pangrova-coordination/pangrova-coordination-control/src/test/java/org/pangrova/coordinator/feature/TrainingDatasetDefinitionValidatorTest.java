@@ -947,6 +947,30 @@ class TrainingDatasetDefinitionValidatorTest {
         assertThatThrownBy(() -> configured.validate(fixture)).hasMessageContaining("singleton SNAPSHOT");
     }
 
+    @Test
+    void observedTypedCandidateCannotBecomePublicOrChangeItsImmutableDefinition() {
+        String fixture = DEFINITION.replace("id,label", "payload")
+                .replace("\"id\":\"BIGINT\",\"label\":\"VARCHAR\"", "\"payload\":\"VECTOR(3)\"");
+        var configured = new TrainingDatasetDefinitionValidator(true);
+        String inventory = "a".repeat(64);
+        var enrolled = configured.enrollTypedMaterializedQualification(fixture, inventory);
+        assertThat(configured.restoreTypedMaterializedQualification(stored(enrolled, enrolled.canonicalJson())))
+                .isEqualTo(enrolled);
+        assertThat(org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification.inventory(
+                enrolled.canonicalJson())).contains(inventory);
+        assertThatThrownBy(() -> configured.validatePublic(enrolled.canonicalJson(), false, true))
+                .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+        assertThatThrownBy(() -> configured.restoreTypedMaterializedQualification(stored(enrolled,
+                enrolled.canonicalJson().replace(inventory, "b".repeat(64)))))
+                .hasMessageContaining("immutable definition");
+        assertThatThrownBy(() -> configured.enrollTypedMaterializedQualification(fixture, "A".repeat(64)))
+                .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+        assertThatThrownBy(() -> configured.enrollTypedMaterializedQualification(DEFINITION, inventory))
+                .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+        assertThatThrownBy(() -> validator.enrollTypedMaterializedQualification(fixture, inventory))
+                .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+    }
+
     private static io.substrait.proto.NamedStruct vectorSchema(io.substrait.proto.Type physicalType) {
         return io.substrait.proto.NamedStruct.newBuilder().addNames("payload")
                 .setStruct(io.substrait.proto.Type.Struct.newBuilder()

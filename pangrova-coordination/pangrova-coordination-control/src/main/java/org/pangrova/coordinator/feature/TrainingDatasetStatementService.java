@@ -12,6 +12,7 @@ import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.ai.control.enums.CatalogExportKind;
 import org.pangrova.ai.control.enums.FeatureSplitKind;
+import org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
@@ -418,6 +419,13 @@ public final class TrainingDatasetStatementService {
         return createCandidate(statement, session, DatasetCreationMode.MATERIALIZED_QUALIFICATION);
     }
 
+    /** Controlled process-only typed singleton candidate, never a public release admission. */
+    @org.pangrova.common.api.annotation.Internal
+    public Version createTypedMaterializedQualificationCandidate(CreateTrainingDatasetStatement statement,
+            QuerySession session) {
+        return createCandidate(statement, session, DatasetCreationMode.TYPED_MATERIALIZED_QUALIFICATION);
+    }
+
     /** Establishes the immutable internal definition. Creating one does not issue a hold or confer read authority. */
     @org.pangrova.common.api.annotation.Internal
     public Version createDeclaredPartitionCandidate(CreateTrainingDatasetStatement statement, QuerySession session) {
@@ -578,12 +586,15 @@ public final class TrainingDatasetStatementService {
         Key key = key(statement.datasetName(), statement.version(), session);
         var id = key.id();
         access.checkCanCreateTable(session.userIdentity(), id.catalogName(), id.schemaName(), id.datasetName());
-        var definition = mode == DatasetCreationMode.MATERIALIZED_QUALIFICATION
-                ? validator.validateMaterializedQualification(statement.definitionJson())
-                : mode == DatasetCreationMode.PUBLIC
-                        ? validator.validatePublic(statement.definitionJson(),
-                                servingPolicy.publicMaterializedEnabled(), servingPolicy.typedMaterializedEnabled())
-                        : validator.validate(statement.definitionJson());
+        var definition = switch (mode) {
+            case MATERIALIZED_QUALIFICATION -> validator.validateMaterializedQualification(statement.definitionJson());
+            case TYPED_MATERIALIZED_QUALIFICATION -> validator.enrollTypedMaterializedQualification(
+                    statement.definitionJson(), servingPolicy.observedTypedInventory().orElseThrow(() ->
+                            invalid("Private typed qualification requires its observed process inventory")));
+            case PUBLIC -> validator.validatePublic(statement.definitionJson(),
+                    servingPolicy.publicMaterializedEnabled(), servingPolicy.typedMaterializedEnabled());
+            case QUALIFICATION -> validator.validate(statement.definitionJson());
+        };
         if (mode == DatasetCreationMode.PUBLIC) {
             validator.requireProducerSourceConsistency(definition);
         }
@@ -667,7 +678,8 @@ public final class TrainingDatasetStatementService {
             planner.validatePublicMaterializedDestination(id.catalogName(), id.tenantId());
         }
         if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
-            requireTypedMaterializedSources(members.stream().map(DatasetSourceHold::source).toList());
+            requireTypedDefinitionInventory(definition.canonicalJson(),
+                    members.stream().map(DatasetSourceHold::source).toList());
         }
         var primary = members.get(0);
         var candidate = new TrainingDatasetVersion(id, key.version(), principal(session),
@@ -1819,7 +1831,8 @@ public final class TrainingDatasetStatementService {
                 version.definition().retainedMaterializedVector(statuses.size()),
                 version.definition().privateMaterializedVector(statuses.size()),
                 typedMaterialized(logical.schemaJson(), version.definition().strategy())
-                        ? Optional.of(requireTypedMaterializedSources(sources(statuses))) : Optional.empty());
+                        ? Optional.of(requireTypedDefinitionInventory(logical.definitionJson(), sources(statuses)))
+                        : Optional.empty());
         statuses.forEach(member -> {
             checkOwner.run();
             retention.validate(version, member, statuses.size());
@@ -1844,7 +1857,11 @@ public final class TrainingDatasetStatementService {
             var version = requireVersion(key);
             var stored = authorizeSource(version, logical, session);
             authorizeTarget(key, session);
-            if (!version.definition().privateMaterializedVector(stored.size())
+            if (DatasetTypedMaterializedQualification.inventory(logical).isPresent()) {
+                requireTypedDefinitionInventory(logical.definitionJson(), sources(stored));
+            }
+            if (!(version.definition().privateMaterializedVector(stored.size())
+                        || DatasetTypedMaterializedQualification.inventory(logical).isPresent())
                     || !version.definition().retentionUntil().isAfter(clock.instant())) {
                 throw invalid("Materialized qualification requires an unexpired retained input vector");
             }
@@ -2180,12 +2197,16 @@ public final class TrainingDatasetStatementService {
             List<SourceHoldStatus> stored, QuerySession session, Runnable checkOwner,
             boolean heldOss, boolean publicOssPublication) {
         checkOwner.run();
-        var mode = storedCreationMode(version.definition(), stored.size());
-        var definition = mode == DatasetCreationMode.MATERIALIZED_QUALIFICATION
-                ? validator.validateMaterializedQualification(candidate.definitionJson())
-                : validator.validatePublic(candidate.definitionJson(),
-                        version.definition().publicMaterializedVector(stored.size())
-                                && servingPolicy.publicMaterializedEnabled(), servingPolicy.typedMaterializedEnabled());
+        var mode = DatasetTypedMaterializedQualification.inventory(candidate).isPresent()
+                ? DatasetCreationMode.TYPED_MATERIALIZED_QUALIFICATION
+                : storedCreationMode(version.definition(), stored.size());
+        var definition = switch (mode) {
+            case MATERIALIZED_QUALIFICATION -> validator.validateMaterializedQualification(candidate.definitionJson());
+            case TYPED_MATERIALIZED_QUALIFICATION -> validator.restoreTypedMaterializedQualification(candidate);
+            default -> validator.validatePublic(candidate.definitionJson(),
+                    version.definition().publicMaterializedVector(stored.size())
+                            && servingPolicy.publicMaterializedEnabled(), servingPolicy.typedMaterializedEnabled());
+        };
         requirePersistedDefinition(candidate, version, definition);
         var selectedSession = sourceSession(session, definition);
         var contexts = definition.sources().stream()
@@ -2219,7 +2240,7 @@ public final class TrainingDatasetStatementService {
         var output = validator.verifyCompiled(definition, compiled);
         if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
             requireTypedCompilation(compiled, contexts.size());
-            requireTypedMaterializedSources(sources(stored));
+            requireTypedDefinitionInventory(candidate.definitionJson(), sources(stored));
         }
         if (!output.sha256().equals(version.definition().outputSchemaSha256())
                 || !compiled.outputNames().equals(version.definition().columns())
@@ -2326,7 +2347,20 @@ public final class TrainingDatasetStatementService {
 
     /** Explicit zero-row metadata discovery; no object URI, read lease or Worker task is issued. */
     public VersionDescription describeEmptyResult(Key key, QuerySession session) {
-        var description = describeVersion(key, session);
+        return describeEmptyResult(key, session, MaterializedReadAdmission.ORDINARY);
+    }
+
+    /** Exact empty schema observation in the same private typed qualification process. */
+    @org.pangrova.common.api.annotation.Internal
+    public VersionDescription describeEmptyTypedQualificationResult(Key key, QuerySession session) {
+        if (DatasetTypedMaterializedQualification.inventory(requireOwner(key, session)).isEmpty()) {
+            throw invalid("Empty typed qualification requires its original private candidate");
+        }
+        return describeEmptyResult(key, session, MaterializedReadAdmission.QUALIFICATION);
+    }
+
+    private VersionDescription describeEmptyResult(Key key, QuerySession session, MaterializedReadAdmission admission) {
+        var description = describeVersion(key, session, admission);
         var version = description.version();
         if (version.definition().strategy() != TrainingDatasetReadStrategy.MATERIALIZED
                 || version.state() != TrainingDatasetState.PUBLISHED
@@ -2430,12 +2464,16 @@ public final class TrainingDatasetStatementService {
         Version version = requireVersion(key);
         var members = authorizeSource(version, candidate, session);
         authorizeTarget(key, session);
-        boolean qualifiedCandidate = version.definition().privateMaterializedVector(members.size());
+        boolean typedCandidate = DatasetTypedMaterializedQualification.inventory(candidate).isPresent();
+        boolean qualifiedCandidate = version.definition().privateMaterializedVector(members.size()) || typedCandidate;
+        if (typedCandidate && !typedMaterialized(candidate.schemaJson(), version.definition().strategy())) {
+            throw invalid("Private typed qualification lost its original VECTOR declaration");
+        }
         if (typedMaterialized(candidate.schemaJson(), version.definition().strategy())) {
-            requireTypedMaterializedSources(sources(members));
-            if (admission != MaterializedReadAdmission.ORDINARY) {
-                throw invalid("Typed materialized Dataset requires its original public release");
+            if (typedCandidate != (admission == MaterializedReadAdmission.QUALIFICATION)) {
+                throw invalid("Typed materialized Dataset requires its original private or public release");
             }
+            requireTypedDefinitionInventory(candidate.definitionJson(), sources(members));
         }
         if (version.definition().publicMaterializedVector(members.size())) {
             if (admission != MaterializedReadAdmission.ORDINARY) {
@@ -2510,7 +2548,7 @@ public final class TrainingDatasetStatementService {
         jobs.loadAuthorizedDispatchSpec(job.tenantId(), job.jobId());
         storageAuthority.requireCurrent(version);
         var retained = validateRetainedSource(version);
-        if (typedJob(job)) requireTypedMaterializedSources(sources(retained));
+        if (typedJob(job)) requireTypedVersionInventory(version, sources(retained));
         return version;
     }
 
@@ -2535,7 +2573,7 @@ public final class TrainingDatasetStatementService {
             if (!storage.getRequireS3Version() || storage.getExactRevisionScopeSha256().size() != 32) {
                 return Optional.empty();
             }
-            return Optional.of(requireTypedMaterializedSources(sources(lifecycle.sourceHolds(
+            return Optional.of(requireTypedVersionInventory(version, sources(lifecycle.sourceHolds(
                     version.definition().key()))));
         }
         if (!(compute ? servingPolicy.computeExportEnabled() : servingPolicy.terminalExportEnabled())
@@ -2726,7 +2764,7 @@ public final class TrainingDatasetStatementService {
                         requireOwner(key, session).schemaJson(), snapshots, manifest.dependencySet()) : List
                         .<org.pangrova.protocol.v2.ResultColumnLogicalType>of();
         if (!typed.isEmpty()) {
-            inventory = Optional.of(requireTypedMaterializedSources(sources(lifecycle.sourceHolds(key))));
+            inventory = Optional.of(requireTypedVersionInventory(version, sources(lifecycle.sourceHolds(key))));
         }
         return new PublishedPage(version, manifest, page, snapshots, inventory, typed);
     }
@@ -2767,7 +2805,7 @@ public final class TrainingDatasetStatementService {
         var job = jobs.findJob(key.id().tenantId(), export.jobId()).orElseThrow();
         if (job.state() == GenerationJobState.PUBLISHED) {
             var retained = validateRetainedSource(version);
-            if (typedJob(job)) requireTypedMaterializedSources(sources(retained));
+            if (typedJob(job)) requireTypedVersionInventory(version, sources(retained));
             if (version.definition().publicMaterializedVector(retained.size())) {
                 // Automatic reconciliation must still use the independently accepted release.
                 // An unavailable release leaves the existing publication retry obligation intact.
@@ -3218,6 +3256,9 @@ public final class TrainingDatasetStatementService {
 
     private List<TrainingDatasetLifecycleStore.SourceHoldStatus> authorizePublicSources(Version version,
             TrainingDatasetVersion logical, QuerySession session) {
+        if (DatasetTypedMaterializedQualification.inventory(logical).isPresent()) {
+            throw invalid("Private typed Dataset qualification has no public publication or read route");
+        }
         if (TrainingDatasetDefinitionValidator.isDeclaredPartition(logical)) {
             throw invalid("Declared partition has no ordinary Dataset publication or read route");
         }
@@ -3259,6 +3300,23 @@ public final class TrainingDatasetStatementService {
         }
         DurableTabularExportPlanner.typedOutputColumns(compiled,
                 DurableTabularExportPlanner.trainingOutputSchema(compiled), true);
+    }
+
+    private String requireTypedVersionInventory(Version version, List<Source> sources) {
+        var key = version.definition().key();
+        var logical = catalog.findTrainingDataset(key.id(), key.version()).orElseThrow(() ->
+                invalid("Private typed qualification lost its original logical definition"));
+        return requireTypedDefinitionInventory(logical.definitionJson(), sources);
+    }
+
+    private String requireTypedDefinitionInventory(String canonical, List<Source> sources) {
+        var candidate = DatasetTypedMaterializedQualification.inventory(canonical);
+        if (candidate.isEmpty()) return requireTypedMaterializedSources(sources);
+        if (sources.size() != 1 || !"s3".equals(java.net.URI.create(sources.get(0).location()).getScheme())
+                || !servingPolicy.matchesObservedTypedCandidate(candidate.orElseThrow(), sources.get(0).format())) {
+            throw invalid("Private typed qualification differs from its observed exact original inventory");
+        }
+        return candidate.orElseThrow();
     }
 
     private String requireTypedMaterializedSources(List<Source> sources) {

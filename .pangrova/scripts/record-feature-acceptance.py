@@ -22,6 +22,8 @@ ANN_METHODS = {
 }
 ANN_CASES = {(ANN_PACKAGE + suite, method) for suite, method in ANN_METHODS}
 ANN_ROLES = {"coordinator", "local-worker-1", "cli"}
+TYPED_SINGLETON_CASES = {(PACKAGE + "IndependentTypedMaterializedDatasetE2ETest",
+                          "actualPrivateTypedOutputQualifiesAnIndependentFreshPublicVersion")}
 
 
 def suite_class(suite, method):
@@ -57,6 +59,9 @@ FEATURES = (
      "Materialization retains the original selections from Iceberg, Paimon and Lance"),
     ("Materialized Dataset", "local", "IndependentMaterializedDatasetE2ETest",
      "retainedMaterializedVectorPublishesAndReplaysBoundedNativeOutput", "Retained output pages reopen"),
+    ("Typed materialized Dataset on S3", "Versioned MinIO (fixture-signed)",
+     "IndependentTypedMaterializedDatasetE2ETest", "actualPrivateTypedOutputQualifiesAnIndependentFreshPublicVersion",
+     "Original generated VECTOR export, full and reordered Flight ranges, exact empty schema, fresh signed public role"),
     ("Iceberg retained Tensor Dataset on OSS", "OSS wire fixture (fixture-signed)",
      "IndependentOssTensorDatasetE2ETest", "icebergOssOriginalTensorSnapshotSurvivesAppendAndRetirement",
      "Installed SDK reads exact old Native Flight tensors; wrong manifest and retired reads are rejected"),
@@ -240,9 +245,11 @@ def case_observation(case, filename, checksum, manifest_hash, native_hash, origi
             return {**evidence, "status": "different-runtime"}
         roles.setdefault(role, set()).add(int(pid))
     evidence["processes"] = {role: sorted(pids) for role, pids in sorted(roles.items())}
-    # Only the explicitly mapped independent ANN scenarios use a single Worker.
+    # Independent ANN and the exact signed singleton typed scenario use one Worker.
+    # The latter retains its original remote generated storage grant and Worker incarnation.
     # All other features continue to require the original four-role topology.
-    expected_roles = ANN_ROLES if (case.get("classname"), evidence["method"]) in ANN_CASES else ROLES
+    expected_roles = ANN_ROLES if (case.get("classname"), evidence["method"]) in (
+        ANN_CASES | TYPED_SINGLETON_CASES) else ROLES
     failed = case.find("failure") is not None or case.find("error") is not None
     if failed:
         return {**evidence, "status": "failed" if expected_roles.issubset(roles) else "failed-before-topology"}

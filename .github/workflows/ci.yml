@@ -499,7 +499,7 @@ jobs:
                        IndependentIcebergWriteE2ETest IndependentPaimonCompactionE2ETest \
                        'CopySourceReadHttpE2ETest#privateTicketStagesExactVersionAndRestartsFromManagedBytes' \
                        IndependentDatasetSnapshotE2ETest IndependentPhysicalDatasetE2ETest \
-                       IndependentLancePartitionDatasetE2ETest IndependentMaterializedDatasetE2ETest \
+                       IndependentLancePartitionDatasetE2ETest IndependentMaterializedDatasetE2ETest IndependentTypedMaterializedDatasetE2ETest \
                        'IndependentMixedPhysicalDatasetE2ETest#exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses+exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses+threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs+threeFormatMaterializationRetainsTheOriginalSelections' \
                        'PaimonMixedDatasetServiceIntegrationTest#originalStageWorkerVersionsDriveOrdinaryDerivedDatasetPublication' \
                        'IndependentDerivedStageMediaE2ETest#approvedDerivedMediaAndItsSqlRowsReopenThenDenyWithdrawnLineage+retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows+versionedS3GeneratedValuesBindTheOriginalStageInputThroughPrivateWitnessAndSdk+versionedOssGeneratedValuesReadOriginalInputThroughNativeSdkWireAndInstalledSdk' \

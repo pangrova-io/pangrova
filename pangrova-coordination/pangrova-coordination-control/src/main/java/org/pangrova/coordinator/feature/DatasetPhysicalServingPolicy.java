@@ -48,11 +48,30 @@ public final class DatasetPhysicalServingPolicy {
     private final Optional<Qualification> publicMaterializedRelease;
     private final Optional<Qualification> publicS3BlobReadRelease;
     private final Optional<Qualification> typedMaterializedRelease;
+    private final Optional<ObservedTypedCandidate> observedTypedCandidate;
+
+    /** Process-only preflight observation; deliberately not a trusted public release. */
+    private record ObservedTypedCandidate(String coordinator, String inventory, Set<ConnectorFormat> formats) {
+        private ObservedTypedCandidate {
+            if (!Sha256Digests.isSha256Hex(coordinator) || !Sha256Digests.isSha256Hex(inventory)
+                    || formats.isEmpty()) {
+                throw new IllegalArgumentException("Typed candidate requires observed exact deployment identity");
+            }
+            formats = Set.copyOf(formats);
+        }
+    }
 
     private DatasetPhysicalServingPolicy(Optional<Qualification> release, Optional<Qualification> singletonRelease,
             Optional<Qualification> terminalExportRelease, Optional<Qualification> computeExportRelease,
             Optional<Qualification> publicMaterializedRelease, Optional<Qualification> singletonTerminalExportRelease,
-            Optional<Qualification> publicS3BlobReadRelease, Optional<Qualification> typedMaterializedRelease) {
+            Optional<Qualification> publicS3BlobReadRelease, Optional<Qualification> typedMaterializedRelease,
+            Optional<ObservedTypedCandidate> observedTypedCandidate) {
+        this.observedTypedCandidate = observedTypedCandidate;
+        if (observedTypedCandidate.isPresent() && (typedMaterializedRelease.isPresent()
+                || release.isPresent() || singletonRelease.isPresent() || publicMaterializedRelease.isPresent()
+                || publicS3BlobReadRelease.isPresent())) {
+            throw new IllegalArgumentException("Private typed observation cannot activate public release");
+        }
         this.typedMaterializedRelease = typedMaterializedRelease;
         typedMaterializedRelease.ifPresent(typed -> {
             if (typed.sourceCohorts().stream().anyMatch(cohort -> cohort.size() != 1)
@@ -85,7 +104,8 @@ public final class DatasetPhysicalServingPolicy {
     public static DatasetPhysicalServingPolicy unavailable() {
         return new DatasetPhysicalServingPolicy(
                 Optional.empty(), Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
+                Optional.empty());
     }
 
     /** Consumed by a release owner only, with the independently observed current artifact identity. */
@@ -97,7 +117,8 @@ public final class DatasetPhysicalServingPolicy {
         }
         return new DatasetPhysicalServingPolicy(
                 Optional.of(proof), Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
+                Optional.empty());
     }
 
     /** A separate positive same-release terminal export observation; it never enables public physical reads. */
@@ -114,7 +135,8 @@ public final class DatasetPhysicalServingPolicy {
         return new DatasetPhysicalServingPolicy(
                 release, singletonRelease, Optional.of(proof), computeExportRelease,
                 publicMaterializedRelease, singletonTerminalExportRelease,
-                publicS3BlobReadRelease, typedMaterializedRelease);
+                publicS3BlobReadRelease, typedMaterializedRelease,
+                observedTypedCandidate);
     }
 
     /** Independent same-release retained compute evidence, not inferred from terminal output acceptance. */
@@ -131,7 +153,8 @@ public final class DatasetPhysicalServingPolicy {
         return new DatasetPhysicalServingPolicy(
                 release, singletonRelease, terminalExportRelease, Optional.of(proof),
                 publicMaterializedRelease, singletonTerminalExportRelease,
-                publicS3BlobReadRelease, typedMaterializedRelease);
+                publicS3BlobReadRelease, typedMaterializedRelease,
+                observedTypedCandidate);
     }
 
     /** Separate full-chain release evidence for the ordinary materialized Dataset serving route. */
@@ -146,7 +169,8 @@ public final class DatasetPhysicalServingPolicy {
             throw new IllegalArgumentException("Materialized Dataset qualification belongs to another release");
         }
         return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
-                Optional.of(proof), singletonTerminalExportRelease, publicS3BlobReadRelease, typedMaterializedRelease);
+                Optional.of(proof), singletonTerminalExportRelease, publicS3BlobReadRelease, typedMaterializedRelease,
+                observedTypedCandidate);
     }
 
     /** Separate S3 singleton qualification; a same-format vector grant cannot stand in for it. */
@@ -165,7 +189,8 @@ public final class DatasetPhysicalServingPolicy {
         }
         return new DatasetPhysicalServingPolicy(release, Optional.of(proof), terminalExportRelease,
                 computeExportRelease, publicMaterializedRelease, singletonTerminalExportRelease,
-                publicS3BlobReadRelease, typedMaterializedRelease);
+                publicS3BlobReadRelease, typedMaterializedRelease,
+                observedTypedCandidate);
     }
 
     /** Only one exact retained source at the terminal sink. No shuffle or physical serving authority. */
@@ -176,7 +201,8 @@ public final class DatasetPhysicalServingPolicy {
             throw new IllegalArgumentException("Singleton terminal export requires its original release");
         }
         return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
-                publicMaterializedRelease, Optional.of(proof), publicS3BlobReadRelease, typedMaterializedRelease);
+                publicMaterializedRelease, Optional.of(proof), publicS3BlobReadRelease, typedMaterializedRelease,
+                observedTypedCandidate);
     }
 
     /** A public media window requires its own same-release evidence in addition to the retained page grant. */
@@ -195,7 +221,7 @@ public final class DatasetPhysicalServingPolicy {
         }
         return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
                 publicMaterializedRelease, singletonTerminalExportRelease,
-                Optional.of(proof), typedMaterializedRelease);
+                Optional.of(proof), typedMaterializedRelease, observedTypedCandidate);
     }
 
     /** Only independent full-chain typed export/read acceptance may open singleton VECTOR materialization. */
@@ -205,7 +231,30 @@ public final class DatasetPhysicalServingPolicy {
             throw new IllegalArgumentException("Typed materialized Dataset requires independent same-release evidence");
         }
         return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
-                publicMaterializedRelease, singletonTerminalExportRelease, publicS3BlobReadRelease, Optional.of(proof));
+                publicMaterializedRelease, singletonTerminalExportRelease, publicS3BlobReadRelease, Optional.of(proof),
+                observedTypedCandidate);
+    }
+
+    /** Only a disposable private qualification process installs an observed runtime inventory. */
+    public DatasetPhysicalServingPolicy withObservedTypedCandidate(String coordinator, String inventory,
+            Set<ConnectorFormat> formats) {
+        if (observedTypedCandidate.isPresent() || typedMaterializedRelease.isPresent()
+                || release.isPresent() || singletonRelease.isPresent() || publicMaterializedRelease.isPresent()
+                || publicS3BlobReadRelease.isPresent()) {
+            throw new IllegalArgumentException("Private typed observation is not public qualification");
+        }
+        return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
+                publicMaterializedRelease, singletonTerminalExportRelease, publicS3BlobReadRelease,
+                typedMaterializedRelease, Optional.of(new ObservedTypedCandidate(coordinator, inventory, formats)));
+    }
+
+    Optional<String> observedTypedInventory() {
+        return observedTypedCandidate.map(ObservedTypedCandidate::inventory);
+    }
+
+    boolean matchesObservedTypedCandidate(String inventory, String format) {
+        return observedTypedCandidate.filter(observed -> Sha256Digests.equalSha256(observed.inventory(), inventory)
+                && observed.formats().contains(ConnectorFormat.fromFormatName(format))).isPresent();
     }
 
     boolean typedMaterializedEnabled() { return typedMaterializedRelease.isPresent(); }

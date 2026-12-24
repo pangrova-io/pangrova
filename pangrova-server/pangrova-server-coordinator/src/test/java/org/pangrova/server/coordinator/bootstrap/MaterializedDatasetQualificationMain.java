@@ -70,12 +70,15 @@ public final class MaterializedDatasetQualificationMain {
 
     public record Publication(String manifest, long rows) {}
 
-    public enum Probe { TERMINAL, COMPUTE, SINGLETON_TERMINAL }
+    public enum Probe { TERMINAL, COMPUTE, SINGLETON_TERMINAL, TYPED_SINGLETON }
 
     public record Preflight(String coordinator, String roles, String nativeLibrary, String worker, String inventory,
             Map<String, String> snapshots, Probe probe) {}
 
     public record MixedInput(UserIdentity actor, String tenant, Map<String, String> snapshots) {}
+
+    public record TypedInput(UserIdentity actor, String tenant, Map<String, String> snapshots,
+            String sourceQuery, Map<String, String> schema, List<String> columns, long rows) {}
 
     public record MixedPublication(String manifest, long rows, String job, String generation) {}
 
@@ -99,6 +102,8 @@ public final class MaterializedDatasetQualificationMain {
             bootstrap.start();
             if (probe == null) {
                 qualify(bootstrap, directory);
+            } else if (probe.probe() == Probe.TYPED_SINGLETON) {
+                qualifyTyped(bootstrap, directory, probe);
             } else if (probe.probe() != Probe.SINGLETON_TERMINAL) {
                 qualifyMixed(bootstrap, directory, probe);
             }
@@ -137,9 +142,75 @@ public final class MaterializedDatasetQualificationMain {
                             Set.of(Set.of(ConnectorFormat.ICEBERG))));
             case TERMINAL -> base.withQualifiedTerminalExport(coordinator, candidate);
             case COMPUTE -> base.withQualifiedComputeExport(coordinator, candidate);
+            case TYPED_SINGLETON -> base.withObservedTypedCandidate(coordinator, digest, Set.of(ConnectorFormat.ICEBERG));
         };
         return new CoordinatorBootstrap(config, state, null, null, null,
                 new CoordinatorQueryReleasePolicies(Optional.empty(), Optional.of(privateOnly)));
+    }
+
+    /** A private fixture supplies original frozen generated input; this process only observes real output. */
+    private static void qualifyTyped(CoordinatorBootstrap bootstrap, Path directory, Preflight probe)
+            throws Exception {
+        qualifyTypedCase(bootstrap, directory.resolve("rows"), probe, false);
+        qualifyTypedCase(bootstrap, directory.resolve("empty"), probe, true);
+        Files.createFile(directory.resolve("complete"));
+    }
+
+    private static void qualifyTypedCase(CoordinatorBootstrap bootstrap, Path directory, Preflight probe, boolean empty)
+            throws Exception {
+        Path request = directory.resolve("typed.json");
+        waitFor(() -> Files.isRegularFile(request), "registered typed candidate source");
+        var input = JsonMapperFactory.shared().readValue(request.toFile(), TypedInput.class);
+        if (input.snapshots().size() != 1 || !probe.snapshots().equals(input.snapshots())
+                || input.rows() < 0 || input.rows() > 128 || empty != (input.rows() == 0) || input.columns().isEmpty()
+                || !input.schema().keySet().equals(Set.copyOf(input.columns()))) {
+            throw new IllegalStateException("Typed probe differs from its one bounded retained source");
+        }
+        String[] source = input.snapshots().keySet().iterator().next().split("\\.", -1);
+        if (source.length != 3 || java.util.Arrays.stream(source).anyMatch(String::isBlank)) {
+            throw new IllegalStateException("Invalid private typed source name");
+        }
+        var caller = new QuerySession(UUID.randomUUID().toString(), Map.of("catalog", source[0], "schema", source[1]),
+                input.actor(), input.tenant(), Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(), false,
+                java.util.OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+        var services = bootstrap.datasetQualificationServices();
+        var observed = persistedReceipts(bootstrap);
+        String dataset = DATASET + "_typed_" + (empty ? "empty" : "rows");
+        var name = Identifier.of(source[0], source[1], dataset);
+        var key = TrainingDatasetStatementService.key(name, 1, caller);
+        var query = bootstrap.getQueryManager();
+        String definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
+                "source_snapshots", input.snapshots(), "source_query", input.sourceQuery(),
+                "schema", input.schema(), "lineage", input.snapshots().keySet(),
+                "retention_until_epoch_ms", Instant.now().plus(Duration.ofMinutes(15)).toEpochMilli(),
+                "read_strategy", "MATERIALIZED"));
+        var statement = new CreateTrainingDatasetStatement(name, 1, false, definition);
+        admitted(query, caller, session -> services.statements().createTypedMaterializedQualificationCandidate(
+                statement, session));
+        var published = awaitPublished(services.statements(), query, caller, key);
+        var export = published.export().orElseThrow();
+        long rows = published.published().orElseThrow().rowCount();
+        String manifest = published.readManifestSha256().orElseThrow();
+        if (rows != input.rows() || observed.sourceHolds(key).size() != 1) {
+            throw new IllegalStateException("Typed export lost the original retained source or rows");
+        }
+        write(directory.resolve("published.json"), new MixedPublication(manifest, rows, export.jobId(), export.generation()));
+        if (rows == 0) {
+            var description = admitted(query, caller,
+                    session -> services.statements().describeEmptyTypedQualificationResult(key, session));
+            write(directory.resolve("empty.json"), description.arrowSchema().orElseThrow());
+            waitFor(() -> Files.isRegularFile(directory.resolve("empty.consumed")), "exact empty schema oracle");
+        } else {
+            read(services, observed, caller, directory, source[0], source[1], dataset, manifest, 0, rows, "full", input.columns());
+            if (rows > 2) {
+                var reversed = new java.util.ArrayList<>(input.columns());
+                java.util.Collections.reverse(reversed);
+                read(services, observed, caller, directory, source[0], source[1], dataset, manifest,
+                        1, rows - 1, "range", List.copyOf(reversed));
+            }
+        }
+        Files.createFile(directory.resolve("complete"));
     }
 
     private static void qualifyMixed(CoordinatorBootstrap bootstrap, Path directory, Preflight probe)
@@ -283,8 +354,16 @@ public final class MaterializedDatasetQualificationMain {
             Path directory, String destination, String schema, String dataset, String manifest,
             long start, long stop, String kind)
             throws Exception {
+        read(services, observed, caller, directory, destination, schema, dataset, manifest, start, stop, kind,
+                List.of("id"));
+    }
+
+    private static void read(QueryBootstrap.DatasetQualificationServices services,
+            TrainingDatasetLifecycleStore observed, QuerySession caller, Path directory, String destination,
+            String schema, String dataset, String manifest, long start, long stop, String kind, List<String> columns)
+            throws Exception {
         var range = new TrainingDatasetReadService.Range(destination, schema, dataset, 1, manifest, "all", 0,
-                TrainingDatasetLifecycleStore.ORDER_VERSION, start, stop, List.of("id"));
+                TrainingDatasetLifecycleStore.ORDER_VERSION, start, stop, columns);
         var page = services.reads().nextMaterializedQualificationPage(range, caller);
         if (page.pageStop() != stop) throw new IllegalStateException("Expected one bounded fixture page");
         var opened = services.reads().openMaterializedQualificationRange(range, caller).toCompletableFuture()

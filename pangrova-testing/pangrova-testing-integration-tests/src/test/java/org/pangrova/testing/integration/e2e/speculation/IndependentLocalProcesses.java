@@ -1364,6 +1364,52 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return directory;
     }
 
+    /** Keep original exact signed generated Worker bindings; only the disposable Coordinator fixture changes. */
+    Path startTypedMaterializationProbe(Map<String, String> snapshots, String materializedRoot) throws Exception {
+        if (artifactRoot == null || !Path.of(artifactRoot).isAbsolute() || !materializedRoot.startsWith("s3://")) {
+            throw new IllegalArgumentException("Typed fixture requires original local generated artifacts and S3 output");
+        }
+        var initial = acceptedWorkers.get(workerId(1)).request();
+        byte[] inventory = CapabilityInventoryCodec.decode(initial.capabilityInventory()).toByteArray();
+        var selected = new java.util.concurrent.atomic.AtomicReference<Path>();
+        restartStageCoordinatorKeepingWorkers(() -> {
+            coordinator = null;
+            coordinatorQualification = null;
+            // Original generated input is already published with an immutable absolute local URI.
+            // Switch only future tabular export output to its authorized S3 warehouse.
+            artifactRoot = materializedRoot;
+            Path directory = enableCoordinatorQualification(MaterializedDatasetQualificationMain.class,
+                    "pangrova.test.materialized-qualification", "typed-materialized");
+            Files.write(directory.resolve("registered-worker.pb"), inventory);
+            MaterializedDatasetQualificationMain.write(directory.resolve("preflight.json"),
+                    new MaterializedDatasetQualificationMain.Preflight(
+                            LocalRuntimeArtifacts.hash(artifacts.roleArtifact("coordinator")), artifacts.manifestSha256(),
+                            artifacts.nativeSha256(), initial.workerId(), LocalRuntimeArtifacts.hash(
+                                    directory.resolve("registered-worker.pb")), snapshots,
+                            MaterializedDatasetQualificationMain.Probe.TYPED_SINGLETON));
+            Files.createDirectory(directory.resolve("rows"));
+            Files.createDirectory(directory.resolve("empty"));
+            selected.set(directory);
+        });
+        return java.util.Objects.requireNonNull(selected.get());
+    }
+
+    /** Only after actual typed private output observation, preserve every existing independent release role. */
+    void restartWithTypedMaterializedAcceptance(Path report) throws Exception {
+        var registration = acceptedWorkers.get(workerId(1)).request();
+        var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
+        Path root = Files.createDirectory(workspace.resolve("typed-materialized-release"));
+        var added = LocalReleaseEvidence.DATASET.signedArguments(root, artifacts,
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), "ICEBERG",
+                Map.of(TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED, report), inventory);
+        var roles = new ArrayList<>(coordinatorReleaseArguments);
+        roles.addAll(added);
+        restartStageCoordinatorKeepingWorkers(() -> {
+            coordinatorQualification = null;
+            coordinatorReleaseArguments = List.copyOf(roles);
+        });
+    }
+
     void requireCoordinatorAlive() {
         requireAlive(coordinator);
     }

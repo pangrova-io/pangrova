@@ -94,6 +94,26 @@ class FeatureAcceptanceTest(unittest.TestCase):
             self.assertEqual(status(), "not-run")
             self.path.unlink()
 
+    def test_typed_singleton_requires_its_own_exact_independent_worker(self):
+        feature = "Typed materialized Dataset on S3"
+        _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == feature)
+        self.name = capture.PACKAGE + suite
+        self.path = self.root / f"TEST-{self.name}.xml"
+        self.method = method
+
+        def status():
+            return next(row["status"] for row in capture.matrix(self.args)["features"] if row["feature"] == feature)
+
+        self.write(roles=["coordinator", "cli"])
+        self.assertEqual(status(), "unverified-topology")
+        self.write(roles=sorted(capture.ANN_ROLES))
+        self.assertEqual(status(), "observed-local")
+        self.write(roles=sorted(capture.ANN_ROLES), outcome="failure")
+        self.assertEqual(status(), "failed")
+        self.method = "anotherTypedCase"
+        self.write(roles=sorted(capture.ANN_ROLES))
+        self.assertEqual(status(), "not-run")
+
     def test_qualified_oss_features_require_their_own_exact_client_case(self):
         for feature in ("Registered Iceberg on OSS", "Registered Paimon on OSS",
                         "Managed Iceberg scalar SQL on OSS", "Managed Paimon scalar SQL on OSS",

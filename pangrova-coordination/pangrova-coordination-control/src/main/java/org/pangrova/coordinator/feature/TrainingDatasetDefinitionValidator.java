@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetDefinitionJson;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
@@ -187,6 +188,52 @@ final class TrainingDatasetDefinitionValidator {
             throw invalid("Materialized qualification requires multiple retained inputs");
         }
         return definition;
+    }
+
+    Definition enrollTypedMaterializedQualification(String raw, String inventory) {
+        var base = validatePublic(raw, false, true);
+        if (base.strategy() != TrainingDatasetReadStrategy.MATERIALIZED || base.sources().size() != 1
+                || externalMedia(base).isPresent() || pagedExternalMedia(base).isPresent()
+                || !hasVectorDeclaration(base.schemaJson()) || !Sha256Digests.isSha256Hex(inventory)
+                || !inventory.equals(inventory.toLowerCase(java.util.Locale.ROOT))) {
+            throw invalid("Private typed qualification requires one original VECTOR materialization");
+        }
+        try {
+            var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(base.canonicalJson());
+            tree.put(DatasetTypedMaterializedQualification.FIELD, inventory);
+            String canonical = CanonicalJsonMapper.writeValueAsString(DatasetDefinitionJson.canonicalize(tree));
+            return new Definition(base.sources(), base.query(), base.schemaJson(), base.lineageJson(),
+                    base.retentionUntil(), canonical, Sha256Digests.sha256Hex(canonical), base.strategy());
+        } catch (JsonProcessingException failure) {
+            throw invalid("Cannot enroll the original private typed qualification");
+        }
+    }
+
+    Definition restoreTypedMaterializedQualification(
+            org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion logical) {
+        var inventory = DatasetTypedMaterializedQualification.inventory(logical)
+                .orElseThrow(() -> invalid("Private typed qualification lacks its immutable marker"));
+        try {
+            var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(logical.definitionJson());
+            tree.remove(DatasetTypedMaterializedQualification.FIELD);
+            var restored = enrollTypedMaterializedQualification(
+                    CanonicalJsonMapper.writeValueAsString(tree), inventory);
+            if (!Sha256Digests.equalSha256(restored.sha256(), logical.definitionSha256())
+                    || !restored.sourceSnapshots().equals(logical.sourceSnapshots())) {
+                throw invalid("Private typed qualification differs from its immutable definition");
+            }
+            return restored;
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid original private typed Dataset definition");
+        }
+    }
+
+    private static boolean hasVectorDeclaration(String schemaJson) {
+        var schema = CanonicalJsonMapper.readValueUnchecked(schemaJson, JsonNode.class);
+        for (var field : schema) {
+            if (field.isTextual() && TrainingDatasetVectorProjection.declared(field.textValue())) return true;
+        }
+        return false;
     }
 
     /** The ordinary public materialized syntax remains absent until the deployment release owner qualifies it. */
