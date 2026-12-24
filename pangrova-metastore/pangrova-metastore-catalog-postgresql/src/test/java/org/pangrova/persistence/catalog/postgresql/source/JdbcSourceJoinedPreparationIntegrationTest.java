@@ -411,7 +411,12 @@ class JdbcSourceJoinedPreparationIntegrationTest {
 
     /** Real original elected task and catalog transaction; native/provider responses are synthetic protocol fixtures. */
     static SourceSnapshot exerciseExtentConversion(DataSource source, boolean oss) throws Exception {
-        var previous = exerciseOriginalManagedBlob(true, oss, source);
+        return exerciseExtentConversion(source, oss, 2);
+    }
+
+    private static SourceSnapshot exerciseExtentConversion(DataSource source, boolean oss, int previousRows)
+            throws Exception {
+        var previous = exerciseOriginalManagedBlob(true, oss, source, previousRows);
         var name = new QualifiedTableName(DEPLOYMENT.catalog(), KEY.table().schema(), KEY.table().table());
         String execution = "fixture-original-extent-append";
         var owner = new JdbcExecutionAnchorStore(source).tryAcquire(execution, "coordinator", "process",
@@ -436,7 +441,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var parent = oss ? authority.loadOriginalOssBlobAppendDefinition(scope).orElseThrow()
                 : authority.snapshot(authority.load(KEY).orElseThrow());
         assertThat(parent.reference().version()).isOne();
-        assertThat(parent.table().rows()).isEqualTo(2);
+        assertThat(parent.table().rows()).isEqualTo(previousRows);
         exerciseUnissuedOriginalAppend(source, parent, false);
         var input = originalFixture(source, owner, previous.catalog(), parent.table().datasetUri(), execution,
                 Optional.of(parent.reference()), Optional.empty());
@@ -597,11 +602,15 @@ class JdbcSourceJoinedPreparationIntegrationTest {
 
     /** Same actual elected task/owner path reopens a typed immediate parent without copying its old DATA roster. */
     static void exerciseExtentSuccessor(DataSource source, boolean oss) throws Exception {
-        var accepted = exerciseExtentConversion(source, oss);
+        // S3 legacy V1 fixture deliberately reaches 4096 then crosses it through the typed original owner.
+        // OSS retains its separate small V2/V3 segment/tree fixture. The response bytes here are synthetic.
+        int previousRows = oss ? 2 : 4094;
+        var accepted = exerciseExtentConversion(source, oss, previousRows);
+        assertThat(accepted.table().rows()).isEqualTo(previousRows + 2);
         exerciseUnissuedOriginalAppend(source, accepted, true);
         var successor = exerciseOriginalAppend(source, accepted, true, true);
         assertThat(successor.reference().version()).isEqualTo(3);
-        assertThat(successor.table().rows()).isEqualTo(6);
+        assertThat(successor.table().rows()).isEqualTo(previousRows + 4);
     }
 
     private static void exerciseUnissuedOriginalAppend(DataSource source, SourceSnapshot accepted, boolean extent)
@@ -894,13 +903,18 @@ class JdbcSourceJoinedPreparationIntegrationTest {
 
     private static Fixture exerciseOriginalManagedBlob(boolean publish, boolean oss, DataSource source)
             throws Exception {
-        var fixture = fixture(true, oss, source);
+        return exerciseOriginalManagedBlob(publish, oss, source, 2);
+    }
+
+    private static Fixture exerciseOriginalManagedBlob(boolean publish, boolean oss, DataSource source, int rows)
+            throws Exception {
+        var fixture = fixture(true, oss, source, rows);
         var reservation = fixture.reservation();
         var authority = fixture.authority();
         var transaction = UUID.fromString("10203040-5060-7080-90a0-b0c0d0e0f001");
         var grant = new LanceBlobStageEvidence.Expected(transaction, 100L, 65536, 65536);
         var request = authority.originalBlobInputRequest(reservation, grant);
-        assertThat(request.rows()).isEqualTo(2);
+        assertThat(request.rows()).isEqualTo(rows);
         assertThat(request.wireRequest().getWinnersList())
                 .extracting(winner -> winner.getTaskAttempt().getPartitionId())
                 .containsExactly(0, 1);
@@ -920,7 +934,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(authority.reopenBlobInventory(reservation)).isEmpty();
 
         var evidence = authority.observeBlobStage(reservation, issued.invocation(),
-                stageInventory(reservation, transaction));
+                stageInventory(reservation, transaction, rows));
         for (int ordinal = 0; ordinal < evidence.inventory().getMembersCount(); ordinal++) {
             assertThat(authority.reopenBlobMember(reservation, ordinal).state())
                     .isEqualTo(org.pangrova.protocol.catalog.enums.CatalogWriteObjectState.RESERVED);
@@ -946,7 +960,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(authority.reopenBlobRetirement(reservation).orElseThrow()).isEqualTo(retirement);
         var observed = observeRetiredCandidate(fixture, evidence, issued, receipts, retirement);
         if (publish) {
-            assertOriginalBlobPublication(fixture, receipts, observed);
+            assertOriginalBlobPublication(fixture, receipts, observed, rows);
             return fixture;
         }
         // A normal abort still retains every managed Blob output; cleanup remains closed.
@@ -1140,13 +1154,13 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     }
 
     private static void assertOriginalBlobPublication(Fixture fixture,
-            LanceBlobStageEvidence.StageReceipts receipts, LanceBlobStageAuthority.ObservedCandidate observed)
+            LanceBlobStageEvidence.StageReceipts receipts, LanceBlobStageAuthority.ObservedCandidate observed, int rows)
             throws Exception {
         var reservation = fixture.reservation();
         var authority = fixture.authority();
         var prepared = authority.prepareBlobPublication(reservation);
         var replay = authority.prepareBlobPublication(reservation);
-        assertThat(prepared.rows()).isEqualTo(2);
+        assertThat(prepared.rows()).isEqualTo(rows);
         assertThat(prepared.candidate().manifestSha256())
                 .isEqualTo(HexFormat.of().parseHex(receipts.manifest().sha256()));
         assertThat(replay.objectsSha256()).isEqualTo(prepared.objectsSha256());
@@ -1167,7 +1181,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var acceptedReplay = authority.accept(reservation, prepared, next);
         assertThat(acceptedReplay.reference().membershipId()).isEqualTo(accepted.reference().membershipId());
         assertThat(fixtureHeadNumber(fixture, "visible_version")).isOne();
-        assertThat(fixtureHeadNumber(fixture, "row_count")).isEqualTo(2);
+        assertThat(fixtureHeadNumber(fixture, "row_count")).isEqualTo(rows);
         var entry = journal.getEntry(EXECUTION).orElseThrow();
         assertThat(entry.state()).isEqualTo(WriteCommitState.COMMITTED);
         assertThat(entry.publication().publishedVersion()).isOne();
@@ -1401,6 +1415,10 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     }
 
     private static Fixture fixture(boolean originalBlob, boolean oss, DataSource source) throws Exception {
+        return fixture(originalBlob, oss, source, 2);
+    }
+
+    private static Fixture fixture(boolean originalBlob, boolean oss, DataSource source, int rows) throws Exception {
         provision(source, oss);
         String dataset = oss ? ROOT.replace("s3://", "oss://") : ROOT;
         var owner = new JdbcExecutionAnchorStore(source).tryAcquire(EXECUTION, "coordinator", "process",
@@ -1423,7 +1441,8 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var fragments = List.of(new byte[]{1});
         OriginalFixture original = null;
         if (originalBlob) {
-            original = originalFixture(source, owner, catalog, dataset);
+            original = originalFixture(source, owner, catalog, dataset, EXECUTION,
+                    Optional.empty(), Optional.empty(), false, rows);
             output = original.allocation();
             fragments = original.fragments();
         }
@@ -1490,6 +1509,14 @@ class JdbcSourceJoinedPreparationIntegrationTest {
             CatalogExecutionBinding catalog, String dataset, String execution,
             Optional<AcceptedSourceSnapshot> parent,
             Optional<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput> media, boolean extent) {
+        return originalFixture(source, owner, catalog, dataset, execution, parent, media, extent,
+                media.isPresent() ? 1 : 2);
+    }
+
+    private static OriginalFixture originalFixture(DataSource source, ExecutionAnchor owner,
+            CatalogExecutionBinding catalog, String dataset, String execution,
+            Optional<AcceptedSourceSnapshot> parent,
+            Optional<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput> media, boolean extent, int rows) {
         boolean oss = dataset.startsWith("oss://");
         long version = parent.map(AcceptedSourceSnapshot::version).orElse(0L);
         String suffix = execution.equals("fixture-original-extent-successor-publish") ? "-extent-successor-publish"
@@ -1505,7 +1532,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                             new Field("data", FieldType.nullable(new ArrowType.LargeBinary()), List.of()),
                             new Field("uri", FieldType.nullable(new ArrowType.Utf8()), List.of())))),
                 Map.of("lance.blob.managed", "true"));
-        var originalInput = OriginalArrowInputAllocationCodec.freeze(output, logicalSchema, media.isPresent() ? 1 : 2, 4096, 8192, 2);
+        var originalInput = OriginalArrowInputAllocationCodec.freeze(output, logicalSchema, rows, 4096, 8192, 2);
         var allocation = OriginalArrowInputAllocationCodec.encode(originalInput);
         var encoded = SerializedConnectorOutputHandle.newBuilder().setPayload(ByteString.copyFromUtf8("fixture output"))
                 .addAllWriteColumnNames(output.writeColumnNames());
@@ -1529,6 +1556,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         try (var journal = new JdbcQueryStateJournal(source, config)) {
             // Reverse arrival order, so deterministic cohort order must come from the elected partitions.
             for (int partition : media.isPresent() ? List.of(0) : List.of(1, 0)) {
+                int taskRows = media.isPresent() ? 1 : rows / 2 + (partition == 0 ? rows % 2 : 0);
                 var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(execution).setTaskId("blob-" + partition + suffix)
                         .setStageId(1).setPartitionId(partition).setPlanEpoch(1).setControlEpoch(1).setFencingToken(1)
                         .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
@@ -1584,7 +1612,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                         new TaskStateEvent.ReportAuthority(owner.ownerIncarnation(), owner.fencingToken())));
                 String uri = issued.getObjectUris(0);
                 var retained = ArtifactObject.newBuilder().setObjectId("original-" + partition).setOpaqueUri(uri)
-                        .setChecksum(checksum(SCHEMA_BYTES)).setRowCount(1).setSizeBytes(2048)
+                        .setChecksum(checksum(SCHEMA_BYTES)).setRowCount(taskRows).setSizeBytes(2048)
                         .setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT).setObjectRole("TABULAR_DATA")
                         .setSourceObjectId(attempt.getTaskId())
                         .setExactRevision(ExactObjectRevisionRef.newBuilder().setProvider(provider)
@@ -1594,7 +1622,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 if (!oss) retained.setS3VersionId("fixture-input-" + partition);
                 var fragment = LanceOriginalArrowInputFragment.newBuilder().setContractVersion(1)
                         .setTaskAttempt(attempt).setAllocationSha256(allocationDigest).setIssuedTask(issued)
-                        .addObjects(retained).setRowsWritten(1).setInputBytes(2048).build();
+                        .addObjects(retained).setRowsWritten(taskRows).setInputBytes(2048).build();
                 fragments.add(OriginalArrowInputReceiptCodec.require(request, fragment).toByteArray());
             }
         }
