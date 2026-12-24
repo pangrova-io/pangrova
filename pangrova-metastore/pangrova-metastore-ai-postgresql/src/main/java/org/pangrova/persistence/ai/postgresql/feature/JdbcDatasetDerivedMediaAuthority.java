@@ -325,7 +325,8 @@ final class JdbcDatasetDerivedMediaAuthority {
         var recipe = recipe(connection, target);
         return recipe.has("outputDeclaration") && roster.predecessor() != null && !recipe.has("nativeGeneratedValue")
                 && "ICEBERG".equals(version.definition().source().format())
-                && !roster.input().originalSourceOwners().isEmpty()
+                && (!roster.input().originalSourceOwners().isEmpty()
+                        || singletonOriginalShape(connection, roster.input()))
                 && !JdbcDatasetMediaApprovalChain.hasDerivation(connection, roster.input().key());
     }
 
@@ -338,7 +339,6 @@ final class JdbcDatasetDerivedMediaAuthority {
                 || predecessor.version().definition().publicSnapshotVector()
                 || !"ICEBERG".equals(predecessor.version().definition().source().format())
                 || !priorRecipe.has("outputDeclaration") || priorRecipe.has("nativeGeneratedValue")
-                || !priorRecipe.path("supersedes").isNull()
                 || JdbcDatasetSourceHolds.requireSingle(connection, predecessor.version()).state()
                         != TrainingDatasetPinState.PINNED) {
             throw unavailable();
@@ -380,9 +380,9 @@ final class JdbcDatasetDerivedMediaAuthority {
             throw unavailable();
         }
         if (roster.predecessor() != null) {
-            // Only a direct ordinary multi-source input may separately carry an earlier audit output.
-            if (!allowStandaloneExtension || nested || current.managedInputPage() >= 0
-                    || roster.input().originalSourceOwners().isEmpty()) throw unavailable();
+            // A direct ordinary input may separately carry only this selected earlier audit output.
+            // Do not walk that earlier output's audit chain or treat it as data ancestry.
+            if (!allowStandaloneExtension || nested || current.managedInputPage() >= 0) throw unavailable();
             requireOrdinaryAuditPredecessor(connection, roster);
         }
         if (nested) {

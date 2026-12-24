@@ -20,12 +20,15 @@ with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
             flight_ca_file=os.environ["PANGROVA_FLIGHT_CA"],
             flight_certificate_file=os.environ["PANGROVA_FLIGHT_CERT"],
             flight_key_file=os.environ["PANGROVA_FLIGHT_KEY"]) as client:
-    if mode in ("paged_publish", "multi_paged_publish", "recursive_paged_publish", "supersedes_paged_publish", "singleton_paged_publish"):
+    if mode in ("paged_publish", "multi_paged_publish", "recursive_paged_publish", "supersedes_paged_publish", "singleton_paged_publish", "audit_chain_paged_publish",
+                "singleton_audit_paged_publish"):
         published_name = {"paged_publish": "raw_media", "multi_paged_publish": "paged_derived_multi_media",
                           "recursive_paged_publish": "paged_recursive_media",
                           "supersedes_paged_publish": "paged_derived_multi_media",
-                          "singleton_paged_publish": "paged_singleton_derived_media"}[mode]
-        version = 2 if mode.startswith("supersedes_") else 1
+                          "singleton_paged_publish": "paged_singleton_derived_media",
+                          "audit_chain_paged_publish": "paged_derived_multi_media",
+                          "singleton_audit_paged_publish": "paged_singleton_derived_media"}[mode]
+        version = 3 if mode.startswith("audit_chain_") else (2 if mode.startswith(("supersedes_", "singleton_audit_")) else 1)
         header = json.loads(raw_digest)
         declarations = json.loads(raw_root)
         with build_media_declaration(declarations) as original:
@@ -40,17 +43,21 @@ with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
         sys.exit(0)
 
     if mode in ("multi_paged_read", "multi_paged_deny", "recursive_paged_read", "recursive_paged_deny",
-                "supersedes_paged_read", "supersedes_paged_deny", "singleton_paged_read", "singleton_paged_deny"):
+                "supersedes_paged_read", "supersedes_paged_deny", "singleton_paged_read", "singleton_paged_deny",
+                "audit_chain_paged_read", "audit_chain_paged_deny", "singleton_audit_paged_read", "singleton_audit_paged_deny"):
         from pangrova.dataset import DatasetSourceVersion
         recursive = mode.startswith("recursive_")
         supersedes = mode.startswith("supersedes_")
         singleton = mode.startswith("singleton_")
+        audit_chain = mode.startswith("audit_chain_")
+        singleton_audit = mode.startswith("singleton_audit_")
         name = ("paged_singleton_derived_media" if singleton else
                 ("paged_recursive_media" if recursive else "paged_derived_multi_media"))
-        member_prefix = ("singleton" if singleton else
-                         ("recursive" if recursive else ("supersedes" if supersedes else "derived")))
+        member_prefix = ("singleton_audit" if singleton_audit else
+                         ("singleton" if singleton else ("audit_chain" if audit_chain else
+                          ("recursive" if recursive else ("supersedes" if supersedes else "derived")))))
         table = member_prefix + "_labels"
-        version = 2 if supersedes else 1
+        version = 3 if audit_chain else (2 if supersedes or singleton_audit else 1)
         dataset = get_snapshot_dataset_manifest(client, "spec_catalog", "default", name, version)
         assert dataset.manifest_sha256 == derived_digest
         assert dataset.source_versions == (DatasetSourceVersion(
@@ -87,7 +94,9 @@ with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
             with open_snapshot_dataset(client, dataset) as stream:
                 for batch in stream:
                     rows.extend(batch.column(0).to_pylist())
-            assert rows == ([55] if singleton else ([43] if recursive else ([44] if supersedes else [42]))), rows
+            expected_row = {"singleton_audit": 56, "singleton": 55, "audit_chain": 45,
+                            "recursive": 43, "supersedes": 44, "derived": 42}[member_prefix]
+            assert rows == [expected_row], rows
         print("Stage derived SQL/Flight and media mode=" + mode)
         sys.exit(0)
 

@@ -1300,8 +1300,8 @@ public final class TrainingDatasetStatementService {
             boolean derived = original.has("external_media_derivation");
             boolean multi = org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.multi(original);
             boolean singleton = !nested && !derived && !multi;
-            if (recipe.supersedes() != null && (nested || derived || !multi)) {
-                throw invalid("Paged audit predecessor requires the direct ordinary multi-source original");
+            if (recipe.supersedes() != null && (nested || derived)) {
+                throw invalid("Paged audit predecessor requires the direct ordinary original");
             }
             if (recipe.supersedes() != null) {
                 requireOrdinaryAuditPredecessor(current, session, recipe);
@@ -1343,8 +1343,8 @@ public final class TrainingDatasetStatementService {
         var prior = recipe.requirePredecessor(target).orElseThrow();
         var logical = requireOwner(prior, session);
         var version = requireVersion(prior);
-        var previous = ordinaryPagedOutput(validator.validatePublic(logical.definitionJson(), false));
-        if (previous.supersedes() != null || version.state() != TrainingDatasetState.PUBLISHED
+        ordinaryPagedOutput(validator.validatePublic(logical.definitionJson(), false));
+        if (version.state() != TrainingDatasetState.PUBLISHED
                 || !version.definition().retentionUntil().isAfter(clock.instant())
                 || version.readManifestSha256().filter(recipe.supersedes().manifestSha256()::equals).isEmpty()
                 || version.definition().publicSnapshotVector()
@@ -1417,8 +1417,7 @@ public final class TrainingDatasetStatementService {
         if (!recipe.pagedOutput()) {
             original.requireSingletonDerivation();
         } else if (original.paged() == null || recipe.nativeGeneratedValue() != null
-                || (recipe.supersedes() != null
-                        && (original.sourceOwners().isEmpty() || original.derivedAuthority().isPresent()))) {
+                || (recipe.supersedes() != null && original.derivedAuthority().isPresent())) {
             throw invalid("Paged derived Dataset requires its qualified original paged input");
         } else if (original.sourceOwners().isEmpty() && original.derivedAuthority().isEmpty()) {
             requireOrdinarySingletonPagedSource(requireVersion(inputKey));
@@ -1468,7 +1467,8 @@ public final class TrainingDatasetStatementService {
         var authority = input ? inputs.input() : inputs.predecessor();
         var page = originalMediaPage(sourceKey, authority, cursor.ordinal(), reference.mediaRootSha256());
         if (recipe.pagedOutput() && !page.declaration().managedPublications().isEmpty()) {
-            if (!input || !inputs.input().sourceOwners().isEmpty() || inputs.input().derivedAuthority().isPresent()) {
+            if (!input || recipe.supersedes() != null || !inputs.input().sourceOwners().isEmpty()
+                    || inputs.input().derivedAuthority().isPresent()) {
                 throw invalid("Managed original custody requires the original single Lance FILE snapshot");
             }
             requireManagedPagedSource(requireVersion(sourceKey));

@@ -269,7 +269,9 @@ final class IndependentMultiSourceMediaAssertion {
         var recursive = verifyRelatedPagedDerived(processes, storage, profile, path, manifest, root, horizon,
                 null, null);
         var updated = verifyRelatedPagedDerived(processes, storage, profile, sourcePath, sourceManifest, sourceRoot,
-                horizon, new RecursiveMedia(path, manifest, root, snapshot), recipe.required("annotationApprovals"));
+                horizon, new RecursiveMedia(path, manifest, root, snapshot, 1), recipe.required("annotationApprovals"));
+        var third = verifyRelatedPagedDerived(processes, storage, profile, sourcePath, sourceManifest, sourceRoot,
+                horizon, updated, recipe.required("annotationApprovals"));
         var opened = api.json("POST", path + "/open-snapshot",
                 mapper.createObjectNode().put("manifestSha256", manifest));
         String readId = opened.required("readId").asText();
@@ -279,11 +281,15 @@ final class IndependentMultiSourceMediaAssertion {
         var updatedOpened = api.json("POST", updated.path() + "/open-snapshot",
                 mapper.createObjectNode().put("manifestSha256", updated.manifest()));
         String updatedReadId = updatedOpened.required("readId").asText();
+        var thirdOpened = api.json("POST", third.path() + "/open-snapshot",
+                mapper.createObjectNode().put("manifestSha256", third.manifest()));
+        String thirdReadId = thirdOpened.required("readId").asText();
         String subject = org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority.subjectSha256(
                 processes.authenticatedFixtureActor());
         IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, readId, subject, "ACTIVE");
         IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, nestedReadId, subject, "ACTIVE");
         IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, updatedReadId, subject, "ACTIVE");
+        IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, thirdReadId, subject, "ACTIVE");
         api.json("POST", sourcePath + "/external-media/annotation-events",
                 IndependentDerivedStageMediaE2ETest.command(annotation, java.util.UUID.randomUUID(), approved,
                         "WITHDRAW", digest, target));
@@ -292,6 +298,7 @@ final class IndependentMultiSourceMediaAssertion {
                     IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, readId, subject, "DRAINED");
                     IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, nestedReadId, subject, "DRAINED");
                     IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, updatedReadId, subject, "DRAINED");
+                    IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, thirdReadId, subject, "DRAINED");
                 });
         int beforeDenied = storage.retainedMediaRequests();
         processes.verifyInstalledDerivedStageMedia("multi_paged_deny", Long.toString(snapshot), "", manifest, root);
@@ -299,10 +306,12 @@ final class IndependentMultiSourceMediaAssertion {
                 recursive.manifest(), recursive.root());
         processes.verifyInstalledDerivedStageMedia("supersedes_paged_deny", Long.toString(updated.snapshot()), "",
                 updated.manifest(), updated.root());
+        processes.verifyInstalledDerivedStageMedia("audit_chain_paged_deny", Long.toString(third.snapshot()), "",
+                third.manifest(), third.root());
         assertThat(storage.retainedMediaRequests()).isEqualTo(beforeDenied);
     }
 
-    private record RecursiveMedia(String path, String manifest, String root, long snapshot) {}
+    private record RecursiveMedia(String path, String manifest, String root, long snapshot, int version) {}
 
     private static RecursiveMedia verifyRelatedPagedDerived(IndependentLocalProcesses processes,
             IndependentStageStorage storage, org.pangrova.file.api.profile.StorageProfileRevision profile,
@@ -311,8 +320,8 @@ final class IndependentMultiSourceMediaAssertion {
         var mapper = JsonMapperFactory.shared();
         var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
         var db = processes.metadataDataSource();
-        String prefix = prior == null ? "recursive" : "supersedes";
-        long value = prior == null ? 43 : 44;
+        String prefix = prior == null ? "recursive" : (prior.version() == 1 ? "supersedes" : "audit_chain");
+        long value = prior == null ? 43 : 43 + prior.version();
         String table = "spec_catalog.default." + prefix + "_labels";
         processes.command("CREATE TABLE " + table + " (id BIGINT)", FLIGHT);
         processes.command("INSERT INTO " + table + " VALUES (" + value + ")", FLIGHT);
@@ -350,7 +359,7 @@ final class IndependentMultiSourceMediaAssertion {
                         DatasetMediaPageDeclaration.leafSha256(0, 8, left.canonicalWire()),
                         DatasetMediaPageDeclaration.leafSha256(1, 1, right.canonicalWire())));
         String dataset = prior == null ? "paged_recursive_media" : "paged_derived_multi_media";
-        int version = prior == null ? 1 : 2;
+        int version = prior == null ? 1 : prior.version() + 1;
         String name = "spec_catalog.default." + dataset;
         String path = "/v1/training-datasets/spec_catalog/default/" + dataset + "/versions/" + version;
         var definition = mapper.createObjectNode().put("source_query", "SELECT id FROM " + table)
@@ -369,7 +378,7 @@ final class IndependentMultiSourceMediaAssertion {
                 .put("version", 1).put("manifestSha256", sourceManifest).put("mediaRootSha256", sourceRoot);
         if (prior != null) {
             recipe.putObject("supersedes").put("catalog", "spec_catalog").put("schema", "default")
-                    .put("dataset", "paged_derived_multi_media").put("version", 1)
+                    .put("dataset", "paged_derived_multi_media").put("version", prior.version())
                     .put("manifestSha256", prior.manifest()).put("mediaRootSha256", prior.root());
             recipe.set("annotationApprovals", approvals);
         }
@@ -383,7 +392,7 @@ final class IndependentMultiSourceMediaAssertion {
         processes.command("INSERT INTO " + table + " VALUES (100)", FLIGHT);
         processes.verifyInstalledDerivedStageMedia(prefix + "_paged_read", Long.toString(snapshot), "", manifest, root);
         IndependentDerivedStageMediaE2ETest.requireBoundFlight(processes, api, path, manifest, List.of(value));
-        return new RecursiveMedia(path, manifest, root, snapshot);
+        return new RecursiveMedia(path, manifest, root, snapshot, version);
     }
 
     private static DatasetMediaPageDeclaration.Page pagedDeclaration(

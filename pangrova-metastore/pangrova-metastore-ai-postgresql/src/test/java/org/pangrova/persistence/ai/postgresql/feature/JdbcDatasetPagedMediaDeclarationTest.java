@@ -1968,7 +1968,13 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 target.intent(), subject, complete, "supersedes-reader", now);
         assertThat(store.requireCurrentSnapshotRead(bound.request(), now).state())
                 .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.ACTIVE);
-        var wrongKey = new Key(predecessor.key().id(), 3);
+        var thirdKey = new Key(predecessor.key().id(), 3);
+        var third = publishAuditRevision(store, original, originalRoot, target, thirdKey, output, actor, approved, now);
+        var thirdBound = prepareBoundDerivedRead(store, anchors, thirdKey, third.output().publication().manifestSha256(),
+                third.output().intent(), subject, third.proof(), "supersedes-third-reader", now);
+        assertThat(store.requireCurrentSnapshotRead(thirdBound.request(), now).state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.ACTIVE);
+        var wrongKey = new Key(predecessor.key().id(), 4);
         var wrong = recipe.deepCopy();
         ((com.fasterxml.jackson.databind.node.ObjectNode) wrong.required("supersedes"))
                 .put("mediaRootSha256", "0".repeat(64));
@@ -1994,6 +2000,92 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.CLOSING);
         assertThat(anchors.releaseLocallyDrainedQuery(bound.anchor())).isTrue();
         assertThat(store.reconcileSnapshotRead(bound.request(), now)).isTrue();
+        assertThatThrownBy(() -> store.requireCurrentSnapshotRead(thirdBound.request(), now))
+                .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+        assertThat(store.requestCloseIfAuthorizationRevoked(thirdBound.request(), now).orElseThrow().state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.CLOSING);
+        assertThat(anchors.releaseLocallyDrainedQuery(thirdBound.anchor())).isTrue();
+        assertThat(store.reconcileSnapshotRead(thirdBound.request(), now)).isTrue();
+    }
+
+    private record AuditRevision(QualityInput output, DatasetDerivedMediaAuthority proof) {}
+
+    private static AuditRevision publishAuditRevision(JdbcTrainingDatasetLifecycleStore store, QualityInput original,
+            String originalRoot, QualityInput predecessor, Key key, CommittedPages output, String actor,
+            DatasetExternalMediaAnnotation.Command approved, Instant now) {
+        var recipe = pagedDerivedRecipe(store, original, originalRoot, output.header());
+        recipe.put("outputSchemaSha256", JdbcTrainingDatasetLifecycleStoreTest.definition(key).outputSchemaSha256());
+        if (predecessor != null) {
+            String priorRoot = store.externalMediaPage(predecessor.key(), 0).orElseThrow().rootSha256();
+            recipe.set("supersedes",
+                    pagedDerivedRecipe(store, predecessor, priorRoot, output.header()).required("original"));
+        }
+        recipe.putArray("annotationApprovals").addObject().put("annotationId", approved.annotationId().toString())
+                .put("eventId", approved.eventId().toString()).put("annotationSha256", approved.annotationSha256());
+        var target = preparePagedDerivedFixture(store, key, output, recipe, false);
+        var proof = completeDerivedWitness(store, target, store.beginDerivedMediaAuthority(key, target.intent(), actor, now));
+        assertThat(proof.inputChecked()).isEqualTo(2);
+        assertThat(proof.predecessorChecked()).isEqualTo(predecessor == null ? 0 : 2);
+        assertThat(proof.managedInputPage()).isEqualTo(-1);
+        var outputProof = provePagedDerivedFixture(store, target, output, false);
+        assertThat(store.markPagedDerivedSnapshotPublished(key, target.publication(), target.intent(),
+                outputProof, proof, now).state()).isEqualTo(TrainingDatasetState.PUBLISHED);
+        return new AuditRevision(target, proof);
+    }
+
+    @Test
+    void directOrdinarySingletonSupportsIndependentAuditVersions() throws SQLException {
+        verifySingletonAuditChain(SharedPostgresContainer.migratedDataSource("singleton_audit_chain"));
+    }
+
+    static void verifySingletonAuditChain(DataSource db) throws SQLException {
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        var raw = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "audit_singleton_raw"), 1);
+        var originalPages = pages(9, false);
+        var original = preparePagedDerivedFixture(store, raw, originalPages, null, false);
+        var rawProof = provePagedDerivedFixture(store, original, originalPages, false);
+        assertThat(store.markPagedSnapshotPublished(raw, original.publication(), original.intent(), rawProof,
+                original.now()).state()).isEqualTo(TrainingDatasetState.PUBLISHED);
+        var rawPage = store.externalMediaPage(raw, 0).orElseThrow();
+        String root = rawPage.rootSha256();
+        var member = rawPage.members().get(0);
+        var review = new DatasetExternalMediaAnnotation.Target(original.publication().manifestSha256(), root,
+                member.memberId(), member.offset(), member.length(), "b".repeat(64));
+        var annotation = UUID.randomUUID();
+        var submitted = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), annotation, null,
+                DatasetExternalMediaAnnotation.Action.SUBMIT, review, "e".repeat(64));
+        var approved = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), annotation, submitted.eventId(),
+                DatasetExternalMediaAnnotation.Action.APPROVE, review, submitted.annotationSha256());
+        store.appendExternalMediaAnnotation(raw, submitted, "annotator", original.now());
+        store.appendExternalMediaAnnotation(raw, approved, "reviewer", original.now());
+        var subject = new org.pangrova.security.api.identity.UserIdentity(
+                "owner", Set.of("audit-review"), Map.of("tenant", "tenant-a"), original.now());
+        String actor = DatasetDerivedMediaAuthority.subjectSha256(subject);
+        var id = new TrainingDatasetId("tenant-a", "lake", "ml", "audit_singleton_target");
+        var output = pages(9, false, false, false, false, true);
+        QualityInput previous = null;
+        AuditRevision revision = null;
+        for (int version = 1; version <= 3; version++) {
+            revision = publishAuditRevision(store, original, root, previous, new Key(id, version),
+                    output, actor, approved, original.now());
+            previous = revision.output();
+        }
+        var third = java.util.Objects.requireNonNull(revision);
+        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(db);
+        var bound = prepareBoundDerivedRead(store, anchors, third.output().key(),
+                third.output().publication().manifestSha256(), third.output().intent(), subject, third.proof(),
+                "singleton-audit-v3-reader", original.now());
+        assertThat(store.requireCurrentSnapshotRead(bound.request(), original.now()).state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.ACTIVE);
+        store.appendExternalMediaAnnotation(raw, new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(),
+                annotation, approved.eventId(), DatasetExternalMediaAnnotation.Action.WITHDRAW, review,
+                approved.annotationSha256()), "reviewer", original.now());
+        assertThatThrownBy(() -> store.requireCurrentSnapshotRead(bound.request(), original.now()))
+                .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+        assertThat(store.requestCloseIfAuthorizationRevoked(bound.request(), original.now()).orElseThrow().state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.CLOSING);
+        assertThat(anchors.releaseLocallyDrainedQuery(bound.anchor())).isTrue();
+        assertThat(store.reconcileSnapshotRead(bound.request(), original.now())).isTrue();
     }
 
     private static void verifyOrdinaryRecursiveRead(DataSource db, JdbcTrainingDatasetLifecycleStore store,
