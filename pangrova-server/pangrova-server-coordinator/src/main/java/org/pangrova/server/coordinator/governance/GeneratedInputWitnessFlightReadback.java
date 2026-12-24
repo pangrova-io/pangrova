@@ -93,6 +93,7 @@ public final class GeneratedInputWitnessFlightReadback {
                     deadlineEpochMs, liveParent);
             awaitDrained(queries, childId, actual.get(), deadlineEpochMs, liveParent);
             current.run();
+            remaining(deadlineEpochMs);
             return rows;
         } catch (InterruptedException failure) {
             Thread.currentThread().interrupt();
@@ -123,7 +124,10 @@ public final class GeneratedInputWitnessFlightReadback {
             if (status.state() == QueryState.FAILED || status.state() == QueryState.CANCELLED) {
                 throw invalid("Original generated witness failed or was cancelled");
             }
-            if (status.state() == QueryState.FINISHED && status.drained()) return;
+            if (status.state() == QueryState.FINISHED && status.drained()) {
+                remaining(deadlineEpochMs);
+                return;
+            }
             ThreadSleeper.sleepQuietly(Math.min(POLL_MILLIS, remaining(deadlineEpochMs)));
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException("Witness wait interrupted");
         }
@@ -156,11 +160,13 @@ public final class GeneratedInputWitnessFlightReadback {
         if (issued == null || !issued.equals(observed) || deadlineEpochMs <= System.currentTimeMillis()) {
             throw invalid("Generated witness Flight result is not its original held acknowledgement");
         }
+        List<ObservedRow> rows;
         try (var cursor = Objects.requireNonNull(flight).open(issued, deadlineEpochMs)) {
-            var rows = readCursor(cursor, detail, requireOriginalCurrent);
+            rows = readCursor(cursor, detail, requireOriginalCurrent);
             requireOriginalCurrent.run();
-            return rows;
         }
+        remaining(deadlineEpochMs);
+        return rows;
     }
 
     static List<ObservedRow> readCursor(ResultCursor cursor, GeneratedInputWitnessReadDetail detail,
