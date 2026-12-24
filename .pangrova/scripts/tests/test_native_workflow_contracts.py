@@ -40,7 +40,7 @@ class NativeWorkflowContractsTest(unittest.TestCase):
                          '"$GITHUB_SHA" > "$stage/source.commit"', "sdk-build-",
                          "native-oss-linked-qualification-linux-x86_64"):
             self.assertIn(evidence, independent)
-        self.assertIn("needs: [native-build, native-oss-linked]", aggregate)
+        self.assertIn("needs: [macos-native-sdk, native-build, native-oss-linked]", aggregate)
 
     def test_native_gate_does_not_accept_incomplete_oss_or_canonical_results(self):
         workflow = (ROOT / "workflows/native-platform.yml").read_text()
@@ -49,11 +49,57 @@ class NativeWorkflowContractsTest(unittest.TestCase):
         for platform in ("linux-x86_64", "linux-aarch_64", "osx-x86_64", "osx-aarch_64"):
             for native in states:
                 for oss in states:
-                    with self.subTest(platform=platform, native=native, oss=oss):
-                        env = dict(os.environ, PLATFORM=platform, NATIVE_RESULT=native, OSS_RESULT=oss)
-                        result = subprocess.run(["bash", "-eu", "-c", script], env=env, capture_output=True)
-                        expected = native == "success" and oss == ("success" if platform == "linux-x86_64" else "skipped")
-                        self.assertEqual(result.returncode == 0, expected)
+                    for sdk in states:
+                        with self.subTest(platform=platform, native=native, oss=oss, sdk=sdk):
+                            env = dict(os.environ, PLATFORM=platform, NATIVE_RESULT=native,
+                                       OSS_RESULT=oss, SDK_RESULT=sdk)
+                            result = subprocess.run(["bash", "-eu", "-c", script], env=env, capture_output=True)
+                            expected = (native == "success"
+                                        and oss == ("success" if platform == "linux-x86_64" else "skipped")
+                                        and sdk == ("success" if platform.startswith("osx-") else "skipped"))
+                            self.assertEqual(result.returncode == 0, expected)
+
+    def test_sdk_qualification_requires_complete_exclusive_handoff(self):
+        workflow = (ROOT / "workflows/macos-native-sdk.yml").read_text()
+        script = step_script(workflow, "Require complete cold or cached SDK identity")
+        good_cold = {"CORE_RESULT": "success", "SDK_RESULT": "success",
+                     "CORE": "1", "SDK": "2"}
+        good_cached = {"CORE_RESULT": "success", "SDK_RESULT": "skipped",
+                       "CACHE_RUN": "4", "CACHE_REV": "a" * 40, "CACHE_ID": "5"}
+        for values, valid in (
+                (good_cold, True), (good_cached, True),
+                ({**good_cold, "CORE_RESULT": "cancelled"}, False),
+                ({**good_cold, "SDK_RESULT": "failure"}, False),
+                ({**good_cold, "SDK": ""}, False),
+                ({**good_cached, "SDK_RESULT": "success"}, False),
+                ({**good_cached, "CACHE_ID": ""}, False),
+                ({**good_cached, "CORE": "3"}, False),
+                ({**good_cold, "CACHE_REV": "a" * 40}, False)):
+            with self.subTest(values=values):
+                env = dict(os.environ, **dict.fromkeys(
+                    ("CORE_RESULT", "SDK_RESULT", "CORE", "SDK", "CACHE_RUN", "CACHE_REV", "CACHE_ID"), ""))
+                env.update(values)
+                result = subprocess.run(["bash", "-eu", "-c", script], env=env, capture_output=True)
+                self.assertEqual(result.returncode == 0, valid)
+
+    def test_stage_routes_fail_closed_before_any_artifact_download(self):
+        script = step_script(SDK, "Require an unambiguous stage handoff")
+        fields = ("CORE", "SDK", "CACHE_RUN", "CACHE_REV", "CACHE_ID")
+        valid_cache = {"CACHE_RUN": "21", "CACHE_REV": "a" * 40, "CACHE_ID": "51"}
+        for phase, vals, accepted in (
+                ("core", {}, True), ("core", {"CORE": "4"}, False),
+                ("sdk", {"CORE": "4"}, True), ("sdk", {}, False),
+                ("sdk", {"CORE": "invalid"}, False),
+                ("restore", {"SDK": "5"}, True), ("restore", valid_cache, True),
+                ("restore", {}, False), ("restore", {"SDK": "5", **valid_cache}, False),
+                ("restore", {**valid_cache, "CACHE_ID": ""}, False),
+                ("restore", {**valid_cache, "CACHE_REV": "bad"}, False),
+                ("unknown", {}, False)):
+            with self.subTest(phase=phase, vals=vals):
+                env = dict(os.environ, **dict.fromkeys(fields, ""), PHASE=phase)
+                env.update(vals)
+                result = subprocess.run(["bash", "-eu", "-c", script], env=env, capture_output=True)
+                self.assertEqual(result.returncode == 0, accepted)
 
     def test_linux_release_uses_only_matching_native_builders(self):
         self.assertNotIn("setup-qemu-action", RELEASE)
@@ -90,8 +136,8 @@ class NativeWorkflowContractsTest(unittest.TestCase):
     def test_retained_sdk_receipt_matches_source_run_before_restore(self):
         self.assertIn("[.path, .head_sha] | @tsv", SDK)
         self.assertIn('echo "revision=$revision" >> "$GITHUB_OUTPUT"', SDK)
-        self.assertIn("SOURCE_RUN: ${{ steps.cached-sdk.outputs.run }}", SDK)
-        self.assertIn("SOURCE_REVISION: ${{ steps.cached-sdk.outputs.revision }}", SDK)
+        self.assertIn("SOURCE_RUN: ${{ inputs.cached-sdk-run }}", SDK)
+        self.assertIn("SOURCE_REVISION: ${{ inputs.cached-sdk-revision }}", SDK)
         script = step_script(SDK, "Verify and restore the selected Native SDK")
         self.assertIn("macos-native-stage.sh restore-cached sdk", script)
         guard = script.split("bash .pangrova/scripts/macos-native-stage.sh", 1)[0]

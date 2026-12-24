@@ -34,34 +34,20 @@ jobs:
       - name: Record scoped trust observations (not SDK qualification)
         run: python3 pangrova-velox/test-tools/oss-range-qualification/darwin_s3_trust_probe.py --observe
 
-  # A scheduled baseline builds the SDK on one runner; ordinary validation
-  # uses that same action inside the runner that actually compiles and tests.
+  # Each cold stage gets its own hosted runner time budget.
   macos-native-sdk:
     name: macOS Native SDK
-    runs-on: ${{ fromJSON(inputs.platform).runner }}
-    if: inputs.sdk-only && fromJSON(inputs.platform).os == 'osx'
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-      - uses: ./.github/actions/setup-native-build
-      - uses: ./.github/actions/setup-macos-native-cache
-      - name: Prepare and retain the pinned Native SDK
-        uses: ./.github/actions/prepare-macos-native-sdk
-        with:
-          platform: ${{ inputs.platform }}
-          sdk-only: 'true'
+    if: fromJSON(inputs.platform).os == 'osx'
+    uses: ./.github/workflows/macos-native-sdk.yml
+    with:
+      platform: ${{ inputs.platform }}
+      sdk-only: ${{ inputs.sdk-only }}
 
   native-build:
     name: Build and test
     runs-on: ${{ fromJSON(inputs.platform).runner }}
-    if: ${{ !cancelled() && !inputs.sdk-only }}
+    needs: macos-native-sdk
+    if: ${{ !cancelled() && !inputs.sdk-only && (fromJSON(inputs.platform).os != 'osx' || needs.macos-native-sdk.result == 'success') }}
     env:
       CCACHE_COMPILERCHECK: content
     steps:
@@ -157,12 +143,16 @@ jobs:
         if: runner.os == 'macOS'
         uses: ./.github/actions/setup-macos-native-cache
 
-      - name: Prepare verified Native SDK on the test runner
+      - name: Restore verified Native SDK on the test runner
         if: runner.os == 'macOS'
         uses: ./.github/actions/prepare-macos-native-sdk
         with:
           platform: ${{ inputs.platform }}
-          sdk-only: 'false'
+          phase: restore
+          sdk-artifact-id: ${{ needs.macos-native-sdk.outputs.sdk_artifact_id }}
+          cached-sdk-run: ${{ needs.macos-native-sdk.outputs.cached_sdk_run }}
+          cached-sdk-revision: ${{ needs.macos-native-sdk.outputs.cached_sdk_revision }}
+          cached-sdk-id: ${{ needs.macos-native-sdk.outputs.cached_sdk_id }}
 
       - name: Restore macOS Native compiler results
         if: runner.os == 'macOS'
@@ -697,15 +687,25 @@ jobs:
   native-validation:
     name: Require Native build and tests
     if: ${{ !cancelled() && !inputs.sdk-only }}
-    needs: [native-build, native-oss-linked]
+    needs: [macos-native-sdk, native-build, native-oss-linked]
     runs-on: ubuntu-24.04
     steps:
       - name: Require the platform test job to succeed
         env:
+          SDK_RESULT: ${{ needs.macos-native-sdk.result }}
           NATIVE_RESULT: ${{ needs.native-build.result }}
           OSS_RESULT: ${{ needs.native-oss-linked.result }}
           PLATFORM: ${{ fromJSON(inputs.platform).name }}
         run: |
+          if [[ "$PLATFORM" == osx-* ]]; then
+            expected_sdk=success
+          else
+            expected_sdk=skipped
+          fi
+          if [[ "$SDK_RESULT" != "$expected_sdk" ]]; then
+            echo "::error::Unexpected SDK preparation result ($SDK_RESULT)"
+            exit 1
+          fi
           if [[ "$NATIVE_RESULT" != success ]]; then
             echo "::error::Native build and tests did not complete successfully ($NATIVE_RESULT)"
             exit 1

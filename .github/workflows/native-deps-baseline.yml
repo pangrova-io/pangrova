@@ -26,6 +26,7 @@ on:
       - '.github/actions/prepare-macos-native-sdk/**'
       - '.github/workflows/native-deps-baseline.yml'
       - '.github/workflows/native-platform.yml'
+      - '.github/workflows/macos-native-sdk.yml'
 
 permissions:
   contents: read
@@ -145,7 +146,7 @@ jobs:
         platform:
           - { name: osx-x86_64, runner: macos-15-intel, os: osx }
           - { name: osx-aarch_64, runner: macos-15, os: osx }
-    uses: ./.github/workflows/native-platform.yml
+    uses: ./.github/workflows/macos-native-sdk.yml
     with:
       platform: ${{ toJSON(matrix.platform) }}
       sdk-only: true

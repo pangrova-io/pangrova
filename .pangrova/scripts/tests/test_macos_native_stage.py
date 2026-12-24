@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -144,6 +145,79 @@ echo "libevent ${TEST_LIBEVENT_VERSION:-2.1.12}"
         self.assertEqual((self.root / "velox/_build/release/lib/libvelox.a").read_text(), "fixture\n")
         self.assertTrue((self.root / "native-deps/lib/libarrow_flight.dylib").is_symlink())
 
+    def test_scheduled_staged_core_preserves_baseline_package_inputs(self):
+        self.prepare()
+        self.create("velox/archive-cache/source.tar.gz", "pinned source")
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1",
+                                      PANGROVA_MACOS_STAGE_ARCHIVES="1"))
+        self.fresh()
+        self.assert_ok(self.run_stage("restore-staged", "core", PANGROVA_MACOS_STAGE_ARCHIVES="1"))
+        self.assertEqual((self.root / "velox/archive-cache/source.tar.gz").read_text(), "pinned source")
+        # Simulate the SDK build outputs, then execute the actual baseline packaging step.
+        self.create("velox/_build/release/_deps/generated.h")
+        action = (ROOT / ".github/actions/prepare-macos-native-sdk/action.yml").read_text()
+        step = action.split("- name: Package dependency baseline (macOS)\n", 1)[1].split("\n\n", 1)[0]
+        command = textwrap.dedent(step.split("run: |\n", 1)[1])
+        if not shutil.which("zstd"):
+            self.skipTest("zstd is required for real baseline fixture packaging")
+        result = subprocess.run(["bash", "-eu", "-c", command], text=True, capture_output=True,
+                                env=dict(self.env, PATH=os.environ["PATH"], RUNNER_TEMP=str(self.temp),
+                                         PLATFORM="osx-x86_64"))
+        self.assert_ok(result)
+        members = subprocess.check_output(["tar", "--zstd", "-tf",
+                                           str(self.temp / "native-deps-osx-x86_64.tar.zst")], text=True)
+        for member in ("native-deps/bin/protoc", "velox/deps-install/lib/libfolly.a",
+                       "velox/archive-cache/source.tar.gz", "velox/_build/release/_deps/generated.h"):
+            self.assertIn(member, members)
+
+    def test_staged_core_and_sdk_verify_actual_members_on_fresh_prefix(self):
+        for stage in ("core", "sdk"):
+            with self.subTest(stage=stage):
+                self.prepare(sdk=stage == "sdk")
+                self.assert_ok(self.run_stage("pack", stage, PANGROVA_MACOS_LOCAL_STAGE="1"))
+                self.fresh()
+                self.assert_ok(self.run_stage("restore-staged", stage))
+                self.fresh()
+
+    def test_staged_handoff_rejects_different_run_revision_and_image(self):
+        self.prepare()
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
+        self.fresh()
+        for override in ({"GITHUB_RUN_ID": "43"}, {"GITHUB_SHA": "b" * 40},
+                         {"ImageVersion": "different-image"}, {"TEST_ARCH": "x86_64"}):
+            with self.subTest(override=override):
+                result = self.run_stage("restore-staged", "core", **override)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.root.exists())
+
+    def test_staged_handoff_rejects_missing_inner_receipt(self):
+        self.prepare()
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
+        self.fresh()
+        receipt = self.bundle / "prefix.sha256"
+        receipt.write_text("".join(line for line in receipt.read_text().splitlines(keepends=True)
+                                   if "local-prefix.identity" not in line))
+        result = self.run_stage("restore-staged", "core")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.root.exists())
+
+    def test_staged_handoff_rejects_changed_archive_even_with_new_archive_checksum(self):
+        self.prepare()
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
+        self.create("velox/extra-file", "not a sealed member")
+        archive = self.bundle / "prefix.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(self.root / "native-deps", arcname="native-deps")
+            tar.add(self.root / "velox", arcname="velox")
+        receipt = self.bundle / "prefix.sha256"
+        receipt.write_text("".join(
+            hashlib.sha256(archive.read_bytes()).hexdigest() + "  prefix.tar.gz\n"
+            if "prefix.tar.gz" in line else line for line in receipt.read_text().splitlines(keepends=True)))
+        self.fresh()
+        result = self.run_stage("restore-staged", "core")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Restored stage members differ", result.stderr)
+
     def test_core_round_trip_preserves_executable_and_package_config(self):
         self.prepare()
         self.assert_ok(self.run_stage("pack", "core"))
@@ -180,16 +254,24 @@ echo "libevent ${TEST_LIBEVENT_VERSION:-2.1.12}"
         self.assertFalse((self.root / "velox/_build/release/temporary.o").exists())
         self.assertFalse((self.root / "velox/archive-cache").exists())
 
-    def test_cached_sdk_reuses_matching_dependencies_across_revisions_and_runs(self):
+    def test_cached_sdk_without_full_local_seal_is_not_reusable(self):
         self.prepare(sdk=True)
         self.assert_ok(self.run_stage("pack", "sdk"))
+        self.fresh()
+        result = self.run_stage("restore-cached", "sdk", GITHUB_RUN_ID="42")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.root.exists())
+
+    def test_cached_sdk_reuses_matching_dependencies_across_revisions_and_runs(self):
+        self.prepare(sdk=True)
+        self.assert_ok(self.run_stage("pack", "sdk", PANGROVA_MACOS_LOCAL_STAGE="1"))
         self.fresh()
         self.assert_ok(self.run_stage("restore-cached", "sdk", GITHUB_RUN_ID="42", GITHUB_SHA="b" * 40))
         self.assertTrue((self.root / "velox/_build/release/lib/libvelox.a").is_file())
 
     def test_cached_sdk_rejects_runner_image_and_toolchain_changes_before_extraction(self):
         self.prepare(sdk=True)
-        self.assert_ok(self.run_stage("pack", "sdk"))
+        self.assert_ok(self.run_stage("pack", "sdk", PANGROVA_MACOS_LOCAL_STAGE="1"))
         self.fresh()
         for overrides in ({"ImageVersion": "different-image"}, {"TEST_CLANG_VERSION": "19.1.0"},
                           {"TEST_LIBEVENT_VERSION": "2.1.13"}, {"TEST_ARCH": "x86_64"}):

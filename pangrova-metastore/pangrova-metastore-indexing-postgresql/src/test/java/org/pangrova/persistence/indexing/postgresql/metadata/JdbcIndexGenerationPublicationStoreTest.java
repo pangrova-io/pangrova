@@ -3,7 +3,7 @@ package org.pangrova.persistence.indexing.postgresql.metadata;
 import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
 
 import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
-import org.pangrova.metadata.testinfra.GenerationArtifactReportFixture;
+import org.pangrova.metadata.testinfra.VersionedIndexReportFixture;
 import org.pangrova.generation.api.page.GenerationLease;
 
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
@@ -14,6 +14,7 @@ import org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobS
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.enums.GenerationJobState;
@@ -33,6 +34,7 @@ import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 
 import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -52,6 +54,8 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
     private JdbcIndexGenerationPublicationStore publicationStore;
     private JdbcIndexMetadataStore indexStore;
     private DataSource dataSource;
+    @TempDir
+    Path indexStorage;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -216,7 +220,7 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
 
     @Test
     void rejectsEmptySnapshotWhenJobDoesNotOptIn() {
-        assertThatThrownBy(() -> buildStore.createJob(job(0), dispatch(List.of()), List.of()))
+        assertThatThrownBy(() -> buildStore.createJob(job(0), dispatch(job(0), List.of()), List.of()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("empty artifact generation is forbidden");
     }
@@ -230,10 +234,10 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
                 org.pangrova.generation.api.dependency.GenerationDependencySet.sourceSnapshot(
                         "catalog.schema.items", "snapshot-1"),
                 org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS,
-                "s3://bucket/staging/index-1/0", "pangrova.diskann.segment", 2, 0,
-                "a".repeat(64), "native-build-1", "kms/key-1", "create-index-request-1",
+                "s3://warehouse/staging/index-1/0", "pangrova.diskann.segment", 2, 0,
+                "a".repeat(64), "native-build-1", "", "create-index-request-1",
                 0, 0, GenerationJobState.READY_TO_PUBLISH, 0, START, START, START);
-        buildStore.createJob(empty, dispatch(List.of()), List.of());
+        buildStore.createJob(empty, dispatch(empty, List.of()), List.of());
         var claim = buildStore.claimReadyForPublication(
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7), 7, Duration.ofSeconds(30), START)
                 .orElseThrow();
@@ -255,7 +259,9 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
     @Test
     void publishesBm25SourceObjectsAndGlobalStatsAtomically() throws Exception {
         initialize(textDescriptor());
-        buildStore.createJob(textJob(), dispatch(List.of(textMapPage(), textFinalPage())), List.of(textMapPage(), textFinalPage()));
+        var job = textJob();
+        var pages = List.of(textMapPage(), textFinalPage());
+        buildStore.createJob(job, dispatch(job, pages), pages);
 
         var map = buildStore.claimNextPage(
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7), 7, Duration.ofSeconds(30), START)
@@ -311,23 +317,23 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
                 org.pangrova.generation.api.dependency.GenerationDependencySet.sourceSnapshot(
                         "catalog.schema.items", "snapshot-1"),
                 org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS,
-                "s3://bucket/staging/index-1/0", "pangrova.diskann.segment", 2, 0,
-                "a".repeat(64), "native-build-1", "kms/key-1", "create-index-request-1",
+                "s3://warehouse/staging/index-1/0", "pangrova.diskann.segment", 2, 0,
+                "a".repeat(64), "native-build-1", "", "create-index-request-1",
                 1, 0, GenerationJobState.QUEUED, 0, START, START, START);
-        buildStore.createJob(job, dispatch(), List.of(page()));
+        buildStore.createJob(job, dispatch(job, List.of(page())), List.of(page()));
         var lease = buildStore.claimNextPage(
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7),
                 7, Duration.ofSeconds(30), START).orElseThrow();
         assertThat(completePage(buildStore, lease, List.of(
                         new GenerationOutput("graph", "s3://bucket/graph", "DISKANN_GRAPH",
                                 "data-object-1", 0, GenerationOutputScope.SOURCE_OBJECT, 100, 0,
-                                "b".repeat(64), "kms/key-1"),
+                                "b".repeat(64), ""),
                         new GenerationOutput("vectors", "s3://bucket/vectors", "RAW_VECTORS",
                                 "data-object-1", 1, GenerationOutputScope.SOURCE_OBJECT, 100, 0,
-                                "b".repeat(64), "kms/key-1"),
+                                "b".repeat(64), ""),
                         new GenerationOutput("locators", "s3://bucket/locators", "ROW_LOCATORS",
                                 "data-object-1", 2, GenerationOutputScope.SOURCE_OBJECT, 100, 0,
-                                "b".repeat(64), "kms/key-1")), START.plusSeconds(1))).isTrue();
+                                "b".repeat(64), "")), START.plusSeconds(1))).isTrue();
         var claim = buildStore.claimReadyForPublication(
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7),
                 7, Duration.ofSeconds(30), START.plusSeconds(2)).orElseThrow();
@@ -406,12 +412,13 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
         var lease = buildStore.claimNextPage(TENANT, "job-1",
                 executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7), 7,
                 Duration.ofSeconds(30), START).orElseThrow();
-        var original = GenerationArtifactReportFixture.completion(job(1), lease, completeBundle(), START.plusSeconds(1));
+        var original = VersionedIndexReportFixture.completion(
+                indexStorage, job(1), lease, completeBundle(), START.plusSeconds(1));
         var different = new java.util.ArrayList<>(original.outputs());
         var first = different.get(0);
         different.set(0, new GenerationOutput(first.objectId(), first.opaqueUri(), first.objectRole(),
                 first.sourceObjectId(), first.ordinal(), first.scope(), first.sizeBytes(), first.rowCount() + 1,
-                first.checksumSha256(), first.encryptionKeyRef()));
+                first.checksumSha256(), first.encryptionKeyRef(), first.s3VersionId(), first.exactRevision()));
         var inconsistent = new GenerationPageCompletion(original.tenantId(), original.jobId(), original.pageId(),
                 original.fencingToken(), original.ownerEpoch(), original.reportBytes(), original.reportSha256(),
                 different, original.completedAt(), original.executionOwner());
@@ -451,7 +458,7 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
                 List.of(GenerationSplit.of("source-" + ordinal,
                         ("canonical-source-" + ordinal).getBytes(StandardCharsets.UTF_8))), List.of(), 5)).toList();
         var requested = job(count);
-        buildStore.createJob(requested, dispatch(pages), pages);
+        buildStore.createJob(requested, dispatch(requested, pages), pages);
         var owner = executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7);
         for (int ordinal = 0; ordinal < count; ordinal++) {
             var lease = buildStore.claimNextPage(TENANT, "job-1", owner, 7,
@@ -464,8 +471,8 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
                             GenerationOutputScope.SOURCE_OBJECT, 200, ordinal + 1),
                     textOutput(source + "-locators", "ROW_LOCATORS", source, 2,
                             GenerationOutputScope.SOURCE_OBJECT, 200, ordinal + 1));
-            assertThat(buildStore.completePage(GenerationArtifactReportFixture.completion(
-                    requested, lease, outputs, START.plusSeconds(ordinal + 1)))).isTrue();
+            assertThat(buildStore.completePage(VersionedIndexReportFixture.completion(
+                    indexStorage, requested, lease, outputs, START.plusSeconds(ordinal + 1)))).isTrue();
         }
         var claim = buildStore.claimReadyForPublication(TENANT, "job-1", owner, 7,
                 Duration.ofSeconds(30), START.plusSeconds(count + 1)).orElseThrow();
@@ -499,9 +506,9 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
                 org.pangrova.generation.api.dependency.GenerationDependencySet.sourceSnapshot(
                         "catalog.schema.items", "snapshot-1"),
                 org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy.FORBID,
-                "s3://bucket/staging/index-1/0",
+                "s3://warehouse/staging/index-1/0",
                 "pangrova.diskann.segment", 2, 0, "a".repeat(64),
-                "native-build-1", "kms/key-1", "create-index-request-1",
+                "native-build-1", "", "create-index-request-1",
                 pages, 0, pages == 0 ? GenerationJobState.READY_TO_PUBLISH
                         : GenerationJobState.QUEUED,
                 0, START, START, START);
@@ -515,9 +522,9 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
                 org.pangrova.generation.api.dependency.GenerationDependencySet.sourceSnapshot(
                         "catalog.schema.items", "snapshot-1"),
                 org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy.FORBID,
-                "s3://bucket/staging/index-1/0",
+                "s3://warehouse/staging/index-1/0",
                 "pangrova.bm25.segment", 1, 0, "a".repeat(64),
-                "native-build-1", "kms/key-1", "create-index-request-1",
+                "native-build-1", "", "create-index-request-1",
                 2, 0, GenerationJobState.QUEUED, 0, START, START, START);
     }
 
@@ -550,13 +557,15 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
     }
 
     private static GenerationDispatchSpec dispatch() {
-        return dispatch(List.of(page()));
+        return dispatch(job(1), List.of(page()));
     }
 
-    private static GenerationDispatchSpec dispatch(List<GenerationPage> pages) {
+    // The Native index storage contract requires an original versioned authority and no application key reference.
+    private static GenerationDispatchSpec dispatch(GenerationJob job, List<GenerationPage> pages) {
+        byte[] bindings = VersionedIndexReportFixture.originalBindings(job);
         return GenerationDispatchSpecFactory.create(
-                "job-1", org.pangrova.generation.submission.GenerationStageGraphFactory.forArtifactPages(
-                        "substrait-plan".getBytes(StandardCharsets.UTF_8), "operator-binding".getBytes(StandardCharsets.UTF_8), pages, java.util.List.of()),
+                job.jobId(), org.pangrova.generation.submission.GenerationStageGraphFactory.forArtifactPages(
+                        "substrait-plan".getBytes(StandardCharsets.UTF_8), bindings, pages, List.of()),
                 TENANT, "principal-1",
                 org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(
                         new org.pangrova.connector.api.metadata.table.QualifiedTableName("catalog", "schema", "items"),
@@ -574,18 +583,18 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
 
     private static GenerationOutput output(String id, String role, int ordinal) {
         return new GenerationOutput(
-                id, "s3://bucket/staging/index-1/0/" + id, role,
+                id, "s3://warehouse/staging/index-1/0/" + id, role,
                 "data-object-1", ordinal, GenerationOutputScope.SOURCE_OBJECT,
-                200, 11, "b".repeat(64), "kms/key-1");
+                200, 11, "b".repeat(64), "");
     }
 
     private static GenerationOutput textOutput(
             String id, String role, String scopeId, int ordinal,
             GenerationOutputScope scope, long sizeBytes, long rowCount) {
         return new GenerationOutput(
-                id, "s3://bucket/staging/index-1/0/" + id, role,
+                id, "s3://warehouse/staging/index-1/0/" + id, role,
                 scopeId, ordinal, scope, sizeBytes, rowCount,
-                "b".repeat(64), "kms/key-1");
+                "b".repeat(64), "");
     }
 
     private static IndexDescriptor descriptor() {
@@ -604,10 +613,10 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
                 null, 0, "snapshot-1", null, START, START, "tenant-1");
     }
 
-    private static boolean completePage(PostgresGenerationJobStore store, GenerationLease lease,
+    private boolean completePage(PostgresGenerationJobStore store, GenerationLease lease,
             List<GenerationOutput> outputs, Instant now) {
-        return store.completePage(GenerationArtifactReportFixture.completion(
-                store.findJob(lease.tenantId(), lease.jobId()).orElseThrow(), lease, outputs, now));
+        return store.completePage(VersionedIndexReportFixture.completion(
+                indexStorage, store.findJob(lease.tenantId(), lease.jobId()).orElseThrow(), lease, outputs, now));
     }
 
 }
