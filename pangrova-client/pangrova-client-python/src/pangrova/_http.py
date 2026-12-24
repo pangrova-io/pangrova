@@ -177,11 +177,18 @@ class RestTransport:
                         actual = exc.headers.get_content_type()
             except (URLError, OSError, TimeoutError, HTTPException) as exc:
                 last_error = exc
+                # urllib wraps TLS/connect timeouts in URLError; retain the
+                # absolute caller budget even when no HTTP response was opened.
+                if time.monotonic() >= deadline:
+                    raise ConnectionError(f"Coordinator {method} request deadline exceeded") from exc
                 if attempt + 1 < attempts:
                     delay = _backoff(attempt)
                     if delay < deadline - time.monotonic():
                         time.sleep(delay)
                         continue
+                reason = exc.reason if isinstance(exc, URLError) else exc
+                if isinstance(reason, TimeoutError):
+                    raise ConnectionError(f"Coordinator {method} transport timed out before its request deadline") from exc
                 raise ConnectionError(f"Coordinator {method} request could not complete") from exc
             # The socket timeout bounds each operation, not the whole exchange: a server
             # trickling bytes can still exceed the caller's budget, so enforce it here.

@@ -2528,7 +2528,7 @@ pub(crate) mod tests {
                     }).await;
                 if receipt != [42; 32] {
                     let error = candidate.err().expect("a changed version must not resolve");
-                    assert!(error.to_string().contains("original retained S3 receipt"), "{error}");
+                    assert!(error.to_string().contains("External Blob differs from its retained parent and single-row grant"), "{error}");
                     continue;
                 }
                 let candidate = candidate.unwrap();
