@@ -2,6 +2,8 @@ package org.pangrova.worker.copy;
 
 import org.pangrova.worker.exception.CopyPreparationHaltedException;
 import org.pangrova.worker.exception.CopySourceReadRejectedException;
+import org.pangrova.worker.exception.TaskAdmissionException;
+import org.pangrova.worker.enums.TaskAdmissionReason;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StagePreparationCapability;
 import org.pangrova.protocol.rest.copy.CopySourceReadHttp;
@@ -187,6 +189,10 @@ public final class CopyStageLeases implements AutoCloseable {
         if (!candidate.matches(request)) throw new IllegalArgumentException("COPY staging attempt identity conflict");
         boolean producer;
         synchronized (lifecycle) {
+            if (candidate.draining) {
+                throw new TaskAdmissionException(TaskAdmissionReason.SEALED,
+                        "Source preparation admission is draining or retired");
+            }
             if (candidate.deadline <= clock.millis()) {
                 // Only an unstarted lease has no producer to finish and release its reservations.
                 if (!candidate.started) {
@@ -418,6 +424,9 @@ public final class CopyStageLeases implements AutoCloseable {
         public java.util.Optional<SourcePreparationResult> drain() throws IOException {
             synchronized (lifecycle) {
                 if (lease.activeCalls > 0 || !lease.result.isDone()) return java.util.Optional.empty();
+                // Seal entry before leaving the lifecycle lock. Cleanup may fail and be retried,
+                // but an old Admission must never start another active call after this point.
+                lease.draining = true;
             }
             var result = lease.result.getNow(SourcePreparationResult.getDefaultInstance());
             if (!lease.budget.cleanupResources()) return java.util.Optional.empty();
@@ -427,9 +436,10 @@ public final class CopyStageLeases implements AutoCloseable {
         /** Removes a fully settled local owner after its shared terminal record has been retained. */
         public void retire() {
             synchronized (lifecycle) {
-                if (!lease.result.isDone() || !lease.budget.resourcesReleased()) {
+                if (lease.activeCalls > 0 || !lease.result.isDone() || !lease.budget.resourcesReleased()) {
                     throw new IllegalStateException("Active COPY preparation owner cannot be retired");
                 }
+                lease.draining = true;
                 leases.remove(lease.key, lease);
             }
         }
@@ -444,6 +454,7 @@ public final class CopyStageLeases implements AutoCloseable {
         private final CopyPreparation budget;
         private final org.pangrova.protocol.v2.TaskAdmissionSealRequest authority;
         private boolean started;
+        private boolean draining;
         private int activeCalls;
         private final CompletableFuture<SourcePreparationResult> result = new CompletableFuture<>();
 
