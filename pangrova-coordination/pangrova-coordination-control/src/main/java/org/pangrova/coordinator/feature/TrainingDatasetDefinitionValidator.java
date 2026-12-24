@@ -228,6 +228,42 @@ final class TrainingDatasetDefinitionValidator {
         }
     }
 
+    Definition enrollIndependentTypedS3Target(Definition base, String binding) {
+        if (base.strategy() != TrainingDatasetReadStrategy.MATERIALIZED || base.sources().size() != 1
+                || !hasVectorDeclaration(base.schemaJson()) || !Sha256Digests.isSha256Hex(binding)
+                || DatasetTypedMaterializedQualification.inventory(base.canonicalJson()).isPresent()
+                || DatasetTypedMaterializedQualification.independentS3Target(base.canonicalJson()).isPresent()) {
+            throw invalid("Independent typed target requires its original singleton VECTOR declaration");
+        }
+        try {
+            var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(base.canonicalJson());
+            tree.put(DatasetTypedMaterializedQualification.INDEPENDENT_S3_TARGET, binding);
+            String canonical = CanonicalJsonMapper.writeValueAsString(DatasetDefinitionJson.canonicalize(tree));
+            return new Definition(base.sources(), base.query(), base.schemaJson(), base.lineageJson(),
+                    base.retentionUntil(), canonical, Sha256Digests.sha256Hex(canonical), base.strategy());
+        } catch (JsonProcessingException failure) {
+            throw invalid("Cannot enroll the original independent typed target");
+        }
+    }
+
+    Definition restoreIndependentTypedS3Target(
+            org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion logical) {
+        var binding = DatasetTypedMaterializedQualification.independentS3Target(logical).orElseThrow();
+        try {
+            var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(logical.definitionJson());
+            tree.remove(DatasetTypedMaterializedQualification.INDEPENDENT_S3_TARGET);
+            var base = validatePublic(CanonicalJsonMapper.writeValueAsString(tree), false, true);
+            var restored = enrollIndependentTypedS3Target(base, binding);
+            if (!restored.sha256().equals(logical.definitionSha256())
+                    || !restored.sourceSnapshots().equals(logical.sourceSnapshots())) {
+                throw invalid("Independent typed target differs from its original immutable Dataset");
+            }
+            return restored;
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid independent typed target definition");
+        }
+    }
+
     private static boolean hasVectorDeclaration(String schemaJson) {
         var schema = CanonicalJsonMapper.readValueUnchecked(schemaJson, JsonNode.class);
         for (var field : schema) {

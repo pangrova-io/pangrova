@@ -321,7 +321,7 @@ public final class TrainingDatasetStatementService {
         retention = new TrainingDatasetSourceRetention(catalogs, paimonSourceAuthority);
         qualification = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs, retention);
         storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version,
-                lifecycle.sourceHolds(version.definition().key()).size());
+                lifecycle.sourceHolds(version.definition().key()).size(), independentS3Target(version));
         physicalManifestPlanner = (read, lifecycleClock, expectedPlan) -> DatasetPhysicalSplitPlan.prepareStored(
                 read, catalogs, retention, lifecycle, lifecycleClock, expectedPlan);
         partitionManifestPlanner = (read, lifecycleClock, expectedPlan) -> DatasetNativePartitionPlan.prepare(
@@ -333,7 +333,8 @@ public final class TrainingDatasetStatementService {
                 : DatasetVectorPhysicalManifest.describe(version, logical, members, catalogs, lifecycle, clock);
         this.clock = Objects.requireNonNull(clock);
         retentionMaintenance = new TrainingDatasetRetentionMaintenance(lifecycle, jobs, this::releaseSources,
-                this::manifest, new TrainingDatasetArtifactReclaimer(catalogs, secrets, lifecycle, clock)::reclaim,
+                this::manifest,
+                new TrainingDatasetArtifactReclaimer(catalogs, secrets, lifecycle, clock, catalog)::reclaim,
                 clock);
     }
 
@@ -723,11 +724,19 @@ public final class TrainingDatasetStatementService {
             planner.validatePublicMaterializedCompilation(compiled);
             planner.validatePublicMaterializedDestination(id.catalogName(), id.tenantId());
         }
-        if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
-            requireTypedDefinitionInventory(definition.canonicalJson(),
-                    members.stream().map(DatasetSourceHold::source).toList());
-        }
         var primary = members.get(0);
+        var persistedDefinition = definition;
+        if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
+            var cohort = members.stream().map(DatasetSourceHold::source).toList();
+            if (mode == DatasetCreationMode.PUBLIC && cohort.size() == 1
+                    && !TrainingDatasetSourceRetention.name(primary.source()).catalog().equals(id.catalogName())
+                    && servingPolicy.typedIndependentS3Inventory(
+                            cohort.stream().map(SourceVersion::from).toList()).isPresent()) {
+                persistedDefinition = validator.enrollIndependentTypedS3Target(definition,
+                        planner.exactS3Target(id.catalogName(), id.tenantId()));
+            }
+            requireTypedDefinitionInventory(persistedDefinition.canonicalJson(), cohort, key);
+        }
         if (TrainingDatasetDefinitionValidator.externalMediaDerivation(definition)
                 .filter(DatasetExternalMediaDerivation::pagedOutput).isPresent()
                 && !ConnectorFormat.ICEBERG.formatName().equals(primary.source().format())) {
@@ -736,8 +745,9 @@ public final class TrainingDatasetStatementService {
         var candidate = new TrainingDatasetVersion(id, key.version(), principal(session),
                 definition.sourceSnapshots(), Map.of(), null, compiled.planBytes(),
                 Sha256Digests.sha256Hex(compiled.planBytes()), FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
-                definition.schemaJson(), definition.lineageJson(), definition.canonicalJson(), definition.sha256(),
-                clock.instant());
+                persistedDefinition.schemaJson(), persistedDefinition.lineageJson(),
+                persistedDefinition.canonicalJson(),
+                persistedDefinition.sha256(), clock.instant());
         contexts.forEach(retention::verifySourceContext);
         var durable = new Definition(key, primary.source(), compiled.outputNames(), output.base64(), output.sha256(),
                 definition.retentionUntil(), versionOwner, definition.strategy(), primary.catalogSha256(),
@@ -2022,8 +2032,8 @@ public final class TrainingDatasetStatementService {
                 version.definition().retainedMaterializedVector(statuses.size()),
                 version.definition().privateMaterializedVector(statuses.size()),
                 typedMaterialized(logical.schemaJson(), version.definition().strategy())
-                        ? Optional.of(requireTypedDefinitionInventory(logical.definitionJson(), sources(statuses)))
-                        : Optional.empty());
+                        ? Optional.of(requireTypedDefinitionInventory(logical.definitionJson(), sources(statuses), key))
+                        : Optional.empty(), DatasetTypedMaterializedQualification.independentS3Target(logical));
         statuses.forEach(member -> {
             checkOwner.run();
             retention.validate(version, member, statuses.size());
@@ -2049,7 +2059,7 @@ public final class TrainingDatasetStatementService {
             var stored = authorizeSource(version, logical, session);
             authorizeTarget(key, session);
             if (DatasetTypedMaterializedQualification.inventory(logical).isPresent()) {
-                requireTypedDefinitionInventory(logical.definitionJson(), sources(stored));
+                requireTypedDefinitionInventory(logical.definitionJson(), sources(stored), key);
             }
             if (!(version.definition().privateMaterializedVector(stored.size())
                         || DatasetTypedMaterializedQualification.inventory(logical).isPresent())
@@ -2394,7 +2404,9 @@ public final class TrainingDatasetStatementService {
         var definition = switch (mode) {
             case MATERIALIZED_QUALIFICATION -> validator.validateMaterializedQualification(candidate.definitionJson());
             case TYPED_MATERIALIZED_QUALIFICATION -> validator.restoreTypedMaterializedQualification(candidate);
-            default -> validator.validatePublic(candidate.definitionJson(),
+            default -> DatasetTypedMaterializedQualification.independentS3Target(candidate).isPresent()
+                    ? validator.restoreIndependentTypedS3Target(candidate)
+                    : validator.validatePublic(candidate.definitionJson(),
                     version.definition().publicMaterializedVector(stored.size())
                             && servingPolicy.publicMaterializedEnabled(), servingPolicy.typedMaterializedEnabled());
         };
@@ -2413,7 +2425,8 @@ public final class TrainingDatasetStatementService {
             if (mode == DatasetCreationMode.MATERIALIZED_QUALIFICATION) {
                 var target = version.definition().key().id();
                 planner.validateMaterializedDestination(target.catalogName(), target.tenantId());
-            } else if (version.definition().publicMaterializedVector(stored.size())) {
+            } else if (version.definition().publicMaterializedVector(stored.size())
+                    || DatasetTypedMaterializedQualification.independentS3Target(candidate).isPresent()) {
                 var target = version.definition().key().id();
                 planner.validatePublicMaterializedDestination(target.catalogName(), target.tenantId());
             } else {
@@ -2431,7 +2444,7 @@ public final class TrainingDatasetStatementService {
         var output = validator.verifyCompiled(definition, compiled);
         if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
             requireTypedCompilation(compiled, contexts.size());
-            requireTypedDefinitionInventory(candidate.definitionJson(), sources(stored));
+            requireTypedDefinitionInventory(candidate.definitionJson(), sources(stored), version.definition().key());
         }
         if (!output.sha256().equals(version.definition().outputSchemaSha256())
                 || !compiled.outputNames().equals(version.definition().columns())
@@ -2664,7 +2677,7 @@ public final class TrainingDatasetStatementService {
             if (typedCandidate != (admission == MaterializedReadAdmission.QUALIFICATION)) {
                 throw invalid("Typed materialized Dataset requires its original private or public release");
             }
-            requireTypedDefinitionInventory(candidate.definitionJson(), sources(members));
+            requireTypedDefinitionInventory(candidate.definitionJson(), sources(members), key);
         }
         if (version.definition().publicMaterializedVector(members.size())) {
             if (admission != MaterializedReadAdmission.ORDINARY) {
@@ -3494,7 +3507,7 @@ public final class TrainingDatasetStatementService {
             throw invalid("Private singleton Dataset qualification has no public publication or read route");
         }
         if (typedMaterialized(logical.schemaJson(), version.definition().strategy())) {
-            requireTypedMaterializedSources(sources(members));
+            requireTypedDefinitionInventory(logical.definitionJson(), sources(members), version.definition().key());
         }
         if (version.definition().publicMaterializedVector(members.size())) {
             requirePublicMaterializedSources(sources(members));
@@ -3529,10 +3542,27 @@ public final class TrainingDatasetStatementService {
         var key = version.definition().key();
         var logical = catalog.findTrainingDataset(key.id(), key.version()).orElseThrow(() ->
                 invalid("Private typed qualification lost its original logical definition"));
-        return requireTypedDefinitionInventory(logical.definitionJson(), sources);
+        return requireTypedDefinitionInventory(logical.definitionJson(), sources, key);
     }
 
-    private String requireTypedDefinitionInventory(String canonical, List<Source> sources) {
+    private Optional<String> independentS3Target(Version version) {
+        var key = version.definition().key();
+        return DatasetTypedMaterializedQualification.independentS3Target(
+                catalog.findTrainingDataset(key.id(), key.version()).orElseThrow());
+    }
+
+    private String requireTypedDefinitionInventory(String canonical, List<Source> sources, Key key) {
+        var independent = DatasetTypedMaterializedQualification.independentS3Target(canonical);
+        if (independent.isPresent()) {
+            if (sources.size() != 1 || !"s3".equals(java.net.URI.create(sources.get(0).location()).getScheme())
+                    || TrainingDatasetSourceRetention.name(sources.get(0)).catalog().equals(key.id().catalogName())
+                    || !independent.orElseThrow().equals(planner.exactS3Target(
+                            key.id().catalogName(), key.id().tenantId()))) {
+                throw invalid("Independent typed Dataset requires its exact enrolled target deployment");
+            }
+            return servingPolicy.typedIndependentS3Inventory(sources.stream().map(SourceVersion::from).toList())
+                    .orElseThrow(() -> invalid("Independent typed Dataset requires its signed storage-pair release"));
+        }
         var candidate = DatasetTypedMaterializedQualification.inventory(canonical);
         if (candidate.isEmpty()) return requireTypedMaterializedSources(sources);
         if (sources.size() != 1 || !"s3".equals(java.net.URI.create(sources.get(0).location()).getScheme())

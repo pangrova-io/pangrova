@@ -31,13 +31,16 @@ final class TrainingDatasetArtifactReclaimer {
     private final SecretResolver secrets;
     private final TrainingDatasetLifecycleStore lifecycle;
     private final Clock clock;
+    private final org.pangrova.ai.control.feature.FeatureCatalogStore catalog;
 
     TrainingDatasetArtifactReclaimer(CatalogRegistry catalogs, SecretResolver secrets,
-            TrainingDatasetLifecycleStore lifecycle, Clock clock) {
+            TrainingDatasetLifecycleStore lifecycle, Clock clock,
+            org.pangrova.ai.control.feature.FeatureCatalogStore catalog) {
         this.catalogs = Objects.requireNonNull(catalogs);
         this.secrets = Objects.requireNonNull(secrets);
         this.lifecycle = Objects.requireNonNull(lifecycle);
         this.clock = Objects.requireNonNull(clock);
+        this.catalog = Objects.requireNonNull(catalog);
     }
 
     void reclaim(Version version, java.util.List<ArtifactReclaim> receipts,
@@ -47,7 +50,7 @@ final class TrainingDatasetArtifactReclaimer {
         }
         var key = version.definition().key();
         ArtifactStorageAuthority authority = TrainingDatasetStorageAuthority.requireCurrent(catalogs, version,
-                lifecycle.sourceHolds(key).size());
+                lifecycle.sourceHolds(key).size(), independentS3Target(version));
         var storageProvider = ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority);
         if (storageProvider.isEmpty()) {
             throw new IllegalStateException("Storage backend lacks an exact generation reclaim contract");
@@ -141,7 +144,14 @@ final class TrainingDatasetArtifactReclaimer {
         }
         // Current authority may have changed independently of a retired dataset row.
         TrainingDatasetStorageAuthority.requireCurrent(catalogs, version,
-                lifecycle.sourceHolds(version.definition().key()).size());
+                lifecycle.sourceHolds(version.definition().key()).size(), independentS3Target(version));
+    }
+
+    private java.util.Optional<String> independentS3Target(Version version) {
+        var key = version.definition().key();
+        var logical = catalog.findTrainingDataset(key.id(), key.version()).orElseThrow(
+                () -> new IllegalStateException("Original Dataset definition is unavailable during reclaim"));
+        return org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification.independentS3Target(logical);
     }
 
     /** Adapt historical S3-only metadata only after requireCurrent confirms the stored deployment. */

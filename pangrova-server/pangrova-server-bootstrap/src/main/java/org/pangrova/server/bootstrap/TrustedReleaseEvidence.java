@@ -217,10 +217,14 @@ public final class TrustedReleaseEvidence {
                 throw new IllegalArgumentException("Expected independent retained Iceberg mixed READ cohorts");
             }
             if ((role == TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON
-                    || role == TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT
-                    || role == TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED) && cohorts.stream()
+                    || role == TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT) && cohorts.stream()
                     .anyMatch(cohort -> !Set.of("ICEBERG", "PAIMON", "LANCE").contains(cohort))) {
                 throw new IllegalArgumentException("Expected independent canonical S3 singleton cohorts");
+            }
+            if (role == TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("(?:ICEBERG|PAIMON|LANCE)(?::S3:S3:INDEPENDENT_TARGET_V2)?"))) {
+                throw new IllegalArgumentException(
+                        "Expected independent canonical S3 singleton or storage-pair cohort");
             }
             if (role == TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ
                     && !cohorts.equals(Set.of("LANCE"))) {

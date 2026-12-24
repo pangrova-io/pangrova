@@ -94,6 +94,11 @@ final class TrainingDatasetStorageAuthority {
     }
 
     static ArtifactStorageAuthority requireCurrent(CatalogRegistry catalogs, Version version, int memberCount) {
+        return requireCurrent(catalogs, version, memberCount, Optional.empty());
+    }
+
+    static ArtifactStorageAuthority requireCurrent(CatalogRegistry catalogs, Version version, int memberCount,
+            Optional<String> independentS3Target) {
         var export = version.export().orElseThrow();
         try {
             var stored = ArtifactStorageAuthority.parseFrom(
@@ -109,7 +114,17 @@ final class TrainingDatasetStorageAuthority {
             // New private publications are bound to the Dataset destination. Preserve an already
             // issued source-bound authority only for its original reclamation/replay obligation.
             boolean publicMaterialized = definition.publicMaterializedVector(memberCount);
-            String expectedStorageCatalog = publicMaterialized ? target.catalogName()
+            if (independentS3Target.isPresent() && (memberCount != 1
+                    || definition.strategy() != org.pangrova.ai.control.enums.TrainingDatasetReadStrategy.MATERIALIZED
+                    || definition.publicSourceVector() || definition.privateSingletonQualification()
+                    || primary.catalog().equals(target.catalogName())
+                    || !stored.getRequireS3Version() || stored.getExactRevisionScopeSha256().size() != 32
+                    || !org.pangrova.common.crypto.Sha256Digests.matchesSha256(stored.getCatalog().toByteArray(),
+                            independentS3Target.orElseThrow()))) {
+                throw new IllegalStateException("Independent typed target differs from its frozen storage authority");
+            }
+            String expectedStorageCatalog = publicMaterialized || independentS3Target.isPresent()
+                    ? target.catalogName()
                     : definition.retainedMaterializedVector(memberCount) && target.catalogName().equals(storageCatalog)
                             ? target.catalogName() : primary.catalog();
             if (publicMaterialized && (!stored.getRequireS3Version()

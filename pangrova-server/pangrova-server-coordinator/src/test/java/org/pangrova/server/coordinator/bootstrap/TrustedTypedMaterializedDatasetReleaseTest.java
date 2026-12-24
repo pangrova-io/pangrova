@@ -61,6 +61,34 @@ class TrustedTypedMaterializedDatasetReleaseTest {
         }
         assertThatThrownBy(() -> new TrustedReleaseEvidence.Acceptance(typed, release, artifacts, "typed",
                 "a".repeat(64), Set.of("ICEBERG:LANCE"))).hasMessageContaining("canonical S3 singleton");
+        var pair = "ICEBERG:S3:S3:INDEPENDENT_TARGET_V2";
+        var pairedReport = Files.writeString(root.resolve("paired-report"), "independent target fixture");
+        var pairedAcceptance = new TrustedReleaseEvidence.Acceptance(typed, release, artifacts,
+                "paired-fixture", digest(pairedReport), Set.of(pair));
+        var pairedSignature = Signature.getInstance("Ed25519");
+        pairedSignature.initSign(keys.getPrivate());
+        pairedSignature.update(pairedAcceptance.canonicalPayload());
+        String signedPair = Base64.getEncoder().encodeToString(pairedSignature.sign());
+        var pairedPath = Files.write(root.resolve("paired.json"), JsonMapperFactory.create().writeValueAsBytes(
+                Map.of("version", 1, "release", release, "workerArtifact", worker.toString(),
+                        "nativeLibrary", library.toString(), "registeredWorkerInventory", inventory.toString(),
+                        "proofs", List.of(Map.of("acceptance", pairedAcceptance, "signature", signedPair,
+                                "report", pairedReport.toString())))));
+        assertThat(DatasetReleaseDeployment.verify(key, pairedPath, coordinator).policy(Optional.empty())).isPresent();
+        var legacySubstitution = new TrustedReleaseEvidence.Acceptance(typed, release, artifacts,
+                "paired-fixture", digest(pairedReport), Set.of("ICEBERG"));
+        Files.write(pairedPath, JsonMapperFactory.create().writeValueAsBytes(
+                Map.of("version", 1, "release", release, "workerArtifact", worker.toString(),
+                        "nativeLibrary", library.toString(), "registeredWorkerInventory", inventory.toString(),
+                        "proofs", List.of(Map.of("acceptance", legacySubstitution, "signature", signedPair,
+                                "report", pairedReport.toString())))));
+        assertThatThrownBy(() -> DatasetReleaseDeployment.verify(key, pairedPath, coordinator))
+                .isInstanceOf(java.security.GeneralSecurityException.class);
+        assertThatThrownBy(() -> new TrustedReleaseEvidence.Acceptance(typed, release, artifacts, "typed",
+                "a".repeat(64), Set.of("ICEBERG:S3:OSS:INDEPENDENT_TARGET_V2")))
+                .hasMessageContaining("storage-pair");
+        assertThatThrownBy(() -> new TrustedReleaseEvidence.Acceptance(ordinary, release, artifacts, "ordinary",
+                "a".repeat(64), Set.of(pair))).hasMessageContaining("canonical S3 singleton");
         Files.writeString(inventory, "changed registered Worker bytes");
         final Path signed = manifest;
         assertThatThrownBy(() -> DatasetReleaseDeployment.verify(key, signed, coordinator))

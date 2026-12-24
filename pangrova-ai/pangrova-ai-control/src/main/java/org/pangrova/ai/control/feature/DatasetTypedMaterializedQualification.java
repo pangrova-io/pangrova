@@ -10,7 +10,30 @@ import java.util.Optional;
 public final class DatasetTypedMaterializedQualification {
     public static final String FIELD = "private_typed_materialized_inventory_sha256";
 
+    public static final String INDEPENDENT_S3_TARGET = "typed_materialized_s3_target_v2";
+
     private DatasetTypedMaterializedQualification() {}
+
+    /** Frozen server-owned target catalog binding, not a public request or signed release by itself. */
+    public static Optional<String> independentS3Target(String canonicalDefinition) {
+        JsonNode root = CanonicalJsonMapper.readValueUnchecked(canonicalDefinition, JsonNode.class);
+        var marker = root.get(INDEPENDENT_S3_TARGET);
+        if (marker == null) return Optional.empty();
+        if (root.has(FIELD) || !marker.isTextual() || !Sha256Digests.isSha256Hex(marker.textValue())
+                || !marker.textValue().equals(marker.textValue().toLowerCase(java.util.Locale.ROOT))) {
+            throw new IllegalArgumentException("Invalid independent typed S3 target binding");
+        }
+        return Optional.of(marker.textValue());
+    }
+
+    /** Checks the original immutable definition before reading its bound target. */
+    public static Optional<String> independentS3Target(FeatureCatalogStore.TrainingDatasetVersion logical) {
+        if (!Sha256Digests.matchesSha256(logical.definitionJson().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                logical.definitionSha256())) {
+            throw new IllegalArgumentException("Typed Dataset definition differs from its frozen digest");
+        }
+        return independentS3Target(logical.definitionJson());
+    }
 
     public static Optional<String> inventory(FeatureCatalogStore.TrainingDatasetVersion logical) {
         return inventory(logical.definitionJson());

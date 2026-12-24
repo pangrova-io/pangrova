@@ -380,6 +380,27 @@ class PhysicalLocatorPagePlanTest {
     }
 
     @Test
+    void typedIndependentTargetCannotBorrowLegacyCohortOrGrantLegacyOutput() {
+        String artifact = "1".repeat(64);
+        var format = org.pangrova.connector.api.enums.ConnectorFormat.ICEBERG;
+        var one = List.of(new TrainingDatasetStatementService.SourceVersion("lake.db.docs", "ICEBERG", "7"));
+        var base = DatasetPhysicalServingPolicy.unavailable();
+        var legacy = new DatasetPhysicalServingPolicy.Qualification(artifact, "2".repeat(64),
+                "3".repeat(64), Set.of(Set.of(format)));
+        var paired = new DatasetPhysicalServingPolicy.Qualification(artifact, "4".repeat(64),
+                "5".repeat(64), Set.of(), Set.of(format));
+        assertThat(base.withQualifiedTypedMaterialized(artifact, legacy).typedIndependentS3Inventory(one)).isEmpty();
+        var policy = base.withQualifiedTypedMaterialized(artifact, paired);
+        assertThat(policy.typedIndependentS3Inventory(one)).contains("5".repeat(64));
+        assertThat(policy.typedMaterializedInventory(one)).isEmpty();
+        assertThat(policy.typedIndependentS3Inventory(List.of(one.get(0), one.get(0)))).isEmpty();
+        assertThat(policy.typedIndependentS3Inventory(List.of(new TrainingDatasetStatementService.SourceVersion(
+                "lake.db.docs", "LANCE", "7")))).isEmpty();
+        assertThatThrownBy(() -> base.withQualifiedSingletonTerminalExport(artifact, paired))
+                .hasMessageContaining("another role");
+    }
+
+    @Test
     void observedTypedCandidateIsNotSignedPublicMaterialization() {
         String artifact = "1".repeat(64);
         String inventory = "3".repeat(64);

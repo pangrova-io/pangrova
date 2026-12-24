@@ -971,6 +971,28 @@ class TrainingDatasetDefinitionValidatorTest {
                 .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
     }
 
+    @Test
+    void independentTypedTargetMarkerIsServerOwnedAndImmutable() {
+        String fixture = DEFINITION.replace("id,label", "payload")
+                .replace("\"id\":\"BIGINT\",\"label\":\"VARCHAR\"", "\"payload\":\"VECTOR(3)\"");
+        var configured = new TrainingDatasetDefinitionValidator(true);
+        String binding = "a".repeat(64);
+        var original = configured.validatePublic(fixture, false, true);
+        var enrolled = configured.enrollIndependentTypedS3Target(original, binding);
+        assertThat(configured.restoreIndependentTypedS3Target(stored(enrolled, enrolled.canonicalJson())))
+                .isEqualTo(enrolled);
+        assertThat(org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification.independentS3Target(
+                original.canonicalJson())).isEmpty();
+        assertThatThrownBy(() -> configured.validatePublic(enrolled.canonicalJson(), false, true))
+                .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+        assertThatThrownBy(() -> configured.restoreIndependentTypedS3Target(stored(enrolled,
+                enrolled.canonicalJson().replace(binding, "b".repeat(64)))))
+                .hasMessageContaining("frozen digest");
+        assertThatThrownBy(() -> configured.enrollIndependentTypedS3Target(
+                configured.enrollTypedMaterializedQualification(fixture, binding), binding))
+                .hasMessageContaining("original singleton");
+    }
+
     private static io.substrait.proto.NamedStruct vectorSchema(io.substrait.proto.Type physicalType) {
         return io.substrait.proto.NamedStruct.newBuilder().addNames("payload")
                 .setStruct(io.substrait.proto.Type.Struct.newBuilder()

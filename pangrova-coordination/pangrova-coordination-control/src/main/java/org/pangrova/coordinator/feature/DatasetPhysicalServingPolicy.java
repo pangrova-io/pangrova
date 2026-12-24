@@ -19,7 +19,12 @@ import java.util.Set;
 public final class DatasetPhysicalServingPolicy {
     /** Original release evidence and exact immutable Native inventory accepted by that release. */
     public record Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
-            String nativeInventorySha256, Set<Set<ConnectorFormat>> sourceCohorts) {
+            String nativeInventorySha256, Set<Set<ConnectorFormat>> sourceCohorts,
+            Set<ConnectorFormat> independentS3Targets) {
+        public Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
+                String nativeInventorySha256, Set<Set<ConnectorFormat>> sourceCohorts) {
+            this(coordinatorArtifactSha256, acceptanceEvidenceSha256, nativeInventorySha256, sourceCohorts, Set.of());
+        }
         public Qualification {
             for (String digest : List.of(coordinatorArtifactSha256, acceptanceEvidenceSha256,
                     nativeInventorySha256)) {
@@ -29,9 +34,16 @@ public final class DatasetPhysicalServingPolicy {
             }
             sourceCohorts = sourceCohorts.stream().map(Set::copyOf)
                     .collect(java.util.stream.Collectors.toUnmodifiableSet());
-            if (sourceCohorts.isEmpty() || sourceCohorts.stream().anyMatch(Set::isEmpty)) {
+            independentS3Targets = Set.copyOf(independentS3Targets);
+            if ((sourceCohorts.isEmpty() && independentS3Targets.isEmpty())
+                    || sourceCohorts.stream().anyMatch(Set::isEmpty)) {
                 throw new IllegalArgumentException("Qualified physical release requires explicit source cohorts");
             }
+        }
+
+        @Override
+        public Set<ConnectorFormat> independentS3Targets() {
+            return Set.copyOf(independentS3Targets);
         }
 
         @Override
@@ -66,6 +78,11 @@ public final class DatasetPhysicalServingPolicy {
             Optional<Qualification> publicMaterializedRelease, Optional<Qualification> singletonTerminalExportRelease,
             Optional<Qualification> publicS3BlobReadRelease, Optional<Qualification> typedMaterializedRelease,
             Optional<ObservedTypedCandidate> observedTypedCandidate) {
+        if (List.of(release, singletonRelease, terminalExportRelease, computeExportRelease,
+                publicMaterializedRelease, singletonTerminalExportRelease, publicS3BlobReadRelease).stream()
+                .anyMatch(role -> role.filter(proof -> !proof.independentS3Targets().isEmpty()).isPresent())) {
+            throw new IllegalArgumentException("Independent typed storage evidence cannot authorize another role");
+        }
         this.observedTypedCandidate = observedTypedCandidate;
         if (observedTypedCandidate.isPresent() && (typedMaterializedRelease.isPresent()
                 || release.isPresent() || singletonRelease.isPresent() || publicMaterializedRelease.isPresent()
@@ -261,6 +278,17 @@ public final class DatasetPhysicalServingPolicy {
 
     Optional<String> typedMaterializedInventory(List<TrainingDatasetStatementService.SourceVersion> sources) {
         return sources.size() == 1 ? exportInventory(sources, typedMaterializedRelease) : Optional.empty();
+    }
+
+    Optional<String> typedIndependentS3Inventory(List<TrainingDatasetStatementService.SourceVersion> sources) {
+        if (sources.size() != 1) return Optional.empty();
+        try {
+            var format = ConnectorFormat.fromFormatName(sources.get(0).format());
+            return typedMaterializedRelease.filter(proof -> proof.independentS3Targets().contains(format))
+                    .map(Qualification::nativeInventorySha256);
+        } catch (IllegalArgumentException unsupported) {
+            return Optional.empty();
+        }
     }
 
     boolean publicS3BlobReadEnabled() { return publicS3BlobReadRelease.isPresent(); }

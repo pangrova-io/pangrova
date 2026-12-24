@@ -167,8 +167,14 @@ final class DurableTabularExportPlanner {
     }
 
     void validatePublicMaterializedDestination(String catalog, String tenant) {
-        requirePublicMaterializedDestination(TrainingDatasetStorageAuthority.bindDeployment(
-                RetainedCatalogDeployment.open(catalogs, catalog, tenant), baseArtifactUri + "/v2", false));
+        exactS3Target(catalog, tenant);
+    }
+
+    String exactS3Target(String catalog, String tenant) {
+        var storage = TrainingDatasetStorageAuthority.bindDeployment(
+                RetainedCatalogDeployment.open(catalogs, catalog, tenant), baseArtifactUri + "/v2", false);
+        requirePublicMaterializedDestination(storage);
+        return Sha256Digests.sha256Hex(storage.getCatalog().toByteArray());
     }
 
     private static void requirePublicMaterializedDestination(ArtifactStorageAuthority storage) {
@@ -218,6 +224,18 @@ final class DurableTabularExportPlanner {
     Prepared prepareRetained(ExportDefinition feature, String requestedBy, AuthorizedRelation compiled,
             List<RetainedTrainingExportSources.Member> members, boolean materializedVector,
             boolean privateMaterialized, Optional<String> typedInventory) {
+        return prepareRetained(feature, requestedBy, compiled, members, materializedVector,
+                privateMaterialized, typedInventory, Optional.empty());
+    }
+
+    Prepared prepareRetained(ExportDefinition feature, String requestedBy, AuthorizedRelation compiled,
+            List<RetainedTrainingExportSources.Member> members, boolean materializedVector,
+            boolean privateMaterialized, Optional<String> typedInventory, Optional<String> independentS3Target) {
+        if (independentS3Target.isPresent() && (members.size() != 1 || materializedVector || privateMaterialized
+                || typedInventory.isEmpty() || feature.catalog().equals(
+                        TrainingDatasetSourceRetention.name(members.get(0).hold().source()).catalog()))) {
+            throw validation("Independent typed export requires one retained input and a distinct authorized target");
+        }
         if (feature.kind() != CatalogExportKind.TRAINING_DATASET || members.isEmpty()
                 || (materializedVector && members.size() < 2) || (privateMaterialized && !materializedVector)
                 || members.size() > DatasetSourceHold.MAX_SOURCES) {
@@ -230,13 +248,22 @@ final class DurableTabularExportPlanner {
             throw validation("Training export primary differs from its canonical source vector");
         }
         return prepare(feature, primary.hold().source().snapshot(), primary.session(), requestedBy, compiled, members,
-                Optional.empty(), materializedVector, privateMaterialized, typedInventory);
+                Optional.empty(), materializedVector, privateMaterialized, typedInventory, independentS3Target);
     }
 
     private Prepared prepare(ExportDefinition feature, String sourceSnapshot, ConnectorSession connectorSession,
             String requestedBy, AuthorizedRelation compiled, List<RetainedTrainingExportSources.Member> members,
             Optional<SnapshotGenerationSplitPlanner.ProtectedSource> featureSource,
             boolean materializedVector, boolean privateMaterialized, Optional<String> typedInventory) {
+        return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, members, featureSource,
+                materializedVector, privateMaterialized, typedInventory, Optional.empty());
+    }
+
+    private Prepared prepare(ExportDefinition feature, String sourceSnapshot, ConnectorSession connectorSession,
+            String requestedBy, AuthorizedRelation compiled, List<RetainedTrainingExportSources.Member> members,
+            Optional<SnapshotGenerationSplitPlanner.ProtectedSource> featureSource,
+            boolean materializedVector, boolean privateMaterialized, Optional<String> typedInventory,
+            Optional<String> independentS3Target) {
         Objects.requireNonNull(feature, "feature must not be null");
         Objects.requireNonNull(connectorSession, "connectorSession must not be null");
         requireText(sourceSnapshot, "sourceSnapshot");
@@ -251,12 +278,19 @@ final class DurableTabularExportPlanner {
         }
         // Output ownership is independent of source ordering for retained materialized vectors.
         // The actual target ALTER is part of the immutable deferred authorization scope below.
-        var destination = members.isEmpty() ? null : materializedVector
+        var destination = members.isEmpty() ? null : materializedVector || independentS3Target.isPresent()
                 ? RetainedCatalogDeployment.open(catalogs, feature.catalog(), feature.tenantId())
                 : members.get(0).deployment();
         var storageScope = destination == null ? null : TrainingDatasetStorageAuthority.bindDeployment(
                 destination, baseArtifactUri + "/v2", privateMaterialized);
-        if (materializedVector && !privateMaterialized) requirePublicMaterializedDestination(storageScope);
+        if (materializedVector && !privateMaterialized || independentS3Target.isPresent()) {
+            requirePublicMaterializedDestination(storageScope);
+        }
+        independentS3Target.ifPresent(binding -> {
+            if (!Sha256Digests.matchesSha256(storageScope.getCatalog().toByteArray(), binding)) {
+                throw validation("Independent typed target deployment changed after definition enrollment");
+            }
+        });
         var sourcePlan = members.isEmpty() ? planFeatureSource(
                 source, sourceSnapshot, connectorSession, featureSource.orElseThrow())
                 : RetainedTrainingExportSources.plan(feature.tenantId(), requestedBy, compiled, members, splitPlanner);
