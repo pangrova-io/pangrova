@@ -136,7 +136,7 @@ public final class PublishedGenerationBindingResolver {
                         publishedSourceRoles),
                 contract.generationFinalizeRoles().size());
         if (!matchesCoverage(intent.coverage(), manifest.objectCount(), expectedObjects)
-                || !matchesPublishedSourceRanges(manifest, splitIdentities.orElseThrow())) {
+                || !matchesPublishedSourceRanges(manifest, splitIdentities.orElseThrow(), reader.isPresent())) {
             return Optional.empty();
         }
         if (reader.isPresent()) {
@@ -160,6 +160,30 @@ public final class PublishedGenerationBindingResolver {
     private static boolean matchesCoverage(GenerationSourceCoverage coverage, long published, long requested) {
         return coverage == GenerationSourceCoverage.COMPLETE_GENERATION ? published == requested
                 : published >= requested;
+    }
+
+    private boolean matchesPublishedSourceRanges(
+            GenerationManifest manifest, Map<String, String> requested, boolean generatedAnn) {
+        if (!generatedAnn) {
+            return matchesPublishedSourceRanges(manifest, requested);
+        }
+        // Generated ANN's original authorized reads use bounded source
+        // windows. Do not accumulate the entire persisted canonical split
+        // byte roster during its preceding immutable range check.
+        var ordered = requested.keySet().stream().sorted().toList();
+        for (int first = 0; first < ordered.size();) {
+            int last = first + Math.min(GenerationJobStore.GENERATED_ANN_SOURCE_WINDOW, ordered.size() - first);
+            var window = new LinkedHashMap<String, String>();
+            for (int i = first; i < last; i++) {
+                String key = ordered.get(i);
+                window.put(key, requested.get(key));
+            }
+            if (!matchesPublishedSourceRanges(manifest, window)) {
+                return false;
+            }
+            first = last;
+        }
+        return true;
     }
 
     private boolean matchesPublishedSourceRanges(

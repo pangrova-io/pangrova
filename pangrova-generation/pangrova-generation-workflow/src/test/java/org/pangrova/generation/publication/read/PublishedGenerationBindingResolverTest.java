@@ -365,6 +365,9 @@ class PublishedGenerationBindingResolverTest {
         var expectedWindows = new java.util.ArrayList<>(java.util.Collections.nCopies(count / 256, 256));
         expectedWindows.add(count % 256);
         assertThat(store.generatedReadWindowSizes).containsExactlyElementsOf(expectedWindows);
+        assertThat(store.rangeReadWindowSizes).containsExactlyElementsOf(expectedWindows);
+        assertThat(store.rangeReadWindows.stream().flatMap(Set::stream).toList())
+                .containsExactlyInAnyOrderElementsOf(selected.stream().map(DataSplit::getDataObjectId).toList());
         var tasks = List.of(selected.subList(0, 128), selected.subList(128, count));
         var bindings = resolver.materializeForTasks(TENANT, Optional.of(scope), List.of(fixture.binding()), tasks);
         expectedWindows.addAll(List.copyOf(expectedWindows));
@@ -379,6 +382,30 @@ class PublishedGenerationBindingResolverTest {
                     .extracting(org.pangrova.protocol.v2.ArtifactObject::getSourceObjectId)
                     .containsOnlyElementsOf(ids);
         }
+    }
+
+    @Test
+    void missingLaterGeneratedAnnRangeCannotReturnAnIncompleteTemplateOrClaim() {
+        var fixture = frozenGeneratedVectorIndex(257);
+        var store = fixture.store();
+        var resolver = new PublishedGenerationBindingResolver(store);
+        var now = java.time.Instant.parse("2026-01-01T00:00:00Z");
+        var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(
+                "query-1", "coordinator", "incarnation", 7, now, now.plusSeconds(20));
+        var scope = new PublishedGenerationBindingResolver.LiveRead(anchor, "owner");
+        resolver.installGeneratedAnnRead((index, indexGraph, sourceGraph, catalog) -> {});
+        store.generatedQuery = anchor;
+        store.rejectRangeWindow = 2;
+        var selected = fixture.splits().stream().map(split -> split.toBuilder().setCatalog(
+                org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("catalog")).build())
+                .toList();
+        var manifest = store.findPublishedGeneration(TENANT, "index-1", "7", "snapshot-1").orElseThrow();
+        var identity = manifest.dependencySet().nativeGeneratedVectorIdentity(
+                manifest.sourceId(), manifest.sourceSnapshot()).orElseThrow();
+
+        assertThat(resolver.resolveGeneratedAnn(intent(), selected, scope, identity.source(), "embedding")).isEmpty();
+        assertThat(store.rangeReadWindowSizes).containsExactly(256, 1);
+        assertThat(store.generatedReadWindowSizes).isEmpty();
     }
 
     @Test
@@ -582,6 +609,9 @@ class PublishedGenerationBindingResolverTest {
         private final boolean bm25;
         private final GenerationDependencySet dependencies;
         private int rangeReads;
+        private final List<Integer> rangeReadWindowSizes = new java.util.ArrayList<>();
+        private final List<Set<String>> rangeReadWindows = new java.util.ArrayList<>();
+        private int rejectRangeWindow;
         private org.pangrova.execution.api.ownership.ExecutionAnchor generatedQuery;
         private GeneratedAnnRead lastGeneratedRead;
         private final List<Integer> generatedReadWindowSizes = new java.util.ArrayList<>();
@@ -743,6 +773,9 @@ class PublishedGenerationBindingResolverTest {
                 loadPublishedSourceSplits(String tenantId, String jobId,
                         java.util.Set<String> sourceObjectIds) {
             rangeReads++;
+            rangeReadWindowSizes.add(sourceObjectIds.size());
+            rangeReadWindows.add(Set.copyOf(sourceObjectIds));
+            if (rangeReads == rejectRangeWindow) return Map.of();
             return outputs.stream()
                     .filter(output -> output.scope() == GenerationOutputScope.SOURCE_OBJECT)
                     .map(GenerationOutput::sourceObjectId).distinct().filter(sourceObjectIds::contains)
