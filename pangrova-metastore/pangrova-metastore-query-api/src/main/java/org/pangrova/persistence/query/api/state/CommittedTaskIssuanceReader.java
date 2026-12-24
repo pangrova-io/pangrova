@@ -1,5 +1,6 @@
 package org.pangrova.persistence.query.api.state;
 
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.query.api.journal.TaskStateEvent;
 
@@ -7,6 +8,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 /** Exact original committed pre-dispatch task issuance observation under a current execution owner. */
+@Internal
 public interface CommittedTaskIssuanceReader {
     /**
      * Finds only the original exact committed event for the supplied current execution owner, task,

@@ -1,10 +1,12 @@
 package org.pangrova.persistence.query.api.commit;
 
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 
 import java.util.List;
 
 /** The original prepared CDC execution authority, independent of its storage implementation. */
+@Internal
 public interface CdcPreparedExecutionStore {
     /** Atomically retains every original joined task or none; no connector side effect is authorized here. */
     void record(CdcPreparedExecution prepared);

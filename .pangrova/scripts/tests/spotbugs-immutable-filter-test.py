@@ -2,6 +2,7 @@
 """Verify narrow evidence-backed classifications with the pinned SpotBugs Filter API."""
 
 import os
+import re
 from copy import deepcopy
 from pathlib import Path
 import subprocess
@@ -81,6 +82,23 @@ public final class ImmutableFilterBoundary {
         check(full, aiOwner, "<init>", aiParameters, "V", "taskAttempt", "[B", "EI_EXPOSE_REP2", false);
         check(full, aiOwner, "<init>", aiParameters, "V", "other", attemptType, "EI_EXPOSE_REP2", false);
         check(full, aiOwner, "<init>", aiParameters, "V", "taskAttempt", attemptType, "EI_EXPOSE_REP", false);
+        String generated = "org.pangrova.protocol.meta.v1.";
+        String generatedMessage = generated + "AnchorInstant";
+        String generatedDescriptor = generated + "MetaTypes";
+        String messageSignature = "()Lorg/pangrova/protocol/meta/v1/AnchorInstant;";
+        String descriptorSignature = "()Lcom/google/protobuf/Descriptors$FileDescriptor;";
+        command(full, generatedMessage, "getDefaultInstance", messageSignature, "MS_EXPOSE_REP", true);
+        command(full, generatedDescriptor, "getDescriptor", descriptorSignature, "MS_EXPOSE_REP", true);
+        command(full, generatedMessage, "getOther", messageSignature, "MS_EXPOSE_REP", false);
+        command(full, generatedMessage, "getDefaultInstance", "(I)Ljava/lang/Object;", "MS_EXPOSE_REP", false);
+        command(full, generatedMessage, "getDefaultInstance", messageSignature, "HARD_CODE_KEY", false);
+        command(full, generatedMessage, "getDefaultInstance", messageSignature, "SE_BAD_FIELD", false);
+        command(full, "org.pangrova.protocol.meta.v1.extra.Handwritten", "getDefaultInstance",
+                messageSignature, "MS_EXPOSE_REP", false);
+        command(full, "org.pangrova.metastore.client.MetaClient", "getDefaultInstance",
+                messageSignature, "MS_EXPOSE_REP", false);
+        command(full, "org.pangrova.metastore.api.MetaRoute", "getDescriptor",
+                descriptorSignature, "MS_EXPOSE_REP", false);
         verifyCandidatePaths(Filter.parseFilter(args[10]));
         verifyCandidatePaths(full);
         for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of(args[4]))) {
@@ -426,7 +444,52 @@ public final class ImmutableFilterBoundary {
 '''
 
 
+def verify_generated_meta_namespace(root):
+    """The filter is only valid while protoc alone owns the exact package."""
+    reserved = re.compile(r"\bpackage\s+org\s*\.\s*pangrova\s*\.\s*protocol"
+                          r"\s*\.\s*meta\s*\.\s*v1\s*;")
+    # Java translates Unicode escapes before recognizing comments and tokens.
+    # Conservatively normalize all such escapes; false positives deny only this
+    # generated-package reservation, not ordinary hand-written analysis.
+    escapes = re.compile(r"\\u+([0-9a-fA-F]{4})")
+    comments = re.compile(r"/\*.*?\*/|//[^\r\n]*", re.DOTALL)
+    for source in root.glob("**/src/main/java/**/*.java"):
+        relative = source.relative_to(root).as_posix()
+        text = escapes.sub(lambda match: chr(int(match[1], 16)), source.read_text(encoding="utf-8"))
+        text = comments.sub(" ", text)
+        if "/org/pangrova/protocol/meta/v1/" in relative or reserved.search(text):
+            raise RuntimeError(f"Handwritten Java in generated Meta v1 namespace: {source}")
+
+
+def verify_generated_meta_namespace_negative():
+    with tempfile.TemporaryDirectory(prefix="pangrova-generated-namespace-") as directory:
+        root = Path(directory)
+        source = root / "module/src/main/java/Other.java"
+        source.parent.mkdir(parents=True)
+        for declaration in ("package org.pangrova.protocol.meta.v1;",
+                            "package org /* a */ . pangrova.protocol.meta.v1;",
+                            r"p\u0061ckage org.pangrova.protocol.meta.\u00761;"):
+            source.write_text(declaration, encoding="utf-8")
+            try:
+                verify_generated_meta_namespace(root)
+            except RuntimeError:
+                continue
+            raise AssertionError(f"Handwritten declaration not rejected: {declaration}")
+        source.write_text("package org.pangrova.metastore.client;", encoding="utf-8")
+        verify_generated_meta_namespace(root)
+        reserved_path = source.parent / "org/pangrova/protocol/meta/v1/Other.java"
+        reserved_path.parent.mkdir(parents=True)
+        reserved_path.write_text("package other;", encoding="utf-8")
+        try:
+            verify_generated_meta_namespace(root)
+        except RuntimeError:
+            return
+        raise AssertionError("Reserved source path not rejected")
+
+
 def main():
+    verify_generated_meta_namespace(ROOT)
+    verify_generated_meta_namespace_negative()
     properties = ET.parse(ROOT / 'pom.xml').find('m:properties', NS)
     version = properties.find('m:spotbugs.version', NS).text
     repository = Path(os.environ.get('MAVEN_REPO_LOCAL', str(Path.home() / '.m2/repository')))
@@ -804,6 +867,7 @@ def main():
                         str(jdbc_manifest), str(ROOT / 'config/spotbugs/exclude-filter.xml'),
                         str(identity_manifest), str(metadata_manifest), str(vector_manifest),
                         str(candidate_classification)], check=True)
+    print('PASS: Meta generated singleton getters classified; seven changed boundaries and reserved namespace rejected.')
     print('PASS: generated candidate path field classified. Isolated and full filters reject six changed boundaries.')
     print('PASS: exact immutable hash classified; this Match rejects 8 changed-type/method/field/class/bug cases.')
     print('PASS: exact keytool runner classified; this Match rejects 7 class/method/signature/bug changes.')

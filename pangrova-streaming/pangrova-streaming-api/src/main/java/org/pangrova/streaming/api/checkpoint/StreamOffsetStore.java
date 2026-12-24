@@ -1,5 +1,6 @@
 package org.pangrova.streaming.api.checkpoint;
 
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.common.cdc.CdcWatermarkPolicy;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
@@ -10,6 +11,7 @@ import java.util.Map;
 import java.util.Optional;
 
 /** Original durable next-offset authority for journaled CDC. */
+@Internal
 public interface StreamOffsetStore {
     /**
      * Acknowledge only the exact committed receipt under the current checkpoint owner.

@@ -80,6 +80,14 @@
         <Bug pattern="MS_EXPOSE_REP"/>
     </Match>
 
+    <!-- protoc exclusively owns the Meta v1 generated package. Its immutable
+         message and descriptor singleton getters are not handwritten state access. -->
+    <Match>
+        <Package name="org.pangrova.protocol.meta.v1"/>
+        <Method name="~get(DefaultInstance|Descriptor)" params=""/>
+        <Bug pattern="MS_EXPOSE_REP"/>
+    </Match>
+
     <!--
         ANTLR4-generated lexer/parser/visitor/listener classes.
     -->

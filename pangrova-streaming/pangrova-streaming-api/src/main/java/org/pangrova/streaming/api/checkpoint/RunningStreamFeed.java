@@ -1,5 +1,7 @@
 package org.pangrova.streaming.api.checkpoint;
 
+import org.pangrova.common.api.annotation.Internal;
+
 import java.util.Map;
 
 /**
@@ -7,6 +9,7 @@ import java.util.Map;
  * A snapshot or wakeup is never an authorization, execution grant, or checkpoint acknowledgement.
  * Consumers must still use the original durable owner and revision revalidation before side effects.
  */
+@Internal
 public interface RunningStreamFeed extends AutoCloseable {
     /** Wakes the existing reconciler after a committed snapshot is installed. */
     void start(Runnable onChange);
