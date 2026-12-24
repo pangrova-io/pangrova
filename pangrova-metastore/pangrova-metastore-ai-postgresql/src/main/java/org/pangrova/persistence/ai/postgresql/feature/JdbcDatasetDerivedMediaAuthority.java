@@ -88,6 +88,25 @@ final class JdbcDatasetDerivedMediaAuthority {
         }
     }
 
+    /** The ordinary read binding is only required when the original data input is paged. */
+    static boolean requiresReadBinding(Connection connection, Key target) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT EXISTS(SELECT 1 FROM training_dataset_versions v
+                JOIN training_dataset_external_media_roots r ON r.tenant_id=v.tenant_id
+                    AND r.catalog_name=v.definition_json->'external_media_derivation'->'original'->>'catalog'
+                    AND r.schema_name=v.definition_json->'external_media_derivation'->'original'->>'schema'
+                    AND r.dataset_name=v.definition_json->'external_media_derivation'->'original'->>'dataset'
+                    AND r.version::text=v.definition_json->'external_media_derivation'->'original'->>'version'
+                WHERE (v.tenant_id,v.catalog_name,v.schema_name,v.dataset_name,v.version)=(?,?,?,?,?)
+                    AND r.page_merkle_sha256 IS NOT NULL)
+                """)) {
+            bindKey(query, target, 1);
+            try (var rows = query.executeQuery()) {
+                return rows.next() && rows.getBoolean(1);
+            }
+        }
+    }
+
     static DatasetDerivedMediaAuthority begin(Connection connection, Key target, Version version,
             String subject, Instant now) throws SQLException {
         Sha256Digests.requireSha256(subject, "derived media authority subject");
@@ -166,6 +185,44 @@ final class JdbcDatasetDerivedMediaAuthority {
                 version.readManifestSha256().orElseThrow(), now)) {
             throw unavailable();
         }
+    }
+
+    /**
+     * Same original ancestry witness, but require the exact complete generation selected by
+     * the authenticated reader. This qualification is only for the ordinary one-level
+     * paged multi-source input; recursive derived inputs need their own complete Stage proof.
+     */
+    static void requireReadAncestry(Connection connection, Key target, Version version,
+            String authenticatedSubject, DatasetDerivedMediaAuthority expected, Instant now) throws SQLException {
+        if (version.state() != TrainingDatasetState.PUBLISHED || expected == null
+                || !expected.subjectSha256().equals(authenticatedSubject) || !expected.complete()
+                || version.definition().publicSnapshotVector()) {
+            throw unavailable();
+        }
+        var current = requireReadBinding(connection, target, version,
+                DatasetDerivedMediaAuthority.ReadBinding.of(expected), now);
+        if (!current.equals(expected)) throw unavailable();
+    }
+
+    /** Reconfirm the same read lease's current original witness; never adopt a newer generation. */
+    static DatasetDerivedMediaAuthority requireReadBinding(Connection connection, Key target, Version version,
+            DatasetDerivedMediaAuthority.ReadBinding expected, Instant now) throws SQLException {
+        if (version.state() != TrainingDatasetState.PUBLISHED || expected == null
+                || version.definition().publicSnapshotVector()) throw unavailable();
+        var roster = roster(connection, target, version, now);
+        if (roster.input().header() == null
+                || JdbcDatasetMediaApprovalChain.hasDerivation(connection, roster.input().key())) {
+            throw unavailable();
+        }
+        var current = find(connection, target, roster);
+        if (current == null || !current.complete() || current.revision() != revision(connection)
+                || !DatasetDerivedMediaAuthority.ReadBinding.of(current).equals(expected)) throw unavailable();
+        requireComplete(connection, roster, current);
+        if (!JdbcDatasetMediaApprovalChain.available(connection, target,
+                version.readManifestSha256().orElseThrow(), now)) {
+            throw unavailable();
+        }
+        return current;
     }
 
     private static void requireComplete(Connection connection, Roster roster, DatasetDerivedMediaAuthority current)
@@ -321,7 +378,13 @@ final class JdbcDatasetDerivedMediaAuthority {
         }
     }
 
-    private static IllegalStateException unavailable() {
-        return new IllegalStateException("Derived media requires all original current paged source authorities");
+    static final class AuthorityUnavailable extends IllegalStateException {
+        private AuthorityUnavailable() {
+            super("Derived media requires all original current paged source authorities");
+        }
+    }
+
+    private static AuthorityUnavailable unavailable() {
+        return new AuthorityUnavailable();
     }
 }

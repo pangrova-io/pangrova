@@ -1,6 +1,10 @@
 package org.pangrova.ai.control.feature;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.security.api.identity.UserIdentity;
+
+import java.util.Map;
 
 /** Current authorization coverage for the exact recipe of an original pending Dataset publication. */
 public record DatasetDerivedMediaAuthority(long revision, String subjectSha256, long generation,
@@ -18,8 +22,31 @@ public record DatasetDerivedMediaAuthority(long revision, String subjectSha256, 
         Sha256Digests.requireSha256(subjectSha256, "derived media authority subject");
     }
 
+    /** Effective authenticated Stage subject, independent of token renewal time. */
+    public static String subjectSha256(UserIdentity subject) {
+        var canonical = CanonicalJsonMapper.readValueUnchecked(CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of(
+                "principal", subject.principal(), "groups", subject.groups().stream().sorted().toList(),
+                "attributes", subject.attributes())), com.fasterxml.jackson.databind.JsonNode.class);
+        return DatasetDefinitionJson.fragmentSha256(canonical);
+    }
+
     public boolean complete() {
         return inputChecked == inputPages && predecessorChecked == predecessorPages;
+    }
+
+    /** The fixed current-generation identity retained by the original, exact read lease. */
+    public record ReadBinding(String subjectSha256, long revision, long generation) {
+        public ReadBinding {
+            Sha256Digests.requireSha256(subjectSha256, "derived read subject");
+            if (revision <= 0 || generation <= 0) {
+                throw new IllegalArgumentException("Invalid derived read authority identity");
+            }
+        }
+
+        public static ReadBinding of(DatasetDerivedMediaAuthority authority) {
+            if (!authority.complete()) throw new IllegalArgumentException("Incomplete derived read authority");
+            return new ReadBinding(authority.subjectSha256(), authority.revision(), authority.generation());
+        }
     }
 
     /** A predecessor is audit ancestry, never an alternate source of derived output bytes. */

@@ -357,6 +357,42 @@ public final class TrainingDatasetStatementService {
         return lifecycle.prepareRead(request, intent, now);
     }
 
+    /** The same original lease admission, with the current authenticated original data ancestry. */
+    TrainingDatasetLifecycleStore.ReadLease prepareDerivedReadLease(
+            TrainingDatasetLifecycleStore.ReadRequest request, Intent intent,
+            org.pangrova.security.api.identity.UserIdentity subject, DatasetDerivedMediaAuthority expected,
+            Instant now) {
+        return lifecycle.prepareDerivedSnapshotRead(request, intent, subject, expected, now);
+    }
+
+    Optional<DatasetDerivedMediaAuthority> currentDerivedReadAuthority(SnapshotRead read, QuerySession session,
+            Runnable requireOwner) {
+        if (read.logical() == null) return Optional.empty();
+        var document = CanonicalJsonMapper.readValueUnchecked(
+                read.logical().definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+        if (!document.has("external_media_derivation")) return Optional.empty();
+        var definition = validator.validatePublic(read.logical().definitionJson(), false);
+        var recipe = TrainingDatasetDefinitionValidator.externalMediaDerivation(definition);
+        if (recipe.isEmpty()) return Optional.empty();
+        var original = requireOwner(
+                recipe.orElseThrow().requireOriginalInput(read.version().definition().key()), session);
+        var originalDocument = CanonicalJsonMapper.readValueUnchecked(
+                original.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+        if (!DatasetMediaPageDeclaration.isPaged(originalDocument.get("external_media"))) return Optional.empty();
+        if (originalDocument.has("external_media_derivation")) {
+            throw invalid("A recursive paged original requires its complete current Stage ancestry qualification");
+        }
+        // No new public paged-output path is admitted. One bounded original page per retry
+        // keeps the existing publication owner and its durable generation, not a new read ledger.
+        var witness = advanceDerivedMediaInput(read.version().definition().key(), read.intent(), session,
+                definition.retentionUntil(), recipe.orElseThrow(), requireOwner).orElseThrow();
+        if (!witness.complete()) {
+            throw invalid("Original derived read Stage authority recheck is incomplete; retry the same read");
+        }
+        requireOwner.run();
+        return Optional.of(witness);
+    }
+
     TrainingDatasetLifecycleStore.ReadLease prepareQualificationReadLease(
             TrainingDatasetLifecycleStore.ReadRequest request, Intent intent, Instant now) {
         return lifecycle.prepareMaterializedQualificationRead(request, intent, now);
@@ -1084,10 +1120,7 @@ public final class TrainingDatasetStatementService {
     static String mediaAuthoritySubject(org.pangrova.security.api.identity.UserIdentity subject) {
         // Current authenticated groups/attributes drive Stage RBAC and can change independently of PostgreSQL.
         // A token refresh with identical effective claims need not discard proof.
-        var canonical = CanonicalJsonMapper.readValueUnchecked(CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of(
-                "principal", subject.principal(), "groups", subject.groups().stream().sorted().toList(),
-                "attributes", subject.attributes())), com.fasterxml.jackson.databind.JsonNode.class);
-        return org.pangrova.ai.control.feature.DatasetDefinitionJson.fragmentSha256(canonical);
+        return DatasetDerivedMediaAuthority.subjectSha256(subject);
     }
 
     private void requireNativeGeneratedReceipt(Key key, QuerySession session,

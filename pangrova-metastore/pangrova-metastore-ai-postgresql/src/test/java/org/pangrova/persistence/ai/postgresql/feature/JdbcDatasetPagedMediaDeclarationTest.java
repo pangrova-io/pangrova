@@ -1419,6 +1419,22 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
     }
 
     static void verifyPagedDerivedInput(DataSource db) throws Exception {
+        verifyPagedDerivedInput(db, false);
+    }
+
+    @Test
+    void derivedSnapshotReadBindingUpgradesOriginalLeaseWithoutInventingQualification() throws Exception {
+        var db = SharedPostgresContainer.isolatedDataSource("derived_read_upgrade");
+        org.flywaydb.core.Flyway.configure().dataSource(db).locations("classpath:db/migration").target("428")
+                .load().migrate();
+        verifyDerivedReadBindingUpgrade(db);
+    }
+
+    static void verifyDerivedReadBindingUpgrade(DataSource db) throws Exception {
+        verifyPagedDerivedInput(db, true);
+    }
+
+    private static void verifyPagedDerivedInput(DataSource db, boolean upgrade) throws Exception {
         var store = JdbcDatasetReadBatchLookupTest.store(db);
         var sourceKey = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "derived-source"), 1);
         var pages = pages(17, false);
@@ -1512,7 +1528,10 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         var again = restart.beginDerivedMediaAuthority(targetKey, targetIntent, "a".repeat(64), now);
         assertThat(again.generation()).isEqualTo(checked.generation() + 1);
         assertThat(again.inputChecked()).isZero();
-        var changedSubject = restart.beginDerivedMediaAuthority(targetKey, targetIntent, "b".repeat(64), now);
+        var subject = new org.pangrova.security.api.identity.UserIdentity(
+                "owner", Set.of("review"), Map.of("tenant", "tenant-a"), now);
+        String subjectSha256 = DatasetDerivedMediaAuthority.subjectSha256(subject);
+        var changedSubject = restart.beginDerivedMediaAuthority(targetKey, targetIntent, subjectSha256, now);
         assertThat(changedSubject.generation()).isEqualTo(again.generation() + 1);
         var current = changedSubject;
         for (int i = 0; i < 3; i++) {
@@ -1528,22 +1547,40 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         assertThat(store.externalMedia(targetKey)).contains(proof);
         assertThat(store.externalMediaApprovalChainAvailable(targetKey, target.publication().manifestSha256(), now))
                 .isTrue();
-        store.requirePublishedDerivedMediaAuthority(targetKey, "b".repeat(64), now);
+        store.requirePublishedDerivedMediaAuthority(targetKey, subjectSha256, now);
+        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(db);
+        if (upgrade) {
+            verifyReadBindingUpgrade(db, store, anchors, targetKey, target.publication().manifestSha256(),
+                    targetIntent, sourceKey, publication.manifestSha256(), intent, ready, now);
+        }
+        var bound = prepareBoundDerivedRead(store, anchors, targetKey, target.publication().manifestSha256(),
+                targetIntent, subject, ready, "bound-derived-first", now);
+        assertThat(store.requireCurrentSnapshotRead(bound.request(), now).state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.ACTIVE);
+        assertThatThrownBy(() -> store.requireCurrentSnapshotRead(bound.request(), bound.request().expiresAt()))
+                .hasMessageContaining("live published owner");
         assertThatThrownBy(() -> store.requirePublishedDerivedMediaAuthority(targetKey, "a".repeat(64), now))
                 .hasMessageContaining("current paged source authorities");
         try (var c = db.getConnection(); var statement = c.createStatement()) {
             statement.executeUpdate("INSERT INTO pangrova_roles(role_name) VALUES('changed_after_derived_publish')");
         }
-        assertThatThrownBy(() -> store.requirePublishedDerivedMediaAuthority(targetKey, "b".repeat(64), now))
+        assertThatThrownBy(() -> store.requirePublishedDerivedMediaAuthority(targetKey, subjectSha256, now))
                 .hasMessageContaining("current paged source authorities");
-        var reauthorized = store.beginDerivedMediaAuthority(targetKey, targetIntent, "b".repeat(64), now);
+        assertThatThrownBy(() -> store.requireCurrentSnapshotRead(bound.request(), now))
+                .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+        assertThat(store.requestCloseIfAuthorizationRevoked(bound.request(), now).orElseThrow().state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.CLOSING);
+        assertThat(store.reconcileSnapshotRead(bound.request(), now)).isFalse();
+        assertThat(anchors.releaseLocallyDrainedQuery(bound.anchor())).isTrue();
+        assertThat(store.reconcileSnapshotRead(bound.request(), now)).isTrue();
+        var reauthorized = store.beginDerivedMediaAuthority(targetKey, targetIntent, subjectSha256, now);
         assertThat(reauthorized.inputChecked()).isZero();
         for (int i = 0; i < 3; i++) {
             reauthorized = store.recordDerivedMediaAuthority(targetKey, targetIntent, reauthorized,
                     reauthorized.next(), now);
         }
         var refreshed = reauthorized;
-        store.requirePublishedDerivedMediaAuthority(targetKey, "b".repeat(64), now);
+        store.requirePublishedDerivedMediaAuthority(targetKey, subjectSha256, now);
         assertThat(store.externalMedia(targetKey)).contains(proof);
         try (var c = db.getConnection(); var statement = c.createStatement(); var receipt = statement.executeQuery("""
                 SELECT derived_authorization_revision,derived_authorization_subject_sha256,
@@ -1555,14 +1592,118 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
             assertThat(receipt.getString(2)).isEqualTo(ready.subjectSha256());
             assertThat(receipt.getLong(3)).isEqualTo(ready.generation());
         }
+        var newBound = prepareBoundDerivedRead(store, anchors, targetKey, target.publication().manifestSha256(),
+                targetIntent, subject, refreshed, "bound-derived-second", now);
         var withdraw = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), stream, approve.eventId(),
                 DatasetExternalMediaAnnotation.Action.WITHDRAW, reviewTarget, approve.annotationSha256());
         store.appendExternalMediaAnnotation(sourceKey, withdraw, "reviewer", now);
+        assertThat(store.requestCloseIfAuthorizationRevoked(newBound.request(), now).orElseThrow().state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.CLOSING);
+        assertThat(anchors.releaseLocallyDrainedQuery(newBound.anchor())).isTrue();
+        assertThat(store.reconcileSnapshotRead(newBound.request(), now)).isTrue();
         assertThat(store.externalMediaApprovalChainAvailable(targetKey, target.publication().manifestSha256(), now))
                 .isFalse();
         assertThatThrownBy(() -> store.markSnapshotPublishedWithDerivedMedia(targetKey, target.publication(),
                 targetIntent, proof, Optional.empty(), refreshed, now))
                 .hasMessageContaining("cannot satisfy its retained media lineage");
+    }
+
+    private record BoundRead(org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest request,
+            org.pangrova.execution.api.ownership.ExecutionAnchor anchor) {}
+
+    private static BoundRead prepareBoundDerivedRead(JdbcTrainingDatasetLifecycleStore store,
+            org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore anchors,
+            Key key, String manifest, Intent intent, org.pangrova.security.api.identity.UserIdentity subject,
+            DatasetDerivedMediaAuthority authority, String readId, Instant now) {
+        var anchor = anchors.tryAcquire(readId, "coordinator", "instance", java.time.Duration.ofMinutes(5)).orElseThrow();
+        var raw = org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest.snapshot(
+                key, manifest, subject.principal(), readId, store.find(key).orElseThrow().definition().columns(),
+                anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(), now.plusSeconds(30));
+        assertThatThrownBy(() -> store.prepareRead(raw, intent, now))
+                .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+        var request = raw.withDerivedReadBinding(authority);
+        assertThatThrownBy(() -> store.prepareRead(request, intent, now))
+                .hasMessageContaining("exact authenticated ancestry qualification");
+        var otherClaims = new org.pangrova.security.api.identity.UserIdentity(
+                subject.principal(), Set.of("other"), subject.attributes(), now);
+        assertThatThrownBy(() -> store.prepareDerivedSnapshotRead(request, intent, otherClaims, authority, now))
+                .hasMessageContaining("current paged source authorities");
+        assertThat(store.findReadByExecution(readId)).isEmpty();
+        assertThat(store.prepareDerivedSnapshotRead(request, intent, subject, authority, now).request())
+                .isEqualTo(request);
+        assertThat(store.findReadByExecution(readId).orElseThrow().request()).isEqualTo(request);
+        assertThat(store.activateRead(request, now)).isTrue();
+        return new BoundRead(request, anchor);
+    }
+
+    private static void verifyReadBindingUpgrade(DataSource db, JdbcTrainingDatasetLifecycleStore store,
+            org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore anchors,
+            Key derived, String derivedManifest, Intent derivedIntent, Key ordinary, String ordinaryManifest,
+            Intent ordinaryIntent, DatasetDerivedMediaAuthority authority, Instant now) throws SQLException {
+        var oldDerived = insertLegacyRead(db, store, anchors, derived, derivedManifest, derivedIntent, "legacy-derived", now);
+        var oldOrdinary = insertLegacyRead(db, store, anchors, ordinary, ordinaryManifest, ordinaryIntent,
+                "legacy-ordinary", now);
+        var upgraded = org.flywaydb.core.Flyway.configure().dataSource(db).locations("classpath:db/migration").load();
+        assertThat(upgraded.migrate().migrationsExecuted).isOne();
+        upgraded.validate();
+        assertThat(upgraded.migrate().migrationsExecuted).isZero();
+        assertThat(store.findReadByExecution(oldDerived.request().readId()).orElseThrow().request())
+                .isEqualTo(oldDerived.request());
+        assertThat(store.findReadByExecution(oldOrdinary.request().readId()).orElseThrow().request())
+                .isEqualTo(oldOrdinary.request());
+        assertThat(store.requireCurrentSnapshotRead(oldOrdinary.request(), now).state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.ACTIVE);
+        assertThatThrownBy(() -> store.requireCurrentSnapshotRead(oldDerived.request(), now))
+                .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+        try (var c = db.getConnection(); var q = c.prepareStatement("""
+                UPDATE training_dataset_read_leases SET derived_subject_sha256=?,derived_authorization_revision=?,
+                    derived_authorization_generation=? WHERE read_id=?
+                """)) {
+            q.setString(1, authority.subjectSha256());
+            q.setLong(2, authority.revision());
+            q.setLong(3, authority.generation());
+            q.setString(4, oldDerived.request().readId());
+            assertThatThrownBy(q::executeUpdate).hasMessageContaining("authority is immutable");
+        }
+        assertThat(store.requestCloseIfAuthorizationRevoked(oldDerived.request(), now).orElseThrow().state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.CLOSING);
+        assertThat(anchors.releaseLocallyDrainedQuery(oldDerived.anchor())).isTrue();
+        assertThat(store.reconcileSnapshotRead(oldDerived.request(), now)).isTrue();
+        assertThat(anchors.releaseLocallyDrainedQuery(oldOrdinary.anchor())).isTrue();
+        assertThat(store.reconcileSnapshotRead(oldOrdinary.request(), now)).isTrue();
+    }
+
+    private static BoundRead insertLegacyRead(DataSource db, JdbcTrainingDatasetLifecycleStore store,
+            org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore anchors, Key key,
+            String manifest, Intent intent, String readId, Instant now) throws SQLException {
+        var anchor = anchors.tryAcquire(readId, "coordinator", "instance", java.time.Duration.ofMinutes(5)).orElseThrow();
+        var request = org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest.snapshot(
+                key, manifest, intent.principal(), readId, store.find(key).orElseThrow().definition().columns(),
+                anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(), now.plusSeconds(30));
+        try (var c = db.getConnection(); var q = c.prepareStatement("""
+                INSERT INTO training_dataset_read_leases(tenant_id,read_id,catalog_name,schema_name,dataset_name,version,
+                    read_strategy,manifest_sha256,principal,projection_json,state,owner_id,owner_incarnation,owner_fence,
+                    expires_at,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,'SNAPSHOT',?,?,CAST(? AS jsonb),'ACTIVE',?,?,?,?,?,?)
+                """)) {
+            q.setString(1, key.id().tenantId());
+            q.setString(2, readId);
+            q.setString(3, key.id().catalogName());
+            q.setString(4, key.id().schemaName());
+            q.setString(5, key.id().datasetName());
+            q.setLong(6, key.version());
+            q.setString(7, manifest);
+            q.setString(8, intent.principal());
+            q.setString(9, CanonicalJsonMapper.writeValueAsStringUnchecked(request.columns()));
+            q.setString(10, anchor.ownerId());
+            q.setString(11, anchor.ownerIncarnation());
+            q.setLong(12, anchor.fencingToken());
+            q.setTimestamp(13, java.sql.Timestamp.from(request.expiresAt()));
+            q.setTimestamp(14, java.sql.Timestamp.from(now));
+            q.setTimestamp(15, java.sql.Timestamp.from(now));
+            assertThat(q.executeUpdate()).isOne();
+        }
+        return new BoundRead(request, anchor);
     }
 
     @Test
@@ -1659,14 +1800,30 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         var source = store.find(sourceKey).orElseThrow();
         var original = new QualityInput(sourceKey, logical, source.intent().orElseThrow(), publication,
                 source.definition().retentionUntil(), now);
-        String root = store.externalMediaPage(sourceKey, 0).orElseThrow().rootSha256();
+        var inputPage = store.externalMediaPage(sourceKey, 0).orElseThrow();
+        String root = inputPage.rootSha256();
+        var member = inputPage.members().get(0);
+        var approvalTarget = new DatasetExternalMediaAnnotation.Target(publication.manifestSha256(), root,
+                member.memberId(), member.offset(), member.length(), "b".repeat(64));
+        UUID annotation = UUID.randomUUID();
+        var submitted = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), annotation, null,
+                DatasetExternalMediaAnnotation.Action.SUBMIT, approvalTarget, "e".repeat(64));
+        var approved = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), annotation, submitted.eventId(),
+                DatasetExternalMediaAnnotation.Action.APPROVE, approvalTarget, submitted.annotationSha256());
+        store.appendExternalMediaAnnotation(sourceKey, submitted, "annotator", now);
+        store.appendExternalMediaAnnotation(sourceKey, approved, "reviewer", now);
         var targetKey = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "multi_ancestor_target"), 1);
         var output = pages(9, false, false, false, false, true);
         var recipe = pagedDerivedRecipe(store, original, root, output.header());
         recipe.put("outputSchemaSha256",
                 JdbcTrainingDatasetLifecycleStoreTest.definition(targetKey).outputSchemaSha256());
+        recipe.putArray("annotationApprovals").addObject().put("annotationId", annotation.toString())
+                .put("eventId", approved.eventId().toString()).put("annotationSha256", approved.annotationSha256());
+        var subject = new org.pangrova.security.api.identity.UserIdentity(
+                "owner", Set.of("training-review"), Map.of("tenant", "tenant-a"), now);
+        String subjectSha256 = DatasetDerivedMediaAuthority.subjectSha256(subject);
         var target = preparePagedDerivedFixture(store, targetKey, output, recipe, false);
-        var initial = store.beginDerivedMediaAuthority(targetKey, target.intent(), "a".repeat(64), now);
+        var initial = store.beginDerivedMediaAuthority(targetKey, target.intent(), subjectSha256, now);
         assertThat(initial.inputPages()).isEqualTo(2);
         assertThat(initial.predecessorPages()).isZero();
         assertThatThrownBy(() -> store.recordDerivedMediaAuthority(targetKey, target.intent(), initial,
@@ -1683,7 +1840,7 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 targetKey, target.intent(), first, first.next(), now))
                 .hasMessageContaining("current paged source authorities");
         var reopened = JdbcDatasetReadBatchLookupTest.store(db);
-        var fresh = reopened.beginDerivedMediaAuthority(targetKey, target.intent(), "a".repeat(64), now);
+        var fresh = reopened.beginDerivedMediaAuthority(targetKey, target.intent(), subjectSha256, now);
         assertThat(fresh.generation()).isEqualTo(first.generation() + 1);
         assertThat(fresh.inputChecked()).isZero();
         var complete = completeDerivedWitness(reopened, target, fresh);
@@ -1719,11 +1876,66 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         assertThat(finalStore.externalMediaApprovalChainAvailable(
                 targetKey, target.publication().manifestSha256(), now)).isTrue();
         finalStore.requirePublishedDerivedMediaAuthority(targetKey, complete.subjectSha256(), now);
+        verifyReadAncestryQualification(db, finalStore, target, complete, subject, sourceKey, approved, now);
         try (var c = db.getConnection()) {
             assertThatThrownBy(() -> JdbcDatasetMediaApprovalChain.requireSupportedDelivery(c, targetKey))
                     .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class)
                     .hasMessageContaining("current original Stage ancestry qualification");
         }
+    }
+
+    private static void verifyReadAncestryQualification(DataSource db, JdbcTrainingDatasetLifecycleStore store,
+            QualityInput target, DatasetDerivedMediaAuthority proof,
+            org.pangrova.security.api.identity.UserIdentity subject, Key sourceKey,
+            DatasetExternalMediaAnnotation.Command approved, Instant now) throws SQLException {
+        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(db);
+        var anchor = anchors.tryAcquire("derived-reader", "coordinator", "instance",
+                java.time.Duration.ofMinutes(5)).orElseThrow();
+        var version = store.find(target.key()).orElseThrow();
+        var request = org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest.snapshot(
+                target.key(), target.publication().manifestSha256(), subject.principal(), anchor.executionId(),
+                version.definition().columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
+                now.plusSeconds(30));
+        store.requireDerivedSnapshotAncestryQualification(request, target.intent(), subject, proof, now);
+        assertThat(store.findReadByExecution(request.readId())).isEmpty();
+        assertThatThrownBy(() -> store.prepareRead(request, target.intent(), now))
+                .hasMessageContaining("current original Stage ancestry qualification");
+        var otherClaims = new org.pangrova.security.api.identity.UserIdentity(
+                subject.principal(), Set.of("different"), subject.attributes(), now);
+        assertThatThrownBy(() -> store.requireDerivedSnapshotAncestryQualification(
+                request, target.intent(), otherClaims, proof, now))
+                .hasMessageContaining("current paged source authorities");
+        var renewed = new org.pangrova.security.api.identity.UserIdentity(
+                subject.principal(), subject.groups(), subject.attributes(), now.plusSeconds(1));
+        store.requireDerivedSnapshotAncestryQualification(request, target.intent(), renewed, proof, now.plusSeconds(1));
+        assertThatThrownBy(() -> store.requireDerivedSnapshotAncestryQualification(
+                request, target.intent(), subject, proof, request.expiresAt()))
+                .hasMessageContaining("live owner");
+        var staleOwner = org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest.snapshot(
+                target.key(), request.manifestSha256(), request.principal(), request.readId(), request.columns(),
+                request.ownerId(), request.ownerIncarnation(), request.ownerFence() + 1, request.expiresAt());
+        assertThatThrownBy(() -> store.requireDerivedSnapshotAncestryQualification(
+                staleOwner, target.intent(), subject, proof, now))
+                .isInstanceOf(org.pangrova.query.api.exception.ExecutionOwnerLostException.class);
+        try (var c = db.getConnection(); var statement = c.createStatement()) {
+            statement.executeUpdate("INSERT INTO pangrova_roles(role_name) VALUES('derived_read_scope_changed')");
+        }
+        assertThatThrownBy(() -> store.requireDerivedSnapshotAncestryQualification(
+                request, target.intent(), subject, proof, now))
+                .hasMessageContaining("current paged source authorities");
+        var fresh = completeDerivedWitness(store, target, store.beginDerivedMediaAuthority(
+                target.key(), target.intent(), DatasetDerivedMediaAuthority.subjectSha256(subject), now));
+        assertThat(fresh.generation()).isGreaterThan(proof.generation());
+        store.requireDerivedSnapshotAncestryQualification(request, target.intent(), subject, fresh, now);
+        var withdrawn = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), approved.annotationId(),
+                approved.eventId(), DatasetExternalMediaAnnotation.Action.WITHDRAW,
+                approved.target(), approved.annotationSha256());
+        store.appendExternalMediaAnnotation(sourceKey, withdrawn, "reviewer", now);
+        assertThatThrownBy(() -> store.requireDerivedSnapshotAncestryQualification(
+                request, target.intent(), subject, fresh, now))
+                .hasMessageContaining("current paged source authorities");
+        assertThat(store.findReadByExecution(request.readId())).isEmpty();
+        assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isTrue();
     }
 
     private static DatasetDerivedMediaAuthority completeDerivedWitness(JdbcTrainingDatasetLifecycleStore store,

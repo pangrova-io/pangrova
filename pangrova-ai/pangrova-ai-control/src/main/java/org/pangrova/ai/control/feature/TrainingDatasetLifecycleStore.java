@@ -311,7 +311,16 @@ public interface TrainingDatasetLifecycleStore {
     record ReadRequest(Key key, String manifestSha256, String principal, String readId,
                        Long start, Long stop, List<String> columns, String workerId,
                        String workerIncarnation, String ownerId, String ownerIncarnation,
-                       long ownerFence, Instant expiresAt, TrainingDatasetReadStrategy strategy) {
+                       long ownerFence, Instant expiresAt, TrainingDatasetReadStrategy strategy,
+                       Optional<DatasetDerivedMediaAuthority.ReadBinding> derivedReadBinding) {
+        public ReadRequest(Key key, String manifestSha256, String principal, String readId,
+                Long start, Long stop, List<String> columns, String workerId, String workerIncarnation,
+                String ownerId, String ownerIncarnation, long ownerFence, Instant expiresAt,
+                TrainingDatasetReadStrategy strategy) {
+            this(key, manifestSha256, principal, readId, start, stop, columns, workerId, workerIncarnation,
+                    ownerId, ownerIncarnation, ownerFence, expiresAt, strategy, Optional.empty());
+        }
+
         public ReadRequest(Key key, String manifestSha256, String principal, String readId, long start, long stop,
                 List<String> columns, String workerId, String workerIncarnation, String ownerId,
                 String ownerIncarnation, long ownerFence, Instant expiresAt) {
@@ -324,8 +333,18 @@ public interface TrainingDatasetLifecycleStore {
             return new ReadRequest(key, manifestSha256, principal, readId, null, null, columns, null, null,
                     ownerId, ownerIncarnation, ownerFence, expiresAt, TrainingDatasetReadStrategy.SNAPSHOT);
         }
+        public ReadRequest withDerivedReadBinding(DatasetDerivedMediaAuthority authority) {
+            return new ReadRequest(key, manifestSha256, principal, readId, start, stop, columns, workerId,
+                    workerIncarnation, ownerId, ownerIncarnation, ownerFence, expiresAt, strategy,
+                    Optional.of(DatasetDerivedMediaAuthority.ReadBinding.of(authority)));
+        }
+
         public ReadRequest {
             Objects.requireNonNull(key);
+            Objects.requireNonNull(derivedReadBinding);
+            if (derivedReadBinding.isPresent() && strategy != TrainingDatasetReadStrategy.SNAPSHOT) {
+                throw new IllegalArgumentException("Derived read authority requires its original snapshot lease");
+            }
             requireDigest(manifestSha256);
             requireText(principal, "read principal");
             requireText(readId, "read id");
@@ -764,6 +783,24 @@ public interface TrainingDatasetLifecycleStore {
 
     /** Authorizes and acquires the exact live version, serialized against retirement. */
     ReadLease prepareRead(ReadRequest request, Intent intent, Instant now);
+
+    /**
+     * Internal pre-admission qualification of the ordinary paged derived snapshot's original
+     * data ancestry, bound to the actual admitted reader and execution owner. This creates
+     * no read lease and grants no data access. Public admission remains separately required.
+     */
+    default void requireDerivedSnapshotAncestryQualification(ReadRequest request, Intent intent,
+            org.pangrova.security.api.identity.UserIdentity authenticatedSubject,
+            DatasetDerivedMediaAuthority expected, Instant now) {
+        throw new UnsupportedOperationException("Derived snapshot ancestry qualification is unavailable");
+    }
+
+    /** Prepare the original read under the exact authenticated current ancestry witness, not a caller token. */
+    default ReadLease prepareDerivedSnapshotRead(ReadRequest request, Intent intent,
+            org.pangrova.security.api.identity.UserIdentity authenticatedSubject,
+            DatasetDerivedMediaAuthority expected, Instant now) {
+        throw new UnsupportedOperationException("Derived snapshot read admission is unavailable");
+    }
 
     /** Internal data qualification of an already-published, retained materialized source vector. */
     default ReadLease prepareMaterializedQualificationRead(ReadRequest request, Intent intent, Instant now) {

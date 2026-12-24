@@ -1551,6 +1551,9 @@ public final class TrainingDatasetReadService {
                     var request = pending.request;
                     if (request.strategy() != TrainingDatasetReadStrategy.SNAPSHOT || !request.key().equals(key)
                             || !request.principal().equals(caller.userIdentity().principal())
+                            || request.derivedReadBinding().filter(binding -> !binding.subjectSha256().equals(
+                                    org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority.subjectSha256(
+                                            caller.userIdentity()))).isPresent()
                             || !Sha256Digests.equalSha256(request.manifestSha256(), manifestSha256)
                             || !statements.activateReadLease(request, clock.instant())) {
                         throw new IllegalStateException("Dataset snapshot read lost its exact admission");
@@ -1579,19 +1582,29 @@ public final class TrainingDatasetReadService {
                 throw new IllegalStateException("Dataset snapshot read requires an admitted query owner");
             }
             var read = bind.apply(session);
+            var ancestry = statements.currentDerivedReadAuthority(read, session, () -> {
+                if (!state.hasJournalOwnership() || state.isTerminal()
+                        || session.queryAuthority().map(owner -> owner.isClosed()).orElse(true)) {
+                    throw new IllegalStateException("Derived snapshot read lost its original query owner");
+                }
+            });
             Instant now = clock.instant();
             Instant expires = Instant.ofEpochMilli(Math.min(now.plus(timeout).toEpochMilli(),
                     Math.min(anchor.expiresAt().toEpochMilli(),
                             read.version().definition().retentionUntil().toEpochMilli())));
-            var request = ReadRequest.snapshot(key, manifestSha256, session.userIdentity().principal(),
+            var originalRequest = ReadRequest.snapshot(key, manifestSha256, session.userIdentity().principal(),
                     session.queryId(), read.version().definition().columns(), anchor.ownerId(),
                     anchor.ownerIncarnation(), anchor.fencingToken(), expires);
+            var request = ancestry.map(originalRequest::withDerivedReadBinding).orElse(originalRequest);
             var pending = new PendingRead(request);
             if (localReads.putIfAbsent(session.queryId(), pending) != null) {
                 throw new IllegalStateException("Dataset snapshot read identity was already issued");
             }
             if (state.isTerminal()) throw new IllegalStateException("Dataset snapshot read was cancelled");
-            var lease = statements.prepareReadLease(request, read.intent(), now);
+            var lease = ancestry.isPresent()
+                    ? statements.prepareDerivedReadLease(request, read.intent(), session.userIdentity(),
+                            ancestry.orElseThrow(), now)
+                    : statements.prepareReadLease(request, read.intent(), now);
             if (lease.state() != TrainingDatasetReadState.PREPARING || !lease.request().equals(request)) {
                 throw new IllegalStateException("Dataset snapshot read preparation differs from exact query owner");
             }

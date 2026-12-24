@@ -2282,6 +2282,7 @@ artifacts:
       pangrova-ai-control: compile
       pangrova-common: compile
       pangrova-connector-api: test
+      pangrova-execution-api: compile
       pangrova-generation-api: compile
       pangrova-generation-codec: compile
       pangrova-governance-api: test
@@ -2290,6 +2291,7 @@ artifacts:
       pangrova-metastore-query-postgresql: test
       pangrova-metastore-security-postgresql: compile
       pangrova-protocol: compile
+      pangrova-query: test
       pangrova-security-api: compile
       pangrova-security-codec: compile
       pangrova-testing-kit: test
@@ -2298,6 +2300,7 @@ artifacts:
         - pangrova-ai-api
         - pangrova-ai-control
         - pangrova-common
+        - pangrova-execution-api
         - pangrova-generation-api
         - pangrova-generation-codec
         - pangrova-metastore-jdbc-api
@@ -2310,6 +2313,7 @@ artifacts:
         - pangrova-ai-control
         - pangrova-common
         - pangrova-connector-api
+        - pangrova-execution-api
         - pangrova-generation-api
         - pangrova-governance-api
         - pangrova-metastore-jdbc-api
@@ -2317,6 +2321,7 @@ artifacts:
         - pangrova-metastore-query-postgresql
         - pangrova-metastore-security-postgresql
         - pangrova-protocol
+        - pangrova-query
         - pangrova-security-api
         - pangrova-security-codec
         - pangrova-testing-kit

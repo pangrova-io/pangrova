@@ -1665,6 +1665,20 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
+    public void requireDerivedSnapshotAncestryQualification(ReadRequest request, Intent intent,
+            org.pangrova.security.api.identity.UserIdentity authenticatedSubject,
+            DatasetDerivedMediaAuthority expected, Instant now) {
+        reads.requireDerivedSnapshotAncestryQualification(request, intent, authenticatedSubject, expected, now);
+    }
+
+    @Override
+    public ReadLease prepareDerivedSnapshotRead(ReadRequest request, Intent intent,
+            org.pangrova.security.api.identity.UserIdentity authenticatedSubject,
+            DatasetDerivedMediaAuthority expected, Instant now) {
+        return reads.prepareDerivedSnapshotRead(request, intent, authenticatedSubject, expected, now);
+    }
+
+    @Override
     public ReadLease prepareRead(ReadRequest request, Intent intent, Instant now) {
         return reads.prepare(request, intent, now);
     }
