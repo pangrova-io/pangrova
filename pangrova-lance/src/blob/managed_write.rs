@@ -1550,7 +1550,7 @@ pub(crate) mod tests {
     /// The local private receipt below is only a fixture identity, never an
     /// authenticated S3/OSS receipt or permission to enable a larger profile.
     async fn qualification_extent(prepared: &PreparedManagedBlob,
-            observed: &ObservedManagedBlobCandidate, field: i32)
+            observed: &ObservedManagedBlobCandidate, field: i32, logical_root: &Path)
             -> super::super::hierarchical_extent::Extent {
         use super::super::hierarchical_extent::{Child, Extent, LeafObservation};
         let sidecar = prepared.segment_manifest.as_ref().unwrap();
@@ -1566,7 +1566,7 @@ pub(crate) mod tests {
             .try_collect::<Vec<_>>().await.unwrap().concat();
         assert_eq!(retained_bytes, sidecar.bytes);
         observed.require_segment_manifest(field, &retained_bytes).unwrap();
-        let scope: [u8; 32] = Sha256::digest(prepared.stage.root().as_ref().as_bytes()).into();
+        let scope: [u8; 32] = Sha256::digest(logical_root.as_ref().as_bytes()).into();
         let mut fixture_receipt = Sha256::new();
         fixture_receipt.update(b"pangrova.test-only.local-exact-extent-receipt\0");
         fixture_receipt.update(scope);
@@ -1634,6 +1634,52 @@ pub(crate) mod tests {
         reader
     }
 
+    /// Original local stage/retained observer members with actual exact bytes.
+    /// The digest below is explicitly fixture-only; an authenticated production
+    /// member must use the existing LanceReadObjectReceipt wire digest instead.
+    async fn qualification_member_roster(prepared: &PreparedManagedBlob,
+            parent: Option<&ManagedBlobParent>, logical_root: &Path)
+            -> Vec<super::super::member_root::Member> {
+        use super::super::member_root::Member;
+        let scope: [u8;32] = Sha256::digest(logical_root.as_ref().as_bytes()).into();
+        let intent = prepared.manifest.tag.as_ref().unwrap();
+        let mut created_intent = [0_u8;32];
+        for (i, byte) in created_intent.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&intent[i*2..i*2+2],16).unwrap();
+        }
+        let metadata_budget = 4 * 1024 * 1024;
+        let overlay = parent.map(|p| p.overlay(prepared.stage.clone(),metadata_budget)).transpose().unwrap();
+        let mut members = Vec::new();
+        for m in &prepared.members {
+            let path = Path::from_iter(logical_root.parts().chain(Path::parse(&m.relative_path).unwrap().parts()));
+            let actual = if let Some(overlay) = overlay.as_ref() {
+                ExactObject::new(overlay.clone(), observe(overlay.as_ref(),&path,None).await.unwrap(),
+                    metadata_budget as usize).unwrap()
+            } else {
+                ExactObject::new(prepared.stage.clone(), observe(prepared.stage.as_ref(),&path,None).await.unwrap(),
+                    metadata_budget as usize).unwrap()
+            };
+            let actual_digest = digest_object(&actual).await.unwrap();
+            let role = if m.relative_path.starts_with("data/") { 3 } else { 4 };
+            let member = |bytes: u64, digest: [u8;32]| {
+                let mut receipt=Sha256::new();
+                receipt.update(b"pangrova.test-only.original-local-member-receipt\0");
+                receipt.update(scope);receipt.update(created_intent);
+                receipt.update(prepared.manifest.version.to_be_bytes());
+                receipt.update((m.relative_path.len() as u32).to_be_bytes());
+                receipt.update(m.relative_path.as_bytes());receipt.update(bytes.to_be_bytes());
+                receipt.update(digest);
+                Member{relative_path:m.relative_path.clone(),role,created_version:prepared.manifest.version,
+                    created_intent,size:bytes,receipt:receipt.finalize().into()}
+            };
+            let producer=member(m.bytes,m.sha256);
+            let independent=member(actual.size(),actual_digest);
+            assert_eq!(producer,independent);
+            members.push(independent);
+        }
+        members
+    }
+
     /// Exercise the same production uncommitted APPEND preparation against
     /// actual exact local CREATE output, not a synthetic manifest. This
     /// fixture is private SDK evidence; provider/PG ownership is separate.
@@ -1673,7 +1719,7 @@ pub(crate) mod tests {
             assert_eq!(old_independent.field_rows().unwrap(), vec![(field,
                 ObservedManagedBlobCandidate::rows_sha256(&row_facts))]);
             old_independent.require_segment_manifest(field, &old.segment_manifest.as_ref().unwrap().bytes).unwrap();
-            let old_extent = qualification_extent(&old, &old_independent, field).await;
+            let old_extent = qualification_extent(&old, &old_independent, field, &root).await;
             let base_facts = ManagedBlobParentExpectation {
                 membership: &old_intent, version: 1, rows: 4, manifest_sha256: old.manifest_sha256,
                 physical_schema_sha256: old.physical_schema_sha256,
@@ -1720,7 +1766,7 @@ pub(crate) mod tests {
             }, 4, 4 * 1024 * 1024, MAX_BATCH_BYTES).await.unwrap();
             // Identical receipt bytes are not a second session's row admission.
             assert!(other.prepare_managed_blob_at(&scope, 2, field).await.is_err());
-            let mut parent = ManagedBlobParent::reopen(root, manifest, retained, &base_facts).await.unwrap();
+            let mut parent = ManagedBlobParent::reopen(root.clone(), manifest, retained, &base_facts).await.unwrap();
             let next_intent = "2b".repeat(32);
             let next_tx = Uuid::new_v4();
             let next = prepare_managed_blob_append(&std::env::temp_dir(), ordinary_media(false),
@@ -1735,12 +1781,48 @@ pub(crate) mod tests {
             assert_eq!(next_independent.field_rows().unwrap(), vec![(field,
                 ObservedManagedBlobCandidate::rows_sha256(&all_facts))]);
             next_independent.require_segment_manifest(field, &next.segment_manifest.as_ref().unwrap().bytes).unwrap();
-            let next_extent = qualification_extent(&next, &next_independent, field).await;
+            let next_extent = qualification_extent(&next, &next_independent, field, &root).await;
             // Both versions are partial tails: the successor independently
             // re-observed the original rows and may not reuse the old receipt.
+            assert_eq!(old_extent.scope, next_extent.scope);
+            assert_ne!(old.stage.root(), next.stage.root());
             assert_ne!(old_extent.children[0].receipt, next_extent.children[0].receipt);
             assert_ne!(old_extent.children[0].proof, next_extent.children[0].proof);
             assert_ne!(old_extent.children[0].content, next_extent.children[0].content);
+
+            // Independently reopen all old bounded members only for the
+            // historical conversion fixture. New append membership is proven
+            // by absent paths against the authenticated prior commitment.
+            use super::super::member_root::{Append, Reference};
+            let mut retained_members = qualification_member_roster(&old, None, &root).await;
+            let old_intent = retained_members[0].created_intent;
+            let old_roster=Reference::build(old_extent.scope,1,old_intent,&retained_members).unwrap();
+            let old_seal=old_roster.root.commitment();
+            for member in &retained_members {
+                let proof=old_roster.prove(&member.relative_path).unwrap();
+                assert!(old_roster.root.verify(old_extent.scope,1,old_intent,old_seal,member,&proof));
+            }
+            let new_members=qualification_member_roster(&next,Some(&parent),&root).await;
+            let new_intent=new_members[0].created_intent;
+            let mut append=Append::begin(&old_roster.root,old_seal,2,new_intent).unwrap();
+            for member in new_members {
+                let independent=Reference::build(old_extent.scope,2,new_intent,&retained_members).unwrap();
+                let proof=independent.prove(&member.relative_path).unwrap();
+                assert!(append.add(&member,&proof).is_some());
+                assert!(append.add(&member,&proof).is_none());
+                retained_members.push(member);
+            }
+            let independent=Reference::build(old_extent.scope,2,new_intent,&retained_members).unwrap();
+            let final_root=append.finish().unwrap();
+            assert_eq!(final_root,independent.root);
+            let new_seal=final_root.commitment();
+            for member in &retained_members {
+                let proof=independent.prove(&member.relative_path).unwrap();
+                assert!(final_root.verify(old_extent.scope,2,new_intent,new_seal,member,&proof));
+                let mut wrong=member.clone();wrong.receipt[0]^=1;
+                assert!(!final_root.verify(old_extent.scope,2,new_intent,new_seal,&wrong,&proof));
+            }
+
 
 
             assert_eq!(next.manifest.version, 2);

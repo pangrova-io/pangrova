@@ -30,6 +30,9 @@ mod hierarchical_extent;
 #[cfg(all(feature = "official-candidate", test))]
 mod extent_pack;
 
+#[cfg(all(feature = "official-candidate", test))]
+mod member_root;
+
 #[cfg(feature = "official-candidate")]
 pub(crate) mod stage_lease;
 
