@@ -36,7 +36,8 @@ std::string runQualifiedOssExtentBlobRead(
     const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs, uint64_t readBytes,
     std::string_view canonicalRequest, std::string_view requestSha256, const std::string& localStorage,
     const OssBlobJoinedCall& call, bool proof,
-    const std::shared_ptr<resource::TaskObjectReadBudget>& originalTaskBudget = {}, bool retainedResult = false);
+    const std::shared_ptr<resource::TaskObjectReadBudget>& originalTaskBudget = {}, bool retainedResult = false,
+    uint64_t* requestedBytes = nullptr);
 
 // Only the admitted direct Native result task may supply its own original cumulative budget.
 std::string runQualifiedOssBlobResultRead(

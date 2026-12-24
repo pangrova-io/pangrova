@@ -1306,9 +1306,12 @@ proto::LanceBlobExtentProofResult LanceDatasetPublication::proveBlobExtent(
   validateSecurity(request.security());
   validateDeadline(request.deadline_epoch_ms());
   const bool manifestMode = request.has_manifest_plan();
+  const bool dependencies = request.successor_dependencies();
   require(request.has_current() && request.current().has_snapshot() && request.current().has_root() &&
-      (manifestMode ? !request.current().has_pack() && request.ancestors_size() == 0 && request.relative_path().empty()
-                    : request.current().has_pack() && request.ancestors_size() <= 128 && text(request.relative_path(), 1024)) &&
+      (manifestMode ? !dependencies && !request.current().has_pack() && request.ancestors_size() == 0 &&
+                          request.relative_path().empty()
+                    : request.current().has_pack() && request.ancestors_size() <= 128 &&
+                          (dependencies ? request.relative_path().empty() : text(request.relative_path(), 1024))) &&
       text(request.execution_id()) && request.has_execution_owner() && request.control_epoch() > 0 &&
       request.extent_role_sha256().size() == 32,
       "Original selected extent proof envelope differs");
@@ -1359,10 +1362,17 @@ proto::LanceBlobExtentProofResult LanceDatasetPublication::proveBlobExtent(
   proto::LanceBlobExtentProofResult result;
   if (oss) {
     ensureRuntime();
+    uint64_t consumed = 0;
     const auto response = runQualifiedOssExtentBlobRead(accepted,members,request.security(),
         request.deadline_epoch_ms(),8*1024*1024,bytes,sha256(bytes),storageBinding,
-        lance_ffi_blob_extent_proof_from_joined,!manifestMode);
+        lance_ffi_blob_extent_proof_from_joined,!manifestMode, {}, false, manifestMode ? &consumed : nullptr);
     require(result.ParseFromString(response), "Original OSS extent proof returned an invalid envelope");
+    if (manifestMode) {
+      require(result.has_manifest_plan() && result.manifest_plan().has_scan() &&
+          !result.manifest_plan().scan().has_retained_metadata_read_bytes(),
+          "Original OSS extent manifest has no independent joined byte receipt");
+      result.mutable_manifest_plan()->mutable_scan()->set_retained_metadata_read_bytes(consumed);
+    }
   } else {
     result = blobCommand<proto::LanceBlobExtentProofRequest,proto::LanceBlobExtentProofResult>(
         request,storageBinding,lance_ffi_blob_extent_proof);
@@ -1370,8 +1380,18 @@ proto::LanceBlobExtentProofResult LanceDatasetPublication::proveBlobExtent(
   validateKnownFields(result);
   require(result.sdk_joined() && equal(sha256(bytes),result.request_sha256()) &&
       (static_cast<int>(result.has_member()) + static_cast<int>(result.has_prior()) +
-          static_cast<int>(result.absent()) + static_cast<int>(result.has_manifest_plan()) == 1) &&
-      result.has_manifest_plan() == manifestMode, "Original extent proof result differs from request");
+          static_cast<int>(result.absent()) + static_cast<int>(result.has_manifest_plan()) +
+          static_cast<int>(result.dependencies_complete()) == 1) &&
+      result.has_manifest_plan() == manifestMode &&
+      (dependencies ? result.has_prior() || result.dependencies_complete() : !result.dependencies_complete()),
+      "Original extent proof result differs from request");
+  if (manifestMode) {
+    const auto& scan = result.manifest_plan().scan();
+    require(result.manifest_plan().has_scan() && scan.has_retained_metadata_read_bytes() &&
+        scan.retained_metadata_read_bytes() > 0 && scan.retained_metadata_read_bytes() >= accepted.size_bytes() &&
+        scan.retained_metadata_read_bytes() <= 8*1024*1024,
+        "Original extent manifest differs from its actual joined byte grant");
+  }
   return result;
 }
 

@@ -1763,11 +1763,26 @@ pub unsafe extern "C" fn lance_ffi_blob_extent_proof(storage:*const LanceCStorag
         context.require_source_revision_scope(&accepted.dataset_uri,&accepted.exact_revision_scope_sha256)?;
         let task=Arc::new(JoinedReadTask::default());
         let result=complete_command(request.deadline_epoch_ms,async{
+            const METADATA_GRANT:u64=8*1024*1024;
             let result=async{
-                let source=joined_source(context,accepted,request.deadline_epoch_ms,8*1024*1024,task.clone())?;
-                prove_extent(&source,&request).await
+                let source=joined_source(context,accepted,request.deadline_epoch_ms,METADATA_GRANT,task.clone())?;
+                let result=prove_extent(&source,&request).await?;
+                Ok::<_,String>((source,result))
             }.await;
-            task.close().await.map_err(|e|e.to_string())?;result
+            task.close().await.map_err(|e|e.to_string())?;
+            remaining_commit_time(request.deadline_epoch_ms)?;
+            let (source,mut result)=result?;
+            if let Some(manifest)=result.manifest_plan.as_mut(){
+                let consumed=METADATA_GRANT.checked_sub(source.remaining_read_bytes())
+                    .filter(|bytes|*bytes>0&&*bytes>=accepted.size_bytes)
+                    .ok_or("Joined typed manifest did not account for its complete original bytes")?;
+                let scan=manifest.scan.as_mut().ok_or("Missing joined typed manifest scan")?;
+                if scan.retained_metadata_read_bytes.is_some(){
+                    return Err("Duplicate joined typed manifest byte receipt".into())
+                }
+                scan.retained_metadata_read_bytes=Some(consumed);
+            }
+            Ok(result)
         })?;
         unsafe{*out=into_c_buffer(result.encode_to_vec());}Ok(0)
     })

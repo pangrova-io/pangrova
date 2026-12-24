@@ -169,9 +169,10 @@ std::string runQualifiedOssExtentBlobRead(
     const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs, uint64_t readBytes,
     std::string_view canonicalRequest, std::string_view requestSha256, const std::string& localStorage,
     const OssBlobJoinedCall& call, bool proof,
-    const std::shared_ptr<resource::TaskObjectReadBudget>& originalTaskBudget, bool retainedResult) {
+    const std::shared_ptr<resource::TaskObjectReadBudget>& originalTaskBudget, bool retainedResult,
+    uint64_t* requestedBytes) {
   return runOriginalJoinedOssRead(accepted, members, security, deadlineEpochMs, readBytes, canonicalRequest,
-      requestSha256, localStorage, call, nullptr, false, originalTaskBudget, retainedResult, false, true, proof);
+      requestSha256, localStorage, call, requestedBytes, false, originalTaskBudget, retainedResult, false, true, proof);
 }
 
 std::string runQualifiedOssBlobResultRead(
