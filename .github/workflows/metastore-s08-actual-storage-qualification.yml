@@ -104,15 +104,22 @@ jobs:
       - name: Reproduce exact advanced LogId regressions on actual pre-fix source
         shell: bash
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/s08-shared-target
+          CARGO_TARGET_DIR: ${{ runner.temp }}/s08-pre-fix-target
         run: bash "$PROBE/regressions/run_advanced_order_red.sh"
       - name: Execute actual linked storage and concrete typed log adapter tests
         if: always() && steps.resolved.outcome == 'success'
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/s08-shared-target
+          CARGO_TARGET_DIR: ${{ runner.temp }}/s08-current-target
         shell: bash
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          test "$CARGO_TARGET_DIR" = "$RUNNER_TEMP/s08-current-target"
+          test ! -e "$CARGO_TARGET_DIR"
+          # Cargo's relative local source paths can share a fingerprint across
+          # relocated workspaces. Never share target files with the old RED.
+          cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --lib --no-run --message-format=json > "$RUNNER_TEMP/s08-evidence/current-build.jsonl"
+          python3 "$PROBE/verify-build-provenance.py" build "$RUNNER_TEMP/s08-evidence/current-build.jsonl" "$(git rev-parse --show-toplevel)" "$CARGO_TARGET_DIR" "$RUNNER_TEMP/s08-evidence/current-build-provenance.json" meta-protocol meta-raft meta-storage
           # Preserve actual directed/ApplicationSuite results even when the
           # unmodified official Storage Suite fails. Neither outcome can
           # turn a failed Cargo test invocation green. --no-fail-fast
@@ -122,9 +129,12 @@ jobs:
           cargo_status=${PIPESTATUS[0]}
           python3 "$PROBE/test_qualification_inputs.py" "$RUNNER_TEMP/s08-evidence/actual-tests.log"
           evidence_status=$?
+          python3 "$PROBE/verify-build-provenance.py" run "$RUNNER_TEMP/s08-evidence/actual-tests.log" "$RUNNER_TEMP/s08-evidence/current-build-provenance.json"
+          provenance_status=$?
           set -e
           test "$cargo_status" = 0
           test "$evidence_status" = 0
+          test "$provenance_status" = 0
           git diff --exit-code -- "$STORE/Cargo.lock" .pangrova/metastore-v17/qualification/rust/Cargo.lock
       - name: Preserve actual source and result evidence
         if: always()
