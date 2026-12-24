@@ -12,6 +12,7 @@ import java.util.Optional;
 
 import org.pangrova.security.api.authentication.AuthenticatorFactory;
 import org.pangrova.config.enums.ShuffleMode;
+import org.pangrova.config.DatasetMediaCacheSettings;
 import org.pangrova.config.constants.CoordinatorOptions;
 import org.pangrova.scheduler.api.resource.SpillBudget;
 import org.pangrova.coordinator.transport.ShuffleTlsConfig;
@@ -33,7 +34,8 @@ public record CoordinatorBootstrapConfig(
         IndexingConfig indexingConfig,
         org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings artifactDispatchSettings,
         org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings artifactPublicationSettings,
-        long trainingDatasetSourceReadBytesPerTask, RealtimeEventIoBudget realtimeEventIoBudget) {
+        long trainingDatasetSourceReadBytesPerTask, RealtimeEventIoBudget realtimeEventIoBudget,
+        DatasetMediaCacheSettings datasetMediaCache) {
 
     public CoordinatorBootstrapConfig {
         if (core == null) {
@@ -61,9 +63,24 @@ public record CoordinatorBootstrapConfig(
             throw new IllegalArgumentException("Dataset compute source read budget must not be negative");
         }
         java.util.Objects.requireNonNull(realtimeEventIoBudget, "Realtime event I/O budget");
+        java.util.Objects.requireNonNull(datasetMediaCache, "Dataset media cache settings");
+        requireQualifiedDatasetMediaCache(datasetMediaCache, core, featureFlags, securityConfig);
         // metadataJdbcConfig, securityConfig, observabilityBootstrapConfig are
         // nullable — they are only required when the corresponding feature flag
         // is enabled. Callers must check featureFlags before accessing them.
+    }
+
+    private static void requireQualifiedDatasetMediaCache(DatasetMediaCacheSettings datasetMediaCache,
+            CoreConfig core, FeatureFlags featureFlags, SecurityConfig securityConfig) {
+        if (datasetMediaCache.externalReplica()
+                && (!Boolean.getBoolean("pangrova.dataset.external-stage-media-qualification")
+                        || !core.role().isQuery() || !featureFlags.metadata() || !featureFlags.indexing()
+                        || !featureFlags.tenant() || !featureFlags.security() || securityConfig == null
+                        || !securityConfig.authenticatesClients() || securityConfig.internalAuthSecret() == null
+                        || securityConfig.internalAuthSecret().isBlank())) {
+            throw new IllegalArgumentException(
+                    "External Dataset media replica requires the original qualified authenticated query owner");
+        }
     }
 
     /** Separate explicit event transport budget, never derived from JVM or Native memory. */
@@ -82,6 +99,20 @@ public record CoordinatorBootstrapConfig(
             if (!enabled()) throw new IllegalStateException("Realtime event object I/O is not enrolled");
             grant.setObjectStoreReadBytes(readBytes).setObjectStoreWriteBytes(writeBytes);
         }
+    }
+
+    /** Existing callers preserve the default in-memory cache. */
+    public CoordinatorBootstrapConfig(CoreConfig core, FeatureFlags featureFlags, QueryConfig query,
+            TransportConfig transport, WorkerHealthConfig workerHealth, MetadataJdbcConfig metadataJdbcConfig,
+            SecurityConfig securityConfig, ObservabilityConfig observabilityBootstrapConfig,
+            String indexBasePath, IndexingConfig indexingConfig,
+            org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings artifactDispatchSettings,
+            org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings artifactPublicationSettings,
+            long trainingDatasetSourceReadBytesPerTask, RealtimeEventIoBudget realtimeEventIoBudget) {
+        this(core, featureFlags, query, transport, workerHealth, metadataJdbcConfig, securityConfig,
+                observabilityBootstrapConfig, indexBasePath, indexingConfig, artifactDispatchSettings,
+                artifactPublicationSettings, trainingDatasetSourceReadBytesPerTask, realtimeEventIoBudget,
+                DatasetMediaCacheSettings.defaults());
     }
 
     public CoordinatorBootstrapConfig(CoreConfig core, FeatureFlags featureFlags, QueryConfig query,

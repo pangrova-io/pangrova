@@ -165,7 +165,8 @@ final class QueryMaterializationFactory {
                 || dependencies.dataCatalogStores() == null || dependencies.accessControl() == null
                 || dependencies.moduleBootstrap() == null
                 || dependencies.moduleBootstrap().getIndexingBootstrap() == null) {
-            if (dependencies.releasePolicies().datasetPhysicalServing().isPresent()) {
+            if (dependencies.releasePolicies().datasetPhysicalServing().isPresent()
+                    || dependencies.config().datasetMediaCache().externalReplica()) {
                 throw new IllegalStateException("Qualified Dataset releases require the durable owner");
             }
             return null;
@@ -193,10 +194,13 @@ final class QueryMaterializationFactory {
 
     private java.util.Optional<DatasetExternalMediaProofs> externalMediaProofs(
             DataSource database, AuditEventEmitter audit) {
+        var config = dependencies.config();
         if (!Boolean.getBoolean("pangrova.dataset.external-stage-media-qualification")) {
+            if (config.datasetMediaCache().externalReplica()) {
+                throw new IllegalStateException("External Dataset media replica requires original qualification");
+            }
             return java.util.Optional.empty();
         }
-        var config = dependencies.config();
         config.requireAuthenticatedTenancy();
         var secret = config.internalAuthSecret();
         if (secret == null || secret.isBlank()) {
@@ -210,7 +214,12 @@ final class QueryMaterializationFactory {
                 new JdbcFileSpaceAuthority(database, new JdbcTenantStore(database)));
         var access = new FileSpaceAccessService(new JdbcFileSpaceRegistry(database),
                 new JdbcStorageProfileRegistry(database), dependencies.accessControl(), context);
-        return java.util.Optional.of(new DatasetExternalMediaProofs(access, WorkerFileClient.create(secret)));
+        try {
+            return java.util.Optional.of(DatasetExternalMediaProofs.configured(
+                    access, WorkerFileClient.create(secret), config.datasetMediaCache()));
+        } catch (java.io.IOException invalidReplica) {
+            throw new IllegalStateException("Configured Dataset media replica is unavailable", invalidReplica);
+        }
     }
 
     private DefaultWorkerSelector workerSelector() {

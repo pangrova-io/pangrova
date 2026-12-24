@@ -484,7 +484,11 @@ public final class PangrovaCoordinatorMain {
                 config.getLong(CoordinatorOptions.TRAINING_DATASET_SOURCE_READ_BYTES_PER_TASK),
                 new CoordinatorBootstrapConfig.RealtimeEventIoBudget(
                         config.getLong(CoordinatorOptions.REALTIME_EVENT_READ_BYTES_PER_TASK),
-                        config.getLong(CoordinatorOptions.REALTIME_EVENT_WRITE_BYTES_PER_TASK)));
+                        config.getLong(CoordinatorOptions.REALTIME_EVENT_WRITE_BYTES_PER_TASK)),
+                new org.pangrova.config.DatasetMediaCacheSettings(
+                        config.get(CoordinatorOptions.DATASET_MEDIA_CACHE_MODE),
+                        config.getOptional(CoordinatorOptions.DATASET_MEDIA_CACHE_PRIVATE_ROOT)
+                                .filter(root -> !root.isEmpty()).map(Path::of)));
         try {
             CoordinatorShuffleProviders.validate(bootstrap);
         } catch (IllegalArgumentException invalid) {

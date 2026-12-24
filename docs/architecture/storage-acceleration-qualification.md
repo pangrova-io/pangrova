@@ -137,9 +137,14 @@ be admitted to that route.
 ### Controlled preseeded read-only replicas
 
 The package-private `ReadOnlyReplicaMediaRangeBackend` implements the existing
-`DatasetMediaRangeCache.Backend` contract. It does not change the default
-in-memory backend or expose a new production configuration. The JuiceFS and
-Alluxio profiles require a declared kernel read-only FUSE filesystem type and
+`DatasetMediaRangeCache.Backend` contract. The default remains in-memory. An explicit deployment can configure
+`coordinator.training-dataset.media-cache.mode` as `JUICEFS` or `ALLUXIO`
+and `coordinator.training-dataset.media-cache.private-root` as the absolute
+normalized private replica root. The existing JVM qualification switch
+`pangrova.dataset.external-stage-media-qualification` must already be enabled
+and the original authenticated tenant-aware durable query owner available.
+Invalid settings, missing owner or unqualified mount fail startup instead of
+silently changing modes. The JuiceFS and Alluxio profiles require a declared kernel read-only FUSE filesystem type and
 private, stable POSIX directory/file identities. A generic or writable mount
 is not accepted. The local reference profile exists for ordinary fixture
 tests, not for qualification of either provider.

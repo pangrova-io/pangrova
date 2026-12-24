@@ -146,6 +146,12 @@ class DatasetExternalMediaProofsTest {
         assertThat(java.nio.file.Files.readAllBytes(file)).containsExactly(content);
     }
 
+    @Test
+    void configuredMemoryUsesTheOriginalWorkerAndCurrentAuthority(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path ordinaryRoot) throws Exception {
+        verifyExactWindow(referenceAuthority(), null, ordinaryRoot, null, null);
+    }
+
     private void verifyExactWindow(FileSpaceAuthority authority, DatasetMediaRangeCache rangeCache,
             java.nio.file.Path referenceDirectory, AtomicReference<Runnable> backingDelay,
             AtomicLong cacheTicks) throws Exception {
@@ -205,8 +211,22 @@ class DatasetExternalMediaProofsTest {
                             Duration.ofMinutes(5), grantClock::get,
                             () -> List.of("http://127.0.0.1:" + server.getAddress().getPort()),
                             new FileGrantAudit(event -> {}), SECRET, authority));
-            var access = new DatasetExternalMediaProofs(issuer,
-                    new WorkerFileClient(HttpClient.newHttpClient(), SECRET, grantClock::get), rangeCache);
+            var workerClient = new WorkerFileClient(HttpClient.newHttpClient(), SECRET, grantClock::get);
+            if (rangeCache == null) {
+                var privateDirectory = java.nio.file.Files.createDirectory(referenceDirectory.resolve("private"),
+                        java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                                java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")));
+                for (var mode : List.of(org.pangrova.config.enums.DatasetMediaCacheMode.JUICEFS,
+                        org.pangrova.config.enums.DatasetMediaCacheMode.ALLUXIO)) {
+                    var settings = new org.pangrova.config.DatasetMediaCacheSettings(mode,
+                            java.util.Optional.of(privateDirectory));
+                    assertThatThrownBy(() -> DatasetExternalMediaProofs.configured(issuer, workerClient, settings))
+                            .isInstanceOf(java.io.IOException.class).hasMessageContaining("read-only filesystem type");
+                }
+            }
+            var access = rangeCache == null ? DatasetExternalMediaProofs.configured(issuer, workerClient,
+                    org.pangrova.config.DatasetMediaCacheSettings.defaults())
+                    : new DatasetExternalMediaProofs(issuer, workerClient, rangeCache);
             assertThatThrownBy(() -> access.read(CALLER, TENANT, declared, admitted, HORIZON,
                     new StageObjectRetention.Window(9, 3), () -> {})).hasMessageContaining("admitted member interval");
             assertThat(observed.get()).isZero();
@@ -349,7 +369,7 @@ class DatasetExternalMediaProofsTest {
                     .hasMessageContaining("Worker could not prove immutable Stage object retention");
             assertThat(observed.get()).isEqualTo(sliceReadsBefore + 2);
 
-            if (referenceDirectory != null) {
+            if (referenceDirectory != null && backingDelay != null) {
                 // Actual same original signed Worker path: corrupted local backing is only a miss,
                 // and a denied subject cannot make it a new read or a detached local delivery.
                 windowBody.set(JsonMapperFactory.create().writeValueAsBytes(
