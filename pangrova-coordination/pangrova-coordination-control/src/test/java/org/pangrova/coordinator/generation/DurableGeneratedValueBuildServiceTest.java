@@ -10,6 +10,8 @@ import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.ai.embedding.DurableGeneratedValueBuildService;
 import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
@@ -110,8 +112,11 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
 
     @BeforeEach
     void setUp() throws Exception {
-        dataSource = SharedPostgresContainer.migratedDataSource(
-                "durable_generated_values");
+        setUp(SharedPostgresContainer.migratedDataSource("durable_generated_values"));
+    }
+
+    private void setUp(javax.sql.DataSource db) throws Exception {
+        dataSource = db;
         store = ModelAuthorityFixtures.artifacts().builds(dataSource);
         writeJournal = new org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal(dataSource);
         executions = new org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures(dataSource);
@@ -247,6 +252,136 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         assertThat(sink.getOutputArtifact().getStorageAuthority().getCatalog()).isEqualTo(storageCatalog);
         assertThat(sink.getResources().getObjectStoreWriteBytes()).isEqualTo(2048);
         assertThat(writeJournal.isDeferredWorkAcknowledged(fingerprint)).isTrue();
+        verifyRemotePublishedDurableInput(jobs.get(0), sink.getOutputArtifact().getStorageAuthority(), enrolledWorker);
+    }
+
+    static void verifyRemoteDurablePublication(javax.sql.DataSource db) throws Exception {
+        var fixture = new DurableGeneratedValueBuildServiceTest();
+        try {
+            fixture.setUp(db);
+            fixture.remoteGeneratedOutputRequiresIndependentEnrollmentAndPersistsExactOriginalGrant();
+        } finally {
+            fixture.closeExecutionProcesses();
+        }
+    }
+
+    /** Real PG original writer receipt, publication and durable read claim; canonical fixture reports only. */
+    private void verifyRemotePublishedDurableInput(String jobId,
+            org.pangrova.protocol.v2.ArtifactStorageAuthority authority, WorkerInfo worker) throws Exception {
+        var job = store.findJob(TENANT, jobId).orElseThrow();
+        var registry = new FixedCatalogRegistry(catalogHandle);
+        var publications = ModelAuthorityFixtures.artifacts().generatedPublications(dataSource);
+        var splits = new java.util.ArrayList<org.pangrova.protocol.v2.DataSplit>();
+        try (var compilation = new org.pangrova.coordinator.task.ConnectorMetadataCompilation()) {
+            var accessors = new org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver(registry);
+            var validator = new org.pangrova.coordinator.indexing.ddl.ArtifactSnapshotPinValidator(
+                    store, registry, session -> accessors.forSession(session).resolveSnapshotPinProvider(), compilation);
+            var anchor = executions.takeOwnership(TENANT, jobId, "versioned-generated-owner", 3);
+            for (int i = 0; i < job.expectedPages(); i++) {
+                var now = Instant.now();
+                var page = store.claimNextPage(TENANT, jobId, anchor, 3, Duration.ofMinutes(1), now).orElseThrow();
+                var split = org.pangrova.protocol.v2.DataSplit.parseFrom(page.splits().get(0).canonicalSplitBytes());
+                splits.add(split.toBuilder().setCatalog(org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory
+                        .from(catalogHandle.getDescriptor())).build());
+                var outputs = List.of(remoteOutput(job, page, authority, split.getDataObjectId(),
+                        "GENERATED_VALUES", 0, 1024, "a".repeat(64)),
+                        remoteOutput(job, page, authority, split.getDataObjectId(),
+                                "ROW_LOCATORS", 1, 128, "b".repeat(64)));
+                if (i == 0) {
+                    var value = outputs.get(0);
+                    var revision = value.exactRevision().orElseThrow();
+                    var forged = new org.pangrova.common.file.ExactObjectRevision(revision.provider(), "f".repeat(64),
+                            revision.objectKey(), revision.versionId(), revision.sizeBytes());
+                    var changed = new org.pangrova.generation.api.output.GenerationOutput(value.objectId(),
+                            value.opaqueUri(), value.objectRole(), value.sourceObjectId(), value.ordinal(), value.scope(),
+                            value.sizeBytes(), value.rowCount(), value.checksumSha256(), "", value.s3VersionId(),
+                            Optional.of(forged));
+                    assertThatThrownBy(() -> store.completePage(generatedCompletion(job, page,
+                            List.of(changed, outputs.get(1))))).isInstanceOf(IllegalArgumentException.class);
+                    assertThat(store.findJob(TENANT, jobId).orElseThrow().completedPages()).isZero();
+                }
+                assertThat(store.completePage(generatedCompletion(job, page, outputs))).isTrue();
+            }
+            var claim = store.claimReadyForPublication(TENANT, jobId, anchor, 3,
+                    Duration.ofMinutes(1), Instant.now()).orElseThrow();
+            validator.validate(claim);
+            setRemoteOutputScope(job, "f".repeat(64));
+            assertThatThrownBy(() -> publications.publishClaimed(claim, "versioned-generated-owner", 3, Instant.now()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(store.findPublishedGeneration(TENANT, job.artifactId(), job.stagingGeneration(), job.sourceSnapshot()))
+                    .isEmpty();
+            setRemoteOutputScope(job, java.util.HexFormat.of().formatHex(authority.getExactRevisionScopeSha256().toByteArray()));
+            publications.publishClaimed(claim, "versioned-generated-owner", 3, Instant.now());
+            var metadata = catalogHandle.getMetadata(session());
+            var selected = metadata.bindRead(session(), metadata.getTableHandle(session(),
+                    new org.pangrova.connector.api.metadata.table.SchemaTableName("sales", "documents"))
+                    .withTimeTravelSnapshot(SNAPSHOT));
+            var reader = new org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment(
+                    TENANT, worker.workerId(), worker.workerExecutionIdentity(),
+                    Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()), 65536,
+                    (artifact, generation) -> authority);
+            var absent = new GeneratedValueGenerationBindingResolver(publications, store, validator::validate);
+            var prior = absent.prepareDurableTemplate(TENANT, job.sourceId(), "embedding", SNAPSHOT, splits, selected)
+                    .orElseThrow();
+            assertThatThrownBy(() -> absent.requireDurableOutput(TENANT, prior, splits))
+                    .hasMessageContaining("independently enrolled remote reader");
+            var resolver = new GeneratedValueGenerationBindingResolver(publications, store, validator::validate,
+                    Optional.of(reader));
+            var prepared = resolver.prepareDurableTemplate(TENANT, job.sourceId(), "embedding", SNAPSHOT, splits, selected)
+                    .orElseThrow();
+            resolver.requireDurableOutput(TENANT, prepared, splits);
+            assertThat(prepared.artifact().getOriginalGeneratedValuesStorage()).isEqualTo(authority);
+            grantGeneratedMaintenance(dataSource);
+            org.pangrova.coordinator.feature.GeneratedExportTemplateFixture.verifyVersionedClaim(
+                    dataSource, TABLE, TENANT, "embedding", splits, prepared, reader, worker);
+        }
+    }
+
+    private void setRemoteOutputScope(org.pangrova.generation.api.job.GenerationJob job, String scope) throws Exception {
+        try (var connection = dataSource.getConnection(); var update = connection.prepareStatement("""
+                UPDATE artifact_build_outputs SET exact_revision_scope_sha256=? WHERE tenant_id=? AND job_id=?
+                """)) {
+            update.setString(1, scope);
+            update.setString(2, job.tenantId());
+            update.setString(3, job.jobId());
+            assertThat(update.executeUpdate()).isEqualTo(2 * job.expectedPages());
+        }
+    }
+
+    /** Canonical protocol fixture only, projects its exact supplied metadata, including provider versions. */
+    private static org.pangrova.generation.api.page.GenerationPageCompletion generatedCompletion(
+            org.pangrova.generation.api.job.GenerationJob job, org.pangrova.generation.api.page.GenerationLease page,
+            List<org.pangrova.generation.api.output.GenerationOutput> outputs) throws Exception {
+        var unsigned = outputs.stream().map(value -> new org.pangrova.generation.api.output.GenerationOutput(
+                value.objectId(), value.opaqueUri(), value.objectRole(), value.sourceObjectId(), value.ordinal(),
+                value.scope(), value.sizeBytes(), value.rowCount(), value.checksumSha256(), "")).toList();
+        var report = org.pangrova.protocol.v2.TaskReport.parseFrom(
+                org.pangrova.metadata.testinfra.GenerationArtifactReportFixture.report(job, page, unsigned)).toBuilder();
+        var work = report.getArtifactWork().toBuilder().clearOutputs().clearReportChecksum();
+        outputs.stream().map(org.pangrova.generation.codec.format.GenerationOutputWireCodec::encode)
+                .forEach(work::addOutputs);
+        work.setReportChecksum(org.pangrova.protocol.v2.Checksum.newBuilder()
+                .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
+                .setDigest(com.google.protobuf.ByteString.copyFrom(Sha256Digests.sha256().digest(work.build().toByteArray()))));
+        byte[] bytes = report.setArtifactWork(work).build().toByteArray();
+        return new org.pangrova.generation.api.page.GenerationPageCompletion(job.tenantId(), job.jobId(), page.pageId(),
+                page.fencingToken(), page.ownerEpoch(), bytes, Sha256Digests.sha256Hex(bytes), outputs, Instant.now(),
+                org.pangrova.generation.api.execution.GenerationExecutionOwner.from(page.executionAnchor()));
+    }
+
+    private static org.pangrova.generation.api.output.GenerationOutput remoteOutput(
+            org.pangrova.generation.api.job.GenerationJob job, org.pangrova.generation.api.page.GenerationLease page,
+            org.pangrova.protocol.v2.ArtifactStorageAuthority authority, String source, String role, int ordinal,
+            long size, String digest) {
+        String uri = job.stagingUri() + "/attempt-" + Sha256Digests.sha256Hex(page.pageId() + ":" + page.fencingToken())
+                + "/" + role + "-" + digest + ".bin";
+        String objectKey = java.net.URI.create(uri).getRawPath().substring(1);
+        var revision = new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.S3,
+                java.util.HexFormat.of().formatHex(authority.getExactRevisionScopeSha256().toByteArray()),
+                objectKey, "provider-version-" + source + "-" + ordinal, size);
+        return new org.pangrova.generation.api.output.GenerationOutput(source + ":" + role, uri, role, source, ordinal,
+                org.pangrova.generation.api.enums.GenerationOutputScope.SOURCE_OBJECT, size, 2, digest, "",
+                revision.versionId(), Optional.of(revision));
     }
 
     @Test
@@ -408,6 +543,19 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                         selectedJob.stagingUri() + "/locators-" + ordinal, "ROW_LOCATORS", object, 1,
                         org.pangrova.generation.api.enums.GenerationOutputScope.SOURCE_OBJECT, 128, 2,
                         "b".repeat(64), "");
+                if (vectorFixture && ordinal == 0) {
+                    // An original local writer must never acquire an S3 role from a Worker receipt.
+                    var revision = new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.S3,
+                            "a".repeat(64), "not-original-storage", "forged-version", values.sizeBytes());
+                    var forged = new org.pangrova.generation.api.output.GenerationOutput(values.objectId(),
+                            "s3://foreign-bucket/not-original-storage", values.objectRole(), values.sourceObjectId(),
+                            values.ordinal(), values.scope(), values.sizeBytes(), values.rowCount(), values.checksumSha256(),
+                            "", revision.versionId(),
+                            Optional.of(revision));
+                    assertThatThrownBy(() -> jobs.completePage(generatedCompletion(selectedJob, page,
+                            List.of(forged, locators)))).hasMessageContaining("cannot acquire provider authority");
+                    assertThat(jobs.findJob(TENANT, selectedJob.jobId()).orElseThrow().completedPages()).isZero();
+                }
                 assertThat(jobs.completePage(org.pangrova.metadata.testinfra.GenerationArtifactReportFixture.completion(
                         selectedJob, page, List.of(values, locators), now))).isTrue();
             }

@@ -63,7 +63,7 @@ public final class GeneratedAnnIndexInputResolver {
         var splits = frozenSplits.stream().map(GeneratedAnnIndexInputResolver::decode).toList();
         var publication = publications.prepareDurableTemplate(tenant, source, target, snapshot, splits, selected)
                 .orElseThrow(() -> new IllegalStateException("Generated ANN has no original complete publication"));
-        publications.requireDurableLocalOutput(tenant, publication, splits);
+        publications.requireDurableOutput(tenant, publication, splits);
         var template = publication.artifact();
         var manifest = jobs.findPublishedGeneration(tenant, template.getArtifactId(), template.getGeneration(),
                 snapshot).orElseThrow(() ->

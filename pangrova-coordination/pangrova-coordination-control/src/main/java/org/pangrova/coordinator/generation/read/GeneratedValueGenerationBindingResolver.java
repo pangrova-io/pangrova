@@ -1,5 +1,12 @@
 package org.pangrova.coordinator.generation.read;
 
+import org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment;
+import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.generation.api.publication.GenerationManifest;
+import org.pangrova.generation.codec.format.GenerationOutputWireCodec;
+import org.pangrova.protocol.storage.GeneratedValueOutputStorageContract;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
@@ -31,12 +38,14 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 /** Resolves an exact generated-value sidecar into the common operator binding contract. */
 public final class GeneratedValueGenerationBindingResolver {
 
-    private static final int LOCAL_OUTPUT_WINDOW = 128;
+    private static final int DURABLE_OUTPUT_WINDOW = 128;
 
     private final GeneratedValueBuildMetadataStore metadataStore;
     private final PublishedGenerationBindingResolver artifactResolver;
     private final org.pangrova.persistence.generation.api.job.GenerationJobStore buildStore;
     private final java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator;
+    private final Optional<Enrollment>
+            durableReader;
 
     /** Resolves generated templates through the same immutable artifact metadata and partition reader. */
     public GeneratedValueGenerationBindingResolver(
@@ -51,6 +60,16 @@ public final class GeneratedValueGenerationBindingResolver {
     public GeneratedValueGenerationBindingResolver(GeneratedValueBuildMetadataStore metadataStore,
             org.pangrova.persistence.generation.api.job.GenerationJobStore buildStore,
             java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator) {
+        this(metadataStore, buildStore, sourceValidator, Optional.empty());
+    }
+
+    /** Remote durable admission consumes only the original independently enrolled reader, if installed. */
+    public GeneratedValueGenerationBindingResolver(GeneratedValueBuildMetadataStore metadataStore,
+            org.pangrova.persistence.generation.api.job.GenerationJobStore buildStore,
+            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator,
+            Optional<Enrollment>
+                    durableReader) {
+        this.durableReader = Objects.requireNonNull(durableReader);
         this.metadataStore = Objects.requireNonNull(
                 metadataStore, "metadataStore must not be null");
         this.buildStore = Objects.requireNonNull(buildStore);
@@ -94,8 +113,8 @@ public final class GeneratedValueGenerationBindingResolver {
                 selected, null, GenerationSourceCoverage.COMPLETE_GENERATION);
     }
 
-    /** Qualifies the existing local Native generated-value reader; remote storage needs its own signed role. */
-    public void requireDurableLocalOutput(String tenantId, ResolvedRead read, List<DataSplit> splits) {
+    /** Qualifies original local or separately enrolled exact versioned v3 input, without issuing a read lease. */
+    public void requireDurableOutput(String tenantId, ResolvedRead read, List<DataSplit> splits) {
         var artifact = read.artifact();
         var manifest = buildStore.findPublishedGeneration(tenantId, artifact.getArtifactId(),
                 artifact.getGeneration(), artifact.getSourceSnapshot()).orElseThrow(() ->
@@ -106,14 +125,24 @@ public final class GeneratedValueGenerationBindingResolver {
             throw new IllegalStateException("Generated export requires the original qualified v3 publication");
         }
         var job = buildStore.findJob(tenantId, manifest.jobId()).orElseThrow();
-        var root = exactLocalPath(job.stagingUri());
         var byObject = splits.stream().map(DataSplit::getDataObjectId).distinct().toList();
-        if (byObject.size() != splits.size() || byObject.isEmpty()) {
-            throw new IllegalStateException("Generated export requires one complete local source cohort");
+        if (byObject.size() != splits.size() || byObject.isEmpty() || splits.stream().anyMatch(split ->
+                !artifact.getSourceId().equals(split.getSourceId())
+                        || !artifact.getSourceSnapshot().equals(split.getSourceSnapshot()))) {
+            throw new IllegalStateException("Generated export requires one complete source cohort");
         }
-        for (int offset = 0; offset < byObject.size(); offset += LOCAL_OUTPUT_WINDOW) {
+        var remote = artifact.hasOriginalGeneratedValuesStorage()
+                ? Optional.of(durableReader.orElseThrow(() -> new IllegalStateException(
+                        "Durable generated input requires an independently enrolled remote reader")))
+                : Optional.<Enrollment>empty();
+        if (remote.isPresent()) {
+            requireVersionedDurableOutput(tenantId, read, splits, manifest, job, byObject, remote.orElseThrow());
+            return;
+        }
+        var root = exactLocalPath(job.stagingUri());
+        for (int offset = 0; offset < byObject.size(); offset += DURABLE_OUTPUT_WINDOW) {
             var requested = java.util.Set.copyOf(byObject.subList(offset,
-                    Math.min(offset + LOCAL_OUTPUT_WINDOW, byObject.size())));
+                    Math.min(offset + DURABLE_OUTPUT_WINDOW, byObject.size())));
             var outputs = buildStore.loadPublishedOutputs(tenantId, manifest.jobId(), requested);
             var roles = new java.util.HashMap<String, java.util.Set<String>>();
             for (var output : outputs) {
@@ -131,6 +160,66 @@ public final class GeneratedValueGenerationBindingResolver {
                 throw new IllegalStateException("Generated export lacks the exact local generated output roles");
             }
         }
+    }
+
+    private void requireVersionedDurableOutput(String tenantId, ResolvedRead read, List<DataSplit> splits,
+            GenerationManifest manifest,
+            GenerationJob job, List<String> byObject,
+            Enrollment reader) {
+        var artifact = read.artifact();
+        reader.requireDurableTemplate(tenantId, artifact);
+        var authority = artifact.getOriginalGeneratedValuesStorage();
+        if (!job.stagingUri().equals(authority.getRootUri()) || splits.stream().anyMatch(split ->
+                !split.hasCatalog()
+                        || split.getCatalog().getCatalogName().equals(authority.getCatalog().getCatalogName()))) {
+            throw new IllegalStateException("Durable generated input must keep its original separate remote owner");
+        }
+        long bytes = 0;
+        long rows = 0;
+        for (int offset = 0; offset < byObject.size(); offset += DURABLE_OUTPUT_WINDOW) {
+            var requested = java.util.Set.copyOf(byObject.subList(offset,
+                    Math.min(offset + DURABLE_OUTPUT_WINDOW, byObject.size())));
+            var outputs = buildStore.loadPublishedOutputs(tenantId, manifest.jobId(), requested);
+            var pairs = outputs.stream().collect(java.util.stream.Collectors.groupingBy(
+                    GenerationOutput::sourceObjectId));
+            if (!pairs.keySet().equals(requested)) {
+                throw new IllegalStateException("Durable generated remote input lacks a complete original cohort");
+            }
+            for (var pair : pairs.values()) {
+                var members = pair.stream().map(GenerationOutputWireCodec::encode)
+                        .toList();
+                GeneratedValueOutputStorageContract.requirePublishedPair(authority, members);
+                long pairBytes = 0;
+                for (var object : members) pairBytes = Math.addExact(pairBytes, object.getSizeBytes());
+                if (pairBytes > reader.maximumBytes()) {
+                    throw new IllegalStateException(
+                            "Durable generated remote source exceeds its qualified reader budget");
+                }
+                bytes = Math.addExact(bytes, pairBytes);
+                rows = Math.addExact(rows, members.get(0).getRowCount());
+            }
+        }
+        if (bytes != manifest.totalBytes() || rows != manifest.rowCount()
+                || bytes != read.resources().getObjectStoreReadBytes() || rows != read.resources().getFillKeys()) {
+            throw new IllegalStateException("Durable generated remote original resource coverage changed");
+        }
+    }
+
+    /** Preflight only; task claim still proves the original pin and exact materialized read receipt. */
+    public boolean supportsDurableWorker(String tenantId, List<OperatorBinding> bindings,
+            WorkerInfo worker) {
+        long bytes = 0;
+        for (var binding : bindings) {
+            for (var artifact : binding.getArtifactsList()) {
+                if (!artifact.hasOriginalGeneratedValuesStorage()) continue;
+                if (binding.getResources().getObjectStoreReadBytes() <= 0 || durableReader.isEmpty()
+                        || !durableReader.orElseThrow().supportsDurableTemplate(tenantId, artifact, worker)) {
+                    return false;
+                }
+                bytes = Math.addExact(bytes, binding.getResources().getObjectStoreReadBytes());
+            }
+        }
+        return bytes == 0 || bytes <= durableReader.orElseThrow().maximumBytes();
     }
 
     private static java.nio.file.Path exactLocalPath(String value) {

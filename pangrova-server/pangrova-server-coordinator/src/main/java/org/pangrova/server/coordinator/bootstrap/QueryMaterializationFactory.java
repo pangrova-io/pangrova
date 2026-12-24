@@ -81,6 +81,14 @@ final class QueryMaterializationFactory {
         generatedValuesOutput = java.util.Objects.requireNonNull(installed);
     }
 
+    private org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment generatedReader;
+
+    void configureGeneratedValuesRead(
+            org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment installed) {
+        if (generatedReader != null) throw new IllegalStateException("Generated reader already set");
+        generatedReader = java.util.Objects.requireNonNull(installed);
+    }
+
     GeneratedValueMaterializationCoordinator createGeneratedValue(CatalogRegistry catalog) {
         IndexingBootstrap indexing = dependencies.moduleBootstrap() == null
                 ? null : dependencies.moduleBootstrap().getIndexingBootstrap();
@@ -142,7 +150,8 @@ final class QueryMaterializationFactory {
                         dependencies.config().baseIndexPath(), catalog,
                         new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
                                 artifactStores.generatedPublications(dependencies.metadataDataSource()),
-                                dependencies.artifactBuildStore(), sourceValidator),
+                                dependencies.artifactBuildStore(), sourceValidator,
+                                java.util.Optional.ofNullable(generatedReader)),
                         workerSelector());
         return compiler -> new FeatureViewStatementService(
                 dependencies.dataCatalogStores().features(), exportService,
@@ -178,7 +187,7 @@ final class QueryMaterializationFactory {
                 dependencies.paimonSourceAuthority(),
                 new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
                         artifactStores.generatedPublications(database), dependencies.artifactBuildStore(),
-                        sourceValidator),
+                        sourceValidator, java.util.Optional.ofNullable(generatedReader)),
                 workerSelector());
     }
 

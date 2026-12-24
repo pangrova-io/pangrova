@@ -33,11 +33,41 @@ public final class GeneratedValuesReadWorkerPlacement {
             Sha256Digests.requireSha256(inventorySha256, "registered Native inventory");
         }
 
+        /** Unsigned planning pointer may only reference this independently enrolled original remote writer scope. */
+        public void requireDurableTemplate(String requestedTenant, ArtifactBinding artifact) {
+            if (!tenant.equals(requestedTenant) || !artifact.hasOriginalGeneratedValuesStorage()
+                    || artifact.hasOriginalIndexStorage() || artifact.getSplitObjectsCount() != 0
+                    || artifact.hasBindingChecksum() || !"GENERATED_COLUMN_VALUES".equals(artifact.getArtifactType())
+                    || !artifact.getFormat().equals(org.pangrova.protocol.capability.BuiltInCapabilityCatalog
+                            .generatedValuesArtifactFormat())
+                    || !artifact.getRowLocator().equals(org.pangrova.protocol.capability.BuiltInCapabilityCatalog
+                            .physicalRowLocatorContract())
+                    || !artifact.getOriginalGeneratedValuesStorage().equals(
+                            resolver.resolve(artifact.getArtifactId(), artifact.getGeneration()))) {
+                throw new IllegalArgumentException("Durable generated input differs from its independent reader scope");
+            }
+        }
+
+        /** Preflight only; actual partition extent, receipt and task role are revalidated by both dispatchers. */
+        public boolean supportsDurableTemplate(String requestedTenant, ArtifactBinding artifact, WorkerInfo worker) {
+            if (!matchesWorker(requestedTenant, worker)) return false;
+            try {
+                requireDurableTemplate(requestedTenant, artifact);
+                return true;
+            } catch (IllegalArgumentException rejected) {
+                return false;
+            }
+        }
+
+        private boolean matchesWorker(String requestedTenant, WorkerInfo worker) {
+            return worker != null && tenant.equals(requestedTenant) && workerId.equals(worker.workerId())
+                    && identity.equals(worker.workerExecutionIdentity()) && worker.copyTaskTlsPort() > 0
+                    && Sha256Digests.matchesSha256(worker.capabilityInventory().toByteArray(), inventorySha256);
+        }
+
         /** Every already-inflated original remote overlay must fit the separate role, no source provider borrowing. */
         public boolean supports(String requestedTenant, List<OperatorBinding> operators, WorkerInfo worker) {
-            if (worker == null || !tenant.equals(requestedTenant) || !workerId.equals(worker.workerId())
-                    || !identity.equals(worker.workerExecutionIdentity()) || worker.copyTaskTlsPort() <= 0
-                    || !Sha256Digests.matchesSha256(worker.capabilityInventory().toByteArray(), inventorySha256)) {
+            if (!matchesWorker(requestedTenant, worker)) {
                 return false;
             }
             try {

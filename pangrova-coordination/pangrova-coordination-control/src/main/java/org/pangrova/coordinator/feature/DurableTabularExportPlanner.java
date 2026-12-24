@@ -453,7 +453,8 @@ final class DurableTabularExportPlanner {
                         && worker.capabilityInventory().getImmutableArtifactCacheCapacityBytes() >= requiredBytes
                         && typedInventory.map(digest -> Sha256Digests.matchesSha256(
                                 worker.capabilityInventory().toByteArray(), digest)).orElse(true)
-                        && WorkerCapabilityMatcher.supports(worker.capabilityInventory(), bindings);
+                        && WorkerCapabilityMatcher.supports(worker.capabilityInventory(), bindings)
+                        && generatedExports.orElseThrow().resolver().supportsDurableWorker(tenant, bindings, worker);
         var selected = generatedExports.orElseThrow().workers().selectMatching(tenant, admissible);
         if (!admissible.test(selected)) {
             throw validation("Generated export requires a Worker with the exact Native v3 overlay "

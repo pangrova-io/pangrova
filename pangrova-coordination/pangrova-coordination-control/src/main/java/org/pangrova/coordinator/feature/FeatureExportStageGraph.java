@@ -354,7 +354,7 @@ final class FeatureExportStageGraph {
         var prepared = resolver.prepareDurableTemplate(tenant, key.source(), key.column(), snapshot, splits,
                 source.readBinding().orElseThrow()).orElseThrow(() ->
                         new IllegalStateException("Durable generated export has no retained publication"));
-        resolver.requireDurableLocalOutput(tenant, prepared, splits);
+        resolver.requireDurableOutput(tenant, prepared, splits);
         return prepared;
     }
 

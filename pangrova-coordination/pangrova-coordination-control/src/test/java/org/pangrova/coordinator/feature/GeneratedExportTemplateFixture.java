@@ -356,8 +356,26 @@ public final class GeneratedExportTemplateFixture {
         }
     }
 
+    /** Existing PG claim contract with the independent versioned reader, not actual Worker IO. */
+    public static void verifyVersionedClaim(DataSource db, QualifiedTableName table, String tenant, String column,
+            List<DataSplit> splits, GeneratedValueGenerationBindingResolver.ResolvedRead read,
+            org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment reader,
+            org.pangrova.coordinator.worker.WorkerInfo worker) throws Exception {
+        var binding = read.bind("remote-generated-export").toBuilder().setCapability(
+                BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef()).build();
+        var prepared = new BoundExecutionPlan(new byte[]{1}, List.of(binding));
+        verifyClaim(db, table, tenant, column, splits, prepared, Optional.of(reader), Optional.of(worker));
+    }
+
     private static void verifyClaim(DataSource db, QualifiedTableName table, String tenant, String column,
             List<DataSplit> splits, BoundExecutionPlan prepared) throws Exception {
+        verifyClaim(db, table, tenant, column, splits, prepared, Optional.empty(), Optional.empty());
+    }
+
+    private static void verifyClaim(DataSource db, QualifiedTableName table, String tenant, String column,
+            List<DataSplit> splits, BoundExecutionPlan prepared,
+            Optional<org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment> reader,
+            Optional<org.pangrova.coordinator.worker.WorkerInfo> worker) throws Exception {
         var jobs = ModelAuthorityFixtures.artifacts().builds(db);
         var stages = ModelAuthorityFixtures.artifacts().stages(db);
         var anchors = new JdbcExecutionAnchorStore(db);
@@ -375,6 +393,13 @@ public final class GeneratedExportTemplateFixture {
             assertThat(publication.sourceObjectIds()).containsExactlyInAnyOrderElementsOf(
                     splits.stream().map(DataSplit::getDataObjectId).toList());
             assertThat(publication.outputs()).hasSize(2 * splits.size());
+            if (reader.isPresent()) {
+                var materialized = org.pangrova.generation.publication.read.PublishedGenerationBindingResolver
+                        .materializePrepared(prepared.operatorBindings(), splits, issued.publications());
+                assertThat(reader.orElseThrow().supports(tenant, materialized, worker.orElseThrow())).isTrue();
+                assertThat(materialized.get(0).getArtifacts(0).getSplitObjectsList()).allSatisfy(object ->
+                        assertThat(object.hasExactRevision()).isTrue());
+            }
             assertThat(references(db, anchor.executionId())).isOne();
             assertThat(stages.prepareLeasedPartition(issued.lease(), Instant.now(), evidence -> evidence)
                     .publications()).isEqualTo(issued.publications());

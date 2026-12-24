@@ -709,6 +709,7 @@ final class QueryBootstrap {
         if (generatedValuesOutput != null) {
             materializationFactory.configureGeneratedValuesOutput(generatedValuesOutput.enrollment());
         }
+        if (generatedValuesRead != null) materializationFactory.configureGeneratedValuesRead(generatedValuesRead);
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog);
         var generatedValueReads = materializationFactory.createGeneratedValueReads(
                 this::validateArtifactSnapshot, catalog);

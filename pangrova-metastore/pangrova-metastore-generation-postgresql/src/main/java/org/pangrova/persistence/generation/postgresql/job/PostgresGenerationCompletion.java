@@ -130,7 +130,11 @@ final class PostgresGenerationCompletion {
         } else {
             PostgresGenerationJobStoreTransitions.validateOutputCoverage(
                     job, page, expectedSources, completion.outputs());
-            if (!GenerationArtifactReportEvidence.requiresVersionedIndexOutput(job.artifactType())
+            // Versioned generated pairs have their own original frozen writer verifier below.
+            // The verifier still rejects self-reported provider authority on a local/legacy generated job.
+            boolean generatedSource = page.kind() == GenerationPageKind.SOURCE_MAP
+                    && GenerationArtifactReportEvidence.requiresOriginalGeneratedOutput(job.artifactType());
+            if (!GenerationArtifactReportEvidence.requiresVersionedIndexOutput(job.artifactType()) && !generatedSource
                     && completion.outputs().stream().anyMatch(output -> output.exactRevision().isPresent())) {
                 throw new IllegalArgumentException("Artifact revision requires an authorized durable write cohort");
             }

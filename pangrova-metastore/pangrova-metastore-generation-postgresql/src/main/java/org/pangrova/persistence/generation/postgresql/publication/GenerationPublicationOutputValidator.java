@@ -185,9 +185,13 @@ final class GenerationPublicationOutputValidator {
             Map<Integer, TabularOutputCohortContract> ordered, GenerationStageGraph graph) throws SQLException {
         GenerationOutputFormat contract = BuiltInGenerationOutputFormats.require(
                 job.formatId(), job.artifactType());
+        // The original non-relational generated SOURCE_MAP report is reverified below before publication.
+        boolean generated = !relational
+                && GenerationArtifactReportEvidence.requiresOriginalGeneratedOutput(job.artifactType());
         if (!GenerationArtifactReportEvidence.requiresVersionedIndexOutput(job.artifactType())
-                && outputs.stream().anyMatch(page ->
-                        !ordered.containsKey(page.stageId()) && page.output().exactRevision().isPresent())) {
+                && outputs.stream().anyMatch(page -> !ordered.containsKey(page.stageId())
+                        && !(generated && page.kind() == GenerationPageKind.SOURCE_MAP)
+                        && page.output().exactRevision().isPresent())) {
             throw new IllegalStateException("Artifact revision lacks its authorized durable write cohort");
         }
         Map<String, List<PageOutput>> pages = outputs.stream().collect(
