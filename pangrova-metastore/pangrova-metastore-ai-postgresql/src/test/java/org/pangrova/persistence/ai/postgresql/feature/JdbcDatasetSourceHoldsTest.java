@@ -290,6 +290,15 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         verifyRecursiveThreeSourceDerivedWitness(MigratedPostgres.create());
     }
 
+    @Test
+    void ordinaryPagedSupersedesHasSeparateCurrentAuditPredecessor() throws SQLException {
+        verifySupersedesThreeSourceDerivedWitness(MigratedPostgres.create());
+    }
+
+    static void verifySupersedesThreeSourceDerivedWitness(DataSource db) throws SQLException {
+        verifyMultiSourceDerivedWitness(db, true, false, true);
+    }
+
     static void verifyRecursiveThreeSourceDerivedWitness(DataSource db) throws SQLException {
         verifyMultiSourceDerivedWitness(db, true, true);
     }
@@ -308,6 +317,11 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
 
     private static void verifyMultiSourceDerivedWitness(DataSource db, boolean threeSources, boolean recursive)
             throws SQLException {
+        verifyMultiSourceDerivedWitness(db, threeSources, recursive, false);
+    }
+
+    private static void verifyMultiSourceDerivedWitness(DataSource db, boolean threeSources, boolean recursive,
+            boolean supersedes) throws SQLException {
         var first = new Source("cat.raw.a", "4", "ICEBERG", "uuid-a", "s3://bucket/a", "schema-a");
         var second = new Source("cat.raw.b", "7", "LANCE", "uuid-b", "s3://bucket/b", "schema-b");
         var members = java.util.stream.IntStream.range(0, 9).mapToObj(i -> {
@@ -355,7 +369,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         assertThat(store.sourceHolds(key)).extracting(status -> status.hold().source().id())
                 .containsExactlyElementsOf(sources.stream().map(Source::id).toList());
         JdbcDatasetPagedMediaDeclarationTest.verifyOriginalMultiSourceWitness(
-                db, key, enrolled.logical(), publication, NOW, recursive);
+                db, key, enrolled.logical(), publication, NOW, recursive, supersedes);
     }
 
     private record PagedMedia(DatasetMediaPageDeclaration.Header header,

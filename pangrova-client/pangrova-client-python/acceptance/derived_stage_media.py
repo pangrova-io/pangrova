@@ -20,29 +20,34 @@ with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
             flight_ca_file=os.environ["PANGROVA_FLIGHT_CA"],
             flight_certificate_file=os.environ["PANGROVA_FLIGHT_CERT"],
             flight_key_file=os.environ["PANGROVA_FLIGHT_KEY"]) as client:
-    if mode in ("paged_publish", "multi_paged_publish", "recursive_paged_publish"):
+    if mode in ("paged_publish", "multi_paged_publish", "recursive_paged_publish", "supersedes_paged_publish"):
         published_name = {"paged_publish": "raw_media", "multi_paged_publish": "paged_derived_multi_media",
-                          "recursive_paged_publish": "paged_recursive_media"}[mode]
+                          "recursive_paged_publish": "paged_recursive_media",
+                          "supersedes_paged_publish": "paged_derived_multi_media"}[mode]
+        version = 2 if mode.startswith("supersedes_") else 1
         header = json.loads(raw_digest)
         declarations = json.loads(raw_root)
         with build_media_declaration(declarations) as original:
             assert original.header == header
             for ordinal, declaration, siblings in original.pages():
-                assert append_media_declaration(client, "spec_catalog", "default", published_name, 1,
+                assert append_media_declaration(client, "spec_catalog", "default", published_name, version,
                                                 header, ordinal, declaration, siblings) == header
-        progress = publish_paged_media(client, "spec_catalog", "default", published_name, 1, header)
+        progress = publish_paged_media(client, "spec_catalog", "default", published_name, version, header)
         assert progress["state"] == "PUBLISHED"
         assert progress["verifiedPages"] == 2 and progress["authorityCheckedPages"] == 2
         print("Stage derived SQL/Flight and media mode=" + mode)
         sys.exit(0)
 
-    if mode in ("multi_paged_read", "multi_paged_deny", "recursive_paged_read", "recursive_paged_deny"):
+    if mode in ("multi_paged_read", "multi_paged_deny", "recursive_paged_read", "recursive_paged_deny",
+                "supersedes_paged_read", "supersedes_paged_deny"):
         from pangrova.dataset import DatasetSourceVersion
         recursive = mode.startswith("recursive_")
+        supersedes = mode.startswith("supersedes_")
         name = "paged_recursive_media" if recursive else "paged_derived_multi_media"
-        table = "recursive_labels" if recursive else "derived_labels"
-        member_prefix = "recursive" if recursive else "derived"
-        dataset = get_snapshot_dataset_manifest(client, "spec_catalog", "default", name, 1)
+        member_prefix = "recursive" if recursive else ("supersedes" if supersedes else "derived")
+        table = member_prefix + "_labels"
+        version = 2 if supersedes else 1
+        dataset = get_snapshot_dataset_manifest(client, "spec_catalog", "default", name, version)
         assert dataset.manifest_sha256 == derived_digest
         assert dataset.source_versions == (DatasetSourceVersion(
             "spec_catalog.default." + table, "ICEBERG", raw_digest),)
@@ -78,7 +83,7 @@ with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
             with open_snapshot_dataset(client, dataset) as stream:
                 for batch in stream:
                     rows.extend(batch.column(0).to_pylist())
-            assert rows == ([43] if recursive else [42]), rows
+            assert rows == ([43] if recursive else ([44] if supersedes else [42])), rows
         print("Stage derived SQL/Flight and media mode=" + mode)
         sys.exit(0)
 

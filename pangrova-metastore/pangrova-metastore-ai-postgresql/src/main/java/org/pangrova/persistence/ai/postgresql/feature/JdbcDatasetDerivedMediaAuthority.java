@@ -174,7 +174,8 @@ final class JdbcDatasetDerivedMediaAuthority {
         if (ordinaryRecursiveRecipe(connection, target, roster)) {
             requireOrdinaryPagedDelivery(connection, target, version, roster, current, true, false);
             requireCurrentPublishedAncestor(connection, roster.input(), current, now);
-        } else if (ordinaryManagedRecipe(connection, target, roster, version)) {
+        } else if (ordinaryManagedRecipe(connection, target, roster, version)
+                || ordinarySupersedesRecipe(connection, target, roster, version)) {
             requireOrdinaryPagedDelivery(connection, target, version, roster, current, false, true);
         }
         mark(connection, "pangrova.derived_media_authority_seal", marker(current));
@@ -319,6 +320,31 @@ final class JdbcDatasetDerivedMediaAuthority {
                 DatasetDerivedMediaAuthority.DerivedMediaReadIdentity.of(proof), now, true);
     }
 
+    private static boolean ordinarySupersedesRecipe(Connection connection, Key target, Roster roster,
+            Version version) throws SQLException {
+        var recipe = recipe(connection, target);
+        return recipe.has("outputDeclaration") && roster.predecessor() != null && !recipe.has("nativeGeneratedValue")
+                && "ICEBERG".equals(version.definition().source().format())
+                && !roster.input().originalSourceOwners().isEmpty()
+                && !JdbcDatasetMediaApprovalChain.hasDerivation(connection, roster.input().key());
+    }
+
+    /** Audit predecessor is an independently retained prior output, never a substitute for data ancestry. */
+    private static void requireOrdinaryAuditPredecessor(Connection connection, Roster roster) throws SQLException {
+        var predecessor = roster.predecessor();
+        if (predecessor == null) return;
+        var priorRecipe = recipe(connection, predecessor.key());
+        if (predecessor.header() == null || !predecessor.originalSourceOwners().isEmpty()
+                || predecessor.version().definition().publicSnapshotVector()
+                || !"ICEBERG".equals(predecessor.version().definition().source().format())
+                || !priorRecipe.has("outputDeclaration") || priorRecipe.has("nativeGeneratedValue")
+                || !priorRecipe.path("supersedes").isNull()
+                || JdbcDatasetSourceHolds.requireSingle(connection, predecessor.version()).state()
+                        != TrainingDatasetPinState.PINNED) {
+            throw unavailable();
+        }
+    }
+
     private static boolean ordinaryManagedRecipe(Connection connection, Key target, Roster roster, Version version)
             throws SQLException {
         var recipe = recipe(connection, target);
@@ -335,7 +361,7 @@ final class JdbcDatasetDerivedMediaAuthority {
     }
 
     private static void requireOrdinaryPagedDelivery(Connection connection, Key target, Version version,
-            Roster roster, DatasetDerivedMediaAuthority current, boolean nested, boolean allowManaged)
+            Roster roster, DatasetDerivedMediaAuthority current, boolean nested, boolean allowStandaloneExtension)
             throws SQLException {
         var definition = CanonicalJsonMapper.readValueUnchecked(
                 JdbcDatasetDefinitions.requireLogical(connection, target).definitionJson(), JsonNode.class);
@@ -344,8 +370,7 @@ final class JdbcDatasetDerivedMediaAuthority {
             if (nested) throw unavailable();
             return;
         }
-        if (roster.predecessor() != null || recipe.has("nativeGeneratedValue")
-                || !DatasetMediaPageDeclaration.isPaged(definition.get("external_media"))
+        if (recipe.has("nativeGeneratedValue") || !DatasetMediaPageDeclaration.isPaged(definition.get("external_media"))
                 || !"ICEBERG".equals(version.definition().source().format())
                 || version.definition().publicSnapshotVector()) {
             throw unavailable();
@@ -353,6 +378,12 @@ final class JdbcDatasetDerivedMediaAuthority {
         // Every ordinary derived output, including an intermediate recursive input, has its own exact pin.
         if (JdbcDatasetSourceHolds.requireSingle(connection, version).state() != TrainingDatasetPinState.PINNED) {
             throw unavailable();
+        }
+        if (roster.predecessor() != null) {
+            // Only a direct ordinary multi-source input may separately carry an earlier audit output.
+            if (!allowStandaloneExtension || nested || current.managedInputPage() >= 0
+                    || roster.input().originalSourceOwners().isEmpty()) throw unavailable();
+            requireOrdinaryAuditPredecessor(connection, roster);
         }
         if (nested) {
             if (current.managedInputPage() >= 0) throw unavailable();
@@ -368,7 +399,8 @@ final class JdbcDatasetDerivedMediaAuthority {
         } else if (roster.input().originalSourceOwners().isEmpty()) {
             // An actual acknowledged managed page is mandatory: no singleton, unqualified FILE
             // or ordinary Stage source can obtain this route merely by declaring LANCE.
-            if (!allowManaged || current.managedInputPage() < 0 || !managedOriginalShape(connection, roster.input())
+            if (!allowStandaloneExtension || current.managedInputPage() < 0
+                    || !managedOriginalShape(connection, roster.input())
                     || JdbcDatasetSourceHolds.requireSingle(connection, roster.input().version()).state()
                             != TrainingDatasetPinState.PINNED) {
                 throw unavailable();

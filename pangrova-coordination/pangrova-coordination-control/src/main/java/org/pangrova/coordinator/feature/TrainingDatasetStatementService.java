@@ -1300,6 +1300,12 @@ public final class TrainingDatasetStatementService {
             boolean derived = original.has("external_media_derivation");
             boolean multi = org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.multi(original);
             boolean managed = !nested && !derived && !multi;
+            if (recipe.supersedes() != null && (nested || derived || !multi)) {
+                throw invalid("Paged audit predecessor requires the direct ordinary multi-source original");
+            }
+            if (recipe.supersedes() != null) {
+                requireOrdinaryAuditPredecessor(current, session, recipe);
+            }
             if (nested || derived || managed) {
                 var version = requireVersion(input);
                 if (version.state() != TrainingDatasetState.PUBLISHED
@@ -1332,6 +1338,21 @@ public final class TrainingDatasetStatementService {
         throw invalid("Ordinary paged Dataset ancestry exceeds its original bounded depth");
     }
 
+    private void requireOrdinaryAuditPredecessor(Key target, QuerySession session,
+            DatasetExternalMediaDerivation recipe) {
+        var prior = recipe.requirePredecessor(target).orElseThrow();
+        var logical = requireOwner(prior, session);
+        var version = requireVersion(prior);
+        var previous = ordinaryPagedOutput(validator.validatePublic(logical.definitionJson(), false));
+        if (previous.supersedes() != null || version.state() != TrainingDatasetState.PUBLISHED
+                || !version.definition().retentionUntil().isAfter(clock.instant())
+                || version.readManifestSha256().filter(recipe.supersedes().manifestSha256()::equals).isEmpty()
+                || version.definition().publicSnapshotVector()
+                || !ConnectorFormat.ICEBERG.formatName().equals(version.definition().source().format())) {
+            throw invalid("Audit predecessor requires the exact independently retained earlier paged output");
+        }
+    }
+
     private static void requireManagedPagedSource(Version source) {
         if (source.definition().publicSnapshotVector()
                 || !ConnectorFormat.LANCE.formatName().equals(source.definition().source().format())) {
@@ -1342,7 +1363,7 @@ public final class TrainingDatasetStatementService {
     private static DatasetExternalMediaDerivation ordinaryPagedOutput(
             TrainingDatasetDefinitionValidator.Definition definition) {
         var recipe = TrainingDatasetDefinitionValidator.externalMediaDerivation(definition).orElseThrow();
-        if (!recipe.pagedOutput() || recipe.supersedes() != null || recipe.nativeGeneratedValue() != null
+        if (!recipe.pagedOutput() || recipe.nativeGeneratedValue() != null
                 || definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT || definition.sources().size() != 1
                 || tensorDefinition(definition.canonicalJson())) {
             throw invalid("Paged derived Dataset requires its ordinary independent singleton output");
@@ -1387,7 +1408,9 @@ public final class TrainingDatasetStatementService {
         var original = externalMediaAuthority(inputKey, session, input.manifestSha256());
         if (!recipe.pagedOutput()) {
             original.requireSingletonDerivation();
-        } else if (original.paged() == null || recipe.supersedes() != null || recipe.nativeGeneratedValue() != null) {
+        } else if (original.paged() == null || recipe.nativeGeneratedValue() != null
+                || (recipe.supersedes() != null
+                        && (original.sourceOwners().isEmpty() || original.derivedAuthority().isPresent()))) {
             throw invalid("Paged derived Dataset requires its qualified original paged input");
         } else if (original.sourceOwners().isEmpty() && original.derivedAuthority().isEmpty()) {
             requireManagedPagedSource(requireVersion(inputKey));
@@ -1407,6 +1430,7 @@ public final class TrainingDatasetStatementService {
         }
         var previous = recipe.requirePredecessor(target).map(prior -> {
             var witness = recipe.supersedes();
+            if (recipe.pagedOutput()) requireOrdinaryAuditPredecessor(target, session, recipe);
             // Audit ancestry, not an input whose bytes will be delivered.
             var authority = retainedExternalMediaAuthority(prior, session, witness.manifestSha256(), false);
             authority.requireSingletonDerivation();
