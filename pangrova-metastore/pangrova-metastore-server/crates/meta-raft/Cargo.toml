@@ -14,3 +14,4 @@ tokio.workspace = true
 meta-protocol = { path = "../meta-protocol" }
 meta-storage = { path = "../meta-storage" }
 meta-state-machine = { path = "../meta-state-machine" }
+sha2.workspace = true
