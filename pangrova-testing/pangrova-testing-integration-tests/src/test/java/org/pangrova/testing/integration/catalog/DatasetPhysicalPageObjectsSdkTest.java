@@ -4,9 +4,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
+import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetExternalMediaPageCodec;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.coordinator.feature.DatasetPhysicalPageObjects;
+import org.pangrova.coordinator.feature.DatasetExternalMediaPageObjects;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
@@ -17,6 +21,8 @@ import org.pangrova.protocol.v2.DataSplit;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Instant;
+import java.util.UUID;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +66,162 @@ class DatasetPhysicalPageObjectsSdkTest {
                                 ref.revision().versionId()));
             }
         });
+    }
+
+    @Test
+    void s3ExternalMediaDirectoryUsesSingleOriginalTransferAndExactSemanticProof() throws Exception {
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", wire -> {
+            try (var provider = wire.provider()) {
+                var location = location(StorageType.S3, wire.wire().endpoint(), SCOPE);
+                exerciseMedia(provider, location, wire.wire()::omitPutVersion,
+                        () -> wire.wire().requests().stream().map(r -> new Request(r.method(), r.path(), r.query())).toList(),
+                        revision -> wire.wire().withdraw(revision.objectKey(), revision.versionId()));
+            }
+        });
+    }
+
+    @Test
+    void ossExternalMediaDirectoryUsesSingleOriginalTransferAndExactSemanticProof() throws Exception {
+        OssSdkWireFixture.exercise(directory, "immutable-media-page-oss", wire -> {
+            try (var provider = wire.provider()) {
+                var location = location(StorageType.OSS, wire.wire().endpoint(), SCOPE);
+                exerciseMedia(provider, location, wire.wire()::omitPutVersion,
+                        () -> wire.wire().requests().stream().map(r -> new Request(r.method(), r.path(), r.query())).toList(),
+                        revision -> wire.wire().withdraw("/fixture-bucket/" + revision.objectKey(), revision.versionId()));
+            }
+        });
+    }
+
+    @FunctionalInterface
+    private interface MediaWithdrawal {
+        AutoCloseable withdraw(ExactObjectRevision revision) throws Exception;
+    }
+
+    private static void exerciseMedia(ObjectStoreAccessorProvider provider, ObjectLocation location,
+            Consumer<Boolean> omitPutVersion, Supplier<List<Request>> requests, MediaWithdrawal withdrawal) throws Exception {
+        var accessor = provider.accessor(location.profile());
+        var header = new DatasetExternalMediaPageCodec.Header(new TrainingDatasetId("tenant", "lake", "ml", "media"),
+                1, "a".repeat(64), Instant.ofEpochSecond(2_000_000_000), 17);
+        var pages = new ArrayList<DatasetExternalMediaPageCodec.Page>();
+        var refs = new ArrayList<DatasetExternalMediaPageObjects.PageReference>();
+        var owners = new ArrayList<FixtureReservation>();
+        var budget = new AtomicLong();
+        long total = 0;
+        for (int ordinal = 0; ordinal < header.pageCount(); ordinal++) {
+            var members = new ArrayList<DatasetExternalMediaManifest.Member>();
+            for (int i = ordinal * 8; i < Math.min(ordinal * 8 + 8, header.memberCount()); i++) {
+                String id = "sample-%03d".formatted(i);
+                String path = "source/" + id;
+                members.add(new DatasetExternalMediaManifest.Member(id, new UUID(0, 11),
+                        Instant.ofEpochSecond(1_800_000_000), new UUID(0, 12), 3, path,
+                        new ExactObjectRevision(StorageType.S3, "b".repeat(64), path, "source-version", 1024),
+                        "c".repeat(64), 64, 128, header.retainThrough()));
+            }
+            var page = new DatasetExternalMediaPageCodec.Page(header, ordinal, members);
+            String path = "dataset/media/page-" + ordinal;
+            var prepared = DatasetExternalMediaPageObjects.prepare(page);
+            var owner = new FixtureReservation(prepared.preflight(accessor, location, path));
+            var ref = prepared.submit(accessor, location, path, owner, budget::addAndGet);
+            assertThat(owner.phase).isEqualTo(Phase.VERIFIED);
+            assertThat(ref.revision()).isEqualTo(owner.original);
+            assertThat(ref.contentSha256()).isEqualTo(prepared.contentSha256());
+            assertThat(ref.identity()).isEqualTo(prepared.identity());
+            assertThat(puts(requests, path)).isOne();
+            pages.add(page);
+            refs.add(ref);
+            owners.add(owner);
+            total += prepared.sizeBytes();
+        }
+        assertThat(pages).hasSize(3);
+        assertThat(budget.get()).isEqualTo(total);
+        String selectedPath = "dataset/media/page-2";
+        var page = pages.get(2);
+        var ref = refs.get(2);
+        var owner = owners.get(2);
+        var prepared = DatasetExternalMediaPageObjects.prepare(page);
+        var replacement = accessor.put(location, selectedPath,
+                new ByteArrayInputStream(new byte[Math.toIntExact(prepared.sizeBytes())]), prepared.sizeBytes(), null);
+        assertThat(replacement.immutableVersionId()).isNotEqualTo(ref.revision().versionId());
+        int before = requests.get().size();
+        budget.set(0);
+        var verified = DatasetExternalMediaPageObjects.read(accessor, location, ref, budget::addAndGet, owner::requireCurrent);
+        assertThat(verified.page()).isEqualTo(page);
+        assertThat(budget.get()).isEqualTo(ref.revision().sizeBytes());
+        var observed = requests.get();
+        var selected = observed.subList(before, observed.size()).stream()
+                .filter(r -> r.path().contains("dataset/media/")).toList();
+        assertThat(selected).isNotEmpty().allSatisfy(r -> {
+            assertThat(r.path()).endsWith(selectedPath);
+            assertThat(r.query()).isEqualTo("versionId=" + ref.revision().versionId());
+        });
+        assertThat(selected.stream().filter(r -> r.method().equals("GET"))).hasSize(1);
+        String left = DatasetExternalMediaPageCodec.combine(refs.get(0).identity().semanticLeaf(),
+                refs.get(1).identity().semanticLeaf());
+        String empty = DatasetExternalMediaPageCodec.empty(0);
+        String right = DatasetExternalMediaPageCodec.combine(ref.identity().semanticLeaf(), empty);
+        String root = DatasetExternalMediaPageCodec.root(header, DatasetExternalMediaPageCodec.combine(left, right));
+        verified.requireSemanticRoot(List.of(empty, left), root);
+        assertThatThrownBy(() -> verified.requireSemanticRoot(List.of(empty, left), "f".repeat(64)))
+                .isInstanceOf(IllegalArgumentException.class);
+        long beforeRecovery = puts(requests, selectedPath);
+        budget.set(0);
+        assertThat(prepared.recoverAcknowledged(accessor, location, selectedPath, owner, budget::addAndGet)).isEqualTo(ref);
+        assertThat(budget.get()).isEqualTo(prepared.sizeBytes());
+        assertThat(puts(requests, selectedPath)).isEqualTo(beforeRecovery);
+
+        var wrongScope = location(location.profile().type(), location.profile().endpoint(), "other-page-scope");
+        int beforeDenied = requests.get().size();
+        budget.set(0);
+        assertThatThrownBy(() -> DatasetExternalMediaPageObjects.read(accessor, wrongScope, ref,
+                budget::addAndGet, owner::requireCurrent)).isInstanceOf(RuntimeException.class);
+        assertThat(budget.get()).isZero();
+        assertThat(requests.get()).hasSize(beforeDenied);
+        var wrongDirectory = new DatasetExternalMediaPageObjects.PageReference(
+                new DatasetExternalMediaPageObjects.PageIdentity(header, page.ordinal(), "changed", "changed", 1,
+                        ref.identity().semanticLeaf()), ref.revision(), ref.contentSha256());
+        assertThatThrownBy(() -> DatasetExternalMediaPageObjects.read(accessor, location, wrongDirectory,
+                budget::addAndGet, owner::requireCurrent)).isInstanceOf(IOException.class);
+        var wrongDigest = new DatasetExternalMediaPageObjects.PageReference(ref.identity(), ref.revision(), "f".repeat(64));
+        assertThatThrownBy(() -> DatasetExternalMediaPageObjects.read(accessor, location, wrongDigest,
+                budget::addAndGet, owner::requireCurrent)).isInstanceOf(IOException.class);
+        beforeDenied = requests.get().size();
+        budget.set(0);
+        owner.current = false;
+        assertThatThrownBy(() -> DatasetExternalMediaPageObjects.read(accessor, location, ref,
+                budget::addAndGet, owner::requireCurrent)).isInstanceOf(IllegalStateException.class);
+        assertThat(budget.get()).isZero();
+        assertThat(requests.get()).hasSize(beforeDenied);
+        owner.current = true;
+        try (var ignored = withdrawal.withdraw(ref.revision())) {
+            assertThatThrownBy(() -> DatasetExternalMediaPageObjects.read(accessor, location, ref,
+                    budget::addAndGet, owner::requireCurrent)).isInstanceOf(Exception.class);
+        }
+        var changed = new FixtureReservation(prepared.preflight(accessor, location, "dataset/media/changed-intent"));
+        int beforeChanged = requests.get().size();
+        assertThatThrownBy(() -> prepared.submit(accessor, location, "dataset/media/changed-intent", changed,
+                ignored -> changed.intent = new ReservedObjectTransfer.Intent(changed.intent.target(), "f".repeat(64))))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(changed.phase).isEqualTo(Phase.RESERVED);
+        assertThat(requests.get()).hasSize(beforeChanged);
+        String unknownPath = "dataset/media/unknown";
+        var unknown = new FixtureReservation(prepared.preflight(accessor, location, unknownPath));
+        omitPutVersion.accept(true);
+        try {
+            assertThatThrownBy(() -> prepared.submit(accessor, location, unknownPath, unknown, budget::addAndGet))
+                    .isInstanceOf(Exception.class);
+        } finally {
+            omitPutVersion.accept(false);
+        }
+        assertThat(unknown.phase).isEqualTo(Phase.STARTED);
+        assertThat(unknown.original).isNull();
+        assertThat(puts(requests, unknownPath)).isOne();
+        int beforeUnknown = requests.get().size();
+        assertThatThrownBy(() -> prepared.recoverAcknowledged(accessor, location, unknownPath, unknown, budget::addAndGet))
+                .isInstanceOf(IOException.class);
+        assertThat(requests.get()).hasSize(beforeUnknown);
+        assertThatThrownBy(() -> prepared.submit(accessor, location, unknownPath, unknown, budget::addAndGet))
+                .isInstanceOf(IOException.class);
+        assertThat(puts(requests, unknownPath)).isOne();
     }
 
     @FunctionalInterface
