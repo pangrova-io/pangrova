@@ -1797,17 +1797,20 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
 
         private LanceBlobExtentPackReference resolveAncestor(LanceBlobExtentPriorNeed need) {
+            var request = SourceExactClosureAuthority.ExtentAncestorRequest.fromWire(catalogBinding(), need);
+            SourceExactClosureAuthority.ExtentAncestor ancestor;
             if (appendOwner.isPresent()) {
                 var write = appendOwner.orElseThrow();
-                return write.authority().resolveOriginalExtentAppendAncestor(write.reservation(), write.grant(),
-                        catalogBinding(), need);
+                ancestor = write.authority().resolveOriginalExtentAppendAncestor(write.reservation(), write.grant(),
+                        request);
+            } else if (originalMedia) {
+                ancestor = extentAuthority().resolveOriginalExtentMediaAncestor(scope,
+                        SourceRetentionIdentity.from(snapshot), request);
+            } else {
+                ancestor = extentAuthority().resolveOriginalExtentAncestor(scope,
+                        SourceRetentionIdentity.from(snapshot), request);
             }
-            if (originalMedia) {
-                return extentAuthority().resolveOriginalExtentMediaAncestor(scope,
-                        SourceRetentionIdentity.from(snapshot), catalogBinding(), need);
-            }
-            return extentAuthority().resolveOriginalExtentAncestor(scope, SourceRetentionIdentity.from(snapshot),
-                    catalogBinding(), need);
+            return NativeLanceBlobCodec.extentAncestorReference(ancestor, request);
         }
 
         private List<LanceBlobExtentPackReference> successorDependencies() {
@@ -1838,17 +1841,19 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
 
         private SourceExactClosureAuthority.ExtentSelectedMembers members(List<LanceBlobMemberProof> proofs) {
+            var selectedProofs = org.pangrova.protocol.catalog.LanceBlobMemberProofVerifier.MemberProof
+                    .fromWireList(proofs);
             final SourceExactClosureAuthority.ExtentSelectedMembers selectedMembers;
             if (appendOwner.isPresent()) {
                 var write = appendOwner.orElseThrow();
                 selectedMembers = write.authority().selectOriginalExtentAppendMembers(
-                        write.reservation(), write.grant(), proofs);
+                        write.reservation(), write.grant(), selectedProofs);
             } else if (originalMedia) {
                 selectedMembers = extentAuthority().selectOriginalExtentMedia(
-                        scope, SourceRetentionIdentity.from(snapshot), proofs);
+                        scope, SourceRetentionIdentity.from(snapshot), selectedProofs);
             } else {
                 selectedMembers = extentAuthority().selectOriginalExtent(
-                        scope, SourceRetentionIdentity.from(snapshot), proofs);
+                        scope, SourceRetentionIdentity.from(snapshot), selectedProofs);
             }
             requireSameExtentSnapshot(snapshot, selectedMembers.held());
             if (!selectedMembers.held().closure().equals(held.closure())

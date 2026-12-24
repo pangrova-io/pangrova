@@ -40,6 +40,7 @@ final class TaskAdmissionRegistry {
     // Advanced under entries before forgetting a drained admission or proving expired absence.
     private volatile long closedThroughDeadline;
     private boolean closed;
+    private boolean membershipSuspended;
 
     TaskAdmissionRegistry(int capacity, Clock clock) {
         this(capacity, clock, System::nanoTime);
@@ -477,7 +478,22 @@ final class TaskAdmissionRegistry {
     /** Read-only observation; actual admission still owns the checked reservation. */
     boolean acceptingAdmissions() {
         synchronized (entries) {
-            return !closed;
+            return !closed && !membershipSuspended;
+        }
+    }
+
+    /** Suspend new reservations/publication under the existing admission lock, not physical retirement. */
+    void suspendMembership() {
+        synchronized (entries) {
+            membershipSuspended = true;
+        }
+    }
+
+    /** Only the membership callback can reopen temporary admission; permanent shutdown cannot be undone. */
+    void resumeMembership() {
+        synchronized (entries) {
+            if (closed) throw new IllegalStateException("Permanently closed task admission cannot resume");
+            membershipSuspended = false;
         }
     }
 
@@ -510,9 +526,9 @@ final class TaskAdmissionRegistry {
     }
 
     private void requireOpen() {
-        if (closed) {
-            throw new TaskAdmissionException(
-                    TaskAdmissionReason.CLOSED, "Task admission is closed");
+        if (closed || membershipSuspended) {
+            throw new TaskAdmissionException(TaskAdmissionReason.CLOSED,
+                    closed ? "Task admission is closed" : "Worker membership is not confirmed");
         }
     }
 

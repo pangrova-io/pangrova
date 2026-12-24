@@ -58,20 +58,19 @@ final class JdbcLanceBlobPublication {
             org.pangrova.protocol.catalog.LanceBlobStageAuthority.ExtentInput input) throws SQLException {
         var observed = JdbcLanceBlobStages.extentPublication(connection, reservation, input);
         var inventory = observed.inventory();
-        var manifest = java.util.stream.IntStream.range(0, inventory.getMembersCount())
-                .filter(i -> inventory.getMembers(i).getRole()
-                        == org.pangrova.protocol.v2.LanceBlobStageInventory.Member.Role.MANIFEST)
+        var manifest = java.util.stream.IntStream.range(0, inventory.memberCount())
+                .filter(i -> "MANIFEST".equals(inventory.member(i).role()))
                 .mapToObj(observed.receipts()::get).findFirst().orElseThrow();
         var base = reservation.base();
         var reference = new AcceptedSourceSnapshot(deployment, base.key().tenant(), base.tableId(),
-                base.generation(), base.datasetUri(), inventory.getVersion(), reservation.manifestRelativePath(),
+                base.generation(), base.datasetUri(), inventory.version(), reservation.manifestRelativePath(),
                 HexFormat.of().parseHex(manifest.sha256()), base.schemaSha256(), manifest.revision().sizeBytes(),
                 "V2", reservation.fingerprint(), deployment.revision(), reservation.exactRevisionScopeSha256());
-        var objects = inventory.getMembersList().stream().map(member -> new SourceObjectPage.ObjectReference(
-                member.getRelativePath(), member.getSizeBytes(), SourceObjectPurpose.SOURCE))
+        var objects = inventory.members().stream().map(member -> new SourceObjectPage.ObjectReference(
+                member.relativePath(), member.sizeBytes(), SourceObjectPurpose.SOURCE))
                 .sorted(java.util.Comparator.comparing(SourceObjectPage.ObjectReference::relativePath)).toList();
         byte[] digest = SourceObjectPage.digest(objects);
-        var prepared = new PreparedSourcePublication(reference, observed.observation().getRows(), objects.size(),
+        var prepared = new PreparedSourcePublication(reference, observed.observation().rows(), objects.size(),
                 digest,
                 reservation.baseSnapshot().map(AcceptedSourceSnapshot::membershipId).orElse(""));
         JdbcSourceObjectRegistrar.register(connection, deployment, reservation, prepared,

@@ -142,7 +142,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                        org.pangrova.common.lifecycle.ProcessIncarnationStore admissionIncarnation,
                        TaskLifecycleMetrics lifecycleMetrics) {
         this.admissionIncarnation = checkNotNull(admissionIncarnation, "admissionIncarnation");
-        admissionFences = new WorkerAdmissionFences(admissionIncarnation);
+        admissionFences = new WorkerAdmissionFences(admissionIncarnation, taskAdmissions::acceptingAdmissions);
         checkNotNull(deps, "deps must not be null");
         checkNotNull(workerId, "workerId must not be null");
         this.lifecycleMetrics = checkNotNull(lifecycleMetrics, "lifecycleMetrics");
@@ -215,7 +215,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
     TaskManager(org.pangrova.common.lifecycle.ProcessIncarnationStore admissionIncarnation,
                 TaskLifecycleMetrics lifecycleMetrics) {
         this.admissionIncarnation = checkNotNull(admissionIncarnation, "admissionIncarnation");
-        admissionFences = new WorkerAdmissionFences(admissionIncarnation);
+        admissionFences = new WorkerAdmissionFences(admissionIncarnation, taskAdmissions::acceptingAdmissions);
         this.lifecycleMetrics = checkNotNull(lifecycleMetrics, "lifecycleMetrics");
         this.tasks = new WorkerTaskRegistry(MAX_TRACKED_TASKS, lifecycleMetrics);
         this.deps = null;
@@ -379,7 +379,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
 
     /** Deployment readiness check only; every task still requires its exact issued epoch and owner. */
     public void requireControlPlaneRegistration() {
-        if (!admissionFences.hasObservedControlEpoch()) {
+        if (!taskAdmissions.acceptingAdmissions() || !admissionFences.hasObservedControlEpoch()) {
             throw new IllegalStateException("Worker has not completed its Coordinator registration handshake");
         }
     }
@@ -391,6 +391,10 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
 
     void verifyExistingCleanupControlEpoch(long epoch) {
         admissionFences.verifyExistingCleanup(epoch);
+    }
+
+    void verifyCurrentSealControlEpoch(long epoch) {
+        admissionFences.verifyCurrentCleanupEpoch(epoch);
     }
 
     /** Reports whether this process can execute bounded CDC ingestion in its JVM. */
@@ -569,6 +573,12 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
     public void setRecentFileAccessTracker(org.pangrova.worker.cache.RecentFileAccessTracker tracker) {
         this.recentFileAccessTracker = tracker;
     }
+
+    /** Suspend new membership-dependent admissions without inventing physical completion. */
+    public void suspendMembershipAdmission() { taskAdmissions.suspendMembership(); }
+
+    /** Recovery requires an acknowledged current heartbeat; permanent task admission stays closed. */
+    public void resumeMembershipAdmission() { taskAdmissions.resumeMembership(); }
 
     /**
      * Permanently rejects new admission/publication after this process loses membership.

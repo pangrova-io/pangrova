@@ -368,6 +368,7 @@ class HeartbeatSenderTest {
                 () -> new HeartbeatRequest("fenced-worker", "NONE", 0, 0, 1024, HEARTBEAT_IDENTITY), executor);
         var repaired = new java.util.concurrent.atomic.AtomicInteger();
         var fenced = new java.util.concurrent.atomic.AtomicInteger();
+        sender.setDegradationCallback(() -> {});
         sender.setReRegistrationCallback(repaired::incrementAndGet);
         sender.setFencedCallback(fenced::incrementAndGet);
         try {

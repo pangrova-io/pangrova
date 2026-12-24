@@ -52,6 +52,9 @@ public final class JdbcShuffleCleanupIntentStore implements ShuffleCleanupIntent
                     throw new SecurityException("Recovered Shuffle cleanup lacks predecessor exit proof");
                 }
                 boolean pending = !recordCleanupState(connection, grant);
+                if (!isLiveLockedAnchor(connection, grant)) {
+                    throw new SecurityException("Recovered Shuffle cleanup lost the execution anchor");
+                }
                 connection.commit();
                 return pending;
             } catch (SQLException | RuntimeException failure) {
@@ -72,8 +75,15 @@ public final class JdbcShuffleCleanupIntentStore implements ShuffleCleanupIntent
         try (var connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
-                boolean complete = lockLiveAnchor(connection, grant) != 0
-                        || recordCleanupState(connection, grant);
+                if (lockLiveAnchor(connection, grant) != 0) {
+                    connection.commit();
+                    return true;
+                }
+                boolean complete = recordCleanupState(connection, grant);
+                if (!isLiveLockedAnchor(connection, grant)) {
+                    connection.rollback();
+                    return true;
+                }
                 connection.commit();
                 return complete;
             } catch (SQLException | RuntimeException failure) {
@@ -116,19 +126,36 @@ public final class JdbcShuffleCleanupIntentStore implements ShuffleCleanupIntent
     private static int lockLiveAnchor(
             Connection connection, ExecutionAnchor grant)
             throws SQLException {
+        int drainState;
         try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT owner_id, owner_incarnation, fencing_token, "
-                        + "expires_at > clock_timestamp() AS live, recovery_drain_state "
+                "SELECT owner_id, owner_incarnation, fencing_token, recovery_drain_state "
                         + "FROM public.execution_anchor WHERE execution_id = ? FOR UPDATE")) {
             statement.setString(1, grant.executionId());
             try (ResultSet rows = statement.executeQuery()) {
-                if (!rows.next() || !rows.getBoolean("live")
-                        || !rows.getString("owner_id").equals(grant.ownerId())
+                if (!rows.next() || !rows.getString("owner_id").equals(grant.ownerId())
                         || !rows.getString("owner_incarnation").equals(grant.ownerIncarnation())
                         || rows.getLong("fencing_token") != grant.fencingToken()) {
                     return -1;
                 }
-                return rows.getInt("recovery_drain_state");
+                drainState = rows.getInt("recovery_drain_state");
+            }
+        }
+        // PostgreSQL can evaluate clock expressions before LockRows waits. Re-sample only once
+        // the exact original anchor is locked in this transaction.
+        return isLiveLockedAnchor(connection, grant) ? drainState : -1;
+    }
+
+    private static boolean isLiveLockedAnchor(Connection connection, ExecutionAnchor grant) throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                SELECT 1 FROM public.execution_anchor WHERE execution_id=? AND owner_id=?
+                    AND owner_incarnation=? AND fencing_token=? AND expires_at>clock_timestamp()
+                """)) {
+            statement.setString(1, grant.executionId());
+            statement.setString(2, grant.ownerId());
+            statement.setString(3, grant.ownerIncarnation());
+            statement.setLong(4, grant.fencingToken());
+            try (var rows = statement.executeQuery()) {
+                return rows.next();
             }
         }
     }

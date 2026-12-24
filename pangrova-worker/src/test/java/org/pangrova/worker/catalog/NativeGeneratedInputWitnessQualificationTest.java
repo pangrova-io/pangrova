@@ -213,7 +213,7 @@ class NativeGeneratedInputWitnessQualificationTest {
     private static Fixture fixture(Path temp) throws Exception {
         var root = Files.createDirectory(temp.resolve("generated"));
         var process = ProcessIncarnationStore.open(Files.createDirectory(temp.resolve("owner")));
-        var fences = new WorkerAdmissionFences(process);
+        var fences = new WorkerAdmissionFences(process, () -> true);
         fences.observeEpoch(1L);
         var owner = ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
                 .setOwnerIncarnation("incarnation").setFencingToken(1).build();

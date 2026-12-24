@@ -90,6 +90,97 @@ class WorkerManagerRegistryTest {
     }
 
     @Test
+    void durablePeerRefreshReplacesExactStaticProjectionAndOldPrivateRoute() throws Exception {
+        var source = org.pangrova.coordinator.testinfra.SharedPostgresContainer.migratedDataSource("worker_static_refresh");
+        var firstRegistry = new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(source);
+        var secondRegistry = new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(source);
+        var first = new WorkerManager(SUSPECT_MS, DEAD_MS, firstRegistry);
+        var second = new WorkerManager(SUSPECT_MS, DEAD_MS, secondRegistry);
+        var initial = workerInfo("w-refresh");
+        first.registerWorker(initial);
+        var retained = first.getWorker(initial.workerId());
+        assertThat(first.readyForPrivateControl(retained)).isTrue();
+        var originalInventory = initial.capabilityInventory();
+        var inventory = originalInventory.toBuilder().setProtocol(originalInventory.getProtocol().toBuilder()
+                .setRolloutEpoch("registry-refresh-fixture")).build();
+        var updated = new WorkerInfo(initial.workerId(), "new-worker.test", 8181, 9191, 9393,
+                HealthState.ACTIVE, MemoryPressure.NONE, 0, 0, 2048, Instant.now(), 0, null, 2,
+                "new-rack", List.of("new-locality"), null, inventory, 9443,
+                initial.workerExecutionIdentity(), initial.shuffleDeployment());
+        assertThat(second.refreshWorker(updated)).isTrue();
+        assertThat(first.readyForPrivateControl(retained)).isFalse();
+        var expected = firstRegistry.getWorker(initial.workerId()).orElseThrow().registrationIdentity();
+        assertThat(first.onHeartbeat(expected, new WorkerManager.HeartbeatData(MemoryPressure.LOW, .4, 2, 512)))
+                .isEqualTo(org.pangrova.coordination.api.enums.WorkerHeartbeatStatus.ACCEPTED);
+        var actual = first.getWorker(initial.workerId());
+        assertThat(actual.workerExecutionIdentity()).isEqualTo(initial.workerExecutionIdentity());
+        assertThat(actual.host()).isEqualTo(updated.host());
+        assertThat(actual.httpPort()).isEqualTo(updated.httpPort());
+        assertThat(actual.transportPort()).isEqualTo(updated.transportPort());
+        assertThat(actual.resultServerPort()).isEqualTo(updated.resultServerPort());
+        assertThat(actual.copyTaskTlsPort()).isEqualTo(updated.copyTaskTlsPort());
+        assertThat(actual.rackId()).isEqualTo(updated.rackId());
+        assertThat(actual.dataLocality()).isEqualTo(updated.dataLocality());
+        assertThat(actual.capabilityInventory()).isEqualTo(inventory);
+        assertThat(actual.inFlightTaskCount()).isEqualTo(2);
+        assertThat(first.readyForPrivateControl(retained)).isFalse();
+        assertThat(first.readyForPrivateControl(actual)).isTrue();
+
+        assertThat(first.decommission(initial.workerId())).isTrue();
+        var another = new WorkerInfo(initial.workerId(), "newer-worker.test", 8282, 9292, 9494,
+                HealthState.ACTIVE, MemoryPressure.NONE, 0, 0, 2048, Instant.now(), 0, null, 2,
+                null, List.of(), null, originalInventory, 9555, initial.workerExecutionIdentity(),
+                initial.shuffleDeployment());
+        assertThat(second.refreshWorker(another)).isTrue();
+        first.loadFromRegistry();
+        var decommissioned = first.getWorker(initial.workerId());
+        assertThat(decommissioned.host()).isEqualTo(another.host());
+        assertThat(decommissioned.copyTaskTlsPort()).isEqualTo(another.copyTaskTlsPort());
+        assertThat(decommissioned.capabilityInventory()).isEqualTo(originalInventory);
+        assertThat(decommissioned.healthState()).isEqualTo(HealthState.DECOMMISSIONING);
+        assertThat(first.getActiveWorkers()).isEmpty();
+    }
+
+    @Test
+    void durableAbsenceRemovesOnlyKnownStaleLocalProjectionButUnknownDoesNot() throws Exception {
+        var source = org.pangrova.coordinator.testinfra.SharedPostgresContainer.migratedDataSource("worker_absence_refresh");
+        var selected = new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(source);
+        var peer = new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(source);
+        var unavailable = new java.util.concurrent.atomic.AtomicBoolean();
+        var observed = (org.pangrova.persistence.coordination.api.membership.WorkerRegistry)
+                java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                        new Class<?>[]{org.pangrova.persistence.coordination.api.membership.WorkerRegistry.class},
+                        (proxy, method, args) -> {
+                            if (method.getName().equals("getWorker") && unavailable.get()) {
+                                throw new IllegalStateException("fixture registry unavailable");
+                            }
+                            try {
+                                return method.invoke(selected, args);
+                            } catch (java.lang.reflect.InvocationTargetException failure) {
+                                throw failure.getCause();
+                            }
+                        });
+        var manager = new WorkerManager(SUSPECT_MS, DEAD_MS, observed);
+        var worker = workerInfo("w-withdrawn");
+        manager.registerWorker(worker);
+        var stale = manager.getWorker(worker.workerId());
+        var expected = peer.getWorker(worker.workerId()).orElseThrow().registrationIdentity();
+        assertThat(peer.unregister(expected)).isTrue();
+        assertThat(manager.readyForPrivateControl(stale)).isFalse();
+        unavailable.set(true);
+        assertThatThrownBy(() -> manager.readyForPrivateControl(stale)).hasMessageContaining("registry unavailable");
+        var report = new WorkerManager.HeartbeatData(MemoryPressure.NONE, 0, 0, 1024);
+        assertThatThrownBy(() -> manager.onHeartbeat(expected, report)).hasMessageContaining("registry unavailable");
+        assertThat(manager.getWorker(worker.workerId())).isSameAs(stale);
+        unavailable.set(false);
+        assertThat(manager.onHeartbeat(expected, report))
+                .isEqualTo(org.pangrova.coordination.api.enums.WorkerHeartbeatStatus.REGISTRATION_REQUIRED);
+        assertThat(manager.getWorker(worker.workerId())).isNull();
+        assertThat(manager.getActiveWorkers()).isEmpty();
+        assertThat(manager.readyForPrivateControl(stale)).isFalse();
+    }
+
+    @Test
     void restoredWorkerRequiresCurrentHeartbeatBeforePrivateControl() {
         var original = workerSnapshot("restored", System.currentTimeMillis() - 1000);
         registry.register(original);

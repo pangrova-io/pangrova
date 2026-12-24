@@ -1,5 +1,7 @@
 package org.pangrova.protocol.catalog;
 
+import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -9,6 +11,9 @@ import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
+import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.v2.LanceSourceClosureProfile;
 
 import java.util.List;
 import java.util.Optional;
@@ -74,6 +79,56 @@ public final class LanceBlobRetention {
                 throw new IllegalArgumentException("Invalid immutable Blob retirement roster");
             }
         }
+    }
+
+    /** Join the already locked aborted pack receipt with its original producer and independent observer. */
+    public static void requireOriginalAbortedExtent(AcceptedSourceSnapshot current, Claim claim,
+            ExactObjectRevision exact, String checksum, long publishedVersion, byte[] rawInventory,
+            byte[] rawObservation, byte[] selectionSha256, String observerId, byte[] observerRequest) {
+        if (claim.members().size() != 1) throw invalidAbortedExtent();
+        var member = claim.members().get(0);
+        var inventory = LanceBlobExtentStageSeal.storedInventory(rawInventory);
+        var root = inventory.getProducerExtentRoot();
+        var pack = inventory.getMembers(inventory.getMembersCount() - 1);
+        final LanceBlobCandidateObserveResult observed;
+        try {
+            observed = LanceBlobCandidateObserveResult.parseFrom(rawObservation);
+        } catch (InvalidProtocolBufferException malformed) {
+            throw invalidAbortedExtent();
+        }
+        var sourceScope = ByteString.copyFrom(LanceBlobExtentProfile.sourceScope(current));
+        if (!member.revision().equals(exact) || !member.sha256().equals(checksum)
+                || !inventory.hasProducerExtentRoot()
+                || pack.getRole() != LanceBlobStageInventory.Member.Role.EXTENT_PACK
+                || !root.getSourceScopeSha256().equals(sourceScope)
+                || !root.getPublicationIntentSha256().equals(ByteString.fromHex(claim.fingerprint()))
+                || root.getVersion() != publishedVersion
+                || !pack.getRelativePath().equals(member.path()) || pack.getSizeBytes() != root.getPackBytes()
+                || pack.getSizeBytes() != member.revision().sizeBytes()
+                || !root.getPackSha256().equals(ByteString.fromHex(member.sha256()))
+                || !pack.getSha256().equals(root.getPackSha256())) {
+            throw invalidAbortedExtent();
+        }
+        if (!observed.getSdkJoined() || observed.getClosureProfileValue()
+                        != LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK_VALUE
+                || !observed.getInventorySha256().equals(inventory.getInventorySha256())
+                || !observed.getSelectionSha256().equals(ByteString.copyFrom(selectionSha256))
+                || !observed.hasOriginalObserver()
+                || !observed.getOriginalObserver().getInvocationId().equals(observerId)
+                || !observed.getOriginalObserver().getRequestSha256().equals(ByteString.copyFrom(observerRequest))
+                || observed.getRows() != root.getRows()
+                || !observed.getPhysicalSchemaSha256().equals(inventory.getPhysicalSchemaSha256())
+                || !observed.getSemanticSchemaSha256().equals(inventory.getSemanticSchemaSha256())
+                || observed.getFieldRowsCount() != 1
+                || observed.getFieldRows(0).getFieldId() != root.getBlobFieldId()
+                || !observed.getFieldRows(0).hasExtentRoot()
+                || !observed.getFieldRows(0).getExtentRoot().equals(root)) {
+            throw invalidAbortedExtent();
+        }
+    }
+
+    private static SecurityException invalidAbortedExtent() {
+        return new SecurityException("Aborted extent pack lacks its exact original unreferenced receipt");
     }
 
     public interface Ledger {

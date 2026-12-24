@@ -4,6 +4,9 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.common.file.ExactObjectRevision;
+import java.util.Objects;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.LanceBlobExtentFinalizeInput;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
@@ -86,6 +89,61 @@ public final class LanceBlobExtentStageSeal {
         }
     }
 
+    /** The canonical immutable P2 inventory. Only the runtime encoder needs the wire representation. */
+    public static final class Inventory {
+        private final LanceBlobStageInventory wire;
+
+        Inventory(LanceBlobStageInventory wire) { this.wire = Objects.requireNonNull(wire); }
+
+        public LanceBlobStageInventory wire() { return wire; }
+        public byte[] encoded() { return wire.toByteArray(); }
+        public boolean terminal() { return wire.hasProducerExtentRoot(); }
+        public long rows() { return wire.getRows(); }
+        public long version() { return wire.getVersion(); }
+        public int memberCount() { return wire.getMembersCount(); }
+        public LanceBlobStageEvidence.MemberSummary member(int ordinal) {
+            return LanceBlobStageEvidence.MemberSummary.of(wire.getMembers(ordinal));
+        }
+        public List<LanceBlobStageEvidence.MemberSummary> members() {
+            return wire.getMembersList().stream().map(LanceBlobStageEvidence.MemberSummary::of).toList();
+        }
+
+        /** Same original member target derivation. Provider version still requires the durable ACK. */
+        public ExactObjectRevision.Target target(SourcePublicationReservation reservation, int ordinal) {
+            return LanceBlobStageMemberCodec.target(reservation.base().datasetUri(),
+                    reservation.exactRevisionScopeSha256(), wire.getMembers(ordinal));
+        }
+
+        /** Validate the original extent root against the actual current publication. */
+        public ExtentRootSummary requireRoot(AcceptedSourceSnapshot candidate, boolean genesis) {
+            var root = wire.getProducerExtentRoot();
+            LanceBlobExtentProfile.requireRoot(root, candidate);
+            if (genesis && (root.getVersion() != 1 || !root.getParentPackSha256().isEmpty())) {
+                throw new IllegalArgumentException("Original extent CREATE cannot inherit a pack");
+            }
+            return new ExtentRootSummary(root.getDataObjects(), root.getDataBytes(),
+                    HEX.formatHex(root.getPackSha256().toByteArray()));
+        }
+
+        @Override public boolean equals(Object other) {
+            return other instanceof Inventory inventory && wire.equals(inventory.wire);
+        }
+        @Override public int hashCode() { return wire.hashCode(); }
+    }
+
+    /** Exact original root totals and physical pack checksum, not an independent grant. */
+    public record ExtentRootSummary(long dataObjects, long dataBytes, String packDigest) {}
+
+    /** Use the one original stored inventory verifier, then expose its canonical semantic view. */
+    public static Inventory storedView(byte[] raw) { return new Inventory(storedInventory(raw)); }
+
+    /** Use the original terminal verifier, without re-decoding or predicting provider identity. */
+    public static Inventory finalView(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected expected, Initial initial, Origin origin,
+            List<CatalogObjectMembership.ExactReceipt> verified, byte[] finalRaw) {
+        return new Inventory(finalInventory(reservation, expected, initial, origin, verified, finalRaw));
+    }
+
     /** The frozen original prefix and its exact canonical raw identity. */
     public static final class Initial {
         private final LanceBlobStageInventory inventory;
@@ -106,6 +164,7 @@ public final class LanceBlobExtentStageSeal {
         }
 
         public LanceBlobStageInventory inventory() { return inventory; }
+        public Inventory view() { return new Inventory(inventory); }
         public ByteString rawSha256() { return rawSha256; }
         public long dataObjects() { return dataObjects; }
         public long dataBytes() { return dataBytes; }

@@ -80,7 +80,7 @@ class WorkerPublicationScopeTest {
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
         var process = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(directory);
         try {
-            var fences = new org.pangrova.worker.task.admission.WorkerAdmissionFences(process);
+            var fences = new org.pangrova.worker.task.admission.WorkerAdmissionFences(process, () -> true);
             var owner = fences.currentOwner();
             var input = managedRead(ossData());
             fences.requireHandshake();

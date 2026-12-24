@@ -1284,10 +1284,12 @@ pub(crate) async fn observe_managed_blob_candidate_profile(
         let prior = parent.ok_or_else(|| invalid("External Blob requires its retained parent"))?;
         let selected=if typed_successor{receipts.get(&(None,reference.object_path.clone()))}
             else{prior.receipts.get(&(None,reference.object_path.clone()))};
-        if original.rows != preceding_rows + 1 || original.blob_field_ids.as_slice() != [prior.field_id]
-            || selected.is_none_or(|object|!matches!(reference.placement,BlobPlacement::External(digest)
-                if object.blob_receipt()==Some(digest))) {
+        if original.rows != preceding_rows + 1 || original.blob_field_ids.as_slice() != [prior.field_id] {
             return Err(invalid("External Blob differs from its retained parent and single-row grant"));
+        }
+        if selected.is_none_or(|object|!matches!(reference.placement,BlobPlacement::External(digest)
+            if object.blob_receipt()==Some(digest))) {
+            return Err(invalid("External Blob requires its original retained S3 receipt"));
         }
     }
     let expected_path = root.clone().join("_pangrova").join("prepared").join(format!("{}.manifest", original.intent));

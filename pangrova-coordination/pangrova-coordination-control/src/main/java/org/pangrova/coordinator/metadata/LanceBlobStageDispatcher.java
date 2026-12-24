@@ -206,7 +206,7 @@ final class LanceBlobStageDispatcher {
             throw new IllegalStateException("Original extent stage issuance differs from elected input");
         }
         var durable = authority.reopenExtentBlobInventory(reservation);
-        if (durable.isPresent()) return durable.map(wire -> new ExtentPrepared(issued, wire));
+        if (durable.isPresent()) return durable.map(inventory -> new ExtentPrepared(issued, inventory.wire()));
         var request = extentRequest(reservation, issued, execution);
         var type = issued.firstDispatch() ? RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE
                 : RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE;
@@ -240,7 +240,7 @@ final class LanceBlobStageDispatcher {
             Execution execution, Function<URI, URI> verifyWorker, Runnable requireCurrent) {
         requireExtentTenant(reservation, execution, requireCurrent);
         var issued = authority.reopenExtentBlobStage(reservation).orElseThrow();
-        var wire = authority.reopenExtentBlobInventory(reservation).orElseThrow();
+        var wire = authority.reopenExtentBlobInventory(reservation).orElseThrow().wire();
         try {
             // A persisted terminal already proves the complete original prefix; do not reopen or PUT it again.
             if (!wire.hasProducerExtentRoot()) {
@@ -252,7 +252,7 @@ final class LanceBlobStageDispatcher {
                 }
             }
             var prefix = authority.verifiedExtentBlobPrefix(reservation, issued.invocation());
-            var terminal = prefix.terminal();
+            var terminal = prefix.terminal().map(LanceBlobExtentStageSeal.Inventory::wire);
             if (terminal.isEmpty()) {
                 terminal = finalizeExtent(reservation, issued, execution, prefix, requireCurrent);
             }
@@ -266,7 +266,7 @@ final class LanceBlobStageDispatcher {
             // Re-open the terminal proof and last durable exact ACK after the independently verified PUT.
             requireCurrent.run();
             var verified = authority.verifiedExtentBlobPrefix(reservation, issued.invocation())
-                    .terminal().orElseThrow();
+                    .terminal().orElseThrow().wire();
             var pack = authority.reopenBlobMember(reservation, packOrdinal);
             if (!verified.equals(finalWire) || pack.state() != CatalogWriteObjectState.VERIFIED) {
                 throw new IllegalStateException("Original terminal extent pack is not independently verified");
@@ -298,7 +298,7 @@ final class LanceBlobStageDispatcher {
         if (result.getState() != LanceBlobStageControlResult.State.PRESENT) return Optional.empty();
         requireCurrent.run();
         return Optional.of(authority.finalizeExtentBlobStage(reservation, issued.invocation(),
-                result.getInventory().toByteArray()));
+                result.getInventory().toByteArray()).wire());
     }
 
     private boolean transferExtentMember(SourcePublicationReservation reservation,
@@ -434,8 +434,8 @@ final class LanceBlobStageDispatcher {
                 proof = existing.orElseThrow();
             } else {
                 var inventory = authority.reopenExtentBlobInventory(reservation).orElseThrow();
-                if (!inventory.hasProducerExtentRoot()) return Optional.empty();
-                for (int ordinal = 0; ordinal < inventory.getMembersCount(); ordinal++) {
+                if (!inventory.terminal()) return Optional.empty();
+                for (int ordinal = 0; ordinal < inventory.memberCount(); ordinal++) {
                     if (authority.reopenBlobMember(reservation, ordinal).state() != CatalogWriteObjectState.VERIFIED) {
                         return Optional.empty();
                     }
@@ -467,7 +467,7 @@ final class LanceBlobStageDispatcher {
             Supplier<Optional<LanceBlobExtentSuccessorWitness>> witness) {
         requireExtentTenant(reservation, execution, requireCurrent);
         var durable = authority.reopenExtentBlobCandidate(reservation);
-        if (durable.isPresent()) return durable;
+        if (durable.isPresent()) return durable.map(LanceBlobCandidateCodec.ExtentObservation::wire);
         if (authority.reopenExtentBlobCandidateObserver(reservation).isPresent()) return Optional.empty();
         var issued = authority.reopenExtentBlobStage(reservation).orElseThrow();
         var proof = authority.reopenExtentBlobRetirement(reservation);
@@ -508,7 +508,7 @@ final class LanceBlobStageDispatcher {
                     response.getPayload().unpack(LanceBlobCandidateObserveResult.class));
             requireCurrent.run();
             return Optional.of(authority.observeExtentBlobCandidate(reservation, grant.invocation(), call,
-                    response.getPayload().getValue().toByteArray()));
+                    response.getPayload().getValue().toByteArray()).wire());
         } catch (NativeDatasetControlRpcException | NativeDatasetWorkerUnavailableException deferred) {
             return Optional.empty();
         } catch (InvalidProtocolBufferException malformed) {

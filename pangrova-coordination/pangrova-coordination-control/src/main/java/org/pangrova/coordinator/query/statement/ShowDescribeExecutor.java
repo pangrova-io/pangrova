@@ -398,9 +398,9 @@ public final class ShowDescribeExecutor {
                 .putLong("revision", descriptor.revision()).build();
     }
 
-    /** Lists locally registered catalogs. */
-    public List<TypedRow> executeShowCatalogs() {
-        return catalogRegistry.listCatalogNames().stream()
+    /** Lists current durable serving catalogs admitted to the requesting tenant. */
+    public List<TypedRow> executeShowCatalogs(QuerySession session) {
+        return catalogRegistry.listVisibleCatalogNames(session.tenantId()).stream()
                 .map(name -> TypedRow.builder()
                         .putString("catalog_name", name).build())
                 .toList();

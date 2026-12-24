@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 
-SOURCE = 'c45fc83a43efd22dd7f4dcdeb48ade33f9196d55'
+SOURCE = '191eb71a6e4e6a9e85d73a989c9982d01d0dec9b'
 LOCK = Path('.pangrova/historical-runtime-lock.json')
 KINDS = {'production-image': 'productionImage', 'oss-linked': 'ossLinked'}
 

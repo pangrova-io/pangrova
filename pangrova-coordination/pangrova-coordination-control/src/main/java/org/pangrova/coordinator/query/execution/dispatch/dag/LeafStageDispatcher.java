@@ -141,8 +141,20 @@ final class LeafStageDispatcher {
 
     java.util.function.Supplier<List<DAGDispatchEngine.PartitionDispatch>> prepareLeafDispatch(
             LeafDispatch input, DurablePartitionRequest.StageRequestPlan durablePlan, boolean allowCapacityDeferral) {
+        byte[] canonicalPlan;
+        if (input.durable() != null) {
+            if (durablePlan == null || input.boundPlan() != null) {
+                throw new IllegalArgumentException("Durable stage requires its exact validated frozen plan");
+            }
+            canonicalPlan = durablePlan.canonicalPlanBytes();
+        } else {
+            if (durablePlan != null || input.boundPlan() == null) {
+                throw new IllegalArgumentException("Live stage requires its exact bound plan");
+            }
+            canonicalPlan = input.boundPlan().planBytes();
+        }
         var temporal = org.pangrova.protocol.substrait.TemporalResourceAdmission.sections(
-                parseTemporalPlan(input.boundPlan().planBytes()));
+                parseTemporalPlan(canonicalPlan));
         if (!temporal.isEmpty()) {
             var edge = input.dag().findDownstreamEdge(input.plan().stageId());
             org.pangrova.protocol.substrait.TemporalResourceAdmission.requirePublication(

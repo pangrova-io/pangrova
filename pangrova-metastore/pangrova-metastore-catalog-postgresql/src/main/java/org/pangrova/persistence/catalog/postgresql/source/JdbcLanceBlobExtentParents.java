@@ -1,7 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
 import com.google.protobuf.ByteString;
-import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -12,53 +11,30 @@ import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
-import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal;
 import org.pangrova.protocol.catalog.LanceBlobExtentSuccessorParent;
-import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.catalog.LanceOriginalInputCohort.ExtentWriteCatalog;
+import org.pangrova.protocol.catalog.LanceOriginalInputCohort.LegacyMemberOrigin;
 import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal.PriorExtent;
-import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
-import org.pangrova.protocol.catalog.LanceBlobAppendParent;
-import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
-import org.pangrova.protocol.v2.LanceBlobStageInventory;
-import org.pangrova.protocol.v2.LanceSourceClosureProfile;
+import org.pangrova.protocol.catalog.LanceBlobStageEvidence.StoredParentEvidence;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Objects;
 
 /** Private typed rehydration under the existing accepted publication/retention transaction. No read grant. */
 final class JdbcLanceBlobExtentParents {
     private static final int LEGACY = 1;
     private static final int EXTENT = 2;
-    private static final int MAX_EXTENT_MEMBERS = 259;
     private static final long MAX_LEGACY_BYTES = 256L * 1024 * 1024;
-    private static final int MAX_INVENTORY_BYTES = 300 * 1024;
-    private static final int MAX_OBSERVATION_BYTES = 1024;
-    private static final int EXTENT_WIRE = LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK_VALUE;
     private static final HexFormat HEX = HexFormat.of();
 
     private JdbcLanceBlobExtentParents() {}
 
     /** The same accepted original typed root; cumulative totals are never a legacy digest. */
     record ExtentParent(AcceptedSourceClosure closure, PriorExtent prior) {}
-
-    /** The original accepted creator of each bounded legacy receipt, not the current parent version. */
-    record LegacyMemberOrigin(ExactReceipt receipt, String membershipId, long version,
-            LanceBlobStageInventory.Member.Role role) {
-        LegacyMemberOrigin {
-            Objects.requireNonNull(receipt);
-            if (!Sha256Digests.isSha256Hex(membershipId) || version <= 0
-                    || (role != LanceBlobStageInventory.Member.Role.DATA
-                            && role != LanceBlobStageInventory.Member.Role.MEDIA)) {
-                throw invalid();
-            }
-        }
-    }
 
     record LegacyOrigins(AcceptedSourceClosure closure, PriorExtent prior, List<LegacyMemberOrigin> members) {
         LegacyOrigins {
@@ -75,52 +51,9 @@ final class JdbcLanceBlobExtentParents {
     static ExtentParent sealed(Connection c, AcceptedSourceSnapshot reference, boolean requireAccepted)
             throws SQLException {
         var header = header(c, reference, EXTENT, requireAccepted);
-        var inventory = header.inventory();
-        requireExtentShape(header);
-        LanceBlobExtentStageSeal.storedInventory(inventory.toByteArray());
-        var root = inventory.getProducerExtentRoot();
-        requireExtentPack(header, reference);
-        var closure = AcceptedSourceClosure.extentPack(reference, header.manifest(), root, header.pack());
-        return new ExtentParent(closure, new PriorExtent(reference.membershipId(), root.getSourceScopeSha256(),
-                reference.version(), root.getRows(), root.getBlobFieldId(), inventory.getSemanticSchemaSha256(),
-                root.getDataObjects(), root.getDataBytes(), root.getPackSha256()));
-    }
-
-    private static void requireExtentShape(Header header) {
-        var inventory = header.inventory();
-        var observed = header.observation();
-        if (header.dataBytes() == null || header.pack() == null
-                || inventory.getClosureProfileValue() != EXTENT_WIRE || !inventory.hasProducerExtentRoot()
-                || observed.getClosureProfileValue() != EXTENT_WIRE
-                || !observed.getFieldRows(0).hasExtentRoot()
-                || !observed.getFieldRows(0).getRowsSha256().isEmpty()
-                || inventory.hasProducerSegmentSeal() || inventory.hasProducerTreeSeal()
-                || observed.getFieldRows(0).hasSegmentSeal() || observed.getFieldRows(0).hasTreeSeal()
-                || inventory.getOriginalInitialInventorySha256().size() != 32
-                || inventory.getVerifiedPrefixReceiptsSha256().size() != 32
-                || inventory.getProducerExtentRowRootSha256().size() != 32
-                || inventory.getMembersCount() < 4 || inventory.getMembersCount() > MAX_EXTENT_MEMBERS) {
-            throw invalid();
-        }
-    }
-
-    private static void requireExtentPack(Header header, AcceptedSourceSnapshot reference) {
-        var inventory = header.inventory();
-        var observed = header.observation();
-        var root = inventory.getProducerExtentRoot();
-        var packMember = inventory.getMembers(inventory.getMembersCount() - 1);
-        if (packMember.getRole() != LanceBlobStageInventory.Member.Role.EXTENT_PACK
-                || !packMember.getUnknownFields().asMap().isEmpty()
-                || !packMember.getSha256().equals(root.getPackSha256())
-                || !header.pack().uri().equals(reference.datasetUri() + "/" + packMember.getRelativePath())
-                || packMember.getSizeBytes() != root.getPackBytes()
-                || !root.equals(observed.getFieldRows(0).getExtentRoot())
-                || root.getRows() != header.rows() || root.getDataObjects() != header.dataObjects()
-                || root.getDataBytes() != header.dataBytes() || root.getBlobFieldId() != header.field()
-                || !root.getRowRootSha256().equals(inventory.getProducerExtentRowRootSha256())
-                || !Sha256Digests.equalSha256(header.sealedSha256(), header.pack().sha256())) {
-            throw invalid();
-        }
+        var accepted = header.evidence().extent(header.manifest(), header.pack(),
+                header.dataObjects(), header.dataBytes(), header.sealedSha256());
+        return new ExtentParent(accepted.closure(), accepted.prior());
     }
 
     /** The original current APPEND base CAS, not an independent accepted source lookup. */
@@ -166,11 +99,10 @@ final class JdbcLanceBlobExtentParents {
 
     /** Reopen only the typed current parent and its exact manifest/pack, not any flat member roster. */
     static LanceBlobExtentSuccessorParent originalSuccessor(Connection c,
-            SourcePublicationReservation reservation, CatalogExecutionBinding catalog) throws SQLException {
+            SourcePublicationReservation reservation, ExtentWriteCatalog catalog) throws SQLException {
         var reference = reservation.baseSnapshot().orElseThrow();
         var accepted = original(c, reservation);
-        return LanceBlobExtentSuccessorParent.original(reference, accepted.closure(),
-                accepted.prior().semanticSchema(), catalog);
+        return catalog.parent(reference, accepted.closure(), accepted.prior().semanticSchema());
     }
 
     /** First conversion only. Read the complete already bounded V1 closure with each true receipt owner. */
@@ -178,9 +110,8 @@ final class JdbcLanceBlobExtentParents {
             throws SQLException {
         var reference = requireCurrentBase(c, reservation);
         var header = header(c, reference, LEGACY);
-        var inventory = header.inventory();
-        var field = LanceBlobStageEvidence.acceptedField(reference, inventory.toByteArray());
-        requireLegacyShape(header, reservation.base().rows(), field.rows(), field.id());
+        var field = header.evidence().requireLegacy(reservation.base().rows(), header.dataObjects(),
+                header.dataBytes(), header.pack());
         var origins = legacyOrigins(c, reference, header.dataObjects());
         var receipts = origins.stream().map(LegacyMemberOrigin::receipt).toList();
         var scope = scope(reference);
@@ -197,27 +128,10 @@ final class JdbcLanceBlobExtentParents {
                 header.dataObjects(), header.sealedSha256());
         var prior = new PriorExtent(reference.membershipId(),
                 ByteString.copyFrom(LanceBlobExtentProfile.sourceScope(reference)), reference.version(), header.rows(),
-                field.id(), inventory.getSemanticSchemaSha256(), header.dataObjects(),
+                field.id(), header.evidence().semanticSchema(), header.dataObjects(),
                 bytes, ByteString.EMPTY);
         return new LegacyOrigins(closure, prior, origins);
     }
-
-    private static void requireLegacyShape(Header header, long baseRows, long fieldRows, int fieldId) {
-        var inventory = header.inventory();
-        var observed = header.observation();
-        if (header.dataBytes() != null || header.pack() != null || header.dataObjects() <= 0
-                || header.dataObjects() > LanceBlobAppendParent.MAX_MEMBERS
-                || header.rows() != baseRows || fieldRows != header.rows()
-                || fieldId != header.field() || observed.getClosureProfileValue() != 0
-                || observed.getFieldRows(0).hasExtentRoot() || observed.getFieldRows(0).getRowsSha256().size() != 32
-                || (inventory.hasProducerSegmentSeal()
-                        && !inventory.getProducerSegmentSeal().equals(observed.getFieldRows(0).getSegmentSeal()))
-                || (inventory.hasProducerTreeSeal()
-                        && !inventory.getProducerTreeSeal().equals(observed.getFieldRows(0).getTreeSeal()))) {
-            throw invalid();
-        }
-    }
-
 
     private static List<LegacyMemberOrigin> legacyOrigins(Connection c, AcceptedSourceSnapshot reference,
             long expectedCount) throws SQLException {
@@ -254,7 +168,7 @@ final class JdbcLanceBlobExtentParents {
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     var receipt = receipt(rows, reference, "");
-                    var role = LanceBlobStageInventory.Member.Role.valueOf(rows.getString("origin_role"));
+                    var role = rows.getString("origin_role");
                     origins.add(new LegacyMemberOrigin(receipt, rows.getString("origin_fingerprint"),
                             rows.getLong("origin_version"), role));
                 }
@@ -265,8 +179,7 @@ final class JdbcLanceBlobExtentParents {
     }
 
     private record Header(long rows, long dataObjects, Long dataBytes, String sealedSha256, ExactReceipt manifest,
-            ExactReceipt pack, LanceBlobStageInventory inventory, LanceBlobCandidateObserveResult observation,
-            int field) {}
+            ExactReceipt pack, StoredParentEvidence evidence) {}
 
     private static Header header(Connection c, AcceptedSourceSnapshot reference, int protocol) throws SQLException {
         return header(c, reference, protocol, true);
@@ -359,69 +272,20 @@ final class JdbcLanceBlobExtentParents {
     }
 
     private static Header decodeHeader(ResultSet row, AcceptedSourceSnapshot reference) throws SQLException {
-        try {
-            byte[] rawInventory = row.getBytes("inventory_bytes");
-            byte[] rawObservation = row.getBytes("candidate_observation_bytes");
-            if (rawInventory == null || rawInventory.length == 0 || rawInventory.length > MAX_INVENTORY_BYTES
-                    || rawObservation == null || rawObservation.length == 0
-                    || rawObservation.length > MAX_OBSERVATION_BYTES) throw invalid();
-            var inventory = LanceBlobStageInventory.parseFrom(rawInventory);
-            var observation = LanceBlobCandidateObserveResult.parseFrom(rawObservation);
-            requireInventoryIdentity(row, reference, rawInventory, inventory);
-            requireObservationIdentity(row, rawObservation, inventory, observation);
-            var manifest = receipt(row, reference, "");
-            var retainedManifest = manifest.toMembershipReceipt(scope(reference));
-            if (!manifest.uri().equals(reference.datasetUri() + "/" + reference.manifestRelativePath())
-                    || retainedManifest.bytes() != reference.manifestSize()
-                    || !Sha256Digests.equalSha256(retainedManifest.sha256(),
-                            HEX.formatHex(reference.manifestSha256()))) {
-                throw invalid();
-            }
-            var pack = row.getString("pack_relative_path") == null ? null : receipt(row, reference, "pack_");
-            return new Header(row.getLong("row_count"), row.getLong("data_count"),
-                    row.getObject("data_bytes", Long.class), row.getString("data_sha256"), manifest, pack, inventory,
-                    observation, inventory.getBlobFieldIds(0));
-        } catch (InvalidProtocolBufferException malformed) {
-            throw new IllegalStateException("Malformed original accepted Blob extent evidence", malformed);
-        }
-    }
-
-    private static void requireInventoryIdentity(ResultSet row, AcceptedSourceSnapshot reference,
-            byte[] rawInventory, LanceBlobStageInventory inventory) throws SQLException {
-        if (!Arrays.equals(rawInventory, inventory.toByteArray()) || !inventory.getUnknownFields().asMap().isEmpty()
-                || inventory.getMembersCount() != row.getInt("member_count")
-                || inventory.getBlobFieldIdsCount() != 1
-                || inventory.getBlobFieldIds(0) < 0 || inventory.getVersion() != reference.version()
-                || inventory.getRows() != row.getLong("row_count")
-                || !inventory.getPublicationIntentSha256().equals(
-                        ByteString.copyFrom(HEX.parseHex(reference.membershipId())))
-                || !inventory.getPhysicalSchemaSha256().equals(ByteString.copyFrom(reference.schemaSha256()))
-                || inventory.getSemanticSchemaSha256().size() != 32 || inventory.getInventorySha256().size() != 32) {
+        var evidence = StoredParentEvidence.decode(reference, row.getBytes("inventory_bytes"),
+                row.getBytes("candidate_observation_bytes"), row.getInt("member_count"), row.getLong("row_count"),
+                row.getBytes("candidate_selection_sha256"), row.getString("observer_id"),
+                row.getBytes("observer_request"));
+        var manifest = receipt(row, reference, "");
+        var retainedManifest = manifest.toMembershipReceipt(scope(reference));
+        if (!manifest.uri().equals(reference.datasetUri() + "/" + reference.manifestRelativePath())
+                || retainedManifest.bytes() != reference.manifestSize()
+                || !Sha256Digests.equalSha256(retainedManifest.sha256(), HEX.formatHex(reference.manifestSha256()))) {
             throw invalid();
         }
-    }
-
-    private static void requireObservationIdentity(ResultSet row, byte[] rawObservation,
-            LanceBlobStageInventory inventory, LanceBlobCandidateObserveResult observation) throws SQLException {
-        if (!Arrays.equals(rawObservation, observation.toByteArray())
-                || !observation.getUnknownFields().asMap().isEmpty()
-                || !observation.getSdkJoined()
-                || !observation.getInventorySha256().equals(inventory.getInventorySha256())
-                || !observation.getPhysicalSchemaSha256().equals(inventory.getPhysicalSchemaSha256())
-                || !observation.getSemanticSchemaSha256().equals(inventory.getSemanticSchemaSha256())
-                || observation.getRows() != inventory.getRows() || observation.getFieldRowsCount() != 1
-                || !observation.getFieldRows(0).getUnknownFields().asMap().isEmpty()
-                || !observation.getFieldRows(0).hasFieldId()
-                || observation.getFieldRows(0).getFieldId() != inventory.getBlobFieldIds(0)
-                || observation.getSelectionSha256().size() != 32
-                || !observation.getSelectionSha256().equals(
-                        ByteString.copyFrom(row.getBytes("candidate_selection_sha256")))
-                || !observation.hasOriginalObserver()
-                || !observation.getOriginalObserver().getInvocationId().equals(row.getString("observer_id"))
-                || !observation.getOriginalObserver().getRequestSha256().equals(
-                        ByteString.copyFrom(row.getBytes("observer_request")))) {
-            throw invalid();
-        }
+        var pack = row.getString("pack_relative_path") == null ? null : receipt(row, reference, "pack_");
+        return new Header(row.getLong("row_count"), row.getLong("data_count"),
+                row.getObject("data_bytes", Long.class), row.getString("data_sha256"), manifest, pack, evidence);
     }
 
     private static AcceptedSourceSnapshot requireCurrentBase(Connection c, SourcePublicationReservation reservation)

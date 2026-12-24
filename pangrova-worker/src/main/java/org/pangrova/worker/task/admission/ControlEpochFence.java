@@ -26,6 +26,13 @@ final class ControlEpochFence {
         controlEpoch.accumulateAndGet(epoch, Math::max);
     }
 
+    /** A stale authenticated reply may not establish recovery of current membership. */
+    void observeAcknowledged(long epoch) {
+        observe(epoch);
+        long confirmed = controlEpoch.get();
+        if (epoch != confirmed) throw mismatch(epoch, confirmed);
+    }
+
     void verify(Long taskEpoch) {
         if (!required.get()) {
             return;

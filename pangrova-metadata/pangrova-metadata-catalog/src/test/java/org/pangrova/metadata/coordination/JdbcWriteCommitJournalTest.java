@@ -394,6 +394,104 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
         assertThat(staging.complete(claim)).isTrue();
     }
 
+    @Test
+    void expiredObservedStagingClaimWaitingForRowCannotComplete() throws Exception {
+        expiredObservedStagingClaimWaitingForRow(false);
+    }
+
+    @Test
+    void expiredObservedStagingClaimWaitingForRowCannotDecline() throws Exception {
+        expiredObservedStagingClaimWaitingForRow(true);
+    }
+
+    private void expiredObservedStagingClaimWaitingForRow(boolean decline) throws Exception {
+        var anchors = new JdbcExecutionAnchorStore(dataSource);
+        String query = decline ? "blocked-decline" : "blocked-completion";
+        var owner = anchors.tryAcquire(query, "original", "original-boot", Duration.ofMinutes(1)).orElseThrow();
+        var intent = entry(owner.executionId(), "catalog-a", "schema.table", WriteCommitState.PENDING, 1L, owner);
+        journal.recordIntent(intent);
+        assertThat(journal.abortBeforePublication(intent, owner.fencingToken())).isTrue();
+        assertThat(anchors.releaseLocallyDrainedQuery(owner)).isTrue();
+        var staging = new JdbcObservedWriteStaging(dataSource);
+        var claim = staging.claim("original-cleaner").claim();
+        assertThat(claim).isNotNull();
+        assertThat(claim.intent().commitFingerprint()).isEqualTo(intent.commitFingerprint());
+
+        var expiry = shortObservedStagingDeadline(query);
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (var blocker = dataSource.getConnection(); var observer = dataSource.getConnection()) {
+            blocker.setAutoCommit(false);
+            int blockerPid = lockObservedStagingRow(blocker, query);
+            var future = executor.submit(() -> decline
+                    ? staging.decline(claim, "original-cleaner") : staging.complete(claim));
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3)).until(() -> {
+                try (var statement = observer.prepareStatement("""
+                        SELECT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE ?=ANY(pg_blocking_pids(a.pid))),
+                            clock_timestamp() < ?
+                        """)) {
+                    statement.setInt(1, blockerPid);
+                    statement.setObject(2, expiry);
+                    try (var rows = statement.executeQuery()) {
+                        return rows.next() && rows.getBoolean(1) && rows.getBoolean(2);
+                    }
+                }
+            });
+            try (var statement = observer.prepareStatement("""
+                    SELECT pg_sleep(GREATEST(0,extract(epoch FROM (?::timestamptz-clock_timestamp())))+0.2)
+                    """)) {
+                statement.setObject(1, expiry);
+                statement.executeQuery().close();
+            }
+            blocker.commit();
+            assertThat(future.get(10, java.util.concurrent.TimeUnit.SECONDS)).isFalse();
+        } finally {
+            executor.shutdownNow();
+        }
+        try (var connection = dataSource.getConnection();
+                var statement = connection.prepareStatement("""
+                        SELECT staging_observed_claim_id, staging_observed_reclaimed_at,
+                            staging_observed_declined_by FROM write_commit_journal WHERE query_id=?
+                        """)) {
+            statement.setString(1, query);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getObject(1, java.util.UUID.class)).isEqualTo(claim.id());
+                assertThat(rows.getObject(2)).isNull();
+                assertThat(rows.getObject(3)).isNull();
+            }
+        }
+        var peer = staging.claim("peer-cleaner").claim();
+        assertThat(peer).isNotNull();
+        assertThat(peer.id()).isNotEqualTo(claim.id());
+        assertThat(peer.intent().commitFingerprint()).isEqualTo(intent.commitFingerprint());
+        assertThat(staging.complete(peer)).isTrue();
+    }
+
+    private java.time.OffsetDateTime shortObservedStagingDeadline(String query) throws SQLException {
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
+                UPDATE write_commit_journal SET staging_observed_due_at=clock_timestamp()+interval '5 seconds'
+                WHERE query_id=? RETURNING staging_observed_due_at
+                """)) {
+            statement.setString(1, query);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                return rows.getObject(1, java.time.OffsetDateTime.class);
+            }
+        }
+    }
+
+    private static int lockObservedStagingRow(Connection connection, String query) throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                SELECT pg_backend_pid() FROM write_commit_journal WHERE query_id=? FOR UPDATE
+                """)) {
+            statement.setString(1, query);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                return rows.getInt(1);
+            }
+        }
+    }
+
     private static PGConnection listenToStaging(Connection connection) throws SQLException {
         try (var statement = connection.createStatement()) {
             long relation;

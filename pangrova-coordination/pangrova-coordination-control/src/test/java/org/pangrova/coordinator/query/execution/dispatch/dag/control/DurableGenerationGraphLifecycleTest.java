@@ -355,6 +355,18 @@ class DurableGenerationGraphLifecycleTest {
                 (ignored, method, args) -> call.invoke(method.getName(), args)));
     }
 
+    @Test
+    void temporalAdmissionUsesExactImmutableOriginalDurablePlanBytes() {
+        var graph = graph();
+        var stage = graph.requireStage(1);
+        var prepared = new DurablePartitionRequest.StageRequestPlan(stage, graph.modelSnapshots());
+        byte[] expected = java.util.Base64.getDecoder().decode(stage.planBase64());
+        byte[] first = prepared.canonicalPlanBytes();
+        assertThat(first).containsExactly(expected);
+        first[0] ^= 1;
+        assertThat(prepared.canonicalPlanBytes()).containsExactly(expected);
+    }
+
     private static GenerationStageGraph graph() {
         var schema = NamedStruct.newBuilder().addNames("id").setStruct(Type.Struct.newBuilder()
                 .setNullability(Type.Nullability.NULLABILITY_REQUIRED).addTypes(Type.newBuilder().setI64(

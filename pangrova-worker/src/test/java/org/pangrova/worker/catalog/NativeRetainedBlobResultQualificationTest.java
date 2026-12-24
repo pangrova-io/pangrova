@@ -81,7 +81,7 @@ class NativeRetainedBlobResultQualificationTest {
     @Test
     void rejectsAnOriginalOwnerReplacedWhileItsProofWasInFlight(@TempDir Path directory) throws Exception {
         var process = ProcessIncarnationStore.open(directory);
-        var fences = new WorkerAdmissionFences(process);
+        var fences = new WorkerAdmissionFences(process, () -> true);
         fences.observeEpoch(1L);
         var owner = ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
                 .setOwnerIncarnation("incarnation").setFencingToken(1).build();

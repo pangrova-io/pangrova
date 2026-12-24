@@ -1,9 +1,12 @@
 package org.pangrova.persistence.query.postgresql.transaction;
 
+import org.pangrova.persistence.jdbc.operation.JdbcOperations;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 
 import javax.sql.DataSource;
+import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.OffsetDateTime;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.UUID;
@@ -89,8 +92,57 @@ public final class JdbcObservedWriteStaging {
     }
 
     private boolean resolve(String sql, Claim claim, String declinedBy) throws SQLException {
-        try (var connection = dataSource.getConnection();
-                var statement = connection.prepareStatement(sql)) {
+        try (var connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                OffsetDateTime deadline = lockClaimDeadline(connection, claim);
+                if (deadline == null || !beforeDeadline(connection, deadline)) {
+                    connection.rollback();
+                    return false;
+                }
+                if (!resolveLocked(connection, sql, claim, declinedBy) || !beforeDeadline(connection, deadline)) {
+                    connection.rollback();
+                    return false;
+                }
+                connection.commit();
+                return true;
+            } catch (SQLException | RuntimeException | Error failure) {
+                JdbcOperations.rollbackAfterFailure(connection, failure);
+                throw failure;
+            }
+        }
+    }
+
+    private static OffsetDateTime lockClaimDeadline(Connection connection, Claim claim) throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                SELECT staging_observed_due_at FROM write_commit_journal
+                WHERE query_id = ? AND commit_fingerprint = ? AND staging_observed_claim_id = ?
+                FOR UPDATE
+                """)) {
+            statement.setString(1, claim.intent().queryId());
+            statement.setString(2, claim.intent().commitFingerprint());
+            statement.setObject(3, claim.id());
+            try (var rows = statement.executeQuery()) {
+                return rows.next() ? rows.getObject(1, OffsetDateTime.class) : null;
+            }
+        }
+    }
+
+    private static boolean beforeDeadline(Connection connection, OffsetDateTime deadline) throws SQLException {
+        // Read the backend wall clock only after the exact original claim row is held. The
+        // final check uses that same original deadline, even after the resolution clears it.
+        try (var statement = connection.prepareStatement("SELECT clock_timestamp() < ?::timestamptz")) {
+            statement.setObject(1, deadline);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) throw new SQLException("Missing write staging claim clock");
+                return rows.getBoolean(1);
+            }
+        }
+    }
+
+    private static boolean resolveLocked(Connection connection, String sql, Claim claim, String declinedBy)
+            throws SQLException {
+        try (var statement = connection.prepareStatement(sql)) {
             int bind = 1;
             if (declinedBy != null) {
                 statement.setString(bind++, declinedBy);

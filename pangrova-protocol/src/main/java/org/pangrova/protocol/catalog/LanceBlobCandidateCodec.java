@@ -2,6 +2,9 @@ package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
@@ -16,6 +19,7 @@ import org.pangrova.protocol.v2.RuntimeCommandType;
 
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -616,6 +620,13 @@ public final class LanceBlobCandidateCodec {
         }
 
         public LanceBlobCandidateSelection wireSelection() { return wire; }
+        /** Reopen the same previously selected extent inventory without reconstructing receipt identities. */
+        public LanceBlobExtentStageSeal.Inventory extentInventory() {
+            if (wire.getClosureProfileValue() != 2) {
+                throw new IllegalStateException("Original selection is not an extent profile");
+            }
+            return new LanceBlobExtentStageSeal.Inventory(wire.getInventory());
+        }
 
         @Override
         public boolean equals(Object other) {
@@ -662,6 +673,60 @@ public final class LanceBlobCandidateCodec {
         media.ifPresent(builder::setRetainedMedia);
         file.ifPresent(value -> builder.setRetainedFile(value.wire()));
         return new OriginalSelection(builder.build());
+    }
+
+    /** Retain the original canonical media and FILE inputs without exposing their wire variants to storage. */
+    public static OriginalSelection selectionFromRetainedInput(LanceBlobStageEvidence.Candidate candidate,
+            LanceBlobStageEvidence.Expected grant, byte[] retirement, Optional<LanceBlobAppendParent> parent,
+            Optional<LanceOriginalInputCohort.RetainedMedia> media, Optional<OriginalRetainedFile> file) {
+        return selection(candidate, grant, retirement, parent,
+                media.map(LanceOriginalInputCohort.RetainedMedia::wire), file);
+    }
+
+    /** Build observation selection from the same independently elected extent input and original retained members. */
+    public static OriginalSelection extentSelection(SourcePublicationReservation reservation,
+            LanceBlobExtentStageSeal.Inventory inventory, LanceBlobStageAuthority.ExtentInput input,
+            long metadataBudget, byte[] retirement, List<ExactReceipt> receipts) {
+        var request = input.request().wireRequest();
+        if (input.origin() instanceof LanceBlobExtentStageSeal.Genesis) {
+            return extentSelection(reservation.base().datasetUri(), inventory.wire(),
+                    request.getCreateReservation(), metadataBudget, retirement, receipts);
+        }
+        var allocation = request.getAllocation();
+        var media = allocation.hasRetainedMedia() ? Optional.of(allocation.getRetainedMedia())
+                : Optional.<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput>empty();
+        var file = allocation.hasRetainedFile() ? Optional.of(allocation.getRetainedFile())
+                : Optional.<org.pangrova.protocol.v2.OriginalArrowRetainedFileInput>empty();
+        return extentSelection(reservation.base().datasetUri(), inventory.wire(), request.getAppendBase(),
+                metadataBudget, retirement, receipts, media, file);
+    }
+
+    /** Verified original bounded observation. The transport wire remains the same exact receipt. */
+    public static final class ExtentObservation {
+        private final LanceBlobCandidateObserveResult wire;
+
+        private ExtentObservation(LanceBlobCandidateObserveResult wire) { this.wire = wire; }
+        public LanceBlobCandidateObserveResult wire() { return wire; }
+        public byte[] selectionSha256() { return wire.getSelectionSha256().toByteArray(); }
+        public byte[] sha256() { return org.pangrova.common.crypto.Sha256Digests.sha256().digest(wire.toByteArray()); }
+        public long rows() { return wire.getRows(); }
+        public void requireStoredObserver(SourcePrepareInvocation invocation) {
+            LanceBlobCandidateCodec.requireStoredObserver(invocation, wire);
+        }
+        public void requireObserverCall(OriginalObserverCall call, SourcePrepareInvocation invocation) {
+            requireResult(call.issue(invocation), wire);
+        }
+    }
+
+    /** Reopen the exact result of the existing independently issued observation request. */
+    public static ExtentObservation extentObserverResult(LanceBlobCandidateObserveRequest request,
+            LanceBlobCandidateObserveResult result) {
+        return new ExtentObservation(requireResult(request, result));
+    }
+
+    /** Reuse the sole canonical observation decoder and retained-selection verification. */
+    public static ExtentObservation requireOriginalExtentResult(OriginalSelection selection, byte[] original) {
+        return new ExtentObservation(requireOriginalResult(selection, original));
     }
 
     /** Reopen canonical original response bytes, preserving its precise selected candidate. */

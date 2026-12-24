@@ -6,7 +6,6 @@ import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
-import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import java.util.List;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 
@@ -119,6 +118,17 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
         public byte[] selectionSha256() { return observation.getSelectionSha256().toByteArray(); }
 
         public byte[] observationSha256() { return Sha256Digests.sha256().digest(observation.toByteArray()); }
+
+        public boolean hasOriginalObserver() { return observation.hasOriginalObserver(); }
+
+        public void requireStoredObserver(SourcePrepareInvocation observer) {
+            LanceBlobCandidateCodec.requireStoredObserver(observer, observation);
+        }
+
+        public void requireObserverCall(LanceBlobCandidateCodec.OriginalObserverCall call,
+                SourcePrepareInvocation observer) {
+            LanceBlobCandidateCodec.requireResult(call.issue(observer), observation);
+        }
     }
 
     /** Reopens the exact elected, versioned input cohort for canonical stage dispatch. */
@@ -165,11 +175,28 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
                 throw new IllegalArgumentException("Extent input requires its exact original CREATE or APPEND");
             }
         }
+
+        /** Recheck the original pre-validated APPEND's typed accepted parent inside the catalog transaction. */
+        public void requireOriginalAppendBase() {
+            var base = request.wireRequest().getAppendBase();
+            if (base.getClosureProfileValue() != 2 || !base.hasExtentRoot() || !base.hasExtentPack()) {
+                throw new IllegalStateException("Original extent append witness requires a typed accepted parent");
+            }
+        }
+
+        /** Check the root of the same typed APPEND allocation after the original retained parent lookup. */
+        public void requireOriginalAppendParent(AcceptedSourceClosure closure) {
+            requireOriginalAppendBase();
+            if (!closure.extentPack().root().equals(request.wireRequest().getAppendBase().getExtentRoot())) {
+                throw new IllegalStateException("Original extent append witness differs from actual accepted root");
+            }
+        }
     }
 
     /** The original durable prefix and, if present, the one exact terminal inventory. Not a publication grant. */
     record ExtentPrefix(LanceBlobExtentStageSeal.Initial initial,
-            List<CatalogObjectMembership.ExactReceipt> verified, Optional<LanceBlobStageInventory> terminal) {
+            List<CatalogObjectMembership.ExactReceipt> verified,
+            Optional<LanceBlobExtentStageSeal.Inventory> terminal) {
         public ExtentPrefix {
             Objects.requireNonNull(initial);
             verified = List.copyOf(verified);
@@ -192,15 +219,14 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
     /** Resolve bounded exact selected tail receipts only through their original accepted member owner. */
     default SourceExactClosureAuthority.ExtentSelectedMembers selectOriginalExtentAppendMembers(
             SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant,
-            List<org.pangrova.protocol.v2.LanceBlobMemberProof> proofs) {
+            List<LanceBlobMemberProofVerifier.MemberProof> proofs) {
         throw new UnsupportedOperationException("Original extent append member witness is unavailable");
     }
 
     /** Resolve an authenticated prior pack link within the same original write owner. */
-    default org.pangrova.protocol.v2.LanceBlobExtentPackReference resolveOriginalExtentAppendAncestor(
+    default SourceExactClosureAuthority.ExtentAncestor resolveOriginalExtentAppendAncestor(
             SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant,
-            org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
-            org.pangrova.protocol.v2.LanceBlobExtentPriorNeed need) {
+            SourceExactClosureAuthority.ExtentAncestorRequest request) {
         throw new UnsupportedOperationException("Original extent append ancestor witness is unavailable");
     }
 
@@ -218,7 +244,8 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
         throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
     }
 
-    default Optional<LanceBlobStageInventory> reopenExtentBlobInventory(SourcePublicationReservation reservation) {
+    default Optional<LanceBlobExtentStageSeal.Inventory> reopenExtentBlobInventory(
+            SourcePublicationReservation reservation) {
         throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
     }
 
@@ -227,7 +254,7 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
         throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
     }
 
-    default LanceBlobStageInventory finalizeExtentBlobStage(SourcePublicationReservation reservation,
+    default LanceBlobExtentStageSeal.Inventory finalizeExtentBlobStage(SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, byte[] originalResponse) {
         throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
     }
@@ -255,12 +282,13 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
         throw new UnsupportedOperationException("Original Blob extent observer is unavailable");
     }
 
-    default LanceBlobCandidateObserveResult observeExtentBlobCandidate(SourcePublicationReservation reservation,
+    default LanceBlobCandidateCodec.ExtentObservation observeExtentBlobCandidate(
+            SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, LanceBlobCandidateCodec.OriginalObserverCall call, byte[] response) {
         throw new UnsupportedOperationException("Original Blob extent observer is unavailable");
     }
 
-    default Optional<LanceBlobCandidateObserveResult> reopenExtentBlobCandidate(
+    default Optional<LanceBlobCandidateCodec.ExtentObservation> reopenExtentBlobCandidate(
             SourcePublicationReservation reservation) {
         throw new UnsupportedOperationException("Original Blob extent observer is unavailable");
     }

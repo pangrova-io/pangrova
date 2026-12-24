@@ -7,9 +7,12 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
+import org.pangrova.protocol.v2.LanceSourceClosureProfile;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.protocol.v2.LanceBlobStageInventory.Member;
 
@@ -18,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.List;
@@ -51,9 +55,134 @@ public final class LanceBlobStageEvidence {
     public LanceBlobStageInventory inventory() {
         return inventory;
     }
+    /**
+     * Exact durable parent header evidence, after the original store independently joined its producer
+     * and observer. The wire payload is private; this does not grant access or advance visibility.
+     */
+    public static final class StoredParentEvidence {
+        private static final int MAX_OBSERVATION_BYTES = 1024;
+        private static final int EXTENT_WIRE = LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK_VALUE;
+        private final AcceptedSourceSnapshot reference;
+        private final LanceBlobStageInventory inventory;
+        private final LanceBlobCandidateObserveResult observation;
+
+        private StoredParentEvidence(AcceptedSourceSnapshot reference, LanceBlobStageInventory inventory,
+                LanceBlobCandidateObserveResult observation) {
+            this.reference = reference;
+            this.inventory = inventory;
+            this.observation = observation;
+        }
+
+        /** Validate the canonical retained producer and original independently drained observer. */
+        public static StoredParentEvidence decode(AcceptedSourceSnapshot reference, byte[] rawInventory,
+                byte[] rawObservation, int memberCount, long rows, byte[] selectionSha256, String observerId,
+                byte[] observerRequest) {
+            try {
+                if (rawInventory == null || rawInventory.length == 0 || rawInventory.length > MAX_WIRE
+                        || rawObservation == null || rawObservation.length == 0
+                        || rawObservation.length > MAX_OBSERVATION_BYTES) throw invalidParent();
+                var inventory = LanceBlobStageInventory.parseFrom(rawInventory);
+                var observation = LanceBlobCandidateObserveResult.parseFrom(rawObservation);
+                if (!Arrays.equals(rawInventory, inventory.toByteArray())
+                        || !inventory.getUnknownFields().asMap().isEmpty()
+                        || inventory.getMembersCount() != memberCount || inventory.getBlobFieldIdsCount() != 1
+                        || inventory.getBlobFieldIds(0) < 0 || inventory.getVersion() != reference.version()
+                        || inventory.getRows() != rows || !inventory.getPublicationIntentSha256().equals(
+                                ByteString.copyFrom(HexFormat.of().parseHex(reference.membershipId())))
+                        || !inventory.getPhysicalSchemaSha256().equals(ByteString.copyFrom(reference.schemaSha256()))
+                        || inventory.getSemanticSchemaSha256().size() != 32
+                        || inventory.getInventorySha256().size() != 32) {
+                    throw invalidParent();
+                }
+                if (!Arrays.equals(rawObservation, observation.toByteArray())
+                        || !observation.getUnknownFields().asMap().isEmpty() || !observation.getSdkJoined()
+                        || !observation.getInventorySha256().equals(inventory.getInventorySha256())
+                        || !observation.getPhysicalSchemaSha256().equals(inventory.getPhysicalSchemaSha256())
+                        || !observation.getSemanticSchemaSha256().equals(inventory.getSemanticSchemaSha256())
+                        || observation.getRows() != inventory.getRows() || observation.getFieldRowsCount() != 1
+                        || !observation.getFieldRows(0).getUnknownFields().asMap().isEmpty()
+                        || !observation.getFieldRows(0).hasFieldId()
+                        || observation.getFieldRows(0).getFieldId() != inventory.getBlobFieldIds(0)
+                        || observation.getSelectionSha256().size() != 32
+                        || !observation.getSelectionSha256().equals(ByteString.copyFrom(selectionSha256))
+                        || !observation.hasOriginalObserver()
+                        || !observation.getOriginalObserver().getInvocationId().equals(observerId)
+                        || !observation.getOriginalObserver().getRequestSha256().equals(
+                                ByteString.copyFrom(observerRequest))) {
+                    throw invalidParent();
+                }
+                return new StoredParentEvidence(reference, inventory, observation);
+            } catch (InvalidProtocolBufferException malformed) {
+                throw new IllegalStateException("Malformed original accepted Blob extent evidence", malformed);
+            }
+        }
+
+        public ByteString semanticSchema() { return inventory.getSemanticSchemaSha256(); }
+
+        /** The original accepted P2 root and its independently retained physical pack. */
+        public record AcceptedExtent(AcceptedSourceClosure closure, LanceBlobExtentStageSeal.PriorExtent prior) {}
+
+        /** Preserve the original stored P2 inventory and candidate observation seal checks. */
+        public AcceptedExtent extent(ExactReceipt manifest, ExactReceipt pack,
+                long dataObjects, Long dataBytes, String sealedSha256) {
+            var observed = observation.getFieldRows(0);
+            if (dataBytes == null || pack == null || inventory.getClosureProfileValue() != EXTENT_WIRE
+                    || !inventory.hasProducerExtentRoot() || observation.getClosureProfileValue() != EXTENT_WIRE
+                    || !observed.hasExtentRoot() || !observed.getRowsSha256().isEmpty()
+                    || inventory.hasProducerSegmentSeal() || inventory.hasProducerTreeSeal()
+                    || observed.hasSegmentSeal() || observed.hasTreeSeal()
+                    || inventory.getOriginalInitialInventorySha256().size() != 32
+                    || inventory.getVerifiedPrefixReceiptsSha256().size() != 32
+                    || inventory.getProducerExtentRowRootSha256().size() != 32
+                    || inventory.getMembersCount() < 4 || inventory.getMembersCount() > MAX_MEMBERS) {
+                throw invalidParent();
+            }
+            LanceBlobExtentStageSeal.storedInventory(inventory.toByteArray());
+            var root = inventory.getProducerExtentRoot();
+            var packMember = inventory.getMembers(inventory.getMembersCount() - 1);
+            if (packMember.getRole() != Member.Role.EXTENT_PACK || !packMember.getUnknownFields().asMap().isEmpty()
+                    || !packMember.getSha256().equals(root.getPackSha256())
+                    || !pack.uri().equals(reference.datasetUri() + "/" + packMember.getRelativePath())
+                    || packMember.getSizeBytes() != root.getPackBytes() || !root.equals(observed.getExtentRoot())
+                    || root.getRows() != inventory.getRows() || root.getDataObjects() != dataObjects
+                    || root.getDataBytes() != dataBytes || root.getBlobFieldId() != inventory.getBlobFieldIds(0)
+                    || !root.getRowRootSha256().equals(inventory.getProducerExtentRowRootSha256())
+                    || !Sha256Digests.equalSha256(sealedSha256, pack.sha256())) {
+                throw invalidParent();
+            }
+            return new AcceptedExtent(AcceptedSourceClosure.extentPack(reference, manifest, root, pack),
+                    new LanceBlobExtentStageSeal.PriorExtent(reference.membershipId(), root.getSourceScopeSha256(),
+                            reference.version(), root.getRows(), root.getBlobFieldId(),
+                            inventory.getSemanticSchemaSha256(),
+                            root.getDataObjects(), root.getDataBytes(), root.getPackSha256()));
+        }
+
+        /** Original bounded V1 parent only, before migration to the P2 extent format. */
+        public AcceptedField requireLegacy(long baseRows, long dataObjects,
+                Long dataBytes, ExactReceipt pack) {
+            var field = acceptedField(reference, inventory.toByteArray());
+            var observed = observation.getFieldRows(0);
+            if (dataBytes != null || pack != null || dataObjects <= 0 || dataObjects > LanceBlobAppendParent.MAX_MEMBERS
+                    || inventory.getRows() != baseRows || field.rows() != inventory.getRows()
+                    || field.id() != inventory.getBlobFieldIds(0) || observation.getClosureProfileValue() != 0
+                    || observed.hasExtentRoot() || observed.getRowsSha256().size() != 32
+                    || (inventory.hasProducerSegmentSeal()
+                            && !inventory.getProducerSegmentSeal().equals(observed.getSegmentSeal()))
+                    || (inventory.hasProducerTreeSeal()
+                            && !inventory.getProducerTreeSeal().equals(observed.getTreeSeal()))) {
+                throw invalidParent();
+            }
+            return field;
+        }
+
+        private static IllegalStateException invalidParent() {
+            return new IllegalStateException("Original accepted Blob extent parent evidence is unavailable or differs");
+        }
+    }
+
     /** Exact stored member identity; no generated protocol class is needed by the catalog ledger. */
     public record MemberSummary(String role, String relativePath, long sizeBytes, String sha256) {
-        private static MemberSummary of(Member member) {
+        static MemberSummary of(Member member) {
             return new MemberSummary(member.getRole().name(), member.getRelativePath(),
                     member.getSizeBytes(), HexFormat.of().formatHex(member.getSha256().toByteArray()));
         }

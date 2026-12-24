@@ -20,9 +20,12 @@ import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.v2.LancePartitionReadReceipts;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
+import org.pangrova.protocol.v2.LanceWriteBinding;
+import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.OriginalArrowInputAllocation;
 import org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput;
 import org.pangrova.protocol.v2.OriginalArrowRetainedFileInput;
+import org.pangrova.protocol.v2.WriteOutputBinding;
 
 import java.util.HexFormat;
 
@@ -128,6 +131,47 @@ class LanceBlobExtentProfileTest {
                 .newBuilder().setRetainedFile(newerFile).build()));
         LanceBlobExtentProfile.requireLegacyReceipts(LancePartitionReadReceipts.getDefaultInstance());
         LanceBlobExtentProfile.requireLegacySnapshot(AcceptedSourceSnapshotRef.getDefaultInstance());
+    }
+
+    @Test
+    void privateOssExtentAppendRouteRequiresOriginalCanonicalTypedBase() {
+        var base = snapshot(2, INTENT);
+        var oss = new AcceptedSourceSnapshot(base.deployment(), base.tenant(), base.tableId(),
+                base.generation(), "oss://bucket/db/t", base.version(), base.manifestRelativePath(),
+                base.manifestSha256(), base.schemaSha256(), base.manifestSize(), base.namingScheme(),
+                base.membershipId(), base.acceptedOriginRevision(), base.exactRevisionScopeSha256());
+        var binding = LanceWriteBinding.newBuilder().setDatasetUri(oss.datasetUri()).setCatalog(CATALOG)
+                .setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND)
+                .setExpectedReadVersion(oss.version()).setBaseSnapshot(SourceSnapshotCodec.encodeExtent(oss, CATALOG))
+                .setSchemaFenceSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(oss.schemaSha256())))
+                .setOriginalInputAllocation(OriginalArrowInputAllocation.newBuilder().setMaximumRows(4096))
+                .build();
+        java.util.function.Function<LanceWriteBinding, byte[]> wire =
+                value -> WriteOutputBinding.newBuilder().setLance(value).build().toByteArray();
+        assertThat(LanceBlobExtentProfile.isOriginalOssExtentAppend(wire.apply(binding))).isTrue();
+        assertThat(LanceBlobExtentProfile.isOriginalOssExtentAppend(wire.apply(binding.toBuilder()
+                .setDatasetUri("s3://bucket/db/t").build()))).isFalse();
+        assertThat(LanceBlobExtentProfile.isOriginalOssExtentAppend(wire.apply(binding.toBuilder()
+                .setBaseSnapshot(SourceSnapshotCodec.encode(oss, CATALOG)).build()))).isFalse();
+        assertThat(LanceBlobExtentProfile.isOriginalOssExtentAppend(WriteOutputBinding.getDefaultInstance()
+                .toByteArray())).isFalse();
+        assertThatThrownBy(() -> LanceBlobExtentProfile.isOriginalOssExtentAppend(new byte[]{(byte) 0x80}))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (var invalid : new LanceWriteBinding[]{
+                binding.toBuilder().clearOriginalInputAllocation().build(),
+                binding.toBuilder().setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE).build(),
+                binding.toBuilder().setExpectedReadVersion(3).build(),
+                binding.toBuilder().setCatalog(CATALOG.toBuilder().setCatalogRevision(4)).build(),
+                binding.toBuilder().setSchemaFenceSha256(binding.getSchemaFenceSha256().toBuilder()
+                        .setDigest(digest("wrong schema"))).build(),
+                binding.toBuilder().setOriginalInputAllocation(binding.getOriginalInputAllocation().toBuilder()
+                        .setRetainedFile(OriginalArrowRetainedFileInput.getDefaultInstance())).build(),
+                binding.toBuilder().setOriginalInputAllocation(binding.getOriginalInputAllocation().toBuilder()
+                        .setRetainedMedia(OriginalArrowRetainedMediaInput.getDefaultInstance())).build()}) {
+            assertThatThrownBy(() -> LanceBlobExtentProfile.isOriginalOssExtentAppend(wire.apply(invalid)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
     }
 
     private static void assertLegacyFailure(Runnable call) {

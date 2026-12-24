@@ -56,8 +56,31 @@ public final class NativeLanceBlobCodec {
     /** Canonical original accepted root, with an exact pack receipt only for pack/proof mode. */
     public static LanceBlobExtentPackReference extentPackReference(
             SourceExactClosureAuthority.ExtentReadSnapshot held, CatalogExecutionBinding catalog, boolean includePack) {
-        var snapshot = held.snapshot().reference();
-        var extent = held.closure().extentPack();
+        return extentPackReference(held.snapshot().reference(), held.closure(), catalog, includePack);
+    }
+
+    /** Encode an already authorized ancestor with the original request catalog. */
+    public static LanceBlobExtentPackReference extentAncestorReference(SourceExactClosureAuthority.ExtentAncestor held,
+            SourceExactClosureAuthority.ExtentAncestorRequest request) {
+        var encoded = extentPackReference(held.reference(), held.closure(), request.catalog(), true);
+        if (held.reference().version() != request.version()
+                || !Sha256Digests.equalSha256(request.receiptSha256(),
+                        Sha256Digests.sha256Hex(encoded.getPack().toByteArray()))) {
+            throw new IllegalArgumentException("Original ancestor differs from its authenticated prior link");
+        }
+        return encoded;
+    }
+
+    /** Original exact encoded receipt digest used by catalog range validation. */
+    public static String extentPackReceiptSha256(AcceptedSourceSnapshot reference,
+            AcceptedSourceClosure.ExtentPack pack) {
+        return Sha256Digests.sha256Hex(NativeDatasetReadReceiptCodec.encodeObject(reference.datasetUri(), pack.pack())
+                .toByteArray());
+    }
+
+    private static LanceBlobExtentPackReference extentPackReference(AcceptedSourceSnapshot snapshot,
+            AcceptedSourceClosure closure, CatalogExecutionBinding catalog, boolean includePack) {
+        var extent = closure.extentPack();
         var value = LanceBlobExtentPackReference.newBuilder()
                 .setSnapshot(SourceSnapshotCodec.encodeExtent(snapshot, catalog)).setRoot(extent.root());
         if (includePack) {

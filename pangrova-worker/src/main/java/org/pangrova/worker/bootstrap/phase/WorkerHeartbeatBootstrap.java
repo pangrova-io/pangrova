@@ -62,14 +62,11 @@ public final class WorkerHeartbeatBootstrap {
             }
         });
         sender.setFencedCallback(() -> refs.taskManager().fenceAdmission());
+        sender.setDegradationCallback(() -> refs.taskManager().suspendMembershipAdmission());
+        sender.setRecoveryCallback(() -> refs.taskManager().resumeMembershipAdmission());
         sender.setReRegistrationCallback(() -> {
-            try {
-                register(config, refs);
-                LOG.info("event=heartbeat_triggered_reregistration workerId={}", config.workerId());
-            } catch (Exception e) {
-                LOG.warn("event=heartbeat_reregistration_failed workerId={} error={}",
-                        config.workerId(), e.getMessage());
-            }
+            register(config, refs);
+            LOG.info("event=heartbeat_triggered_reregistration workerId={}", config.workerId());
         });
         return sender;
     }
@@ -83,27 +80,28 @@ public final class WorkerHeartbeatBootstrap {
             LOG.info("event=phase_skipped phase=registration reason=no_coordinator_url");
             return;
         }
+        var request = registrationRequest(config, refs);
         WorkerRegistrationClient client = refs.registrationClient();
         boolean ownsNewClient = client == null;
         if (ownsNewClient) {
             client = new WorkerRegistrationClient(
                     coordinatorUrl, config.internalAuthSecret());
         }
-        org.pangrova.protocol.rest.worker.WorkerRegistrationRequest request =
-                registrationRequest(config, refs);
         long coordinatorEpoch;
         try {
             coordinatorEpoch = attemptRegistration(client, request, config);
-        } catch (RuntimeException e) {
-            if (ownsNewClient) {
-                client.close();
+            refs.setRegistrationClient(client);
+            if (refs.taskManager() != null) {
+                refs.taskManager().observeControlEpoch(coordinatorEpoch);
             }
-            throw e;
+        } catch (RuntimeException failure) {
+            if (ownsNewClient) {
+                // Even an unknown result owns the attempted incarnation until exact withdrawal.
+                if (client.hasAttemptedRegistration()) refs.setRegistrationClient(client);
+                else client.close();
+            }
+            throw failure;
         }
-        if (refs.taskManager() != null) {
-            refs.taskManager().observeControlEpoch(coordinatorEpoch);
-        }
-        refs.setRegistrationClient(client);
         LOG.info("event=registration_sent coordinatorUrl={} coordinatorEpoch={}",
                 coordinatorUrl, coordinatorEpoch);
     }
@@ -182,6 +180,8 @@ public final class WorkerHeartbeatBootstrap {
         for (int attempt = 1; attempt <= retry.maxAttempts(); attempt++) {
             try {
                 return client.register(request).requireCoordinatorEpoch();
+            } catch (org.pangrova.worker.exception.WorkerMembershipFencedException terminal) {
+                throw terminal;
             } catch (Exception e) {
                 handleRegistrationFailure(e, attempt, retry, backoff, config);
             }
