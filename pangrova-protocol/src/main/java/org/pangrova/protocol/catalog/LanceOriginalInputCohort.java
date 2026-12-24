@@ -178,6 +178,11 @@ public final class LanceOriginalInputCohort {
 
         public long rows() { return wireRequest.getRows(); }
 
+        public boolean externalRetainedMedia() {
+            var allocation = wireRequest.getAllocation();
+            return allocation.hasRetainedMedia() && allocation.getRetainedMedia().getExternalReference();
+        }
+
         public byte[] sha256() { return Sha256Digests.sha256().digest(wireRequest.toByteArray()); }
 
         /** Exact selected carrier/payload proof plan from the same elected retained-media input. */

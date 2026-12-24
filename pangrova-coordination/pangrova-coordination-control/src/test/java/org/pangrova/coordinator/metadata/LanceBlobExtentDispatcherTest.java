@@ -184,7 +184,8 @@ class LanceBlobExtentDispatcherTest {
                         assertThat(issued.compareAndSet(null, grant)).isTrue();
                         yield grant;
                     }
-                    case "reopenExtentBlobInventory" -> Optional.ofNullable(durable.get());
+                    case "reopenExtentBlobInventory" -> Optional.ofNullable(durable.get())
+                            .map(value -> LanceBlobExtentStageSeal.storedView(value.toByteArray()));
                     case "observeExtentBlobInitial" -> {
                         var observed = LanceBlobExtentStageSeal.initial(reservation, GRANT, origin,
                                 (byte[]) arguments[2]);
@@ -259,7 +260,7 @@ class LanceBlobExtentDispatcherTest {
         var calls = java.util.Collections.synchronizedList(new ArrayList<RuntimeCommandType>());
         var proof = new AtomicReference<byte[]>();
         var observerGrant = new AtomicReference<ObserverGrant>();
-        var observation = new AtomicReference<LanceBlobCandidateObserveResult>();
+        var observation = new AtomicReference<LanceBlobCandidateCodec.ExtentObservation>();
         var prepared = new AtomicInteger();
         var manifest = verified.get(0);
         var snapshot = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "incarnation", 3),
@@ -274,7 +275,8 @@ class LanceBlobExtentDispatcherTest {
                 LanceBlobStageAuthority.class.getClassLoader(), new Class<?>[]{LanceBlobStageAuthority.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
                     case "reopenExtentBlobStage" -> Optional.of(grant);
-                    case "reopenExtentBlobInventory" -> Optional.of(terminal);
+                    case "reopenExtentBlobInventory" -> Optional.of(
+                            LanceBlobExtentStageSeal.storedView(terminal.toByteArray()));
                     case "reopenBlobMember" -> {
                         int ordinal = (Integer) arguments[1];
                         yield new Progress(ordinal, CatalogWriteObjectState.VERIFIED,
@@ -311,9 +313,9 @@ class LanceBlobExtentDispatcherTest {
                         var call = (LanceBlobCandidateCodec.OriginalObserverCall) arguments[2];
                         assertThat(arguments[1]).isEqualTo(issued);
                         var observed = LanceBlobCandidateObserveResult.parseFrom((byte[]) arguments[3]);
-                        LanceBlobCandidateCodec.requireResult(call.issue(issued), observed);
-                        assertThat(observation.compareAndSet(null, observed)).isTrue();
-                        yield observed;
+                        var result = LanceBlobCandidateCodec.extentObserverResult(call.issue(issued), observed);
+                        assertThat(observation.compareAndSet(null, result)).isTrue();
+                        yield result;
                     }
                     case "prepareExtentBlobPublication" -> {
                         assertThat(observation.get()).isNotNull();
@@ -453,16 +455,19 @@ class LanceBlobExtentDispatcherTest {
                 LanceBlobStageAuthority.class.getClassLoader(), new Class<?>[]{LanceBlobStageAuthority.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
                     case "reopenExtentBlobStage" -> Optional.of(grant);
-                    case "reopenExtentBlobInventory" -> Optional.of(durable.get());
+                    case "reopenExtentBlobInventory" -> Optional.of(
+                            LanceBlobExtentStageSeal.storedView(durable.get().toByteArray()));
                     case "reopenBlobMember" -> memberProgress((Integer) arguments[1], verified, state.get());
                     case "verifiedExtentBlobPrefix" -> new ExtentPrefix(initial, verified,
-                            durable.get().hasProducerExtentRoot() ? Optional.of(durable.get()) : Optional.empty());
+                            durable.get().hasProducerExtentRoot()
+                                    ? Optional.of(LanceBlobExtentStageSeal.storedView(durable.get().toByteArray()))
+                                    : Optional.empty());
                     case "finalizeExtentBlobStage" -> {
                         var raw = (byte[]) arguments[2];
                         var finalValue = LanceBlobExtentStageSeal.finalInventory(reservation, GRANT, initial,
                                 prior, verified, raw);
                         assertThat(durable.compareAndSet(initial.inventory(), finalValue)).isTrue();
-                        yield finalValue;
+                        yield LanceBlobExtentStageSeal.storedView(finalValue.toByteArray());
                     }
                     case "startBlobMember" -> {
                         assertThat(arguments[1]).isEqualTo(3);

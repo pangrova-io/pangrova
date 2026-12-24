@@ -72,7 +72,8 @@ import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
 import org.pangrova.protocol.catalog.LanceBlobMemberProofVerifier.MemberProof;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal;
-import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal.Inventory;
+import org.pangrova.protocol.catalog.LanceBlobCandidateCodec.ExtentObservation;
 import org.pangrova.protocol.catalog.LanceInitialOssBlobDefinition;
 import org.pangrova.protocol.catalog.SourceMutationOutput;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -5342,14 +5343,12 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     private static void requireExtentInventory(SourcePublicationReservation reservation,
-            OriginalExtentStage original, LanceBlobStageInventory wire) {
-        if (wire.getRows() != Math.addExact(reservation.base().rows(), original.input().request().rows())) {
+            OriginalExtentStage original, Inventory wire) {
+        if (wire.rows() != Math.addExact(reservation.base().rows(), original.input().request().rows())) {
             throw new IllegalArgumentException("Extent stage rows differ from the original elected input");
         }
-        var allocation = original.input().request().wireRequest().getAllocation();
-        if (allocation.hasRetainedMedia() && allocation.getRetainedMedia().getExternalReference()
-                && wire.getMembersList().stream().anyMatch(member ->
-                        member.getRole() == LanceBlobStageInventory.Member.Role.MEDIA)) {
+        if (original.input().request().externalRetainedMedia()
+                && wire.members().stream().anyMatch(member -> "MEDIA".equals(member.role()))) {
             throw new IllegalArgumentException("Original external media must not issue a newly copied member");
         }
     }
@@ -5360,24 +5359,24 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var stage = originalExtentStage(c, reservation);
             var initial = JdbcLanceBlobStages.observeExtentInitial(c, reservation, invocation,
                     stage.input().origin(), raw);
-            requireExtentInventory(reservation, stage, initial.inventory());
+            requireExtentInventory(reservation, stage, initial.view());
             return initial;
         });
     }
 
-    @Override public Optional<LanceBlobStageInventory> reopenExtentBlobInventory(SourcePublicationReservation reservation) {
+    @Override public Optional<Inventory> reopenExtentBlobInventory(SourcePublicationReservation reservation) {
         return blobStageTransaction(reservation, c -> {
             var stage = originalExtentStage(c, reservation);
             var wire = JdbcLanceBlobStages.reopenExtentInventory(c, reservation);
             if (wire.isPresent()) {
                 var inventory = wire.orElseThrow();
                 requireExtentInventory(reservation, stage, inventory);
-                if (inventory.hasProducerExtentRoot()) {
+                if (inventory.terminal()) {
                     JdbcLanceBlobStages.verifiedExtentPrefix(c, reservation, stage.grant().invocation(),
                             stage.input().origin());
                 } else {
                     LanceBlobExtentStageSeal.initial(reservation, stage.grant().expected(), stage.input().origin(),
-                            inventory.toByteArray());
+                            inventory.encoded());
                 }
             }
             return wire;
@@ -5389,12 +5388,12 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return blobStageTransaction(reservation, c -> {
             var stage = originalExtentStage(c, reservation);
             var prefix = JdbcLanceBlobStages.verifiedExtentPrefix(c, reservation, invocation, stage.input().origin());
-            requireExtentInventory(reservation, stage, prefix.initial().inventory());
+            requireExtentInventory(reservation, stage, prefix.initial().view());
             return new LanceBlobStageAuthority.ExtentPrefix(prefix.initial(), prefix.verified(), prefix.terminal());
         });
     }
 
-    @Override public LanceBlobStageInventory finalizeExtentBlobStage(SourcePublicationReservation reservation,
+    @Override public Inventory finalizeExtentBlobStage(SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, byte[] raw) {
         return blobStageTransaction(reservation, c -> {
             var stage = originalExtentStage(c, reservation);
@@ -5452,14 +5451,14 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
-    @Override public org.pangrova.protocol.v2.LanceBlobCandidateObserveResult observeExtentBlobCandidate(
+    @Override public ExtentObservation observeExtentBlobCandidate(
             SourcePublicationReservation reservation, SourcePrepareInvocation invocation,
             org.pangrova.protocol.catalog.LanceBlobCandidateCodec.OriginalObserverCall original, byte[] response) {
         return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.observeExtentCandidate(c, reservation,
                 invocation, original, response, originalExtentStage(c, reservation).input()));
     }
 
-    @Override public Optional<org.pangrova.protocol.v2.LanceBlobCandidateObserveResult> reopenExtentBlobCandidate(
+    @Override public Optional<ExtentObservation> reopenExtentBlobCandidate(
             SourcePublicationReservation reservation) {
         return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.reopenExtentStage(c, reservation).isEmpty()
                 ? Optional.empty() : JdbcLanceBlobStages.extentCandidate(c, reservation,

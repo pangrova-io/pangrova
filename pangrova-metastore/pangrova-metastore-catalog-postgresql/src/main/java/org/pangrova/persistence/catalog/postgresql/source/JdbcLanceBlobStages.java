@@ -13,7 +13,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority.StageGrant;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority.ObservedCandidate;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority.ExtentInput;
-import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
+import org.pangrova.protocol.catalog.LanceBlobCandidateCodec.ExtentObservation;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec.OriginalSelection;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority.Progress;
@@ -21,8 +21,7 @@ import org.pangrova.protocol.catalog.LanceBlobStageRetirement;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence.Expected;
 import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal;
-import org.pangrova.protocol.catalog.LanceBlobStageMemberCodec;
-import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal.Inventory;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 
@@ -34,7 +33,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Optional;
 import java.util.List;
-import java.util.HexFormat;
 import java.util.function.IntFunction;
 import java.util.UUID;
 
@@ -46,23 +44,19 @@ final class JdbcLanceBlobStages {
             byte[] observation, byte[] selectionSha256, String observerEndpoint,
             Optional<SourcePrepareInvocation> observer) {}
 
-    private record MemberFacts(LanceBlobStageInventory inventory, IntFunction<ExactObjectRevision.Target> targets) {
-        int memberCount() { return inventory.getMembersCount(); }
-        LanceBlobStageEvidence.MemberSummary member(int ordinal) {
-            var value = inventory.getMembers(ordinal);
-            return new LanceBlobStageEvidence.MemberSummary(value.getRole().name(), value.getRelativePath(),
-                    value.getSizeBytes(), HexFormat.of().formatHex(value.getSha256().toByteArray()));
-        }
+    private record MemberFacts(int memberCount, IntFunction<LanceBlobStageEvidence.MemberSummary> members,
+            IntFunction<ExactObjectRevision.Target> targets) {
+        LanceBlobStageEvidence.MemberSummary member(int ordinal) { return members.apply(ordinal); }
         ExactObjectRevision.Target target(int ordinal) { return targets.apply(ordinal); }
     }
 
     private static MemberFacts facts(LanceBlobStageEvidence legacy) {
-        return new MemberFacts(legacy.inventory(), legacy::target);
+        return new MemberFacts(legacy.memberCount(), legacy::member, legacy::target);
     }
 
-    private static MemberFacts extentFacts(SourcePublicationReservation reservation, LanceBlobStageInventory wire) {
-        return new MemberFacts(wire, ordinal -> LanceBlobStageMemberCodec.target(reservation.base().datasetUri(),
-                reservation.exactRevisionScopeSha256(), wire.getMembers(ordinal)));
+    private static MemberFacts extentFacts(SourcePublicationReservation reservation, Inventory inventory) {
+        return new MemberFacts(inventory.memberCount(), inventory::member,
+                ordinal -> inventory.target(reservation, ordinal));
     }
 
     private record CandidateSelection(LanceBlobStageEvidence.Candidate candidate,
@@ -316,14 +310,14 @@ final class JdbcLanceBlobStages {
         var stage = requireExtentStage(c, reservation, invocation);
         var initial = LanceBlobExtentStageSeal.initial(reservation, stage.issued().expected(), prior, response);
         if (stage.inventory() != null) {
-            var stored = LanceBlobExtentStageSeal.storedInventory(stage.inventory());
-            var original = stored.hasProducerExtentRoot()
+            var stored = LanceBlobExtentStageSeal.storedView(stage.inventory());
+            var original = stored.terminal()
                     ? LanceBlobExtentStageSeal.recoverInitial(reservation, stage.issued().expected(),
                             prior, stage.inventory())
                     : LanceBlobExtentStageSeal.initial(reservation, stage.issued().expected(), prior,
                             stage.inventory());
             if (!initial.rawSha256().equals(original.rawSha256())
-                    || !initial.inventory().equals(original.inventory())) {
+                    || !initial.view().equals(original.view())) {
                 throw new IllegalArgumentException("Original Blob extent prefix changed on replay");
             }
             return original;
@@ -333,25 +327,25 @@ final class JdbcLanceBlobStages {
                 WHERE fingerprint=? AND inventory_bytes IS NULL
                 """)) {
             update.setBytes(1, response);
-            update.setInt(2, initial.inventory().getMembersCount());
+            update.setInt(2, initial.view().memberCount());
             update.setString(3, reservation.fingerprint());
             if (update.executeUpdate() != 1) {
                 throw new IllegalStateException("Original Blob extent prefix lost its owner");
             }
         }
-        reserveMembers(c, reservation, extentFacts(reservation, initial.inventory()), 0);
+        reserveMembers(c, reservation, extentFacts(reservation, initial.view()), 0);
         return initial;
     }
 
     /** Fenced original stored P2 inventory; no flat receipt or new grant. */
-    static Optional<LanceBlobStageInventory> reopenExtentInventory(Connection c,
+    static Optional<Inventory> reopenExtentInventory(Connection c,
             SourcePublicationReservation reservation) throws SQLException {
         var stage = read(c, reservation);
         if (stage.isEmpty()) return Optional.empty();
         if (stage.orElseThrow().protocol() != 2) {
             throw new IllegalStateException("Original Blob stage is not extent profile");
         }
-        return Optional.ofNullable(stage.orElseThrow().inventory()).map(LanceBlobExtentStageSeal::storedInventory);
+        return Optional.ofNullable(stage.orElseThrow().inventory()).map(LanceBlobExtentStageSeal::storedView);
     }
 
     private static Stage requireExtentStage(Connection c, SourcePublicationReservation reservation,
@@ -367,31 +361,31 @@ final class JdbcLanceBlobStages {
     }
 
     record ExtentPrefix(LanceBlobExtentStageSeal.Initial initial, List<ExactReceipt> verified,
-            Optional<LanceBlobStageInventory> terminal) {}
+            Optional<Inventory> terminal) {}
 
     static ExtentPrefix verifiedExtentPrefix(Connection c, SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, LanceBlobExtentStageSeal.Origin prior) throws SQLException {
         var stage = requireExtentStage(c, reservation, invocation);
-        var wire = LanceBlobExtentStageSeal.storedInventory(stage.inventory());
-        var initial = wire.hasProducerExtentRoot()
+        var wire = LanceBlobExtentStageSeal.storedView(stage.inventory());
+        var initial = wire.terminal()
                 ? LanceBlobExtentStageSeal.recoverInitial(reservation, stage.issued().expected(), prior,
                         stage.inventory())
                 : LanceBlobExtentStageSeal.initial(reservation, stage.issued().expected(), prior, stage.inventory());
         var verified = verifiedMembers(c, reservation, extentFacts(reservation, wire),
-                initial.inventory().getMembersCount());
-        var terminal = wire.hasProducerExtentRoot()
-                ? Optional.of(LanceBlobExtentStageSeal.finalInventory(reservation, stage.issued().expected(),
-                        initial, prior, verified, stage.inventory())) : Optional.<LanceBlobStageInventory>empty();
+                initial.view().memberCount());
+        var terminal = wire.terminal()
+                ? Optional.of(LanceBlobExtentStageSeal.finalView(reservation, stage.issued().expected(),
+                        initial, prior, verified, stage.inventory())) : Optional.<Inventory>empty();
         return new ExtentPrefix(initial, verified, terminal);
     }
 
     /** Freeze the one exact terminal member on the original row and reserve it atomically. */
-    static LanceBlobStageInventory finalizeExtent(Connection c, SourcePublicationReservation reservation,
+    static Inventory finalizeExtent(Connection c, SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, LanceBlobExtentStageSeal.Origin prior, byte[] response)
             throws SQLException {
         var stage = requireExtentStage(c, reservation, invocation);
         var prefix = verifiedExtentPrefix(c, reservation, invocation, prior);
-        var terminal = LanceBlobExtentStageSeal.finalInventory(reservation, stage.issued().expected(),
+        var terminal = LanceBlobExtentStageSeal.finalView(reservation, stage.issued().expected(),
                 prefix.initial(), prior, prefix.verified(), response);
         if (prefix.terminal().isPresent()) {
             if (!Arrays.equals(stage.inventory(), response)) {
@@ -404,15 +398,15 @@ final class JdbcLanceBlobStages {
                 WHERE fingerprint=? AND inventory_bytes=? AND member_count=?
                 """)) {
             update.setBytes(1, response);
-            update.setInt(2, terminal.getMembersCount());
+            update.setInt(2, terminal.memberCount());
             update.setString(3, reservation.fingerprint());
             update.setBytes(4, stage.inventory());
-            update.setInt(5, prefix.initial().inventory().getMembersCount());
+            update.setInt(5, prefix.initial().view().memberCount());
             if (update.executeUpdate() != 1) {
                 throw new IllegalStateException("Original Blob extent terminal lost its owner");
             }
         }
-        reserveMembers(c, reservation, extentFacts(reservation, terminal), terminal.getMembersCount() - 1);
+        reserveMembers(c, reservation, extentFacts(reservation, terminal), terminal.memberCount() - 1);
         return terminal;
     }
 
@@ -476,7 +470,7 @@ final class JdbcLanceBlobStages {
         var prefix = verifiedExtentPrefix(c, reservation, invocation, prior);
         var terminal = prefix.terminal().orElseThrow(() ->
                 new IllegalStateException("Original extent cannot retire without the terminal inventory"));
-        verifiedMembers(c, reservation, extentFacts(reservation, terminal), terminal.getMembersCount());
+        verifiedMembers(c, reservation, extentFacts(reservation, terminal), terminal.memberCount());
         return persistRetirement(c, reservation, invocation, response);
     }
 
@@ -584,7 +578,7 @@ final class JdbcLanceBlobStages {
         }
         var receipt = LanceBlobCandidateCodec.observeOriginal(retained.candidate(), observer.workerEndpoint(),
                 retained.selection(), originalResponse);
-        LanceBlobCandidateCodec.requireResult(call.issue(observer), receipt.observation());
+        receipt.requireObserverCall(call, observer);
         if (stage.observation() != null) {
             if (!Arrays.equals(stage.observation(), originalResponse)) {
                 throw new IllegalArgumentException("Blob candidate differs from original joined observation");
@@ -619,42 +613,31 @@ final class JdbcLanceBlobStages {
             Stage stage, ExtentInput input) throws SQLException {
         if (stage.protocol() != 2) throw new IllegalStateException("Original stage is not extent profile");
         var proof = retirement(c, reservation).orElseThrow();
-        var inventory = LanceBlobExtentStageSeal.storedInventory(stage.inventory());
+        var inventory = LanceBlobExtentStageSeal.storedView(stage.inventory());
         var initial = LanceBlobExtentStageSeal.recoverInitial(reservation, stage.issued().expected(),
                 input.origin(), stage.inventory());
         var receipts = verifiedMembers(c, reservation, extentFacts(reservation, inventory),
-                inventory.getMembersCount());
-        LanceBlobExtentStageSeal.finalInventory(reservation, stage.issued().expected(), initial, input.origin(),
+                inventory.memberCount());
+        LanceBlobExtentStageSeal.finalView(reservation, stage.issued().expected(), initial, input.origin(),
                 receipts.subList(0, receipts.size() - 1), stage.inventory());
-        if (input.origin() instanceof LanceBlobExtentStageSeal.Genesis) {
-            return LanceBlobCandidateCodec.extentSelection(reservation.base().datasetUri(), inventory,
-                    input.request().wireRequest().getCreateReservation(), stage.issued().expected().metadataBytes(),
-                    proof, receipts);
-        }
-        var allocation = input.request().wireRequest().getAllocation();
-        var file = allocation.hasRetainedFile() ? Optional.of(allocation.getRetainedFile())
-                : Optional.<org.pangrova.protocol.v2.OriginalArrowRetainedFileInput>empty();
-        var media = allocation.hasRetainedMedia() ? Optional.of(allocation.getRetainedMedia())
-                : Optional.<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput>empty();
-        return LanceBlobCandidateCodec.extentSelection(reservation.base().datasetUri(), inventory,
-                input.request().wireRequest().getAppendBase(), stage.issued().expected().metadataBytes(), proof,
-                receipts, media, file);
+        return LanceBlobCandidateCodec.extentSelection(reservation, inventory, input,
+                stage.issued().expected().metadataBytes(), proof, receipts);
     }
 
-    static Optional<LanceBlobCandidateObserveResult> extentCandidate(Connection c,
+    static Optional<ExtentObservation> extentCandidate(Connection c,
             SourcePublicationReservation reservation, ExtentInput input) throws SQLException {
         var stage = read(c, reservation).orElseThrow();
         if (stage.observation() == null) return Optional.empty();
         return Optional.of(reopenExtentCandidate(c, stage, extentCandidateSelection(c, reservation, stage, input)));
     }
 
-    private static LanceBlobCandidateObserveResult reopenExtentCandidate(Connection c, Stage stage,
+    private static ExtentObservation reopenExtentCandidate(Connection c, Stage stage,
             OriginalSelection retained) throws SQLException {
-        var result = LanceBlobCandidateCodec.requireOriginalResult(retained, stage.observation());
+        var result = LanceBlobCandidateCodec.requireOriginalExtentResult(retained, stage.observation());
         var observer = stage.observer().orElseThrow();
-        LanceBlobCandidateCodec.requireStoredObserver(observer, result);
+        result.requireStoredObserver(observer);
         if (!observer.workerEndpoint().equals(stage.observerEndpoint())
-                || !MessageDigest.isEqual(result.getSelectionSha256().toByteArray(), stage.selectionSha256())) {
+                || !MessageDigest.isEqual(result.selectionSha256(), stage.selectionSha256())) {
             throw new IllegalStateException("Original extent observer differs from its durable receipt");
         }
         JdbcSourcePreparationInvocations.requireJoinedResponse(c, observer,
@@ -662,7 +645,7 @@ final class JdbcLanceBlobStages {
         return result;
     }
 
-    static LanceBlobCandidateObserveResult observeExtentCandidate(Connection c,
+    static ExtentObservation observeExtentCandidate(Connection c,
             SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, LanceBlobCandidateCodec.OriginalObserverCall call,
             byte[] originalResponse, ExtentInput input) throws SQLException {
@@ -673,8 +656,8 @@ final class JdbcLanceBlobStages {
         if (!call.matches(reservation, stage.issued(), retained)) {
             throw new IllegalArgumentException("Original extent observer differs from its durable retired selection");
         }
-        var result = LanceBlobCandidateCodec.requireOriginalResult(retained, originalResponse);
-        LanceBlobCandidateCodec.requireResult(call.issue(observer), result);
+        var result = LanceBlobCandidateCodec.requireOriginalExtentResult(retained, originalResponse);
+        result.requireObserverCall(call, observer);
         if (stage.observation() != null) {
             if (!Arrays.equals(stage.observation(), originalResponse)) {
                 throw new IllegalArgumentException("Original extent observation changed on replay");
@@ -689,7 +672,7 @@ final class JdbcLanceBlobStages {
                     AND candidate_observation_bytes IS NULL
                 """)) {
             update.setBytes(1, originalResponse);
-            update.setBytes(2, result.getSelectionSha256().toByteArray());
+            update.setBytes(2, result.selectionSha256());
             update.setString(3, observer.workerEndpoint());
             update.setString(4, reservation.fingerprint());
             if (update.executeUpdate() != 1) {
@@ -699,8 +682,8 @@ final class JdbcLanceBlobStages {
         return result;
     }
 
-    record ExtentPublicationEvidence(LanceBlobStageInventory inventory, List<ExactReceipt> receipts,
-            LanceBlobCandidateObserveResult observation, byte[] retirement) {
+    record ExtentPublicationEvidence(Inventory inventory, List<ExactReceipt> receipts,
+            ExtentObservation observation, byte[] retirement) {
         ExtentPublicationEvidence {
             receipts = List.copyOf(receipts);
             retirement = retirement.clone();
@@ -716,9 +699,9 @@ final class JdbcLanceBlobStages {
             throw new IllegalStateException("Original extent publication requires independent observation");
         }
         var result = reopenExtentCandidate(c, stage, selected);
-        var inventory = selected.wireSelection().getInventory();
+        var inventory = selected.extentInventory();
         var receipts = verifiedMembers(c, reservation, extentFacts(reservation, inventory),
-                inventory.getMembersCount());
+                inventory.memberCount());
         return new ExtentPublicationEvidence(inventory, receipts, result, retirement(c, reservation).orElseThrow());
     }
 
@@ -734,12 +717,12 @@ final class JdbcLanceBlobStages {
         var intent = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId());
         var binding = intent.writeOutputBinding();
         var parent = JdbcLanceBlobParents.original(c, reservation, binding);
-        var media = org.pangrova.protocol.catalog.LanceOriginalInputCohort.retainedMedia(binding)
-                .map(org.pangrova.protocol.catalog.LanceOriginalInputCohort.RetainedMedia::wire);
+        var media = org.pangrova.protocol.catalog.LanceOriginalInputCohort.retainedMedia(binding);
         var file = org.pangrova.protocol.catalog.LanceOriginalInputCohort.retainedFile(
                 binding, intent.queryId(), intent.tenantId());
         return new CandidateSelection(candidate,
-                LanceBlobCandidateCodec.selection(candidate, stage.issued().expected(), proof, parent, media, file));
+                LanceBlobCandidateCodec.selectionFromRetainedInput(candidate, stage.issued().expected(), proof,
+                        parent, media, file));
     }
 
     private static ObservedCandidate reopenCandidate(Connection c, Stage stage, CandidateSelection retained)
@@ -748,9 +731,9 @@ final class JdbcLanceBlobStages {
                 retained.selection(), stage.observation());
         if (stage.observer().isPresent()) {
             var observer = stage.observer().orElseThrow();
-            LanceBlobCandidateCodec.requireStoredObserver(observer, original.observation());
+            original.requireStoredObserver(observer);
             JdbcSourcePreparationInvocations.requireJoinedResponse(c, observer, original.observationSha256());
-        } else if (original.observation().hasOriginalObserver()) {
+        } else if (original.hasOriginalObserver()) {
             throw new IllegalStateException("Original independent Blob response has no retained issuance");
         }
         if (!MessageDigest.isEqual(stage.selectionSha256(), original.selectionSha256())) {
@@ -807,7 +790,7 @@ final class JdbcLanceBlobStages {
             return facts(LanceBlobStageEvidence.verify(reservation, stage.issued().expected(), stage.inventory()));
         }
         if (stage.protocol() != 2) throw new IllegalStateException("Unknown original Blob closure profile");
-        return extentFacts(reservation, LanceBlobExtentStageSeal.storedInventory(stage.inventory()));
+        return extentFacts(reservation, LanceBlobExtentStageSeal.storedView(stage.inventory()));
     }
 
     static void start(Connection c, SourcePublicationReservation reservation, int ordinal) throws SQLException {

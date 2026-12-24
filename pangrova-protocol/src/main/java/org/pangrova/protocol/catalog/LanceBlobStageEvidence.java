@@ -182,7 +182,7 @@ public final class LanceBlobStageEvidence {
 
     /** Exact stored member identity; no generated protocol class is needed by the catalog ledger. */
     public record MemberSummary(String role, String relativePath, long sizeBytes, String sha256) {
-        private static MemberSummary of(Member member) {
+        static MemberSummary of(Member member) {
             return new MemberSummary(member.getRole().name(), member.getRelativePath(),
                     member.getSizeBytes(), HexFormat.of().formatHex(member.getSha256().toByteArray()));
         }

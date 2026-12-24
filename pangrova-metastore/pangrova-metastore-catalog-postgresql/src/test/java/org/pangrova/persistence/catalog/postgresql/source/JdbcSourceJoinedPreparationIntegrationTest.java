@@ -936,7 +936,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(prefix.verified()).containsExactlyElementsOf(receipts);
         assertThat(prefix.terminal()).isEmpty();
         var terminal = extentTerminal(source, reservation, prior, proof, receipts);
-        assertThat(authority.finalizeExtentBlobStage(reservation, issued.invocation(), terminal.toByteArray()))
+        assertThat(authority.finalizeExtentBlobStage(reservation, issued.invocation(), terminal.toByteArray()).wire())
                 .isEqualTo(terminal);
         var retirement = LanceBlobStageControlResult.newBuilder()
                 .setInvocationId(issued.invocation().invocationId())
@@ -975,7 +975,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(fixtureHeadNumber(fixture, "visible_version")).isEqualTo(version);
         assertThat(journal.getEntry(execution).orElseThrow().state()).isEqualTo(WriteCommitState.PENDING);
         assertThat(authority.observeExtentBlobCandidate(reservation, observer.invocation(), call,
-                response.toByteArray())).isEqualTo(response);
+                response.toByteArray()).wire()).isEqualTo(response);
         var prepared = authority.prepareExtentBlobPublication(reservation);
         assertThat(prepared.rows()).isEqualTo(nextRows);
         assertThat(fixtureHeadNumber(fixture, "visible_version")).isEqualTo(version);

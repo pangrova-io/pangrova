@@ -31,7 +31,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Iterator;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -711,16 +710,11 @@ final class JdbcSourceExactClosures {
         }
         JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
         var retirementDigest = Sha256Digests.sha256().digest(evidence.retirement());
-        var observationDigest = Sha256Digests.sha256().digest(evidence.observation().toByteArray());
+        var observationDigest = evidence.observation().sha256();
         JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation, retirementDigest);
         var inventory = evidence.inventory();
-        var root = inventory.getProducerExtentRoot();
-        org.pangrova.protocol.catalog.LanceBlobExtentProfile.requireRoot(root, prepared.candidate());
-        if (isExtentGenesis(reservation, inheritance)
-                && (root.getVersion() != 1 || !root.getParentPackSha256().isEmpty())) {
-            throw new IllegalArgumentException("Original extent CREATE cannot inherit a pack");
-        }
-        String packDigest = HexFormat.of().formatHex(root.getPackSha256().toByteArray());
+        var root = inventory.requireRoot(prepared.candidate(), isExtentGenesis(reservation, inheritance));
+        String packDigest = root.packDigest();
         if (alreadySealed(connection, reservation.fingerprint(), invocation, retirementDigest)) {
             try (var query = connection.prepareStatement("""
                     SELECT data_count,data_bytes,data_sha256,candidate_observation_sha256
@@ -728,7 +722,7 @@ final class JdbcSourceExactClosures {
                     """)) {
                 query.setString(1, reservation.fingerprint());
                 try (var row = query.executeQuery()) {
-                    if (!row.next() || row.getLong(1) != root.getDataObjects() || row.getLong(2) != root.getDataBytes()
+                    if (!row.next() || row.getLong(1) != root.dataObjects() || row.getLong(2) != root.dataBytes()
                             || !Sha256Digests.equalSha256(packDigest, row.getString(3))
                             || !MessageDigest.isEqual(observationDigest, row.getBytes(4))) {
                         throw new IllegalStateException("Original extent closure changed on replay");
@@ -737,11 +731,11 @@ final class JdbcSourceExactClosures {
             }
             return;
         }
-        for (int ordinal = 0; ordinal < inventory.getMembersCount(); ordinal++) {
-            var member = inventory.getMembers(ordinal);
+        for (int ordinal = 0; ordinal < inventory.memberCount(); ordinal++) {
+            var member = inventory.member(ordinal);
             var receipt = evidence.receipts().get(ordinal);
-            if (member.getRole() == org.pangrova.protocol.v2.LanceBlobStageInventory.Member.Role.TRANSACTION) continue;
-            insertOwnedReceipt(connection, reservation.fingerprint(), member.getRelativePath(), receipt);
+            if ("TRANSACTION".equals(member.role())) continue;
+            insertOwnedReceipt(connection, reservation.fingerprint(), member.relativePath(), receipt);
         }
         try (var insert = connection.prepareStatement("""
                 INSERT INTO managed_source_exact_closure_seals
@@ -750,12 +744,12 @@ final class JdbcSourceExactClosures {
                 """)) {
             insert.setString(1, reservation.fingerprint());
             insert.setString(2, reservation.manifestRelativePath());
-            insert.setLong(3, root.getDataObjects());
+            insert.setLong(3, root.dataObjects());
             insert.setString(4, packDigest);
             insert.setString(5, invocation.invocationId());
             insert.setBytes(6, retirementDigest);
             insert.setBytes(7, observationDigest);
-            insert.setLong(8, root.getDataBytes());
+            insert.setLong(8, root.dataBytes());
             insert.executeUpdate();
         }
     }

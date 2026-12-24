@@ -6,7 +6,6 @@ import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
-import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import java.util.List;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 
@@ -119,6 +118,17 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
         public byte[] selectionSha256() { return observation.getSelectionSha256().toByteArray(); }
 
         public byte[] observationSha256() { return Sha256Digests.sha256().digest(observation.toByteArray()); }
+
+        public boolean hasOriginalObserver() { return observation.hasOriginalObserver(); }
+
+        public void requireStoredObserver(SourcePrepareInvocation observer) {
+            LanceBlobCandidateCodec.requireStoredObserver(observer, observation);
+        }
+
+        public void requireObserverCall(LanceBlobCandidateCodec.OriginalObserverCall call,
+                SourcePrepareInvocation observer) {
+            LanceBlobCandidateCodec.requireResult(call.issue(observer), observation);
+        }
     }
 
     /** Reopens the exact elected, versioned input cohort for canonical stage dispatch. */
@@ -185,7 +195,8 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
 
     /** The original durable prefix and, if present, the one exact terminal inventory. Not a publication grant. */
     record ExtentPrefix(LanceBlobExtentStageSeal.Initial initial,
-            List<CatalogObjectMembership.ExactReceipt> verified, Optional<LanceBlobStageInventory> terminal) {
+            List<CatalogObjectMembership.ExactReceipt> verified,
+            Optional<LanceBlobExtentStageSeal.Inventory> terminal) {
         public ExtentPrefix {
             Objects.requireNonNull(initial);
             verified = List.copyOf(verified);
@@ -233,7 +244,8 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
         throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
     }
 
-    default Optional<LanceBlobStageInventory> reopenExtentBlobInventory(SourcePublicationReservation reservation) {
+    default Optional<LanceBlobExtentStageSeal.Inventory> reopenExtentBlobInventory(
+            SourcePublicationReservation reservation) {
         throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
     }
 
@@ -242,7 +254,7 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
         throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
     }
 
-    default LanceBlobStageInventory finalizeExtentBlobStage(SourcePublicationReservation reservation,
+    default LanceBlobExtentStageSeal.Inventory finalizeExtentBlobStage(SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, byte[] originalResponse) {
         throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
     }
@@ -270,12 +282,13 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
         throw new UnsupportedOperationException("Original Blob extent observer is unavailable");
     }
 
-    default LanceBlobCandidateObserveResult observeExtentBlobCandidate(SourcePublicationReservation reservation,
+    default LanceBlobCandidateCodec.ExtentObservation observeExtentBlobCandidate(
+            SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, LanceBlobCandidateCodec.OriginalObserverCall call, byte[] response) {
         throw new UnsupportedOperationException("Original Blob extent observer is unavailable");
     }
 
-    default Optional<LanceBlobCandidateObserveResult> reopenExtentBlobCandidate(
+    default Optional<LanceBlobCandidateCodec.ExtentObservation> reopenExtentBlobCandidate(
             SourcePublicationReservation reservation) {
         throw new UnsupportedOperationException("Original Blob extent observer is unavailable");
     }

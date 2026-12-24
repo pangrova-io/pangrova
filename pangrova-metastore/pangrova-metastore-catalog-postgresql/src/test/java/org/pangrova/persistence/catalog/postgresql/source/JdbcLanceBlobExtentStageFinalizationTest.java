@@ -91,15 +91,16 @@ class JdbcLanceBlobExtentStageFinalizationTest {
             var terminal = terminal(candidate, prior, proof, receipts, reservation);
             var finalResult = JdbcLanceBlobStages.finalizeExtent(connection, reservation, invocation, prior,
                     terminal.toByteArray());
-            assertThat(finalResult).isEqualTo(terminal);
+            assertThat(finalResult.wire()).isEqualTo(terminal);
             assertThat(JdbcLanceBlobStages.finalizeExtent(connection, reservation, invocation, prior,
-                    terminal.toByteArray())).isEqualTo(terminal);
+                    terminal.toByteArray()).wire()).isEqualTo(terminal);
             assertThat(JdbcLanceBlobStages.observeExtentInitial(connection, reservation, invocation, prior,
                     initial.toByteArray()).rawSha256()).isEqualTo(proof.rawSha256());
             assertThatThrownBy(() -> JdbcLanceBlobStages.finalizeExtent(connection, reservation, invocation, prior,
                     terminal.toBuilder().setVerifiedPrefixReceiptsSha256(digest("changed")).build().toByteArray()))
                     .isInstanceOf(IllegalArgumentException.class);
-            assertThat(JdbcLanceBlobStages.reopenExtentInventory(connection, reservation)).contains(terminal);
+            assertThat(JdbcLanceBlobStages.reopenExtentInventory(connection, reservation)
+                    .map(LanceBlobExtentStageSeal.Inventory::wire)).contains(terminal);
             assertThat(JdbcLanceBlobStages.progress(connection, reservation, 3).state())
                     .isEqualTo(CatalogWriteObjectState.RESERVED);
             var retirement = LanceBlobStageControlResult.newBuilder()
@@ -188,9 +189,9 @@ class JdbcLanceBlobExtentStageFinalizationTest {
                 call, wrong.toByteArray(), input)).isInstanceOf(IllegalArgumentException.class);
         assertThat(JdbcLanceBlobStages.extentCandidate(c, reservation, input)).isEmpty();
         assertThat(JdbcLanceBlobStages.observeExtentCandidate(c, reservation, grant.invocation(), call,
-                result.toByteArray(), input)).isEqualTo(result);
+                result.toByteArray(), input).wire()).isEqualTo(result);
         assertThat(JdbcLanceBlobStages.observeExtentCandidate(c, reservation, grant.invocation(), call,
-                result.toByteArray(), input)).isEqualTo(result);
+                result.toByteArray(), input).wire()).isEqualTo(result);
         var prepared = JdbcLanceBlobPublication.prepareExtent(c, deployment, reservation, stage, input);
         assertThat(prepared.rows()).isEqualTo(terminal.getRows());
         assertThat(JdbcLanceBlobPublication.prepareExtent(c, deployment, reservation, stage, input).candidate())
