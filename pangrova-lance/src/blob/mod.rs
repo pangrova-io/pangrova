@@ -19,6 +19,11 @@ mod row_segment_seal;
 #[cfg(feature = "official-candidate")]
 mod segment_manifest;
 
+// Future version's independent proof is qualification-only until the
+// original producer/reader/receipt/retention profile is jointly authorized.
+#[cfg(all(feature = "official-candidate", test))]
+mod segment_tree_seal;
+
 #[cfg(feature = "official-candidate")]
 pub(crate) mod stage_lease;
 
