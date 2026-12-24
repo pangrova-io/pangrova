@@ -43,14 +43,14 @@ toolchain_identity() {
 }
 
 same_run_identity() {
-    printf '%s\n' 'pangrova-macos-native-stage-v3' "stage=$stage" \
+    printf '%s\n' 'pangrova-macos-native-stage-v4' "stage=$stage" \
         "run=$GITHUB_RUN_ID" "revision=$GITHUB_SHA"
     toolchain_identity
 }
 
 cache_identity() (
     export LC_ALL=C
-    printf '%s\n' 'pangrova-macos-sdk-cache-v1' "runner-image=${ImageVersion:-unknown}"
+    printf '%s\n' 'pangrova-macos-sdk-cache-v2' "runner-image=${ImageVersion:-unknown}"
     toolchain_identity
     cd "$GITHUB_WORKSPACE"
     git ls-files -z -- .pangrova/scripts/macos-native-stage.sh \
@@ -130,12 +130,22 @@ import os
 from pathlib import Path
 import stat
 import sys
+import unicodedata
 
 root = Path(sys.argv[1])
 include_archives = sys.argv[2] == "core" and sys.argv[3] == "1"
 
-def emit(path):
-    relative = path.relative_to(root).as_posix()
+# APFS preserves the spelling of Unicode filenames but compares their
+# canonical equivalents. The archive handoff may restore a decomposed name.
+# Normalize only member keys, never filesystem lookup paths or symlink targets.
+def canonical_name(name):
+    name.encode("utf-8", errors="strict")
+    normalized = unicodedata.normalize("NFC", name)
+    if normalized in ("", ".", "..") or "/" in normalized or "\x00" in normalized:
+        raise ValueError(f"Invalid local stage member name: {name!r}")
+    return normalized
+
+def emit(path, relative):
     if (path.name.endswith((".o", ".obj"))
             or (relative == "velox/archive-cache" and not include_archives)):
         return
@@ -153,11 +163,17 @@ def emit(path):
         raise ValueError(f"Unsupported local stage member: {relative}")
     print(json.dumps(record, ensure_ascii=True, separators=(",", ":")))
     if record[1] == "directory":
-        for child in sorted(path.iterdir(), key=lambda entry: entry.name):
-            emit(child)
+        children = {}
+        for child in path.iterdir():
+            name = canonical_name(child.name)
+            if name in children:
+                raise ValueError(f"Ambiguous normalized stage member: {relative}/{name}")
+            children[name] = child
+        for name in sorted(children):
+            emit(children[name], f"{relative}/{name}")
 
 for directory in ("native-deps", "velox"):
-    emit(root / directory)
+    emit(root / directory, directory)
 PYTHON
 }
 

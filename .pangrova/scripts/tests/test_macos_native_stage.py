@@ -1,4 +1,5 @@
 """Exercise the real stage archive and identity contract, not a Native build."""
+import errno
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import tarfile
 import tempfile
 import textwrap
 import unittest
+import unicodedata
 
 ROOT = Path(__file__).resolve().parents[3]
 STAGE = ROOT / ".pangrova/scripts/macos-native-stage.sh"
@@ -202,6 +204,118 @@ echo "libevent ${TEST_LIBEVENT_VERSION:-2.1.12}"
         self.assertEqual(directory.stat().st_mode & 0o777, 0o775)
         self.assertEqual(payload.stat().st_mode & 0o777, 0o664)
         self.assertTrue((directory / "vendor-alias.a").is_symlink())
+
+    def repackage_decomposed_archive(self):
+        # Model the macOS archive handoff where the original name is preserved
+        # by APFS but the restored archive uses a canonically equivalent form.
+        archive = self.bundle / "prefix.tar.gz"
+
+        def decomposed(member):
+            member.name = unicodedata.normalize("NFD", member.name)
+            return member
+
+        with tarfile.open(archive, "w:gz", format=tarfile.PAX_FORMAT) as tar:
+            for directory in ("native-deps", "velox"):
+                tar.add(self.root / directory, arcname=directory, filter=decomposed)
+        receipt = self.bundle / "prefix.sha256"
+        receipt.write_text("".join(
+            hashlib.sha256(archive.read_bytes()).hexdigest() + "  prefix.tar.gz\n"
+            if "prefix.tar.gz" in line else line
+            for line in receipt.read_text().splitlines(keepends=True)))
+
+    def test_staged_handoff_accepts_only_canonically_equivalent_member_names(self):
+        self.prepare()
+        self.create("velox/resources/ascii.txt")
+        self.create("velox/resources/Å Éxample.txt", "exact original bytes")
+        self.create("velox/resources/Édir/Åfile", "nested exact bytes")
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
+        self.repackage_decomposed_archive()
+        self.fresh()
+        self.assert_ok(self.run_stage("restore-staged", "core"))
+        restored = self.root / unicodedata.normalize("NFD", "velox/resources/Å Éxample.txt")
+        self.assertEqual(restored.read_text(), "exact original bytes")
+        restored = self.root / unicodedata.normalize("NFD", "velox/resources/Édir/Åfile")
+        self.assertEqual(restored.read_text(), "nested exact bytes")
+
+    def test_unicode_name_equivalence_does_not_hide_changed_data_mode_or_target(self):
+        for changed in ("data", "mode", "target", "case"):
+            with self.subTest(changed=changed):
+                self.prepare()
+                path = self.create("velox/resources/Å Éxample.txt", "exact bytes")
+                link = path.parent / "link"
+                link.symlink_to(path.name)
+                self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
+                if changed == "data":
+                    path.write_text("wrong bytes")
+                elif changed == "mode":
+                    path.chmod(0o755)
+                elif changed == "target":
+                    link.unlink()
+                    link.symlink_to(unicodedata.normalize("NFD", path.name))
+                else:
+                    path.rename(path.with_name("å Éxample.txt"))
+                self.repackage_decomposed_archive()
+                self.fresh()
+                result = self.run_stage("restore-staged", "core")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Restored stage members differ", result.stderr)
+                self.fresh()
+
+    def test_ambiguous_normalized_siblings_refuse_sealing(self):
+        self.prepare()
+        original = self.create("velox/resources/Å Éxample.txt", "exact bytes")
+        alias = original.with_name(unicodedata.normalize("NFD", original.name))
+        try:
+            with alias.open("x") as stream:
+                stream.write("different bytes")
+        except FileExistsError:
+            # A normalization-insensitive source filesystem rejects the second
+            # name itself. No collision can reach that filesystem's tree walk.
+            self.assertTrue(alias.samefile(original))
+            return
+        result = self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Ambiguous normalized stage member", result.stderr)
+        self.assertFalse((self.bundle / "prefix.sha256").exists())
+
+    def test_non_utf8_stage_name_refuses_sealing(self):
+        self.prepare()
+        raw = os.fsencode(self.root / "velox") + b"/invalid-\xff"
+        try:
+            with open(raw, "xb") as stream:
+                stream.write(b"exact bytes")
+        except OSError as error:
+            # Darwin normally rejects non-Unicode filenames at creation.
+            if error.errno not in (errno.EILSEQ, errno.EINVAL):
+                raise
+            return
+        result = self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("UnicodeEncodeError", result.stderr)
+        self.assertFalse((self.bundle / "prefix.sha256").exists())
+
+    def test_previous_raw_name_identity_versions_cannot_be_reused(self):
+        for operation, member, current, previous in (
+                ("restore-staged", "identity.txt", "pangrova-macos-native-stage-v4",
+                 "pangrova-macos-native-stage-v3"),
+                ("restore-cached", "cache-identity.txt", "pangrova-macos-sdk-cache-v2",
+                 "pangrova-macos-sdk-cache-v1")):
+            with self.subTest(operation=operation):
+                self.prepare(sdk=True)
+                self.assert_ok(self.run_stage("pack", "sdk", PANGROVA_MACOS_LOCAL_STAGE="1"))
+                identity = self.bundle / member
+                self.assertIn(current, identity.read_text())
+                identity.write_text(identity.read_text().replace(current, previous))
+                receipt = self.bundle / "prefix.sha256"
+                receipt.write_text("".join(
+                    hashlib.sha256(identity.read_bytes()).hexdigest() + f"  {member}\n"
+                    if line.endswith(f"  {member}\n") else line
+                    for line in receipt.read_text().splitlines(keepends=True)))
+                self.fresh()
+                result = self.run_stage(operation, "sdk")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertRegex(result.stderr, r"(does|do) not match")
+                self.assertFalse(self.root.exists())
 
     def test_staged_handoff_rejects_different_run_revision_and_image(self):
         self.prepare()
