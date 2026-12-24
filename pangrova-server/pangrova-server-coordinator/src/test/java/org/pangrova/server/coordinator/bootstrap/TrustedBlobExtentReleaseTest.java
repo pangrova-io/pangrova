@@ -58,6 +58,20 @@ class TrustedBlobExtentReleaseTest {
         var inventory = candidate.setImmutableArtifactCacheCapacityBytes(1024 * 1024).build();
         var deployment = fixture(root, source, inventory);
         var qualification = deployment.current();
+        assertThat(qualification.retirementEnabled()).isFalse();
+        var option = "--lance-blob-extent-retire-homogeneous-writers";
+        var enabled = CoordinatorBlobExtentDeployment.load(new String[]{
+                "--lance-blob-extent-trust-key", deployment.key().toString(),
+                "--lance-blob-extent-release", deployment.release().toString(), option, "true"},
+                deployment.coordinator()).orElseThrow().current();
+        assertThat(enabled.retirementEnabled()).isTrue();
+        assertThat(enabled.matches(source)).isTrue();
+        for (var invalid : List.of(new String[]{option, "true"}, new String[]{option, "false"},
+                new String[]{option}, new String[]{option + "=true"},
+                new String[]{option, "true", option, "true"})) {
+            assertThatThrownBy(() -> CoordinatorBlobExtentDeployment.load(invalid, deployment.coordinator()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
         assertThat(qualification.matches(source)).isTrue();
         assertThat(qualification.matches(source("tenant-b", "s3://bucket/table"))).isFalse();
         assertThat(qualification.matches(source("tenant-a", "oss://bucket/table"))).isFalse();

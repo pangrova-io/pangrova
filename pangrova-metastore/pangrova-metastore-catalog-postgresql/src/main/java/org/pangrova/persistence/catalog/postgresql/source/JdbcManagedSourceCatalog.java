@@ -6102,8 +6102,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     || !deployment.equals(current.reference().deployment())) {
                 throw new SecurityException("Blob expiration differs from its original admitted head");
             }
-            JdbcLanceBlobStages.acceptedField(c, selected.reference());
-            JdbcSourceExactClosures.accepted(c, selected.reference()).orElseThrow();
+            JdbcLanceBlobExtentRetirement.requireHead(c, selected.reference());
             return action.execute(c);
         });
     }

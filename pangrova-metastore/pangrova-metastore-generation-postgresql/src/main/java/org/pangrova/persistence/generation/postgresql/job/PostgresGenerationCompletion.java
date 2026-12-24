@@ -1,5 +1,8 @@
 package org.pangrova.persistence.generation.postgresql.job;
 
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 import org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQueries;
 
 import org.pangrova.generation.api.exception.GenerationExecutionOwnerLostException;
@@ -143,6 +146,12 @@ final class PostgresGenerationCompletion {
             }
             admitted = completion.outputs();
         }
+        var packs = admitted.stream().flatMap(output -> output.exactRevision()
+                .map(revision -> new PackRegistration(
+                        revision.provider().name(), revision.objectKey(), revision.versionId()))
+                .or(() -> PackRegistration.fromUri(output.opaqueUri(), output.s3VersionId(),
+                        uri -> StorageObjectScope.canonical("s3", uri))).stream()).toList();
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(connection, packs);
         for (GenerationOutput output : admitted) {
             PostgresGenerationJobStoreTransitions.insertOutput(
                     connection, completion.tenantId(),

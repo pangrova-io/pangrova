@@ -217,6 +217,113 @@ public final class JdbcObjectVersionCustodyFence {
         }
     }
 
+    /**
+     * A potentially unacknowledged registration in the single reserved extent-pack namespace.
+     * An empty version means the original physical PUT has no acknowledged exact revision yet.
+     */
+    public record PackRegistration(String provider, String objectKey, String versionId) {
+        private static final java.util.regex.Pattern EXTENT_PATH = java.util.regex.Pattern.compile(
+                "(?:^|.*/)_pangrova/blob-extents/[0-9a-f]{64}/[0-9a-f]{64}\\.bin");
+
+        public boolean reservedExtentPath() {
+            return reservedExtentPath(provider, objectKey);
+        }
+
+        public static boolean reservedExtentPath(String provider, String objectKey) {
+            return "S3".equals(provider) && objectKey != null && objectKey.contains("_pangrova/blob-extents/")
+                    && EXTENT_PATH.matcher(objectKey).matches();
+        }
+
+        /** Use the original URI owner's existing canonical validator; JDBC support owns no storage parser. */
+        public static java.util.Optional<PackRegistration> fromUri(String uri, String versionId,
+                java.util.function.Function<String, java.net.URI> canonical) {
+            if (uri == null || !uri.startsWith("s3://") || (!uri.contains("/_pangrova/blob-extents/")
+                    && !ambiguousUri(uri))) {
+                return java.util.Optional.empty();
+            }
+            // The original owner also rejects encoded/nonliteral aliases, rather
+            // than letting a different spelling bypass the reserved prefix.
+            var location = canonical.apply(uri);
+            var candidate = new PackRegistration("S3", location.getRawPath().substring(1), versionId);
+            return candidate.reservedExtentPath() ? java.util.Optional.of(candidate) : java.util.Optional.empty();
+        }
+
+        private static boolean ambiguousUri(String uri) {
+            return uri.contains("%") || uri.contains("?") || uri.contains("#") || uri.contains("\\")
+                    || uri.indexOf("//", 5) >= 0 || uri.contains("/../") || uri.contains("/./")
+                    || uri.endsWith("/..") || uri.endsWith("/.");
+        }
+    }
+
+    /**
+     * All existing receipt owners use this same provider/key transaction lock. Deliberately
+     * conservative across bucket/profile aliases. This is an extra, namespace-only key fence
+     * needed for UNKNOWN registrations that cannot yet take the ordinary exact-version lock.
+     */
+    public static void lockExtentPackPaths(Connection connection, List<PackRegistration> registrations,
+            boolean exclusive) throws SQLException {
+        var packs = registrations.stream().filter(PackRegistration::reservedExtentPath).toList();
+        if (packs.isEmpty()) return;
+        if (connection.getAutoCommit()
+                || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
+            throw new IllegalStateException("Extent pack custody requires a READ COMMITTED transaction");
+        }
+        var identities = connection.createArrayOf("text", packs.stream()
+                .map(pack -> "extent-pack-key:" + pack.provider() + ":" + pack.objectKey()).toArray());
+        try (var query = connection.prepareStatement(exclusive ? EXCLUSIVE : SHARED)) {
+            query.setArray(1, identities);
+            query.execute();
+        } finally {
+            identities.free();
+        }
+    }
+
+    /** Avoid creating a registration or stream in the ordinary per-object receipt hot path. */
+    public static void requireExtentPackAvailable(Connection connection, String provider, String objectKey,
+            String versionId) throws SQLException {
+        if (PackRegistration.reservedExtentPath(provider, objectKey)) {
+            requireExtentPackAvailable(connection, List.of(new PackRegistration(provider, objectKey, versionId)));
+        }
+    }
+
+    /** New custody must recheck the original durable retirement after waiting for its shared path lock. */
+    public static void requireExtentPackAvailable(Connection connection, List<PackRegistration> registrations)
+            throws SQLException {
+        var packs = registrations.stream().filter(PackRegistration::reservedExtentPath).distinct().toList();
+        if (packs.isEmpty()) return;
+        lockExtentPackPaths(connection, packs, false);
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM unnest(CAST(? AS text[]),CAST(? AS text[]),CAST(? AS text[]))
+                    incoming(provider,object_key,version_id)
+                JOIN managed_lance_blob_stage_members pack ON pack.provider=incoming.provider
+                    AND md5(pack.object_key)=md5(incoming.object_key) AND pack.object_key=incoming.object_key
+                    AND (incoming.version_id IS NULL OR incoming.version_id=''
+                        OR pack.version_id=incoming.version_id)
+                JOIN managed_lance_blob_retention retirement USING(fingerprint)
+                WHERE pack.role='EXTENT_PACK' AND pack.state='VERIFIED'
+                    AND retirement.terminal_state='ABORTED' AND retirement.retired_at IS NOT NULL
+                LIMIT 1
+                """)) {
+            try (var providers = new SqlArray(connection.createArrayOf("text", packs.stream()
+                            .map(PackRegistration::provider).toArray(String[]::new)));
+                    var keys = new SqlArray(connection.createArrayOf("text", packs.stream()
+                            .map(PackRegistration::objectKey).toArray(String[]::new)));
+                    var versions = new SqlArray(connection.createArrayOf("text", packs.stream()
+                            .map(PackRegistration::versionId).toArray(String[]::new)))) {
+                query.setArray(1, providers.value());
+                query.setArray(2, keys.value());
+                query.setArray(3, versions.value());
+                try (var rows = query.executeQuery()) {
+                    if (rows.next()) throw new IllegalStateException("Original extent pack path is under retirement");
+                }
+            }
+        }
+    }
+
+    private record SqlArray(java.sql.Array value) implements AutoCloseable {
+        @Override public void close() throws SQLException { value.free(); }
+    }
+
     /** Exact, validated provider object coordinates from an existing domain receipt. */
     public record ObjectVersion(String provider, String objectKey, String versionId) {}
 

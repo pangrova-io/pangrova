@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
@@ -1057,6 +1058,8 @@ final class JdbcSourceExactClosures {
     private static void insertOwnedReceipt(Connection connection, String owner, String path, ExactReceipt receipt)
             throws SQLException {
         var revision = receipt.revision();
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(connection,
+                revision.provider().name(), revision.objectKey(), revision.versionId());
         try (var insert = connection.prepareStatement("INSERT INTO managed_source_exact_closure_receipts "
                 + "(fingerprint,relative_path," + RECEIPT_COLUMNS + ") VALUES(?,?,?,?,?,?,?,?)")) {
             int parameter = 1;

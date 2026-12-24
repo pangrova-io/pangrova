@@ -9,6 +9,8 @@ import java.util.UUID;
 
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -36,6 +38,9 @@ final class JdbcStageExactMultipartRows {
     static void reserve(Connection connection, StageImportManifest manifest, String nonce,
             StageExactPublication.Reservation reservation, StageExactMultipartPublication.Plan plan,
             boolean retainLate) throws SQLException {
+        var target = reservation.target();
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(connection, java.util.List.of(
+                new PackRegistration(target.provider().name(), target.objectKey(), null)));
         String sql = retainLate ? """
                 INSERT INTO stage_import_exact_publication_reservations(
                     publication_id,import_id,source_sha256,tenant_id,blob_tenant_scope,content_sha256,

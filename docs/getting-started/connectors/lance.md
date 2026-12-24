@@ -498,6 +498,19 @@ signed declaration alone is not evidence of the required linked Native,
 provider, and read-path acceptance. Do not enable this candidate from
 component-only test reports. The existing public legacy limits remain exact.
 
+Extent-pack retirement is separately disabled by default. After all older Coordinator writers
+have been stopped or isolated and every active writer is from the same release containing the
+shared reserved-pack custody fences, an operator may explicitly supply
+`--lance-blob-extent-retire-homogeneous-writers true` with the existing valid signed
+extent release and source scope. This option records a deployment prerequisite; it does not
+discover or prove the binaries of all other Coordinator processes. Mixed-version write
+deployments are not qualified for extent retirement. Even when enabled, the original table
+maintenance lease, policy, cutoff, independent physical drain, exact immutable receipt and
+all known custody checks remain mandatory. Only a proven unreferenced S3 pack belonging to
+an irreversibly aborted candidate is eligible. Accepted ancestry, OSS and any unknown
+receipt or alias remain held. This does not activate a periodic reclaim or authorize
+external object deletion.
+
 The independent candidate observer also records an additive V2 stable-row
 segment commitment in its existing bounded field receipt (distinct from
 Lance's Blob v2 encoding). Each segment covers exactly 256 stable-ID facts,

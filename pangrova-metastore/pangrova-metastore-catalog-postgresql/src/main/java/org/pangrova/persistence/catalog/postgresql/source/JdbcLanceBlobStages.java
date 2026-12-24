@@ -1,5 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
@@ -748,6 +750,12 @@ final class JdbcLanceBlobStages {
 
     private static void reserveMembers(Connection c, SourcePublicationReservation reservation,
             MemberFacts evidence, int first) throws SQLException {
+        var packs = java.util.stream.IntStream.range(first, evidence.memberCount())
+                .mapToObj(ordinal -> evidence.target(ordinal))
+                .filter(target -> PackRegistration.reservedExtentPath(target.provider().name(), target.objectKey()))
+                .map(target -> new PackRegistration(
+                        target.provider().name(), target.objectKey(), null)).toList();
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(c, packs);
         try (var insert = c.prepareStatement("""
                 INSERT INTO managed_lance_blob_stage_members(fingerprint,ordinal,role,relative_path,
                     provider,scope_sha256,object_key,bytes,sha256) VALUES(?,?,?,?,?,?,?,?,?)

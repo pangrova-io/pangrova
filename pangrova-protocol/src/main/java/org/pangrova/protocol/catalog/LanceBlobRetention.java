@@ -21,7 +21,13 @@ public final class LanceBlobRetention {
     private LanceBlobRetention() {}
 
     public record Request(SourceSnapshot current, ConnectorMaintenanceRun run, String actor,
-            long retainLast, long cutoffMillis, boolean dryRun) {
+            long retainLast, long cutoffMillis, boolean dryRun, boolean extentRetirementQualified) {
+        /** Historical connector and test callers cannot activate extent retirement. */
+        public Request(SourceSnapshot current, ConnectorMaintenanceRun run, String actor,
+                long retainLast, long cutoffMillis, boolean dryRun) {
+            this(current, run, actor, retainLast, cutoffMillis, dryRun, false);
+        }
+
         public Request {
             var table = current.table();
             var snapshot = current.reference();

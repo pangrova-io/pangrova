@@ -1,5 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.SourceObjectPage.ObjectReference;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
@@ -77,6 +79,12 @@ final class JdbcSourceCleanupRegistrationFence {
         // evidence of a different physical object at a potentially overlapping bucket path. The version itself
         // can establish disjointness only when the new registration has an exact receipt.
         var scope = scope(reservation);
+        var packs = page.stream().filter(object -> PackRegistration.reservedExtentPath(scope.provider(),
+                        scope.objectKey(object.relativePath())))
+                .map(object -> new PackRegistration(scope.provider(), scope.objectKey(object.relativePath()),
+                reservation.receiptProtocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3
+                        && !object.winnerChecksumSha256().isEmpty() ? object.s3VersionId() : null)).toList();
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(connection, packs);
         var paths = connection.createArrayOf("text", page.stream()
                 .map(object -> scope.objectKey(object.relativePath())).toArray());
         try {

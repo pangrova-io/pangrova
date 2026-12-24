@@ -1,5 +1,8 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 
@@ -133,6 +136,12 @@ final class JdbcPaimonCatalogMembers {
                 @Override public CatalogObjectMembership.Receipt next() {
                     var row = input.next();
                     try {
+                        var pack = PackRegistration.fromUri(row.uri(), row.version(),
+                                uri -> StorageObjectScope.canonical("s3", uri));
+                        if (pack.isPresent()) {
+                            JdbcObjectVersionCustodyFence.requireExtentPackAvailable(connection, java.util.List.of(
+                                    pack.orElseThrow()));
+                        }
                         insert.setString(1, proposal.fingerprint());
                         insert.setLong(2, count++);
                         insert.setString(3, row.uri());

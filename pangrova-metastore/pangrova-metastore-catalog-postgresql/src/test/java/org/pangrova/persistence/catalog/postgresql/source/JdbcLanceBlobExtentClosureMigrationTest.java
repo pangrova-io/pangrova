@@ -178,6 +178,12 @@ class JdbcLanceBlobExtentClosureMigrationTest {
     static LanceBlobExtentRoot prepareTyped(Connection c, ExtentCandidate candidate,
             SourcePublicationReservation reservation, LanceBlobExtentStageSeal.PriorExtent prior,
             ByteString memberRoot, String packSha) throws SQLException {
+        return prepareTyped(c, candidate, reservation, prior, memberRoot, packSha, true);
+    }
+
+    static LanceBlobExtentRoot prepareTyped(Connection c, ExtentCandidate candidate,
+            SourcePublicationReservation reservation, LanceBlobExtentStageSeal.PriorExtent prior,
+            ByteString memberRoot, String packSha, boolean accept) throws SQLException {
         issue(c, candidate, candidate.producer(), "https://producer.invalid");
         execute(c, """
                 INSERT INTO managed_lance_blob_stages(fingerprint,invocation_id,transaction_uuid,timestamp_nanos,
@@ -260,7 +266,7 @@ class JdbcLanceBlobExtentClosureMigrationTest {
                 UPDATE managed_source_publications SET state='PREPARED',manifest_sha256=decode(?,'hex'),
                     manifest_size=3,naming_scheme='V2',row_count=?,payload=?,object_count=4,registered_count=4,
                     objects_sha256=?,exact_objects_sha256=? WHERE fingerprint=?
-                """, hex(1), candidate.rows(), new byte[]{1}, DIGEST, DIGEST, candidate.id());
+                """, hex(1), candidate.rows(), accept ? new byte[]{1} : null, DIGEST, DIGEST, candidate.id());
         execute(c, """
                 INSERT INTO managed_source_exact_closure_receipts(fingerprint,relative_path,provider,scope_sha256,
                     object_key,version_id,size_bytes,content_sha256)
@@ -268,7 +274,11 @@ class JdbcLanceBlobExtentClosureMigrationTest {
                 FROM managed_lance_blob_stage_members WHERE fingerprint=? AND role<>'TRANSACTION'
                 """, candidate.id());
         seal(c, candidate, root.getDataObjects(), root.getDataBytes(), packSha, observation);
-        acceptPrepared(c, candidate);
+        if (accept) {
+            acceptPrepared(c, candidate);
+        } else {
+            execute(c, "UPDATE managed_source_publications SET state='ABORTED' WHERE fingerprint=?", candidate.id());
+        }
         return root;
     }
 

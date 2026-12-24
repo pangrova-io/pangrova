@@ -1,5 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
@@ -236,6 +238,9 @@ final class JdbcSourceIndexOutputs {
     }
 
     private static void insert(Connection connection, Plan prepared, UUID table, SlotFact slot) throws SQLException {
+        var target = slot.output().target();
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(connection, java.util.List.of(
+                new PackRegistration(target.provider().name(), target.objectKey(), null)));
         var reservation = prepared.reservation();
         var base = reservation.base();
         var deployment = prepared.source().reference().deployment();

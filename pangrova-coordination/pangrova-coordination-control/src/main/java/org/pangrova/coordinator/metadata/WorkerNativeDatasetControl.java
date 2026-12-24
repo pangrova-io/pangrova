@@ -2661,8 +2661,23 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             throw new SecurityException("Blob retirement requires its original principal and storage deployment");
         }
         requireAuthority.run();
+        var extent = Objects.requireNonNull(dependencies.blobExtentQualification.get())
+                .filter(LanceBlobExtentQualification::retirementEnabled).filter(role -> role.matches(current));
+        Runnable currentAuthority = () -> {
+            requireAuthority.run();
+            if (extent.isPresent()) {
+                var role = extent.orElseThrow();
+                if (Objects.requireNonNull(dependencies.blobExtentQualification.get()).filter(role::equals).isEmpty()) {
+                    throw new IllegalStateException("Original extent retirement qualification changed");
+                }
+                role.eligible(dependencies.workers().get().stream().filter(dependencies.blobExtentReady).toList());
+            }
+        };
+        currentAuthority.run();
+        var original = new LanceBlobRetention.Request(request.current(), request.run(), request.actor(),
+                request.retainLast(), request.cutoffMillis(), request.dryRun(), extent.isPresent());
         try {
-            return ordinaryStorage.orElseThrow().expireBlobs(catalog, request, ledger, requireAuthority);
+            return ordinaryStorage.orElseThrow().expireBlobs(catalog, original, ledger, currentAuthority);
         } catch (java.io.IOException failure) {
             throw new java.io.UncheckedIOException("Blob retirement lacks complete absence evidence", failure);
         }

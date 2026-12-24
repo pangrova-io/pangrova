@@ -17,7 +17,11 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 
 /** Signed release projection of one actual source scope and ABI49 inventory, not a storage permission. */
-public record LanceBlobExtentQualification(String acceptanceSha256, String inventorySha256, String cohort) {
+public record LanceBlobExtentQualification(String acceptanceSha256, String inventorySha256, String cohort,
+        boolean retirementEnabled) {
+    public LanceBlobExtentQualification(String acceptanceSha256, String inventorySha256, String cohort) {
+        this(acceptanceSha256, inventorySha256, cohort, false);
+    }
     private static final long UUID_VERSION_MASK = 0xffffffffffff0fffL;
     private static final long UUID_VERSION_EIGHT = 0x8000L;
     private static final long UUID_VARIANT_MASK = 0x3fffffffffffffffL;
