@@ -19,6 +19,7 @@ _acceptance = Path(__file__).resolve().parents[1] / "acceptance"
 sys.path.insert(0, str(_acceptance))
 try:
     import multimodal_typed_snapshot as typed
+    import fixed_tensor
 finally:
     sys.path.remove(str(_acceptance))
 
@@ -112,6 +113,37 @@ class TypedSnapshotTest(TestCase):
                      "fixedTensorColumns":_FIXED, "variableTensorColumns":_VARIABLE}
         self.contract_file.write_text(json.dumps(contract))
         return typed.read_contract(self.contract_file)
+
+    def test_fixed_tensor_source_proof_binds_actual_tls_read_id_to_row_identity(self):
+        from pangrova.dataset_client import get_snapshot_dataset_manifest
+
+        first = bytes.fromhex("000000003f800000c020000040500000")
+        third = bytes.fromhex("41100000000000004100000040e00000")
+        schema = pa.schema([("id", pa.int64()), ("tensor", pa.binary()), ("empty_tensor", pa.binary()),
+                            ("variable_tensor", pa.binary()), ("tensor_shape", pa.list_(pa.int32()))])
+        table = pa.Table.from_arrays([pa.array([3, 1, 2], pa.int64()), pa.array([third, first, None], pa.binary()),
+                                     pa.array([b"", b"", None], pa.binary()), pa.array([third, first, None], pa.binary()),
+                                     pa.array([[4, 1], [1, 4], None], pa.list_(pa.int32()))], schema=schema)
+        self.server.observed = table
+        self.rest.manifest.update(columns=schema.names, tensorColumns=[
+            {"column": "tensor", "dtype": "float32", "shape": [2, 2], "axes": ["height", "width"],
+             "byteOrder": "big", "unit": "mm", "byteLength": 16},
+            {"column": "empty_tensor", "dtype": "uint8", "shape": [0], "axes": ["points"],
+             "byteOrder": "little", "unit": "1", "byteLength": 0}], variableTensorColumns=[
+            {"column": "variable_tensor", "shapeColumn": "tensor_shape", "dtype": "float32",
+             "axes": ["height", "width"], "byteOrder": "big", "unit": "mm"}])
+        with self.rest.client() as client:
+            manifest = get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
+        self.assertEqual(fixed_tensor.verify_source_proof(self.rest.client, manifest), "fixture-snapshot")
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
+        self.server.observed = table.set_column(0, "id", pa.array([1, 3, 2], pa.int64()))
+        with self.assertRaisesRegex(AssertionError, "exact original row IDs"):
+            fixed_tensor.verify_source_proof(self.rest.client, manifest)
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
+        self.server.observed = table.set_column(0, "id", pa.array([3, 3, 2], pa.int64()))
+        with self.assertRaisesRegex(AssertionError, "duplicate or unexpected row ID"):
+            fixed_tensor.verify_source_proof(self.rest.client, manifest)
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
 
     def test_local_tls_all_declared_formats_preserve_same_row_tensors_and_nested_fields(self):
         for fmt, token in (("ICEBERG","100"),("LANCE","200"),("PAIMON","300")):

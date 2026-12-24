@@ -94,7 +94,9 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
         String source = catalog + ".default.reference_source";
         String prefix = lance ? "tensor-lance" : "tensor-iceberg";
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
+             var sourceProof = new S3TensorSourceWorkerProof();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            sourceProof.install(processes);
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
             try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
                     .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
@@ -132,7 +134,7 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                 processes.command("CREATE TABLE " + source
                         + " (id BIGINT, tensor VARBINARY, empty_tensor VARBINARY, tensor_shape ARRAY(INTEGER))"
                         + (lance ? "" : " WITH ('format-version'='2')"), FLIGHT);
-                seedTensorRows(processes, source);
+                seedPartitionedTensorRows(processes, source);
                 String incarnation = lance ? lanceIncarnation(processes) : "";
                 long snapshot = tensorSourceVersion(processes, source, incarnation);
                 assertThat(snapshot).isPositive();
@@ -149,7 +151,7 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
 
                 // Same public SQL / published Dataset / Flight / installed wheel contract as the local case.
                 publishAndReadTensors(processes, source, snapshot,
-                        new TensorReadOwner(lance ? "LANCE" : "ICEBERG", incarnation));
+                        new TensorReadOwner(lance ? "LANCE" : "ICEBERG", incarnation, sourceProof));
                 assertThat(tensorSourceVersion(processes, source, incarnation)).isNotEqualTo(snapshot);
                 assertThat(scalar(processes, "SELECT COUNT(*) FROM " + source)).isEqualTo(4);
                 var latest = objects.listObjectVersions(r -> r.bucket("fixture-bucket").prefix(prefix + "/"));
@@ -212,7 +214,9 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
     void paimonRetainedTensorValuesReachTheInstalledPythonWheel() throws Exception {
         String source = "lake.db.docs";
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
+                var sourceProof = new S3TensorSourceWorkerProof();
                 var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            sourceProof.install(processes);
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
             try {
                 processes.allowCatalog("lake", "db");
@@ -226,7 +230,7 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                 processes.command("CREATE TABLE " + source
                         + " (id BIGINT, tensor VARBINARY, empty_tensor VARBINARY, tensor_shape ARRAY(INTEGER))"
                         + " WITH ('file.format'='parquet','bucket'='2','bucket-key'='id','write-only'='true')", FLIGHT);
-                seedTensorRows(processes, source);
+                seedPartitionedTensorRows(processes, source);
                 var db = processes.metadataDataSource();
                 var catalog = new PostgresCatalogDeploymentRepository(db)
                         .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
@@ -239,7 +243,7 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                 assertThat(snapshot).isPositive();
                 // The published owner, not a local directory or a same-name catalog, proves the S3 fixture.
                 assertThat(selected.root().scope().tableRoot()).startsWith("s3://");
-                publishAndReadTensors(processes, source, snapshot, new TensorReadOwner("PAIMON", selected.fingerprint()));
+                publishAndReadTensors(processes, source, snapshot, new TensorReadOwner("PAIMON", selected.fingerprint(), sourceProof));
                 assertThat(serving.select(key, java.util.OptionalLong.empty()).orElseThrow()
                         .publication().snapshot()).isGreaterThan(snapshot);
                 assertThat(scalar(processes, "SELECT COUNT(*) FROM " + source)).isEqualTo(4);
@@ -258,12 +262,21 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                 + " (3, X'41100000000000004100000040e00000', X'', ARRAY[4,1])", FLIGHT);
     }
 
+    /** Three original retained rows, in independent append work units rather than one tiny source file. */
+    private static void seedPartitionedTensorRows(IndependentLocalProcesses processes, String source) throws Exception {
+        for (String value : List.of("(1, X'000000003f800000c020000040500000', X'', ARRAY[1,4])",
+                "(2, CAST(NULL AS VARBINARY), CAST(NULL AS VARBINARY), CAST(NULL AS ARRAY(INTEGER)))",
+                "(3, X'41100000000000004100000040e00000', X'', ARRAY[4,1])")) {
+            processes.command("INSERT INTO " + source + " VALUES " + value, FLIGHT);
+        }
+    }
+
     private static void publishAndReadTensors(IndependentLocalProcesses processes, String source, long snapshot)
             throws Exception {
         publishAndReadTensors(processes, source, snapshot, null);
     }
 
-    private record TensorReadOwner(String format, String originalIdentity) {}
+    private record TensorReadOwner(String format, String originalIdentity, S3TensorSourceWorkerProof sourceProof) {}
 
     private static void publishAndReadTensors(IndependentLocalProcesses processes, String source, long snapshot,
             TensorReadOwner remoteOwner) throws Exception {
@@ -296,9 +309,11 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
         assertThat(metadata.path("variableTensorColumns").size()).isEqualTo(1);
         String manifest = metadata.path("manifestSha256").asText();
         assertThat(manifest).matches("[0-9a-f]{64}");
-        processes.verifyInstalledFixedTensorClient(manifest, source, Long.toString(snapshot));
         if (remoteOwner != null) {
-            verifyRemoteTensorReopen(processes, source, snapshot, remoteOwner, manifest);
+            var original = observeTensorSource(processes, source, snapshot, remoteOwner, manifest);
+            verifyRemoteTensorReopen(processes, source, snapshot, remoteOwner, manifest, original);
+        } else {
+            processes.verifyInstalledFixedTensorClient(manifest, source, Long.toString(snapshot));
         }
         processes.query("ALTER TRAINING DATASET " + DATASET + " RETIRE VERSION 1", FLIGHT);
         if (remoteOwner != null) {
@@ -309,7 +324,7 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
     }
 
     private static void verifyRemoteTensorReopen(IndependentLocalProcesses processes, String source, long snapshot,
-            TensorReadOwner owner, String manifest) throws Exception {
+            TensorReadOwner owner, String manifest, S3TensorSourceWorkerProof.Observation original) throws Exception {
         requireOriginalTensorHold(processes, source, snapshot, owner);
         String otherManifest = (manifest.startsWith("0") ? "1" : "0").repeat(64);
         var request = JsonMapperFactory.shared().valueToTree(Map.of("manifestSha256", otherManifest));
@@ -344,8 +359,24 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                 .isEqualTo(Long.toString(snapshot));
         assertThat(reopened.path("sourceVersions").get(0).path("format").asText()).isEqualTo(owner.format());
         requireOriginalTensorHold(processes, source, snapshot, owner);
-        processes.verifyInstalledFixedTensorClient(manifest, source, Long.toString(snapshot));
+        var successor = observeTensorSource(processes, source, snapshot, owner, manifest);
+        assertThat(successor.splits()).containsExactlyInAnyOrderElementsOf(original.splits());
+        assertThat(successor.identities()).allSatisfy((worker, identity) -> {
+            assertThat(identity.getAdmissionDomainId()).isEqualTo(original.identities().get(worker).getAdmissionDomainId());
+            assertThat(identity.getIncarnationId()).isNotEqualTo(original.identities().get(worker).getIncarnationId());
+        });
         assertThat(processes.reports().forwardingFailures()).isEmpty();
+    }
+
+    private static S3TensorSourceWorkerProof.Observation observeTensorSource(IndependentLocalProcesses processes,
+            String source, long snapshot, TensorReadOwner owner, String manifest) throws Exception {
+        var baseline = owner.sourceProof().begin();
+        String read = processes.verifyInstalledFixedTensorSourceProof(manifest, source, Long.toString(snapshot));
+        var observed = new java.util.concurrent.atomic.AtomicReference<S3TensorSourceWorkerProof.Observation>();
+        await("exact original source split tasks complete on both registered Native processes")
+                .atMost(Duration.ofSeconds(60)).untilAsserted(() ->
+                        observed.set(owner.sourceProof().observe(processes, read, source, Long.toString(snapshot), baseline)));
+        return observed.get();
     }
 
     private static void requireOriginalTensorHold(IndependentLocalProcesses processes, String source, long snapshot,

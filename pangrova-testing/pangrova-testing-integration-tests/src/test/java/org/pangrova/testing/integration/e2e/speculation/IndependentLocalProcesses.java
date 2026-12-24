@@ -2357,6 +2357,17 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 manifest, catalog, snapshot);
     }
 
+    String verifyInstalledFixedTensorSourceProof(String manifest, String source, String snapshot) throws Exception {
+        var receipt = runArrowAcceptance("fixed_tensor.py", "--fixed-tensor",
+                "Fixed tensor source proof manifest=" + manifest + " query=[0-9a-f-]{36} rows=3",
+                manifest, source, snapshot, "3", "true");
+        String id = receipt.substring(receipt.indexOf(" query=") + " query=".length(), receipt.indexOf(" rows="));
+        if (!UUID.fromString(id).toString().equals(id)) {
+            throw new IllegalStateException("Invalid original Tensor source query identity");
+        }
+        return id;
+    }
+
     void verifyInstalledHistoryClient(Path python, String name, String definition, String execution, String event,
             String recordDigest, String manifest, String plan, String member) throws Exception {
         verifyInstalledClient(python, "retained_history.py", "History Python dataset=" + name
