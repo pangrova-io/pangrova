@@ -186,6 +186,23 @@ echo "libevent ${TEST_LIBEVENT_VERSION:-2.1.12}"
                 self.assert_ok(self.run_stage("restore-staged", stage))
                 self.fresh()
 
+    def test_staged_restore_preserves_sealed_modes_under_consumer_umask(self):
+        self.prepare()
+        directory = self.root / "velox/deps-install/lib"
+        directory.chmod(0o775)
+        payload = self.create("velox/deps-install/lib/vendor-mode.a")
+        payload.chmod(0o664)
+        (directory / "vendor-alias.a").symlink_to(payload.name)
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
+        self.fresh()
+        result = subprocess.run(
+            ["bash", str(STAGE), "restore-staged", "core", str(self.bundle)],
+            env=self.env, text=True, capture_output=True, umask=0o077)
+        self.assert_ok(result)
+        self.assertEqual(directory.stat().st_mode & 0o777, 0o775)
+        self.assertEqual(payload.stat().st_mode & 0o777, 0o664)
+        self.assertTrue((directory / "vendor-alias.a").is_symlink())
+
     def test_staged_handoff_rejects_different_run_revision_and_image(self):
         self.prepare()
         self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
@@ -224,6 +241,8 @@ echo "libevent ${TEST_LIBEVENT_VERSION:-2.1.12}"
         result = self.run_stage("restore-staged", "core")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Restored stage members differ", result.stderr)
+        self.assertIn("Stage identity record ", result.stderr)
+        self.assertNotIn("BrokenPipeError", result.stderr)
 
     def test_core_round_trip_preserves_executable_and_package_config(self):
         self.prepare()

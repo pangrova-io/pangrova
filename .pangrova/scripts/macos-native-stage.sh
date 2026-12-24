@@ -161,6 +161,30 @@ for directory in ("native-deps", "velox"):
 PYTHON
 }
 
+# Hash every member before comparing. A streaming cmp can terminate its producer
+# on the first difference, losing the diagnostic and conflating mismatch with
+# generation failure. Keep the complete seal comparison and report only the
+# first divergent identity record (not file contents).
+verify_local_prefix_identity() (
+    local actual
+    actual="$(mktemp "${TMPDIR:-/tmp}/pangrova-macos-prefix.XXXXXX")" || exit 1
+    trap 'rm -f -- "$actual"' EXIT
+    local_prefix_identity > "$actual" || exit 1
+    python3 - "$bundle/local-prefix.identity" "$actual" <<'PYTHON'
+from itertools import zip_longest
+import sys
+
+with open(sys.argv[1], "rb") as expected, open(sys.argv[2], "rb") as actual:
+    for number, (sealed, restored) in enumerate(zip_longest(expected, actual), 1):
+        if sealed != restored:
+            def describe(record):
+                return repr(record[:1024]) if record is not None else "<missing>"
+            print(f"Stage identity record {number} differs: "
+                  f"sealed={describe(sealed)} actual={describe(restored)}", file=sys.stderr)
+            sys.exit(1)
+PYTHON
+)
+
 if [[ "$operation" == pack ]]; then
     verify_outputs
     mkdir -p "$bundle"
@@ -211,7 +235,7 @@ else
         [[ -s "$bundle/local-prefix.identity" ]] || die "Local stage lacks its sealed prefix identity"
         grep -Eq '^[0-9a-f]{64}  local-prefix\.identity$' "$bundle/prefix.sha256" \
             || die "Local stage prefix identity is not included in the archive checksum receipt"
-        local_prefix_identity | cmp -s "$bundle/local-prefix.identity" - \
+        verify_local_prefix_identity \
             || die "Local stage members differ from the sealed prefix"
         verify_outputs
         exit 0
@@ -220,9 +244,11 @@ else
     [[ ! -e "$root/native-deps" && ! -e "$root/velox" ]] \
         || die "Stage $stage requires a fresh dependency prefix"
     mkdir -p "$root"
-    tar -xzf "$bundle/prefix.tar.gz" -C "$root"
+    # Preserve the exact sealed member mode even when the consumer has a
+    # different umask. The full identity is still verified after extraction.
+    tar -xzpf "$bundle/prefix.tar.gz" -C "$root"
     if [[ "$operation" == restore-staged || "$operation" == restore-cached ]]; then
-        local_prefix_identity | cmp -s "$bundle/local-prefix.identity" - \
+        verify_local_prefix_identity \
             || die "Restored stage members differ from the sealed prefix"
     fi
     verify_outputs
