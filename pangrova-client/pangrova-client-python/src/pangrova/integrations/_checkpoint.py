@@ -375,7 +375,7 @@ class LocalCheckpointStore:
             raise DatasetReadError("Stored FILE attempt differs from exact saved evidence")
         return attempt
 
-    def _reserve_file_output(self, previous, intent, *, allow_first=True):
+    def reserve_file_output(self, previous, intent, *, allow_first=True):
         from ._output import FileOutputAttempt, FileOutputOutcomeUncertain
         fresh = FileOutputAttempt(intent)
         candidate = self._intent_candidate(previous, intent)
@@ -403,7 +403,7 @@ class LocalCheckpointStore:
             self._replace_pending(con, identity, row, self._file_attempt_wire(fresh))
         return fresh, True
 
-    def _record_file_ack(self, previous, unacknowledged, ack):
+    def record_file_output_ack(self, previous, unacknowledged, ack):
         from ._output import FileOutputAttempt
         saved = FileOutputAttempt(unacknowledged.intent, ack)
         with closing(sqlite3.connect(self.database)) as con, con:
@@ -416,7 +416,7 @@ class LocalCheckpointStore:
             self._replace_pending(con, identity, row, self._file_attempt_wire(saved))
         return saved
 
-    def _transition_file_to_stage(self, previous, saved, stage_intent):
+    def transition_file_output_to_stage(self, previous, saved, stage_intent):
         # Only called after the existing conditional full read verifies the
         # original saved actual ACK and frozen bytes. It reserves the original
         # v1 Stage POST before dispatch, preserving GET-only crash recovery.
@@ -450,46 +450,11 @@ class LocalCheckpointStore:
         write is not transactional with the application DB. Drain old
         owners before takeover.
         """
-        from io import BytesIO
-        from math import isfinite
-        from ..files import FileClient
-        from ..stage import StageClient
-        from ._output import (FileOutputIntent, FileOutputOutcomeUncertain, StageOutputIntent,
-                              submit_or_observe_stage_output, verify_acknowledged_stage_artifact)
-        if (not isinstance(files, FileClient) or not isinstance(stage, StageClient)
-                or files._client is not stage._client or not isinstance(intent, FileOutputIntent)
-                or type(verification_timeout) not in (int, float) or not isfinite(verification_timeout)
-                or not 0 < verification_timeout <= 600
-                or type(window_bytes) is not int or not 1 <= window_bytes <= 64 * 1024 * 1024):
-            raise ValueError("Use one original authenticated client, exact FILE intent and bounded verification")
-        if payload is not None:
-            intent.require_payload(payload)
-        attempt, first = self._reserve_file_output(previous, intent, allow_first=payload is not None)
-        if first:
-            # Refence after durable reservation before the original PUT.
-            if self.pending_file_output(previous) != attempt:
-                raise DatasetReadError("Original FILE attempt changed before dispatch")
-            try:
-                ack = files.put_file(intent.location, BytesIO(payload), size=intent.size)
-                attempt = self._record_file_ack(previous, attempt, ack)
-            except Exception as failure:
-                # A lost socket or local ACK persistence error must not
-                # authorize a HEAD-based guess, clear, or repeat.
-                raise FileOutputOutcomeUncertain(attempt) from failure
-        artifact = verify_acknowledged_stage_artifact(
-            files, attempt.acknowledged, intent.content_sha256, "application/octet-stream",
-            max_bytes=intent.size, timeout=verification_timeout, window_bytes=window_bytes)
-        stage_intent = StageOutputIntent(intent.candidate, intent.transform_sha256, intent.stage_id,
-                                         intent.destination_table_id, (artifact,))
+        from ._file_authority import submit_file_output_with_authority
 
-        def mark(value):
-            exact = StageOutputIntent.from_wire(value)
-            first_stage = self._transition_file_to_stage(previous, attempt, exact)
-            if self.pending_stage_output(previous) != exact:
-                raise DatasetReadError("Original Stage attempt changed before dispatch")
-            return first_stage
-
-        return stage_intent, submit_or_observe_stage_output(stage, stage_intent, mark)
+        return submit_file_output_with_authority(
+            self, previous, files, stage, intent, payload, verification_timeout=verification_timeout,
+            window_bytes=window_bytes)
 
     def pending_file_roster_output(self, previous: ApplicationCheckpoint):
         """Read the exact current application-owned roster; never infer a provider outcome."""
@@ -825,7 +790,7 @@ class LocalCheckpointStore:
 
         def mark(value):
             exact = StageOutputIntent.from_wire(value)
-            first_stage = self._transition_file_to_stage(previous, attempt, exact)
+            first_stage = self.transition_file_output_to_stage(previous, attempt, exact)
             if self.pending_stage_output(previous) != exact:
                 raise DatasetReadError("Original Stage attempt changed before dispatch")
             return first_stage

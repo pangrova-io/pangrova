@@ -8,6 +8,7 @@ from ._output import (FileOutputAttempt, FileOutputIntent, FileOutputOutcomeUnce
                       submit_or_observe_stage_output, verify_acknowledged_stage_artifact)
 from ._receipt_roster import StageReceiptRoster
 from ._stage_authority import StageOutputAuthority, submit_stage_output_with_authority
+from ._file_authority import SingleFileOutputAuthority, submit_file_output_with_authority
 from ._reader import consume_physical_shard, discover_physical_shards, open_physical_shard_pages, open_shard_batches
 
 __all__ = [
@@ -18,4 +19,5 @@ __all__ = [
     "FileOutputRosterAttempt", "FileOutputRosterIntent", "MultipartFileOutputAttempt",
     "require_published_stage_output", "submit_or_observe_stage_output", "verify_acknowledged_stage_artifact",
     "StageOutputAuthority", "submit_stage_output_with_authority",
+    "SingleFileOutputAuthority", "submit_file_output_with_authority",
 ]

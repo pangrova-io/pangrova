@@ -1,4 +1,5 @@
 import io
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -12,14 +13,15 @@ from pangrova import Client, ConnectionError, ProtocolError, RequestError
 from pangrova.dataset import DatasetReadError
 from pangrova.files import FileClient, FileLocation, FileSpace
 from pangrova.integrations import (ApplicationCheckpoint, LocalCheckpointStore, FileOutputAttempt,
-                                   FileOutputIntent, FileOutputOutcomeUncertain)
+                                   FileOutputIntent, FileOutputOutcomeUncertain, SingleFileOutputAuthority,
+                                   submit_file_output_with_authority, submit_stage_output_with_authority)
 from pangrova.integrations._output import (StageOutputIntent, VerifiedStageArtifact, require_published_stage_output,
                                           submit_or_observe_stage_output, verify_acknowledged_stage_artifact)
 from pangrova.stage import StageClient, StageSource
 from test_client import CoordinatorFixture, coordinator
 from test_files import FileFixture
 import test_integration_contract
-from stage_output_fixture import lost_post_stage, receipt_fixture_intent
+from stage_output_fixture import ExternalStageAuthorityFixture, lost_post_stage, receipt_fixture_intent
 from ecosystem_file_driver_fixture import single_put_stage_driver_fixture
 
 
@@ -461,7 +463,7 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                     with Client(endpoint, token="fixture-token", ca_file=cert, max_retries=0) as client:
                         files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
                         if mode == "before_put_crash":
-                            _, first = store._reserve_file_output(initial, intent)
+                            _, first = store.reserve_file_output(initial, intent)
                             self.assertTrue(first)
                         elif mode == "denied_write":
                             state["deny_write"] = True
@@ -556,6 +558,246 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                             self.assertEqual(store.pending_stage_output(initial), expected)
                             self.assertEqual(state["stage"], 1)
                     self.assertEqual(state["put"], 1)
+
+
+class ExternalSingleFileAuthorityFixture(ExternalStageAuthorityFixture):
+    """Test-only external application CAS, not the SDK LocalCheckpointStore.
+
+    Uses the same application row and durable v1/v2 evidence. Production
+    applications own the original authority and choose their own storage.
+    """
+    def _replace(self, con, previous, before, after):
+        changed = con.execute("UPDATE original_application SET pending=? "
+                              "WHERE checkpoint=? AND pending IS ?",
+                              (self._wire(after), previous.wire(), before)).rowcount
+        if changed != 1:
+            raise DatasetReadError("External application exact FILE CAS fenced")
+
+    @staticmethod
+    def _current_candidate(previous, intent):
+        original = intent.candidate
+        candidate = previous.next(original.cursor, model_state_sha256=original.model_state_sha256,
+                                  random_state_sha256=original.random_state_sha256)
+        if candidate != original:
+            raise DatasetReadError("Drain the previous FILE owner; replacement may not start publication")
+        return candidate
+
+    def pending_file_output(self, previous):
+        with closing(sqlite3.connect(self.path)) as con:
+            pending = self._owned(con, previous)
+        if pending is None:
+            return None
+        value = json.loads(pending)
+        if value.get("version") == 1:
+            StageOutputIntent.from_wire(value)
+            return None
+        return FileOutputAttempt.from_wire(value)
+
+    def reserve_file_output(self, previous, intent, *, allow_first=True):
+        with closing(sqlite3.connect(self.path)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            pending = self._owned(con, previous)
+            if pending is not None:
+                value = json.loads(pending)
+                if value.get("version") != 2:
+                    raise DatasetReadError("Use exact original Stage attempt")
+                saved = FileOutputAttempt.from_wire(value)
+                if saved.intent != intent or self._wire(saved) != pending:
+                    raise DatasetReadError("Changed original FILE attempt")
+                if saved.acknowledged is None:
+                    raise FileOutputOutcomeUncertain(saved)
+                self._current_candidate(previous, intent)
+                return saved, False
+            self._current_candidate(previous, intent)
+            if not allow_first:
+                raise DatasetReadError("Read-only FILE recovery requires an exact durable positive ACK")
+            fresh = FileOutputAttempt(intent)
+            self._replace(con, previous, pending, fresh)
+        return fresh, True
+
+    def record_file_output_ack(self, previous, unacknowledged, ack):
+        saved = FileOutputAttempt(unacknowledged.intent, ack)
+        with closing(sqlite3.connect(self.path)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            pending = self._owned(con, previous)
+            self._current_candidate(previous, saved.intent)
+            if unacknowledged.acknowledged is not None or pending != self._wire(unacknowledged):
+                raise DatasetReadError("Exact original first FILE attempt required")
+            self._replace(con, previous, pending, saved)
+        return saved
+
+    def transition_file_output_to_stage(self, previous, saved, stage_intent):
+        intent, ack = saved.intent, saved.acknowledged
+        if ack is None:
+            raise DatasetReadError("An actual durable FILE ACK is required")
+        location = intent.location
+        space = FileSpace(location.kind, location.catalog, location.schema, location.space)
+        exact = StageOutputIntent(intent.candidate, intent.transform_sha256, intent.stage_id,
+                                  intent.destination_table_id, (VerifiedStageArtifact(
+                                      space, StageSource(location.path, ack.version, intent.size),
+                                      intent.content_sha256, "application/octet-stream"),))
+        if stage_intent != exact:
+            raise DatasetReadError("External application Stage differs from the actual verified FILE receipt")
+        with closing(sqlite3.connect(self.path)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            pending = self._owned(con, previous)
+            self._current_candidate(previous, intent)
+            if pending != self._wire(saved):
+                raise DatasetReadError("Exact original durable FILE ACK required")
+            self._replace(con, previous, pending, stage_intent)
+        return True
+
+
+class ExternalSingleFileAuthorityTest(unittest.TestCase):
+    payload = KnownPositiveFileDriverTest.payload
+
+    def build(self):
+        return KnownPositiveFileDriverTest().build()
+
+    def test_actual_tls_external_single_put_stage_and_original_application_cas(self):
+        initial, intent, expected = self.build()
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            owner = ExternalSingleFileAuthorityFixture(directory / "external.db")
+            self.assertIsInstance(owner, SingleFileOutputAuthority)
+            owner.enroll(initial)
+            with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, local):
+                state["before_put"] = lambda: self.assertEqual(
+                    ExternalSingleFileAuthorityFixture(owner.path).pending_file_output(initial), FileOutputAttempt(intent))
+                with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    actual, status = submit_file_output_with_authority(owner, initial, files, stage, intent, self.payload,
+                                                                       window_bytes=5)
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(status.state, "PUBLISHED")
+                    self.assertEqual(local.read_bytes(), self.payload)
+                    self.assertEqual(owner.pending_stage_output(initial), expected)
+                    self.assertEqual(owner.confirm_stage_output(initial, stage, actual), intent.candidate)
+                    self.assertEqual(state["put"], 1)
+                    self.assertEqual(state["stage"], 1)
+
+    def test_actual_saved_ack_reopens_without_payload_and_only_reads(self):
+        initial, intent, expected = self.build()
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            owner = ExternalSingleFileAuthorityFixture(directory / "external.db")
+            owner.enroll(initial)
+            with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, _):
+                state["bad_head"] = True
+                with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    with self.assertRaisesRegex(DatasetReadError, "metadata differs"):
+                        submit_file_output_with_authority(owner, initial, files, stage, intent, self.payload)
+                    ack = owner.pending_file_output(initial).acknowledged
+                    self.assertEqual(ack.version, "actual-single-put-v1")
+                reopened = ExternalSingleFileAuthorityFixture(owner.path)
+                self.assertEqual(reopened.pending_file_output(initial).acknowledged, ack)
+                state["bad_head"] = False
+                state["bad_get"] = True
+                with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    with self.assertRaisesRegex(DatasetReadError, "bytes differ"):
+                        submit_file_output_with_authority(reopened, initial, files, stage, intent, None)
+                    state["bad_get"] = False
+                    actual, status = submit_file_output_with_authority(reopened, initial, files, stage, intent, None)
+                    self.assertEqual((actual, status.state), (expected, "PUBLISHED"))
+                    self.assertEqual(state["put"], 1)
+                    self.assertEqual(state["stage"], 1)
+
+    def test_lost_actual_put_ack_or_save_failure_never_repeats_or_guesses(self):
+        initial, intent, expected = self.build()
+
+        class SaveFailed(ExternalSingleFileAuthorityFixture):
+            def record_file_output_ack(self, previous, unacknowledged, ack):
+                raise IOError("Application durable acknowledgement unavailable")
+
+        for loss in ("network", "application"):
+            with self.subTest(loss=loss), TemporaryDirectory() as directory:
+                directory = Path(directory)
+                owner = (SaveFailed if loss == "application" else ExternalSingleFileAuthorityFixture)(
+                    directory / "external.db")
+                owner.enroll(initial)
+                with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, local):
+                    state["lost_ack"] = loss == "network"
+                    with Client(endpoint, token="fixture-token", ca_file=cert, max_retries=0) as client:
+                        files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                        with self.assertRaises(FileOutputOutcomeUncertain):
+                            submit_file_output_with_authority(owner, initial, files, stage, intent, self.payload)
+                        self.assertEqual(local.read_bytes(), self.payload)
+                        self.assertEqual(owner.pending_file_output(initial), FileOutputAttempt(intent))
+                        state["lost_ack"] = False
+                        reopened = ExternalSingleFileAuthorityFixture(owner.path)
+                        for supplied in (self.payload, None):
+                            with self.assertRaises(FileOutputOutcomeUncertain):
+                                submit_file_output_with_authority(reopened, initial, files, stage, intent, supplied)
+                        self.assertEqual((state["put"], state["head"], state["get"], state["stage"]), (1, 0, 0, 0))
+
+    def test_entered_before_dispatch_never_retries_or_accepts_changed_owner_result(self):
+        initial, intent, expected = self.build()
+
+        class ChangedPending(ExternalSingleFileAuthorityFixture):
+            def pending_file_output(self, previous):
+                return None
+
+        for mode in ("entered", "changed"):
+            with self.subTest(mode=mode), TemporaryDirectory() as directory:
+                directory = Path(directory)
+                owner = (ChangedPending if mode == "changed" else ExternalSingleFileAuthorityFixture)(
+                    directory / "external.db")
+                owner.enroll(initial)
+                if mode == "entered":
+                    self.assertTrue(owner.reserve_file_output(initial, intent)[1])
+                with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, _):
+                    with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                        files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                        with self.assertRaises(DatasetReadError):
+                            submit_file_output_with_authority(owner, initial, files, stage, intent, self.payload)
+                        self.assertEqual((state["put"], state["head"], state["get"], state["stage"]), (0, 0, 0, 0))
+                        self.assertEqual(state["grants"], {})
+
+    def test_lost_stage_response_recovers_original_get_only_after_handoff(self):
+        initial, intent, expected = self.build()
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            owner = ExternalSingleFileAuthorityFixture(directory / "external.db")
+            owner.enroll(initial)
+            with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, _):
+                state["stage_lost"] = True
+                with Client(endpoint, token="fixture-token", ca_file=cert, max_retries=0) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    with self.assertRaises(RequestError):
+                        submit_file_output_with_authority(owner, initial, files, stage, intent, self.payload)
+                    self.assertEqual(owner.pending_stage_output(initial), expected)
+                    state["stage_lost"] = False
+                    replacement = ExternalSingleFileAuthorityFixture(owner.path)
+                    successor = replacement.handoff(initial, "replacement")
+                    with self.assertRaisesRegex(DatasetReadError, "fenced"):
+                        submit_stage_output_with_authority(owner, initial, stage, expected)
+                    self.assertEqual(submit_stage_output_with_authority(
+                        replacement, successor, stage, expected).state, "PUBLISHED")
+                    self.assertEqual(replacement.confirm_stage_output(successor, stage, expected).cursor,
+                                     intent.candidate.cursor)
+                    self.assertEqual((state["put"], state["stage"]), (1, 1))
+
+    def test_wrong_payload_or_different_auth_never_reserves_or_grants(self):
+        initial, intent, expected = self.build()
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            owner = ExternalSingleFileAuthorityFixture(directory / "external.db")
+            owner.enroll(initial)
+            with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, _):
+                with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    with self.assertRaisesRegex(ValueError, "frozen application attempt"):
+                        submit_file_output_with_authority(owner, initial, files, stage, intent, self.payload + b"x")
+                    with self.assertRaisesRegex(DatasetReadError, "exact durable positive ACK"):
+                        submit_file_output_with_authority(owner, initial, files, stage, intent, None)
+                    with Client(endpoint, token="other-fixture-token", ca_file=cert) as other:
+                        with self.assertRaisesRegex(ValueError, "one original authenticated client"):
+                            submit_file_output_with_authority(owner, initial, files, StageClient(other), intent, self.payload)
+                    self.assertIsNone(owner.pending_file_output(initial))
+                    self.assertEqual(state["grants"], {})
+                    self.assertEqual((state["put"], state["head"], state["get"], state["stage"]), (0, 0, 0, 0))
 
 
 class BoundedFileRosterDriverTest(unittest.TestCase):
