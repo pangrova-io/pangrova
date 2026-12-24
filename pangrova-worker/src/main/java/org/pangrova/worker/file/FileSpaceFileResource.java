@@ -642,12 +642,6 @@ public final class FileSpaceFileResource implements AutoCloseable {
         });
     }
 
-    MultipartUpload beginMultipart(FileAccessDescriptor descriptor, String contentType) {
-        return operations.call(() -> {
-            return startMultipart(descriptor, contentType).upload();
-        });
-    }
-
     private FileMultipartSessions.ActiveUpload startMultipart(FileAccessDescriptor descriptor, String contentType) {
         FileAccessDescriptor checked = require(descriptor, "write");
         MultipartUpload upload = accessor(checked).beginMultipart(
@@ -678,7 +672,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
         return operations.call(() -> {
             MultipartUpload upload = requireUpload(descriptor, uploadId).upload();
             FileStat stat = accessor(descriptor).completeMultipart(upload, parts);
-            forget(uploadId, upload.uploadId());
+            multipartUploads.forget(upload.uploadId());
             completed(descriptor, AuditEventType.FILE_UPLOADED, 0);
             return stat;
         });
@@ -688,7 +682,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
         operations.run(() -> {
             MultipartUpload upload = requireUpload(descriptor, uploadId).upload();
             accessor(descriptor).abortMultipart(upload);
-            forget(uploadId, upload.uploadId());
+            multipartUploads.forget(upload.uploadId());
         });
     }
 
@@ -697,31 +691,18 @@ public final class FileSpaceFileResource implements AutoCloseable {
      * is verified on every call; a session token alone cannot authorize a transfer.
      * Fresh write grants can resume the session until its independent absolute expiry.
      *
-     * <p>The client normally sends a signed session token, so a part upload,
-     * completion, or abort may land on any Worker in the cluster. Tokens are
-     * bound to the space root and path, which is what stops a retarget. Raw
-     * provider ids are accepted only from the Worker that opened the session.</p>
+     * <p>A signed session token is required on every Worker. The provider
+     * upload ID is only an internal handle for provider operations and cleanup.</p>
      */
     private FileMultipartSessions.ActiveUpload requireUpload(FileAccessDescriptor descriptor, String uploadId) {
         FileAccessDescriptor checked = require(descriptor, "write");
         var signed = signedUpload(uploadId, checked);
-        if (signed != null) {
-            requireUploadActive(checked, signed);
-            return signed;
-        }
-        FileMultipartSessions.ActiveUpload active = uploadId == null ? null : multipartUploads.get(uploadId);
-        if (active == null) {
+        if (signed == null) {
             throw new PangrovaException(PangrovaErrorCode.FILE_UPLOAD_STATE_INVALID,
-                    "Unknown or already finished multipart upload");
+                    "Unknown or invalid multipart upload session");
         }
-        MultipartUpload upload = active.upload();
-        requireUploadActive(checked, active);
-        if (!sessionPayload(active.authority(), upload.uploadId(), active.expiresAt())
-                .equals(sessionPayload(checked, upload.uploadId(), active.expiresAt()))) {
-            throw new PangrovaException(PangrovaErrorCode.ACCESS_DENIED,
-                    "Multipart upload belongs to a different space or path");
-        }
-        return active;
+        requireUploadActive(checked, signed);
+        return signed;
     }
 
     private void requireUploadActive(FileAccessDescriptor grant, FileMultipartSessions.ActiveUpload original) {
@@ -787,14 +768,6 @@ public final class FileSpaceFileResource implements AutoCloseable {
         return multipartUploads.cleanupExpired();
     }
 
-    private void forget(String... uploadIds) {
-        for (String uploadId : uploadIds) {
-            if (uploadId == null) {
-                continue;
-            }
-            multipartUploads.forget(uploadId);
-        }
-    }
 
     /** Reports confirmed provider operations and completed HTTP writes after their commit boundary. */
     private void completed(FileAccessDescriptor grant, AuditEventType type, long bytesRead) {

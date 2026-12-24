@@ -51,10 +51,6 @@ final class FileMultipartSessions implements AutoCloseable {
         uploads.put(active.upload().uploadId(), active);
     }
 
-    ActiveUpload get(String id) {
-        return uploads.get(id);
-    }
-
     void forget(String id) {
         uploads.remove(id);
     }

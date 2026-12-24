@@ -20,7 +20,6 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
-import org.pangrova.filesystem.api.object.MultipartUpload;
 import org.pangrova.filesystem.api.object.UploadedPart;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -218,7 +217,7 @@ class FileSpaceFileResourceTest {
     @Test
     void multipartUploadRoundTripsIntoOneReadableObject() throws IOException {
         FileAccessDescriptor write = descriptor("videos/clip.bin", "write");
-        MultipartUpload upload = resource.beginMultipart(write, "application/octet-stream");
+        var upload = begin(resource, write, "application/octet-stream");
         UploadedPart first = resource.uploadPart(write, upload.uploadId(), 1, 5,
                 stream("hello"));
         UploadedPart second = resource.uploadPart(write, upload.uploadId(), 2, 6,
@@ -258,13 +257,13 @@ class FileSpaceFileResourceTest {
     @Test
     void multipartSessionCannotBeRetargetedToAnotherPath() {
         FileAccessDescriptor upload = descriptor("videos/a.bin", "write");
-        MultipartUpload session = resource.beginMultipart(upload, null);
+        var session = begin(resource, upload);
 
         assertThatThrownBy(() -> resource.uploadPart(descriptor("videos/b.bin", "write"),
                 session.uploadId(), 1, 1, stream("x")))
                 .isInstanceOfSatisfying(PangrovaException.class, failure ->
                         assertThat(failure.getErrorCode())
-                                .isEqualTo(PangrovaErrorCode.ACCESS_DENIED));
+                                .isEqualTo(PangrovaErrorCode.FILE_UPLOAD_STATE_INVALID));
     }
 
     @Test
@@ -325,7 +324,7 @@ class FileSpaceFileResourceTest {
         UploadedPart first = origin.uploadPart(initial, session.uploadId(), 1, 2, stream("ab"));
 
         now.set(3_000L);
-        origin.beginMultipart(descriptor("videos/other.bin", "write"), null);
+        begin(origin, descriptor("videos/other.bin", "write"));
         assertThatThrownBy(() -> next.uploadPart(initial, session.uploadId(), 2, 2, stream("cd")))
                 .isInstanceOfSatisfying(PangrovaException.class, failure ->
                         assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.ACCESS_DENIED));
@@ -413,10 +412,9 @@ class FileSpaceFileResourceTest {
     }
 
     @Test
-    void rawAndSignedMultipartSessionsCannotBeReboundToAnotherAuthority() {
+    void signedMultipartSessionsCannotBeReboundToAnotherAuthority() {
         var original = writeGrant(EXPIRY);
         String signed = begin(resource, original).uploadId();
-        String raw = resource.beginMultipart(original, null).uploadId();
         Object[] scope = {original.spaceId(), original.subject(), original.tenantId(),
                 original.profileIncarnationId(), original.profileRevision()};
         Object[] replacements = {"00000000-0000-0000-0000-000000000003", "bob", "tenant-b",
@@ -428,13 +426,10 @@ class FileSpaceFileResourceTest {
                     original.prefix(), original.endpoint(), original.region(), original.pathStyleAccess(),
                     original.baseKey(), original.path(), "write", EXPIRY, (String) changed[0], (String) changed[1],
                     (String) changed[2], (String) changed[3], (long) changed[4]);
-            for (String uploadId : java.util.List.of(signed, raw)) {
-                assertThatThrownBy(() -> resource.uploadPart(retargeted, uploadId, 1, 1, stream("x")))
-                        .as("authority scope field %s, signed=%s", field, uploadId.equals(signed))
-                        .isInstanceOfSatisfying(PangrovaException.class, failure ->
-                                assertThat(failure.getErrorCode()).isIn(PangrovaErrorCode.ACCESS_DENIED,
-                                        PangrovaErrorCode.FILE_UPLOAD_STATE_INVALID));
-            }
+            assertThatThrownBy(() -> resource.uploadPart(retargeted, signed, 1, 1, stream("x")))
+                    .as("authority scope field %s", field)
+                    .isInstanceOfSatisfying(PangrovaException.class, failure ->
+                            assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.FILE_UPLOAD_STATE_INVALID));
         }
     }
 
@@ -464,9 +459,14 @@ class FileSpaceFileResourceTest {
 
     private FileSpaceFileResource.MultipartSession begin(FileSpaceFileResource worker,
             FileAccessDescriptor descriptor) {
+        return begin(worker, descriptor, null);
+    }
+
+    private FileSpaceFileResource.MultipartSession begin(FileSpaceFileResource worker,
+            FileAccessDescriptor descriptor, String contentType) {
         String encoded = encode(descriptor);
         return worker.beginMultipart(new FileSpaceFileResource.BeginMultipartRequest(encoded,
-                FileAccessSignature.sign(SECRET, encoded), null));
+                FileAccessSignature.sign(SECRET, encoded), contentType));
     }
 
     @Test

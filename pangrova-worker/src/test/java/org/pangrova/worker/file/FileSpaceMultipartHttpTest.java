@@ -55,6 +55,13 @@ class FileSpaceMultipartHttpTest {
                 var session = begin(firstUrl, initial);
                 assertThat(session.expiresAtEpochMillis()).isEqualTo(86_401_000L);
                 UploadedPart original = part(firstUrl, initial, session.uploadId(), 1, "old");
+                // The physical provider handle is internal, not a public multipart session.
+                String providerId = new String(Base64.getUrlDecoder().decode(session.uploadId().split("\\.", -1)[0]),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                assertThat(send(partRequest(firstUrl, initial, providerId, 2, "tail")).statusCode()).isEqualTo(409);
+                assertThat(complete(firstUrl, initial, providerId, List.of(original)).statusCode()).isEqualTo(409);
+                assertThat(send(HttpRequest.newBuilder(URI.create(firstUrl + "/multipart"
+                        + query(initial) + "&uploadId=" + providerId)).DELETE()).statusCode()).isEqualTo(409);
                 now.set(62_000L);
                 assertThat(send(partRequest(secondUrl, initial, session.uploadId(), 2, "tail"))
                         .statusCode()).isEqualTo(403);
