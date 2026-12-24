@@ -24,7 +24,7 @@ types="$proto_root/pangrova/protocol/meta/v1/meta_types.proto"
 python3 - "$R0_LOCK" "$anchor" "$types" "$shared/AnchorWireOracle.java" <<'CHECK'
 import hashlib, pathlib, sys
 expected = ("47b81c7b392c15c10f58b0208d5960c2a5245cece994958d1a2ac3173b2be4b2",
-            "f2632e48ae831e2f1e061e6f8ff1ad57d2272476449880fab532e8249adef438",
+            "fd6cb739d5232d934dc102e0533fadd9d236cf23126381834237833651bcaa56",
             "afbf992d1f11432d40d334fd10b6b38806f6cb15cf8b1582d941f91eebf68d97",
             "aa5f5bd17e6f3c7cd6587fb72f8f1711913d3685fd297d4021ce32a7667c7e3e")
 for path, digest in zip(sys.argv[1:], expected):

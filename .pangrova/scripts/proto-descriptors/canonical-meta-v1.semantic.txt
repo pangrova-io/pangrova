@@ -136,12 +136,33 @@ file {
     name: "PeerSnapshotResponse"
     field { name: "vote" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftVote" json_name: "vote" }
   }
+  message_type {
+    name: "PeerRootGenesisAppliedRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerRoute" json_name: "route" }
+    field { name: "signed_manifest_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "signedManifestSha256" }
+    field { name: "root_genesis_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "rootGenesisSha256" }
+    field { name: "genesis_committed_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "genesisCommittedAt" }
+    field { name: "initial_membership_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "initialMembershipSha256" }
+  }
+  message_type {
+    name: "PeerRootGenesisAppliedAck"
+    field { name: "reversed_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerRoute" json_name: "reversedRoute" }
+    field { name: "process_incarnation" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "processIncarnation" }
+    field { name: "peer_certificate_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "peerCertificateSha256" }
+    field { name: "initial_membership_log_id" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "initialMembershipLogId" }
+    field { name: "genesis_committed_at" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "genesisCommittedAt" }
+    field { name: "applied" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "signed_manifest_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "signedManifestSha256" }
+    field { name: "root_genesis_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "rootGenesisSha256" }
+    field { name: "initial_membership_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "initialMembershipSha256" }
+  }
   service {
     name: "MetaPeerService"
     method { name: "Vote" input_type: ".pangrova.protocol.meta.v1.PeerVoteRequest" output_type: ".pangrova.protocol.meta.v1.PeerVoteResponse" }
     method { name: "PreVote" input_type: ".pangrova.protocol.meta.v1.PeerVoteRequest" output_type: ".pangrova.protocol.meta.v1.PeerVoteResponse" }
     method { name: "AppendEntries" input_type: ".pangrova.protocol.meta.v1.PeerAppendRequest" output_type: ".pangrova.protocol.meta.v1.PeerAppendResponse" }
     method { name: "InstallSnapshot" input_type: ".pangrova.protocol.meta.v1.PeerSnapshotFrame" output_type: ".pangrova.protocol.meta.v1.PeerSnapshotResponse" client_streaming: true }
+    method { name: "ReadRootGenesisApplied" input_type: ".pangrova.protocol.meta.v1.PeerRootGenesisAppliedRequest" output_type: ".pangrova.protocol.meta.v1.PeerRootGenesisAppliedAck" }
   }
   options { java_package: "org.pangrova.protocol.meta.v1" java_multiple_files: true }
   syntax: "proto3"
@@ -528,6 +549,30 @@ file {
     field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
     oneof_decl { name: "result" }
   }
+  message_type {
+    name: "VerifyWorkerTelemetryPeerRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "original_leaf_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalLeafSha256" }
+    field { name: "expected" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessIdentity" json_name: "expected" }
+    field { name: "absolute_deadline" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+  }
+  message_type {
+    name: "WorkerTelemetryPeerGrant"
+    field { name: "cut" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerReadCut" json_name: "cut" }
+    field { name: "lease" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerLease" json_name: "lease" }
+    field { name: "original_leaf_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalLeafSha256" }
+    field { name: "root_authority_epoch" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "rootAuthorityEpoch" proto3_optional: true }
+    field { name: "root_applied" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "rootApplied" }
+    field { name: "root_enrollment_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "rootEnrollmentRevision" proto3_optional: true }
+    oneof_decl { name: "_root_authority_epoch" }
+    oneof_decl { name: "_root_enrollment_revision" }
+  }
+  message_type {
+    name: "VerifyWorkerTelemetryPeerResponse"
+    field { name: "grant" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerTelemetryPeerGrant" oneof_index: 0 json_name: "grant" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
   enum_type {
     name: "WorkerLifecycle"
     value { name: "WORKER_LIFECYCLE_UNSPECIFIED" number: 0 }
@@ -545,6 +590,7 @@ file {
     method { name: "MutateWorker" input_type: ".pangrova.protocol.meta.v1.WorkerMutationRequest" output_type: ".pangrova.protocol.meta.v1.WorkerMutationResponse" }
     method { name: "ResolveWorkerOperation" input_type: ".pangrova.protocol.meta.v1.ResolveWorkerOperationRequest" output_type: ".pangrova.protocol.meta.v1.ResolveWorkerOperationResponse" }
     method { name: "GetWorker" input_type: ".pangrova.protocol.meta.v1.GetWorkerRequest" output_type: ".pangrova.protocol.meta.v1.GetWorkerResponse" }
+    method { name: "VerifyWorkerTelemetryPeer" input_type: ".pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerRequest" output_type: ".pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerResponse" }
     method { name: "ListWorkers" input_type: ".pangrova.protocol.meta.v1.ListWorkersRequest" output_type: ".pangrova.protocol.meta.v1.ListWorkersResponse" }
     method { name: "WatchWorkers" input_type: ".pangrova.protocol.meta.v1.WatchWorkersRequest" output_type: ".pangrova.protocol.meta.v1.WatchWorkersResponse" server_streaming: true }
   }

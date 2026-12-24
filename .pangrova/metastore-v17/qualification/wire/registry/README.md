@@ -6,5 +6,10 @@ Run `run-registry-wire-probe.sh` with the pinned compiler/runtime and actual cur
 
 Current actual root integration replay used the exact same Worker model and
 canonical root proto: 50 generated reciprocal vectors plus 2 strict raw.
-The full root descriptor gate is 4708eafbea351d0b32988b273af53cc1146f9f70cb859405d14e46a113468947;
+The full root descriptor gate is 24e3abf8983d70b9f81bfe0a0cdbbc31bdfe3bbb1a9625a6ae4de400f827558c;
 original v2 descriptor and prior Anchor/Worker fixture encoded payloads unchanged.
+
+The existing 50 reciprocal vectors remain a historical typed Registry fixture
+under the exact pinned original R0 codegen selection; the added internal
+Worker telemetry certificate check and initial-root peer Ack have distinct
+current service/owner qualification, not an implied result from those vectors.

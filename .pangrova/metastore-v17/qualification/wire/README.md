@@ -76,8 +76,8 @@ The golden TSV uses an explicit `-` only for an empty wire byte array; the actua
 The historical isolated descriptor SHA-256 was
 `d05275c7c28d3ac764cdf51134eb57acfdb6e54e213688ecc464f6ab82ff78f7`.
 The now-canonical anchor descriptor SHA-256 is
-`63b08d0335a7ca377ad663b897911ac69a9bb71676c688f74b2526f4eb254e2c`; the full Meta v1
-repository descriptor is `4708eafbea351d0b32988b273af53cc1146f9f70cb859405d14e46a113468947`.
+`95ab6f8a67d091cedacb008f4eb974a0d696f25c825c91576a3b04d2ee2641bc`; the full Meta v1
+repository descriptor is `24e3abf8983d70b9f81bfe0a0cdbbc31bdfe3bbb1a9625a6ae4de400f827558c`.
 The current canonical replay passed all 54 in each direction and the original
 sealed payload TSV is byte-identical. Vectors include
 high unsigned revision/epoch values, original signed `Long.MAX_VALUE` token,
@@ -102,3 +102,9 @@ the immutable base, compiles the generated service stubs, executes both
 independent vector generators and checks both reciprocal decodes and the sealed
 `golden-vectors.tsv`. No certificates, private paths, binaries or local cache
 artifacts are part of this evidence bundle.
+
+The reciprocal wire replays use the exact historical R0 dependency selection
+(47b81c7b…; recover its lock bytes from the qualified earlier commit), solely
+for the pinned Prost/Tonic codegen/runtime and original fixture oracle. The current
+product workspace uses the separately approved AWS-LC/JSON R0 lock; these local
+wire replays do not certify that new provider or live actor authority.

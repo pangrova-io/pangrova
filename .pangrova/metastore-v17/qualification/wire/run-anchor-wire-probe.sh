@@ -38,7 +38,7 @@ types="$proto_root/pangrova/protocol/meta/v1/meta_types.proto"
 "$PROTOC" -I "$proto_root" --java_out="$OUT/java-generated" --descriptor_set_out="$OUT/anchor.descriptor" --include_imports "$proto" "$types"
 python3 - "$OUT/anchor.descriptor" <<'DESCHECK'
 import hashlib, pathlib, sys
-expected = "63b08d0335a7ca377ad663b897911ac69a9bb71676c688f74b2526f4eb254e2c"
+expected = "95ab6f8a67d091cedacb008f4eb974a0d696f25c825c91576a3b04d2ee2641bc"
 if hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() != expected:
     raise SystemExit("Canonical Meta anchor descriptor mismatch")
 DESCHECK

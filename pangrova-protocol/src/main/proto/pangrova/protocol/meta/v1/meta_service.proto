@@ -348,12 +348,37 @@ message WatchWorkersResponse {
   }
 }
 
+// Internal soft telemetry receiver verifies the original presented Worker TLS leaf.
+// Only an authenticated Coordinator in this exact registry scope may call.
+// This is a short-lived observation, not a bearer credential or dispatch authority.
+message VerifyWorkerTelemetryPeerRequest {
+  ReadRoute route = 1;
+  bytes original_leaf_sha256 = 2;
+  WorkerProcessIdentity expected = 3;
+  AnchorInstant absolute_deadline = 4;
+}
+message WorkerTelemetryPeerGrant {
+  WorkerReadCut cut = 1;
+  WorkerLease lease = 2;
+  bytes original_leaf_sha256 = 3;
+  optional uint64 root_authority_epoch = 4;
+  RaftLogId root_applied = 5;
+  optional uint64 root_enrollment_revision = 6;
+}
+message VerifyWorkerTelemetryPeerResponse {
+  oneof result {
+    WorkerTelemetryPeerGrant grant = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+
 // One typed mutation entry point and one original shared receipt authority.
 // Registry discovery is Coordinator-scoped, not an authority to dispatch.
 service WorkerRegistryService {
   rpc MutateWorker(WorkerMutationRequest) returns (WorkerMutationResponse);
   rpc ResolveWorkerOperation(ResolveWorkerOperationRequest) returns (ResolveWorkerOperationResponse);
   rpc GetWorker(GetWorkerRequest) returns (GetWorkerResponse);
+  rpc VerifyWorkerTelemetryPeer(VerifyWorkerTelemetryPeerRequest) returns (VerifyWorkerTelemetryPeerResponse);
   rpc ListWorkers(ListWorkersRequest) returns (ListWorkersResponse);
   rpc WatchWorkers(WatchWorkersRequest) returns (stream WatchWorkersResponse);
 }

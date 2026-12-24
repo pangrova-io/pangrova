@@ -5,6 +5,7 @@ include!("generated/pangrova.protocol.meta.v1.rs");
 #[cfg(test)]
 mod tests{
  use super::*;
+ const ANCHOR_METHOD_MAX:usize=16_384;
  use prost::Message;
  use std::{sync::{Arc,atomic::{AtomicUsize,Ordering}},time::Duration};
  use tonic::{Request,Response,Status,transport::{Certificate,ClientTlsConfig,Endpoint,Identity,Server,ServerTlsConfig}};
@@ -25,10 +26,10 @@ mod tests{
    let tls=ServerTlsConfig::new().identity(srv).client_ca_root(ca.clone());
    let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();let(tx,rx)=tokio::sync::oneshot::channel::<()>();
    let expected=fixture();let calls=Arc::new(AtomicUsize::new(0));let service=Service{calls:calls.clone(),expected:expected.clone()};
-   let task=tokio::spawn(async move{Server::builder().tls_config(tls).unwrap().add_service(execution_anchor_read_service_server::ExecutionAnchorReadServiceServer::new(service).max_decoding_message_size(canonical_codec::MAX_WIRE_BYTES).max_encoding_message_size(canonical_codec::MAX_WIRE_BYTES)).serve_with_incoming_shutdown(TcpListenerStream::new(listener),async{let _=rx.await;}).await});
+   let task=tokio::spawn(async move{Server::builder().tls_config(tls).unwrap().add_service(execution_anchor_read_service_server::ExecutionAnchorReadServiceServer::new(service).max_decoding_message_size(ANCHOR_METHOD_MAX).max_encoding_message_size(ANCHOR_METHOD_MAX)).serve_with_incoming_shutdown(TcpListenerStream::new(listener),async{let _=rx.await;}).await});
    let ep=Endpoint::from_shared(format!("https://{addr}")).unwrap().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(5));
    let channel=ep.clone().tls_config(ClientTlsConfig::new().domain_name("localhost").ca_certificate(ca.clone()).identity(cli.clone())).unwrap().connect().await.unwrap();
-   let mut typed=execution_anchor_read_service_client::ExecutionAnchorReadServiceClient::new(channel.clone()).max_decoding_message_size(canonical_codec::MAX_WIRE_BYTES).max_encoding_message_size(canonical_codec::MAX_WIRE_BYTES);
+   let mut typed=execution_anchor_read_service_client::ExecutionAnchorReadServiceClient::new(channel.clone()).max_decoding_message_size(ANCHOR_METHOD_MAX).max_encoding_message_size(ANCHOR_METHOD_MAX);
    let got=typed.read_current_execution_anchor(expected.clone()).await.unwrap().into_inner();assert!(matches!(got.result,Some(read_current_execution_anchor_response::Result::Unavailable(_))));assert_eq!(calls.load(Ordering::SeqCst),1);drop(typed);
    let canonical=expected.encode_to_vec();
    let mut unknown=canonical.clone();unknown.extend([0x98,0x06,1]);
@@ -44,7 +45,7 @@ mod tests{
    let mut raw=tonic::client::Grpc::new(channel);
    let path=tonic::codegen::http::uri::PathAndQuery::from_static("/pangrova.protocol.meta.v1.ExecutionAnchorReadService/ReadCurrentExecutionAnchor");
    for b in [unknown,duplicate,duplicate_same,duplicate_route,nested,nonminimal,reordered,truncated]{raw.ready().await.unwrap();let err=raw.unary(Request::new(b),path.clone(),canonical_codec::RawClientCodec::<ReadCurrentExecutionAnchorResponse>::default()).await.unwrap_err();assert_eq!(err.code(),tonic::Code::InvalidArgument);assert_eq!(calls.load(Ordering::SeqCst),1);}
-   raw.ready().await.unwrap();let err=raw.unary(Request::new(vec![0x00;canonical_codec::MAX_WIRE_BYTES+1]),path,canonical_codec::RawClientCodec::<ReadCurrentExecutionAnchorResponse>::default()).await.unwrap_err();assert!(matches!(err.code(),tonic::Code::ResourceExhausted|tonic::Code::OutOfRange));assert_eq!(calls.load(Ordering::SeqCst),1);
+   raw.ready().await.unwrap();let err=raw.unary(Request::new(vec![0x00;ANCHOR_METHOD_MAX+1]),path,canonical_codec::RawClientCodec::<ReadCurrentExecutionAnchorResponse>::default()).await.unwrap_err();assert!(matches!(err.code(),tonic::Code::ResourceExhausted|tonic::Code::OutOfRange));assert_eq!(calls.load(Ordering::SeqCst),1);
    raw.ready().await.unwrap();let got=raw.unary(Request::new(canonical),tonic::codegen::http::uri::PathAndQuery::from_static("/pangrova.protocol.meta.v1.ExecutionAnchorReadService/ReadCurrentExecutionAnchor"),canonical_codec::RawClientCodec::<ReadCurrentExecutionAnchorResponse>::default()).await.unwrap().into_inner();assert!(matches!(got.result,Some(read_current_execution_anchor_response::Result::Unavailable(_))));assert_eq!(calls.load(Ordering::SeqCst),2);drop(raw);
    for denied in [ClientTlsConfig::new().domain_name("localhost").ca_certificate(ca.clone()),ClientTlsConfig::new().domain_name("wrong.invalid").ca_certificate(ca).identity(cli)]{if let Ok(ch)=ep.clone().tls_config(denied).unwrap().connect().await{let mut c=execution_anchor_read_service_client::ExecutionAnchorReadServiceClient::new(ch);assert!(c.read_current_execution_anchor(expected.clone()).await.is_err());}}
    assert_eq!(calls.load(Ordering::SeqCst),2);tx.send(()).unwrap();tokio::time::timeout(Duration::from_secs(5),task).await.unwrap().unwrap().unwrap();
