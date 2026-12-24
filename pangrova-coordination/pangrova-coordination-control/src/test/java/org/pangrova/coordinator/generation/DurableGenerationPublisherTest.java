@@ -1,6 +1,6 @@
 package org.pangrova.coordinator.generation;
 
-import org.pangrova.metadata.testinfra.GenerationArtifactReportFixture;
+import org.pangrova.metadata.testinfra.VersionedIndexReportFixture;
 
 import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 
@@ -43,7 +43,8 @@ class DurableGenerationPublisherTest {
         if (executions != null) executions.close();
     }
 
-    private static final Instant START = Instant.parse("2026-09-06T00:00:00Z");
+    private Instant start;
+    @org.junit.jupiter.api.io.TempDir java.nio.file.Path temporaryDirectory;
     private static final String TYPE = GenerationOutputTypeIds.VECTOR_INDEX;
     private static final String TENANT = "tenant-1";
 
@@ -53,15 +54,19 @@ class DurableGenerationPublisherTest {
 
     @BeforeEach
     void setUp() throws Exception {
-        dataSource = SharedPostgresContainer.migratedDataSource(
-                "durable_artifact_publisher");
+        initialize(SharedPostgresContainer.migratedDataSource("durable_artifact_publisher"));
+    }
+
+    void initialize(javax.sql.DataSource sourceData) {
+        dataSource = sourceData;
         store = ModelAuthorityFixtures.artifacts().builds(dataSource);
         executions = new org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures(dataSource);
         var source = new org.pangrova.connector.api.metadata.table.QualifiedTableName("catalog", "schema", "items");
         org.pangrova.metadata.testinfra.GenerationAuthorityFixtures.provision(
                 dataSource, TENANT, "principal-1", org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(
                         source, java.util.Set.of("embedding"), source));
-        clock = new MutableClock(START);
+        start = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        clock = new MutableClock(start);
     }
 
     @Test
@@ -85,7 +90,7 @@ class DurableGenerationPublisherTest {
         assertThat(calls).hasValue(1);
         assertThat(store.findJob(TENANT, "job-1").orElseThrow().state())
                 .isEqualTo(GenerationJobState.PUBLISHED);
-        assertThat(store.listReadyForPublication(10, START.plusSeconds(60))).isEmpty();
+        assertThat(store.listReadyForPublication(10, start.plusSeconds(60))).isEmpty();
     }
 
     @Test
@@ -103,7 +108,7 @@ class DurableGenerationPublisherTest {
             assertThat(calls).hasValue(1);
             assertThat(store.findJob(TENANT, "job-1").orElseThrow().state())
                     .isEqualTo(GenerationJobState.READY_TO_PUBLISH);
-            assertThat(store.listReadyForPublication(10, START.plusSeconds(14))).isEmpty();
+            assertThat(store.listReadyForPublication(10, start.plusSeconds(14))).isEmpty();
 
             clock.advance(Duration.ofSeconds(15));
             publisher.publishAvailable();
@@ -117,7 +122,7 @@ class DurableGenerationPublisherTest {
         createReadyJob();
         assertThat(store.claimReadyForPublication(
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 1), 1,
-                Duration.ofSeconds(30), START))
+                Duration.ofSeconds(30), start))
                 .isPresent();
         AtomicInteger calls = new AtomicInteger();
         GenerationPublicationStore adapter = (claim, owner, epoch, now) -> {
@@ -141,11 +146,11 @@ class DurableGenerationPublisherTest {
         var buildAnchor = executions.takeOwnership(TENANT, "job-1", "maintenance-a", 1);
         assertThat(store.claimReadyForPublication(
                 TENANT, "job-1", buildAnchor, buildAnchor.fencingToken(),
-                Duration.ofSeconds(30), START)).isPresent();
-        assertThat(store.listReadyForPublication(10, START.plusSeconds(1))).isEmpty();
+                Duration.ofSeconds(30), start)).isPresent();
+        assertThat(store.listReadyForPublication(10, start.plusSeconds(1))).isEmpty();
 
         executions.ownership("maintenance-a").yield(buildAnchor);
-        assertThat(store.listReadyForPublication(10, START.plusSeconds(1)))
+        assertThat(store.listReadyForPublication(10, start.plusSeconds(1)))
                 .containsExactly(new org.pangrova.generation.api.identity.GenerationJobKey(TENANT, "job-1"));
 
         AtomicInteger calls = new AtomicInteger();
@@ -181,7 +186,7 @@ class DurableGenerationPublisherTest {
 
         assertThat(store.findJob(TENANT, "job-1").orElseThrow().state())
                 .isEqualTo(GenerationJobState.CANCELLED);
-        assertThat(store.listReadyForPublication(10, START.plusSeconds(60))).isEmpty();
+        assertThat(store.listReadyForPublication(10, start.plusSeconds(60))).isEmpty();
     }
 
     @Test
@@ -200,8 +205,8 @@ class DurableGenerationPublisherTest {
         }
         assertThat(store.findJob(TENANT, "job-1").orElseThrow().state())
                 .isEqualTo(GenerationJobState.READY_TO_PUBLISH);
-        assertThat(store.listReadyForPublication(10, START.plusSeconds(14))).isEmpty();
-        assertThat(store.listReadyForPublication(10, START.plusSeconds(15)))
+        assertThat(store.listReadyForPublication(10, start.plusSeconds(14))).isEmpty();
+        assertThat(store.listReadyForPublication(10, start.plusSeconds(15)))
                 .containsExactly(new org.pangrova.generation.api.identity.GenerationJobKey(TENANT, "job-1"));
     }
 
@@ -219,7 +224,7 @@ class DurableGenerationPublisherTest {
 
         assertThat(store.findJob(TENANT, "job-1").orElseThrow().state())
                 .isEqualTo(GenerationJobState.CANCELLED);
-        assertThat(store.listReadyForPublication(10, START.plusSeconds(60))).isEmpty();
+        assertThat(store.listReadyForPublication(10, start.plusSeconds(60))).isEmpty();
     }
 
     private DurableGenerationPublisher publisher(
@@ -232,21 +237,21 @@ class DurableGenerationPublisherTest {
     }
 
     private void createReadyJob() {
-        store.createJob(new GenerationJob(
+        var job = new GenerationJob(
                         TENANT, "job-1", "artifact-1", TYPE, "generation-1",
                         "catalog.schema.items", "snapshot-1",
                         org.pangrova.generation.api.enums.GenerationExecutionKind.BUILD,
                         org.pangrova.generation.api.dependency.GenerationDependencySet.sourceSnapshot(
                                 "catalog.schema.items", "snapshot-1"),
                         org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy.FORBID,
-                        "s3://bucket/staging/artifact-1/generation-1",
+                        "s3://warehouse/staging/artifact-1/generation-1",
                         "pangrova.diskann.segment", 1, 0, "a".repeat(64),
                         "native-build-1", "",
                         "request-1", 1, 0, GenerationJobState.QUEUED,
-                        0, START, START, START),
-                GenerationDispatchSpecFactory.create(
+                        0, start, start, start);
+        store.createJob(job, GenerationDispatchSpecFactory.create(
                         "job-1", org.pangrova.generation.submission.GenerationStageGraphFactory.forArtifactPages(
-                                "plan".getBytes(StandardCharsets.UTF_8), "binding".getBytes(StandardCharsets.UTF_8),
+                                "plan".getBytes(StandardCharsets.UTF_8), VersionedIndexReportFixture.originalBindings(job),
                                 List.of(new GenerationPage("job-1", "page-1", 0, 0, 0,
                                         GenerationPageKind.SOURCE_MAP, List.of(GenerationSplit.of(
                                                 "source-1", "canonical-split".getBytes(StandardCharsets.UTF_8))), List.of(), 3)), java.util.List.of()),
@@ -265,18 +270,18 @@ class DurableGenerationPublisherTest {
                         List.of(), 3)));
         var lease = store.claimNextPage(
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 1), 1,
-                Duration.ofSeconds(30), START)
+                Duration.ofSeconds(30), start)
                 .orElseThrow();
-        assertThat(store.completePage(GenerationArtifactReportFixture.completion(
+        assertThat(store.completePage(VersionedIndexReportFixture.completion(temporaryDirectory,
                 store.findJob(TENANT, lease.jobId()).orElseThrow(), lease, List.of(
                         output("DISKANN_GRAPH", 0), output("RAW_VECTORS", 1),
-                        output("ROW_LOCATORS", 2)), START))).isTrue();
+                        output("ROW_LOCATORS", 2)), start))).isTrue();
     }
 
     private static GenerationOutput output(String role, int ordinal) {
         return new GenerationOutput(
                 "source-1-" + role,
-                "s3://bucket/staging/artifact-1/generation-1/source-1/" + role,
+                "s3://warehouse/staging/artifact-1/generation-1/source-1/" + role,
                 role, "source-1", ordinal, GenerationOutputScope.SOURCE_OBJECT,
                 128, 3, "c".repeat(64), "");
     }

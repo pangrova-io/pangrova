@@ -56,7 +56,11 @@ class CatalogExportTransactionIntegrationTest extends org.pangrova.testing.testk
 
     @BeforeEach
     void setUp() throws Exception {
-        dataSource = MigratedPostgres.create();
+        initialize(MigratedPostgres.create());
+    }
+
+    void initialize(DataSource source) throws Exception {
+        dataSource = source;
         GenerationAuthorityFixtures.provision(dataSource, TENANT, PRINCIPAL, SCOPE);
         builds = ModelAuthorityFixtures.artifacts().builds(dataSource);
         store = DataCatalogStores.jdbc(dataSource, builds).catalogExports();
@@ -192,6 +196,166 @@ class CatalogExportTransactionIntegrationTest extends org.pangrova.testing.testk
         }
         store.createCatalogExportJob(request, job, spec, pages(job));
         assertRows(1);
+    }
+
+    @Test
+    void expiredExecutionCannotCompleteAfterWaitingForTheOriginalJob() throws Exception {
+        verifyCompletionWait(false, false);
+    }
+
+    @Test
+    void expiredExecutionRollsBackOutputsAfterWaitingForOriginalCustody() throws Exception {
+        verifyCompletionWait(true, false);
+    }
+
+    @Test
+    void expiredPageLeaseCannotCompleteWhileItsExecutionRemainsLive() throws Exception {
+        verifyCompletionWait(false, true);
+    }
+
+    @Test
+    void expiredPageLeaseAfterCustodyWaitAlsoRollsBackOutputs() throws Exception {
+        verifyCompletionWait(true, true);
+    }
+
+    private void verifyCompletionWait(boolean custody, boolean pageOnly) throws Exception {
+        var job = job(custody ? "custody-fence" : "job-fence");
+        builds.createJob(job, spec(job, TENANT, PRINCIPAL), pages(job));
+        var execution = new org.pangrova.generation.api.identity.GenerationJobKey(TENANT, job.jobId()).executionId();
+        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(dataSource);
+        var original = anchors.tryAcquire(execution, "owner-a", "incarnation-a",
+                java.time.Duration.ofSeconds(pageOnly ? 40 : 5)).orElseThrow();
+        var lease = builds.claimNextPage(TENANT, job.jobId(), original, 1,
+                java.time.Duration.ofSeconds(5), original.acquiredAt()).orElseThrow();
+        String key = "staging/_pangrova/blob-extents/" + "a".repeat(64) + "/" + "b".repeat(64) + ".bin";
+        String uri = custody ? "s3://exports/" + key : job.stagingUri() + "/output.arrow";
+        var completion = completion(lease, uri, databaseNow());
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (var blocker = dataSource.getConnection()) {
+            blocker.setAutoCommit(false);
+            if (custody) {
+                org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.lockExtentPackPaths(blocker,
+                        List.of(new org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence
+                                .PackRegistration("S3", key, "version-a")), true);
+            } else {
+                try (var sql = blocker.prepareStatement(
+                        "SELECT job_id FROM artifact_build_jobs WHERE tenant_id=? AND job_id=? FOR UPDATE")) {
+                    sql.setString(1, TENANT);
+                    sql.setString(2, job.jobId());
+                    sql.execute();
+                }
+            }
+            int pid = backendPid(blocker);
+            var pending = executor.submit(() -> builds.completePage(completion));
+            awaitBlockedBy(pid);
+            awaitExpired(pageOnly ? lease.expiresAt() : original.expiresAt());
+            if (pageOnly) assertThat(Instant.now()).isBefore(original.expiresAt());
+            blocker.commit();
+            if (custody) {
+                var loss = assertThatThrownBy(() -> pending.get(10, java.util.concurrent.TimeUnit.SECONDS))
+                        .isInstanceOf(java.util.concurrent.ExecutionException.class);
+                if (pageOnly) {
+                    loss.hasCauseInstanceOf(IllegalStateException.class)
+                            .hasRootCauseMessage("artifact completion page lease expired");
+                } else {
+                    loss.hasCauseInstanceOf(
+                            org.pangrova.generation.api.exception.GenerationExecutionOwnerLostException.class);
+                }
+            } else {
+                assertThat(pending.get(10, java.util.concurrent.TimeUnit.SECONDS)).isFalse();
+            }
+            assertCompletionState(job.jobId(), "LEASED", 0, 0);
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        }
+
+        // The same expired owner cannot publish later. A fresh original owner can claim
+        // the now-expired page, complete once, and replay the exact confirmed report.
+        assertThat(builds.completePage(completion)).isFalse();
+        var next = pageOnly ? original : anchors.tryAcquire(execution, "owner-b", "incarnation-b",
+                java.time.Duration.ofSeconds(30)).orElseThrow();
+        var newLease = builds.claimNextPage(TENANT, job.jobId(), next, 2,
+                java.time.Duration.ofSeconds(30), databaseNow()).orElseThrow();
+        var replacement = completion(newLease, uri, databaseNow());
+        assertThat(builds.completePage(replacement)).isTrue();
+        assertThat(builds.completePage(replacement)).isTrue();
+        assertCompletionState(job.jobId(), "SUCCEEDED", 1, 1);
+    }
+
+    private static org.pangrova.generation.api.page.GenerationPageCompletion completion(
+            org.pangrova.generation.api.page.GenerationLease lease, String uri, Instant completedAt) {
+        byte[] report = {1, 2, 3};
+        var output = new org.pangrova.generation.api.output.GenerationOutput("output", uri, "TABULAR_DATA",
+                lease.pageId(), 0, org.pangrova.generation.api.enums.GenerationOutputScope.WORK_UNIT,
+                10, 1, "c".repeat(64), "", "version-a");
+        return new org.pangrova.generation.api.page.GenerationPageCompletion(lease.tenantId(), lease.jobId(),
+                lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), report,
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(report), List.of(output),
+                completedAt, org.pangrova.generation.api.execution.GenerationExecutionOwner
+                        .from(lease.executionAnchor()));
+    }
+
+    private static int backendPid(Connection connection) throws SQLException {
+        try (var statement = connection.createStatement();
+             var row = statement.executeQuery("SELECT pg_backend_pid()")) {
+            row.next();
+            return row.getInt(1);
+        }
+    }
+
+    private void awaitBlockedBy(int blocker) {
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(4)).until(() -> {
+            try (var connection = dataSource.getConnection(); var sql = connection.prepareStatement(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid)))")) {
+                sql.setInt(1, blocker);
+                try (var row = sql.executeQuery()) {
+                    row.next();
+                    return row.getBoolean(1);
+                }
+            }
+        });
+    }
+
+    private Instant databaseNow() throws SQLException {
+        try (var connection = dataSource.getConnection(); var sql = connection.createStatement();
+             var row = sql.executeQuery("SELECT clock_timestamp()")) {
+            row.next();
+            return row.getTimestamp(1).toInstant();
+        }
+    }
+
+    private void awaitExpired(Instant expiresAt) {
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(8)).until(() -> {
+            try (var connection = dataSource.getConnection(); var sql = connection.prepareStatement(
+                    "SELECT clock_timestamp()>=?")) {
+                sql.setObject(1, expiresAt.atOffset(java.time.ZoneOffset.UTC));
+                try (var row = sql.executeQuery()) {
+                    row.next();
+                    return row.getBoolean(1);
+                }
+            }
+        });
+    }
+
+    private void assertCompletionState(String job, String page, int completed, int outputs) throws SQLException {
+        try (var connection = dataSource.getConnection(); var sql = connection.prepareStatement("""
+                SELECT p.state, j.completed_pages, j.state, (SELECT COUNT(*) FROM artifact_build_outputs o
+                    WHERE o.tenant_id=j.tenant_id AND o.job_id=j.job_id)
+                FROM artifact_build_jobs j JOIN artifact_build_pages p USING(tenant_id,job_id)
+                WHERE j.tenant_id=? AND j.job_id=?
+                """)) {
+            sql.setString(1, TENANT);
+            sql.setString(2, job);
+            try (var row = sql.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString(1)).isEqualTo(page);
+                assertThat(row.getInt(2)).isEqualTo(completed);
+                assertThat(row.getString(3)).isEqualTo(completed == 0 ? "RUNNING" : "READY_TO_PUBLISH");
+                assertThat(row.getLong(4)).isEqualTo(outputs);
+                assertThat(row.next()).isFalse();
+            }
+        }
     }
 
     private void assertRows(int expected) throws Exception {

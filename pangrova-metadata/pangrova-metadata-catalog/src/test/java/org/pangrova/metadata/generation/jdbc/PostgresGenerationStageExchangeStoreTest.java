@@ -64,7 +64,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PostgresGenerationStageExchangeStoreTest {
     private static final GenerationJobKey KEY = new GenerationJobKey("stage-tenant", "stage-job");
-    private static final Instant NOW = Instant.parse("2026-10-01T00:00:00Z");
+    private Instant now;
     private DataSource dataSource;
     private PostgresGenerationJobStore builds;
     private GenerationStageExchangeStore exchanges;
@@ -74,13 +74,18 @@ class PostgresGenerationStageExchangeStoreTest {
 
     @BeforeEach
     void setUp() throws Exception {
-        dataSource = SharedPostgresContainer.isolatedDataSource("durable_stage_barrier");
+        setUp(SharedPostgresContainer.isolatedDataSource("durable_stage_barrier"));
+    }
+
+    private void setUp(javax.sql.DataSource source) throws Exception {
+        dataSource = source;
         Flyway.configure().dataSource(dataSource).locations("classpath:db/migration").load().migrate();
         builds = GenerationAuthorityFixtures.artifacts().builds(dataSource);
         exchanges = GenerationAuthorityFixtures.artifacts().exchanges(dataSource);
         owners = new GenerationExecutionFixtures(dataSource);
         spec = specification();
         GenerationAuthorityFixtures.provision(dataSource, KEY.tenantId(), spec.principal(), spec.authorizationScope());
+        now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         builds.createJob(job(), spec, List.of(
                 new GenerationPage(KEY.jobId(), "producer-0", 1, 0, 0, GenerationPageKind.RELATIONAL_COMPUTE,
                         List.of(), List.of(), 3),
@@ -121,11 +126,11 @@ class PostgresGenerationStageExchangeStoreTest {
         assertFailure(catchThrowable(() -> GenerationAuthorityFixtures.artifacts().exchanges(faulty)
                 .finalizeExchange(KEY, owner(), finalization, providerResponse())), primary, rollback);
         assertThat(snapshot(dataSource)).isEqualTo(before);
-        assertThat(builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), NOW)).isEmpty();
+        assertThat(builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), now)).isEmpty();
         exchanges.finalizeExchange(KEY, owner(), finalization, providerResponse());
         assertThat(exchanges.load(KEY, owner())).singleElement()
                 .satisfies(evidence -> assertThat(evidence.finalization()).contains(finalization));
-        assertThat(builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), NOW))
+        assertThat(builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), now))
                 .hasValueSatisfying(lease -> assertThat(lease.pageId()).isEqualTo("terminal-0"));
     }
 
@@ -229,9 +234,9 @@ class PostgresGenerationStageExchangeStoreTest {
         }
         var stageStore = GenerationAuthorityFixtures.artifacts().stages(dataSource);
         var first = new GenerationStageExecutionStore.PartitionClaim(
-                key, graphOwner, 1, 0, 0, 8, Duration.ofMinutes(1), NOW);
+                key, graphOwner, 1, 0, 0, 8, Duration.ofMinutes(1), now);
         var ninth = new GenerationStageExecutionStore.PartitionClaim(
-                key, graphOwner, 9, 0, 8, 8, Duration.ofMinutes(1), NOW);
+                key, graphOwner, 9, 0, 8, 8, Duration.ofMinutes(1), now);
         assertThat(stageStore.preparePartition(first, prepared -> prepared.exchanges()))
                 .hasValueSatisfying(evidence -> assertThat(evidence)
                         .extracting(GenerationStageExchangeStore.ExchangeEvidence::registration)
@@ -250,12 +255,12 @@ class PostgresGenerationStageExchangeStoreTest {
                 .isInstanceOf(GenerationStorageException.class).rootCause()
                 .hasMessageContaining("immutable producer winners");
         completeProducer();
-        assertThat(builds.listRunnableJobs(10, Long.MAX_VALUE, NOW)).isEmpty();
-        assertThat(builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), NOW)).isEmpty();
+        assertThat(builds.listRunnableJobs(10, Long.MAX_VALUE, now)).isEmpty();
+        assertThat(builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), now)).isEmpty();
         exchanges.finalizeExchange(KEY, owner(), proof(allocation), providerResponse());
-        assertThat(builds.listRunnableJobs(10, Long.MAX_VALUE, NOW))
+        assertThat(builds.listRunnableJobs(10, Long.MAX_VALUE, now))
                 .extracting(GenerationJobStore.RunnableJob::key).containsExactly(KEY);
-        assertThat(builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), NOW))
+        assertThat(builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), now))
                 .hasValueSatisfying(lease -> assertThat(lease.pageId()).isEqualTo("terminal-0"));
     }
 
@@ -394,7 +399,7 @@ class PostgresGenerationStageExchangeStoreTest {
         assertThatThrownBy(() -> stages.preparePartition(partitionClaim(1, 1, 0), value -> value.lease()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("immutable stage cohort");
         assertThatThrownBy(() -> new GenerationStageExecutionStore.PartitionClaim(
-                new GenerationJobKey(KEY.tenantId(), "other-job"), anchor, 1, 0, 0, 8, Duration.ofMinutes(1), NOW))
+                new GenerationJobKey(KEY.tenantId(), "other-job"), anchor, 1, 0, 0, 8, Duration.ofMinutes(1), now))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("another durable execution");
     }
 
@@ -406,7 +411,7 @@ class PostgresGenerationStageExchangeStoreTest {
         assertThatThrownBy(() -> stages.preparePartition(original, value -> value.lease()))
                 .isInstanceOf(GenerationExecutionOwnerLostException.class);
         var replacement = new GenerationStageExecutionStore.PartitionClaim(
-                KEY, anchor, 1, 0, 0, 9, Duration.ofMinutes(1), NOW);
+                KEY, anchor, 1, 0, 0, 9, Duration.ofMinutes(1), now);
         assertThat(stages.preparePartition(replacement, value -> value.lease()))
                 .hasValueSatisfying(lease -> assertThat(lease.executionAnchor()).isEqualTo(anchor));
     }
@@ -456,11 +461,11 @@ class PostgresGenerationStageExchangeStoreTest {
                 assertThat(job.completedPages()).isZero());
     }
 
-    private static GenerationStageExecutionStore.ProducerCompletion producerCompletion(
+    private GenerationStageExecutionStore.ProducerCompletion producerCompletion(
             org.pangrova.generation.api.page.GenerationLease lease, long epoch, byte[] report) {
         return new GenerationStageExecutionStore.ProducerCompletion(KEY,
                 GenerationExecutionOwner.from(lease.executionAnchor()), lease.stageId(), lease.partitionId(), epoch,
-                lease.attemptId(), lease.fencingToken(), lease.ownerEpoch(), report, NOW.plusSeconds(1));
+                lease.attemptId(), lease.fencingToken(), lease.ownerEpoch(), report, now.plusSeconds(1));
     }
 
     @Test
@@ -499,14 +504,14 @@ class PostgresGenerationStageExchangeStoreTest {
 
     private GenerationStageExecutionStore.PartitionClaim partitionClaim(int stage, int partition, int ordinal) {
         return new GenerationStageExecutionStore.PartitionClaim(
-                KEY, anchor, stage, partition, ordinal, 8, Duration.ofMinutes(1), NOW);
+                KEY, anchor, stage, partition, ordinal, 8, Duration.ofMinutes(1), now);
     }
 
     private void completeProducer() {
-        var lease = builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), NOW).orElseThrow();
+        var lease = builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), now).orElseThrow();
         byte[] report = "validated-producer-task-report".getBytes(java.nio.charset.StandardCharsets.UTF_8);
         assertThat(builds.completePage(new GenerationPageCompletion(KEY.tenantId(), KEY.jobId(), lease.pageId(),
-                lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report), List.of(), NOW, owner())))
+                lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report), List.of(), now, owner())))
                 .isTrue();
     }
 
@@ -569,7 +574,7 @@ class PostgresGenerationStageExchangeStoreTest {
         var input = registration(key, graph, firstOwner, "input", 2, 1, 4);
         exchanges.register(key, firstOwner, input);
         var source = stages.preparePartition(new GenerationStageExecutionStore.PartitionClaim(
-                key, first, 2, 0, 0, 8, Duration.ofMinutes(1), NOW), value -> value.lease()).orElseThrow();
+                key, first, 2, 0, 0, 8, Duration.ofMinutes(1), now), value -> value.lease()).orElseThrow();
         completeRangeProducer(stages, key, firstOwner, source);
         exchanges.finalizeExchange(key, firstOwner, proof(input, firstOwner), providerResponse());
 
@@ -602,7 +607,7 @@ class PostgresGenerationStageExchangeStoreTest {
         exchanges.register(key, replacementOwner, output);
 
         var window = new GenerationStageExecutionStore.PartitionWindow(
-                key, replacement, 1, 0, 2, 9, Duration.ofMinutes(1), NOW);
+                key, replacement, 1, 0, 2, 9, Duration.ofMinutes(1), now);
         var claimed = stages.prepareWindow(window,
                 (partition, winner) -> { throw new AssertionError("Ranges have not yet been executed"); },
                 value -> value);
@@ -614,13 +619,13 @@ class PostgresGenerationStageExchangeStoreTest {
                 .containsExactlyElementsOf(ranges);
         assertThat(builds.findJob(key.tenantId(), key.jobId())).contains(beforeLateProposal);
         assertThat(stages.preparePartition(new GenerationStageExecutionStore.PartitionClaim(
-                key, replacement, 1, 2, 3, 9, Duration.ofMinutes(1), NOW), value -> value.lease())).isEmpty();
+                key, replacement, 1, 2, 3, 9, Duration.ofMinutes(1), now), value -> value.lease())).isEmpty();
         for (var prepared : claimed) {
             completeRangeProducer(stages, key, replacementOwner, prepared.lease());
         }
         exchanges.finalizeExchange(key, replacementOwner, proof(output, replacementOwner), providerResponse());
         var terminal = new GenerationStageExecutionStore.PartitionClaim(
-                key, replacement, 0, 0, 5, 9, Duration.ofMinutes(1), NOW);
+                key, replacement, 0, 0, 5, 9, Duration.ofMinutes(1), now);
         assertThat(stages.preparePartition(terminal, value -> value.lease())).isPresent();
         assertThat(builds.findJob(key.tenantId(), key.jobId()).orElseThrow()).satisfies(job -> {
             assertThat(job.expectedPages()).isEqualTo(6);
@@ -737,7 +742,7 @@ class PostgresGenerationStageExchangeStoreTest {
         exchanges.register(key, initialOwner, output);
         int last = proposed.size() - 1;
         var firstWindow = new GenerationStageExecutionStore.PartitionWindow(
-                key, initial, 1, last, 1, 8, Duration.ofMinutes(1), NOW);
+                key, initial, 1, last, 1, 8, Duration.ofMinutes(1), now);
         var winner = stages.prepareWindow(firstWindow, (partition, stored) -> {
             throw new AssertionError("The appended page has not yet run");
         }, value -> value).get(0);
@@ -765,7 +770,7 @@ class PostgresGenerationStageExchangeStoreTest {
                     .hasMessageContaining("immutable");
         }
         var window = new GenerationStageExecutionStore.PartitionWindow(
-                key, takeover, 1, 0, proposed.size(), 9, Duration.ofMinutes(1), NOW);
+                key, takeover, 1, 0, proposed.size(), 9, Duration.ofMinutes(1), now);
 
         record Prepared(InputRange range, org.pangrova.generation.api.page.GenerationLease lease) {}
 
@@ -784,7 +789,7 @@ class PostgresGenerationStageExchangeStoreTest {
         assertThat(current.expectedPages()).isEqualTo(pages.size() + proposed.size() - 4);
         assertThat(current.completedPages()).isEqualTo(current.expectedPages() - 1);
         assertThat(stages.preparePartition(new GenerationStageExecutionStore.PartitionClaim(
-                key, takeover, 0, 0, 6, 9, Duration.ofMinutes(1), NOW), value -> value.lease())).isPresent();
+                key, takeover, 0, 0, 6, 9, Duration.ofMinutes(1), now), value -> value.lease())).isPresent();
     }
 
     private void publishSkewInput(GenerationStageExecutionStore stages, GenerationJobKey key,
@@ -794,7 +799,7 @@ class PostgresGenerationStageExchangeStoreTest {
         var registration = registration(key, graph, owner, exchange, stage, 1, 4);
         exchanges.register(key, owner, registration);
         var lease = stages.preparePartition(new GenerationStageExecutionStore.PartitionClaim(
-                key, executionAnchor, stage, 0, ordinal, 8, Duration.ofMinutes(1), NOW), value -> value.lease()).orElseThrow();
+                key, executionAnchor, stage, 0, ordinal, 8, Duration.ofMinutes(1), now), value -> value.lease()).orElseThrow();
         completeRangeProducer(stages, key, owner, lease);
         long bytes = certificates.stream().mapToLong(BatchRange::totalBytes).sum();
         long rows = certificates.stream().mapToLong(BatchRange::totalRows).sum();
@@ -865,11 +870,11 @@ class PostgresGenerationStageExchangeStoreTest {
                 Sha256Digests.sha256Hex(providerResponse()));
     }
 
-    private static void completeRangeProducer(GenerationStageExecutionStore stages, GenerationJobKey key,
+    private void completeRangeProducer(GenerationStageExecutionStore stages, GenerationJobKey key,
             GenerationExecutionOwner owner, org.pangrova.generation.api.page.GenerationLease lease) {
         assertThat(stages.completeProducer(new GenerationStageExecutionStore.ProducerCompletion(key, owner,
                 lease.stageId(), lease.partitionId(), 7, lease.attemptId(), lease.fencingToken(), lease.ownerEpoch(),
-                new byte[]{5, 7}, NOW))).isTrue();
+                new byte[]{5, 7}, now))).isTrue();
     }
 
     private void changeEdges(String sql) throws Exception {
@@ -879,7 +884,7 @@ class PostgresGenerationStageExchangeStoreTest {
     }
 
     private void assertGraphCorruptionRejected(String message) {
-        assertThatThrownBy(() -> builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), NOW))
+        assertThatThrownBy(() -> builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), now))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining(message);
         assertThatThrownBy(() -> exchanges.load(KEY, owner())).isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining(message);
@@ -923,15 +928,15 @@ class PostgresGenerationStageExchangeStoreTest {
                 new GenerationDispatchSpec.ResourceGrant(4096, 1, 4096, 60_000));
     }
 
-    private static GenerationJob job() {
+    private GenerationJob job() {
         return job(KEY, 2);
     }
 
-    private static GenerationJob job(GenerationJobKey key, int expectedPages) {
+    private GenerationJob job(GenerationJobKey key, int expectedPages) {
         return new GenerationJob(key.tenantId(), key.jobId(), "feature-view/output", GenerationOutputTypeIds.TABULAR_EXPORT,
                 key.equals(KEY) ? "g1" : "g2", "lake.raw.items", "41", GenerationExecutionKind.EXPORT,
                 GenerationDependencySet.sourceSnapshot("lake.raw.items", "41"), GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS,
                 "s3://warehouse/" + key.jobId(), "pangrova.tabular-export.arrow-stream", 1, 0, "a".repeat(64),
-                "native", "", key.jobId(), expectedPages, 0, GenerationJobState.QUEUED, 0, NOW, NOW, NOW);
+                "native", "", key.jobId(), expectedPages, 0, GenerationJobState.QUEUED, 0, now, now, now);
     }
 }

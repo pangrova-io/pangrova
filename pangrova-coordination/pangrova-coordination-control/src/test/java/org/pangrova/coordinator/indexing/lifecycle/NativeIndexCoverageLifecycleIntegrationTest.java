@@ -106,7 +106,9 @@ import static org.pangrova.coordinator.indexing.lifecycle.NativeIndexCoverageRet
 /** Real publication and connector evidence for Native index maintenance coverage. */
 class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
 
+    // Historical index descriptor timestamp remains the original expected publication CAS.
     private static final Instant START = Instant.parse("2026-10-01T00:00:00Z");
+    private Instant buildStart;
     static final String TENANT = "native-coverage-tenant";
     static final String INDEX = "native-coverage-index";
     private static final String JOB = "index-build:tenant-"
@@ -353,7 +355,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         var ready = indexes.findIndex(INDEX).orElseThrow();
         var active = indexes.findActiveIndexGeneration(INDEX).orElseThrow();
         assertThat(indexes.retireNativeGenerationForSourceDrift(
-                ready, active, SNAPSHOT, START.plusSeconds(12))).isFalse();
+                ready, active, SNAPSHOT, buildStart.plusSeconds(12))).isFalse();
 
         CatalogRegistry registry = registry(forwardSnapshotMetadata());
         IndexBuildCoordinator coordinator = buildCoordinator();
@@ -510,6 +512,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
             JdbcIndexGenerationPublicationStore publications, JdbcIndexMetadataStore indexes,
             ArtifactFormatRef format, GenerationDependencySet dependencySet, boolean pinnedFixture) {
         var executions = new GenerationExecutionFixtures(dataSource);
+        buildStart = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         List<GenerationPage> pages = List.of(page("page-1", "data-object-1", 0), page("page-2", "data-object-2", 1));
         GenerationJob job = new GenerationJob(
                 TENANT, JOB, INDEX, GenerationOutputTypeIds.VECTOR_INDEX,
@@ -519,7 +522,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 NativeIndexOutputFixture.ROOT, format.getFormatId(),
                 format.getMajorVersion(), format.getMinorVersion(),
                 HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()), format.getWriterBuildId(),
-                "", "native-coverage-request", pages.size(), 0, GenerationJobState.QUEUED, 0, START, START, START);
+                "", "native-coverage-request", pages.size(), 0, GenerationJobState.QUEUED, 0, START, buildStart, buildStart);
         var dispatch = dispatch(pages, format, dependencySet);
         if (pinnedFixture) {
             bindOriginalFixtureJob(builds, job, dispatch, pages);
@@ -532,8 +535,8 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         completePage(builds, executions, pages.get(1), 0, graphRole);
         var claim = builds.claimReadyForPublication(
                 TENANT, JOB, executions.takeOwnership(TENANT, JOB, "publisher", 9),
-                9, Duration.ofSeconds(30), START.plusSeconds(10)).orElseThrow();
-        publications.publishClaimed(claim, "publisher", 9, START.plusSeconds(11));
+                9, Duration.ofSeconds(30), buildStart.plusSeconds(10)).orElseThrow();
+        publications.publishClaimed(claim, "publisher", 9, buildStart.plusSeconds(11));
         assertThat(indexes.findIndex(INDEX).orElseThrow().state()).isEqualTo(IndexState.READY);
     }
 
@@ -542,7 +545,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
             GenerationPage page, long rows, String graphRole) {
         var lease = builds.claimNextPage(
                 TENANT, JOB, executions.takeOwnership(TENANT, JOB, "builder", 7),
-                7, Duration.ofSeconds(30), START.plusSeconds(1)).orElseThrow();
+                7, Duration.ofSeconds(30), buildStart.plusSeconds(1)).orElseThrow();
         assertThat(lease.pageId()).isEqualTo(page.pageId());
         assertThat(builds.completePage(VersionedIndexReportFixture.completion(temporaryDirectory,
                 builds.findJob(TENANT, JOB).orElseThrow(), lease, List.of(
@@ -552,7 +555,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                                 GenerationOutputScope.SOURCE_OBJECT, rows),
                         output("locators-" + page.pageId(), "ROW_LOCATORS", page.pageId(), 2,
                                 GenerationOutputScope.SOURCE_OBJECT, rows)),
-                START.plusSeconds(2)))).isTrue();
+                buildStart.plusSeconds(2)))).isTrue();
     }
 
     private static GenerationOutput output(

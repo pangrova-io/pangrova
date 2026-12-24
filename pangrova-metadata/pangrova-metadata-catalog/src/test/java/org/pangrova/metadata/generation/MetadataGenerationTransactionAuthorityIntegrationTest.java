@@ -61,7 +61,7 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
     private org.pangrova.metadata.testinfra.GenerationExecutionFixtures executions;
     private static final String TENANT = "tenant-current-authority";
     private static final String PRINCIPAL = "alice";
-    private static final Instant NOW = Instant.parse("2026-09-30T00:00:00Z");
+    private Instant now;
     private static final QualifiedTableName SOURCE = new QualifiedTableName("lake", "raw", "events");
     private static final QualifiedTableName TARGET = new QualifiedTableName("lake", "features", "event_features");
     private static final DeferredAuthorizationScope RAW = DeferredAuthorizationScope.raw(SOURCE, Set.of("value"), TARGET);
@@ -72,7 +72,11 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
 
     @BeforeEach
     void setUp() throws Exception {
-        dataSource = SharedPostgresContainer.isolatedDataSource("current_artifact_authority");
+        setUp(SharedPostgresContainer.isolatedDataSource("current_artifact_authority"));
+    }
+
+    private void setUp(javax.sql.DataSource source) throws Exception {
+        dataSource = source;
         SchemaMigrationRunner.migrate(dataSource);
         GenerationAuthorityFixtures.provision(dataSource, TENANT, PRINCIPAL, RAW);
         var metadata = new org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository(dataSource);
@@ -91,6 +95,7 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
         builds = GenerationAuthorityFixtures.artifacts().builds(dataSource);
         executions = new org.pangrova.metadata.testinfra.GenerationExecutionFixtures(dataSource);
         publisher = GenerationAuthorityFixtures.artifacts().tabularPublications(dataSource);
+        now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
     }
 
     @Test
@@ -182,7 +187,7 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
         }
         assertThatThrownBy(() -> builds.loadAuthorizedDispatchSpec(TENANT, claim.jobId()))
                 .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("invalid scope metadata");
-        assertThatThrownBy(() -> publisher.publishClaimed(claim, "publisher", 1, NOW.plusSeconds(2)))
+        assertThatThrownBy(() -> publisher.publishClaimed(claim, "publisher", 1, now.plusSeconds(2)))
                 .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("invalid scope metadata");
         assertThat(builds.findJob(TENANT, claim.jobId()).orElseThrow().state())
                 .isEqualTo(GenerationJobState.READY_TO_PUBLISH);
@@ -196,7 +201,7 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
         assertThat(builds.findDispatchSpec(TENANT, claim.jobId())).isPresent();
         assertThatThrownBy(() -> builds.loadAuthorizedDispatchSpec(TENANT, claim.jobId()))
                 .isInstanceOf(AuthorizationDeniedException.class);
-        assertThatThrownBy(() -> publisher.publishClaimed(claim, "publisher", 1, NOW.plusSeconds(2)))
+        assertThatThrownBy(() -> publisher.publishClaimed(claim, "publisher", 1, now.plusSeconds(2)))
                 .isInstanceOf(AuthorizationDeniedException.class);
         assertThat(builds.findJob(TENANT, claim.jobId()).orElseThrow().state())
                 .isEqualTo(GenerationJobState.READY_TO_PUBLISH);
@@ -207,7 +212,7 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
     void changedMembershipAndInactiveTenantCannotPublish() throws Exception {
         var claim = createClaim("membership", RAW);
         sql("UPDATE tenant_user_memberships SET tenant_id='another-tenant' WHERE user_principal='alice'");
-        assertThatThrownBy(() -> publisher.publishClaimed(claim, "publisher", 1, NOW.plusSeconds(2)))
+        assertThatThrownBy(() -> publisher.publishClaimed(claim, "publisher", 1, now.plusSeconds(2)))
                 .isInstanceOf(AuthorizationDeniedException.class);
         sql("UPDATE tenant_user_memberships SET tenant_id='" + TENANT + "' WHERE user_principal='alice'");
         sql("UPDATE tenants SET status='DELETED' WHERE tenant_id='" + TENANT + "'");
@@ -227,9 +232,9 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
         var secure = createClaim("transformed-policy", transformed);
         new JdbcRowPolicyStore(dataSource).savePolicy(new RowPolicy(0, "scope_filter",
                 SOURCE.catalog(), SOURCE.schema(), SOURCE.table(), "value > 10", List.of("artifact_builder"), true, 1, sourceTableId));
-        assertThatThrownBy(() -> publisher.publishClaimed(raw, "publisher", 1, NOW.plusSeconds(2)))
+        assertThatThrownBy(() -> publisher.publishClaimed(raw, "publisher", 1, now.plusSeconds(2)))
                 .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("Raw artifact reads");
-        assertThatThrownBy(() -> publisher.publishClaimed(secure, "publisher", 1, NOW.plusSeconds(2)))
+        assertThatThrownBy(() -> publisher.publishClaimed(secure, "publisher", 1, now.plusSeconds(2)))
                 .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("policy content changed");
     }
 
@@ -245,7 +250,7 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
                 new DeferredAuthorizationScope.TablePermission(TARGET, Set.of(), Privilege.ALTER,
                         AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())), Optional.empty());
         var claim = createClaim("observed-policy", scope);
-        publisher.publishClaimed(claim, "publisher", 1, NOW.plusSeconds(2));
+        publisher.publishClaimed(claim, "publisher", 1, now.plusSeconds(2));
         sql("DELETE FROM pangrova_user_roles WHERE user_id='alice'");
         assertThat(builds.findPublishedGeneration(TENANT, claim.artifactId(), "generation-1", "snapshot-1")).isPresent();
     }
@@ -265,7 +270,7 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
                 lock.setString(1, claim.jobId());
                 lock.executeQuery().close();
             }
-            var publishing = executor.submit(() -> publisher.publishClaimed(claim, "publisher", 1, NOW.plusSeconds(2)));
+            var publishing = executor.submit(() -> publisher.publishClaimed(claim, "publisher", 1, now.plusSeconds(2)));
             await().atMost(Duration.ofSeconds(10)).until(() -> blockedBy(blockerPid) != 0);
             int publicationPid = blockedBy(blockerPid);
             var revoke = executor.submit(() -> {
@@ -425,7 +430,7 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
                 GenerationDependencySet.sourceSnapshot("lake.raw.events", "snapshot-1"),
                 GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, "s3://warehouse/staging/" + id,
                 "pangrova.tabular-export.arrow-stream", 1, 0, "a".repeat(64), "native-build", "", jobId,
-                1, 0, GenerationJobState.QUEUED, 0, NOW, NOW, NOW);
+                1, 0, GenerationJobState.QUEUED, 0, now, now, now);
         var spec = GenerationDispatchSpecFactory.create(jobId,
                 new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
                         GenerationGraphPurpose.RELATIONAL_EXPORT,
@@ -439,7 +444,7 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
                 org.pangrova.generation.api.enums.GenerationPageKind.RELATIONAL_PARTITION,
                 List.of(), List.of(), 3)));
         var lease = builds.claimNextPage(TENANT, jobId, executions.takeOwnership(TENANT, jobId, "dispatcher", 1), 1,
-                Duration.ofSeconds(30), NOW).orElseThrow();
+                Duration.ofSeconds(30), now).orElseThrow();
         byte[] report = new byte[] {1, 2};
         assertThat(builds.completePage(new org.pangrova.generation.api.page.GenerationPageCompletion(
                 TENANT, jobId, lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), report,
@@ -447,9 +452,9 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
                 List.of(new org.pangrova.generation.api.output.GenerationOutput("terminal-object-" + id,
                         job.stagingUri() + "/terminal-0", "TABULAR_DATA", lease.pageId(), 0,
                         org.pangrova.generation.api.enums.GenerationOutputScope.WORK_UNIT,
-                        7, 0, "a".repeat(64), "")), NOW, executions.reportedOwner(TENANT, jobId, lease.ownerEpoch())))).isTrue();
+                        7, 0, "a".repeat(64), "")), now, executions.reportedOwner(TENANT, jobId, lease.ownerEpoch())))).isTrue();
         return builds.claimReadyForPublication(TENANT, jobId, executions.takeOwnership(TENANT, jobId, "publisher", 1), 1,
-                Duration.ofMinutes(1), NOW.plusSeconds(1)).orElseThrow();
+                Duration.ofMinutes(1), now.plusSeconds(1)).orElseThrow();
     }
 
     private void sql(String command) throws Exception {
