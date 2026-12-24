@@ -1,9 +1,11 @@
 """Original exact JMH cohort invariants across independent host monotonic clocks."""
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 import test_jmh_paired as serial_fixture
 p = serial_fixture.p
 
@@ -129,7 +131,20 @@ class Shards(unittest.TestCase):
         for phase, rows in phases.items():
             p.write_json(directory / (phase + ".json"), rows)
         base, candidate = directory / "base.json", directory / "candidate.json"
-        report = qualification.diagnostic_shard_report(directory, self.root, 0, base, candidate)
+        with patch.dict(os.environ, {"RUNNER_NAME": "fixture", "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"}):
+            # A valid archived shard from another guest cannot authorize
+            # a local diagnostic. Use the real current guest identity for
+            # this isolated fixture only, then preserve the original pool.
+            with self.assertRaisesRegex(ValueError, "runner differs"):
+                qualification.diagnostic_shard_report(directory, self.root, 0, base, candidate)
+            receipt = directory / "shard-receipt.json"
+            receipt.unlink()
+            p.write_json(receipt, p.shard_receipt(directory, self.campaign, 0, p.runner_identity()))
+            report = qualification.diagnostic_shard_report(directory, self.root, 0, base, candidate)
+        self.assertEqual(report["campaign_sha256"], self.campaign[1])
+        self.assertEqual(report["shard"], 0)
+        self.assertEqual(report["schedule_sha256"], p.digest(directory / "paired-schedule.json"))
+        self.assertEqual(report["jdk_file_sha256"], self.identity["jdk"])
         self.assertEqual(report["compared"], 6)
         self.assertEqual(report["purpose"], "diagnostic_only")
         self.assertEqual(len(p.read_json(base)), 6)

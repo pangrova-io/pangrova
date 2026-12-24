@@ -1296,7 +1296,7 @@ jobs:
           else
             echo "::warning::JMH input identity recording failed or timed out; benchmark result is unchanged."
           fi
-      - name: Record fixed same-executable JMH instability diagnostics (not a qualification)
+      - name: Record bounded original-harness A/A instability diagnostics (not a qualification)
         if: ${{ !cancelled() }}
         env:
           SHARD: ${{ matrix.shard }}

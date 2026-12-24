@@ -103,13 +103,15 @@ def associated_hashes(directory, base, candidate, *, require_campaign=False):
 
 
 def diagnostic_shard_report(directory, campaign_dir, shard_index, base, candidate):
-    """Never supplies a qualification result; used for original same-JAR diagnosis only."""
+    """Never supplies a qualification result; used for independent original-harness A/A diagnosis only."""
     spec = importlib.util.spec_from_file_location(
         "paired_jmh", Path(__file__).with_name("run-jmh-paired.py"))
     paired = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(paired)
     campaign = paired.campaign_identity(campaign_dir)
-    paired.verify_shard_receipt(directory, campaign, shard_index)
+    runner = paired.verify_shard_receipt(directory, campaign, shard_index)
+    if runner != paired.runner_identity():
+        raise ValueError("diagnostic runner differs from original measurement")
     identity, _ = campaign
     hashes, grouped = paired.reconstruct(directory, campaign=campaign, shard=shard_index)
     for phase, rows in grouped.items():
@@ -127,7 +129,9 @@ def diagnostic_shard_report(directory, campaign_dir, shard_index, base, candidat
             paired.write_json(output, value)
     report = classify(base, candidate, hashes["base.jar"] == hashes["candidate.jar"],
                       expected_count=count)
-    report["purpose"] = "diagnostic_only"
+    report.update(purpose="diagnostic_only", campaign_sha256=campaign[1], shard=shard_index,
+                  schedule_sha256=paired.digest(directory / "paired-schedule.json"),
+                  jdk_file_sha256=identity["jdk"])
     return report
 
 
