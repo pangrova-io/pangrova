@@ -104,7 +104,8 @@ final class JdbcSourceExactClosures {
                 int protocol = row.getInt("protocol");
                 if ((protocol != 1 && protocol != 2)
                         || !reservation.exactRevisionScopeSha256().equals(row.getString("scope_sha256"))
-                        || !sameMembership(baseMembership(reservation), row.getString("base_membership"))) {
+                        || !sameMembership(baseMembership(reservation),
+                                java.util.Objects.toString(row.getString("base_membership"), ""))) {
                     throw new IllegalArgumentException("Original closure enrollment differs from its reservation");
                 }
                 return protocol;

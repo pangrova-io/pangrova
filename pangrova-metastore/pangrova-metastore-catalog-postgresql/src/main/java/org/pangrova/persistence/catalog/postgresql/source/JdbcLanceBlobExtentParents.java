@@ -68,7 +68,13 @@ final class JdbcLanceBlobExtentParents {
 
     /** Read only a known P2 root after the caller's original authority admission; historical reads may be pinned. */
     static ExtentParent accepted(Connection c, AcceptedSourceSnapshot reference) throws SQLException {
-        var header = header(c, reference, EXTENT);
+        return sealed(c, reference, true);
+    }
+
+    /** Revalidate the exact typed candidate without accepting it; only its original CAS may advance visibility. */
+    static ExtentParent sealed(Connection c, AcceptedSourceSnapshot reference, boolean requireAccepted)
+            throws SQLException {
+        var header = header(c, reference, EXTENT, requireAccepted);
         var inventory = header.inventory();
         requireExtentShape(header);
         LanceBlobExtentStageSeal.storedInventory(inventory.toByteArray());
@@ -132,6 +138,16 @@ final class JdbcLanceBlobExtentParents {
 
     /** Same exact accepted profile classification; callers independently hold the current source owner. */
     static boolean acceptedIsExtent(Connection c, AcceptedSourceSnapshot reference) throws SQLException {
+        return acceptedProfile(c, reference).orElseThrow(JdbcLanceBlobExtentParents::invalid) == EXTENT;
+    }
+
+    /** Old un-enrolled accepted writes may have no profile; known typed evidence requires exact sealed validation. */
+    static boolean acceptedExtentIfEnrolled(Connection c, AcceptedSourceSnapshot reference) throws SQLException {
+        return acceptedProfile(c, reference).orElse(0) == EXTENT;
+    }
+
+    private static java.util.OptionalInt acceptedProfile(Connection c, AcceptedSourceSnapshot reference)
+            throws SQLException {
         requireTransaction(c);
         try (var query = c.prepareStatement("""
                 SELECT i.protocol FROM managed_source_publications p
@@ -140,10 +156,10 @@ final class JdbcLanceBlobExtentParents {
                 """)) {
             query.setString(1, reference.membershipId());
             try (var row = query.executeQuery()) {
-                if (!row.next()) throw invalid();
+                if (!row.next()) return java.util.OptionalInt.empty();
                 int profile = row.getInt("protocol");
                 if ((profile != LEGACY && profile != EXTENT) || row.next()) throw invalid();
-                return profile == EXTENT;
+                return java.util.OptionalInt.of(profile);
             }
         }
     }
@@ -253,6 +269,11 @@ final class JdbcLanceBlobExtentParents {
             int field) {}
 
     private static Header header(Connection c, AcceptedSourceSnapshot reference, int protocol) throws SQLException {
+        return header(c, reference, protocol, true);
+    }
+
+    private static Header header(Connection c, AcceptedSourceSnapshot reference, int protocol, boolean requireAccepted)
+            throws SQLException {
         requireTransaction(c);
         LanceBlobExtentProfile.sourceScope(reference);
         if (!"V2".equals(reference.namingScheme())) throw invalid();
@@ -281,7 +302,8 @@ final class JdbcLanceBlobExtentParents {
                     AND pack.scope_sha256=slot.scope_sha256 AND pack.object_key=slot.object_key
                     AND pack.version_id=slot.version_id AND pack.size_bytes=slot.bytes
                     AND pack.content_sha256=slot.sha256
-                WHERE p.fingerprint=? AND p.state='ACCEPTED' AND p.catalog_name=? AND p.catalog_incarnation=?
+                WHERE p.fingerprint=? AND p.state IN ('PREPARED','ACCEPTED') AND (NOT ? OR p.state='ACCEPTED')
+                    AND p.catalog_name=? AND p.catalog_incarnation=?
                     AND p.catalog_revision=? AND p.tenant_id=? AND p.table_id=? AND p.generation=? AND p.dataset_uri=?
                     AND p.published_version=? AND p.manifest_relative_path=?
                     AND p.manifest_sha256=? AND p.schema_sha256=?
@@ -304,7 +326,7 @@ final class JdbcLanceBlobExtentParents {
                         WHERE outstanding.fingerprint=p.fingerprint AND outstanding.state<>'DRAINED')
                 FOR SHARE OF p
                 """)) {
-            bindReference(query, reference, protocol);
+            bindReference(query, reference, protocol, requireAccepted);
             try (var row = query.executeQuery()) {
                 if (!row.next()) throw invalid();
                 JdbcLanceBlobRetention.requireReadable(c, reference.membershipId());
@@ -315,10 +337,11 @@ final class JdbcLanceBlobExtentParents {
         }
     }
 
-    private static void bindReference(java.sql.PreparedStatement query, AcceptedSourceSnapshot ref, int protocol)
-            throws SQLException {
+    private static void bindReference(java.sql.PreparedStatement query, AcceptedSourceSnapshot ref, int protocol,
+            boolean requireAccepted) throws SQLException {
         int i = 1;
         query.setString(i++, ref.membershipId());
+        query.setBoolean(i++, requireAccepted);
         query.setString(i++, ref.deployment().catalog());
         query.setString(i++, ref.deployment().incarnation());
         query.setLong(i++, ref.acceptedOriginRevision());

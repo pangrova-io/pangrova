@@ -4712,7 +4712,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
             }
             var baseSnapshot = base.version() == 0 ? Optional.<AcceptedSourceSnapshot>empty()
-                : Optional.of((originalBlob ? exactOriginalOssBlobSnapshot(connection, base)
+                : Optional.of((originalOssExtentAppend(intent) ? exactOriginalOssExtentSnapshot(connection, base)
+                        : originalBlob ? exactOriginalOssBlobSnapshot(connection, base)
                         : exactSnapshot(connection, base, JdbcLanceOrdinaryWinners.ordinary(intent))).reference());
             var authority = JdbcSourceRevisionReceipts.findAuthority(connection, context.commitFingerprint());
             var originalAuthority = authority.orElse(null);
@@ -5788,7 +5789,52 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     private static boolean originalOssBlob(WriteCommitEntry intent) {
         return LanceInitialOssBlobDefinition.isInitialOssCreate(intent.writeOutputBinding())
+                || originalOssExtentAppend(intent)
                 || org.pangrova.protocol.catalog.LanceBlobAppendParent.isOriginalOssAppend(intent.writeOutputBinding());
+    }
+
+    /** Only the canonical typed eager APPEND binding may recover the same private OSS route. */
+    private static boolean originalOssExtentAppend(WriteCommitEntry intent) {
+        try {
+            byte[] raw = intent.writeOutputBinding();
+            var output = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(raw);
+            if (!output.hasLance()) return false;
+            var lance = output.getLance();
+            if (!lance.getDatasetUri().startsWith("oss://") || !lance.hasBaseSnapshot()
+                    || lance.getBaseSnapshot().getClosureProfileValue() != 2) return false;
+            if (!java.security.MessageDigest.isEqual(raw, output.toByteArray())
+                    || !output.getUnknownFields().asMap().isEmpty() || !lance.getUnknownFields().asMap().isEmpty()
+                    || !lance.hasOriginalInputAllocation() || lance.hasOriginalInputTask() || lance.hasOrdinaryFile()
+                    || lance.getOriginalInputAllocation().hasRetainedFile()
+                    || lance.getOriginalInputAllocation().hasRetainedMedia()
+                    || lance.getOperation() != org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                    || lance.getExpectedReadVersion() <= 0) {
+                throw new IllegalArgumentException("Invalid original typed OSS Blob APPEND binding");
+            }
+            var reference = org.pangrova.protocol.source.SourceSnapshotCodec.decodeExtent(
+                    lance.getBaseSnapshot(), lance.getCatalog());
+            if (!reference.datasetUri().equals(lance.getDatasetUri())
+                    || reference.version() != lance.getExpectedReadVersion()
+                    || reference.exactRevisionScopeSha256().length() != 64
+                    || !java.security.MessageDigest.isEqual(reference.schemaSha256(),
+                            lance.getSchemaFenceSha256().getDigest().toByteArray())) {
+                throw new IllegalArgumentException("Original typed OSS Blob APPEND differs from its exact base");
+            }
+            return true;
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original Lance write binding", malformed);
+        }
+    }
+
+    private void requireOriginalExtentSeal(Connection c, AcceptedSourceSnapshot reference, boolean accepted)
+            throws SQLException {
+        JdbcLanceBlobExtentParents.sealed(c, reference, accepted);
+        if (reference.datasetUri().startsWith("oss://")) {
+            requireOriginalOssBlobRoute(c, reference);
+        } else {
+            JdbcSourceNamespace.requireCurrentScope(c, deployment, reference.datasetUri(),
+                    reference.exactRevisionScopeSha256());
+        }
     }
 
     private void requireOriginalOssBlobRoute(Connection c, AcceptedSourceSnapshot reference) throws SQLException {
@@ -5928,7 +5974,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireIncarnation(current, reservation.base());
             boolean ordinary = JdbcLanceOrdinaryWinners.ordinary(intent);
             boolean originalBlob = originalOssBlob(intent);
-            if (ordinary) {
+            boolean extent = JdbcSourceExactClosures.originalClosureEnrollment(connection, reservation) == 2;
+            if (extent) {
+                if (ordinary) throw new IllegalStateException("Ordinary write cannot adopt an original Blob extent");
+                requireOriginalExtentSeal(connection, publication.candidate(), false);
+            } else if (ordinary) {
                 JdbcLanceOrdinaryFinalSlots.requireSealed(connection, publication.candidate());
             } else if (originalBlob) {
                 requireOriginalOssBlobSeal(connection, publication.candidate(), false);
@@ -5938,8 +5988,10 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             String state = requireReservation(connection, reservation, true);
             requireScopedReservation(connection, reservation);
             if (state.equals("ACCEPTED")) {
-                SourceSnapshot accepted = (originalBlob
-                        ? acceptedOriginalOssBlob(connection, reservation.base(), reservation.fingerprint())
+                SourceSnapshot accepted = (extent
+                        ? acceptedOriginalExtent(connection, reservation.base(), reservation.fingerprint())
+                        : originalBlob ? acceptedOriginalOssBlob(connection, reservation.base(),
+                                reservation.fingerprint())
                         : byFingerprint(connection, reservation.base(), reservation.fingerprint(), ordinary))
                         .orElseThrow();
                 requireSameSnapshot(accepted, publication, next);
@@ -5992,6 +6044,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             }
             var accepted = originalBlob ? acceptedOriginalOssBlob(connection, base, context.commitFingerprint())
                     : byFingerprint(connection, base, context.commitFingerprint(), ordinary);
+            if (!originalBlob && accepted.isPresent() && JdbcLanceBlobExtentParents.acceptedExtentIfEnrolled(
+                    connection, accepted.orElseThrow().reference())) {
+                if (ordinary) throw new IllegalStateException("Ordinary write cannot recover an original Blob extent");
+                requireOriginalExtentSeal(connection, accepted.orElseThrow().reference(), true);
+            }
             if (accepted.isPresent()) {
                 var reference = accepted.orElseThrow().reference();
                 // Read reauthorization can use a later revision; original write replay cannot.
@@ -6177,6 +6234,14 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return snapshot;
     }
 
+    private SourceSnapshot exactOriginalOssExtentSnapshot(Connection connection, SourceTableState selector)
+            throws SQLException {
+        var snapshot = retainedSnapshot(connection, selector);
+        requireOriginalExtentSeal(connection, snapshot.reference(), true);
+        requireBase(snapshot.table(), selector);
+        return snapshot;
+    }
+
     private SourceSnapshot retainedSnapshot(Connection connection, SourceTableState selector) throws SQLException {
         try (var statement = connection.prepareStatement("SELECT * FROM managed_source_publications WHERE "
             + "catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND table_id=? "
@@ -6215,10 +6280,24 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return snapshot;
     }
 
+    private Optional<SourceSnapshot> acceptedOriginalExtent(Connection connection, SourceTableState base,
+            String fingerprint) throws SQLException {
+        var snapshot = retainedFingerprint(connection, base, fingerprint);
+        if (snapshot.isPresent()) requireOriginalExtentSeal(connection, snapshot.orElseThrow().reference(), true);
+        return snapshot;
+    }
+
     private Optional<SourceSnapshot> acceptedOriginalOssBlob(Connection connection, SourceTableState base,
             String fingerprint) throws SQLException {
         var snapshot = retainedFingerprint(connection, base, fingerprint);
-        if (snapshot.isPresent()) requireOriginalOssBlobSeal(connection, snapshot.orElseThrow().reference(), true);
+        if (snapshot.isPresent()) {
+            var reference = snapshot.orElseThrow().reference();
+            if (JdbcLanceBlobExtentParents.acceptedExtentIfEnrolled(connection, reference)) {
+                requireOriginalExtentSeal(connection, reference, true);
+            } else {
+                requireOriginalOssBlobSeal(connection, reference, true);
+            }
+        }
         return snapshot;
     }
 
