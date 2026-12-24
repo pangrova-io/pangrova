@@ -241,6 +241,14 @@ class LanceBlobStageEvidenceTest {
         assertThat(parent.members()).containsExactlyElementsOf(retained.dataAndMedia());
         assertThat(parent.rows()).isEqualTo(4);
         assertThat(parent.memberBytes()).isEqualTo(21);
+        var unknown = com.google.protobuf.UnknownFieldSet.newBuilder()
+                .addField(100, com.google.protobuf.UnknownFieldSet.Field.newBuilder()
+                        .addLengthDelimited(ByteString.copyFromUtf8("unknown field-row proof")).build()).build();
+        var alteredField = observation.getFieldRows(0).toBuilder().setUnknownFields(unknown);
+        var altered = observation.toBuilder().setFieldRows(0, alteredField).build();
+        assertThatThrownBy(() -> LanceBlobAppendParent.original(append, closure, retained.dataAndMedia(),
+                binding.toByteArray(), inventory.toByteArray(), altered.toByteArray()))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static List<ExactReceipt> receipts(LanceBlobStageEvidence evidence) {
