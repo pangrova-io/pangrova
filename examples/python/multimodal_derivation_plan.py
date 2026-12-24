@@ -383,6 +383,24 @@ def _ordinary_media_readback(client, dataset, expected_members, expected_root=No
     return ExternalMediaManifest(dataset, root, expected_members)
 
 
+def _ordinary_destination_identity(definition):
+    """The ordinary server declaration already requires these exact logical fields."""
+    sources = definition.get("source_snapshots")
+    schema = definition.get("schema")
+    retention = definition.get("retention_until_epoch_ms")
+    if (type(sources) is not dict or len(sources) != 1
+            or any(type(name) is not str or len(name.split(".")) != 3
+                   or any(not part.strip() for part in name.split("."))
+                   or type(snapshot) is not str or re.fullmatch("[1-9][0-9]{0,18}", snapshot) is None
+                   or int(snapshot) >= 1 << 63 for name, snapshot in sources.items())
+            or type(schema) is not dict or not schema
+            or any(type(name) is not str or not name.strip() or type(kind) is not str
+                   or not kind.strip() for name, kind in schema.items())
+            or type(retention) is not int or not 0 < retention <= 253402300799999):
+        raise ValueError("Ordinary derived destination requires its exact single source, schema and retention")
+    return sources, frozenset(schema), retention
+
+
 def publish_stage_verified_outputs(client, qualified_name, version, definition, incremental, independent_full,
                                    *, source_shard, original_media, stage_intent, verification_timeout=60):
     """Join known positive ordinary Stage receipts to the existing derivation publication.
@@ -420,6 +438,7 @@ def publish_stage_verified_outputs(client, qualified_name, version, definition, 
             or frozen.get("read_strategy") != "SNAPSHOT"
             or set(declaration) != {"members"} or recipe.get("nativeGeneratedValue") is not None):
         raise ValueError("Only exact ordinary non-paged Stage-derived output may use this receipt bridge")
+    target_sources, target_columns, target_retention = _ordinary_destination_identity(frozen)
     stage_intent.candidate.require_shard(source_shard)
     dataset = original_media.dataset
     original = recipe["original"]
@@ -476,8 +495,15 @@ def publish_stage_verified_outputs(client, qualified_name, version, definition, 
     # the server-normalized definition and no automatic replay is attempted.
     _submit_publication(client, qualified_name, version, encoded, release)
     output = get_snapshot_dataset_manifest(client, *qualified_name.split("."), version)
-    if output.schema_sha256 != recipe["outputSchemaSha256"]:
+    if output.schema_sha256 != recipe["outputSchemaSha256"] or frozenset(output.columns) != target_columns:
         raise ValueError("Current ordinary derived Dataset output schema differs from the verified recipe")
+    # The output table may legitimately differ from the original read input.
+    # Bind the readback to the submitted destination's exact source snapshots
+    # and retention, not to a coincidentally matching media roster and schema.
+    if {source.source_id: source.snapshot for source in output.source_versions} != target_sources:
+        raise ValueError("Current ordinary derived Dataset source snapshots differ from the submitted destination")
+    if output.retention_until_epoch_ms != target_retention:
+        raise ValueError("Current ordinary derived Dataset retention differs from the submitted destination")
     deadline = monotonic() + verification_timeout
     retained = _ordinary_media_readback(client, output, output_members, timeout=verification_timeout)
     # Require the actual protected derived bytes, not just the output metadata

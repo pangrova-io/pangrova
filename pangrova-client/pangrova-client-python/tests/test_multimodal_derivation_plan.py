@@ -315,7 +315,7 @@ class DerivationExecutionTest(unittest.TestCase):
     def test_positive_ordinary_stage_receipts_join_exact_original_derivation_only(self):
         from base64 import b64encode
         from collections import Counter
-        from urllib.parse import urlsplit
+        from urllib.parse import parse_qs, urlsplit
         from pangrova import Client, RequestError
         from pangrova.dataset import DatasetPhysicalRead, DatasetReadError, DatasetSourceVersion, SnapshotDatasetManifest
         from pangrova.dataset_external_media import ExternalMediaManifest, ExternalMediaMember
@@ -328,6 +328,9 @@ class DerivationExecutionTest(unittest.TestCase):
         from test_client import CoordinatorFixture, coordinator
 
         versions = self.source_versions(camera={"snapshot": "1"*64}, audio={"snapshot": "1"*64})
+        # Ordinary (non-Merkle) media still has paginated discovery. Exercise
+        # two pages of independently computed outputs, not only a one-page mock.
+        self.jobs = self.jobs | {f"output-{i:02}": recipe({"sample": "audio"}) for i in range(6)}
         incremental, _ = self.compute(versions)
         full, _ = self.compute(versions, full=True)
         physical = DatasetPhysicalRead("source-occurrence-locator-v1", "5"*64, 8)
@@ -335,8 +338,8 @@ class DerivationExecutionTest(unittest.TestCase):
                                            ("sample_id",), 4102444800000,
                                            (DatasetSourceVersion("lake.raw.frames", "ICEBERG", "3"),),
                                            physical)
-        root = ExternalMediaManifest(original, "6"*64,
-                                     (ExternalMediaMember("original-sample", 55, 1, "a"*64),))
+        root = ExternalMediaManifest(original, "6"*64, tuple(
+            ExternalMediaMember(f"original-sample-{i:02}", 55 + i, 1, "a"*64) for i in range(9)))
         selected = InputSelection(original, "PHYSICAL", original.columns, ReadBudget(8, 4096, 4, 1, 10))
         shard = PhysicalInputShard(selected, PhysicalDatasetCheckpoint("5"*64, "d"*64))
         initial = ApplicationCheckpoint.begin(shard, "original-owner")
@@ -358,24 +361,35 @@ class DerivationExecutionTest(unittest.TestCase):
                         "versionId": "v-" + row.job, "sizeBytes": len(row.payload)},
              "objectSha256": row.output_sha256, "offset": 0, "length": len(row.payload)}
             for row in incremental.receipts]
-        definition = {"read_strategy": "SNAPSHOT", "external_media": {"members": members},
+        # A complete ordinary Coordinator definition, with a destination
+        # source table distinct from the read input and an explicit snapshot.
+        destination_source = DatasetSourceVersion("lake.raw.derived_labels", "ICEBERG", "6")
+        definition = {"read_strategy": "SNAPSHOT",
+                      "source_snapshots": {destination_source.source_id: destination_source.snapshot},
+                      "source_query": "SELECT sample_id FROM lake.raw.derived_labels",
+                      "schema": {"sample_id": "BIGINT"},
+                      "lineage": [destination_source.source_id],
+                      "retention_until_epoch_ms": original.retention_until_epoch_ms,
+                      "external_media": {"members": members},
                       "external_media_derivation": {
                           "original": {"catalog": original.catalog, "schema": original.schema,
                                        "dataset": original.name, "version": original.version,
                                        "manifestSha256": original.manifest_sha256,
                                        "mediaRootSha256": root.media_root_sha256},
+                          "supersedes": None, "programVersion": "fixture-1", "modelSha256": None,
                           "outputMembers": {row.job: row.output_sha256 for row in incremental.receipts},
                           "programSha256": "7"*64, "parametersSha256": incremental.candidate_sha256,
                           "outputSchemaSha256": "9"*64}}
         destination = SnapshotDatasetManifest("lake", "training", "labels", 3, "e"*64, "9"*64,
                                               ("sample_id",), original.retention_until_epoch_ms,
-                                              original.source_versions)
+                                              (destination_source,))
         output_root = "f"*64
         fixture = CoordinatorFixture()
         fixture.state = "FINISHED"
         fixture.drained = True
         state = {"deny_original": False, "bad_stage": False, "bad_output_bytes": False,
-                 "unknown_sql": False}
+                 "unknown_sql": False, "wrong_output_source": False, "wrong_output_retention": False,
+                 "wrong_output_columns": False}
         stage_status = dict(importId=intent.request.import_id, state="PUBLISHED", requestedSources=len(artifacts),
                             discoveredSources=len(artifacts), manifestSha256="b"*64,
                             requestSha256=intent.request.request_sha256())
@@ -392,12 +406,18 @@ class DerivationExecutionTest(unittest.TestCase):
                                         "planSha256": physical.plan_sha256, "maxPageRows": physical.max_page_rows}
             return body
 
-        def media_page(dataset, media_root, roster):
-            return dict(manifestSha256=dataset.manifest_sha256, mediaRootSha256=media_root, page=0,
-                        nextPage=None, members=roster)
+        def media_page(dataset, media_root, roster, query):
+            page = int(query["page"][0])
+            self.assertEqual(query["manifestSha256"], [dataset.manifest_sha256])
+            if page:
+                self.assertEqual(query["mediaRootSha256"], [media_root])
+            return dict(manifestSha256=dataset.manifest_sha256, mediaRootSha256=media_root, page=page,
+                        nextPage=page + 1 if (page + 1) * 8 < len(roster) else None,
+                        members=roster[page * 8:(page + 1) * 8])
 
         def respond(method, path, body):
-            path = urlsplit(path).path
+            parsed = urlsplit(path)
+            path, query = parsed.path, parse_qs(parsed.query)
             orig = "/v1/training-datasets/lake/training/raw_frames/versions/1"
             out = "/v1/training-datasets/lake/training/labels/versions/3"
             stage = "/v1/stage-imports/" + intent.request.import_id
@@ -406,9 +426,9 @@ class DerivationExecutionTest(unittest.TestCase):
             if path == orig + "/external-media":
                 if state["deny_original"]:
                     return 403, {"message": "Original retained input denied"}
-                return 200, media_page(original, root.media_root_sha256,
-                                      [{"memberId": "original-sample", "offset": 55, "length": 1,
-                                        "objectSha256": "a"*64}])
+                return 200, media_page(original, root.media_root_sha256, [
+                    {"memberId": member.member_id, "offset": member.offset, "length": member.length,
+                     "objectSha256": member.object_sha256} for member in root.members], query)
             if path == stage:
                 return 200, stage_status
             if path == stage + "/sources":
@@ -426,11 +446,18 @@ class DerivationExecutionTest(unittest.TestCase):
             if path.endswith("/state"):
                 return 200, fixture.status()
             if path == out:
-                return 200, manifest_wire(destination)
+                observed = destination
+                if state["wrong_output_source"]:
+                    observed = replace(observed, source_versions=(replace(destination_source, snapshot="7"),))
+                if state["wrong_output_retention"]:
+                    observed = replace(observed, retention_until_epoch_ms=destination.retention_until_epoch_ms - 1000)
+                if state["wrong_output_columns"]:
+                    observed = replace(observed, columns=("other_col",))
+                return 200, manifest_wire(observed)
             if path == out + "/external-media":
                 roster = [{key: item[key] for key in ("memberId", "offset", "length", "objectSha256")}
                           for item in sorted(members, key=lambda item: item["memberId"].encode("utf-8"))]
-                return 200, media_page(destination, output_root, roster)
+                return 200, media_page(destination, output_root, roster, query)
             if path == out + "/external-media/window":
                 data = raw[body["memberId"]][body["offset"]:body["offset"] + body["length"]]
                 if state["bad_output_bytes"]:
@@ -449,7 +476,8 @@ class DerivationExecutionTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "transform differs"):
                 call(current_intent=replace(intent, transform_sha256="0"*64))
             with self.assertRaisesRegex(ValueError, "non-paged"):
-                call(current_root=replace(root, proof_format="dataset-proof-external-s3-v2", member_count=1))
+                call(current_root=replace(root, proof_format="dataset-proof-external-s3-v2",
+                                          member_count=len(root.members)))
             for key in ("path", "stageId", "versionId"):
                 mutated = json.loads(json.dumps(definition))
                 member = mutated["external_media"]["members"][0]
@@ -479,6 +507,10 @@ class DerivationExecutionTest(unittest.TestCase):
             self.assertEqual(result, incremental)
             self.assertEqual(retained.dataset, destination)
             self.assertEqual(retained.media_root_sha256, output_root)
+            self.assertEqual(len(retained.members), 9)
+            normal_pages = [urlsplit(path) for method, path, *_ in fixture.requests
+                            if method == "GET" and urlsplit(path).path.endswith("/external-media")]
+            self.assertTrue(any(parse_qs(page.query).get("page") == ["1"] for page in normal_pages))
             requests = Counter((method, urlsplit(path).path) for method, path, *_ in fixture.requests)
             self.assertEqual(requests["POST", "/v1/query/submit"], 2)
             self.assertEqual(requests["POST", "/v1/training-datasets/lake/training/labels/versions/3/external-media/window"],
@@ -493,7 +525,8 @@ class DerivationExecutionTest(unittest.TestCase):
             # bridge. Ambiguous SQL, bad output, callback failure, or stale CAS
             # must not advance its cursor or leave a partially persisted receipt.
             state["bad_output_bytes"] = False
-            for mode in ("unknown_sql", "bad_output_bytes", "callback_failure", "fenced", "positive"):
+            for mode in ("unknown_sql", "bad_output_bytes", "wrong_output_source",
+                         "wrong_output_retention", "wrong_output_columns", "callback_failure", "fenced", "positive"):
                 with tempfile.TemporaryDirectory() as directory:
                     db = Path(directory) / "app.db"
                     store = LocalCheckpointStore(db)
@@ -503,6 +536,8 @@ class DerivationExecutionTest(unittest.TestCase):
                     self.assertTrue(store.reserve_stage_output(initial, intent))
                     state["unknown_sql"] = mode == "unknown_sql"
                     state["bad_output_bytes"] = mode == "bad_output_bytes"
+                    for wrong in ("wrong_output_source", "wrong_output_retention", "wrong_output_columns"):
+                        state[wrong] = mode == wrong
                     called = []
 
                     def write(con, key, status, media):
@@ -524,6 +559,8 @@ class DerivationExecutionTest(unittest.TestCase):
 
                     before = sum(method == "POST" and path == "/v1/query/submit"
                                  for method, path, *_ in fixture.requests)
+                    before_windows = sum(method == "POST" and path.endswith("/external-media/window")
+                                         for method, path, *_ in fixture.requests)
                     if mode == "positive":
                         derived, media, confirmed = publish()
                         self.assertEqual(derived, incremental)
@@ -535,8 +572,10 @@ class DerivationExecutionTest(unittest.TestCase):
                                                    destination.manifest_sha256, output_root)])
                     else:
                         error = {"unknown_sql": RequestError, "bad_output_bytes": ValueError,
-                                 "callback_failure": IOError, "fenced": DatasetReadError}[mode]
-                        with self.assertRaises(error):
+                                 "wrong_output_source": ValueError, "wrong_output_retention": ValueError,
+                                 "wrong_output_columns": ValueError, "callback_failure": IOError,
+                                 "fenced": DatasetReadError}[mode]
+                        with self.assertRaises(error, msg=mode):
                             publish()
                         self.assertEqual(store.read(initial), previous)
                         self.assertEqual(store.pending_stage_output(previous), intent)
@@ -545,8 +584,13 @@ class DerivationExecutionTest(unittest.TestCase):
                     delta = sum(method == "POST" and path == "/v1/query/submit"
                                 for method, path, *_ in fixture.requests) - before
                     self.assertEqual(delta, 0 if mode == "fenced" else 1 if mode == "unknown_sql" else 2)
+                    if mode.startswith("wrong_output_"):
+                        self.assertEqual(sum(method == "POST" and path.endswith("/external-media/window")
+                                             for method, path, *_ in fixture.requests), before_windows)
                     with sqlite3.connect(db) as con:
                         self.assertEqual(con.execute("SELECT count(*) FROM receipts").fetchone()[0],
                                          int(mode == "positive"))
                     state["unknown_sql"] = False
                     state["bad_output_bytes"] = False
+                    for wrong in ("wrong_output_source", "wrong_output_retention", "wrong_output_columns"):
+                        state[wrong] = False

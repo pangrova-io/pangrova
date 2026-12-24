@@ -100,22 +100,25 @@ class RetainedCaseTest(TestCase):
         with self.assertRaisesRegex(ValueError, "exactly once"):
             self.prepare()
 
-    def fixture(self, header, *, tamper=False, flight_missing=False):
+    def fixture(self, header, *, tamper=False, flight_missing=False, declared=0, verified=0):
         originals, manifest, expected = self.originals, self.manifest, self.expected
         root, manifest_digest = self.root, self.manifest_digest
         progress = self.fixture_progress
-        state = {"puts": [], "updates": [], "windows": [], "sessions": [], "sql": [], "verified": 0}
+        state = {"puts": [], "updates": [], "windows": [], "sessions": [], "sql": [],
+                 "declared": set(range(declared)), "verified": verified}
 
         class Client:
             def _request_json(self, method, path, **kwargs):
                 request = kwargs.get("body")
                 url = urlsplit(path)
                 if method == "PUT" and "/external-media/declaration/" in url.path:
-                    state["puts"].append((int(url.path.rsplit("/", 1)[1]), request))
+                    ordinal = int(url.path.rsplit("/", 1)[1])
+                    state["puts"].append((ordinal, request))
+                    state["declared"].add(ordinal)
                     return 200, header
                 if method == "GET" and url.path.endswith("/external-media/declaration"):
                     count = state["verified"]
-                    return progress(header, count)
+                    return progress(header, count, len(state["declared"]))
                 if method == "GET" and url.path.endswith("/external-media"):
                     page = int(parse_qs(url.query)["page"][0])
                     selection = list(originals)[page*8:page*8+8]
@@ -166,8 +169,8 @@ class RetainedCaseTest(TestCase):
         return factory, state, sql, open_snapshot
 
     @staticmethod
-    def fixture_progress(header, count):
-        return 200, {"header": header, "declaredPages": 2, "verifiedPages": count,
+    def fixture_progress(header, count, declared):
+        return 200, {"header": header, "declaredPages": declared, "verifiedPages": count,
                      "state": "PUBLISHED" if count == 2 else "PUBLISHING" if count else "DEFINED",
                      "authorityGeneration": int(bool(count)), "authorityCheckedPages": count,
                      "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0,
@@ -207,6 +210,34 @@ class RetainedCaseTest(TestCase):
                     with self.assertRaisesRegex(ValueError, "different or terminal"):
                         driver.publish_retained_case(*args, prepared, resume=True)
                 self.assertEqual(len(state["updates"]), 2)
+
+    def test_resume_a_partial_original_declaration_or_verified_publication(self):
+        with build_media_declaration(self.pages) as prepared:
+            for prior_state, declared, verified, retries, advances in (
+                    ("DEFINED", 1, 0, [0, 1], 2),
+                    ("PUBLISHING", 2, 1, [], 1)):
+                with self.subTest(state=prior_state):
+                    factory, state, sql, flight = self.fixture(
+                        prepared.header, declared=declared, verified=verified)
+                    status = SimpleNamespace(read_strategy="SNAPSHOT", columns=tuple(driver._SCHEMA),
+                                             source_versions=self.manifest.source_versions,
+                                             retention_until_epoch_ms=self.retention, state=prior_state)
+                    args = (factory, self.table, "42", self.dataset, "1", self.retention, self.expected)
+                    with (patch.object(driver, "_sql", side_effect=sql),
+                          patch.object(driver, "verify_snapshot"),
+                          patch.object(driver, "get_dataset_version_status", return_value=status),
+                          patch.object(driver, "get_snapshot_dataset_manifest", return_value=self.manifest),
+                          patch.object(driver, "open_snapshot_dataset", side_effect=flight)):
+                        receipt = driver.publish_retained_case(*args, prepared, resume=True)
+                        self.assertEqual(receipt["declaration_root_sha256"], prepared.header["rootSha256"])
+                        self.assertEqual(receipt["media_bytes"], sum(map(len, self.originals.values())))
+                        self.assertEqual(receipt["row_count"], len(self.originals))
+                    self.assertEqual([ordinal for ordinal, _ in state["puts"]], retries)
+                    self.assertEqual(len(state["updates"]), advances)
+                    self.assertEqual(state["declared"], {0, 1})
+                    self.assertEqual(state["verified"], 2)
+                    self.assertEqual(state["sql"], [])  # No mutation through a new SQL CREATE.
+                    self.assertEqual({name for name, _, _ in state["windows"]}, set(self.originals))
 
     def test_original_digest_rejects_self_consistent_wrong_window_and_flight_omissions(self):
         with build_media_declaration(self.pages) as prepared:
