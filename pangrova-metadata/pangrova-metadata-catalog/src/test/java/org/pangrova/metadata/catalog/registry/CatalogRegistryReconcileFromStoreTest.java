@@ -1,6 +1,9 @@
 package org.pangrova.metadata.catalog.registry;
 
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
+import org.pangrova.metadata.api.object.TableMetadata;
+import org.pangrova.metadata.cache.TieredMetadataCache;
+import java.time.Instant;
 
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
@@ -15,6 +18,7 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
@@ -155,6 +159,113 @@ class CatalogRegistryReconcileFromStoreTest {
                 .containsExactlyInAnyOrder("first", "second");
     }
 
+    @Test
+    void fixedVerifiedRosterDoesNotRequeryLiveAuthorityAndInvalidatesOldAndNewCache() {
+        var store = new InMemoryStore();
+        var keep = internalCatalog("keep");
+        var removed = internalCatalog("removed");
+        var added = internalCatalog("added");
+        store.saveCatalogDescriptor(keep);
+        store.saveCatalogDescriptor(removed);
+        registry = new CatalogRegistry(memoryTableStores(), store);
+        registry.initialize();
+        // Actual current live store is independently changed after the
+        // selected fixed cut; no convenience read may substitute it.
+        store.saveCatalogDescriptor(internalCatalog("notInSelectedCut"));
+        store.prohibitReads = true;
+        try (var cache = new TieredMetadataCache()) {
+            for (String name : List.of("keep", "removed", "added")) {
+                cache.putTable(name, "s", "t", table(name));
+                assertThat(cache.getTable(name, "s", "t")).isPresent();
+            }
+            var report = registry.reconcileVerifiedRoster(List.of(keep, added), 2, cache);
+            assertThat(report.loaded()).containsExactly("added");
+            assertThat(report.removed()).containsExactly("removed");
+            assertThat(report.loadFailed()).isEmpty();
+            assertThat(registry.listCatalogNames()).containsExactlyInAnyOrder("keep", "added");
+            for (String name : List.of("keep", "removed", "added")) {
+                assertThat(cache.getTable(name, "s", "t")).isEmpty();
+            }
+        }
+    }
+
+    @Test
+    void fixedRosterDuplicateOrConflictingImmutableDescriptorFailsBeforeCacheChange() {
+        var store = new InMemoryStore();
+        var keep = internalCatalog("keep");
+        store.saveCatalogDescriptor(keep);
+        registry = new CatalogRegistry(memoryTableStores(), store);
+        registry.initialize();
+        store.prohibitReads = true;
+        try (var cache = new TieredMetadataCache()) {
+            cache.putTable("keep", "s", "t", table("keep"));
+            assertThatThrownBy(() -> registry.reconcileVerifiedRoster(List.of(keep, keep), 2, cache))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> registry.reconcileVerifiedRoster(List.of(keep), 0, cache))
+                    .isInstanceOf(IllegalArgumentException.class);
+            var conflicting = new CatalogDescriptor(keep.name(), keep.type(), keep.provider(), keep.state(),
+                    keep.properties(), "changed same immutable revision", keep.allowedTenants(),
+                    keep.incarnationId(), keep.revision(), keep.deploymentUse(), keep.storageContract());
+            assertThatThrownBy(() -> registry.reconcileVerifiedRoster(List.of(conflicting), 1, cache))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("immutable catalog");
+            assertThat(cache.getTable("keep", "s", "t")).isPresent();
+            assertThat(registry.listCatalogNames()).containsExactly("keep");
+        }
+    }
+
+    @Test
+    void fixedRosterCannotSucceedWhenAnOriginalProviderHandleCannotLoad() {
+        var store = new InMemoryStore();
+        var keep = internalCatalog("keep");
+        store.saveCatalogDescriptor(keep);
+        registry = new CatalogRegistry(memoryTableStores(), store);
+        registry.initialize();
+        store.prohibitReads = true;
+        try (var cache = new TieredMetadataCache()) {
+            assertThatThrownBy(() -> registry.reconcileVerifiedRoster(
+                    List.of(keep, connectorCatalog("missingProvider")), 2, cache))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("every exact catalog");
+            assertThat(registry.listCatalogNames()).containsExactly("keep");
+        }
+    }
+
+    @Test
+    void fixedAffectedCurrentCellsDoNotRequeryOrRemoveUnlistedCatalogs() {
+        var store = new InMemoryStore();
+        var keep = internalCatalog("keep");
+        var previous = internalCatalog("changed");
+        var added = internalCatalog("added");
+        store.saveCatalogDescriptor(keep);
+        store.saveCatalogDescriptor(previous);
+        registry = new CatalogRegistry(memoryTableStores(), store);
+        registry.initialize();
+        var changed = new CatalogDescriptor(previous.name(), previous.type(), previous.provider(),
+                previous.state(), previous.properties(), "new revision", previous.allowedTenants(),
+                previous.incarnationId(), previous.revision() + 1, previous.deploymentUse(), previous.storageContract());
+        store.saveCatalogDescriptor(internalCatalog("unselected"));
+        store.prohibitReads = true;
+        try (var cache = new TieredMetadataCache()) {
+            for (String name : List.of("keep", "changed", "added")) {
+                cache.putTable(name, "s", "t", table(name));
+            }
+            var report = registry.reconcileVerifiedChanges(List.of(changed, added), 2, cache);
+            assertThat(report.loaded()).containsExactlyInAnyOrder("changed", "added");
+            assertThat(report.removed()).isEmpty();
+            assertThat(report.loadFailed()).isEmpty();
+            assertThat(registry.listCatalogNames()).containsExactlyInAnyOrder("keep", "changed", "added");
+            assertThat(cache.getTable("keep", "s", "t")).isPresent();
+            assertThat(cache.getTable("changed", "s", "t")).isEmpty();
+            assertThat(cache.getTable("added", "s", "t")).isEmpty();
+            assertThat(registry.reconcileVerifiedChanges(List.of(), 2, cache).isEmpty()).isTrue();
+            assertThat(registry.listCatalogNames()).containsExactlyInAnyOrder("keep", "changed", "added");
+        }
+    }
+
+    private static TableMetadata table(String name) {
+        return new TableMetadata(name, "s", "t", List.of(), Map.of(), List.of(), Map.of(),
+                Instant.EPOCH, Instant.EPOCH);
+    }
+
     // ── Helpers ──
 
     private static CatalogDescriptor internalCatalog(String name) {
@@ -179,16 +290,25 @@ class CatalogRegistryReconcileFromStoreTest {
         }
 
         private final CopyOnWriteArrayList<CatalogDescriptor> catalogs = new CopyOnWriteArrayList<>();
+        private boolean prohibitReads;
+
+        private void requireReadAllowed() {
+            if (prohibitReads) throw new AssertionError("Fixed selected roster must not requery live catalog store");
+        }
 
         @Override public void saveCatalogDescriptor(CatalogDescriptor d) {
             catalogs.removeIf(x -> x.name().equals(d.name()));
             catalogs.add(d);
         }
         @Override public Optional<CatalogDescriptor> getCatalogDescriptor(String n) {
+            requireReadAllowed();
             return catalogs.stream().filter(d -> d.name().equals(n)).findFirst();
         }
         @Override public boolean deleteCatalogDescriptor(CatalogDeploymentIdentity expected) { return catalogs.removeIf(d -> d.identity().equals(expected)); }
-        @Override public List<CatalogDescriptor> listAllCatalogDescriptors() { return List.copyOf(catalogs); }
+        @Override public List<CatalogDescriptor> listAllCatalogDescriptors() {
+            requireReadAllowed();
+            return List.copyOf(catalogs);
+        }
 
     }
 }

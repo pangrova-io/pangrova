@@ -11,6 +11,7 @@ import org.pangrova.connector.api.metadata.ConnectorMetadataLease;
 import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.catalog.CatalogReadAccess;
+import org.pangrova.metadata.api.cache.MetadataCache;
 
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.metadata.api.event.MetadataEvent;
@@ -755,6 +756,113 @@ public class CatalogRegistry implements CatalogReadAccess {
         }
 
         return report;
+    }
+
+    /**
+     * Installs the complete fixed descriptor roster already verified by the
+     * selected Meta baseline transport. This is local handle/cache convergence,
+     * not a durable catalog mutation or readiness receipt. The caller must
+     * keep query admission closed and submit the original exact baseline proof
+     * only after this complete local installation succeeds.
+     */
+    @Internal
+    public DivergenceReport reconcileVerifiedRoster(List<CatalogDescriptor> verifiedDescriptors,
+            int maximumCatalogs, MetadataCache cache) {
+        return reconcileVerifiedCatalogs(verifiedDescriptors, maximumCatalogs, cache, true);
+    }
+
+    /** Exact affected Current cells from the same pinned journal interval. Unlisted names are
+     * not evidence of deletion; an absent affected row requires a full authoritative resync.
+     */
+    @Internal
+    public DivergenceReport reconcileVerifiedChanges(List<CatalogDescriptor> verifiedDescriptors,
+            int maximumCatalogs, MetadataCache cache) {
+        return reconcileVerifiedCatalogs(verifiedDescriptors, maximumCatalogs, cache, false);
+    }
+
+    private DivergenceReport reconcileVerifiedCatalogs(List<CatalogDescriptor> verifiedDescriptors,
+            int maximumCatalogs, MetadataCache cache, boolean completeRoster) {
+        java.util.Objects.requireNonNull(cache, "metadata cache");
+        var descriptors = List.copyOf(verifiedDescriptors);
+        if (maximumCatalogs <= 0 || descriptors.size() > maximumCatalogs) {
+            throw new IllegalArgumentException("Verified catalog baseline exceeds its committed bound");
+        }
+        Map<String, CatalogDescriptor> selected = new java.util.TreeMap<>();
+        for (var descriptor : descriptors) {
+            if (selected.putIfAbsent(descriptor.name(), descriptor) != null) {
+                throw new IllegalArgumentException("Duplicate exact catalog baseline name");
+            }
+        }
+        // Keep the original cache -> registry lock ordering. A concurrent
+        // local publication during baseline install never yields success.
+        final Map<String, CatalogHandle> oldServing;
+        final Map<String, ?> oldPrivate;
+        synchronized (this) {
+            if (!registering.isEmpty()) throw new IllegalStateException("Local catalog publication in progress");
+            oldServing = Map.copyOf(catalogs);
+            oldPrivate = Map.copyOf(privateMetadata);
+            requireSameImmutableDefinitions(selected);
+        }
+        Set<String> affected = new java.util.TreeSet<>(selected.keySet());
+        if (completeRoster) {
+            affected.addAll(oldServing.keySet());
+            affected.addAll(oldPrivate.keySet());
+        }
+        affected.forEach(cache::invalidateCatalog);
+
+        retirements.retryPending();
+        List<String> loaded = new ArrayList<>();
+        List<String> removed = new ArrayList<>();
+        List<String> loadFailed = new ArrayList<>();
+        List<CatalogHandle> replaced = new ArrayList<>();
+        try {
+            synchronized (this) {
+                if (!registering.isEmpty() || !oldServing.equals(catalogs) || !oldPrivate.equals(privateMetadata)) {
+                    throw new IllegalStateException("Local catalog roster changed during fixed baseline installation");
+                }
+                // Reuse the original exact local loading/retirement path;
+                // never requery the live repository after the verified cut.
+                Set<String> priorNames = new HashSet<>(oldServing.keySet());
+                priorNames.addAll(oldPrivate.keySet());
+                loadChangedCatalogs(selected, loaded, loadFailed, replaced);
+                if (completeRoster) {
+                    removeObsoleteCatalogs(selected.keySet(), priorNames, removed, replaced);
+                }
+                requireVerifiedLocalRoster(selected, loadFailed, completeRoster);
+            }
+        } finally {
+            replaced.forEach(retirements::tryClose);
+        }
+        return new DivergenceReport(loaded, removed, loadFailed);
+    }
+
+    private void requireSameImmutableDefinitions(Map<String, CatalogDescriptor> selected) {
+        for (var descriptor : selected.values()) {
+            var local = catalogs.get(descriptor.name());
+            if (local != null && descriptor.identity().equals(local.getDescriptor().identity())
+                    && !descriptor.equals(local.getDescriptor())) {
+                throw new IllegalStateException("Local immutable catalog definition differs from verified baseline");
+            }
+        }
+    }
+
+    private void requireVerifiedLocalRoster(Map<String, CatalogDescriptor> selected, List<String> loadFailed,
+            boolean completeRoster) {
+        Set<String> installed = new HashSet<>(catalogs.keySet());
+        if (privateMetadata.keySet().stream().anyMatch(installed::contains)) {
+            throw new IllegalStateException("Catalog baseline has conflicting local handle roles");
+        }
+        installed.addAll(privateMetadata.keySet());
+        if (!loadFailed.isEmpty() || (completeRoster ? !installed.equals(selected.keySet())
+                : !installed.containsAll(selected.keySet()))) {
+            throw new IllegalStateException("Verified catalog baseline did not install every exact catalog");
+        }
+        for (var descriptor : selected.values()) {
+            if (!isCurrentLocallyVerified(descriptor, catalogs.get(descriptor.name()))) {
+                throw new IllegalStateException("Verified catalog baseline has an inexact local deployment");
+            }
+        }
+        requireSameImmutableDefinitions(selected);
     }
 
     /**
