@@ -3,7 +3,7 @@
 //! this is not deployed peer transport or production actor authorization.
 use super::{StateMachine,SnapshotData,ApplyLimits,SnapshotRuntimeLimits,read_deadline::{ReadDeadline,DeadlineFailure}};
 use crate::{codec::{MetaConfig,log_from_library},store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec}};
-use meta_protocol::{command_model::{RouteBinding,InstantValue,AnchorReceipt,RenewOwnedIntent,RenewOwnedCommand,TypedCommand,TypedResponse,FEATURE_RENEW_OWNED},entry_model::EntryLimits,snapshot_model::{SnapshotFamily,SnapshotLimits},state_model::{self,AnchorState,OwnerIndex,ReceiptBudget,GroupPlacementIdentity},storage_model::{MembershipLimits}};
+use meta_protocol::{command_model::{MetaScopeRoute,InstantValue,AnchorReceipt,RenewOwnedIntent,RenewOwnedCommand,TypedCommand,TypedResponse,FEATURE_RENEW_OWNED},entry_model::EntryLimits,snapshot_model::{SnapshotFamily,SnapshotLimits},state_model::{self,AnchorState,OwnerIndex,ReceiptBudget,GroupPlacementIdentity},storage_model::{MembershipLimits}};
 use meta_storage::{BatchLimits,Family,GroupDirectory};
 use openraft::{Raft,ReadPolicy,RaftNetworkFactory,RaftNetworkV2,OptionalSend,Config,LogId,StoredMembership,impls::{BasicNode,Membership,leader_id_adv::LeaderId},storage::{RaftStateMachine,RaftLogStorage},network::RPCOption,raft::{AppendEntriesRequest,AppendResult,VoteRequest,VoteResponse,SnapshotResponse},errors::{RPCError,Unreachable,StreamingError,ReplicationClosed,RaftError,LinearizableReadError},type_config::alias::{VoteOf,SnapshotOf}};
 use std::{collections::{BTreeMap,BTreeSet},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}},future::Future,io,path::PathBuf,time::{Duration,SystemTime,UNIX_EPOCH}};
@@ -12,9 +12,9 @@ type Node=Raft<MetaConfig,StateMachine>;
 fn error(v:impl std::fmt::Display)->io::Error{io::Error::other(v.to_string())}
 fn now()->io::Result<InstantValue>{let d=SystemTime::now().duration_since(UNIX_EPOCH).map_err(error)?;Ok(InstantValue{epoch_second:i64::try_from(d.as_secs()).map_err(error)?,nano:d.subsec_micros()*1000})}
 fn shift(t:InstantValue,secs:i64)->InstantValue{InstantValue{epoch_second:t.epoch_second.checked_add(secs).unwrap(),nano:t.nano}}
-#[derive(Clone)]struct ReadRequest{route:RouteBinding,execution_id:String,absolute_deadline:InstantValue,minimum_applied_revision:Option<u64>}
+#[derive(Clone)]struct ReadRequest{route:MetaScopeRoute,execution_id:String,absolute_deadline:InstantValue,minimum_applied_revision:Option<u64>}
 #[derive(Debug,Eq,PartialEq)]enum ReadFailure{PermissionDenied,StaleRoute,DeadlineExceeded,NoQuorum,Unavailable}
-#[derive(Debug,Eq,PartialEq)]enum ReadOutcome{Observation{route:RouteBinding,execution_id:String,applied_revision:u64,observed_at:InstantValue,live:Option<AnchorReceipt>},Unavailable(ReadFailure)}
+#[derive(Debug,Eq,PartialEq)]enum ReadOutcome{Observation{route:MetaScopeRoute,execution_id:String,applied_revision:u64,observed_at:InstantValue,live:Option<AnchorReceipt>},Unavailable(ReadFailure)}
 // Only the qualification fixture creates this capability. Actual server must
 // authenticate the original system actor and scope, not trust a caller field.
 struct FixtureGrant{scope_id:Vec<u8>}
@@ -81,7 +81,7 @@ impl RaftNetworkV2<MetaConfig> for Peer{
 struct Root(PathBuf);
 impl Drop for Root{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
 fn private(path:&PathBuf){let mut b=std::fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}b.create(path).unwrap();}
-fn initial_records(route:&RouteBinding,t:InstantValue)->Vec<(SnapshotFamily,Vec<u8>,Vec<u8>)>{
+fn initial_records(route:&MetaScopeRoute,t:InstantValue)->Vec<(SnapshotFamily,Vec<u8>,Vec<u8>)>{
  let scope=&route.scope_id;let g=1;
  let mut r=vec![
   (SnapshotFamily::State,state_model::route_key(g,scope).unwrap(),state_model::encode_route(route,1,0).unwrap()),
@@ -95,7 +95,7 @@ fn initial_records(route:&RouteBinding,t:InstantValue)->Vec<(SnapshotFamily,Vec<
  r.sort_by(|a,b|(a.0,a.1.as_slice()).cmp(&(b.0,b.1.as_slice())));
  for(_,key,_)in &mut r{*key=state_model::split_generation_key(key).unwrap().1.to_vec()}r
 }
-async fn make_node(root:&Root,node:u64,net:InProcess,route:&RouteBinding,t:InstantValue,members:&Membership<u64,BasicNode>)->Node{
+async fn make_node(root:&Root,node:u64,net:InProcess,route:&MetaScopeRoute,t:InstantValue,members:&Membership<u64,BasicNode>)->Node{
  let dir=root.0.join(format!("node-{node}"));private(&dir);let directory=GroupDirectory::new(&dir,std::ffi::OsStr::new("data")).unwrap();
  let placement=GroupPlacementIdentity{cluster_incarnation:route.cluster_incarnation.clone(),group_id:route.group_id.clone(),node_id:node,storage_generation:1};
  let membership=MembershipLimits{max_configs:4,max_voters_per_config:16,max_nodes:32,max_endpoint_bytes:256,max_payload_bytes:4096};
@@ -117,7 +117,7 @@ async fn make_node(root:&Root,node:u64,net:InProcess,route:&RouteBinding,t:Insta
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 async fn actual_three_replica_readindex_same_state_and_partition(){
  let t=now().unwrap();let path=std::env::temp_dir().join(format!("pangrova-readindex-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));private(&path);let root=Root(std::fs::canonicalize(path).unwrap());
- let route=RouteBinding{cluster_incarnation:b"read-index-fixture-cluster".to_vec(),group_id:b"read-index-fixture-group".to_vec(),scope_id:b"original-owner-scope".to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
+ let route=MetaScopeRoute{cluster_incarnation:b"read-index-fixture-cluster".to_vec(),group_id:b"read-index-fixture-group".to_vec(),scope_id:b"original-owner-scope".to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
  let nodes: BTreeMap<_,_>=(0..3u64).map(|id|(id,BasicNode{addr:format!("local-fixture-{id}")})).collect();
  let members=Membership::new(vec![BTreeSet::from([0,1,2])],nodes).unwrap();
  let net=InProcess{nodes:Arc::new(Mutex::new(BTreeMap::new())),blocked:Arc::new(AtomicBool::new(false))};

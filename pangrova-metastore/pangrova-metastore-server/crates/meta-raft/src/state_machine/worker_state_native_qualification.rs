@@ -4,7 +4,7 @@
 use std::{fs,path::PathBuf,sync::{Arc,atomic::{AtomicU64,Ordering}}};
 use meta_storage::{BatchLimits,Family,GroupDb,GroupDirectory};
 use meta_protocol::{
- command_model::{InstantValue,RouteBinding,RenewOwnedIntent,RenewOwnedCommand,RenewalRejection,TypedCommand,TypedResponse,FEATURE_RENEW_OWNED},
+ command_model::{InstantValue,MetaScopeRoute,RenewOwnedIntent,RenewOwnedCommand,RenewalRejection,TypedCommand,TypedResponse,FEATURE_RENEW_OWNED},
  entry_model::EntryLimits,
  snapshot_model::{SnapshotFamily,SnapshotLimits},
  state_model::{self,GroupPlacementIdentity,OperationReceipt,ReceiptBudget,ACTIVE_GENERATION_KEY},
@@ -22,7 +22,7 @@ fn t(epoch_second:i64)->InstantValue{InstantValue{epoch_second,nano:0}}
 struct Fixture{
  root:PathBuf,dir:GroupDirectory,placement:GroupPlacementIdentity,batch:BatchLimits,
  entry:EntryLimits,apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits,
- route:RouteBinding,max_receipts:u64,
+ route:MetaScopeRoute,max_receipts:u64,
 }
 fn worker(name:&str,n:u8)->WorkerIdentity{
  WorkerIdentity{worker_id:name.to_owned(),admission_domain_id:format!("00000000-0000-0000-0001-0000000000{n:02}"),
@@ -38,7 +38,7 @@ impl Fixture{
   let mut b=fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}
   b.create(&path).unwrap();let root=fs::canonicalize(path).unwrap();let dir=GroupDirectory::new(&root,std::ffi::OsStr::new("db")).unwrap();
   let placement=GroupPlacementIdentity{cluster_incarnation:b"worker-state-native".to_vec(),group_id:b"actual-system-group".to_vec(),node_id:1,storage_generation:1};
-  let route=RouteBinding{cluster_incarnation:placement.cluster_incarnation.clone(),group_id:placement.group_id.clone(),
+  let route=MetaScopeRoute{cluster_incarnation:placement.cluster_incarnation.clone(),group_id:placement.group_id.clone(),
    scope_id:worker_model::WORKER_REGISTRY_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
   let membership=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
   let supported_features=FEATURE_RENEW_OWNED|FEATURE_WORKER_REGISTRY;

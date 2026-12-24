@@ -2,7 +2,7 @@
 //! The service must authenticate the process and validate the actual canonical
 //! capability inventory before proposing a command. This module grants no
 //! credentials, makes no local clock reads, and contains no soft telemetry.
-use crate::command_model::{InstantValue, RouteBinding, opaque, text, framed, read_frame, read_text};
+use crate::command_model::{InstantValue, MetaScopeRoute, opaque, text, framed, read_frame, read_text};
 use crate::storage_model::{CodecError,Cursor,Kind,encode,decode};
 use crate::state_model::{self,ReceiptBudget};
 use serde::{Deserialize, Serialize};
@@ -234,7 +234,7 @@ impl WorkerIntent {
 }
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct WorkerCommand {
-    pub route: RouteBinding,
+    pub route: MetaScopeRoute,
     pub intent: WorkerIntent,
     pub intent_sha256: [u8;32],
     pub observed_at: InstantValue,
@@ -296,7 +296,7 @@ pub struct WorkerPlan {
 }
 #[derive(Clone,Copy)]
 pub struct WorkerInput<'a> {
-    pub route:&'a RouteBinding,
+    pub route:&'a MetaScopeRoute,
     pub activation_version:u64,
     pub clock_floor:InstantValue,
     pub current:Option<&'a WorkerMember>,
@@ -581,7 +581,7 @@ impl WorkerCommand {
     pub fn decode_payload(bytes:&[u8],activation_version:u64,max:usize)->Result<Self,CodecError>{
         if bytes.len()>max{return Err(CodecError::Bounds)}
         let mut r=Cursor::new(bytes);
-        let route=RouteBinding::read(&mut r)?;let n=r.u32()? as usize;
+        let route=MetaScopeRoute::read(&mut r)?;let n=r.u32()? as usize;
         let intent=WorkerIntent::decode_canonical(r.take(n)?)?;
         let intent_sha256=r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?;
         let observed_at=InstantValue::read(&mut r)?;r.finish()?;
@@ -606,7 +606,7 @@ mod tests {
  fn reg(n:u8)->WorkerRegistration{WorkerRegistration{identity:id(n),host:"worker-a.example".into(),http_port:8090,transport_port:8091,protocol_version:2,
   rack_id:Some("".into()),data_locality:vec!["".into(),"zone-A".into()],result_port:0,capability_inventory:vec![8,2],copy_tls_port:0,
   shuffle:Some(WorkerShuffle::Native),cdc_ingest_supported:false,stage:None}}
- fn route()->RouteBinding{RouteBinding{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:WORKER_REGISTRY_SCOPE.to_vec(),owner_epoch:1,directory_revision:2,authority_epoch:3}}
+ fn route()->MetaScopeRoute{MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:WORKER_REGISTRY_SCOPE.to_vec(),owner_epoch:1,directory_revision:2,authority_epoch:3}}
  fn command(n:u8,op:u8,at:i64,action:WorkerAction)->WorkerCommand{
    let route=route();let intent=WorkerIntent{scope_id:route.scope_id.clone(),operation_id:vec![op],identity:id(n),action,absolute_deadline:t(1000)};
    let intent_sha256=intent.digest().unwrap();WorkerCommand{route,intent,intent_sha256,observed_at:t(at),activation_version:1}

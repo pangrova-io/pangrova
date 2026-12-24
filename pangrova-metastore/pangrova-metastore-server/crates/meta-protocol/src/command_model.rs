@@ -28,11 +28,11 @@ pub(crate) fn read_text(r:&mut Cursor<'_>)->Result<String,CodecError>{let s=Stri
 /// is not an independent product protobuf; it is the candidate internal state
 /// value that a future authenticated protocol adapter constructs.
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
-pub struct RouteBinding {
+pub struct MetaScopeRoute {
     pub cluster_incarnation:Vec<u8>, pub group_id:Vec<u8>, pub scope_id:Vec<u8>,
     pub owner_epoch:u64, pub directory_revision:u64, pub authority_epoch:u64,
 }
-impl RouteBinding {
+impl MetaScopeRoute {
     pub fn validate(&self)->Result<(),CodecError>{opaque(&self.cluster_incarnation)?;opaque(&self.group_id)?;opaque(&self.scope_id)?;if self.owner_epoch==0||self.directory_revision==0||self.authority_epoch==0{return Err(CodecError::Bounds)}Ok(())}
     pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.validate()?;framed(p,&self.cluster_incarnation)?;framed(p,&self.group_id)?;framed(p,&self.scope_id)?;p.extend(self.owner_epoch.to_be_bytes());p.extend(self.directory_revision.to_be_bytes());p.extend(self.authority_epoch.to_be_bytes());Ok(())}
     pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{cluster_incarnation:read_frame(r,MAX_ID_BYTES)?,group_id:read_frame(r,MAX_ID_BYTES)?,scope_id:read_frame(r,MAX_ID_BYTES)?,owner_epoch:r.u64()?,directory_revision:r.u64()?,authority_epoch:r.u64()?};v.validate()?;Ok(v)}
@@ -64,13 +64,13 @@ impl RenewOwnedIntent {
 /// recheck exact committed ownership and expiry; codec validity grants nothing.
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct RenewOwnedCommand {
-    pub route:RouteBinding, pub intent:RenewOwnedIntent, pub intent_sha256:[u8;32],
+    pub route:MetaScopeRoute, pub intent:RenewOwnedIntent, pub intent_sha256:[u8;32],
     pub observed_at:InstantValue, pub activation_version:u64,
 }
 impl RenewOwnedCommand {
     pub fn validate(&self)->Result<(),CodecError>{self.route.validate()?;self.intent.validate()?;self.observed_at.validate()?;if self.route.scope_id!=self.intent.scope_id||self.intent.digest()?!=self.intent_sha256||self.activation_version==0||self.observed_at>=self.intent.absolute_deadline{return Err(CodecError::Inconsistent)}Ok(())}
     pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.validate()?;self.route.append(p)?;self.intent.append(p)?;p.extend(self.intent_sha256);self.observed_at.append(p);Ok(())}
-    pub(crate) fn read(r:&mut Cursor<'_>,activation_version:u64)->Result<Self,CodecError>{let command=Self{route:RouteBinding::read(r)?,intent:RenewOwnedIntent::read(r)?,intent_sha256:r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,observed_at:InstantValue::read(r)?,activation_version};command.validate()?;Ok(command)}
+    pub(crate) fn read(r:&mut Cursor<'_>,activation_version:u64)->Result<Self,CodecError>{let command=Self{route:MetaScopeRoute::read(r)?,intent:RenewOwnedIntent::read(r)?,intent_sha256:r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,observed_at:InstantValue::read(r)?,activation_version};command.validate()?;Ok(command)}
 }
 
 #[derive(Clone,Eq,PartialEq,Serialize,Deserialize)]
@@ -97,7 +97,7 @@ pub enum TypedResponse { Worker(crate::worker_model::WorkerReceipt), ControlAppl
 
 #[cfg(test)]
 pub(crate) fn fixture()->RenewOwnedCommand{
-    let route=RouteBinding{cluster_incarnation:b"cluster".to_vec(),group_id:b"group-A".to_vec(),scope_id:b"original-atomic-owner-scope".to_vec(),owner_epoch:(1u64<<63)+1,directory_revision:3,authority_epoch:4};
+    let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group-A".to_vec(),scope_id:b"original-atomic-owner-scope".to_vec(),owner_epoch:(1u64<<63)+1,directory_revision:3,authority_epoch:4};
     let intent=RenewOwnedIntent{scope_id:route.scope_id.clone(),operation_id:b"op-a".to_vec(),owner_id:" coordinator-执行 ".into(),owner_incarnation:"inc-ß".into(),lease_millis:30_000,absolute_deadline:InstantValue{epoch_second:1798000000,nano:500}};
     RenewOwnedCommand{intent_sha256:intent.digest().unwrap(),route,intent,observed_at:InstantValue{epoch_second:1798000000,nano:499},activation_version:1}
 }

@@ -1,7 +1,7 @@
 //! Strict current state keys and deterministic renewal plan. All mutations
 //! are proposals for one selected generation and must commit with Raft progress.
 use crate::storage_model::{CodecError, Cursor, Kind, encode, decode};
-use crate::command_model::{AnchorReceipt, InstantValue, RenewOwnedCommand, RouteBinding, TypedResponse, RenewalRejection, FEATURE_RENEW_OWNED, framed, opaque, text, read_text, read_frame};
+use crate::command_model::{AnchorReceipt, InstantValue, RenewOwnedCommand, MetaScopeRoute, TypedResponse, RenewalRejection, FEATURE_RENEW_OWNED, framed, opaque, text, read_text, read_frame};
 
 pub const ACTIVE_GENERATION_KEY: &[u8] = b"\x01fsm-active-generation";
 pub const GENERATION_HIGH_WATER_KEY: &[u8] = b"\x01fsm-generation-high-water";
@@ -85,12 +85,12 @@ impl AnchorState {
     }
 }
 fn flag(c:&mut Cursor<'_>)->Result<bool,CodecError>{match c.u8()?{0=>Ok(false),1=>Ok(true),_=>Err(CodecError::NonCanonical)}}
-pub fn encode_route(route:&RouteBinding,activation:u64,rev:u64)->Result<Vec<u8>,CodecError>{
+pub fn encode_route(route:&MetaScopeRoute,activation:u64,rev:u64)->Result<Vec<u8>,CodecError>{
     if activation==0{return Err(CodecError::Bounds)}let mut p=Vec::new();route.append(&mut p)?;p.extend(activation.to_be_bytes());encode(Kind::RouteState,rev,0,&p,MAX_STATE)
 }
-pub fn decode_route(bytes:&[u8])->Result<(u64,RouteBinding,u64),CodecError>{
+pub fn decode_route(bytes:&[u8])->Result<(u64,MetaScopeRoute,u64),CodecError>{
     let(rev,_,p)=decode(Kind::RouteState,bytes,0,MAX_STATE)?;
-    let mut c=Cursor::new(p);let r=RouteBinding::read(&mut c)?;let a=c.u64()?;c.finish()?;if a==0{return Err(CodecError::Bounds)}Ok((rev,r,a))
+    let mut c=Cursor::new(p);let r=MetaScopeRoute::read(&mut c)?;let a=c.u64()?;c.finish()?;if a==0{return Err(CodecError::Bounds)}Ok((rev,r,a))
 }
 pub fn encode_clock(t:InstantValue,rev:u64)->Result<Vec<u8>,CodecError>{micros(t)?;let mut p=Vec::new();t.append(&mut p);encode(Kind::ClockFloor,rev,0,&p,12)}
 pub fn decode_clock(b:&[u8])->Result<(u64,InstantValue),CodecError>{
@@ -190,7 +190,7 @@ pub fn receipt_storage_bytes(scope:&[u8],receipt:&PersistedRenewalReceipt,max:us
  u64::try_from(key.len().checked_add(value.len()).ok_or(CodecError::Bounds)?).map_err(|_|CodecError::Bounds)
 }
 #[derive(Debug)]
-pub struct RenewalInput<'a>{pub route:&'a RouteBinding,pub activation_version:u64,pub clock_floor:InstantValue,pub roster:&'a [(AnchorState,OwnerIndex)],pub existing_receipt:Option<&'a PersistedRenewalReceipt>,pub receipt_budget:&'a ReceiptBudget}
+pub struct RenewalInput<'a>{pub route:&'a MetaScopeRoute,pub activation_version:u64,pub clock_floor:InstantValue,pub roster:&'a [(AnchorState,OwnerIndex)],pub existing_receipt:Option<&'a PersistedRenewalReceipt>,pub receipt_budget:&'a ReceiptBudget}
 #[derive(Debug)]
 pub struct RenewalPlan{pub response:TypedResponse,pub changes:Vec<AnchorState>,pub receipt_to_write:Option<PersistedRenewalReceipt>,pub new_receipt_budget:Option<ReceiptBudget>,pub new_clock_floor:Option<InstantValue>}
 fn terminal(response:TypedResponse)->RenewalPlan{RenewalPlan{response,changes:vec![],receipt_to_write:None,new_receipt_budget:None,new_clock_floor:None}}
@@ -238,7 +238,7 @@ pub fn plan_renew_owned(input:RenewalInput<'_>,cmd:&RenewOwnedCommand,revision:u
 /// clock and typed checkpoint) are additionally checked over the full roster.
 #[derive(Debug)]
 pub enum RelativeValue {
-    Route{binding:RouteBinding,activation_version:u64}, Anchor(AnchorState),
+    Route{binding:MetaScopeRoute,activation_version:u64}, Anchor(AnchorState),
     OwnerIndex{owner_id:String,owner_incarnation:String,execution_id:String,index:OwnerIndex},
     Receipt(OperationReceipt),Clock(InstantValue),ReceiptBudget(ReceiptBudget),Worker(crate::worker_model::WorkerRelativeRecord),
 }

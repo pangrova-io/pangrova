@@ -5,7 +5,7 @@ use crate::codec::MetaConfig;
 use std::{fs,path::PathBuf,sync::{Arc,atomic::{AtomicU64,Ordering}}};
 use meta_storage::{AtomicBatch,BatchLimits,Family,GroupDb,GroupDirectory};
 use meta_protocol::{
-    command_model::{AnchorReceipt,InstantValue,RouteBinding,RenewOwnedIntent,RenewOwnedCommand,TypedCommand,FEATURE_RENEW_OWNED},
+    command_model::{AnchorReceipt,InstantValue,MetaScopeRoute,RenewOwnedIntent,RenewOwnedCommand,TypedCommand,FEATURE_RENEW_OWNED},
     entry_model::EntryLimits,
     snapshot_model::{SnapshotFamily,SnapshotLimits},
     state_model::{self,AnchorState,GroupPlacementIdentity,OwnerIndex,ReceiptBudget,ACTIVE_GENERATION_KEY,GENERATION_HIGH_WATER_KEY},
@@ -60,7 +60,7 @@ impl Fixture{
     fn records(&self,revision:u64,duplicate_parent:bool)->Vec<(SnapshotFamily,Vec<u8>,Vec<u8>)>{
         let scope=b"original-owner-scope";let generation=1;
         let instant=|epoch_second|InstantValue{epoch_second,nano:0};
-        let route=RouteBinding{cluster_incarnation:self.placement.cluster_incarnation.clone(),group_id:self.placement.group_id.clone(),
+        let route=MetaScopeRoute{cluster_incarnation:self.placement.cluster_incarnation.clone(),group_id:self.placement.group_id.clone(),
             scope_id:scope.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
         let mut records=vec![
             (SnapshotFamily::State,state_model::route_key(generation,scope).unwrap(),state_model::encode_route(&route,1,revision).unwrap()),
@@ -196,7 +196,7 @@ async fn unobserved_committed_receipt_reopens_and_exact_replay_does_not_extend()
     let f=Fixture::new();let(db,mut sm)=f.create().await;
     f.install(&mut sm,0,false).await.unwrap();
     let instant=|epoch_second|InstantValue{epoch_second,nano:0};
-    let route=RouteBinding{cluster_incarnation:f.placement.cluster_incarnation.clone(),group_id:f.placement.group_id.clone(),
+    let route=MetaScopeRoute{cluster_incarnation:f.placement.cluster_incarnation.clone(),group_id:f.placement.group_id.clone(),
         scope_id:b"original-owner-scope".to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
     let intent=RenewOwnedIntent{scope_id:route.scope_id.clone(),operation_id:b"renew-op".to_vec(),
         owner_id:"owner".into(),owner_incarnation:"inc".into(),lease_millis:30_000,absolute_deadline:instant(90)};

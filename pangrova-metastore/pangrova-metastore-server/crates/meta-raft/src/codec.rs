@@ -65,8 +65,8 @@ pub fn decode_stored_membership(bytes:&[u8],limits:meta_protocol::storage_model:
 
 #[cfg(test)]
 fn entry_command_fixture()->meta_protocol::command_model::RenewOwnedCommand {
-    use meta_protocol::command_model::{RouteBinding,RenewOwnedIntent,RenewOwnedCommand,InstantValue};
-    let route=RouteBinding{cluster_incarnation:b"cluster".to_vec(),group_id:b"group-A".to_vec(),scope_id:b"original-atomic-owner-scope".to_vec(),owner_epoch:(1u64<<63)+1,directory_revision:3,authority_epoch:4};
+    use meta_protocol::command_model::{MetaScopeRoute,RenewOwnedIntent,RenewOwnedCommand,InstantValue};
+    let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group-A".to_vec(),scope_id:b"original-atomic-owner-scope".to_vec(),owner_epoch:(1u64<<63)+1,directory_revision:3,authority_epoch:4};
     let intent=RenewOwnedIntent{scope_id:route.scope_id.clone(),operation_id:b"op-a".to_vec(),owner_id:" coordinator-执行 ".into(),owner_incarnation:"inc-ß".into(),lease_millis:30_000,absolute_deadline:InstantValue{epoch_second:1798000000,nano:500}};
     RenewOwnedCommand{intent_sha256:intent.digest().unwrap(),route,intent,observed_at:InstantValue{epoch_second:1798000000,nano:499},activation_version:1}
 }

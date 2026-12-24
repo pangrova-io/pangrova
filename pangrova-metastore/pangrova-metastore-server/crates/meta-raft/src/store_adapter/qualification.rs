@@ -171,7 +171,7 @@ mod concrete {
     use super::*;
     use crate::store_adapter::CanonicalLogCodec;
     use meta_protocol::{
-        command_model::{InstantValue,RenewOwnedCommand,RenewOwnedIntent,RouteBinding,TypedCommand,FEATURE_RENEW_OWNED},
+        command_model::{InstantValue,RenewOwnedCommand,RenewOwnedIntent,MetaScopeRoute,TypedCommand,FEATURE_RENEW_OWNED},
         entry_model::EntryLimits,
         storage_model::MembershipLimits,
         state_model::GroupPlacementIdentity,
@@ -211,7 +211,7 @@ mod concrete {
     }
     fn id(term:u64,node_id:u64,index:u64)->LogIdOf<MetaConfig> {LogId::new(LeaderId{term,node_id},index)}
     fn normal()->TypedCommand {
-        let route=RouteBinding{cluster_incarnation:b"fixture-cluster".to_vec(),group_id:b"fixture-group".to_vec(),scope_id:b"fixture-owner-scope".to_vec(),owner_epoch:11,directory_revision:3,authority_epoch:4};
+        let route=MetaScopeRoute{cluster_incarnation:b"fixture-cluster".to_vec(),group_id:b"fixture-group".to_vec(),scope_id:b"fixture-owner-scope".to_vec(),owner_epoch:11,directory_revision:3,authority_epoch:4};
         let intent=RenewOwnedIntent{scope_id:route.scope_id.clone(),operation_id:b"fixture-op".to_vec(),owner_id:" coordinator-执行 ".into(),owner_incarnation:"inc-ß".into(),lease_millis:30_000,
             absolute_deadline:InstantValue{epoch_second:1798000000,nano:500}};
         TypedCommand::RenewOwned(RenewOwnedCommand{intent_sha256:intent.digest().unwrap(),route,intent,

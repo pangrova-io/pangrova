@@ -3,7 +3,7 @@
 //! snapshot selection by the real state-machine owner. No raw DB seed.
 use crate::codec::MetaConfig;
 use meta_protocol::{
-    command_model::{AnchorReceipt,InstantValue,RenewOwnedCommand,RenewOwnedIntent,RouteBinding,TypedCommand,TypedResponse,RenewalRejection},
+    command_model::{AnchorReceipt,InstantValue,RenewOwnedCommand,RenewOwnedIntent,MetaScopeRoute,TypedCommand,TypedResponse,RenewalRejection},
     state_model::{self,AnchorState,OwnerIndex,PersistedRenewalReceipt,ReceiptBudget},
     snapshot_model::{SnapshotFamily,SnapshotLimits,SnapshotManifest,SnapshotWriter},
     storage_model::{CodecError,PersistedLogId,PersistedMembership,PersistedStoredMembership},
@@ -27,10 +27,10 @@ fn record(f:SnapshotFamily,k:Result<Vec<u8>,CodecError>,v:Result<Vec<u8>,CodecEr
 }
 fn id(index:u64)->LogId<LeaderId<u64,u64>>{LogId::new(LeaderId{term:1,node_id:1},index)}
 
-pub struct RenewalCase { route:RouteBinding, initial:AnchorState, first:RenewOwnedCommand, conflict:RenewOwnedCommand,second:RenewOwnedCommand, over_budget:RenewOwnedCommand }
+pub struct RenewalCase { route:MetaScopeRoute, initial:AnchorState, first:RenewOwnedCommand, conflict:RenewOwnedCommand,second:RenewOwnedCommand, over_budget:RenewOwnedCommand }
 impl RenewalCase {
     pub fn new(cluster:&[u8],group:&[u8])->Self {
-        let route=RouteBinding{cluster_incarnation:cluster.to_vec(),group_id:group.to_vec(),scope_id:b"owner-atomic-scope".to_vec(),owner_epoch:7,directory_revision:9,authority_epoch:11};
+        let route=MetaScopeRoute{cluster_incarnation:cluster.to_vec(),group_id:group.to_vec(),scope_id:b"owner-atomic-scope".to_vec(),owner_epoch:7,directory_revision:9,authority_epoch:11};
         let initial=AnchorState {anchor:AnchorReceipt{
             execution_id:"execution-a".into(),owner_id:"coordinator-a".into(),owner_incarnation:"incarnation-a".into(),fencing_token:42,acquired_at:t(1000),expires_at:t(1011)
         },version:1,recovery_drain_state:0,coordinator_work_token:None,coordinator_work_identity:None,coordinator_work_exited:false,quality_parent:None};
