@@ -2287,12 +2287,24 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
     static void verifyOrdinarySingletonFormats(DataSource db) throws SQLException {
         var store = JdbcDatasetReadBatchLookupTest.store(db);
         for (String format : List.of("ICEBERG", "PAIMON", "LANCE")) {
-            verifyOrdinarySingletonFormat(db, store, format);
+            verifyOrdinarySingletonFormat(db, store, format, false);
+        }
+    }
+
+    @Test
+    void recursiveOrdinarySingletonFormatsKeepEachIndependentCurrentAuthority() throws SQLException {
+        verifyRecursiveSingletonFormats(SharedPostgresContainer.migratedDataSource("recursive_singleton_formats"));
+    }
+
+    static void verifyRecursiveSingletonFormats(DataSource db) throws SQLException {
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        for (String format : List.of("ICEBERG", "PAIMON", "LANCE")) {
+            verifyOrdinarySingletonFormat(db, store, format, true);
         }
     }
 
     private static void verifyOrdinarySingletonFormat(DataSource db, JdbcTrainingDatasetLifecycleStore store,
-            String format) throws SQLException {
+            String format, boolean recursive) throws SQLException {
         String suffix = format.toLowerCase(java.util.Locale.ROOT);
         var raw = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "ordinary_raw_" + suffix), 1);
         var basePages = pages(9, false);
@@ -2323,6 +2335,10 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         assertThat(store.markPagedDerivedSnapshotPublished(key, target.publication(), target.intent(), outputProof,
                 complete, target.now()).state()).isEqualTo(TrainingDatasetState.PUBLISHED);
         var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(db);
+        if (recursive) {
+            verifyNestedSingletonRead(db, store, target, output, actor, suffix);
+            return;
+        }
         var bound = prepareBoundDerivedRead(store, anchors, key, target.publication().manifestSha256(),
                 target.intent(), actor, complete, "ordinary-singleton-" + suffix, target.now());
         assertThat(store.requireCurrentSnapshotRead(bound.request(), target.now()).state())
@@ -2332,6 +2348,43 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
             statement.setString(1, "singleton_authority_changed_" + suffix);
             statement.executeUpdate();
         }
+        assertThat(store.requestCloseIfAuthorizationRevoked(bound.request(), target.now()).orElseThrow().state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.CLOSING);
+        assertThat(anchors.releaseLocallyDrainedQuery(bound.anchor())).isTrue();
+        assertThat(store.reconcileSnapshotRead(bound.request(), target.now())).isTrue();
+    }
+
+    private static void verifyNestedSingletonRead(DataSource db, JdbcTrainingDatasetLifecycleStore store,
+            QualityInput ancestor, CommittedPages output, org.pangrova.security.api.identity.UserIdentity actor,
+            String suffix) throws SQLException {
+        var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "ordinary_recursive_" + suffix), 1);
+        String root = store.externalMediaPage(ancestor.key(), 0).orElseThrow().rootSha256();
+        var target = preparePagedDerivedFixture(store, key, output,
+                pagedDerivedRecipe(store, ancestor, root, output.header()), false);
+        String subject = DatasetDerivedMediaAuthority.subjectSha256(actor);
+        var proof = completeDerivedWitness(store, target,
+                store.beginDerivedMediaAuthority(key, target.intent(), subject, target.now()));
+        var outputProof = provePagedDerivedFixture(store, target, output, false);
+        // Complete target proof cannot stand in for the authenticated ancestor at this same source lineage.
+        completeDerivedWitness(store, ancestor, store.beginDerivedMediaAuthority(
+                ancestor.key(), ancestor.intent(), "f".repeat(64), target.now()));
+        assertThatThrownBy(() -> store.markPagedDerivedSnapshotPublished(key, target.publication(),
+                target.intent(), outputProof, proof, target.now()))
+                .hasMessageContaining("current paged source authorities");
+        assertThat(store.externalMediaPage(key, 0)).isEmpty();
+        completeDerivedWitness(store, ancestor, store.beginDerivedMediaAuthority(
+                ancestor.key(), ancestor.intent(), subject, target.now()));
+        assertThat(store.markPagedDerivedSnapshotPublished(key, target.publication(), target.intent(),
+                outputProof, proof, target.now()).state()).isEqualTo(TrainingDatasetState.PUBLISHED);
+        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(db);
+        var bound = prepareBoundDerivedRead(store, anchors, key, target.publication().manifestSha256(),
+                target.intent(), actor, proof, "recursive-singleton-" + suffix, target.now());
+        assertThat(store.requireCurrentSnapshotRead(bound.request(), target.now()).state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.ACTIVE);
+        completeDerivedWitness(store, ancestor, store.beginDerivedMediaAuthority(
+                ancestor.key(), ancestor.intent(), "f".repeat(64), target.now()));
+        assertThatThrownBy(() -> store.requireCurrentSnapshotRead(bound.request(), target.now()))
+                .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
         assertThat(store.requestCloseIfAuthorizationRevoked(bound.request(), target.now()).orElseThrow().state())
                 .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.CLOSING);
         assertThat(anchors.releaseLocallyDrainedQuery(bound.anchor())).isTrue();

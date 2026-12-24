@@ -183,11 +183,24 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
             String singletonRead = null;
             SingletonPagedOutput revisedSingleton = null;
             String revisedSingletonRead = null;
+            SingletonPagedOutput recursiveSingleton = null;
+            String recursiveSingletonRead = null;
             if (pagedSource) {
-                singleton = verifySingletonPagedOutput(processes, storage, stage, profile, horizon, srcPath,
-                        sourceManifest, sourceRoot, recipe.required("annotationApprovals"), null);
-                revisedSingleton = verifySingletonPagedOutput(processes, storage, stage, profile, horizon, srcPath,
-                        sourceManifest, sourceRoot, recipe.required("annotationApprovals"), singleton);
+                var rawOriginal = new SingletonOriginal(srcPath, sourceManifest, sourceRoot,
+                        recipe.required("annotationApprovals"));
+                singleton = verifySingletonPagedOutput(processes, storage, stage, profile, horizon,
+                        rawOriginal, null, false);
+                revisedSingleton = verifySingletonPagedOutput(processes, storage, stage, profile, horizon,
+                        rawOriginal, singleton, false);
+                var recursiveOriginal = new SingletonOriginal(
+                        singleton.path(), singleton.manifest(), singleton.root(), null);
+                recursiveSingleton = verifySingletonPagedOutput(processes, storage, stage, profile, horizon,
+                        recursiveOriginal, null, true);
+                var recursiveOpened = api.json("POST", recursiveSingleton.path() + "/open-snapshot",
+                        JsonMapperFactory.shared().createObjectNode().put("manifestSha256", recursiveSingleton.manifest()));
+                recursiveSingletonRead = recursiveOpened.required("readId").asText();
+                requireBoundReadRow(processes, recursiveSingletonRead,
+                        DatasetDerivedMediaAuthority.subjectSha256(processes.authenticatedFixtureActor()), "ACTIVE");
                 var revisedOpened = api.json("POST", revisedSingleton.path() + "/open-snapshot",
                         JsonMapperFactory.shared().createObjectNode().put("manifestSha256", revisedSingleton.manifest()));
                 revisedSingletonRead = revisedOpened.required("readId").asText();
@@ -210,6 +223,7 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                 String revokedRead = activeRead;
                 String revokedSingleton = singletonRead;
                 String revokedRevisedSingleton = revisedSingletonRead;
+                String revokedRecursiveSingleton = recursiveSingletonRead;
                 String subject = DatasetDerivedMediaAuthority.subjectSha256(processes.authenticatedFixtureActor());
                 Awaitility.await("withdrawal drains the exact already opened derived read")
                         .atMost(Duration.ofSeconds(60))
@@ -217,6 +231,7 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                             requireBoundReadRow(processes, revokedRead, subject, "DRAINED");
                             requireBoundReadRow(processes, revokedSingleton, subject, "DRAINED");
                             requireBoundReadRow(processes, revokedRevisedSingleton, subject, "DRAINED");
+                            requireBoundReadRow(processes, revokedRecursiveSingleton, subject, "DRAINED");
                         });
             }
             int beforeDenied = storage.retainedMediaRequests();
@@ -226,6 +241,8 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                         singleton.manifest(), singleton.root());
                 processes.verifyInstalledDerivedStageMedia("singleton_audit_paged_deny",
                         Long.toString(revisedSingleton.snapshot()), "", revisedSingleton.manifest(), revisedSingleton.root());
+                processes.verifyInstalledDerivedStageMedia("singleton_recursive_paged_deny",
+                        Long.toString(recursiveSingleton.snapshot()), "", recursiveSingleton.manifest(), recursiveSingleton.root());
             }
             assertThat(storage.retainedMediaRequests()).isEqualTo(beforeDenied);
             processes.verifyInstalledDerivedStageMedia(prefix + "raw", sourceManifest, sourceRoot, outManifest, outRoot);
@@ -235,15 +252,17 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
 
     private record SingletonPagedOutput(String path, String manifest, String root, long snapshot) {}
 
+    private record SingletonOriginal(String path, String manifest, String root,
+            com.fasterxml.jackson.databind.JsonNode approvals) {}
+
     private static SingletonPagedOutput verifySingletonPagedOutput(IndependentLocalProcesses processes,
             IndependentStageStorage storage, org.pangrova.file.api.space.FileSpace stage,
-            org.pangrova.file.api.profile.StorageProfileRevision profile, Instant horizon, String sourcePath,
-            String sourceManifest, String sourceRoot, com.fasterxml.jackson.databind.JsonNode approvals,
-            SingletonPagedOutput prior) throws Exception {
+            org.pangrova.file.api.profile.StorageProfileRevision profile, Instant horizon, SingletonOriginal original,
+            SingletonPagedOutput prior, boolean recursive) throws Exception {
         var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
         var mapper = JsonMapperFactory.shared();
-        String prefix = prior == null ? "singleton" : "singleton_audit";
-        long value = prior == null ? 55 : 56;
+        String prefix = recursive ? "singleton_recursive" : (prior == null ? "singleton" : "singleton_audit");
+        long value = recursive ? 57 : (prior == null ? 55 : 56);
         String table = "spec_catalog.default." + prefix + "_labels";
         processes.command("CREATE TABLE " + table + " (id BIGINT)", FLIGHT);
         processes.command("INSERT INTO " + table + " VALUES (" + value + ")", FLIGHT);
@@ -267,20 +286,21 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                 DatasetMediaPageDeclaration.combine(
                         DatasetMediaPageDeclaration.leafSha256(0, 8, left.canonicalWire()),
                         DatasetMediaPageDeclaration.leafSha256(1, 1, right.canonicalWire())));
-        String name = "spec_catalog.default.paged_singleton_derived_media";
+        String dataset = recursive ? "paged_recursive_singleton_media" : "paged_singleton_derived_media";
+        String name = "spec_catalog.default." + dataset;
         int version = prior == null ? 1 : 2;
-        String path = BASE + "paged_singleton_derived_media/versions/" + version;
+        String path = BASE + dataset + "/versions/" + version;
         var definition = definition(table, snapshot, horizon, members.get(0));
         definition.set("external_media", mapper.valueToTree(header));
         var recipe = definition.putObject("external_media_derivation").put("programVersion", "singleton-labels")
                 .put("programSha256", "3".repeat(64)).put("parametersSha256", "4".repeat(64))
                 .putNull("modelSha256").putNull("supersedes")
-                .put("outputSchemaSha256", api.get(sourcePath).required("schemaSha256").asText());
+                .put("outputSchemaSha256", api.get(original.path()).required("schemaSha256").asText());
         recipe.set("outputDeclaration", mapper.valueToTree(header));
         recipe.putObject("original").put("catalog", "spec_catalog").put("schema", "default")
-                .put("dataset", "raw_media").put("version", 1).put("manifestSha256", sourceManifest)
-                .put("mediaRootSha256", sourceRoot);
-        recipe.set("annotationApprovals", approvals);
+                .put("dataset", recursive ? "paged_singleton_derived_media" : "raw_media")
+                .put("version", 1).put("manifestSha256", original.manifest()).put("mediaRootSha256", original.root());
+        if (original.approvals() != null) recipe.set("annotationApprovals", original.approvals());
         if (prior != null) {
             recipe.putObject("supersedes").put("catalog", "spec_catalog").put("schema", "default")
                     .put("dataset", "paged_singleton_derived_media").put("version", 1)
@@ -292,8 +312,8 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                 mapper.writeValueAsString(List.of(left.declaration(), right.declaration())), "", "");
         String manifest = api.get(path).required("manifestSha256").asText();
         String root = api.get(path + "/external-media?manifestSha256=" + manifest).required("mediaRootSha256").asText();
-        assertThat(root).isNotEqualTo(sourceRoot);
-        processes.command("INSERT INTO " + table + " VALUES (57)", FLIGHT);
+        assertThat(root).isNotEqualTo(original.root());
+        processes.command("INSERT INTO " + table + " VALUES (" + (value + 100) + ")", FLIGHT);
         processes.verifyInstalledDerivedStageMedia(prefix + "_paged_read", Long.toString(snapshot), "", manifest, root);
         requireBoundFlight(processes, api, path, manifest, List.of(value));
         return new SingletonPagedOutput(path, manifest, root, snapshot);

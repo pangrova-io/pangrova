@@ -1299,7 +1299,7 @@ public final class TrainingDatasetStatementService {
             }
             boolean derived = original.has("external_media_derivation");
             boolean multi = org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.multi(original);
-            boolean singleton = !nested && !derived && !multi;
+            boolean singleton = !derived && !multi;
             if (recipe.supersedes() != null && (nested || derived)) {
                 throw invalid("Paged audit predecessor requires the direct ordinary original");
             }

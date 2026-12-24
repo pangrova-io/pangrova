@@ -178,14 +178,27 @@ final class IndependentManagedStageDatasetAssertion {
         processes.verifyInstalledManagedStageMedia("deny", "managed_stage_derived", derivedManifest, derivedRoot);
         assertThat(storage.managedQualificationRequests()).isEqualTo(beforeDenied);
         processes.verifyInstalledManagedStageMedia("raw", "managed_stage_dataset", manifest, mediaRoot);
+        byte[] deeper = bytes.clone();
+        deeper[1] ^= 1;
+        String nestedPath = "recursive-" + UUID.randomUUID() + ".bin";
+        var nestedUpload = storage.objects().putObject(r -> r.bucket(storage.managedBucket()).key(location.key(nestedPath))
+                .serverSideEncryption("AES256"), RequestBody.fromBytes(deeper));
+        storage.objects().putObjectRetention(r -> r.bucket(storage.managedBucket()).key(location.key(nestedPath))
+                .versionId(nestedUpload.versionId()).retention(lock -> lock.mode("COMPLIANCE")
+                        .retainUntilDate(horizon.plusSeconds(60))));
+        var nested = new DatasetExternalMediaManifest.DeclaredMember("recursive-derived-output", stage.id(),
+                stage.updatedAt(), profile.name(), UUID.fromString(revision.incarnationId()), revision.revision(),
+                nestedPath, location.exactRevision(nestedPath, nestedUpload.versionId(), deeper.length),
+                Sha256Digests.sha256Hex(deeper), 0, deeper.length);
         verifyManagedPaged(processes, storage, horizon, name, original.version(), member,
-                reference.publicationId(), corrected);
+                reference.publicationId(), corrected, nested);
     }
 
     private static void verifyManagedPaged(IndependentLocalProcesses processes, IndependentStageStorage storage,
             Instant horizon, String originalTable, long originalSnapshot,
             DatasetExternalMediaManifest.DeclaredMember member, UUID publication,
-            DatasetExternalMediaManifest.DeclaredMember corrected) throws Exception {
+            DatasetExternalMediaManifest.DeclaredMember corrected, DatasetExternalMediaManifest.DeclaredMember nested)
+            throws Exception {
         var mapper = JsonMapperFactory.create();
         var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
         String inputName = "managed_stage_paged";
@@ -256,20 +269,86 @@ final class IndependentManagedStageDatasetAssertion {
         processes.command("INSERT INTO " + outTable + " VALUES (2)", ResultProtocol.GRPC_TLS);
         processes.verifyInstalledManagedStageMedia("paged_derived", outputName, outputManifest, outputRoot);
         IndependentDerivedStageMediaE2ETest.requireBoundFlight(processes, api, outputPath, outputManifest, List.of(1L));
+        var unsupported = definition.deepCopy();
+        ((ObjectNode) unsupported.required("external_media_derivation")).putObject("supersedes")
+                .put("catalog", "spec_catalog").put("schema", "default").put("dataset", outputName).put("version", 1)
+                .put("manifestSha256", outputManifest).put("mediaRootSha256", outputRoot);
+        processes.query("CREATE TRAINING DATASET spec_catalog.default." + outputName + " VERSION 2 AS '"
+                + unsupported.toString().replace("'", "''") + "'", ResultProtocol.GRPC_TLS);
+        processes.verifyInstalledManagedStageMedia("paged_append_v2", outputName,
+                mapper.writeValueAsString(outputHeader), mapper.writeValueAsString(List.of(output)));
+        var unsupportedResult = processes.executeSql("ALTER TRAINING DATASET spec_catalog.default." + outputName
+                + " PUBLISH VERSION 2", ResultProtocol.GRPC_TLS);
+        assertThat(unsupportedResult.exitCode()).isNotZero();
+        assertThat(api.get(outputPath.replace("/versions/1", "/versions/2")).required("state").asText())
+                .isNotEqualTo("PUBLISHED");
+        var recursive = verifyManagedRecursive(processes, horizon, outputPath, outputManifest, outputRoot, nested);
+        var recursiveOpened = api.json("POST", recursive.path() + "/open-snapshot",
+                mapper.createObjectNode().put("manifestSha256", recursive.manifest()));
+        String recursiveRead = recursiveOpened.required("readId").asText();
         var opened = api.json("POST", outputPath + "/open-snapshot",
                 mapper.createObjectNode().put("manifestSha256", outputManifest));
         String readId = opened.required("readId").asText();
         String subject = org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority.subjectSha256(
                 processes.authenticatedFixtureActor());
         IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, readId, subject, "ACTIVE");
+        IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, recursiveRead, subject, "ACTIVE");
         api.json("POST", annotationPath,
                 annotation(annotationId, UUID.randomUUID(), approve, "WITHDRAW", annotationSha, target));
         org.awaitility.Awaitility.await("original managed paged approval withdrawal drains its descendant")
-                .atMost(Duration.ofSeconds(60)).untilAsserted(() ->
-                        IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, readId, subject, "DRAINED"));
+                .atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
+                    IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, readId, subject, "DRAINED");
+                    IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, recursiveRead, subject, "DRAINED");
+                });
         int before = storage.managedQualificationRequests();
         processes.verifyInstalledManagedStageMedia("paged_deny", outputName, outputManifest, outputRoot);
+        processes.verifyInstalledManagedStageMedia("recursive_paged_deny", recursive.name(),
+                recursive.manifest(), recursive.root());
         assertThat(storage.managedQualificationRequests()).isEqualTo(before);
+    }
+
+    private record RecursiveManagedOutput(String name, String path, String manifest, String root) {}
+
+    private static RecursiveManagedOutput verifyManagedRecursive(IndependentLocalProcesses processes, Instant horizon,
+            String sourcePath, String sourceManifest, String sourceRoot, DatasetExternalMediaManifest.DeclaredMember nested)
+            throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+        String table = "spec_catalog.default.managed_recursive_labels";
+        processes.command("CREATE TABLE " + table + " (id BIGINT)", ResultProtocol.GRPC_TLS);
+        processes.command("INSERT INTO " + table + " VALUES (3)", ResultProtocol.GRPC_TLS);
+        long snapshot;
+        try (var c = processes.openJdbc(); var q = c.createStatement();
+                var rows = q.executeQuery("SELECT snapshot_id FROM " + table + "$refs WHERE name='main'")) {
+            assertThat(rows.next()).isTrue();
+            snapshot = rows.getLong(1);
+            assertThat(rows.next()).isFalse();
+        }
+        var output = new DatasetExternalMediaManifest.Declaration(List.of(nested));
+        var header = singlePage(output);
+        String name = "managed_stage_recursive_derived";
+        String path = "/v1/training-datasets/spec_catalog/default/" + name + "/versions/1";
+        var definition = definition(table, snapshot, horizon, nested, null);
+        definition.put("source_query", "SELECT id FROM " + table);
+        definition.set("external_media", mapper.valueToTree(header));
+        var recipe = definition.putObject("external_media_derivation").put("programVersion", "second-byte-paged-v1")
+                .put("programSha256", "5".repeat(64)).put("parametersSha256", "6".repeat(64))
+                .putNull("modelSha256").putNull("supersedes")
+                .put("outputSchemaSha256", api.get(sourcePath).required("schemaSha256").asText());
+        recipe.set("outputDeclaration", mapper.valueToTree(header));
+        recipe.putObject("original").put("catalog", "spec_catalog").put("schema", "default")
+                .put("dataset", "managed_stage_paged_derived").put("version", 1)
+                .put("manifestSha256", sourceManifest).put("mediaRootSha256", sourceRoot);
+        create(processes, name, definition);
+        processes.verifyInstalledManagedStageMedia("paged_publish", name,
+                mapper.writeValueAsString(header), mapper.writeValueAsString(List.of(output)));
+        String manifest = api.get(path).required("manifestSha256").asText();
+        String root = api.get(path + "/external-media?manifestSha256=" + manifest).required("mediaRootSha256").asText();
+        assertThat(root).isNotEqualTo(sourceRoot);
+        processes.command("INSERT INTO " + table + " VALUES (4)", ResultProtocol.GRPC_TLS);
+        processes.verifyInstalledManagedStageMedia("recursive_paged_read", name, manifest, root);
+        IndependentDerivedStageMediaE2ETest.requireBoundFlight(processes, api, path, manifest, List.of(3L));
+        return new RecursiveManagedOutput(name, path, manifest, root);
     }
 
     private static DatasetMediaPageDeclaration.Header singlePage(DatasetExternalMediaManifest.Declaration declaration) {

@@ -162,7 +162,8 @@ Metadata exposes the mapped `sourceId` per member for this multi-source
 contract, and the SDK rejects missing or foreign IDs. The association is
 producer-declared, not independent physical row provenance, global atomicity,
 or a substitute for per-source retention or Stage authorization. Managed-copy
-and derived media still require their original narrower contracts: this multi-source cohort cannot be used as a derivation ancestor.
+and derived media still require their original narrower contracts: an inline
+multi-source cohort cannot be used as a derivation ancestor.
 The original singleton wire and historical definition identity are unchanged.
 
 For the ordinary paged multi-source SNAPSHOT variant, the same immutable
@@ -177,8 +178,10 @@ The server reopens only the original retained page, revalidates all source
 holds and independent current permissions, and returns each member's
 `sourceId` on discovery. The existing bounded SDK page/window API applies.
 The optional field is absent from the legacy singleton wire, preserving
-its original byte-level commitments. No managed-copy or derived input
-may use this multi-source cohort.
+its original byte-level commitments. Managed-copy declarations are excluded
+from this multi-source cohort. A raw paged multi-source original may be a
+data ancestor of an independently retained singleton Iceberg paged derived
+output only under the current complete authority contract below.
 
 For an existing qualified publisher session and a nonempty member, the
 SDK reads the first bounded interval without receiving a storage locator:
@@ -1269,18 +1272,43 @@ the exact original declaration header in `outputDeclaration`, not an inline
 object; publication checks the admitted output pages, bounded current source
 and predecessor authority, ancestor approval, and the independently verified
 original quality receipt when declared. These exact owner and resume contracts
-are tested internally. The ordinary one-level public candidate accepts only a
-raw paged multi-source original and an independent singleton Iceberg output.
-It checks every original source owner, complete current Stage ancestry and the
-existing approval chain before publication; subsequent reads bind the exact
-authenticated subject, authorization revision and generation to the existing
-read lease, and bounded media requests recheck the same witness before and
-after delivery. Recursive/superseding, managed, Native-generated, other output
-formats and specialized Blob/tensor/physical delivery remain outside this
-qualification. Existing inline derivations retain their original behavior.
-The original real PostgreSQL transition tests and formal MinIO/Worker/Flight
-fixture source compile are verified; deployed Native/Flight acceptance remains
-required.
+are tested internally. The public source contract accepts a raw paged
+multi-source original or a retained singleton Iceberg, Paimon or Lance
+original and an independent singleton Iceberg paged derived output. Every
+source owner, current Stage authority, exact immutable page and original
+approval chain must qualify before publication. A bounded recursive data chain
+may end in either ordinary raw shape; every intermediate paged derived input
+must have its own independent Iceberg hold and complete current Stage witness
+for the same authenticated subject and authorization revision. A managed
+singleton is permitted only when its actual managed declaration has exact
+accepted Lance FILE/Stage custody under the original retained pin. The
+database acknowledgement derives the managed marker from the immutable
+declaration page; an ordinary marker is never a substitute for that proof,
+including at a recursive terminal input.
+
+A direct ordinary (non-managed) raw input may also reference the exact earlier
+published paged output of the same logical Dataset as its audit predecessor
+(supersedes). Its retained independent Iceberg hold, root and current
+PREDECESSOR page authority are checked separately from data INPUT authority.
+The predecessor's earlier audit history is not traversed as data ancestry.
+The supersedes combination with managed or recursively derived data inputs
+remains unsupported; no fallback is allowed. Native-generated paged outputs,
+other output formats and specialized Blob/tensor/physical delivery are also
+outside this contract. Existing inline derivations and the separate original
+Native-generated witness path retain their behavior.
+
+Subsequent reads bind the exact authenticated subject, authorization revision
+and generation to the existing read lease. Bounded media requests recheck the
+same witness before and after delivery; original authority changes, source
+retirement and approval withdrawal prevent new delivery and revoke affected
+active leases through their original drain owner. Withdrawal does not delete
+or revoke an otherwise authorized original raw version; the original Stage
+and snapshot readability and retention owner remain independent. Real PostgreSQL
+transition tests cover synthetic original source owners, current ancestor/lease checks,
+audit revisions and missing managed evidence. The corresponding formal
+MinIO/Worker/Flight fixture sources compile; actual linked Native execution,
+managed provider-positive acceptance and deployed Native/Flight qualification
+remain required and are not implied by those local database tests.
 
 The private generated-input witness is an explicit signed deployment, separate
 from both the generated-value producer and its ordinary overlay reader. A

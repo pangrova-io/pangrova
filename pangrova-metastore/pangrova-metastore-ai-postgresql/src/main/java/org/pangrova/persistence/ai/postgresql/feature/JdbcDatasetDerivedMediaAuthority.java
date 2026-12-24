@@ -397,9 +397,9 @@ final class JdbcDatasetDerivedMediaAuthority {
             var inputRecipe = recipe(connection, input.key());
             if (!inputRecipe.has("outputDeclaration")) throw unavailable();
         } else if (roster.input().originalSourceOwners().isEmpty()) {
-            // V420 derives the managed-page marker from every immutable declaration acknowledgement;
-            // -1 is an ordinary complete Stage roster, never permission for an unproved managed FILE.
-            if (!allowStandaloneExtension || !singletonOriginalShape(connection, roster.input())
+            // Direct or terminal recursive raw singleton sources use exactly the same original hold.
+            // V420 derives the managed-page marker from every immutable acknowledgement; -1 never grants unproved FILE.
+            if (!singletonOriginalShape(connection, roster.input())
                     || JdbcDatasetSourceHolds.requireSingle(connection, roster.input().version()).state()
                             != TrainingDatasetPinState.PINNED) {
                 throw unavailable();
