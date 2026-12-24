@@ -1,13 +1,14 @@
 import io
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from dataclasses import replace
 from hashlib import sha256
 import unittest
 
-from pangrova import Client, ConnectionError, RequestError
+from pangrova import Client, ConnectionError, ProtocolError, RequestError
 from pangrova.dataset import DatasetReadError
 from pangrova.files import FileClient, FileLocation, FileSpace
 from pangrova.integrations import (ApplicationCheckpoint, LocalCheckpointStore, FileOutputAttempt,
@@ -18,7 +19,7 @@ from pangrova.stage import StageClient, StageSource
 from test_client import CoordinatorFixture, coordinator
 from test_files import FileFixture
 import test_integration_contract
-from stage_output_fixture import lost_post_stage
+from stage_output_fixture import lost_post_stage, receipt_fixture_intent
 from ecosystem_file_driver_fixture import single_put_stage_driver_fixture
 
 
@@ -95,6 +96,50 @@ class StageOutputTest(unittest.TestCase):
 
 
 
+class FrozenStagePageTest(unittest.TestCase):
+    def test_second_page_must_match_original_terminal_identity_before_yield(self):
+        _, intent = receipt_fixture_intent()
+        control = CoordinatorFixture()
+        status = dict(importId=intent.request.import_id, state="PUBLISHED", requestedSources=2,
+                      discoveredSources=2, manifestSha256="b" * 64, requestSha256=intent.request.request_sha256())
+        sources = [dict(ordinal=ordinal, relativePath=artifact.source.relative_path, phase="PUBLISHED",
+                        sourceSha256="c" * 64, sizeBytes=artifact.source.size_bytes,
+                        contentSha256=artifact.content_sha256, mimeType=artifact.mime_type,
+                        discoveryFailureCode=None) for ordinal, artifact in enumerate(intent.artifacts)]
+        changes = {}
+        calls = []
+
+        def respond(method, path, body):
+            self.assertEqual(method, "GET")
+            if "/sources?" not in path:
+                return 200, status
+            offset = 1 if "offset=1" in path else 0
+            calls.append(offset)
+            page_status = {**status, **changes} if offset else status
+            return 200, dict(status=page_status, offset=offset,
+                             nextOffset=None if offset else 1, sources=[sources[offset]])
+
+        control.override = respond
+        with coordinator(control) as endpoint, Client(endpoint, allow_insecure=True) as client:
+            stage = StageClient(client)
+            expected = stage.status_for(intent.request)
+            self.assertEqual(tuple(row.relative_path for row in stage.iter_sources(
+                intent.request.import_id, page_size=1, expected_status=expected)),
+                tuple(artifact.source.relative_path for artifact in intent.artifacts))
+            self.assertEqual(calls, [0, 1])
+            for mutation in ({"manifestSha256": "e" * 64}, {"requestSha256": "d" * 64},
+                             {"requestSha256": None}, {"requestedSources": 1, "discoveredSources": 1},
+                             {"state": "RUNNING"}):
+                changes.clear()
+                changes.update(mutation)
+                with self.subTest(mutation=mutation):
+                    with closing(stage.iter_sources(
+                            intent.request.import_id, page_size=1, expected_status=expected)) as pages:
+                        self.assertEqual(next(pages).relative_path, sources[0]["relativePath"])
+                        with self.assertRaises(ProtocolError):
+                            next(pages)
+
+
 class DurableStageOutputTest(unittest.TestCase):
     def intent(self, initial):
         source = VerifiedStageArtifact(FileSpace("stages", "lake", "data", "incoming"),
@@ -158,6 +203,16 @@ class DurableStageOutputTest(unittest.TestCase):
                 with self.assertRaises(DatasetReadError):
                     store.confirm_stage_output(replacement, stage, intent, write)
                 state["bad_digest"] = False
+                for changed in ({"manifestSha256": "e" * 64}, {"requestSha256": "d" * 64},
+                                {"requestSha256": None}):
+                    state["page_status"] = changed
+                    with self.assertRaises((ProtocolError, DatasetReadError)):
+                        store.confirm_stage_output(replacement, stage, intent, write)
+                    self.assertEqual(store.read(replacement), replacement)
+                    self.assertEqual(store.pending_stage_output(replacement), intent)
+                    with sqlite3.connect(database) as con:
+                        self.assertEqual(con.execute("SELECT count(*) FROM output_receipts").fetchone()[0], 0)
+                state["page_status"] = {}
                 with self.assertRaises(IOError):
                     store.confirm_stage_output(replacement, stage, intent, failed_write)
                 self.assertEqual(store.read(replacement), replacement)

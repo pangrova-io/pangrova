@@ -375,9 +375,15 @@ class StageClient:
         return StageImportSourcePage.from_wire(response, import_id, offset, limit)
 
     def iter_sources(self, import_id: str, *, page_size: int = 64,
-                     timeout: float | None = None) -> Iterator[StageImportSource]:
-        """Visit all immutable requested names once; positive phases may advance on later pages."""
+                     timeout: float | None = None,
+                     expected_status: StageImportStatus | None = None) -> Iterator[StageImportSource]:
+        """Visit immutable names, optionally bound to the exact original terminal publication."""
         _source_bounds(0, page_size)
+        if expected_status is not None and (
+                not isinstance(expected_status, StageImportStatus) or expected_status.import_id != _uuid(import_id)
+                or expected_status.state != "PUBLISHED" or expected_status.request_sha256 is None
+                or expected_status.manifest_sha256 is None):
+            raise ValueError("Expected the exact original published Stage status")
         offset = 0
         total: int | None = None
         manifest: str | None = None
@@ -390,6 +396,8 @@ class StageClient:
         rejection_count = 0
         while True:
             page = self.source_page(import_id, offset=offset, limit=page_size, timeout=timeout)
+            if expected_status is not None and page.status != expected_status:
+                raise ProtocolError("Stage source page differs from the exact published request and manifest")
             if total is None:
                 initial_rejection = page.status.failure_code in _DISCOVERY_FAILURE_CODES
             if total is not None and total != page.status.requested_sources:

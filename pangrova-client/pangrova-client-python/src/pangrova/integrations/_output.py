@@ -319,7 +319,7 @@ def require_published_stage_output(stage: StageClient, intent: StageOutputIntent
     status = stage.status_for(intent.request)
     if status.state != "PUBLISHED":
         raise DatasetReadError("Original Stage output is not published")
-    with closing(stage.iter_sources(intent.request.import_id)) as observed:
+    with closing(stage.iter_sources(intent.request.import_id, expected_status=status)) as observed:
         for artifact in intent.artifacts:
             row = next(observed, None)
             if (row is None or row.phase != "PUBLISHED" or row.relative_path != artifact.source.relative_path

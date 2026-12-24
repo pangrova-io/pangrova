@@ -37,7 +37,7 @@ def receipt_fixture_intent():
 def lost_post_stage(intent):
     """Real HTTP socket: admit one exact request, drop the POST response."""
     calls = []
-    state = {"submitted": False, "authorized": True, "bad_digest": False}
+    state = {"submitted": False, "authorized": True, "bad_digest": False, "page_status": {}}
     status = dict(importId=intent.request.import_id, state="PUBLISHED", requestedSources=len(intent.artifacts),
                   discoveredSources=len(intent.artifacts), manifestSha256="b"*64, requestSha256=intent.request.request_sha256())
     sources = [dict(ordinal=ordinal, relativePath=artifact.source.relative_path, phase="PUBLISHED",
@@ -70,7 +70,8 @@ def lost_post_stage(intent):
                 observed = [dict(source) for source in sources]
                 if state["bad_digest"]:
                     observed[0]["contentSha256"] = "f"*64
-                code, payload = 200, dict(status=status, offset=0, nextOffset=None, sources=observed)
+                code, payload = 200, dict(status={**status, **state["page_status"]}, offset=0,
+                                    nextOffset=None, sources=observed)
             elif self.path == base:
                 code, payload = 200, status
             else:
