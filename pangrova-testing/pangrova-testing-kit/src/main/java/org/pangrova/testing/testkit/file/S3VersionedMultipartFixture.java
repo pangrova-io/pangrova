@@ -57,6 +57,7 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
     private int versionSequence;
     private volatile boolean acknowledgeChecksum = true;
     private volatile boolean omitPutVersion;
+    private volatile boolean loseRetentionAcknowledgement;
     private volatile boolean omitCurrentHeadVersion;
     private volatile String ordinaryCurrentReadPrefix;
     private volatile boolean acknowledgeVersion = true;
@@ -114,6 +115,8 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
         return current.entrySet().stream().map(entry -> new CurrentObject(entry.getKey(),
                 entry.getValue().version(), entry.getValue().size())).toList();
     }
+
+    public void loseRetentionAcknowledgement(boolean value) { loseRetentionAcknowledgement = value; }
 
     /** Models an independently retained exact fixture version, never the mutable current key. */
     public synchronized void protectComplianceVersion(String key, String version, Instant retainUntil) {
@@ -218,6 +221,7 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
             String key = key(exchange);
             switch (operation(exchange.getRequestMethod(), query)) {
                 case "put" -> put(exchange, key);
+                case "retention-put" -> extendRetention(exchange, key, query);
                 case "initiate" -> initiate(exchange, key);
                 case "part" -> part(exchange, key, query);
                 case "complete" -> complete(exchange, key, query);
@@ -238,6 +242,20 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
             throw new IOException("Unexpected fixture bucket or empty key");
         }
         return path.substring(root.length());
+    }
+
+    private void extendRetention(HttpExchange exchange, String key, String query) throws IOException {
+        calls.add("retention-put");
+        var identity = new Revision(key, value(query, "versionId"));
+        var prior = complianceRetention.get(identity);
+        var required = ExactVersionRetentionFixtureBody.read(exchange);
+        if (prior == null || !prior.isAfter(Instant.now()) || !required.isAfter(prior)
+                || exchange.getRequestHeaders().getFirst("x-amz-bypass-governance-retention") != null) {
+            xml(exchange, 403, "<Error><Code>AccessDenied</Code></Error>");
+            return;
+        }
+        complianceRetention.put(identity, required);
+        if (!loseRetentionAcknowledgement) exchange.sendResponseHeaders(200, -1);
     }
 
     private void put(HttpExchange exchange, String key) throws IOException {
@@ -473,7 +491,9 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
     private static String operation(String method, String query) {
         return switch (method) {
             case "HEAD" -> "head";
-            case "PUT" -> value(query, "partNumber") == null ? "put" : "part";
+            case "PUT" -> query != null && Arrays.stream(query.split("&"))
+                    .anyMatch(q -> q.equals("retention") || q.startsWith("retention="))
+                    ? "retention-put" : value(query, "partNumber") == null ? "put" : "part";
             case "DELETE" -> value(query, "versionId") == null ? "abort" : "delete-version";
             case "POST" -> query.startsWith("uploads") ? "initiate" : "complete";
             case "GET" -> value(query, "uploadId") == null ? "range" : "probe";

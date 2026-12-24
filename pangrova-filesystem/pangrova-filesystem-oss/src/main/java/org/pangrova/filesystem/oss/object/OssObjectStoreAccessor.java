@@ -168,9 +168,60 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
         return OssSdkClients.withImmutableRetentionDeadline(maxIo, () -> exactRetention(location, receipt, through));
     }
 
+    @Override
+    public Instant extendImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
+            Instant priorRequiredThrough, Instant requiredThrough, Duration maxIo) {
+        Objects.requireNonNull(priorRequiredThrough, "Original fixed retention commitment");
+        Objects.requireNonNull(requiredThrough, "New fixed retention commitment");
+        if (!requiredThrough.isAfter(priorRequiredThrough)) {
+            throw new IllegalArgumentException("Immutable retention extension must advance original horizon");
+        }
+        return OssSdkClients.withImmutableRetentionExtensionDeadline(maxIo,
+                () -> extendExactRetention(location, receipt, priorRequiredThrough, requiredThrough));
+    }
+
+    private Instant extendExactRetention(ObjectLocation location, ExactObjectRevision receipt,
+            Instant priorRequiredThrough, Instant requiredThrough) {
+        statReservedRevision(location, receipt);
+        Instant retained = observeRetention(location, receipt, priorRequiredThrough);
+        if (!retained.isAfter(Instant.now())) {
+            throw precondition("Exact original OSS compliance retention is no longer active");
+        }
+        if (!retained.isBefore(requiredThrough)) return retained;
+        String path = location.requireRevisionPath(storageType(), receipt);
+        try {
+            var result = client.putObjectRetention(
+                    com.aliyun.sdk.service.oss2.models.PutObjectRetentionRequest.newBuilder()
+                    .bucket(profile.bucket()).key(objectKey(location, path)).versionId(receipt.versionId())
+                    .retention(com.aliyun.sdk.service.oss2.models.Retention.newBuilder()
+                            .mode(com.aliyun.sdk.service.oss2.models.ObjectRetentionModeType.COMPLIANCE)
+                            .retainUntilDate(requiredThrough.toString()).build()).build(), ONCE);
+            if (result.statusCode() != SUCCESS || result.headers() == null
+                    || result.headers().entrySet().stream().noneMatch(header ->
+                            "x-oss-version-id".equalsIgnoreCase(header.getKey())
+                                    && receipt.versionId().equals(header.getValue()))) {
+                throw precondition("Exact original OSS retention extension acknowledgement unavailable");
+            }
+            statReservedRevision(location, receipt);
+            Instant readback = observeRetention(location, receipt, requiredThrough);
+            if (readback.isBefore(retained)) {
+                throw precondition("Exact original OSS retention regressed");
+            }
+            return readback;
+        } catch (PangrovaException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            throw translate("OSS exact retention extension outcome unavailable", failure);
+        }
+    }
+
     private Instant exactRetention(ObjectLocation location, ExactObjectRevision receipt, Instant through) {
         Objects.requireNonNull(through, "Original immutable retention horizon");
         statRevision(location, receipt);
+        return observeRetention(location, receipt, through);
+    }
+
+    private Instant observeRetention(ObjectLocation location, ExactObjectRevision receipt, Instant through) {
         String path = location.requireRevisionPath(storageType(), receipt);
         try {
             var result = client.getObjectRetention(GetObjectRetentionRequest.newBuilder()

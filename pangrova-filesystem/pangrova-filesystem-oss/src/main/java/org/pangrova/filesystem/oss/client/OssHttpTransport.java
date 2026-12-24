@@ -148,6 +148,8 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
         boolean allowed = switch (OssSdkClients.deadlinePurpose()) {
             case RETENTION -> exactVersion && !streaming
                     && ("HEAD".equals(method) || ("GET".equals(method) && retention));
+            case RETENTION_EXTENSION -> exactVersion && !streaming
+                    && ("HEAD".equals(method) || retention && ("GET".equals(method) || "PUT".equals(method)));
             case RESERVED_STAT -> exactVersion && !streaming && "HEAD".equals(method);
             case RESERVED_PUT -> !streaming && (("GET".equals(method) && versioning)
                     || ("PUT".equals(method) && query == null));

@@ -4671,6 +4671,7 @@ artifacts:
         - pangrova-config
         - pangrova-filesystem-api
         - pangrova-filesystem-oss
+        - pangrova-filesystem-s3
         - pangrova-metastore-api
         - pangrova-metastore-client
         - pangrova-protocol

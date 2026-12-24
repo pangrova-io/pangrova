@@ -97,6 +97,18 @@ public interface ObjectStoreAccessor {
     }
 
     /**
+     * Extends the original already-active fixed COMPLIANCE retention of this exact version.
+     * The external durable owner must have exclusively admitted the original extension before this
+     * method is called. No content write, governance bypass, bucket policy or retry on unknown ACK.
+     * Return a fresh actual fixed version readback; if already covered, perform read-only verification.
+     * Providers without this explicit capability fail closed.
+     */
+    default Instant extendImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
+            Instant priorRequiredThrough, Instant requiredThrough, Duration maxIo) {
+        throw new UnsupportedOperationException("Exact immutable retention extension is unavailable");
+    }
+
+    /**
      * Reads only the provider generation and size recorded by an admitted receipt.
      * Empty byte windows have no body; use statRevision when existence must be verified.
      * Implementations must validate scope before provider I/O, including empty ranges.

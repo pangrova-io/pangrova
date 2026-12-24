@@ -52,6 +52,7 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
     private final Map<Version, Instant> complianceRetention = new ConcurrentHashMap<>();
     private final AtomicReference<RangedGetHold> responseHold = new AtomicReference<>();
     private volatile boolean omitPutVersion;
+    private volatile boolean loseRetentionAcknowledgement;
 
     public OssVersionedObjectFixture(SSLContext tls, ToLongFunction<byte[]> checksum) throws IOException {
         this(tls, checksum, false, false, Optional.empty());
@@ -112,6 +113,8 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
     public void omitPutVersion(boolean value) { omitPutVersion = value; }
     public List<CurrentObject> currentObjects() { return List.copyOf(current.values()); }
 
+    public void loseRetentionAcknowledgement(boolean value) { loseRetentionAcknowledgement = value; }
+
     /** Explicit fixture-only fixed retention of an existing exact immutable version. */
     public void protectComplianceVersion(String path, String version, Instant until) {
         var identity = new Version(path, version);
@@ -155,6 +158,10 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
                     && Arrays.stream(query.split("&"))
                             .anyMatch(q -> q.equals("retention") || q.startsWith("retention="))) {
                 serveRetention(exchange, path, parameters(query).get("versionId"));
+            } else if ("PUT".equals(method) && query != null
+                    && Arrays.stream(query.split("&"))
+                            .anyMatch(q -> q.equals("retention") || q.startsWith("retention="))) {
+                extendRetention(exchange, path, parameters(query).get("versionId"));
             } else if ("PUT".equals(method)) {
                 put(exchange, path, scope.nativeSigned());
             } else if (retirement && "DELETE".equals(method)) {
@@ -169,6 +176,21 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
             } else {
                 read(exchange, method, path, query, bounds);
             }
+        }
+    }
+
+    private synchronized void extendRetention(HttpExchange exchange, String path, String version) throws IOException {
+        var identity = new Version(path, version);
+        var prior = complianceRetention.get(identity);
+        var required = ExactVersionRetentionFixtureBody.read(exchange);
+        if (prior == null || !prior.isAfter(Instant.now()) || !required.isAfter(prior)) {
+            sendXml(exchange, 403, "<Error><Code>AccessDenied</Code></Error>");
+            return;
+        }
+        complianceRetention.put(identity, required);
+        if (!loseRetentionAcknowledgement) {
+            exchange.getResponseHeaders().set("x-oss-version-id", version);
+            exchange.sendResponseHeaders(200, -1);
         }
     }
 
