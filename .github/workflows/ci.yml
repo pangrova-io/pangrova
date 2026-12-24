@@ -500,6 +500,7 @@ jobs:
                        'CopySourceReadHttpE2ETest#privateTicketStagesExactVersionAndRestartsFromManagedBytes' \
                        IndependentDatasetSnapshotE2ETest IndependentPhysicalDatasetE2ETest \
                        IndependentLancePartitionDatasetE2ETest IndependentMaterializedDatasetE2ETest IndependentTypedMaterializedDatasetE2ETest \
+                       'IndependentTypedShuffleDatasetE2ETest#storedVectorsFromRetainedIcebergAndLanceUsePublicHashMaterialization' \
                        'IndependentMixedPhysicalDatasetE2ETest#exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses+exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses+threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs+threeFormatMaterializationRetainsTheOriginalSelections+threeFormatGroupedMaterializationUsesRetainedShuffleProducers' \
                        'PaimonMixedDatasetServiceIntegrationTest#originalStageWorkerVersionsDriveOrdinaryDerivedDatasetPublication' \
                        'IndependentDerivedStageMediaE2ETest#approvedDerivedMediaAndItsSqlRowsReopenThenDenyWithdrawnLineage+retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows+versionedS3GeneratedValuesBindTheOriginalStageInputThroughPrivateWitnessAndSdk+versionedOssGeneratedValuesReadOriginalInputThroughNativeSdkWireAndInstalledSdk+pagedSingletonOriginalBindsCurrentDerivedReadAuthorityToNativeFlight' \

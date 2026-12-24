@@ -472,7 +472,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         return values;
     }
 
-    private static Map<String, org.pangrova.protocol.v2.TaskAttemptId> completedAttempts(
+    static Map<String, org.pangrova.protocol.v2.TaskAttemptId> completedAttempts(
             DataSource db, String job, String execution, Map<String, String> digests) throws Exception {
         var attempts = new HashMap<String, org.pangrova.protocol.v2.TaskAttemptId>();
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
@@ -579,14 +579,14 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         return snapshot;
     }
 
-    private static String storage(String prefix, URI endpoint) {
+    static String storage(String prefix, URI endpoint) {
         return "'warehouse'='s3://fixture-bucket/" + prefix + "','native.storage.s3.endpoint'='" + endpoint
                 + "','native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
                 + "'native.storage.s3.tls-enabled'='false','native.storage.s3.access-key'='minioadmin',"
                 + "'native.storage.s3.secret-key'='minioadmin'";
     }
 
-    private static long acceptedLanceVersion(DataSource db) throws Exception {
+    static long acceptedLanceVersion(DataSource db) throws Exception {
         try (var c = db.getConnection(); var q = c.prepareStatement("""
                 SELECT visible_version FROM managed_source_heads
                 WHERE catalog_name='lance_physical' AND schema_name='default' AND table_name='records'

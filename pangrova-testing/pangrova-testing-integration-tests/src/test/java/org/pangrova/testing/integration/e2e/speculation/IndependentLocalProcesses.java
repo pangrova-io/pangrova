@@ -1607,6 +1607,24 @@ final class IndependentLocalProcesses implements AutoCloseable {
         });
     }
 
+    /** Test-only signed role fixture; actual public execution must independently prove the typed HASH route. */
+    void restartWithTypedShuffleFixture(Map<TrustedReleaseRole, Path> reports) throws Exception {
+        var registration = acceptedWorkers.get(workerId(1)).request();
+        byte[] inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
+        Path root = Files.createDirectory(workspace.resolve("typed-shuffle-release"));
+        var added = LocalReleaseEvidence.DATASET.signedArguments(root, artifacts,
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(),
+                role -> role == TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED
+                        ? "ICEBERG:LANCE:S3:S3:PHYSICAL_TYPED_SHUFFLE_V1" : "ICEBERG:LANCE",
+                reports, inventory);
+        var roles = new ArrayList<>(coordinatorReleaseArguments);
+        roles.addAll(added);
+        restartStageCoordinatorKeepingWorkers(() -> {
+            coordinatorQualification = null;
+            coordinatorReleaseArguments = List.copyOf(roles);
+        });
+    }
+
     private void restartWithTypedMaterializedAcceptance(Path report, String cohort, String targetRoot)
             throws Exception {
         var registration = acceptedWorkers.get(workerId(1)).request();

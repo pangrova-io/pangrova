@@ -155,6 +155,29 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write()
         self.assertEqual(status(), "observed-local")
 
+    def test_stored_vector_shuffle_requires_its_exact_public_case(self):
+        feature = "Retained stored VECTOR typed HASH materialization on S3"
+        _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == feature)
+        self.name = capture.PACKAGE + "IndependentMixedPhysicalDatasetE2ETest"
+        self.path = self.root / f"TEST-{self.name}.xml"
+
+        def status():
+            return next(row["status"] for row in capture.matrix(self.args)["features"]
+                        if row["feature"] == feature)
+
+        self.method = "threeFormatGroupedMaterializationUsesRetainedShuffleProducers"
+        self.write()
+        self.assertEqual(status(), "not-run")
+        self.name = capture.PACKAGE + suite
+        self.path = self.root / f"TEST-{self.name}.xml"
+        self.method = method
+        self.write(roles=self.roles[:-1])
+        self.assertEqual(status(), "unverified-topology")
+        self.write(outcome="failure")
+        self.assertEqual(status(), "failed")
+        self.write()
+        self.assertEqual(status(), "observed-local")
+
     def test_ann_evidence_requires_exact_case_and_its_independent_runtime_topology(self):
         rows = [row for row in capture.FEATURES if (row[2], row[3]) in capture.ANN_METHODS]
         self.assertEqual(len(rows), 5)
