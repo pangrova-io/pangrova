@@ -96,8 +96,8 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"), Scenario.TERMINAL);
     }
 
-    @Test
     @ResourceLock("pangrova-shuffle-acceptance-aws-properties")
+    @Test
     void threeFormatGroupedMaterializationUsesRetainedShuffleProducers() throws Exception {
         qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"), Scenario.COMPUTE);
     }
@@ -384,6 +384,10 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 .info("Public mixed export job={} generation={} manifest={} sources={} rows={}", status.jobId(),
                         status.generation(), status.manifestSha256(), status.sourceVersions(), rows);
         assertThat(processes.reports().forwardingFailures()).isEmpty();
+        if (python != null) {
+            org.slf4j.LoggerFactory.getLogger(IndependentMixedPhysicalDatasetE2ETest.class)
+                    .info("event=three_format_grouped_materialized_installed_verified");
+        }
     }
 
     private static void verifyJdbcResume(IndependentLocalProcesses processes, DatasetVersionStatus status,

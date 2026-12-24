@@ -1325,7 +1325,7 @@ class WorkflowPolicyTest(unittest.TestCase):
 
     def test_owner_mixed_dataset_methods_run_once_on_the_frozen_image(self):
         # Surefire rewrites TEST-<suite>.xml for each Maven invocation. Keep
-        # independent mapped methods in a single class selector, not four runs.
+        # independent mapped methods in a single class selector, not separate runs.
         section = self.workflow.split("      - name: Run isolated Native runtime owner E2E", 1)[1]
         section = section.split("      - name: Record owner image feature evidence", 1)[0]
         suite = "IndependentMixedPhysicalDatasetE2ETest"
@@ -1334,6 +1334,7 @@ class WorkflowPolicyTest(unittest.TestCase):
             "exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses",
             "threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs",
             "threeFormatMaterializationRetainsTheOriginalSelections",
+            "threeFormatGroupedMaterializationUsesRetainedShuffleProducers",
         )
         selectors = re.findall(r"'(IndependentMixedPhysicalDatasetE2ETest#[^']+)'", section)
         self.assertEqual(len(selectors), 1)

@@ -175,6 +175,70 @@ class FeatureAcceptanceTest(unittest.TestCase):
         wanted["Three-format materialized Dataset on S3"] = "failed"
         self.assertEqual(statuses(), wanted)
 
+    def test_installed_owner_branch_evidence_requires_exact_case_marker_and_phase(self):
+        self.name = capture.PACKAGE + "IndependentMixedPhysicalDatasetE2ETest"
+        self.path = self.root / f"TEST-{self.name}.xml"
+        cases = (
+            ("Ordinary paged multi-source derived Dataset on S3",
+             "threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs",
+             "IndependentMultiSourceMediaAssertion",
+             "event=ordinary_paged_derived_installed_verified sourceCount=3 targetCount=1 pageCount=2",
+             "threeFormatDerivedInstalled"),
+            ("Three-format grouped materialized Dataset through installed SDK on S3",
+             "threeFormatGroupedMaterializationUsesRetainedShuffleProducers",
+             "IndependentMixedPhysicalDatasetE2ETest",
+             "event=three_format_grouped_materialized_installed_verified",
+             "groupedMaterializedInstalled"),
+        )
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        image = "sha256:" + "3" * 64
+        self.args.origin = "image"
+        self.args.image_phase = "owner"
+        self.args.provenance = self.root / "image.properties"
+        self.args.provenance.write_text(
+            f"image.id={image}\nsource.commit={head}\nclassifier=linux-x86_64\n"
+            f"bundle.sha256={'4' * 64}\nmanifest.sha256={self.manifest_sha}\nnative.sha256={self.native_sha}\n")
+
+        def rows(*markers, outcome=None, phase="owner", attempt=None):
+            self.args.image_phase = phase
+            self.write(outcome=outcome, attempt=attempt or f"41-1-image-{phase}")
+            tree = ET.parse(self.path)
+            output = tree.getroot().find("testcase/system-out")
+            output.text += "\n" + "\n".join(markers)
+            tree.write(self.path)
+            return {row["feature"]: row for row in capture.matrix(self.args)["features"]}
+
+        with patch.dict(os.environ, GITHUB_RUN_ID="41", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA=head,
+                        GITHUB_SERVER_URL="https://github.com", GITHUB_REPOSITORY="example/project",
+                        PANGROVA_E2E_IMAGE_ID=image):
+            for feature, method, logger, event, field in cases:
+                with self.subTest(feature=feature):
+                    self.method = method
+                    marker = f"12:00:00.012 [main] INFO  o.p.t.i.e.s.{logger} -- {event}"
+                    good = rows(marker)
+                    self.assertEqual(good[feature]["status"], "passed-image")
+                    self.assertIs(good[feature][field], True)
+                    generic = good["Three-format snapshot Dataset on S3"]
+                    if method == cases[0][1]:
+                        self.assertEqual(generic["status"], "passed-image")
+                        self.assertNotIn(field, generic)
+                        self.assertNotIn("derivation", generic["assertion"])
+                    for markers, phase, expected in (
+                            ((), "owner", "unverified-assertion"),
+                            ((marker, marker), "owner", "unverified-assertion"),
+                            ((marker + " unexpected",), "owner", "unverified-assertion"),
+                            ((marker, marker + " unexpected"), "owner", "unverified-assertion"),
+                            ((marker,), "reactor", "unverified-assertion")):
+                        observation = rows(*markers, phase=phase)[feature]
+                        self.assertEqual(observation["status"], expected)
+                        self.assertNotIn(field, observation)
+                    self.assertEqual(rows(marker, outcome="failure")[feature]["status"], "failed")
+                    self.assertEqual(rows(marker, outcome="skipped")[feature]["status"], "skipped")
+                    self.assertEqual(rows(marker, attempt="41-1-image-reactor")[feature]["status"], "unverified-run")
+                    self.method = "anotherMethod"
+                    self.assertEqual(rows(marker)[feature]["status"], "not-run")
+                    self.method = method
+
     def test_s3_tensor_cases_require_each_actual_original_method_and_roles(self):
         names = ("Iceberg retained Tensor Dataset on S3", "Paimon APPEND retained Tensor Dataset on S3",
                  "Lance retained Tensor Dataset on S3")

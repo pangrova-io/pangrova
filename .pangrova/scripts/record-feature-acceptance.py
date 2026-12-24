@@ -38,6 +38,8 @@ OSS_BLOB_CASE = "publishedHistoricalDatasetUsesExactOssOnPublicRestAndFlight"
 OSS_BLOB_REST_FEATURE = "Retained Dataset Blob REST on OSS"
 OSS_BLOB_FLIGHT_FEATURE = "Retained Dataset Blob Native Flight on OSS"
 OBSERVED = ("passed-image", "observed-linked", "observed-local")
+THREE_FORMAT_DERIVED_FEATURE = "Ordinary paged multi-source derived Dataset on S3"
+GROUPED_MATERIALIZED_FEATURE = "Three-format grouped materialized Dataset through installed SDK on S3"
 # Each row describes what the named client scenario actually asserts.
 FEATURES = (
     ("Iceberg on S3", "MinIO", "IndependentPhysicalDatasetE2ETest",
@@ -53,10 +55,16 @@ FEATURES = (
      "exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses", "Fixed Iceberg and Lance members reopen"),
     ("Three-format snapshot Dataset on S3", "MinIO", "IndependentMixedPhysicalDatasetE2ETest",
      "threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs",
-     "Original Iceberg, Paimon and Lance physical members reopen after independent process restarts; equal values remain distinct; ordinary paged multi-source derivation checks all original Stage and source authority for an independent singleton Iceberg output"),
+     "Original Iceberg, Paimon and Lance physical members reopen after independent process restarts; equal values remain distinct"),
+    (THREE_FORMAT_DERIVED_FEATURE, "Versioned MinIO with source Object Lock", "IndependentMixedPhysicalDatasetE2ETest",
+     "threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs",
+     "Installed SDK reads original three-source inline and paged media including an independent singleton Iceberg derived output; source permission, restart and withdrawal are verified"),
     ("Three-format materialized Dataset on S3", "MinIO", "IndependentMixedPhysicalDatasetE2ETest",
      "threeFormatMaterializationRetainsTheOriginalSelections",
      "Materialization retains the original selections from Iceberg, Paimon and Lance"),
+    (GROUPED_MATERIALIZED_FEATURE, "MinIO (fixture-signed)", "IndependentMixedPhysicalDatasetE2ETest",
+     "threeFormatGroupedMaterializationUsesRetainedShuffleProducers",
+     "Retained grouped shuffle producers, original terminal export and independent installed SDK replay across Coordinator restart"),
     ("Materialized Dataset", "local", "IndependentMaterializedDatasetE2ETest",
      "retainedMaterializedVectorPublishesAndReplaysBoundedNativeOutput", "Retained output pages reopen"),
     ("Typed materialized Dataset on S3", "Versioned MinIO (fixture-signed)",
@@ -222,6 +230,23 @@ BLOB_CASE_FEATURES = {
 }
 
 
+# These stronger claims require completion of the installed client branch in
+# the signed owner image. Generic successful methods and topology alone are
+# insufficient: the reactor intentionally runs without the installed wheel.
+OWNER_BRANCH_ASSERTIONS = {
+    THREE_FORMAT_DERIVED_FEATURE: (
+        "threeFormatDerivedInstalled", "IndependentMultiSourceMediaAssertion",
+        "event=ordinary_paged_derived_installed_verified sourceCount=3 targetCount=1 pageCount=2"),
+    GROUPED_MATERIALIZED_FEATURE: (
+        "groupedMaterializedInstalled", "IndependentMixedPhysicalDatasetE2ETest",
+        "event=three_format_grouped_materialized_installed_verified"),
+}
+OWNER_BRANCH_CASE_FEATURES = {
+    (PACKAGE + suite, method): feature for feature, _, suite, method, _ in FEATURES
+    if feature in OWNER_BRANCH_ASSERTIONS
+}
+
+
 
 def digest(path):
     with path.open("rb") as stream:
@@ -357,6 +382,17 @@ def matrix(args):
                         matches = pattern.findall(output)
                         if len(matches) == 1:
                             observation[field] = dict(zip(fields, matches[0], strict=True))
+                if (key in OWNER_BRANCH_CASE_FEATURES and observation["status"] == "passed-image"
+                        and args.image_phase == "owner"):
+                    feature = OWNER_BRANCH_CASE_FEATURES[key]
+                    field, logger, marker = OWNER_BRANCH_ASSERTIONS[feature]
+                    event = marker.split(" ", 1)[0]
+                    candidates = [line for line in case.findtext("system-out", "").splitlines() if event in line]
+                    prefix = (r"\d{2}:\d{2}:\d{2}\.\d+ \[[^\r\n]+?\] INFO\s+"
+                              r"(?:org\.pangrova\.testing\.integration\.e2e\.speculation|o\.p\.t\.i\.e\.s)\."
+                              + re.escape(logger) + r" -- ")
+                    if len(candidates) == 1 and re.fullmatch(prefix + re.escape(marker), candidates[0]):
+                        observation[field] = True
                 selected[key] = observation
     result["methods"] = inventory
     rows = []
@@ -365,6 +401,11 @@ def matrix(args):
         observation = observation.copy()
         for blob_feature, (field, _, _) in DATASET_BLOB_ASSERTIONS.items():
             if feature != blob_feature:
+                observation.pop(field, None)
+            elif field not in observation and observation["status"] in OBSERVED:
+                observation["status"] = "unverified-assertion"
+        for owner_feature, (field, _, _) in OWNER_BRANCH_ASSERTIONS.items():
+            if feature != owner_feature:
                 observation.pop(field, None)
             elif field not in observation and observation["status"] in OBSERVED:
                 observation["status"] = "unverified-assertion"

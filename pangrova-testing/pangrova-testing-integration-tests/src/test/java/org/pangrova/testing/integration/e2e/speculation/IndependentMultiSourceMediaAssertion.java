@@ -101,6 +101,8 @@ final class IndependentMultiSourceMediaAssertion {
             processes.verifyInstalledMultiSourceMedia(manifest, root, rows);
             verifyPaged(processes, storage, stage, profile, definition, sources, grants, rows);
             storage.requireRetainedMediaTraffic();
+            org.slf4j.LoggerFactory.getLogger(IndependentMultiSourceMediaAssertion.class)
+                    .info("event=ordinary_paged_derived_installed_verified sourceCount=3 targetCount=1 pageCount=2");
         }
     }
 
