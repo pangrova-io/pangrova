@@ -200,13 +200,13 @@ final class JdbcDatasetDerivedMediaAuthority {
             throw unavailable();
         }
         var current = requireReadBinding(connection, target, version,
-                DatasetDerivedMediaAuthority.ReadBinding.of(expected), now);
+                DatasetDerivedMediaAuthority.DerivedMediaReadIdentity.of(expected), now);
         if (!current.equals(expected)) throw unavailable();
     }
 
     /** Reconfirm the same read lease's current original witness; never adopt a newer generation. */
     static DatasetDerivedMediaAuthority requireReadBinding(Connection connection, Key target, Version version,
-            DatasetDerivedMediaAuthority.ReadBinding expected, Instant now) throws SQLException {
+            DatasetDerivedMediaAuthority.DerivedMediaReadIdentity expected, Instant now) throws SQLException {
         if (version.state() != TrainingDatasetState.PUBLISHED || expected == null
                 || version.pinState() != TrainingDatasetPinState.PINNED
                 || version.definition().publicSnapshotVector()) throw unavailable();
@@ -217,7 +217,9 @@ final class JdbcDatasetDerivedMediaAuthority {
         }
         var current = find(connection, target, roster);
         if (current == null || !current.complete() || current.revision() != revision(connection)
-                || !DatasetDerivedMediaAuthority.ReadBinding.of(current).equals(expected)) throw unavailable();
+                || !DatasetDerivedMediaAuthority.DerivedMediaReadIdentity.of(current).equals(expected)) {
+            throw unavailable();
+        }
         requireComplete(connection, roster, current);
         if (!JdbcDatasetMediaApprovalChain.available(connection, target,
                 version.readManifestSha256().orElseThrow(), now)) {

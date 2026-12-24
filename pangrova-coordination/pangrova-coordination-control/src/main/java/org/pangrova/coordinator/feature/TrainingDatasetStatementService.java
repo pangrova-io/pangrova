@@ -1437,7 +1437,8 @@ public final class TrainingDatasetStatementService {
                 TrainingDatasetDefinitionValidator.multiExternalMedia(definition), association,
                 read.validateOwner());
         return new ExternalMediaAuthority(read.logical().definitionSha256(), through, declaration, paged,
-                association, owners, read.derivedAuthority().map(DatasetDerivedMediaAuthority.ReadBinding::of));
+                association, owners,
+                read.derivedAuthority().map(DatasetDerivedMediaAuthority.DerivedMediaReadIdentity::of));
     }
 
     static void requireMultiMediaPermissions(TrainingDatasetDefinitionValidator.Definition definition,
@@ -1489,7 +1490,7 @@ public final class TrainingDatasetStatementService {
     record ExternalMediaAuthority(String definitionSha256, Instant retainThrough,
             DatasetExternalMediaManifest.Declaration declaration, DatasetMediaPageDeclaration.Header paged,
             Map<String, String> sourceAssociation, Map<String, DatasetSourceHold> sourceOwners,
-            Optional<DatasetDerivedMediaAuthority.ReadBinding> derivedReadBinding) {
+            Optional<DatasetDerivedMediaAuthority.DerivedMediaReadIdentity> derivedReadBinding) {
         ExternalMediaAuthority(String definitionSha256, Instant retainThrough,
                 DatasetExternalMediaManifest.Declaration declaration, DatasetMediaPageDeclaration.Header paged,
                 Map<String, String> sourceAssociation, Map<String, DatasetSourceHold> sourceOwners) {

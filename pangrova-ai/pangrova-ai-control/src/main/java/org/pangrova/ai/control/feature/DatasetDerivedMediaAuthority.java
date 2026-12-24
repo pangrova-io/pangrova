@@ -35,17 +35,18 @@ public record DatasetDerivedMediaAuthority(long revision, String subjectSha256, 
     }
 
     /** The fixed current-generation identity retained by the original, exact read lease. */
-    public record ReadBinding(String subjectSha256, long revision, long generation) {
-        public ReadBinding {
+    public record DerivedMediaReadIdentity(String subjectSha256, long revision, long generation) {
+        public DerivedMediaReadIdentity {
             Sha256Digests.requireSha256(subjectSha256, "derived read subject");
             if (revision <= 0 || generation <= 0) {
                 throw new IllegalArgumentException("Invalid derived read authority identity");
             }
         }
 
-        public static ReadBinding of(DatasetDerivedMediaAuthority authority) {
+        public static DerivedMediaReadIdentity of(DatasetDerivedMediaAuthority authority) {
             if (!authority.complete()) throw new IllegalArgumentException("Incomplete derived read authority");
-            return new ReadBinding(authority.subjectSha256(), authority.revision(), authority.generation());
+            return new DerivedMediaReadIdentity(
+                    authority.subjectSha256(), authority.revision(), authority.generation());
         }
     }
 

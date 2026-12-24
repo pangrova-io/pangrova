@@ -74,7 +74,7 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
             DatasetDerivedMediaAuthority expected, Instant now) {
         if (subject == null || expected == null || request.derivedReadBinding().isEmpty()
                 || !request.derivedReadBinding().orElseThrow()
-                        .equals(DatasetDerivedMediaAuthority.ReadBinding.of(expected))) {
+                        .equals(DatasetDerivedMediaAuthority.DerivedMediaReadIdentity.of(expected))) {
             throw new IllegalStateException("Derived read requires its exact authenticated ancestry qualification");
         }
         return prepare(request, intent, now, TrainingReadLeasePurpose.PUBLIC, subject, expected);
@@ -416,10 +416,13 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
             statement.setString(i++,
                     purpose == TrainingReadLeasePurpose.QUALIFICATION ? request.manifestSha256() : null);
             var binding = request.derivedReadBinding();
-            statement.setString(i++, binding.map(DatasetDerivedMediaAuthority.ReadBinding::subjectSha256).orElse(null));
-            statement.setObject(i++, binding.map(DatasetDerivedMediaAuthority.ReadBinding::revision).orElse(null),
+            statement.setString(i++,
+                    binding.map(DatasetDerivedMediaAuthority.DerivedMediaReadIdentity::subjectSha256).orElse(null));
+            statement.setObject(i++,
+                    binding.map(DatasetDerivedMediaAuthority.DerivedMediaReadIdentity::revision).orElse(null),
                     java.sql.Types.BIGINT);
-            statement.setObject(i, binding.map(DatasetDerivedMediaAuthority.ReadBinding::generation).orElse(null),
+            statement.setObject(i,
+                    binding.map(DatasetDerivedMediaAuthority.DerivedMediaReadIdentity::generation).orElse(null),
                     java.sql.Types.BIGINT);
             one(statement, "prepare read");
         }
@@ -916,8 +919,8 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
         var key = new Key(new TrainingDatasetId(row.getString("tenant_id"), row.getString("catalog_name"),
                 row.getString("schema_name"), row.getString("dataset_name")), row.getLong("version"));
         var digest = row.getString("derived_subject_sha256");
-        var binding = digest == null ? Optional.<DatasetDerivedMediaAuthority.ReadBinding>empty()
-                : Optional.of(new DatasetDerivedMediaAuthority.ReadBinding(digest,
+        var binding = digest == null ? Optional.<DatasetDerivedMediaAuthority.DerivedMediaReadIdentity>empty()
+                : Optional.of(new DatasetDerivedMediaAuthority.DerivedMediaReadIdentity(digest,
                         row.getLong("derived_authorization_revision"),
                         row.getLong("derived_authorization_generation")));
         var request = new ReadRequest(key, row.getString("manifest_sha256"), row.getString("principal"),

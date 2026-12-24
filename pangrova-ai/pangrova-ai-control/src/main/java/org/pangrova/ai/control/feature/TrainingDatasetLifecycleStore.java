@@ -312,7 +312,7 @@ public interface TrainingDatasetLifecycleStore {
                        Long start, Long stop, List<String> columns, String workerId,
                        String workerIncarnation, String ownerId, String ownerIncarnation,
                        long ownerFence, Instant expiresAt, TrainingDatasetReadStrategy strategy,
-                       Optional<DatasetDerivedMediaAuthority.ReadBinding> derivedReadBinding) {
+                       Optional<DatasetDerivedMediaAuthority.DerivedMediaReadIdentity> derivedReadBinding) {
         public ReadRequest(Key key, String manifestSha256, String principal, String readId,
                 Long start, Long stop, List<String> columns, String workerId, String workerIncarnation,
                 String ownerId, String ownerIncarnation, long ownerFence, Instant expiresAt,
@@ -336,7 +336,7 @@ public interface TrainingDatasetLifecycleStore {
         public ReadRequest withDerivedReadBinding(DatasetDerivedMediaAuthority authority) {
             return new ReadRequest(key, manifestSha256, principal, readId, start, stop, columns, workerId,
                     workerIncarnation, ownerId, ownerIncarnation, ownerFence, expiresAt, strategy,
-                    Optional.of(DatasetDerivedMediaAuthority.ReadBinding.of(authority)));
+                    Optional.of(DatasetDerivedMediaAuthority.DerivedMediaReadIdentity.of(authority)));
         }
 
         public ReadRequest {
