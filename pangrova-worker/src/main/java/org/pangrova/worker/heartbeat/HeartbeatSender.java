@@ -12,6 +12,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.function.LongConsumer;
 
@@ -74,7 +75,7 @@ public class HeartbeatSender {
     private final ObjectMapper mapper;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile ScheduledFuture<?> scheduledTask;
-    private volatile int consecutiveFailures;
+    private final AtomicInteger consecutiveFailures = new AtomicInteger();
     private volatile Runnable reRegistrationCallback;
     private volatile Runnable degradationCallback;
     private volatile Runnable recoveryCallback;
@@ -237,7 +238,7 @@ public class HeartbeatSender {
         if (running.get()) {
             long nextMs = nextIntervalMs();
             // C-WK-07: Apply backoff multiplier on sustained failures
-            int failures = consecutiveFailures;
+            int failures = consecutiveFailures.get();
             if (failures > 0) {
                 int multiplier = Math.min(1 + failures, MAX_BACKOFF_MULTIPLIER);
                 nextMs = nextMs * multiplier;
@@ -331,11 +332,11 @@ public class HeartbeatSender {
                 return;
             }
         }
-        if (consecutiveFailures > 0) {
+        int previousFailures = consecutiveFailures.getAndSet(0);
+        if (previousFailures > 0) {
             LOG.info("event=heartbeat_recovered workerId={} previousFailures={}",
-                    config.workerId(), consecutiveFailures);
+                    config.workerId(), previousFailures);
         }
-        consecutiveFailures = 0;
     }
 
     private void handleConflictResponse(String body) {
@@ -410,8 +411,7 @@ public class HeartbeatSender {
     }
 
     private int nextFailure() {
-        if (consecutiveFailures < DEGRADATION_THRESHOLD) consecutiveFailures++;
-        return consecutiveFailures;
+        return consecutiveFailures.updateAndGet(failures -> Math.min(failures + 1, DEGRADATION_THRESHOLD));
     }
 
     /** Sustained unconfirmed membership suspends new work; only a confirmed heartbeat restores it. */
