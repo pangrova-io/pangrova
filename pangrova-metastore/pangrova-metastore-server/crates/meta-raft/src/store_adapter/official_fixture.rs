@@ -132,7 +132,11 @@ async fn actual_explicit_fixture_openraft_storage_suite_all_47() {
     // One independently fresh actual physical group per original method, and
     // both replicas share the same logical group only in transfer_snapshot.
     let completed=Arc::new(AtomicUsize::new(0));
-    run_cases(AdaptedBuilder{actual,steps:&[],completed}).await;
+    let cases=run_cases(AdaptedBuilder{actual,steps:&[],completed});
+    let bytes=std::mem::size_of_val(&cases);
+    println!("explicit fixture dispatcher future: {bytes} bytes");
+    assert!(bytes<=16*1024,"all-case dispatcher must retain only bounded boxed case state");
+    cases.await;
 }
 async fn run_cases<B>(mut builder:AdaptedBuilder<B>)
 where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync {
@@ -144,12 +148,21 @@ where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync 
             builder.completed.store(0,Ordering::Release);
             // Failure to provision the real fixture is itself a failure, but
             // must not prevent later original methods from being attempted.
-            let result=AssertUnwindSafe(async {
-                let (guard,logs,sm)=builder.build().await.map_err(ioerr)?;
-                let result=Suite::<MetaConfig,LogStore,FixtureState,AdaptedBuilder<B>,SuiteDirectory>::$name(logs,sm).await;
-                drop(guard);
-                result
-            }).catch_unwind().await;
+            println!("explicit fixture begin {}",stringify!($name));
+            // Keep construction of each large upstream generic future out
+            // of the all-case dispatcher, including in unoptimized builds.
+            #[inline(never)]
+            fn invoke<B>(builder:&AdaptedBuilder<B>)
+                ->std::pin::Pin<Box<dyn std::future::Future<Output=io::Result<()>>+'_>>
+            where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync {
+                Box::pin(async move {
+                    let (guard,logs,sm)=builder.build().await.map_err(ioerr)?;
+                    let result=Box::pin(Suite::<MetaConfig,LogStore,FixtureState,AdaptedBuilder<B>,SuiteDirectory>::$name(logs,sm)).await;
+                    drop(guard);
+                    result
+                })
+            }
+            let result=AssertUnwindSafe(invoke(&builder)).catch_unwind().await;
             let passed=matches!(result,Ok(Ok(()))) && builder.completed.load(Ordering::Acquire)==builder.steps.len();
             encountered+=1;
             println!("explicit fixture case {}: {} ({} exact setup steps)",stringify!($name),
@@ -205,7 +218,14 @@ where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync 
     case!(apply_multiple,&[]);
     builder.steps=TRANSFER;
     builder.completed.store(0,Ordering::Release);
-    let transfer=AssertUnwindSafe(Suite::<MetaConfig,LogStore,FixtureState,AdaptedBuilder<B>,SuiteDirectory>::transfer_snapshot(&builder)).catch_unwind().await;
+    println!("explicit fixture begin transfer_snapshot");
+    #[inline(never)]
+    fn invoke_transfer<B>(builder:&AdaptedBuilder<B>)
+        ->std::pin::Pin<Box<dyn std::future::Future<Output=io::Result<()>>+'_>>
+    where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync {
+        Box::pin(Suite::<MetaConfig,LogStore,FixtureState,AdaptedBuilder<B>,SuiteDirectory>::transfer_snapshot(builder))
+    }
+    let transfer=AssertUnwindSafe(invoke_transfer(&builder)).catch_unwind().await;
     let passed=matches!(transfer,Ok(Ok(()))) && builder.completed.load(Ordering::Acquire)==TRANSFER.len();
     encountered+=1;
     println!("explicit fixture case transfer_snapshot: {} ({} exact setup steps)",if passed{"ok"}else{"FAILED"},builder.completed.load(Ordering::Acquire));
