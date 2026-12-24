@@ -389,6 +389,117 @@ pub(crate) async fn select_exact_stable_row(
     })
 }
 
+/// A bounded physical locator for one already accepted stable row identity.
+/// This is not a new read grant. Only the accepted immutable manifest
+/// scope below constructs SnapshotRow authority from this physical address.
+#[cfg(feature = "official-candidate")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BlobRowAddress {
+    pub(crate) fragment_id: u64,
+    pub(crate) offset: u32,
+}
+
+/// Resolve the complete original bounded stable-ID domain, independent of
+/// physical fragment or inline row sequence order. The old capacity remains
+/// in force; no global or unbounded row index is constructed.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn stable_blob_row_addresses(fragments: &[Fragment], rows: u64)
+        -> Result<Vec<Option<BlobRowAddress>>> {
+    let count = usize::try_from(rows).ok().filter(|&count| count > 0 && count <= MAX_DENSE_BLOB_ROWS)
+        .ok_or_else(|| invalid("Managed Blob stable row address bound exceeds original grant"))?;
+    let mut addresses = vec![None; count];
+    for fragment in fragments {
+        let physical_rows = fragment.physical_rows
+            .ok_or_else(|| invalid("Missing managed Blob physical row count"))?;
+        let Some(RowIdMeta::Inline(ids)) = fragment.row_id_meta.as_ref() else {
+            return Err(invalid("Observed initial managed Blob candidate requires inline stable row assignment"));
+        };
+        let sequence = read_row_ids(ids)?;
+        if sequence.len() != physical_rows as u64 || physical_rows > count {
+            return Err(invalid("Managed Blob stable row assignment differs"));
+        }
+        // Lance 15's RowIdSequence::get starts at its first encoded segment
+        // on every call. Keep exact physical ordinal semantics, but traverse
+        // the actual original codec once, including sparse or reordered ranges.
+        let mut visited = 0;
+        for (offset, id) in sequence.iter().enumerate() {
+            if offset >= physical_rows {
+                return Err(invalid("Managed Blob stable row assignment differs"));
+            }
+            visited += 1;
+            let slot = usize::try_from(id).ok().and_then(|id| addresses.get_mut(id))
+                .ok_or_else(|| invalid("Managed Blob stable row ID differs from initial row domain"))?;
+            let location = BlobRowAddress { fragment_id: fragment.id,
+                offset: u32::try_from(offset).map_err(|_| invalid("Managed Blob physical offset overflow"))? };
+            if slot.replace(location).is_some() {
+                return Err(invalid("Managed Blob stable row ID differs from initial row domain"));
+            }
+        }
+        if visited != physical_rows {
+            return Err(invalid("Missing managed Blob stable row ID"));
+        }
+    }
+    if addresses.iter().any(Option::is_none) {
+        return Err(invalid("Official managed Blob stable row domain is incomplete"));
+    }
+    Ok(addresses)
+}
+
+#[cfg(feature = "official-candidate")]
+pub(crate) const MAX_DENSE_BLOB_ROWS: usize = 4096;
+
+/// One bounded dense managed-Blob row population, proved from the same
+/// immutable accepted manifest as the descriptor reader. The original
+/// selected-point reader remains unchanged for arbitrary retained snapshots.
+#[cfg(feature = "official-candidate")]
+pub(crate) struct ManagedBlobRows {
+    authority: SnapshotAuthority,
+    snapshot: String,
+    addresses: Vec<Option<BlobRowAddress>>,
+    inline_bytes: HashMap<u64, u64>,
+}
+
+#[cfg(feature = "official-candidate")]
+impl ManagedBlobRows {
+    pub(crate) fn open(manifest: &Manifest, objects: &AcceptedObjects,
+            snapshot: &str, row_budget: u64, metadata_budget: u64) -> Result<Self> {
+        objects.require_manifest(manifest)?;
+        require_readable_fragments(manifest)?;
+        if snapshot.is_empty() || !manifest.has_managed_blobs() || !manifest.uses_stable_row_ids()
+            || manifest.next_row_id != row_budget || row_budget == 0
+            || row_budget > MAX_DENSE_BLOB_ROWS as u64 || !manifest.base_paths.is_empty() {
+            return Err(invalid("Managed Blob row scope differs from original observation grant"));
+        }
+        let mut inline_bytes = HashMap::with_capacity(manifest.fragments.len());
+        for fragment in manifest.fragments.iter() {
+            let Some(RowIdMeta::Inline(ids)) = fragment.row_id_meta.as_ref() else {
+                return Err(invalid("Managed Blob row scope requires inline stable identity"));
+            };
+            if fragment.deletion_file.is_some() || !fragment.overlays.is_empty()
+                || ids.len() as u64 > metadata_budget {
+                return Err(invalid("Managed Blob row scope differs from retained visibility or metadata bound"));
+            }
+            inline_bytes.insert(fragment.id, ids.len() as u64);
+        }
+        let addresses = stable_blob_row_addresses(&manifest.fragments, row_budget)?;
+        Ok(Self { authority: objects.authority.clone(), snapshot: snapshot.to_owned(), addresses, inline_bytes })
+    }
+
+    pub(crate) fn resolve(&self, stable_id: u64, metadata: &MetadataReadBudget) -> Result<SnapshotRow> {
+        let address = usize::try_from(stable_id).ok().and_then(|id| self.addresses.get(id))
+            .and_then(|address| *address)
+            .ok_or_else(|| invalid("Managed Blob stable ID is absent from its accepted scope"))?;
+        // Preserve the original per-point descriptor grant accounting even
+        // though the immutable inline sequence is decoded only once.
+        metadata.charge(*self.inline_bytes.get(&address.fragment_id)
+            .ok_or_else(|| invalid("Managed Blob inline identity is absent"))?)?;
+        let fragment = u32::try_from(address.fragment_id)
+            .map_err(|_| invalid("Managed Blob fragment ID exceeds physical address"))?;
+        Ok(SnapshotRow { authority: self.authority.clone(), snapshot: self.snapshot.clone(),
+            address: RowAddress::new_from_parts(fragment, address.offset) })
+    }
+}
+
 struct FragmentVersions {
     physical_rows: u64,
     deletions: Arc<DeletionVector>,

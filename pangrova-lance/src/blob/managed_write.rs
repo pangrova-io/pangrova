@@ -18,10 +18,9 @@ use lance_file::{reader::FileReaderOptions, version::{ConcreteFileVersion, Lance
 use lance_io::object_store::ObjectStoreRegistry;
 use lance_table::{
     feature_flags::MANAGED_BLOBS_META_KEY,
-    format::{pb, DataStorageFormat, Fragment, Manifest, ManifestBuildConfig, RowIdMeta},
+    format::{pb, DataStorageFormat, Fragment, Manifest, ManifestBuildConfig},
     io::{commit::{write_manifest_file_to_path, ManifestLocation, ManifestNamingScheme, RenameCommitHandler},
         manifest::read_manifest},
-    rowids::read_row_ids,
     transaction::{validate_operation, Operation, Transaction, TransactionBuilder},
 };
 use object_store::{path::Path, ObjectStoreExt};
@@ -40,7 +39,11 @@ use crate::{
     storage::sdk::scoped_lance_store,
 };
 
-const MAX_ROWS: usize = 4096;
+#[cfg(test)]
+use crate::read::row_lineage::{stable_blob_row_addresses, BlobRowAddress};
+#[cfg(test)]
+use lance_table::format::RowIdMeta;
+const MAX_ROWS: usize = crate::read::row_lineage::MAX_DENSE_BLOB_ROWS;
 // Share the original singleton fact capacity across all media fields. This
 // keeps the private proof bounded independently of empty/very small media.
 const MAX_MEDIA_FACTS: usize = MAX_ROWS;
@@ -908,60 +911,6 @@ pub(crate) struct ManagedBlobCandidateExpectation<'a> {
     pub(crate) metadata_budget: u64,
 }
 
-/// A bounded physical locator for one already accepted stable row identity.
-/// This is not a new read grant: prepare_blob_at revalidates the actual
-/// admitted manifest, physical offset and stable ID before reading each row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BlobRowAddress {
-    fragment_id: u64,
-    offset: u32,
-}
-
-/// Resolve the complete original bounded stable-ID domain, independent of
-/// physical fragment or inline row sequence order. The old capacity remains
-/// in force; no global or unbounded row index is constructed.
-fn stable_blob_row_addresses(fragments: &[Fragment], rows: u64)
-        -> Result<Vec<Option<BlobRowAddress>>> {
-    let count = usize::try_from(rows).ok().filter(|&count| count > 0 && count <= MAX_ROWS)
-        .ok_or_else(|| invalid("Managed Blob stable row address bound exceeds original grant"))?;
-    let mut addresses = vec![None; count];
-    for fragment in fragments {
-        let physical_rows = fragment.physical_rows
-            .ok_or_else(|| invalid("Missing managed Blob physical row count"))?;
-        let Some(RowIdMeta::Inline(ids)) = fragment.row_id_meta.as_ref() else {
-            return Err(invalid("Observed initial managed Blob candidate requires inline stable row assignment"));
-        };
-        let sequence = read_row_ids(ids)?;
-        if sequence.len() != physical_rows as u64 || physical_rows > count {
-            return Err(invalid("Managed Blob stable row assignment differs"));
-        }
-        // Lance 15's RowIdSequence::get starts at its first encoded segment
-        // on every call. Keep exact physical ordinal semantics, but traverse
-        // the actual original codec once, including sparse or reordered ranges.
-        let mut visited = 0;
-        for (offset, id) in sequence.iter().enumerate() {
-            if offset >= physical_rows {
-                return Err(invalid("Managed Blob stable row assignment differs"));
-            }
-            visited += 1;
-            let slot = usize::try_from(id).ok().and_then(|id| addresses.get_mut(id))
-                .ok_or_else(|| invalid("Managed Blob stable row ID differs from initial row domain"))?;
-            let location = BlobRowAddress { fragment_id: fragment.id,
-                offset: u32::try_from(offset).map_err(|_| invalid("Managed Blob physical offset overflow"))? };
-            if slot.replace(location).is_some() {
-                return Err(invalid("Managed Blob stable row ID differs from initial row domain"));
-            }
-        }
-        if visited != physical_rows {
-            return Err(invalid("Missing managed Blob stable row ID"));
-        }
-    }
-    if addresses.iter().any(Option::is_none) {
-        return Err(invalid("Official managed Blob stable row domain is incomplete"));
-    }
-    Ok(addresses)
-}
-
 /// Original V1 framing. Two independent hashers are initialized with the
 /// actual candidate and inherited row counts; neither digest can be
 /// reconstructed by appending to the other.
@@ -1205,7 +1154,7 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
         dataset_root: root.clone(), bases: HashMap::new(), objects: receipts,
     }, original.rows, metadata_budget, MAX_BATCH_BYTES).await?;
     let mut selected = HashSet::new();
-    let addresses = stable_blob_row_addresses(&actual.fragments, original.rows)?;
+    let rows = accepted.managed_blob_rows().await?;
     let suffix_rows = usize::try_from(original.rows - preceding_rows)
         .map_err(|_| invalid("Managed Blob suffix row count overflow"))?;
     let mut media = original.blob_field_ids.iter().map(|&field| {
@@ -1239,12 +1188,9 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
     // Stable-ID order, not physical order, defines the original V1 digest.
     // Do not skip any inherited object payload: the original full exact
     // payload and closure checks remain mandatory and budgeted.
-    for (id, address) in addresses.into_iter().enumerate() {
-        let id = id as u64;
-        let address = address.ok_or_else(|| invalid("Missing observed managed Blob stable row address"))?;
+    for id in 0..original.rows {
         for (&field, facts) in &mut media {
-            let prepared = accepted.prepare_blob_at(original.manifest_sha256,
-                address.fragment_id, address.offset, id, field).await?;
+            let prepared = accepted.prepare_managed_blob_at(&rows, id, field).await?;
             if id >= preceding_rows {
                 let external = prepared.as_ref().map(|value| value.requirement())
                     .filter(|value| matches!(value.placement, BlobPlacement::External(_)));
@@ -1479,6 +1425,42 @@ pub(crate) mod tests {
                 segment_root: None,
                 metadata_budget: 4 * 1024 * 1024,
             };
+            // Compare the new bounded accepted scope against the original
+            // point-read owner on genuine SDK-created retained descriptors.
+            let session = SnapshotReadSession::open(SnapshotReadInput {
+                membership: ReadMembership::CatalogV3 { id: old_intent.clone(),
+                    schema_identity: SemanticSchemaIdentityV3::from_digest(old.semantic_schema_sha256) },
+                version: old.manifest.version, manifest_sha256: old.manifest_sha256,
+                manifest: manifest.clone(), dataset_root: root.clone(), bases: HashMap::new(),
+                objects: retained.clone(),
+            }, 4, 4 * 1024 * 1024, MAX_BATCH_BYTES).await.unwrap();
+            let scope = session.managed_blob_rows().await.unwrap();
+            // Even a predecoded scope charges the original inline metadata
+            // when preparing each individual descriptor.
+            assert!(scope.resolve(2, &MetadataReadBudget::new(0)).is_err());
+            let field = old.qualified_blob_field_id().unwrap();
+            for (id, address) in stable_blob_row_addresses(&old.manifest.fragments, 4)
+                    .unwrap().into_iter().enumerate() {
+                let address = address.unwrap();
+                let point = session.prepare_blob_at(old.manifest_sha256, address.fragment_id,
+                    address.offset, id as u64, field).await.unwrap();
+                let bounded = session.prepare_managed_blob_at(&scope, id as u64, field).await.unwrap();
+                assert_eq!(point.as_ref().map(|item| item.selection()),
+                    bounded.as_ref().map(|item| item.selection()));
+                assert_eq!(point.as_ref().map(|item| item.requirement()),
+                    bounded.as_ref().map(|item| item.requirement()));
+            }
+            assert!(session.prepare_managed_blob_at(&scope, 4, field).await.is_err());
+            assert!(session.prepare_managed_blob_at(&scope, 0, -1).await.is_err());
+            let other = SnapshotReadSession::open(SnapshotReadInput {
+                membership: ReadMembership::CatalogV3 { id: old_intent.clone(),
+                    schema_identity: SemanticSchemaIdentityV3::from_digest(old.semantic_schema_sha256) },
+                version: old.manifest.version, manifest_sha256: old.manifest_sha256,
+                manifest: manifest.clone(), dataset_root: root.clone(), bases: HashMap::new(),
+                objects: retained.clone(),
+            }, 4, 4 * 1024 * 1024, MAX_BATCH_BYTES).await.unwrap();
+            // Identical receipt bytes are not a second session's row admission.
+            assert!(other.prepare_managed_blob_at(&scope, 2, field).await.is_err());
             let mut parent = ManagedBlobParent::reopen(root, manifest, retained, &base_facts).await.unwrap();
             let next_intent = "2b".repeat(32);
             let next = prepare_managed_blob_append(&std::env::temp_dir(), ordinary_media(false),

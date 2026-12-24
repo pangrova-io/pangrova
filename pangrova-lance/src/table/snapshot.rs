@@ -1264,8 +1264,41 @@ impl SnapshotReadSession {
             &self.manifest, &self.objects, self.membership.id(), fragment,
             physical_offset, stable_row_id, self.row_budget, &metadata,
         ).await?;
+        self.prepare_blob_from_row(BlobSelection { manifest_sha256, partition_id, physical_offset,
+            stable_row_id, field_id }, &row, &field.name, metadata).await
+    }
+
+    /// Used only by the original bounded managed candidate observation. The
+    /// accepted-manifest row scope is transient, never a provider grant or
+    /// persistent index. It does not authorize arbitrary public point reads.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) async fn managed_blob_rows(&self) -> Result<crate::read::row_lineage::ManagedBlobRows> {
+        self.manifest_object.verify().await?;
+        crate::read::row_lineage::ManagedBlobRows::open(&self.manifest, &self.objects,
+            self.membership.id(), self.row_budget, self.metadata_budget)
+    }
+
+    #[cfg(feature = "official-candidate")]
+    pub(crate) async fn prepare_managed_blob_at(self: &Arc<Self>,
+            rows: &crate::read::row_lineage::ManagedBlobRows, stable_row_id: u64,
+            field_id: i32) -> Result<Option<PreparedBlob>> {
+        self.manifest_object.verify().await?;
+        let field = self.manifest.schema.fields.iter().find(|field| field.id == field_id)
+            .filter(|field| field.is_blob_v2())
+            .ok_or_else(|| invalid("Blob selection requires an exact accepted semantic field ID"))?;
+        let metadata = MetadataReadBudget::new(self.metadata_budget);
+        let row = rows.resolve(stable_row_id, &metadata)?;
+        let address = row.address();
+        self.prepare_blob_from_row(BlobSelection { manifest_sha256: self.manifest_sha256,
+            partition_id: u64::from(address.fragment_id()), physical_offset: address.row_offset(),
+            stable_row_id, field_id }, &row, &field.name, metadata).await
+    }
+
+    async fn prepare_blob_from_row(self: &Arc<Self>, selection: BlobSelection,
+            row: &crate::read::row_lineage::SnapshotRow, field: &str,
+            metadata: MetadataReadBudget) -> Result<Option<PreparedBlob>> {
         let (batch, location) = crate::read::physical_file::read_visible_blob_row_with_budget(
-            &self.objects, &self.manifest, self.membership.id(), &row, &field.name, metadata,
+            &self.objects, &self.manifest, self.membership.id(), row, field, metadata,
         ).await?;
         if batch.get_array_memory_size() > self.decoded_budget {
             return Err(invalid("Selected descriptor exceeds its decoded memory grant"));
@@ -1276,14 +1309,11 @@ impl SnapshotReadSession {
             return Ok(None);
         };
         let target = descriptor::select_from_file(
-            &self.objects, self.membership.id(), &row, &location, &descriptor,
+            &self.objects, self.membership.id(), row, &location, &descriptor,
         )?;
         Ok(Some(PreparedBlob {
             target,
-            selection: BlobSelection {
-                manifest_sha256, partition_id, physical_offset,
-                stable_row_id, field_id,
-            },
+            selection,
             session: self.clone(),
         }))
     }
