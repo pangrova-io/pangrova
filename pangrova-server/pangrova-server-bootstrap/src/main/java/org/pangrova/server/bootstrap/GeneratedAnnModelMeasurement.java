@@ -38,6 +38,18 @@ public final class GeneratedAnnModelMeasurement {
                 throw new IllegalArgumentException("Generated ANN measurement has a different catalog or model epoch");
             }
         }
+
+        /** Exact deterministic operator evidence name; every signed scope component participates. */
+        public String evidenceFileName() {
+            var digest = Sha256Digests.sha256();
+            for (String value : List.of("pangrova.generated-ann.measurement-scope.v1", tenant, catalog,
+                    catalogDeploymentSha256, source, snapshot, target, generatedArtifact, generation, manifestSha256,
+                    logicalModel, modelIncarnation, Integer.toString(configurationVersion), modelDeployment,
+                    modelSignatureSha256)) {
+                Sha256Digests.updateUtf8Frame(digest, value);
+            }
+            return java.util.HexFormat.of().formatHex(digest.digest()) + ".json";
+        }
     }
 
     /** Written only by the independent measurement issuer after observing the serving deployment. */

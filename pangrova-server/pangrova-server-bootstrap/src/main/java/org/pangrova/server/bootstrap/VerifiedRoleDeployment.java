@@ -15,6 +15,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
+import java.security.PublicKey;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
 import java.util.EnumMap;
@@ -62,13 +63,22 @@ public final class VerifiedRoleDeployment {
     static Map<TrustedReleaseRole, VerifiedRole> verify(Path key, Path manifest, Path coordinator,
             Optional<Path> runningWorker, java.util.Set<TrustedReleaseRole> allowed)
             throws IOException, GeneralSecurityException {
-        var trusted = KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(read(key)));
+        return verify(trustedKey(key), read(manifest), coordinator, runningWorker, allowed);
+    }
+
+    private static PublicKey trustedKey(Path key) throws IOException, GeneralSecurityException {
+        return KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(read(key)));
+    }
+
+    private static Map<TrustedReleaseRole, VerifiedRole> verify(PublicKey trusted, byte[] manifest, Path coordinator,
+            Optional<Path> runningWorker, java.util.Set<TrustedReleaseRole> allowed)
+            throws IOException, GeneralSecurityException {
         var deployment = JsonMapperFactory.create().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                 .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .enable(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES)
                 .enable(DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES)
                 .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
-                .readValue(read(manifest), Deployment.class);
+                .readValue(manifest, Deployment.class);
         if (deployment.version() != 1 || deployment.proofs().isEmpty()
                 || deployment.proofs().size() > Math.min(MAX_ROLES, allowed.size())) {
             throw new IllegalArgumentException("Invalid role deployment version or proof count");
@@ -187,8 +197,23 @@ public final class VerifiedRoleDeployment {
     /** Re-read the currently deployed independent measurement authority; absence or replacement is not cached. */
     public static VerifiedRole verifiedGeneratedAnnModel(Path key, Path manifest, Path coordinator)
             throws IOException, GeneralSecurityException {
+        // Single-scope compatibility uses the same bounded, exact manifest verifier as scoped directory reads.
+        if (!Files.isRegularFile(manifest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Missing exact generated ANN scope manifest");
+        }
+        try (var input = Files.newInputStream(manifest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            return verifiedGeneratedAnnModel(key, input, coordinator);
+        }
+    }
+
+    /** An original scoped file already opened beneath a checked operator-owned directory descriptor. */
+    public static VerifiedRole verifiedGeneratedAnnModel(Path key, java.io.InputStream manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var trusted = trustedKey(key);
+        var bytes = manifest.readNBytes(MAX_BYTES + 1);
+        if (bytes.length == 0 || bytes.length > MAX_BYTES) throw new IOException("Invalid deployment file size");
         var role = TrustedReleaseRole.GENERATED_ANN_MODEL_ARTIFACT;
-        return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
+        return verify(trusted, bytes, coordinator, Optional.empty(), Set.of(role)).get(role);
     }
 
     /** Verify the independent generated-value writer against both packaged role artifacts. */

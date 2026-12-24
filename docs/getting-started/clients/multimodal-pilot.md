@@ -1913,3 +1913,34 @@ independently signed, fenced input-roster read and Stage-byte reconciliation.
 The declared model digest is not proof of the provider's actual weight bytes;
 that production qualification requires an independent immutable model artifact
 and serving identity.
+
+For generated ANN deployment, the existing Coordinator option
+`--generated-ann-measurement-release` accepts an independently signed regular
+manifest file for one measurement scope, or an operator-owned evidence directory
+for concurrent scopes. Configure the trust key and authoritative current epoch
+through the existing `--generated-ann-measurement-trust-key` and
+`--generated-ann-measurement-current-epoch` options. Each directory entry is one
+original signed release manifest; the same verifier checks the original loaded
+artifact digest, actual registered Worker inventory, scope, signature, epoch,
+and freshness on every admission. There is no fallback or implicit enumeration.
+
+For a directory entry, `GeneratedAnnModelMeasurement.Scope.evidenceFileName()`
+returns a lowercase SHA-256 filename with `.json` suffix. Its input is the
+following ordered UTF-8 frames, each prefixed with its four-byte big-endian
+byte length: `pangrova.generated-ann.measurement-scope.v1`, tenant, catalog,
+catalog deployment SHA-256, source, snapshot, target, generated artifact,
+generation, manifest SHA-256, logical model, model incarnation, decimal
+configuration version, model deployment, model signature SHA-256. All are
+exact values from the independently measured scope, not values inferred from
+a SQL model alias. Publish each authenticated regular manifest atomically in
+the pre-existing directory; each report must still be within its original
+short lifetime and match the current independent epoch. A different root or
+same name with changed source, model or generation cannot borrow old evidence.
+
+Use a canonical absolute directory on a filesystem supporting secure
+relative directory reads and stable identities. Directory replacement and
+symbolic-link aliases do not qualify; migrate any previous symbolic-link
+release-file path to its regular-file target or an authenticated atomic file
+replacement. Existing regular single-scope manifests require no format change.
+This is measurement lookup and admission, not evidence that a real embedding
+provider, distributed Native execution or production retrieval was qualified.
