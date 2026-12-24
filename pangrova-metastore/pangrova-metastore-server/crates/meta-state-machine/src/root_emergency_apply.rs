@@ -110,3 +110,67 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,applied:Pe
  if old_index_raw.is_some(){batch.delete(Family::Auxiliary,&old_index_key).map_err(err)?}batch.put(Family::Auxiliary,&new_index_key,&OwnerIndex{token:issued,version:next.version}.encode(revision).map_err(err)?).map_err(err)?;batch.put(Family::Auxiliary,&receipt_key,&receipt.encode(budget.max_receipt_payload as usize).map_err(err)?).map_err(err)?;
  let OperationReceipt::RootEmergency(receipt)=receipt else{return Err(err("emergency exact receipt construction failed"))};Ok(TypedResponse::RootEmergency(receipt))
 }
+
+/// Selected original signed recovery admission. ReadyForProposal is not a
+/// successful mutation or authority grant; the sole deterministic stage
+/// revalidates the exact same signed/selected facts and commits atomically.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum EmergencyPreflight{ReadyForProposal,ExactReplay(RootEmergencyReceipt),Rejected(Reject),ArchiveUnavailable}
+/// Read-only, selected current cut. No fake future applied index or write
+/// batch, and no external provider I/O under the selected state guard.
+pub fn prepare_current_emergency(view:&ReadView<'_>,g:u64,before:PersistedLogId,command:&RootEmergencyCommand,authenticated_new_leaf:[u8;32],membership_limits:MembershipLimits,provider:&rustls::crypto::CryptoProvider)->io::Result<EmergencyPreflight>{
+ use EmergencyPreflight::*;
+ let intent=command.intent().map_err(err)?;let op=&intent.operation_id;let scope=ROOT_DIRECTORY_SCOPE;let route=&intent.route;let prev=before.index;
+ if intent.new_administrator.certificate_sha256!=authenticated_new_leaf{return Ok(Rejected(Reject::PermissionDenied))}
+ let marker=RootGenesisCommitment::decode(&need(view,Family::HardState,ROOT_GENESIS_KEY)?).map_err(err)?;
+ if marker.ready.as_ref().is_none_or(|r|!r.ready_at.at_or_before(before))||command.verify(&marker,provider).is_err(){return Ok(Rejected(Reject::PermissionDenied))}
+ let root_key=root_directory_model::scope_key(g,scope).map_err(err)?;let root_raw=need(view,Family::State,&root_key)?;let root=ScopeRoute::decode(&root_raw).map_err(err)?;prior(root.directory_revision,prev)?;
+ if root.state!=RouteState::Active||root.transfer_id.is_some()||root.binding().map_err(err)?!=*route{return Ok(Rejected(Reject::StaleRoute))}
+ let group_key=root_directory_model::group_key(g,&route.group_id).map_err(err)?;let group_raw=need(view,Family::State,&group_key)?;let(gr,group)=GroupDescriptor::decode(&group_raw).map_err(err)?;prior(gr,prev)?;
+ let membership=PersistedStoredMembership::decode(&need(view,Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY)?,membership_limits).map_err(err)?;
+ if group.cluster_incarnation!=route.cluster_incarnation||group.group_id!=route.group_id||group.require_current_membership(&membership,before).is_err(){return Ok(Rejected(Reject::StaleRoute))}
+ let pk=state_model::route_key(g,scope).map_err(err)?;let(pr,physical,activation)=state_model::decode_route(&need(view,Family::State,&pk)?).map_err(err)?;prior(pr,prev)?;
+ if physical!=*route||activation!=1{return Ok(Rejected(Reject::StaleRoute))}
+ let ck=state_model::clock_key(g,scope).map_err(err)?;let(cr,floor)=state_model::decode_clock(&need(view,Family::State,&ck)?).map_err(err)?;prior(cr,prev)?;
+ let now=command.observed_at;if now<floor{return Ok(Rejected(Reject::ClockRegression))}
+ let decision=super::archive_admission_apply::decide_selected(view,g,prev,super::archive_admission_apply::OperationIdentity{scope,operation:op,kind:ReceiptKind::RootEmergency,intent_sha256:intent.digest().map_err(err)?},command.archive_evidence.as_ref(),None)?;
+ let new_key=root_directory_model::actor_enrollment_key(g,intent.new_administrator.certificate_sha256).map_err(err)?;let new_raw=view.read(Family::State,&new_key).map_err(err)?;
+ let new_process=RootActorProcess::for_actor(&intent.new_administrator).map_err(err)?;let new_process_key=new_process.key(g).map_err(err)?;let new_process_raw=view.read(Family::State,&new_process_key).map_err(err)?;
+ match decision{
+  AdmissionDecision::ExactReplay(OperationReceipt::RootEmergency(r))=>{
+   let Some(raw)=new_raw.as_ref()else{return Ok(Rejected(Reject::PermissionDenied))};let(nr,a)=RootActorEnrollment::decode(raw).map_err(err)?;prior(nr,prev)?;
+   let Some(raw)=new_process_raw.as_ref()else{return Err(err("emergency replay missing permanent new process"))};let(pr,index)=RootActorProcess::decode(raw).map_err(err)?;prior(pr,prev)?;
+   if a!=intent.new_administrator||index!=new_process||nr!=r.applied_revision||r.previous_certificate!=intent.old_certificate||r.new_certificate!=a.certificate_sha256||r.previous_enrollment_revision!=intent.old_enrollment_revision||r.anchor.owner_id!=a.logical_id||r.anchor.owner_incarnation!=a.process_incarnation||r.absolute_deadline!=intent.absolute_deadline{return Ok(Rejected(Reject::PermissionDenied))}
+   return Ok(ExactReplay(r))
+  },AdmissionDecision::ExactReplay(_)=>return Err(err("root emergency original receipt kind mismatch")),AdmissionDecision::Conflict=>return Ok(Rejected(Reject::Conflict)),AdmissionDecision::NotAdmittedUnavailable=>return Ok(ArchiveUnavailable),AdmissionDecision::ProvenNewOperation=>(),
+ }
+ if marker.retention_released.is_some()!=intent.post_release.is_some(){return Ok(Rejected(Reject::PermissionDenied))}
+ if new_raw.is_some()||new_process_raw.is_some(){return Ok(Rejected(Reject::Conflict))}
+ let old_key=root_directory_model::actor_enrollment_key(g,intent.old_certificate).map_err(err)?;let Some(old_raw)=view.read(Family::State,&old_key).map_err(err)?else{return Ok(Rejected(Reject::PermissionDenied))};
+ let(or,old)=RootActorEnrollment::decode(&old_raw).map_err(err)?;prior(or,prev)?;let old_process=RootActorProcess::for_actor(&old).map_err(err)?;let pk=old_process.key(g).map_err(err)?;let process_raw=need(view,Family::State,&pk)?;let(pr,index)=RootActorProcess::decode(&process_raw).map_err(err)?;prior(pr,prev)?;
+ if index!=old_process{return Err(err("old root administrator permanent process mismatch"))}
+ if intent.require_old(or,&old,&old_raw,&process_raw).is_err(){return Ok(Rejected(Reject::PermissionDenied))}
+ let rk=snapshot_admin_role::role_key(g,scope).map_err(err)?;let role_raw=view.read(Family::State,&rk).map_err(err)?;
+ if role_raw.as_deref().map(digest)!=intent.old_scope_role_sha256{return Ok(Rejected(Reject::Conflict))}
+ let pk=state_model::archive_retention_key(g,scope).map_err(err)?;let(pr,policy)=ArchiveRetentionPolicy::decode(&need(view,Family::State,&pk)?).map_err(err)?;prior(pr,prev)?;
+ if policy.scope_id!=scope{return Err(err("root emergency policy mismatch"))}
+ let tk=state_model::archive_transfer_key(g,scope).map_err(err)?;let tr=need(view,Family::State,&tk)?;let(trv,transfer)=ArchiveTransferState::decode(&tr,policy.max_object_bytes).map_err(err)?;prior(trv,prev)?;
+ let bk=root_backup_key(g).map_err(err)?;let br=need(view,Family::State,&bk)?;let(brev,backup)=RootBackupTransfer::decode(&br).map_err(err)?;backup.require_applied(brev,before).map_err(err)?;backup.require_owner(&transfer).map_err(err)?;
+ if digest(&tr)!=intent.transfer_sha256||digest(&br)!=intent.backup_transfer_sha256{return Ok(Rejected(Reject::Conflict))}
+ let ak=state_model::authoritative_anchor_key(g,ROOT_RECOVERY_EXECUTION_ID).map_err(err)?;let anchor_raw=view.read(Family::State,&ak).map_err(err)?;let anchor=anchor_raw.as_ref().map(|raw|{let(ar,a)=AnchorState::decode(raw).map_err(err)?;prior(ar,prev)?;Ok::<_,io::Error>((ar,a))}).transpose()?;
+ let ik=state_model::authoritative_owner_index_key(g,&old.logical_id,&old.process_incarnation,ROOT_RECOVERY_EXECUTION_ID).map_err(err)?;let ir=view.read(Family::Auxiliary,&ik).map_err(err)?;let index=ir.as_ref().map(|r|{let(rev,v)=OwnerIndex::decode(r).map_err(err)?;prior(rev,prev)?;Ok::<_,io::Error>((rev,v))}).transpose()?;
+ let nik=state_model::authoritative_owner_index_key(g,&intent.new_administrator.logical_id,&intent.new_administrator.process_incarnation,ROOT_RECOVERY_EXECUTION_ID).map_err(err)?;
+ if view.read(Family::Auxiliary,&nik).map_err(err)?.is_some(){return Ok(Rejected(Reject::Conflict))}
+ let tk=execution_owner_model::token_key(g).map_err(err)?;let(tr,highwater)=ExecutionTokenHighwater::decode(&need(view,Family::State,&tk)?).map_err(err)?;prior(tr,prev)?;
+ if let Some((_,a))=&anchor{highwater.require_issued(a.anchor.fencing_token).map_err(err)?;}
+ let current=match(anchor.as_ref(),anchor_raw.as_deref(),index,ir.as_deref()){(None,None,None,None)=>None,(Some((ar,a)),Some(raw),Some((rr,index)),Some(ir))=>{if *ar!=rr{return Err(err("root emergency original anchor/index outer revision mismatch"))}Some((a,raw,index,ir))},_=>return Err(err("root emergency original anchor/index closure mismatch"))};
+ let(_,issued)=match highwater.issue(){Ok(v)=>v,Err(_)=>return Ok(Rejected(Reject::Capacity))};
+ let next=match intent.next_anchor(&old,current,issued,now){Ok(v)=>v,Err(_)=>return Ok(Rejected(Reject::Conflict))};
+ if let Some(post)=&intent.post_release{
+  if read_post_release_authority_cut(view,g,before,route,&group,&group_raw,post.maintenance_role_expires_at,None)?!=*post||post.maintenance_role_expires_at>next.anchor.expires_at{return Ok(Rejected(Reject::Conflict))}
+  let Some(raw)=role_raw.as_ref()else{return Ok(Rejected(Reject::PermissionDenied))};let slots=meta_protocol::scope_recovery_slots::RecoveryRoleSlots::decode(raw).map_err(err)?;
+  let old=slots.ordinary.as_ref().or(slots.current.as_ref()).ok_or_else(||err("emergency original root role absent"))?;
+  if old.record.credential_sha256!=intent.old_certificate||old.record.actor.fencing_token>=issued{return Ok(Rejected(Reject::Conflict))}
+ }
+ Ok(ReadyForProposal)
+}

@@ -123,6 +123,8 @@ impl<R:meta_service::bootstrap_peer::CommittedRootPeerResolver> BootstrappingHos
     /// Actual membership and exact committed genesis marker remain queryable
     /// even when a prior write reply was unknown; the consumed handle is
     /// never implicitly replaced or replayed.
+    #[cfg(test)]
+    pub(crate) fn weak_owner_for_test(&self)->std::sync::Weak<RunningGroup>{Arc::downgrade(&self.root)}
     pub async fn status(&self)->io::Result<meta_raft::node::RootBootstrapStatus>{
         self.root.bootstrap_marker_status(&self.verified).await
     }

@@ -1914,7 +1914,10 @@ impl StateMachine{
     pub(crate) async fn qualification_records(&self)->io::Result<Vec<(SnapshotFamily,Vec<u8>,Vec<u8>)>>{
         let owner=self.snapshots.clone();
         self.core.run(move|inner|{
-            if owner.limits.max_stream_bytes>16*1024*1024{return Err(err("fixture snapshot byte bound"))}
+            // The complete source/owner fixtures are explicitly bounded at the same 64 MiB
+            // physical stream and uniqueness capacity; this test-only scanner still
+            // enforces the selected product snapshot limits and typed scan.
+            if owner.limits.max_stream_bytes>super::execution_domain_native::FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES{return Err(err("fixture snapshot byte bound"))}
             let view=inner.db.read_view().map_err(ioerr)?;
             let selected=inner.selected(&view)?;
             let mut manifest=SnapshotManifest{cluster_incarnation:owner.cluster.clone(),group_id:owner.group.clone(),

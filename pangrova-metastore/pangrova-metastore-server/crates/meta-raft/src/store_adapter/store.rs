@@ -323,7 +323,7 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
         self.delivery_epoch.store(busy,Ordering::Release);
         let result=self.db.commit_checked(b,||{
             let now=context.clock.now().map_err(|_|meta_storage::GroupError::CommitAdmissionRejected)?;
-            cut.require_time(now).map_err(|_|meta_storage::GroupError::CommitAdmissionRejected)
+            cut.require_purge_time(now).map_err(|_|meta_storage::GroupError::CommitAdmissionRejected)
         });
         *epoch=next;self.delivery_epoch.store(next,Ordering::Release);
         match result.map_err(ioerr)?{CommitOutcome::Applied=>Ok(true),CommitOutcome::CompareFailed=>Ok(false)}
@@ -471,7 +471,7 @@ impl StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
         // in the unapplied retained suffix.
         #[derive(PartialEq,Eq)]
         enum RecoveryPhase{Begin,FloorTerminal(meta_protocol::storage_model::PersistedLogId),ScopeRelease(meta_protocol::storage_model::PersistedLogId),
-            Role(meta_protocol::floor_advance::FloorAdvanceAttempt,Vec<u8>),Grant(meta_protocol::floor_advance::FloorAdvanceAttempt,Vec<u8>,u64),Anchor(Vec<u8>)}
+            Role(meta_protocol::floor_advance::FloorAdvanceAttempt,Vec<u8>),Grant(meta_protocol::floor_advance::FloorAdvanceAttempt,Vec<u8>,u64),Anchor(Vec<u8>),Emergency(Vec<u8>)}
         fn phase(command:&TypedCommand)->io::Result<Option<RecoveryPhase>>{
             use meta_protocol::snapshot_admin_role::{RoleAction,GrantAction};
             Ok(match command{
@@ -483,6 +483,7 @@ impl StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
                 TypedCommand::SnapshotArchiveAdminRole(c)=>{let(i,_)=c.details().map_err(ioerr)?;match i.action{RoleAction::IssueFloorAdvance{attempt,..}=>Some(RecoveryPhase::Role(attempt,i.route.scope_id)),_=>None}},
                 TypedCommand::SnapshotInstallGrant(c)=>{let(i,_)=c.details().map_err(ioerr)?;match i.action{GrantAction::IssueFloorAdvance{attempt,..}=>Some(RecoveryPhase::Grant(attempt,i.route.scope_id,i.target.node_id)),_=>None}},
                 TypedCommand::RootRecoveryAnchor(c)=>Some(RecoveryPhase::Anchor(c.intent().map_err(ioerr)?.operation_id)),
+                TypedCommand::RootEmergency(c)=>Some(RecoveryPhase::Emergency(c.intent().map_err(ioerr)?.operation_id)),
                 _=>None,
             })
         }
@@ -589,8 +590,55 @@ impl StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
                 return Ok(None)
             };
             let repair=super::source_reservation::repair_roster(&view,s.codec.membership_limits())?;
-            let source=super::source_reservation::selected(&view,&command,s.codec.membership_limits(),repair)?;
-            if matches!(&source,super::source_reservation::SourceReservation::Provision{..}|super::source_reservation::SourceReservation::Pending{consumes_next:true,..}){
+            let mut source=super::source_reservation::selected(&view,&command,s.codec.membership_limits(),repair,s.live_recovery.get().map(|v|v.crypto.as_ref()))?;
+            if let super::source_reservation::SourceReservation::SourceImport(reserve)=&mut source{
+                use openraft::entry::EntryPayload;
+                use meta_protocol::{command_model::TypedCommand,root_recovery_anchor::RootRecoveryAnchorAction,state_model::{self,OperationReceipt,ReceiptBudget},root_directory_model::ROOT_DIRECTORY_SCOPE};
+                use super::source_reservation::SourceRepairKind as K;
+                let generation=state_model::decode_active_generation(&view.read(Family::HardState,state_model::ACTIVE_GENERATION_KEY).map_err(ioerr)?.ok_or_else(||err("source special reservation selector absent"))?).map_err(ioerr)?;
+                let applied=meta_protocol::storage_model::PersistedLogId::decode(&view.read(Family::HardState,state_model::LAST_APPLIED_KEY).map_err(ioerr)?.ok_or_else(||err("source special reservation applied absent"))?).map_err(ioerr)?;
+                let original=s.read_entry(&view,reserve.created.index)?;
+                if crate::codec::log_from_library(&original.log_id)!=reserve.created||!matches!(original.payload,EntryPayload::Normal(TypedCommand::RootScope(ref c)) if c.route==reserve.route&&c.intent().is_ok_and(|i|i.spec.policy.scope_id()==meta_protocol::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE)){return Err(err("source special reservation original creation log differs"))}
+                let(_,budget)=ReceiptBudget::decode(&view.read(Family::State,&state_model::receipt_budget_key(generation,ROOT_DIRECTORY_SCOPE).map_err(ioerr)?).map_err(ioerr)?.ok_or_else(||err("source repair original root receipt budget absent"))?).map_err(ioerr)?;
+                let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(ioerr)?.ok_or_else(||err("source repair original signer marker absent"))?).map_err(ioerr)?;
+                let crypto=s.live_recovery.get().ok_or_else(||err("source repair exact current signature provider absent"))?;
+                let mut renew=false;let mut emergency=false;let began=Instant::now();
+                let start=reserve.created.index.checked_add(1).ok_or_else(||err("source special reservation index overflow"))?;
+                let tail=meta.last.as_ref().ok_or_else(||err("source special reservation retained tail absent"))?.index();
+                for index in start..=tail{
+                    if began.elapsed()>=s.limits.recovery_timeout{return Err(err("source special control retained scan deadline"))}
+                    let entry=s.read_entry(&view,index)?;
+                    let control=match entry.payload{
+                        EntryPayload::Normal(TypedCommand::RootRecoveryAnchor(c)) if c.route==reserve.route=>{let i=c.intent().map_err(ioerr)?;if matches!(i.action,RootRecoveryAnchorAction::Renew{..}){Some((K::Renew,i.operation_id.clone(),i.digest().map_err(ioerr)?))}else{None}},
+                        EntryPayload::Normal(TypedCommand::RootEmergency(c))=>{let i=c.intent().map_err(ioerr)?;if i.route==reserve.route&&c.verify(&marker,crypto.crypto.as_ref()).is_ok(){Some((K::Emergency,i.operation_id.clone(),i.digest().map_err(ioerr)?))}else{None}},
+                        _=>None,
+                    };
+                    let Some((kind,op,digest))=control else{continue};
+                    if index>applied.index{return Err(err("original source repair control has unresolved retained outcome"))}
+                    if let Some(raw)=view.read(Family::Auxiliary,&state_model::receipt_key(generation,ROOT_DIRECTORY_SCOPE,&op).map_err(ioerr)?).map_err(ioerr)?{
+                        let receipt=state_model::decode_operation_receipt(&raw,budget.max_receipt_payload as usize,budget.max_roster_anchors as usize).map_err(ioerr)?;
+                        // Exact known receipt proves that original effect,
+                        // not authorization to submit another. A rejected
+                        // physical control/conflicting op still consumed
+                        // retained bytes; it cannot mint reserve credit.
+                        let known=match (&receipt,kind){(OperationReceipt::RootRecoveryAnchor(r),K::Renew)=>r.intent_sha256==digest&&r.operation_id==op,
+                            (OperationReceipt::RootEmergency(r),K::Emergency)=>r.intent_sha256==digest&&r.operation_id==op,_=>false};
+                        let receipt_index=receipt.applied_revision().map_err(ioerr)?;if receipt_index>applied.index{return Err(err("source repair receipt beyond actual applied"))}
+                        // Old exact replay was not a new source recovery
+                        // phase. Its physical bytes remain charged, but
+                        // never consume the dedicated post-create slot.
+                        if known&&receipt_index<=reserve.created.index{continue}
+                    }
+                    match kind{K::Renew=>renew=true,K::Emergency=>emergency=true}
+                }
+                let remaining=u64::from(!renew)+u64::from(!emergency);
+                reserve.remaining=reserve.remaining.checked_add(remaining).ok_or_else(||err("source repair reserved control count overflow"))?;
+                if let Some(kind)=reserve.special{
+                    if match kind{K::Renew=>renew,K::Emergency=>emergency}{return Err(err("original bounded source repair slot already consumed"))}
+                    reserve.consumes_next=true;
+                }
+            }
+            if matches!(&source,super::source_reservation::SourceReservation::Provision{..}|super::source_reservation::SourceReservation::SourceImport(super::source_reservation::SourceImportReserve{consumes_next:true,..})|super::source_reservation::SourceReservation::Pending{consumes_next:true,..}){
                 // The progress/remaining reserve is based on actual applied
                 // state, not a possibly acknowledged-but-unapplied retained
                 // source page or scope creation. Resolve the original log

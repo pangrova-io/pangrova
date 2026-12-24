@@ -92,7 +92,7 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  openssl(dir,&["req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256","-nodes","-subj","/CN=Pangrova Test Root","-keyout","ca.key","-out","ca.pem","-days","1"]);
  private_file(&dir.join("leaf.ext"),b"subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\nbasicConstraints=CA:FALSE\n");
  let sockets=(0..7).map(|_|port()).collect::<Vec<_>>();let addrs=sockets.iter().map(|s|s.local_addr().unwrap()).collect::<Vec<_>>();
- let admin_cert=cert(dir,"admin");let provider_cert=cert(dir,"provider");let mut nodes=Vec::new();
+ let admin_cert=cert(dir,"admin");let recovery_admin=cert(dir,"recovery-admin");let provider_cert=cert(dir,"provider");let mut nodes=Vec::new();
  for n in 0..3u64{
   private(&dir.join(format!("node-{n}")));let leaf=cert(dir,&format!("peer-{n}"));cert(dir,&format!("user-{n}"));
   nodes.push(ReplicaNode{placement:GroupPlacementIdentity{cluster_incarnation:b"actual-signed-root".to_vec(),group_id:b"root".to_vec(),node_id:n,storage_generation:1},
@@ -156,12 +156,17 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
    if all{return}tokio::time::sleep(Duration::from_millis(50)).await;
   }
  }).await.expect("all actual original voters committed Genesis before Ready");
+ let meta_raft::node::RootBootstrapStatus::Committed(genesis)=boots[0].status().await.unwrap()else{panic!("actual committed root genesis boundary")};
+
+ let prior_owners=boots.iter().map(|b|b.weak_owner_for_test()).collect::<Vec<_>>();
  let mut closing=tokio::task::JoinSet::new();for b in boots{closing.spawn(b.shutdown());}while let Some(r)=closing.join_next().await{r.unwrap().unwrap();}
+ assert!(prior_owners.iter().all(|owner|owner.upgrade().is_none()),"stopped root bootstrap retained a physical owner");
  // Ordinary existing-root startup must not disguise actual pending Genesis
  // as Ready. Same original files are then reopened only by explicit signed
  // pending recovery using the still-current original enrollment.
  let denied=config(dir,0,addrs[0],addrs[3],provider,provider_cert).validate().unwrap();
- assert!(runtime::start_existing_root(denied,b"root",b"process-0",Arc::new(CurrentRootAuthority::new(clock.clone())),crypto.clone(),clock.clone()).await.is_err());
+ match runtime::start_existing_root(denied,b"root",b"process-0",Arc::new(CurrentRootAuthority::new(clock.clone())),crypto.clone(),clock.clone()).await{
+  Err(e)=>assert_eq!(e.to_string(),"initial root all-voter readiness pending"),Ok(_)=>panic!("ordinary startup incorrectly accepted pending root")};
  let mut resumes=tokio::task::JoinSet::new();
  for n in 0..3u64{let c=config(dir,n,addrs[n as usize],addrs[3+n as usize],provider,provider_cert).validate().unwrap();let v=verified.clone();let cmd=command.clone();let crypto=crypto.clone();let clock=clock.clone();
   resumes.spawn(async move{runtime::start_root(c,RootStart::ResumePending,v,cmd,format!("process-{n}").as_bytes(),Arc::new(CurrentRootAuthority::new(clock.clone())),clock,crypto).await});
@@ -176,7 +181,9 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  assert!(matches!(leader.root_backup_recovery_status(admin_cert,clock.clone(),deadline).await.unwrap(),RootBackupRecoveryStatus::Idle));
  assert!(!leader.hydrate_current_recovery_floor(deadline).await.unwrap());
  drop(leader);
+ let prior_owners=hosts.iter().map(|h|Arc::downgrade(&h.group(b"root").unwrap())).collect::<Vec<_>>();
  let mut closing=tokio::task::JoinSet::new();for h in hosts{closing.spawn(h.shutdown());}while let Some(r)=closing.join_next().await{r.unwrap().unwrap();}
+ assert!(prior_owners.iter().all(|owner|owner.upgrade().is_none()),"stopped Ready root retained a physical owner");
  advancing.offset.store(181,Ordering::Release);
  assert!(verified.require_current(clock.now().unwrap()).is_err());
  // Actual Ready committed, signed bootstrap now expired, every process stopped, same original local
@@ -191,6 +198,50 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  assert!(matches!(leader.root_backup_recovery_status(admin_cert,clock.clone(),deadline).await.unwrap(),RootBackupRecoveryStatus::Idle));
  assert_eq!(leader.local_root_peer_descriptor().await.unwrap(),descriptor);
  assert!(!leader.hydrate_current_recovery_floor(deadline).await.unwrap());
- drop(leader);let mut closing=tokio::task::JoinSet::new();for h in hosts{closing.spawn(h.shutdown());}while let Some(r)=closing.join_next().await{r.unwrap().unwrap();}
+ // Real dedicated mTLS emergency ingress on the same peer quorum after
+ // the original signed bootstrap expired. The newly presented leaf has
+ // no ordinary root role until the actual signed durable transition.
+ use meta_protocol::{root_emergency::{RootEmergencyIntent,RootEmergencyReceipt},root_directory_model::RootActorProcess,receipt_archive_model::root_backup::RootBackupTransfer,rpc as wire};
+ let route=body.route(genesis.index).unwrap().binding().unwrap();
+ let now=clock.now().unwrap();let status_deadline=ReadDeadline::start(now,shift(now,10)).unwrap();
+ let actor=leader.read_root_recovery_actor(route.clone(),admin_cert,status_deadline,clock.clone()).await.unwrap();
+ assert_eq!(actor.identity.enrollment_revision,genesis.index);
+ let old=body.admin.encode(genesis.index).unwrap();let old_process=RootActorProcess::for_actor(&body.admin).unwrap().encode(genesis.index).unwrap();
+ let a=body.archive().unwrap();let archive_limits=a.retention.limits(&body.receipt_budget).unwrap();
+ let replacement=RootActorEnrollment{certificate_sha256:recovery_admin,logical_id:"recovery-admin".into(),process_incarnation:"recovery-inc".into(),..body.admin.clone()};
+ let emergency=RootEmergencyIntent{route:route.clone(),operation_id:b"original-emergency".to_vec(),root_genesis_sha256:command.digest().unwrap(),signed_manifest_sha256:verified.body_sha256(),old_certificate:admin_cert,old_enrollment_revision:genesis.index,
+  old_enrollment_sha256:Sha256::digest(old).into(),old_process_sha256:Sha256::digest(old_process).into(),old_anchor:None,old_scope_role_sha256:None,
+  transfer_sha256:Sha256::digest(a.transfer.encode(genesis.index,archive_limits.max_object_bytes).unwrap()).into(),
+  backup_transfer_sha256:Sha256::digest(RootBackupTransfer::empty().encode(genesis.index).unwrap()).into(),post_release:None,new_administrator:replacement,
+  not_before:shift(now,-1),absolute_deadline:shift(now,30),lease_millis:60_000};
+ let canonical=emergency.canonical_bytes().unwrap();private_file(&dir.join("emergency.bin"),&canonical);
+ openssl(dir,&["pkeyutl","-sign","-rawin","-inkey","operator.key","-in","emergency.bin","-out","emergency.sig"]);
+ let original=wire::SignedRootEmergencyIntent{canonical_body:canonical,operator_public_key:key.to_vec(),detached_signature:fs::read(dir.join("emergency.sig")).unwrap()};
+ let node=leader.placement().node_id;let idx=hosts.iter().position(|h|h.group(b"root").unwrap().placement().node_id==node).unwrap();
+ let final_owners=hosts.iter().map(|h|Arc::downgrade(&h.group(b"root").unwrap())).collect::<Vec<_>>();
+ let host=hosts.swap_remove(idx);let mut cfg=config(dir,node,addrs[node as usize],addrs[3+node as usize],provider,provider_cert).validate().unwrap();
+ let serving=host.start_user_listener(b"root",cfg.take_user_listener().unwrap(),clock.clone(),crypto.clone()).await.unwrap();
+ async fn client(dir:&Path,leaf:&str,address:SocketAddr)->wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<tonic::transport::Channel>{
+  let tls=tonic::transport::ClientTlsConfig::new().domain_name("127.0.0.1")
+   .ca_certificate(tonic::transport::Certificate::from_pem(fs::read(dir.join("ca.pem")).unwrap()))
+   .identity(tonic::transport::Identity::from_pem(fs::read(dir.join(format!("{leaf}.pem"))).unwrap(),fs::read(dir.join(format!("{leaf}.key"))).unwrap()));
+  let channel=tonic::transport::Endpoint::from_shared(format!("https://{address}")).unwrap().tls_config(tls).unwrap().connect().await.unwrap();
+  wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(channel)
+ }
+ let address=addrs[3+node as usize];let mut wrong=client(dir,"admin",address).await;
+ use wire::root_emergency_recovery_response::Result as Response;
+ assert!(matches!(wrong.recover_root_administrator(wire::RecoverRootAdministratorRequest{original:Some(original.clone())}).await.unwrap().into_inner().result,Some(Response::Unavailable(_))));
+ let mut fresh=client(dir,"recovery-admin",address).await;let mut tampered=original.clone();tampered.detached_signature[0]^=1;
+ assert!(matches!(fresh.recover_root_administrator(wire::RecoverRootAdministratorRequest{original:Some(tampered)}).await.unwrap().into_inner().result,Some(Response::Unavailable(_))));
+ let Some(Response::Receipt(first))=fresh.recover_root_administrator(wire::RecoverRootAdministratorRequest{original:Some(original.clone())}).await.unwrap().into_inner().result else{panic!("actual original signed emergency did not commit")};
+ let receipt=RootEmergencyReceipt::decode(&first.canonical_receipt,RootEmergencyReceipt::MAX_PAYLOAD_BYTES).unwrap();assert_eq!(receipt.new_certificate,recovery_admin);assert_eq!(receipt.previous_certificate,admin_cert);assert_eq!(receipt.intent_sha256,emergency.digest().unwrap());
+ let Some(Response::Receipt(replayed))=fresh.recover_root_administrator(wire::RecoverRootAdministratorRequest{original:Some(original.clone())}).await.unwrap().into_inner().result else{panic!("exact original recovery replay unavailable")};
+ assert_eq!(replayed.canonical_receipt,first.canonical_receipt);
+ let at=shift(clock.now().unwrap(),10);let Some(Response::Receipt(resolved))=fresh.resolve_root_administrator_recovery(wire::ResolveRootAdministratorRecoveryRequest{original:Some(original),absolute_deadline:Some(wire::AnchorInstant{epoch_second:Some(at.epoch_second),nano:Some(at.nano)})}).await.unwrap().into_inner().result else{panic!("exact original current administrator receipt unavailable")};
+ assert_eq!(resolved.canonical_receipt,first.canonical_receipt);
+ let d=ReadDeadline::start(clock.now().unwrap(),shift(clock.now().unwrap(),10)).unwrap();assert!(leader.read_root_recovery_actor(route.clone(),admin_cert,d,clock.clone()).await.is_err());assert!(leader.read_root_recovery_actor(route,recovery_admin,d,clock.clone()).await.is_ok());
+ drop(fresh);drop(wrong);drop(leader);serving.shutdown().await.unwrap();
+ let mut closing=tokio::task::JoinSet::new();for h in hosts{closing.spawn(h.shutdown());}while let Some(r)=closing.join_next().await{r.unwrap().unwrap();}
+ assert!(final_owners.iter().all(|owner|owner.upgrade().is_none()),"stopped emergency serving host retained a physical owner");
  drop(provider_socket);
 }

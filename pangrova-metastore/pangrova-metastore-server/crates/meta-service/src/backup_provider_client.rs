@@ -23,26 +23,29 @@ pub trait CurrentProviderResolver:Send+Sync+'static{
 /// Follower leadership/descriptor are discovery only. Neither can grant a
 /// provider operation without the current root leader's fresh ReadIndex.
 pub struct RootProviderResolver{
- root:Arc<meta_raft::node::RunningGroup>,network:Arc<dyn super::peer_network::RootRecoveryPeerClient>,
+ root:std::sync::Weak<meta_raft::node::RunningGroup>,network:Arc<dyn super::peer_network::RootRecoveryPeerClient>,
  certificate:[u8;32],clock:Arc<dyn TrustedReadClock>,
 }
 impl RootProviderResolver{
  pub fn new(root:Arc<meta_raft::node::RunningGroup>,network:Arc<dyn super::peer_network::RootRecoveryPeerClient>,
   certificate:[u8;32],clock:Arc<dyn TrustedReadClock>)->io::Result<Self>{
-  if certificate==[0;32]{return Err(invalid())}Ok(Self{root,network,certificate,clock})
+  if certificate==[0;32]{return Err(invalid())}// The physical snapshot authority retains the provider client; a
+  // strong resolver backreference would keep its RocksDB owner alive.
+  Ok(Self{root:Arc::downgrade(&root),network,certificate,clock})
  }
 }
 impl CurrentProviderResolver for RootProviderResolver{
  async fn current(&self,deadline:ReadDeadline)->io::Result<ProviderIdentity>{
-  let leader=self.root.observed_leader().await.ok_or_else(invalid)?;
-  let p=if leader==self.root.placement().node_id{
-   self.root.current_backup_provider(self.certificate,deadline,self.clock.clone()).await?.1
+  let root=self.root.upgrade().ok_or_else(invalid)?;
+  let leader=root.observed_leader().await.ok_or_else(invalid)?;
+  let p=if leader==root.placement().node_id{
+   root.current_backup_provider(self.certificate,deadline,self.clock.clone()).await?.1
   }else{
-   let descriptor=self.root.local_root_peer_descriptor().await?;
+   let descriptor=root.local_root_peer_descriptor().await?;
    let remote=descriptor.replica_nodes.iter().find(|n|n.voter&&n.placement.node_id==leader).ok_or_else(invalid)?;
    self.network.provider_role(remote,descriptor.membership_log_id,self.certificate,deadline).await?
   };
-  if self.root.observed_leader().await!=Some(leader)||p.certificate_sha256!=self.certificate{return Err(invalid())}
+  if root.observed_leader().await!=Some(leader)||p.certificate_sha256!=self.certificate{return Err(invalid())}
   check(self.clock.as_ref(),deadline)?;Ok(p)
  }
 }

@@ -22,14 +22,15 @@ pub(crate) fn require_proposal(used:(u64,u64,u64,u64),max_encoded_entry_bytes:us
 /// Reserve the exact bounded complete recovery control roster. One role
 /// and every current voter grant per scope, original two-slot backup
 /// (Begin + 2*(START, Admit, ACK, Confirm) + Finish), maintenance Begin
-/// and Release, anchor renewal, one ordinary root role refresh, one
+/// and Release, anchor renewal, one signed emergency and explicit stale
+/// pending cancellation, one ordinary root role refresh, one
 /// custody Claim, two election blanks and two joint/stable membership
 /// entries. Each independent existing pending target can need one signed
 /// refresh and one activation. Additional failures consume only signed slack.
 pub(crate) fn repair_control_entries(scopes:u64,voters:u64,pending_targets:u64)->io::Result<u64>{
  if scopes==0||![1,3,5].contains(&voters){return Err(io::Error::other("invalid exact physical recovery roster"))}
  scopes.checked_mul(voters.checked_add(1).ok_or_else(||io::Error::other("recovery voter count overflow"))?)
-  .and_then(|n|n.checked_add(19)).and_then(|n|n.checked_add(pending_targets.checked_mul(2)?))
+  .and_then(|n|n.checked_add(21)).and_then(|n|n.checked_add(pending_targets.checked_mul(2)?))
   .ok_or_else(||io::Error::other("bounded recovery control count overflow"))
 }
 pub(crate) fn require_repair_reserve(used:(u64,u64,u64,u64),max_encoded_entry_bytes:usize,scopes:u64,voters:u64,pending_targets:u64)->io::Result<()>{
@@ -42,8 +43,8 @@ pub(crate) fn require_floor_advance_begin(used:(u64,u64,u64,u64),max_encoded_ent
  require_hard(count.checked_add(controls).ok_or_else(||io::Error::other("recovery begin count overflow"))?,bytes.checked_add(controls.checked_mul(charge).ok_or_else(||io::Error::other("recovery begin charge overflow"))?).ok_or_else(||io::Error::other("recovery begin bytes overflow"))?,max_count,max_bytes)
 }
 /// The source provision command must reserve the exact signed count of
-/// bounded original pages, catalog configuration qualification, final source qualification, and one root
-/// recovery-anchor renewal while those pages are imported. Recovery
+/// bounded original pages, catalog configuration qualification, final source qualification, one root
+/// recovery-anchor renewal and one signed emergency while pages are imported. Recovery
 /// controls after import have the independent upper-half reserve below.
 /// Neither pages nor qualification can claim generic privileged capacity.
 pub(crate) fn require_source_provision(
@@ -52,9 +53,9 @@ pub(crate) fn require_source_provision(
     if pages==0||scope_count_after==0||![1,3,5].contains(&voters){return Err(io::Error::other("invalid exact source recovery roster"))}
     let(count,bytes,max_count,max_bytes)=used;
     // Provision + QualifyCatalogConfig + exact pages + VerifyComplete + one bounded root anchor
-    // refresh while importing. Every page/command includes the real maximum
+    // refresh and one signed emergency while importing. Every page/command includes the real maximum
     // canonical encoded entry and the eight-byte physical log key.
-    let ordinary=u64::from(pages).checked_add(4).ok_or_else(||io::Error::other("source ordinary count overflow"))?;
+    let ordinary=u64::from(pages).checked_add(5).ok_or_else(||io::Error::other("source ordinary count overflow"))?;
     let charge=entry_charge(max_encoded_entry_bytes)?;
     let next=count.checked_add(ordinary).ok_or_else(||io::Error::other("source reserved log count overflow"))?;
     let next_bytes=bytes.checked_add(ordinary.checked_mul(charge).ok_or_else(||io::Error::other("source reserved log bytes overflow"))?)
@@ -102,28 +103,28 @@ mod tests{
   assert!(require_proposal((u64::MAX,0,u64::MAX,u64::MAX),8,true).is_err());
  }
  #[test]fn continuous_repair_reserve_and_no_growth_at_exact_begin_boundary(){
-  assert_eq!(repair_control_entries(3,3,2).unwrap(),35);
-  // 35*108 upper-half bytes; continuous ordinary proposal cannot
+  assert_eq!(repair_control_entries(3,3,2).unwrap(),37);
+  // 37*108 upper-half bytes; continuous ordinary proposal cannot
   // consume the lower-half reservation for original recovery.
-  assert!(require_repair_reserve((0,0,70,7560),100,3,3,2).is_ok());
-  assert!(require_repair_reserve((0,0,69,7560),100,3,3,2).is_ok());
-  assert!(require_repair_reserve((0,0,68,7560),100,3,3,2).is_err());
-  assert!(require_repair_reserve((0,0,70,7558),100,3,3,2).is_err());
-  assert!(require_floor_advance_begin((35,3780,70,7560),100,3,3,2).is_ok());
-  assert!(require_floor_advance_begin((36,3780,70,7560),100,3,3,2).is_err());
-  assert!(require_floor_advance_begin((35,3781,70,7560),100,3,3,2).is_err());
+  assert!(require_repair_reserve((0,0,74,7992),100,3,3,2).is_ok());
+  assert!(require_repair_reserve((0,0,73,7992),100,3,3,2).is_ok());
+  assert!(require_repair_reserve((0,0,72,7992),100,3,3,2).is_err());
+  assert!(require_repair_reserve((0,0,74,7990),100,3,3,2).is_err());
+  assert!(require_floor_advance_begin((37,3996,74,7992),100,3,3,2).is_ok());
+  assert!(require_floor_advance_begin((38,3996,74,7992),100,3,3,2).is_err());
+  assert!(require_floor_advance_begin((37,3997,74,7992),100,3,3,2).is_err());
  }
  #[test]fn exact_original_source_pages_and_dynamic_reserve(){
-  // 5 source pages + provision + catalog qualifier + final qualifier + one renewal = 9;
-  // three post-provision scopes x (3 voters+role) +19 recovery controls=31.
+  // 5 source pages + provision + catalog qualifier + final qualifier + one renewal + one emergency = 10;
+  // three post-provision scopes x (3 voters+role) +21 recovery controls=33.
   // Each actual encoded 100-byte entry has an eight-byte key.
-  assert!(require_source_provision((0,0,62,6696),100,5,3,3,0).is_ok());
-  assert!(require_source_provision((23,0,62,6696),100,5,3,3,0).is_err());
-  assert!(require_source_provision((22,22*108,62,6696),100,5,3,3,0).is_ok());
-  assert!(require_source_provision((22,22*108+1,62,6696),100,5,3,3,0).is_err());
-  assert!(require_source_provision((0,0,60,6696),100,5,3,3,0).is_err());
-  assert!(require_source_provision((0,0,62,6694),100,5,3,3,0).is_err());
-  assert!(require_source_provision((0,0,62,6696),100,0,3,3,0).is_err());
+  assert!(require_source_provision((0,0,66,7128),100,5,3,3,0).is_ok());
+  assert!(require_source_provision((24,0,66,7128),100,5,3,3,0).is_err());
+  assert!(require_source_provision((23,23*108,66,7128),100,5,3,3,0).is_ok());
+  assert!(require_source_provision((23,23*108+1,66,7128),100,5,3,3,0).is_err());
+  assert!(require_source_provision((0,0,64,7128),100,5,3,3,0).is_err());
+  assert!(require_source_provision((0,0,66,7126),100,5,3,3,0).is_err());
+  assert!(require_source_provision((0,0,66,7128),100,0,3,3,0).is_err());
   // Old ordinary write cannot consume the exact reserved remaining pages.
   assert!(require_source_pending((20,20*108,50,5400),100,5,false,false).is_err());
   assert!(require_source_pending((20,20*108,50,5400),100,5,false,true).is_err());

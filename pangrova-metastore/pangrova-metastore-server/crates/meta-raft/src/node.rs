@@ -336,6 +336,7 @@ impl RunningGroup{
         let reserved=match &command{
             TypedCommand::RootGenesis(_)|TypedCommand::RootGenesisReady(_)|TypedCommand::RootGenesisRetention(_)|TypedCommand::RootGroup(meta_protocol::group_provision_model::RootGroupCommand::TargetBootstrap{..})=>true,
             TypedCommand::RootRecoveryAnchor(c)=>c.route.scope_id==ROOT_DIRECTORY_SCOPE,
+            TypedCommand::RootEmergency(c)=>c.intent().map_err(err)?.route.scope_id==ROOT_DIRECTORY_SCOPE,
             TypedCommand::RootActor(c) if c.route.scope_id==ROOT_DIRECTORY_SCOPE=>match &c.intent.change{
                 RootActorChange::Enroll(enrollment)=>enrollment.role==RootActorRole::BackupProvider,
                 RootActorChange::Revoke{certificate,expected_revision}=>self.state.qualified_backup_provider_for_revoke(self.receiver.db_for_startup(),*certificate,*expected_revision).await?,
@@ -691,6 +692,8 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
 }
 
 mod root_backup_provider;
+mod root_emergency;
+pub use root_emergency::{SignedRootEmergencyIntent,OriginalEmergencyReceipt};
 pub use root_backup_provider::BackupPutAdmission;
 pub use crate::state_machine::root_backup_read::{BackupAuthorityClaim,BackupAuthorityObservation,BackupSlotClaim,BackupStartedClaim,BackupVerifyClaim,BackupRangeClaim,BackupRangeSelection,CapturedWitnessPreflight};
 

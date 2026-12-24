@@ -22,13 +22,14 @@ impl Fixture{
  fn new()->Self{
   let path=std::env::temp_dir().join(format!("meta-archive-positive-{}-{}",std::process::id(),ID.fetch_add(1,Ordering::Relaxed)));let mut d=fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;d.mode(0o700);}d.create(&path).unwrap();let path=fs::canonicalize(path).unwrap();
   let dir=GroupDirectory::new(&path,std::ffi::OsStr::new("db")).unwrap();let membership=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};let features=1|4|8|32|64|128|256;let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership,supported_features:features};
-  Self{path,dir,place:GroupPlacementIdentity{cluster_incarnation:b"actual-archive-positive".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1},batch:BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap(),entry,apply:ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:32,scan_bytes:8*1024*1024},snapshot:SnapshotLimits{membership,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:16*1024*1024,max_key_bytes:16375,max_value_bytes:4*1024*1024},runtime:SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:16*1024*1024},crypto:Arc::new(rustls::crypto::aws_lc_rs::default_provider())}
+  Self{path,dir,place:GroupPlacementIdentity{cluster_incarnation:b"actual-archive-positive".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1},batch:BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap(),entry,apply:ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:32,scan_bytes:8*1024*1024},snapshot:SnapshotLimits{membership,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:super::execution_domain_native::FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES,max_key_bytes:16375,max_value_bytes:4*1024*1024},runtime:SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:usize::try_from(super::execution_domain_native::FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES).unwrap()},crypto:Arc::new(rustls::crypto::aws_lc_rs::default_provider())}
  }
- async fn qualified(&self)->(GroupDb,StateMachine,QualifiedExecutionFixture){
+ #[inline(never)]
+ fn qualified(&self)->::std::pin::Pin<Box<dyn ::std::future::Future<Output=(GroupDb,StateMachine,QualifiedExecutionFixture)>+Send+'_>>{Box::pin(async move{
   let(db,mut sm)=StateMachine::create_new(&self.dir,&self.place,self.batch,self.entry,self.apply,self.snapshot,self.runtime,Arc::new(tokio::sync::Semaphore::new(2)),self.crypto.clone()).await.unwrap();
   let(root,_)=root::qualify_initial_root_replicated_at_with_signer(&db,&mut sm,&self.place,&mut [],self.entry.membership,self.apply,self.snapshot,t(0),sha(&root_operator()),1).await;
   let execution=qualify_execution_domain(&db,&mut sm,&self.place,root,self.entry.membership,self.snapshot,self.apply,&self.crypto).await;(db,sm,execution)
- }
+ })}
  async fn reopen(&self)->(GroupDb,StateMachine){let db=GroupDb::open_existing(&self.dir,&physical_identity(&self.place).unwrap(),self.batch).unwrap();let sm=StateMachine::claim(db.clone(),self.batch,self.entry,self.apply,self.snapshot,self.runtime,Arc::new(tokio::sync::Semaphore::new(2)),&self.place,self.crypto.clone()).await.unwrap();(db,sm)}
 }
 impl Drop for Fixture{fn drop(&mut self){fs::remove_dir_all(&self.path).unwrap();}}
@@ -63,7 +64,8 @@ struct Page(ImmutableObjectRef,Vec<u8>);impl OriginalIndexReader for Page{fn rea
 fn target(db:&GroupDb,kind:SlotKind,bytes:&[u8])->ImmutableObjectTarget{let s=transfer(db);ImmutableObjectTarget{provider:s.namespace.provider,scope_sha256:s.namespace.scope_sha256,object_key:s.next_key(kind).unwrap(),size_bytes:bytes.len()as i64,content_sha256:sha(bytes)}}
 fn object(t:&ImmutableObjectTarget,version:&str)->ImmutableObjectRef{ImmutableObjectRef{provider:t.provider,scope_sha256:t.scope_sha256,object_key:t.object_key.clone(),version_id:version.into(),size_bytes:t.size_bytes,content_sha256:t.content_sha256}}
 fn fixed(o:&ImmutableObjectRef,at:i64,l:ArchiveLimits)->FixedRetentionEvidence{FixedRetentionEvidence::from_provider_observation(o,t(at),t(200),t(300),l.max_object_bytes).unwrap()}
-async fn prepare(f:&Fixture)->(GroupDb,StateMachine,QualifiedExecutionFixture,ArchiveAuthority,Vec<u8>,Vec<u8>,ArchiveAdmissionEvidence){
+#[inline(never)]
+fn prepare(f:&Fixture)->::std::pin::Pin<Box<dyn ::std::future::Future<Output=(GroupDb,StateMachine,QualifiedExecutionFixture,ArchiveAuthority,Vec<u8>,Vec<u8>,ArchiveAdmissionEvidence)>+Send+'_>>{Box::pin(async move{
  let(db,mut sm,mut e)=f.qualified().await;let who=e.root.actor.actor.clone();let credential=e.root.actor.credential_sha256;
  let actor=scoped_role(&db,&mut sm,&mut e,who,credential,None,5).await;
  let TypedResponse::ExecutionOwner(acquired)=e.operation(&db,&sm,b"acquire", "parent",ExecutionAction::AcquireFresh{lease_millis:60_000},6,20).await else{panic!("actual nonempty acquire")};assert!(matches!(acquired.outcome,ExecutionOwnerOutcome::Anchor{..}));
@@ -72,7 +74,7 @@ async fn prepare(f:&Fixture)->(GroupDb,StateMachine,QualifiedExecutionFixture,Ar
  let c=renew(&e,b"later",30,80,Some(evidence.clone()));assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ExecutionOwner(_)));assert_eq!(budget(&db).used_count,3);
  let c=control(&db,&e.route,&actor,ArchiveAction::AdvanceWatermark,30);denied(apply(&sm,&mut e,c).await);
  (db,sm,e,actor,raw,acquired,evidence)
-}
+})}
 async fn issue_and_start(f:&Fixture,db:&GroupDb,sm:&mut StateMachine,e:&mut QualifiedExecutionFixture,actor:&ArchiveAuthority,raw:&[u8])->(u64,ImmutableObjectRef){
  let minimum=crate::codec::log_from_library(&sm.applied_state().await.unwrap().0.unwrap());let backup=current_backup(f,db,sm,e,minimum,30,190,&[]).await;let c=control(db,&e.route,actor,ArchiveAction::IssueSafetyBarrier{backup},30);updated(apply(sm,e,c).await);
  let c=control(db,&e.route,actor,ArchiveAction::AdvanceWatermark,30);updated(apply(sm,e,c).await);
@@ -84,7 +86,8 @@ async fn issue_and_start(f:&Fixture,db:&GroupDb,sm:&mut StateMachine,e:&mut Qual
  assert_eq!(value(db,Family::Auxiliary,&state_model::receipt_key(generation(db),scope(),b"old").unwrap()),raw);
  (sequence,chunk)
 }
-pub(super) async fn actual_archive_control_root_cas_and_hot_miss_fail_closed(){
+#[inline(never)]
+pub(super) fn actual_archive_control_root_cas_and_hot_miss_fail_closed()->::std::pin::Pin<Box<dyn ::std::future::Future<Output=()>+Send>>{Box::pin(async move{
  let f=Fixture::new();let(db,mut sm,mut e,actor,raw,acquired,evidence)=prepare(&f).await;let(sequence,chunk)=issue_and_start(&f,&db,&mut sm,&mut e,&actor,&raw).await;let (root,l)=archive_root(&db);
  let c=control(&db,&e.route,&actor,ArchiveAction::Acknowledge{sequence,kind:SlotKind::Receipt,original:chunk.clone()},30);updated(apply(&sm,&mut e,c).await);
  let c=control(&db,&e.route,&actor,ArchiveAction::Confirm{sequence,kind:SlotKind::Receipt,original:chunk.clone(),observed_sha256:sha(&raw),retention:fixed(&chunk,30,l)},30);updated(apply(&sm,&mut e,c).await);
@@ -101,7 +104,7 @@ pub(super) async fn actual_archive_control_root_cas_and_hot_miss_fail_closed(){
  let view=db.read_view().unwrap();let recovered=meta_state_machine::decide_selected(&view,generation(&db),e.root.next_index-1,meta_state_machine::OperationIdentity{scope:scope(),operation:b"old",kind:ReceiptKind::ExecutionOwner,intent_sha256:receipt.intent_sha256().unwrap()},Some(&archived),None).unwrap();assert_eq!(recovered,meta_protocol::receipt_archive_model::retention::AdmissionDecision::ExactReplay(receipt));drop(view);
  let path=read_path(&root,&transferred,scope(),b"next",&mut reader,l,PathReadLimits{max_page_reads:2,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();let absent=ArchiveAdmissionEvidence::from_proof(&ArchiveAdmissionProof{membership:path.proof().unwrap(),archived_receipt_bytes:None},l).unwrap();let c=renew(&e,b"next",31,40,Some(absent));assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ExecutionOwner(_)));
  let records=sm.qualification_records().await.unwrap();drop(sm);drop(db);let(db,sm)=f.reopen().await;assert_eq!(sm.qualification_records().await.unwrap(),records);drop(sm);drop(db);
-}
+})}
 /// Original independently signed operator recovery request against the exact
 /// current root/admin/anchor/process/transfer state. Current product pre-release
 /// restriction rejects it until genuine post-release higher-fence authority
@@ -116,7 +119,8 @@ async fn higher_fence(f:&Fixture,db:&GroupDb,sm:&StateMachine,e:&mut QualifiedEx
  let reply=apply(sm,e,TypedCommand::RootEmergency(c)).await;let TypedResponse::RootEmergency(r)=reply else{panic!("actual post-release signed higher-fence recovery required: {reply:?}")};assert!(r.anchor.fencing_token>a.anchor.fencing_token);let holder=ArchiveActor{execution_id:r.anchor.execution_id,owner_id:r.anchor.owner_id,owner_incarnation:r.anchor.owner_incarnation,fencing_token:r.anchor.fencing_token};
  let roles=meta_protocol::scope_recovery_slots::RecoveryRoleSlots::decode(&value(db,Family::State,&meta_protocol::snapshot_admin_role::role_key(g,ROOT_DIRECTORY_SCOPE).unwrap())).unwrap();let current=roles.root_ordinary().unwrap();assert_eq!(current.record.actor,holder);assert_eq!(current.record.credential_sha256,[19;32]);e.root.actor=ArchiveAuthority{actor:holder.clone(),credential_sha256:[19;32],scoped_role_sha256:current.record_sha256().unwrap()};e.root.floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&value(db,Family::State,&meta_protocol::group_recovery_floor::group_recovery_floor_key(g).unwrap())).unwrap();assert!(e.root.floor.invalidated_at.is_some());holder
 }
-pub(super) async fn actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack(){
+#[inline(never)]
+pub(super) fn actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack()->::std::pin::Pin<Box<dyn ::std::future::Future<Output=()>+Send>>{Box::pin(async move{
  let f=Fixture::new();let(db,mut sm,mut e,actor,raw,acquired,_)=prepare(&f).await;let(sequence,chunk)=issue_and_start(&f,&db,&mut sm,&mut e,&actor,&raw).await;let old_transfer=transfer(&db);
  let holder=higher_fence(&f,&db,&sm,&mut e).await;let maintenance=e.root.actor.clone();
  let c=control(&db,&e.route,&maintenance,ArchiveAction::ClaimRecovery{sequence},31);updated(apply(&sm,&mut e,c).await);
@@ -133,12 +137,14 @@ pub(super) async fn actual_archive_higher_fence_rebind_holds_unknown_until_exact
  assert_eq!(value(&db,Family::Auxiliary,&state_model::receipt_key(generation(&db),scope(),b"old").unwrap()),raw);assert_eq!(value(&db,Family::Auxiliary,&state_model::receipt_key(generation(&db),scope(),b"acquire").unwrap()),acquired);
  let c=control(&db,&e.route,&authority,ArchiveAction::Confirm{sequence,kind:SlotKind::Receipt,original:chunk.clone(),observed_sha256:sha(&raw),retention:fixed(&chunk,31,l)},31);updated(apply(&sm,&mut e,c).await);
  let records=sm.qualification_records().await.unwrap();drop(sm);drop(db);let(db,sm)=f.reopen().await;assert_eq!(sm.qualification_records().await.unwrap(),records);drop(sm);drop(db);
-}
+})}
 
 /// Independent physical replicas may have different local snapshot selectors;
 /// deterministic committed S19 safety must use the exact same logical floor.
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
-async fn actual_archive_safety_is_independent_of_replica_local_snapshot_selection(){
+async fn actual_archive_safety_is_independent_of_replica_local_snapshot_selection(){let future=archive_safety_replica_body();assert!(::std::mem::size_of_val(&future)<=64);future.await}
+#[inline(never)]
+fn archive_safety_replica_body()->::std::pin::Pin<Box<dyn ::std::future::Future<Output=()>+Send>>{Box::pin(async move{
  use crate::{codec::MetaConfig,store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec},live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
  use openraft::{storage::{RaftLogStorage,IOFlushed,RaftSnapshotBuilder},type_config::TypeConfigExt};
  struct Clock;impl super::TrustedReadClock for Clock{fn now(&self)->std::io::Result<InstantValue>{Ok(t(30))}}
@@ -165,4 +171,4 @@ async fn actual_archive_safety_is_independent_of_replica_local_snapshot_selectio
  let c=control(&db1,&e.route,&authority,ArchiveAction::IssueSafetyBarrier{backup},30);updated(root::apply_replicated(&[&sm1,&sm2,&sm3],&mut entries,e.root.next_index,c).await);
  let key=state_model::archive_safety_key(g,scope()).unwrap();let exact=value(&db1,Family::State,&key);assert_eq!(value(&db2,Family::State,&key),exact);assert_eq!(value(&db3,Family::State,&key),exact);assert_eq!(db1.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).unwrap(),local);
  drop(store);drop(sm1);drop(sm2);drop(sm3);drop(db1);drop(db2);drop(db3);
-}
+})}

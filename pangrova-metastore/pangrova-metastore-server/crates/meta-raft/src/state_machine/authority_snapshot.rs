@@ -182,7 +182,18 @@ pub(super) fn closure(view:&ReadView<'_>,g:u64,m:&SnapshotManifest,rec:&Validate
     if !p.created.at_or_before(applied)||p.route!=root.binding().map_err(err)?||!root.permits_ordinary(&p.route).map_err(err)?{return Err(err("floor maintenance pending root lineage differs"))}
    },
    DirectoryRelativeValue::ScopeRecoveryQualified(q)=>q.require_route(&scope(view,g,m,&q.route.scope_id)?,m.last_applied.ok_or_else(||err("scope qualified lacks applied boundary"))?).map_err(err)?,
-   DirectoryRelativeValue::GroupRecoveryFloor(floor)=>floor.require_applied(m.last_applied.ok_or_else(||err("group recovery floor lacks applied boundary"))?).map_err(err)?,
+   DirectoryRelativeValue::GroupRecoveryFloor(floor)=>{
+    let applied=m.last_applied.ok_or_else(||err("group recovery floor lacks applied boundary"))?;
+    floor.require_applied(applied).map_err(err)?;
+    let mut maximum=0u64;
+    for captured in &floor.captured_archive.scopes{
+     let key=state_model::archive_retention_key(g,&captured.route.scope_id).map_err(err)?;
+     let (revision,policy)=meta_protocol::receipt_archive_model::retention::ArchiveRetentionPolicy::decode(&get(view,Family::State,key)?).map_err(err)?;
+     if revision>applied.index||policy.scope_id!=captured.route.scope_id{return Err(err("recovery floor original scope retention policy differs"))}
+     maximum=maximum.max(policy.min_archive_protection_millis);
+    }
+    if maximum!=floor.max_archive_protection_millis{return Err(err("recovery floor exact maximum signed scope retention policy differs"))}
+   },
    DirectoryRelativeValue::GroupProvision(w)=>{
     use meta_protocol::group_provision_model::GroupProvisionWitness;
     let applied=m.last_applied.ok_or_else(||err("group witness lacks selected applied"))?;

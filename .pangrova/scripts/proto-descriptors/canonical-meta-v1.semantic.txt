@@ -913,6 +913,32 @@ file {
     oneof_decl { name: "result" }
   }
   message_type {
+    name: "SignedRootEmergencyIntent"
+    field { name: "canonical_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalBody" }
+    field { name: "operator_public_key" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operatorPublicKey" }
+    field { name: "detached_signature" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "detachedSignature" }
+  }
+  message_type {
+    name: "RecoverRootAdministratorRequest"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SignedRootEmergencyIntent" json_name: "original" }
+  }
+  message_type {
+    name: "ResolveRootAdministratorRecoveryRequest"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SignedRootEmergencyIntent" json_name: "original" }
+    field { name: "absolute_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+  }
+  message_type {
+    name: "RootEmergencyRecoveryReceipt"
+    field { name: "canonical_receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalReceipt" }
+    field { name: "observed_applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "observedApplied" }
+  }
+  message_type {
+    name: "RootEmergencyRecoveryResponse"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootEmergencyRecoveryReceipt" oneof_index: 0 json_name: "receipt" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootRecoveryUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
     name: "MetaBackupObjectTarget"
     field { name: "provider" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.MetaBackupObjectProvider" json_name: "provider" }
     field { name: "provider_scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "providerScopeSha256" }
@@ -2618,6 +2644,8 @@ file {
     method { name: "ReadRootSnapshotSlot" input_type: ".pangrova.protocol.meta.v1.ReadRootSnapshotSlotRequest" output_type: ".pangrova.protocol.meta.v1.ReadRootSnapshotSlotResponse" }
     method { name: "MutateRootRecovery" input_type: ".pangrova.protocol.meta.v1.RootRecoveryMutationRequest" output_type: ".pangrova.protocol.meta.v1.RootRecoveryMutationResponse" }
     method { name: "ResolveRootRecoveryOperation" input_type: ".pangrova.protocol.meta.v1.ResolveRootRecoveryOperationRequest" output_type: ".pangrova.protocol.meta.v1.ResolveRootRecoveryOperationResponse" }
+    method { name: "RecoverRootAdministrator" input_type: ".pangrova.protocol.meta.v1.RecoverRootAdministratorRequest" output_type: ".pangrova.protocol.meta.v1.RootEmergencyRecoveryResponse" }
+    method { name: "ResolveRootAdministratorRecovery" input_type: ".pangrova.protocol.meta.v1.ResolveRootAdministratorRecoveryRequest" output_type: ".pangrova.protocol.meta.v1.RootEmergencyRecoveryResponse" }
   }
   service {
     name: "MetaBackupOperationAuthorityService"

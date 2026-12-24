@@ -58,11 +58,29 @@ fn status(outcome:Result<(RootControlOperationStatus,Vec<u8>,[u8;32]),ReadFailur
 pub struct RootRecoveryService{root:Arc<RunningGroup>,clock:Arc<dyn TrustedReadClock>,admission:Arc<Semaphore>}
 impl RootRecoveryService{
  pub fn new(root:Arc<RunningGroup>,clock:Arc<dyn TrustedReadClock>,admission:Arc<Semaphore>)->Self{Self{root,clock,admission}}
- pub fn into_server(self)->wire::root_recovery_control_service_server::RootRecoveryControlServiceServer<Self>{wire::root_recovery_control_service_server::RootRecoveryControlServiceServer::new(self).max_decoding_message_size(LIMIT).max_encoding_message_size(LIMIT)}
+ pub fn into_server(self)->RootRecoveryTransport{RootRecoveryTransport::new(self)}
  fn deadline(&self,absolute:meta_protocol::command_model::InstantValue)->Result<ReadDeadline,ReadFailure>{let now=self.clock.now().map_err(|_|ReadFailure::Unavailable)?;ReadDeadline::start(now,absolute).map_err(|e|match e{DeadlineFailure::Exceeded=>ReadFailure::DeadlineExceeded,DeadlineFailure::ClockRegressed=>ReadFailure::Unavailable})}
 }
 #[tonic::async_trait]
 impl wire::root_recovery_control_service_server::RootRecoveryControlService for RootRecoveryService{
+ async fn recover_root_administrator(&self,request:Request<wire::RecoverRootAdministratorRequest>)->Result<Response<wire::RootEmergencyRecoveryResponse>,Status>{
+  let presented=certificate(&request)?;let signed=emergency_input(required(request.into_inner().original,"original bounded operator-signed intent")?)?;
+  let result=async{
+   let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;
+   let intent=signed.details(presented)?;let deadline=self.deadline(intent.absolute_deadline)?;
+   self.root.recover_root_administrator(signed,presented,deadline,self.clock.clone()).await
+  }.await;Ok(Response::new(emergency_output(result)))
+ }
+ async fn resolve_root_administrator_recovery(&self,request:Request<wire::ResolveRootAdministratorRecoveryRequest>)->Result<Response<wire::RootEmergencyRecoveryResponse>,Status>{
+  let presented=certificate(&request)?;let raw=request.into_inner();let signed=emergency_input(required(raw.original,"original bounded operator-signed intent")?)?;
+  let absolute=time(required(raw.absolute_deadline,"current status deadline")?)?;
+  let result=async{
+   let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;
+   let deadline=self.deadline(absolute)?;
+   self.root.resolve_root_administrator_recovery(signed,presented,deadline,self.clock.clone()).await
+  }.await;Ok(Response::new(emergency_output(result)))
+ }
+
  async fn read_root_snapshot_slot(&self,request:Request<wire::ReadRootSnapshotSlotRequest>)->Result<Response<wire::ReadRootSnapshotSlotResponse>,Status>{
   use meta_raft::state_machine::RootSnapshotSlot;use wire::{read_root_snapshot_slot_request::Slot as Input,root_snapshot_slot_observation::Slot as Output,read_root_snapshot_slot_response::Result as W};let certificate=certificate(&request)?;let w=request.into_inner();let root_route=route(required(w.root_route,"root route")?)?;let target_route=route(required(w.target_route,"target scope route")?)?;let absolute=time(required(w.absolute_deadline,"snapshot slot read deadline")?)?;let attempt=match w.expected_pending{None=>None,Some(wire::read_root_snapshot_slot_request::ExpectedPending::ExpectedAttempt(v))=>Some(meta_raft::state_machine::RootSnapshotPendingAttempt::Scope(recovery_attempt(v)?)),Some(wire::read_root_snapshot_slot_request::ExpectedPending::ExpectedFloorAdvance(v))=>Some(meta_raft::state_machine::RootSnapshotPendingAttempt::Floor(floor_attempt(v)?))};let slot=match required(w.slot,"exact snapshot slot")?{Input::Role(_)=>RootSnapshotSlot::Role,Input::Grant(p)=>RootSnapshotSlot::Grant(target(p)?)};
   let result=async{let _permit=self.admission.try_acquire().map_err(|_|ReadFailure::Unavailable)?;let d=self.deadline(absolute)?;let v=self.root.read_root_snapshot_slot(root_route,target_route,slot,attempt,certificate,d,self.clock.clone()).await?;let slot=match v.slot{RootSnapshotSlot::Role=>Output::Role(wire::RootSnapshotRoleSlot{}),RootSnapshotSlot::Grant(p)=>Output::Grant(wire_snapshot_target(p))};Ok(W::Observation(wire::RootSnapshotSlotObservation{route:Some(wire_route(v.route)),applied:Some(wire_log(v.applied)),observed_at:Some(wire_time(v.observed)),slot:Some(slot),current:v.current.map(wire_snapshot_version),pending:v.pending.map(wire_snapshot_version),ordinary_scoped:v.ordinary_scoped.map(wire_snapshot_version)}))}.await.unwrap_or_else(|e|W::Unavailable(failure(e)));Ok(Response::new(wire::ReadRootSnapshotSlotResponse{result:Some(result)}))
@@ -71,4 +89,41 @@ impl wire::root_recovery_control_service_server::RootRecoveryControlService for 
  async fn read_root_recovery_actor(&self,request:Request<wire::ReadRootRecoveryActorRequest>)->Result<Response<wire::ReadRootRecoveryActorResponse>,Status>{use wire::read_root_recovery_actor_response::Result as W;let cert=certificate(&request)?;let w=request.into_inner();let route=route(required(w.route,"route presence")?)?;let absolute=time(required(w.absolute_deadline,"deadline presence")?)?;let deadline=match self.deadline(absolute){Ok(v)=>v,Err(e)=>return Ok(Response::new(wire::ReadRootRecoveryActorResponse{result:Some(W::Unavailable(failure(e)))}))};let Ok(_permit)=self.admission.try_acquire()else{return Ok(Response::new(wire::ReadRootRecoveryActorResponse{result:Some(W::Unavailable(failure(ReadFailure::Unavailable)))}))};let result=match self.root.read_root_recovery_actor(route,cert,deadline,self.clock.clone()).await{Ok(a)=>W::Actor(wire::CurrentRootRecoveryActor{route:Some(wire_route(a.route)),certificate_sha256:a.identity.certificate_sha256.to_vec(),enrollment_revision:Some(a.identity.enrollment_revision),logical_id:a.logical_id,process_incarnation:a.process_incarnation,applied:Some(wire_log(a.applied)),observed_at:Some(wire_time(a.observed))}),Err(e)=>W::Unavailable(failure(e))};Ok(Response::new(wire::ReadRootRecoveryActorResponse{result:Some(result)}))}
  async fn mutate_root_recovery(&self,request:Request<wire::RootRecoveryMutationRequest>)->Result<Response<wire::RootRecoveryMutationResponse>,Status>{let cert=certificate(&request)?;let w=decode(request.into_inner())?;let deadline=match self.deadline(w.absolute_deadline){Ok(v)=>v,Err(e)=>return Ok(Response::new(mutation(Err(e))))};let Ok(_permit)=self.admission.try_acquire()else{return Ok(Response::new(mutation(Err(ReadFailure::Unavailable))))};Ok(Response::new(mutation(self.root.mutate_root_recovery(w,cert,deadline,self.clock.clone()).await)))}
  async fn resolve_root_recovery_operation(&self,request:Request<wire::ResolveRootRecoveryOperationRequest>)->Result<Response<wire::ResolveRootRecoveryOperationResponse>,Status>{let cert=certificate(&request)?;let w=request.into_inner();let original=decode(required(w.original,"original root mutation presence")?)?;if original.operation_id.is_none(){return Err(invalid("only original actor/anchor/scope operation status has shared receipt"))}let absolute=time(required(w.status_deadline,"status deadline presence")?)?;let deadline=match self.deadline(absolute){Ok(v)=>v,Err(e)=>return Ok(Response::new(status(Err(e))))};let Ok(_permit)=self.admission.try_acquire()else{return Ok(Response::new(status(Err(ReadFailure::Unavailable))))};let result=self.root.resolve_root_recovery_operation(original,cert,deadline,self.clock.clone()).await;Ok(Response::new(status(result)))}
+}
+
+fn emergency_input(v:wire::SignedRootEmergencyIntent)->Result<meta_raft::node::SignedRootEmergencyIntent,Status>{
+ if v.canonical_body.is_empty()||v.canonical_body.len()>meta_protocol::root_emergency::MAX_EMERGENCY_BODY_BYTES||v.detached_signature.len()!=64{return Err(invalid("invalid original signed emergency body/signature"))}
+ Ok(meta_raft::node::SignedRootEmergencyIntent{canonical_body:v.canonical_body,operator_key:hash(v.operator_public_key,"operator public key")?,detached_signature:v.detached_signature})
+}
+fn emergency_output(result:Result<meta_raft::node::OriginalEmergencyReceipt,ReadFailure>)->wire::RootEmergencyRecoveryResponse{
+ use wire::root_emergency_recovery_response::Result as W;
+ let result=match result{
+  Ok(value)=>match value.receipt.encode(meta_protocol::root_emergency::RootEmergencyReceipt::MAX_PAYLOAD_BYTES){
+   Ok(canonical_receipt)=>W::Receipt(wire::RootEmergencyRecoveryReceipt{canonical_receipt,observed_applied:Some(wire_log(value.observed_applied))}),
+   Err(_)=>W::Unavailable(failure(ReadFailure::Unavailable)),
+  },Err(e)=>W::Unavailable(failure(e)),
+ };
+ wire::RootEmergencyRecoveryResponse{result:Some(result)}
+}
+// Exact emergency signed request may be larger than ordinary root control.
+// Both generated decoder views share the same original service/admission.
+use std::{convert::Infallible,task::{Context,Poll}};
+use tonic::{body::Body as TonicBody,codegen::{Body,BoxFuture,Service,StdError,http},server::NamedService};
+type RootControlServer=wire::root_recovery_control_service_server::RootRecoveryControlServiceServer<RootRecoveryService>;
+#[derive(Clone)]
+pub struct RootRecoveryTransport{ordinary:RootControlServer,emergency:RootControlServer}
+impl RootRecoveryTransport{
+ fn new(service:RootRecoveryService)->Self{let owner=Arc::new(service);Self{
+  ordinary:RootControlServer::from_arc(owner.clone()).max_decoding_message_size(LIMIT).max_encoding_message_size(LIMIT),
+  emergency:RootControlServer::from_arc(owner).max_decoding_message_size(meta_protocol::root_emergency::MAX_EMERGENCY_BODY_BYTES+4096).max_encoding_message_size(LIMIT),
+ }}
+}
+impl NamedService for RootRecoveryTransport{const NAME:&'static str=<RootControlServer as NamedService>::NAME;}
+impl<B:Body+Send+'static> Service<http::Request<B>> for RootRecoveryTransport where B::Error:Into<StdError>+Send+'static{
+ type Response=http::Response<TonicBody>;type Error=Infallible;type Future=BoxFuture<Self::Response,Self::Error>;
+ fn poll_ready(&mut self,_:&mut Context<'_>)->Poll<Result<(),Self::Error>>{Poll::Ready(Ok(()))}
+ fn call(&mut self,req:http::Request<B>)->Self::Future{match req.uri().path(){
+  "/pangrova.protocol.meta.v1.RootRecoveryControlService/RecoverRootAdministrator"|"/pangrova.protocol.meta.v1.RootRecoveryControlService/ResolveRootAdministratorRecovery"=>self.emergency.call(req),
+  _=>self.ordinary.call(req),
+ }}
 }

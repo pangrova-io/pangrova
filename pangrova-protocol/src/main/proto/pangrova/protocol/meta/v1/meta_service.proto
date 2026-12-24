@@ -581,12 +581,38 @@ message ReadRootRecoveryActorResponse {
     RootRecoveryUnavailable unavailable = 2;
   }
 }
+// Signed emergency administration is a distinct operator intent, not
+// ordinary current-admin mutation. Actual mTLS leaf is supplied by ingress.
+message SignedRootEmergencyIntent {
+  bytes canonical_body = 1;
+  bytes operator_public_key = 2;
+  bytes detached_signature = 3;
+}
+message RecoverRootAdministratorRequest { SignedRootEmergencyIntent original = 1; }
+message ResolveRootAdministratorRecoveryRequest {
+  SignedRootEmergencyIntent original = 1;
+  AnchorInstant absolute_deadline = 2;
+}
+message RootEmergencyRecoveryReceipt {
+  bytes canonical_receipt = 1;
+  // Actual full committed/applied observation; receipt retains original
+  // applied revision and stable operation identity.
+  RaftLogId observed_applied = 2;
+}
+message RootEmergencyRecoveryResponse {
+  oneof result {
+    RootEmergencyRecoveryReceipt receipt = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
 service RootRecoveryControlService {
   rpc ReadRootRecoveryActor(ReadRootRecoveryActorRequest) returns (ReadRootRecoveryActorResponse);
   rpc ReadRootScopeStatus(ReadRootScopeStatusRequest) returns (ReadRootScopeStatusResponse);
   rpc ReadRootSnapshotSlot(ReadRootSnapshotSlotRequest) returns (ReadRootSnapshotSlotResponse);
   rpc MutateRootRecovery(RootRecoveryMutationRequest) returns (RootRecoveryMutationResponse);
   rpc ResolveRootRecoveryOperation(ResolveRootRecoveryOperationRequest) returns (ResolveRootRecoveryOperationResponse);
+  rpc RecoverRootAdministrator(RecoverRootAdministratorRequest) returns (RootEmergencyRecoveryResponse);
+  rpc ResolveRootAdministratorRecovery(ResolveRootAdministratorRecoveryRequest) returns (RootEmergencyRecoveryResponse);
 }
 
 // Dedicated Meta backup provider transport. Messages are claims only: the

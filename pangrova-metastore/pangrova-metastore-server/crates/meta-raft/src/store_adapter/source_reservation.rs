@@ -3,7 +3,7 @@
 //! independent durable counter or locally originated source authorization.
 use std::io;
 use meta_storage::{Family,ReadView,StateFamily,ScanStart};
-use meta_protocol::{command_model::TypedCommand,root_directory_model::{self,DirectoryBudget,SECURITY_SOURCE_PUBLICATION_SCOPE},
+use meta_protocol::{command_model::{TypedCommand,MetaScopeRoute},root_directory_model::{self,DirectoryBudget,SECURITY_SOURCE_PUBLICATION_SCOPE},
     root_scope_model::{self,RegistryProvisionPolicy,ScopeRecoveryPending},floor_advance::{GroupRecoveryPending,FloorAdvanceAction,FloorAdvanceAttempt},
     source_scope_policy::{self,SourceScopePolicy},source_bootstrap_import::{self,SourceBootstrapAction,SourceBootstrapImportProgress},
     source_bootstrap_receipt::{self,SourceBootstrapReceipt},state_model,storage_model::{MembershipLimits,PersistedLogId,PersistedStoredMembership}};
@@ -12,6 +12,8 @@ fn need(view:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{view.re
 fn denied()->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,"exact original source bootstrap phase or current scope differs")}
 #[derive(Clone,Copy)]
 pub(super) struct RepairRoster{scopes:u64,voters:u64,pending_targets:u64}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]pub(super) enum SourceRepairKind{Renew,Emergency}
+pub(super) struct SourceImportReserve{pub created:PersistedLogId,pub route:MetaScopeRoute,pub remaining:u64,pub consumes_next:bool,pub special:Option<SourceRepairKind>}
 pub(super) enum SourceReservation{
     None,
     Control,
@@ -19,10 +21,15 @@ pub(super) enum SourceReservation{
     ScopeProvision{roster:RepairRoster},
     TargetProvision{roster:RepairRoster},
     FloorBegin{roster:RepairRoster},
+    SourceImport(SourceImportReserve),
     Pending{remaining:u64,consumes_next:bool,reserved_recovery:bool,root_recovery_control:bool},
 }
 pub(crate) struct RootProposalCapacity{pub(super) used:(u64,u64,u64,u64),pub(super) source:SourceReservation,pub(super) repair:Option<RepairRoster>}
 impl RootProposalCapacity{
+    #[cfg(test)]
+    pub(crate) fn fixture_source_import(&self)->Option<(u64,bool,Option<&'static str>)>{
+        match &self.source{SourceReservation::SourceImport(p)=>Some((p.remaining,p.consumes_next,p.special.map(|k|match k{SourceRepairKind::Renew=>"renew",SourceRepairKind::Emergency=>"emergency"}))),_=>None}
+    }
     pub(crate) fn require(self,max_encoded:usize,reserved:bool)->io::Result<()>{
         use super::retention::{require_proposal,require_source_pending,require_source_provision,require_repair_reserve,require_floor_advance_begin};
         let reserve=|r:RepairRoster|require_repair_reserve(self.used,max_encoded,r.scopes,r.voters,r.pending_targets);
@@ -32,6 +39,7 @@ impl RootProposalCapacity{
             SourceReservation::Provision{pages,roster:r}=>require_source_provision(self.used,max_encoded,pages,r.scopes,r.voters,r.pending_targets),
             SourceReservation::ScopeProvision{roster}|SourceReservation::TargetProvision{roster}=>{reserve(roster)?;require_proposal(self.used,max_encoded,false)},
             SourceReservation::FloorBegin{roster:r}=>require_floor_advance_begin(self.used,max_encoded,r.scopes,r.voters,r.pending_targets),
+            SourceReservation::SourceImport(p)=>require_source_pending(self.used,max_encoded,p.remaining,p.consumes_next,false),
             SourceReservation::Pending{remaining,consumes_next,reserved_recovery,root_recovery_control}=>require_source_pending(self.used,max_encoded,remaining,consumes_next,reserved_recovery||(root_recovery_control&&reserved)),
         }
     }
@@ -67,7 +75,7 @@ pub(super) fn repair_roster(view:&ReadView<'_>,limits:MembershipLimits)->io::Res
     if seen!=budget.groups{return Err(err("group witness roster incomplete"))}
     Ok(Some(RepairRoster{scopes:budget.scopes,voters,pending_targets}))
 }
-pub(super) fn selected(view:&ReadView<'_>,command:&TypedCommand,membership_limits:MembershipLimits,repair:Option<RepairRoster>)->io::Result<SourceReservation>{
+pub(super) fn selected(view:&ReadView<'_>,command:&TypedCommand,membership_limits:MembershipLimits,repair:Option<RepairRoster>,crypto:Option<&rustls::crypto::CryptoProvider>)->io::Result<SourceReservation>{
     use meta_protocol::group_provision_model::{RootGroupCommand,RootGroupAction,GroupProvisionWitness,group_provision_key};
     let generation=state_model::decode_active_generation(&need(view,Family::HardState,state_model::ACTIVE_GENERATION_KEY)?).map_err(err)?;
     let pending=view.read(Family::State,&root_scope_model::scope_recovery_pending_key(generation).map_err(err)?).map_err(err)?
@@ -120,14 +128,14 @@ pub(super) fn selected(view:&ReadView<'_>,command:&TypedCommand,membership_limit
         GroupRecoveryPending::FloorAdvance(p)=>{
             if qualifier||matches!(command,TypedCommand::SourceBootstrap(_)){return Err(denied())}
             let reserved_recovery=exact_floor_recovery(view,generation,&p,command,membership_limits)?;
-            let root_recovery_control=matches!(command,TypedCommand::RootRecoveryAnchor(_)|TypedCommand::ArchiveControl(_));
+            let root_recovery_control=matches!(command,TypedCommand::RootRecoveryAnchor(_)|TypedCommand::RootEmergency(_)|TypedCommand::ArchiveControl(_));
             return Ok(SourceReservation::Pending{remaining:0,consumes_next:false,reserved_recovery,root_recovery_control})
         }
     };
     // Only the exact current pending recovery roster or existing root
     // recovery anchor/original backup control may use reserved recovery capacity.
     // Root roles, enrollments and ordinary grants cannot inherit privilege.
-    let root_recovery_control=matches!(command,TypedCommand::RootRecoveryAnchor(_)|TypedCommand::ArchiveControl(_));
+    let root_recovery_control=matches!(command,TypedCommand::RootRecoveryAnchor(_)|TypedCommand::RootEmergency(_)|TypedCommand::ArchiveControl(_));
     let reserved_recovery=exact_pending_recovery(view,generation,&pending,command,membership_limits)?;
     if pending.route.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{
         if qualifier||matches!(command,TypedCommand::SourceBootstrap(_)){return Err(denied())}
@@ -186,7 +194,50 @@ pub(super) fn selected(view:&ReadView<'_>,command:&TypedCommand,membership_limit
         },
         _=>false,
     };
-    Ok(SourceReservation::Pending{remaining,consumes_next,reserved_recovery,root_recovery_control})
+    let root=meta_protocol::root_directory_model::ScopeRoute::decode(&need(view,Family::State,&root_directory_model::scope_key(generation,meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE).map_err(err)?)?).map_err(err)?;
+    if root.state!=meta_protocol::root_directory_model::RouteState::Active||root.transfer_id.is_some(){return Err(denied())}
+    let root_route=root.binding().map_err(err)?;
+    let special=source_repair(view,generation,applied,&pending,&root_route,command,membership_limits,crypto)?;
+    Ok(SourceReservation::SourceImport(SourceImportReserve{created:pending.created,route:root_route,remaining,consumes_next,special}))
+}
+
+/// One original selected repair command, never generic maintenance traffic.
+/// Deterministic Apply repeats the full original authorization.
+fn source_repair(view:&ReadView<'_>,g:u64,applied:PersistedLogId,pending:&ScopeRecoveryPending,root:&MetaScopeRoute,command:&TypedCommand,limits:MembershipLimits,crypto:Option<&rustls::crypto::CryptoProvider>)->io::Result<Option<SourceRepairKind>>{
+ use meta_protocol::{root_directory_model::{RootActorEnrollment,RootActorRole,RootActorProcess,ROOT_DIRECTORY_SCOPE},root_recovery_anchor::{RootRecoveryAnchorAction,ROOT_RECOVERY_EXECUTION_ID},state_model::{AnchorState,OwnerIndex}};
+ if !matches!(command,TypedCommand::RootRecoveryAnchor(_)|TypedCommand::RootEmergency(_)){return Ok(None)}
+ let raw=need(view,Family::State,&root_directory_model::group_key(g,&pending.route.group_id).map_err(err)?)?;let(_,group)=root_directory_model::GroupDescriptor::decode(&raw).map_err(err)?;
+ let membership=PersistedStoredMembership::decode(&need(view,Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY)?,limits).map_err(err)?;
+ group.require_current_membership(&membership,applied).map_err(err)?;
+ let selected=root_directory_model::ScopeRoute::decode(&need(view,Family::State,&root_directory_model::scope_key(g,&pending.route.scope_id).map_err(err)?)?).map_err(err)?;
+ pending.require_route(&selected,&group,&raw,applied).map_err(err)?;
+ let(_,clock)=state_model::decode_clock(&need(view,Family::State,&state_model::clock_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?)?).map_err(err)?;
+ let(kind,op)=match command{
+  TypedCommand::RootRecoveryAnchor(c)=>{
+   let i=c.intent().map_err(err)?;let RootRecoveryAnchorAction::Renew{expected_token}=i.action else{return Err(denied())};
+   if &c.route!=root||c.observed_at<clock{return Err(denied())}
+   let raw=need(view,Family::State,&root_directory_model::actor_enrollment_key(g,i.administrator_certificate).map_err(err)?)?;let(rev,actor)=RootActorEnrollment::decode(&raw).map_err(err)?;
+   if rev!=i.administrator_revision||rev>applied.index||actor.role!=RootActorRole::Administrator||!actor.active||actor.certificate_sha256!=i.administrator_certificate||actor.cluster_incarnation!=root.cluster_incarnation||actor.root_authority_epoch!=root.authority_epoch||actor.registry_authority_epoch!=root.authority_epoch||actor.allowed_scopes.as_slice()!=[ROOT_DIRECTORY_SCOPE.to_vec()]{return Err(denied())}
+   let process=RootActorProcess::for_actor(&actor).map_err(err)?;let(pr,current)=RootActorProcess::decode(&need(view,Family::State,&process.key(g).map_err(err)?)?).map_err(err)?;if pr>applied.index||current!=process{return Err(denied())}
+   let(ar,anchor)=AnchorState::decode(&need(view,Family::State,&state_model::authoritative_anchor_key(g,ROOT_RECOVERY_EXECUTION_ID).map_err(err)?)?).map_err(err)?;
+   let(ir,index)=OwnerIndex::decode(&need(view,Family::Auxiliary,&state_model::authoritative_owner_index_key(g,&anchor.anchor.owner_id,&anchor.anchor.owner_incarnation,ROOT_RECOVERY_EXECUTION_ID).map_err(err)?)?).map_err(err)?;
+   if ar>applied.index||ir!=ar||index.token!=expected_token||index.version!=anchor.version||anchor.anchor.fencing_token!=expected_token||anchor.anchor.owner_id!=actor.logical_id||anchor.anchor.owner_incarnation!=actor.process_incarnation||anchor.anchor.expires_at<=c.observed_at{return Err(denied())}
+   if meta_protocol::root_recovery_anchor::plan(&i,&actor.logical_id,&actor.process_incarnation,c.observed_at,Some(&anchor),Some(index),None).map_err(err)?.is_none(){return Err(denied())}
+   (SourceRepairKind::Renew,i.operation_id)
+  },
+  TypedCommand::RootEmergency(c)=>{
+   let i=c.intent().map_err(err)?;
+   if &i.route!=root||c.observed_at<clock||i.post_release.as_ref().is_none_or(|v|v.membership!=group.membership_log_id){return Err(denied())}
+   if !matches!(meta_state_machine::root_emergency_apply::prepare_current_emergency(view,g,applied,c,c.presented_certificate_sha256,limits,crypto.ok_or_else(denied)?)?,
+    meta_state_machine::root_emergency_apply::EmergencyPreflight::ReadyForProposal){return Err(denied())}
+   (SourceRepairKind::Emergency,i.operation_id)
+  },
+  _=>unreachable!(),
+ };
+ // A known original receipt is status/replay, never another retained
+ // physical reserved command. Missing merely permits the separate
+ // original unresolved-log guard, not a claim of non-submission.
+ if view.read(Family::Auxiliary,&state_model::receipt_key(g,ROOT_DIRECTORY_SCOPE,&op).map_err(err)?).map_err(err)?.is_some(){return Err(denied())}Ok(Some(kind))
 }
 
 fn exact_pending_recovery(view:&ReadView<'_>,generation:u64,pending:&ScopeRecoveryPending,command:&TypedCommand,limits:MembershipLimits)->io::Result<bool>{

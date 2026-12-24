@@ -9,7 +9,7 @@ use meta_storage::{ReadView,AtomicBatch,Family,StateFamily,ScanStart};
 use super::{snapshot_admin_apply::AdminPreimages,root_admin_apply::{err,need,prior}};
 fn sha(v:&[u8])->[u8;32]{Sha256::digest(v).into()}
 #[derive(Clone)]pub(crate) struct CurrentScope{route:MetaScopeRoute,directory:ScopeRoute,raw:Vec<u8>,clock:InstantValue}
-pub(crate) struct SelectedFloorScopes{pub digest:[u8;32],scopes:Vec<CurrentScope>,pub required_horizon:InstantValue}
+pub(crate) struct SelectedFloorScopes{pub digest:[u8;32],scopes:Vec<CurrentScope>,pub required_horizon:InstantValue,pub max_archive_protection_millis:u64}
 /// Exact current bounded co-located directory closure. A remote directory
 /// group count is not an active local scope; the actual ordered scope records
 /// are proved, and unsupported remote routed scopes fail closed.
@@ -21,7 +21,7 @@ pub(crate) fn selected_scope_config(view:&ReadView<'_>,g:u64,previous:PersistedL
  let mut local=match LocalScopeRoster::begin(&directory,&marker,root_route,previous,None){Ok(v)=>v,Err(_)=>return Ok(None)};
  let (lo,hi)=root_directory_model::scope_range(g).map_err(err)?;let mut cursor=view.state_cursor(StateFamily::State,ScanStart::Inclusive(&lo),Some(&hi)).map_err(err)?;
  let mut hash=Sha256::new();hash.update(b"PANGROVA-META-FLOOR-ACTIVE-SCOPE-CONFIG-V1\0");hash.update(directory.scopes.to_be_bytes());
- let mut scopes=Vec::new();let mut required=now;
+ let mut scopes=Vec::new();let mut required=now;let mut max_archive_protection_millis=0u64;
  loop{let page=cursor.next_page(1,128*1024).map_err(err)?;if page.records.is_empty()&&page.has_more{return Err(err("floor scope roster cursor made no progress"))}
   for row in page.records{
    let d=ScopeRoute::decode(&row.value).map_err(err)?;let route=d.binding().map_err(err)?;
@@ -32,14 +32,14 @@ pub(crate) fn selected_scope_config(view:&ReadView<'_>,g:u64,previous:PersistedL
    let ck=state_model::clock_key(g,&route.scope_id).map_err(err)?;let cr=need(view,Family::State,&ck)?;let(rev,clock)=state_model::decode_clock(&cr).map_err(err)?;if rev>previous.index||now<clock{return Ok(None)}
    let pk=state_model::archive_retention_key(g,&route.scope_id).map_err(err)?;let pr=need(view,Family::State,&pk)?;let(rev,policy)=ArchiveRetentionPolicy::decode(&pr).map_err(err)?;if rev>previous.index||policy.scope_id!=route.scope_id{return Ok(None)}
    let bk=state_model::receipt_budget_key(g,&route.scope_id).map_err(err)?;let br=need(view,Family::State,&bk)?;let(rev,budget)=ReceiptBudget::decode(&br).map_err(err)?;prior(rev,previous.index)?;
-   required=required.max(policy.required_archive_horizon(now).map_err(err)?);
+   required=required.max(policy.required_archive_horizon(now).map_err(err)?);max_archive_protection_millis=max_archive_protection_millis.max(policy.min_archive_protection_millis);
    hash.update(sha(&row.value));hash.update(q.as_ref().map_or([0;32],|v|sha(&v.1)));hash.update(policy.authority_config_sha256(&budget).map_err(err)?);
    for(k,v)in[(row.key,row.value.clone()),(rk,rr),(ck,cr),(pk,pr),(bk,br)]{pre.add(k,Some(v))?;}
    scopes.push(CurrentScope{route,directory:d,raw:row.value,clock});
   }
   if !page.has_more{break}
  }
- if local.finish().is_err(){return Ok(None)}Ok(Some(SelectedFloorScopes{digest:hash.finalize().into(),scopes,required_horizon:required}))
+ if local.finish().is_err(){return Ok(None)}Ok(Some(SelectedFloorScopes{digest:hash.finalize().into(),scopes,required_horizon:required,max_archive_protection_millis}))
 }
  /// Read-only selected current active scope configuration for the exact
  /// maintenance supervisor; authority is separately the actual selected root
@@ -48,7 +48,7 @@ pub(crate) fn selected_scope_config(view:&ReadView<'_>,g:u64,previous:PersistedL
  pub fn read_floor_scope_routes(view:&ReadView<'_>,g:u64,previous:PersistedLogId,root_route:&MetaScopeRoute,now:InstantValue)->io::Result<Option<Vec<MetaScopeRoute>>>{
   let mut facts=AdminPreimages::default();Ok(selected_scope_config(view,g,previous,root_route,now,&mut facts)?.map(|c|c.scopes.into_iter().map(|v|v.route).collect()))
  }
-#[derive(Clone,Debug,Eq,PartialEq)]pub struct SelectedFloorAdvanceRoster{pub roster:FloorAdvanceRoster,pub scopes:Vec<RecoveryScopeFact>,pub grants:Vec<super::scope_recovery_roster_apply::SelectedRecoveryGrant>,pub required_horizon:InstantValue}
+#[derive(Clone,Debug,Eq,PartialEq)]pub struct SelectedFloorAdvanceRoster{pub roster:FloorAdvanceRoster,pub scopes:Vec<RecoveryScopeFact>,pub grants:Vec<super::scope_recovery_roster_apply::SelectedRecoveryGrant>,pub required_horizon:InstantValue,pub max_archive_protection_millis:u64}
 enum Promotion{Role(Vec<u8>,RecoveryRoleSlots),Grant(Vec<u8>,RecoveryGrantSlots)}
 pub(crate) struct PreparedFloorAdvanceRoster{pub roster:SelectedFloorAdvanceRoster,promotions:Vec<Promotion>,attempt:FloorAdvanceAttempt}
 impl PreparedFloorAdvanceRoster{
@@ -92,7 +92,7 @@ pub(crate) fn prepare_floor_roster(view:&ReadView<'_>,g:u64,previous:PersistedLo
  scopes.sort_by(|a,b|a.route.scope_id.cmp(&b.route.scope_id));selected.sort_by(|a,b|a.route.scope_id.cmp(&b.route.scope_id).then(a.target.node_id.cmp(&b.target.node_id)));
  let roster=FloorAdvanceRoster::from_selected(pending,pending_raw,group,group_raw,captured,&scopes).map_err(err)?;
  if roster.minimum_expiry<=now{return Ok(None)}
- Ok(Some(PreparedFloorAdvanceRoster{roster:SelectedFloorAdvanceRoster{roster,scopes,grants:selected,required_horizon:config.required_horizon},promotions,attempt}))
+ Ok(Some(PreparedFloorAdvanceRoster{roster:SelectedFloorAdvanceRoster{roster,scopes,grants:selected,required_horizon:config.required_horizon,max_archive_protection_millis:config.max_archive_protection_millis},promotions,attempt}))
 }
 #[allow(clippy::too_many_arguments)]
 pub fn read_floor_advance_roster(view:&ReadView<'_>,g:u64,prior:PersistedLogId,pending:&FloorAdvancePending,pending_raw:&[u8],group:&GroupDescriptor,group_raw:&[u8],route:&MetaScopeRoute,old:&GroupRecoveryFloor,floor_raw:&[u8],captured:PersistedLogId,now:InstantValue)->io::Result<Option<SelectedFloorAdvanceRoster>>{
@@ -173,7 +173,7 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,applied:Pe
    if proof.require(&facts.group,prior_id,plan.roster.required_horizon,now,&commits).is_err(){return Ok(denied(Reject::StaleProof))}
    let retained_through=proof.retained_through().map_err(err)?;let authorization_valid_through=plan.roster.roster.minimum_expiry;
    if authorization_valid_through<=now||retained_through<=now{return Ok(denied(Reject::PermissionDenied))}
-   let floor=GroupRecoveryFloor{cluster_incarnation:cmd.route.cluster_incarnation.clone(),group_id:cmd.route.group_id.clone(),membership:facts.group.membership_log_id,recorded_at:applied,qualification_scope:None,advanced_from:Some(meta_protocol::floor_advance::FloorAdvanceOrigin{prior:pending.prior,attempt:plan.attempt.clone()}),retained_through,authorization_valid_through,invalidated_at:None,proof_sha256:digest,captured_archive:completed.captured_archive.clone(),backup:proof.backup.clone()};
+   let floor=GroupRecoveryFloor{cluster_incarnation:cmd.route.cluster_incarnation.clone(),group_id:cmd.route.group_id.clone(),membership:facts.group.membership_log_id,recorded_at:applied,qualification_scope:None,advanced_from:Some(meta_protocol::floor_advance::FloorAdvanceOrigin{prior:pending.prior,attempt:plan.attempt.clone()}),retained_through,max_archive_protection_millis:plan.roster.max_archive_protection_millis,authorization_valid_through,invalidated_at:None,proof_sha256:digest,captured_archive:completed.captured_archive.clone(),backup:proof.backup.clone()};
    let value=floor.encode().map_err(err)?;let writes=plan.writes(old.floor(),floor.floor(),digest,applied)?;
    if value.len()>limits.max_value_bytes||writes.iter().any(|(k,v)|k.len().saturating_sub(9)>limits.max_key_bytes||v.len()>limits.max_value_bytes){return Ok(denied(Reject::Capacity))}
    pre.stage(batch)?;for(k,v)in writes{batch.put(Family::State,&k,&v).map_err(err)?;}batch.put(Family::State,&fk,&value).map_err(err)?;batch.delete(Family::State,&pk).map_err(err)?;batch.put(Family::State,&ck,&state_model::encode_clock(now,applied.index).map_err(err)?).map_err(err)?;Ok(TypedResponse::ControlApplied{applied_revision:applied.index})

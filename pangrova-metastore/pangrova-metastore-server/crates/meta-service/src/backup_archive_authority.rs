@@ -1,7 +1,7 @@
 //! The same actual current root state owner, original provider transport and
 //! bounded provider admission for root-only recovery. No storage/user FILE
 //! endpoint and no generic provider credentials in the Meta process.
-use std::{io::{self,Read,Seek,SeekFrom},sync::{Arc,OnceLock}};
+use std::{io::{self,Read,Seek,SeekFrom},sync::{Arc,OnceLock,Weak}};
 use meta_protocol::{rpc as wire,command_model::{InstantValue,MetaScopeRoute},state_model::GroupPlacementIdentity,
  snapshot_model::{SnapshotManifest,SnapshotLimits},storage_model::{CodecError,PersistedLogId},
  immutable_root_ref::{ImmutableObjectRef,ObjectProvider},
@@ -20,7 +20,9 @@ pub(super) fn wire_route(v:&MetaScopeRoute)->wire::ReadRoute{wire::ReadRoute{clu
 pub(super) fn wire_ref(v:&ImmutableObjectRef)->wire::MetaBackupObjectRevision{wire::MetaBackupObjectRevision{target:Some(wire::MetaBackupObjectTarget{
  provider:match v.provider{ObjectProvider::S3=>1,ObjectProvider::Oss=>2},provider_scope_sha256:v.scope_sha256.to_vec(),object_key:v.object_key.clone(),
  size_bytes:Some(v.size_bytes),content_sha256:v.content_sha256.to_vec()}),version_id:v.version_id.clone()}}
-struct RootArchivePeerOwner<R>{root:Arc<RunningGroup>,client:BackupProviderClient<R>}
+// This authority is itself retained by the physical state-machine owner.
+// Its bound backreference must never keep that owner alive after shutdown.
+struct RootArchivePeerOwner<R>{root:Weak<RunningGroup>,client:BackupProviderClient<R>}
 pub struct RootArchiveAuthority<R>{binding:OnceLock<Arc<RootArchivePeerOwner<R>>>,local:LocalRootRecoveryIdentity,limits:SnapshotLimits,
  clock:Arc<dyn TrustedReadClock>,permits:Arc<Semaphore>,runtime:Handle,spool:Arc<super::witness_spool::WitnessSpoolPool>}
 impl<R:CurrentProviderResolver> RootArchiveAuthority<R>{
@@ -31,12 +33,13 @@ impl<R:CurrentProviderResolver> RootArchiveAuthority<R>{
  /// One-time publication of the same actual root Raft owner after construction.
  /// No replacement or alternate authority path; before bind no provider I/O.
  pub fn bind(&self,root:Arc<RunningGroup>,client:BackupProviderClient<R>)->io::Result<()>{
-  self.binding.set(Arc::new(RootArchivePeerOwner{root,client})).map_err(|_|err("actual root provider owner already bound"))
+  self.binding.set(Arc::new(RootArchivePeerOwner{root:Arc::downgrade(&root),client})).map_err(|_|err("actual root provider owner already bound"))
  }
  fn session(&self,target:&GroupPlacementIdentity,peer:Option<VerifiedPeer>,manifest:[u8;32],released:bool,deadline:ReadDeadline)->io::Result<Session<R>>{
   let binding=self.binding.get().ok_or_else(||err("actual root provider owner not yet bound"))?.clone();
-  if target!=binding.root.placement(){return Err(err("root provider recovery requires exact same local root owner"))}
-  let original=self.runtime.block_on(binding.root.root_backup_session_facts(self.local.clone(),peer.clone(),manifest,released,deadline,self.clock.clone()))?;
+  let root=binding.root.upgrade().ok_or_else(||err("actual original root provider owner stopped"))?;
+  if target!=root.placement(){return Err(err("root provider recovery requires exact same local root owner"))}
+  let original=self.runtime.block_on(root.root_backup_session_facts(self.local.clone(),peer.clone(),manifest,released,deadline,self.clock.clone()))?;
   let deadline=deadline.shorten_recovery_to(self.clock.now()?,original.expires_at).map_err(|_|err("root provider grant deadline"))?;
   Ok(Session{binding,local:self.local.clone(),peer,manifest,released,original,selected_scope:None,deadline,clock:self.clock.clone(),runtime:self.runtime.clone(),spool:self.spool.clone()})
  }
@@ -64,9 +67,10 @@ impl<R> Clone for Session<R>{fn clone(&self)->Self{Self{binding:self.binding.clo
 impl<R:CurrentProviderResolver> Session<R>{
  fn fresh(&self)->io::Result<RootBackupSessionFacts>{
   self.deadline.check(self.clock.now()?,None).map_err(|_|err("root provider operation expired"))?;
-  let current=self.runtime.block_on(self.binding.root.root_backup_session_facts(self.local.clone(),self.peer.clone(),self.manifest,self.released,self.deadline,self.clock.clone()))?;
+  let root=self.binding.root.upgrade().ok_or_else(||err("actual original root provider owner stopped"))?;
+  let current=self.runtime.block_on(root.root_backup_session_facts(self.local.clone(),self.peer.clone(),self.manifest,self.released,self.deadline,self.clock.clone()))?;
   if current.route!=self.original.route||current.captured_archive!=self.original.captured_archive||current.grants!=self.original.grants||
-   current.proof!=self.original.proof||current.expires_at!=self.original.expires_at||current.max_archive_object!=self.original.max_archive_object||current.max_witness_bytes!=self.original.max_witness_bytes{
+   current.proof!=self.original.proof||current.expires_at!=self.original.expires_at||current.max_archive_object!=self.original.max_archive_object||current.max_witness_bytes!=self.original.max_witness_bytes||current.retained_through!=self.original.retained_through{
    return Err(err("current original root provider role, grant or immutable backup changed"))
   }Ok(current)
  }
@@ -81,7 +85,7 @@ impl<R:CurrentProviderResolver> Session<R>{
   // The committed proof's exact common immutable protection is the
   // request bound. Sampling 'now+policy' locally would already be stale
   // by the time the authoritative leader performs its later observation.
-  let required=before.proof.minimum_retained_through();
+  let required=before.retained_through;
   if required<minimum||required<before.required_horizon{return Err(err("original immutable retention no longer covers current policy"))}
   let claim=wire::MetaBackupReadClaim{route:Some(wire_route(&before.route)),canonical_snapshot_manifest_sha256:self.manifest.to_vec(),
    original:Some(wire_ref(v)),absolute_deadline:Some(wire_time(self.deadline.absolute_deadline())),offset:Some(offset),length:Some(length),required_through:Some(wire_time(required)),captured_archive_member:selection};

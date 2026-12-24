@@ -39,13 +39,18 @@ impl ArchiveRetentionPolicy{
   self.limits(budget)?;let mut p=b"PANGROVA-META-ARCHIVE-AUTHORITY-CONFIG-V1\0".to_vec();framed(&mut p,&self.scope_id)?;p.extend(self.max_object_bytes.to_be_bytes());p.extend(self.max_leaf_bytes.to_be_bytes());p.extend(self.min_hot_replay_millis.to_be_bytes());p.extend(self.min_archive_protection_millis.to_be_bytes());p.extend(budget.max_roster_anchors.to_be_bytes());p.extend(budget.max_receipt_payload.to_be_bytes());p.extend(budget.max_count.to_be_bytes());p.extend(budget.max_bytes.to_be_bytes());Ok(sha(&p))
  }
  pub fn required_archive_horizon(&self,clock:InstantValue)->Result<InstantValue,CodecError>{
-  self.payload()?;clock.validate()?;let micros=i128::from(clock.epoch_second)*1_000_000+i128::from(clock.nano/1000);
-  let end=micros.checked_add(i128::from(self.min_archive_protection_millis)*1000).ok_or(CodecError::Bounds)?;
-  let result=InstantValue{epoch_second:i64::try_from(end.div_euclid(1_000_000)).map_err(|_|CodecError::Bounds)?,nano:u32::try_from(end.rem_euclid(1_000_000)*1000).map_err(|_|CodecError::Bounds)?};result.validate()?;Ok(result)
+  self.payload()?;archive_protection_horizon(clock,self.min_archive_protection_millis)
  }
  pub fn limits(&self,budget:&ReceiptBudget)->Result<ArchiveLimits,CodecError>{self.payload()?;budget.validate()?;if budget.max_count>MAX_TERMINAL_HOT_RECEIPTS||budget.max_bytes>MAX_TERMINAL_HOT_BYTES{return Err(CodecError::Bounds)}let limits=ArchiveLimits{max_object_bytes:self.max_object_bytes,max_receipt_payload:budget.max_receipt_payload as usize,max_roster_anchors:budget.max_roster_anchors as usize,max_leaf_bytes:self.max_leaf_bytes as usize};valid_limits(limits)?;Ok(limits)}
 }
 
+/// The same exact policy horizon arithmetic is used at deterministic issuance
+/// and fresh physical purge admission. No second clock/retention authority.
+pub fn archive_protection_horizon(clock:InstantValue,millis:u64)->Result<InstantValue,CodecError>{
+ if millis==0{return Err(CodecError::Bounds)}clock.validate()?;let micros=i128::from(clock.epoch_second)*1_000_000+i128::from(clock.nano/1000);
+ let end=micros.checked_add(i128::from(millis)*1000).ok_or(CodecError::Bounds)?;
+ let result=InstantValue{epoch_second:i64::try_from(end.div_euclid(1_000_000)).map_err(|_|CodecError::Bounds)?,nano:u32::try_from(end.rem_euclid(1_000_000)*1000).map_err(|_|CodecError::Bounds)?};result.validate()?;Ok(result)
+}
 /// Deterministic first terminal-only watermark. Actual caller must be the
 /// authenticated current original archive actor. Current supported receipts
 /// are single-Raft-apply terminal outcomes; no independent external operation

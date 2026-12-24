@@ -4,7 +4,7 @@
 use crate::{peer_network::{PeerEndpoint,PeerEndpointResolver,descriptor_endpoint},peer_service::{CommittedPeerResolver,PeerAssignment}};
 use meta_protocol::{bootstrap_model::VerifiedRootBootstrap,state_model::GroupPlacementIdentity};
 use meta_raft::{node::{RootBootstrapStatus,RunningGroup},peer::{PeerRole,VerifiedPeer},state_machine::TrustedReadClock};
-use std::{future::Future,io,sync::{Arc,OnceLock}};
+use std::{future::Future,io,sync::{Arc,OnceLock,Weak}};
 fn denied()->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,"exact current root peer authority denied")}
 
 /// Starts with an exact signed enrollment and binds the sole actual root
@@ -15,7 +15,7 @@ pub trait CommittedRootPeerResolver:CommittedPeerResolver+PeerEndpointResolver{
 }
 pub struct RootPeerTransition<R>{
     verified:Arc<VerifiedRootBootstrap>,local:GroupPlacementIdentity,local_leaf:[u8;32],
-    current:Arc<R>,clock:Arc<dyn TrustedReadClock>,group:OnceLock<Arc<RunningGroup>>,
+    current:Arc<R>,clock:Arc<dyn TrustedReadClock>,group:OnceLock<Weak<RunningGroup>>,
 }
 impl<R:CommittedRootPeerResolver> RootPeerTransition<R>{
     pub fn new(verified:Arc<VerifiedRootBootstrap>,local:GroupPlacementIdentity,local_leaf:[u8;32],
@@ -30,10 +30,12 @@ impl<R:CommittedRootPeerResolver> RootPeerTransition<R>{
         // but never a different marker or a different group owner.
         group.bootstrap_marker_status(&self.verified).await?;
         self.current.bind_local_root(group.clone())?;
-        self.group.set(group).map_err(|_|denied())
+        // The Raft network factory retains this resolver; it must not own
+        // the RunningGroup which owns that Raft and physical state.
+        self.group.set(Arc::downgrade(&group)).map_err(|_|denied())
     }
     async fn pending(&self)->io::Result<bool>{
-        let group=self.group.get().ok_or_else(denied)?;
+        let group=self.group.get().and_then(Weak::upgrade).ok_or_else(denied)?;
         match group.bootstrap_marker_status(&self.verified).await?{
             RootBootstrapStatus::Committed(_)=>Ok(false),
             RootBootstrapStatus::Pending=>{

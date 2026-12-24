@@ -94,6 +94,8 @@ MANDATORY=(
     "witness_spool::tests::captured_witness_spool_exact_order_sha_quota_and_cleanup",
     "witness_spool::tests::captured_path_prefix_keeps_original_bytes_and_quota_without_copy",
     "witness_spool::tests::expired_path_reader_stops_without_releasing_live_resource",
+    "state_machine::root_recovery_local::tests::actual_source_pending_one_renew_reserved_and_unknown_never_replayed",
+    "state_machine::root_recovery_local::tests::actual_prior_floor_cold_restart_near_expiry_preserves_original_horizon",
 )
 OFFICIAL_STORAGE="official_suite::concrete::actual_unmodified_official_openraft_storage_suite"
 

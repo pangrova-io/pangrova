@@ -39,9 +39,19 @@ pub(crate) fn empty_evidence(db:&GroupDb,scope:&[u8])->ArchiveAdmissionEvidence{
  let (_,p)=ArchiveRetentionPolicy::decode(&value(db,Family::State,&state_model::archive_retention_key(g,scope).unwrap())).unwrap();
  let l=p.limits(&b).unwrap();let(_,r)=ArchiveRoot::decode(&value(db,Family::State,&state_model::archive_root_key(g,scope).unwrap()),l).unwrap();r.empty_admission_evidence(l).unwrap()
 }
+/// Same complete physical snapshot envelope already used by the original
+/// ReadIndex and streamed execution fixtures. The actual committed root
+/// capacity + signed source policy lower bound is checked before provision.
+pub(crate) const FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES:u64=64*1024*1024;
 fn spec(policy:RegistryProvisionPolicy,prefix:&str,scope_hash:u8)->RootScopeSpec{
  RootScopeSpec{policy,receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:32,max_bytes:1024*1024,used_count:0,used_bytes:0},
  archive_namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[scope_hash;32],key_prefix:prefix.into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192}
+}
+/// Same genuine initial signed source policy used by the complete source
+/// fixture, exposed only to the physical pending reservation test.
+pub(crate) fn source_scope_fixture_spec()->RootScopeSpec{
+ let(_,policy)=SourceScopePolicy::decode(&hex(source_fixture_vectors::POLICY)).unwrap();
+ spec(RegistryProvisionPolicy::SecuritySourcePublication(policy),"fixture/source-archive",30)
 }
 async fn apply(sm:&StateMachine,root:&mut QualifiedRootFixture,command:TypedCommand)->TypedResponse{
  let mut entries=Vec::new();apply_replicated(sm,&[],&mut entries,root,command).await
@@ -83,14 +93,25 @@ pub(crate) async fn qualify_execution_domain_replicated(db:&GroupDb,sm:&mut Stat
  qualify_execution_domain_replicated_with_receipts(db,sm,place,copies,entries,root,member,snapshot,apply_limits,provider,32).await
 }
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn qualify_execution_domain_replicated_with_receipts(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,copies:&mut [(GroupPlacementIdentity,&mut StateMachine)],entries:&mut Vec<openraft::type_config::alias::EntryOf<crate::codec::MetaConfig>>,mut root:QualifiedRootFixture,member:MembershipLimits,snapshot:SnapshotLimits,apply_limits:ApplyLimits,provider:&rustls::crypto::CryptoProvider,receipt_count:u64)->QualifiedExecutionFixture{
+#[inline(never)]
+pub(crate) fn qualify_execution_domain_replicated_with_receipts<'a,'b:'a>(db:&'a GroupDb,sm:&'a mut StateMachine,place:&'a GroupPlacementIdentity,copies:&'a mut [(GroupPlacementIdentity,&'b mut StateMachine)],entries:&'a mut Vec<openraft::type_config::alias::EntryOf<crate::codec::MetaConfig>>,mut root:QualifiedRootFixture,member:MembershipLimits,snapshot:SnapshotLimits,apply_limits:ApplyLimits,provider:&'a rustls::crypto::CryptoProvider,receipt_count:u64)->::std::pin::Pin<Box<dyn ::std::future::Future<Output=QualifiedExecutionFixture>+Send+'a>>{Box::pin(async move{
  // Use the earlier independent actual typed source fixture bytes. The
  // original authority bodies are controlled fixture data, not cloud audit
  // evidence. Every current pending signature is freshly verified here.
  let (_,policy)=SourceScopePolicy::decode(&hex(source_fixture_vectors::POLICY)).unwrap();
+ // The old 16 MiB fixture rejected the very first real source provision.
+ // Prove the reason against the actual selected signed root reservation,
+ // exact signed source domain/watch maxima and canonical recovery slots,
+ // even before the remaining mandatory source proof/control rows.
+ let g=generation(db);let(_,group_capacity)=meta_protocol::root_scope_model::GroupScopeCapacity::decode(&value(db,Family::State,&meta_protocol::root_scope_model::group_capacity_key(g).unwrap())).unwrap();
+ let source_spec=spec(RegistryProvisionPolicy::SecuritySourcePublication(policy.clone()),"fixture/source-archive",30);
+ let(_,recovery_bytes)=meta_protocol::snapshot_install_grant::scope_recovery_capacity(SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap();
+ let source_lower_bound=group_capacity.reserved_bytes.checked_add(policy.maximum_bytes).and_then(|v|v.checked_add(policy.initial_watch().ok()?.max_bytes)).and_then(|v|v.checked_add(recovery_bytes)).and_then(|v|v.checked_add(source_spec.receipt_budget.max_bytes)).unwrap();
+ assert!(source_lower_bound>16*1024*1024,"old physical stream bound must be insufficient: {source_lower_bound}");
+ assert!(source_lower_bound<=group_capacity.max_bytes&&group_capacity.max_bytes<=snapshot.max_stream_bytes,"complete signed source capacity must fit the physical fixture");
  let mut page=SourceBootstrapImportPage::decode(&hex(source_fixture_vectors::PAGE)).unwrap();
  let (_,mut config)=InstallCatalogConfigQualification::decode(&hex(source_fixture_vectors::CONFIG)).unwrap();
- let pending=root::begin_scope_replicated(db,sm,place,copies,entries,&mut root,spec(RegistryProvisionPolicy::SecuritySourcePublication(policy.clone()),"fixture/source-archive",30),b"create-source".to_vec()).await;
+ let pending=root::begin_scope_replicated(db,sm,place,copies,entries,&mut root,source_spec,b"create-source".to_vec()).await;
  let g=generation(db);let actor_raw=value(db,Family::State,&meta_protocol::root_directory_model::actor_enrollment_key(g,[7;32]).unwrap());
  let(_,actor)=RootActorEnrollment::decode(&actor_raw).unwrap();let process=meta_protocol::root_directory_model::RootActorProcess::for_actor(&actor).unwrap();
  let process_raw=value(db,Family::State,&process.key(g).unwrap());
@@ -137,7 +158,7 @@ pub(crate) async fn qualify_execution_domain_replicated_with_receipts(db:&GroupD
  assert_eq!(ready.lifecycle,CoordinatorLifecycle::Ready);
  for(_,copy)in copies.iter(){assert_eq!(copy.qualification_records().await.unwrap(),sm.qualification_records().await.unwrap());}
  QualifiedExecutionFixture{root,route,coordinator:ready.fence,certificate:cert,enrollment_revision:enroll.applied_revision}
-}
+})}
 struct Temp(PathBuf);impl Drop for Temp{fn drop(&mut self){fs::remove_dir_all(&self.0).unwrap();}}
 #[tokio::test]
 async fn actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal(){
@@ -149,8 +170,8 @@ async fn actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal()
  let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership:member,supported_features:features};
  let batch=BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap();
  let apply_limits=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:32,scan_bytes:8*1024*1024};
- let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:16*1024*1024,max_key_bytes:16375,max_value_bytes:4*1024*1024};
- let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:16*1024*1024};
+ let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES,max_key_bytes:16375,max_value_bytes:4*1024*1024};
+ let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:usize::try_from(FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES).unwrap()};
  let provider=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let (db,mut sm)=StateMachine::create_new(&directory,&place,batch,entry,apply_limits,snapshot,runtime,Arc::new(tokio::sync::Semaphore::new(2)),provider.clone()).await.unwrap();
  let initial=root::qualify_initial_root(&db,&mut sm,&place,member,apply_limits,snapshot).await;
  let mut f=qualify_execution_domain(&db,&mut sm,&place,initial,member,snapshot,apply_limits,&provider).await;

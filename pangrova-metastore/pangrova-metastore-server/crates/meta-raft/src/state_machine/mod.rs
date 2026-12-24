@@ -48,6 +48,7 @@ pub(crate) use root_recovery_local::read_completed_root_backup;
 pub(crate) use root_recovery_local::root_backup_session_cut;
 
 mod root_recovery_capture;
+pub(crate) mod root_emergency_read;
 pub(crate) mod floor_maintenance_read;
 pub(crate) use root_recovery_capture::{capture_ready_root,recovery_status};
 pub use root_recovery_capture::RootBackupRecoveryStatus;

@@ -39,6 +39,10 @@ impl FloorCut{
             return Err(err("current immutable recovery floor retention expired or clock regressed"))
         }Ok(())
     }
+    pub(crate) fn require_purge_time(&self,now:InstantValue)->io::Result<()>{
+        self.require_time(now)?;
+        if !self.floor.covers_new_purge_at(now).map_err(err)?{return Err(err("current immutable recovery floor cannot cover new purge protection horizon"))} Ok(())
+    }
     pub(crate) fn permits_purge(&self,target:PersistedLogId)->io::Result<bool>{
         if let Some(p)=&self.pending{
             if !self.floor.floor().at_or_before(p.created())||self.floor.floor().index>=p.created().index{
