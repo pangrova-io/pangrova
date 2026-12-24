@@ -1,0 +1,77 @@
+syntax = "proto3";
+
+package pangrova.protocol.meta.v1;
+option java_package = "org.pangrova.protocol.meta.v1";
+option java_multiple_files = true;
+
+// Isolated S05 candidate; these values and service are not activated in production.
+// All opaque IDs are issued by the original authority/directory, never arbitrary redirects.
+message ReadRoute {
+  bytes cluster_incarnation = 1;
+  bytes group_id = 2;
+  bytes scope_id = 3;
+  optional uint64 owner_epoch = 4;
+  optional uint64 directory_revision = 5;
+  optional uint64 authority_epoch = 6; // Separate from scope owner epoch and Raft term.
+}
+
+// Exact Java Instant precision, with explicit scalar presence (epoch zero is a value).
+message AnchorInstant {
+  optional sint64 epoch_second = 1;
+  optional uint32 nano = 2;
+}
+
+message ReadCurrentExecutionAnchorRequest {
+  ReadRoute route = 1;
+  string execution_id = 2;
+  AnchorInstant absolute_deadline = 3;
+  optional uint64 minimum_applied_revision = 4; // Only from a prior verified observation of this exact route.
+  // Requester identity, role and effective scope must be authenticated out of band.
+}
+
+message CurrentExecutionAnchor {
+  string execution_id = 1;
+  string owner_id = 2;
+  string owner_incarnation = 3;
+  optional int64 fencing_token = 4;
+  AnchorInstant acquired_at = 5;
+  AnchorInstant expires_at = 6;
+}
+
+message CurrentAnchorAbsent {}
+
+// Only a successful authoritative read barrier may produce this observation.
+message CurrentAnchorObservation {
+  ReadRoute route = 1;
+  optional uint64 applied_revision = 2;
+  AnchorInstant observed_at = 3;
+  oneof value {
+    CurrentExecutionAnchor live = 4;
+    CurrentAnchorAbsent absent = 5;
+  }
+  string execution_id = 6; // Exact request binding even if no live anchor exists.
+}
+
+message CurrentAnchorUnavailable {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    NO_QUORUM = 1;
+    UNAVAILABLE = 2;
+    STALE_ROUTE = 3;
+    PERMISSION_DENIED = 4;
+    DEADLINE_EXCEEDED = 5;
+  }
+  Reason reason = 1;
+}
+
+message ReadCurrentExecutionAnchorResponse {
+  oneof result {
+    CurrentAnchorObservation observation = 1;
+    CurrentAnchorUnavailable unavailable = 2;
+  }
+}
+
+// Internal coordinator-only port. A read result never authorizes later publication.
+service ExecutionAnchorReadService {
+  rpc ReadCurrentExecutionAnchor(ReadCurrentExecutionAnchorRequest) returns (ReadCurrentExecutionAnchorResponse);
+}
