@@ -74,3 +74,87 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
     }
 }
+
+#[cfg(all(test, feature = "rocksdb-probe"))]
+mod native {
+    //! Native library smoke, not the product adapter or Raft state machine.
+    use rocksdb::{Options, WriteBatch, WriteOptions, DB};
+    use std::path::Path;
+
+    const FAMILIES: [&str; 4] = ["hard_state", "raft_log", "state", "auxiliary"];
+
+    fn open(path: &Path, create: bool) -> DB {
+        let mut opts = Options::default();
+        opts.create_if_missing(create);
+        opts.create_missing_column_families(create);
+        DB::open_cf(&opts, path, FAMILIES).unwrap()
+    }
+
+    fn synchronous_options() -> WriteOptions {
+        let mut opts = WriteOptions::default();
+        opts.set_sync(true);
+        opts.disable_wal(false);
+        opts
+    }
+
+    #[test]
+    fn native_cross_cf_sync_snapshot_reopen_and_group_isolation() {
+        let root = std::path::PathBuf::from(std::env::var_os("PANGROVA_R0_CERT_DIR").expect("explicit private qualification directory"));
+        let a = root.join("rocks-a");
+        let b = root.join("rocks-b");
+        assert!(!a.exists() && !b.exists());
+        let db_a = open(&a, true);
+        let db_b = open(&b, true);
+        let actual = DB::list_cf(&Options::default(), &a).unwrap();
+        let mut expected = Vec::from(FAMILIES.map(str::to_owned));
+        expected.push("default".into());
+        let mut actual = actual;
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+
+        for (db, group, content, next) in [(&db_a, b"group-a", b"alpha", b"new-a"), (&db_b, b"group-b", b"bravo", b"new-b")] {
+            let hard = db.cf_handle("hard_state").unwrap();
+            let log = db.cf_handle("raft_log").unwrap();
+            let state = db.cf_handle("state").unwrap();
+            let aux = db.cf_handle("auxiliary").unwrap();
+            let mut batch = WriteBatch::default();
+            batch.put_cf(hard, b"identity", group);
+            batch.put_cf(log, 1_u64.to_be_bytes(), b"entry");
+            batch.put_cf(state, b"current", content);
+            batch.put_cf(aux, b"receipt", content);
+            batch.put_cf(aux, b"applied", 1_u64.to_be_bytes());
+            db.write_opt(batch, &synchronous_options()).unwrap();
+            let snapshot = db.snapshot();
+            let mut batch = WriteBatch::default();
+            batch.put_cf(state, b"current", next);
+            batch.put_cf(aux, b"receipt", next);
+            batch.put_cf(aux, b"applied", 2_u64.to_be_bytes());
+            db.write_opt(batch, &synchronous_options()).unwrap();
+            assert_eq!(snapshot.get_cf(state, b"current").unwrap().unwrap().as_slice(), content.as_slice());
+            assert_eq!(snapshot.get_cf(aux, b"receipt").unwrap().unwrap().as_slice(), content.as_slice());
+            assert_eq!(snapshot.get_cf(aux, b"applied").unwrap().unwrap(), 1_u64.to_be_bytes());
+            assert_eq!(db.get_cf(state, b"current").unwrap().unwrap().as_slice(), next.as_slice());
+            assert_eq!(db.get_cf(aux, b"receipt").unwrap().unwrap().as_slice(), next.as_slice());
+            assert_eq!(db.get_cf(aux, b"applied").unwrap().unwrap(), 2_u64.to_be_bytes());
+        }
+        drop(db_a);
+        drop(db_b);
+        let db_a = open(&a, false);
+        let db_b = open(&b, false);
+        for (db, group, next) in [(&db_a, b"group-a", b"new-a"), (&db_b, b"group-b", b"new-b")] {
+            assert_eq!(db.get_cf(db.cf_handle("hard_state").unwrap(), b"identity").unwrap().unwrap().as_slice(), group.as_slice());
+            assert_eq!(db.get_cf(db.cf_handle("raft_log").unwrap(), 1_u64.to_be_bytes()).unwrap().unwrap().as_slice(), b"entry");
+            assert_eq!(db.get_cf(db.cf_handle("state").unwrap(), b"current").unwrap().unwrap().as_slice(), next.as_slice());
+            assert_eq!(db.get_cf(db.cf_handle("auxiliary").unwrap(), b"receipt").unwrap().unwrap().as_slice(), next.as_slice());
+            assert_eq!(db.get_cf(db.cf_handle("auxiliary").unwrap(), b"applied").unwrap().unwrap(), 2_u64.to_be_bytes());
+        }
+
+        let absent = root.join("not-created");
+        let mut strict = Options::default();
+        strict.create_if_missing(false);
+        strict.create_missing_column_families(false);
+        assert!(DB::open_cf(&strict, &absent, FAMILIES).is_err());
+        assert!(!absent.join("CURRENT").exists());
+    }
+}

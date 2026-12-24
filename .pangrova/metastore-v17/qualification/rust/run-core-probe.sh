@@ -18,4 +18,9 @@ for side in server client; do
   openssl x509 -req -in "$certdir/$side.csr" -CA "$certdir/ca.pem" -CAkey "$certdir/ca.key" -CAcreateserial -days 2 -extfile "$certdir/$side.ext" -out "$certdir/$side.pem" >> "$certdir/generate.log" 2>&1
 done
 export PANGROVA_R0_CERT_DIR="$certdir"
-cargo test --locked --no-default-features --lib
+case "${1:-}" in
+  "") cargo test --locked --no-default-features --lib ;;
+  --native) cargo test --locked --no-default-features --features rocksdb-probe --lib ;;
+  --native-release) cargo test --locked --release --no-default-features --features rocksdb-probe --lib ;;
+  *) echo "Usage: bash run-core-probe.sh [--native|--native-release]" >&2; exit 2 ;;
+esac
