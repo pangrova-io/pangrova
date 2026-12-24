@@ -2,6 +2,7 @@ package org.pangrova.persistence.streaming.postgresql;
 
 import org.pangrova.common.concurrency.ExecutorDrain;
 import org.pangrova.common.concurrency.ThreadSafe;
+import org.pangrova.streaming.api.checkpoint.RunningStreamFeed;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -19,7 +20,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /** Projects committed running stream definitions for the active maintenance Coordinator. */
 @ThreadSafe
-public final class JdbcRunningStreamFeed implements AutoCloseable {
+public final class JdbcRunningStreamFeed implements RunningStreamFeed {
     private static final Logger LOG = LoggerFactory.getLogger(JdbcRunningStreamFeed.class);
     private static final int WAIT_MILLIS = 1_000;
     private static final int STOP_TIMEOUT_MILLIS = 30_000;
@@ -44,17 +45,20 @@ public final class JdbcRunningStreamFeed implements AutoCloseable {
     }
 
     /** Delivers an advisory hint after installing each complete committed definition snapshot. */
+    @Override
     public void start(Runnable onChange) {
         java.util.Objects.requireNonNull(onChange, "onChange");
         listener.execute(() -> followLeadership(onChange));
     }
 
+    @Override
     public void setActive(boolean leader) {
         if (leader ? active.compareAndSet(null, new Subscription()) : active.getAndSet(null) != null) {
             leadershipChanged.release();
         }
     }
 
+    @Override
     public Map<String, StreamState> snapshot() {
         var current = active.get();
         return current == null ? Map.of() : current.snapshot;

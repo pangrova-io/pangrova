@@ -42,6 +42,7 @@ import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
 import org.pangrova.persistence.streaming.postgresql.JdbcRunningStreamFeed;
+import org.pangrova.streaming.api.checkpoint.RunningStreamFeed;
 import org.pangrova.persistence.jdbc.migration.SchemaMigrationRunner;
 import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.security.secret.resolution.SecretResolverRegistry;
@@ -441,7 +442,7 @@ public final class CoordinatorBootstrap {
         LOG.info("event=cdc_local_journaled_runtime_started");
     }
 
-    private JdbcRunningStreamFeed cdcStreamFeed() {
+    private RunningStreamFeed cdcStreamFeed() {
         var jdbc = config.metadataJdbcConfig();
         return new JdbcRunningStreamFeed(jdbc.jdbcUrl(), jdbc.username(), jdbc.password());
     }
