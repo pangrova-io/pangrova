@@ -14,6 +14,8 @@ import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
 import org.pangrova.protocol.catalog.LanceBlobAppendParent;
 import org.pangrova.protocol.v2.LanceBlobLegacyMemberOrigin;
 import org.pangrova.protocol.v2.LanceSourceClosureProfile;
+import org.pangrova.protocol.v2.WriteOutputBinding;
+import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.ByteString;
 import java.util.HexFormat;
 import org.pangrova.protocol.catalog.LanceOriginalInputCohort;
@@ -63,6 +65,9 @@ final class JdbcLanceOriginalInputs {
                         intent.queryId(), intent.tenantId()).isPresent()) {
             throw new IllegalArgumentException("Extent first conversion requires its original eager APPEND input");
         }
+        if (JdbcLanceBlobExtentParents.originalIsExtent(c, reservation)) {
+            return reopenExtentSuccessor(c, intent, reservation, grant);
+        }
         var original = reopen(c, intent, reservation, grant);
         var parent = original.appendParent().orElseThrow();
         var origins = JdbcLanceBlobExtentParents.originalLegacyOrigins(c, reservation);
@@ -93,6 +98,26 @@ final class JdbcLanceOriginalInputs {
             throw new IllegalArgumentException("Original extent conversion input exceeds its existing request bound");
         }
         return new LanceBlobStageAuthority.ExtentInput(new InputRequest(request, original.datasetUri()), prior);
+    }
+
+    private static LanceBlobStageAuthority.ExtentInput reopenExtentSuccessor(Connection c, WriteCommitEntry intent,
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant) throws SQLException {
+        try {
+            var binding = WriteOutputBinding.parseFrom(intent.writeOutputBinding());
+            if (!binding.hasLance() || !java.util.Arrays.equals(binding.toByteArray(), intent.writeOutputBinding())) {
+                throw new IllegalArgumentException("Extent successor requires its original immutable write binding");
+            }
+            var parent = JdbcLanceBlobExtentParents.originalSuccessor(c, reservation, binding.getLance().getCatalog());
+            var elected = LanceOriginalInputCohort.reopenExtentSuccessor(intent.tenantId(), intent.queryId(),
+                    intent.catalogName() + "." + intent.tableName(), intent.writeOutputBinding(),
+                    intent.fragments(), reservation, grant, parent);
+            for (var winner : elected.issuances()) {
+                JdbcOriginalWorkerIssuance.requireNativeInputEvent(c, winner);
+            }
+            return new LanceBlobStageAuthority.ExtentInput(elected.request(), parent.prior());
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original extent successor binding", malformed);
+        }
     }
 
     // The normal preparation transaction already enforces current deferred

@@ -13,6 +13,8 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
 import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal;
+import org.pangrova.protocol.catalog.LanceBlobExtentSuccessorParent;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal.PriorExtent;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.catalog.LanceBlobAppendParent;
@@ -121,6 +123,33 @@ final class JdbcLanceBlobExtentParents {
         var parent = accepted(c, reference);
         if (parent.prior().rows() != reservation.base().rows()) throw invalid();
         return parent;
+    }
+
+    /** Classify the original accepted base under its current head lock; never infer a profile from a failure. */
+    static boolean originalIsExtent(Connection c, SourcePublicationReservation reservation) throws SQLException {
+        var reference = requireCurrentBase(c, reservation);
+        try (var query = c.prepareStatement("""
+                SELECT i.protocol FROM managed_source_publications p
+                JOIN managed_source_exact_closure_intents i USING(fingerprint)
+                WHERE p.fingerprint=? AND p.state='ACCEPTED'
+                """)) {
+            query.setString(1, reference.membershipId());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) throw invalid();
+                int profile = row.getInt("protocol");
+                if ((profile != LEGACY && profile != EXTENT) || row.next()) throw invalid();
+                return profile == EXTENT;
+            }
+        }
+    }
+
+    /** Reopen only the typed current parent and its exact manifest/pack, not any flat member roster. */
+    static LanceBlobExtentSuccessorParent originalSuccessor(Connection c,
+            SourcePublicationReservation reservation, CatalogExecutionBinding catalog) throws SQLException {
+        var reference = reservation.baseSnapshot().orElseThrow();
+        var accepted = original(c, reservation);
+        return LanceBlobExtentSuccessorParent.original(reference, accepted.closure(),
+                accepted.prior().semanticSchema(), catalog);
     }
 
     /** First conversion only. Read the complete already bounded V1 closure with each true receipt owner. */

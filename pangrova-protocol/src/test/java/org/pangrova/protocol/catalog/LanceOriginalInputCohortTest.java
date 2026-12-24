@@ -7,6 +7,12 @@ import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.v2.LanceBlobExtentRoot;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -48,6 +54,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LanceOriginalInputCohortTest {
     private static final String ROOT = "s3://bucket/warehouse/table.lance";
@@ -98,10 +105,104 @@ class LanceOriginalInputCohortTest {
         }
     }
 
+    @Test
+    void typedSuccessorElectedInputOnlyCarriesTheOriginalPackBeyondLegacyRowLimit() throws Exception {
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName(DEPLOYMENT.catalog())
+                .setConnectorProvider("lance").setCatalogIncarnationId(DEPLOYMENT.incarnation())
+                .setCatalogRevision(DEPLOYMENT.revision()).setConfigurationFingerprint(ProtocolChecksums.sha256(
+                        new byte[] {1})).build();
+        String priorId = "12".repeat(32);
+        String intent = "4a".repeat(32);
+        String scope = "11".repeat(32);
+        var snapshot = new AcceptedSourceSnapshot(DEPLOYMENT, TENANT, "table", 1, ROOT, 3,
+                "_pangrova/prepared/" + priorId + ".manifest", SCHEMA_BYTES, SCHEMA_BYTES, 100, "V2", priorId,
+                DEPLOYMENT.revision(), scope);
+        var packRoot = LanceBlobExtentRoot.newBuilder().setFormatVersion(1).setVersion(3).setRows(8193)
+                .setSourceScopeSha256(ByteString.copyFrom(LanceBlobExtentProfile.sourceScope(snapshot)))
+                .setPublicationIntentSha256(ByteString.fromHex(priorId)).setDataObjects(2).setDataBytes(100)
+                .setBlobFieldId(0).setRowRootSha256(digest("row root")).setMemberRootSha256(digest("member root"))
+                .setPackIndexSha256(digest("index")).setPackIndexBytes(530).setPackBytes(4096)
+                .setPackSha256(digest("pack")).setParentPackSha256(digest("prior pack")).build();
+        var manifest = exact(snapshot.manifestRelativePath(), 100, HexFormat.of().formatHex(SCHEMA_BYTES), scope);
+        var pack = exact("_pangrova/blob-extents/" + priorId + "/" + Sha256Digests.sha256Hex("pack") + ".bin",
+                4096, Sha256Digests.sha256Hex("pack"), scope);
+        var closure = AcceptedSourceClosure.extentPack(snapshot, manifest, packRoot, pack);
+        var parent = LanceBlobExtentSuccessorParent.original(snapshot, closure, digest("semantic"), catalog);
+        var wire = parent.wire();
+        var decoded = LanceBlobExtentSuccessorParent.decode(wire, catalog, ROOT, scope);
+        assertThat(decoded.wire()).isEqualTo(wire);
+        assertThat(decoded.prior().rows()).isEqualTo(8193);
+        assertThat(decoded.prior().packSha256()).isEqualTo(packRoot.getPackSha256());
+        assertThat(wire.getReceipts().getObjectsCount()).isZero();
+        assertThat(wire.getReceipts().hasCompleteMembershipSha256()).isFalse();
+        assertThat(wire.getReceipts().hasExtentRoot()).isFalse();
+        assertThatThrownBy(() -> SourceSnapshotCodec.decode(wire.getSnapshot(), catalog))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> SourceSnapshotCodec.decodeExtent(
+                SourceSnapshotCodec.encode(snapshot, catalog), catalog)).isInstanceOf(IllegalArgumentException.class);
+        for (var bad : List.of(wire.toBuilder().setRows(8192).build(),
+                wire.toBuilder().setClosureProfileValue(0).build(),
+                wire.toBuilder().setFieldRowsSha256(digest("legacy")).build(),
+                wire.toBuilder().setExtentPack(wire.getExtentPack().toBuilder()
+                        .setRevision(wire.getExtentPack().getRevision().toBuilder().setVersionId("wrong"))).build(),
+                wire.toBuilder().setReceipts(wire.getReceipts().toBuilder().setExtentRoot(packRoot)).build(),
+                wire.toBuilder().setReceipts(wire.getReceipts().toBuilder().setCompleteDataObjects(2)).build(),
+                wire.toBuilder().setSnapshot(wire.getSnapshot().toBuilder().setClosureProfileValue(0)).build())) {
+            // A different immutable provider version is structurally a different receipt, not
+            // something the codec can reject without its original durable owner. The exact root
+            // is unchanged, but the original input request digest is different.
+            if (bad.hasExtentPack() && bad.getExtentPack().getRevision().getVersionId().equals("wrong")) {
+                assertThat(LanceBlobExtentSuccessorParent.decode(bad, catalog, ROOT, scope).wire())
+                        .isNotEqualTo(wire);
+                continue;
+            }
+            assertThatThrownBy(() -> LanceBlobExtentSuccessorParent.decode(bad, catalog, ROOT, scope))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        var reservation = new SourcePublicationReservation(
+                new SourceTableState(KEY, "table", ROOT, 1, 1, 3, 8193, SCHEMA_BYTES, new byte[] {1}),
+                EXECUTION, intent, "_pangrova/prepared/" + intent + ".manifest", Optional.of(snapshot), scope,
+                SourcePublicationReservation.WINNER_CHECKSUM_V3);
+        var fixture = originalFixture(catalog, Optional.of(parent));
+        var grant = new LanceBlobStageEvidence.Expected(
+                UUID.fromString("10203040-5060-7080-90a0-b0c0d0e0f001"), 100, 65536, 2 * 1024 * 1024);
+        var elected = LanceOriginalInputCohort.reopenExtentSuccessor(TENANT, EXECUTION,
+                DEPLOYMENT.catalog() + "." + KEY.table(), fixture.allocation(), fixture.fragments(), reservation,
+                grant, decoded);
+        assertThat(elected.request().rows()).isEqualTo(2);
+        assertThat(elected.request().wireRequest().getClosureProfileValue()).isEqualTo(2);
+        assertThat(elected.request().wireRequest().getAppendBase()).isEqualTo(wire);
+        assertThat(elected.issuances()).hasSize(2);
+        for (int i = 0; i < elected.issuances().size(); i++) {
+            assertThat(elected.issuances().get(i).matchesOriginalSeal(
+                    fixture.seals().get(i), "coordinator", "process", 1)).isTrue();
+        }
+        var legacy = WriteOutputBinding.parseFrom(fixture.allocation());
+        var downgraded = legacy.toBuilder().setLance(legacy.getLance().toBuilder()
+                .setBaseSnapshot(SourceSnapshotCodec.encode(snapshot, catalog))).build().toByteArray();
+        assertThatThrownBy(() -> LanceOriginalInputCohort.reopenExtentSuccessor(TENANT, EXECUTION,
+                DEPLOYMENT.catalog() + "." + KEY.table(), downgraded, fixture.fragments(), reservation, grant, parent))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> elected.request().appendParent()).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static ExactReceipt exact(String relative, long size, String sha, String scope) {
+        return new ExactReceipt(ROOT + "/" + relative, new ExactObjectRevision(StorageType.S3, scope,
+                URI.create(ROOT + "/" + relative).getRawPath().substring(1), "retained", size), sha);
+    }
+
+    private static ByteString digest(String value) { return ByteString.fromHex(Sha256Digests.sha256Hex(value)); }
+
     private record OriginalFixture(byte[] allocation, List<byte[]> fragments, List<byte[]> seals) {}
 
     private static OriginalFixture originalFixture(CatalogExecutionBinding catalog) {
-        var output = new NativeWriteAllocation(ROOT, NativeWriteOperation.CREATE, 0, SCHEMA_BYTES,
+        return originalFixture(catalog, Optional.empty());
+    }
+
+    private static OriginalFixture originalFixture(CatalogExecutionBinding catalog,
+            Optional<LanceBlobExtentSuccessorParent> parent) {
+        var output = new NativeWriteAllocation(ROOT, parent.isPresent() ? NativeWriteOperation.APPEND
+                : NativeWriteOperation.CREATE, parent.map(value -> value.snapshot().version()).orElse(0L), SCHEMA_BYTES,
                 "blob-write", "_pangrova/write-staging/blob-write", "blob-generation", List.of("payload"));
         var logicalSchema = new Schema(List.of(
                 new Field("payload", new FieldType(true, new ArrowType.Struct(), null,
@@ -116,10 +217,13 @@ class LanceOriginalInputCohortTest {
         encoded.setPayloadChecksum(ProtocolChecksums.sha256(encoded.getPayload()));
         var lance = LanceWriteBinding.newBuilder().setCatalog(catalog).setOutputHandle(encoded)
                 .setDatasetUri(ROOT).setWriteId(output.writeId()).setGeneration(output.generation())
-                .setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE)
+                .setOperation(parent.isPresent() ? LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                        : LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE)
+                .setExpectedReadVersion(parent.map(value -> value.snapshot().version()).orElse(0L))
                 .setSchemaFenceSha256(checksum(SCHEMA_BYTES)).setAllocationStagingPrefix(output.stagingPrefix())
                 .setTransactionStagingPrefix(output.stagingPrefix()).addAllWriteColumnNames(output.writeColumnNames())
-                .setOriginalInputAllocation(allocation).build();
+                .setOriginalInputAllocation(allocation);
+        parent.ifPresent(value -> lance.setBaseSnapshot(value.wire().getSnapshot()));
         var template = WriteOutputBinding.newBuilder().setLance(lance).build();
         var fragments = new ArrayList<byte[]>();
         var seals = new ArrayList<byte[]>();

@@ -7,6 +7,8 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
+import org.pangrova.protocol.v2.LanceBlobAppendBase;
+import org.pangrova.protocol.v2.LanceSourceClosureProfile;
 import org.pangrova.protocol.v2.LanceOriginalArrowInputFragment;
 import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.LanceWriteOperation;
@@ -31,6 +33,7 @@ import java.util.Optional;
 public final class LanceOriginalInputCohort {
     private static final int MAX_WIRE = 16 * 1024 * 1024;
     private static final int MAX_WINNERS = 256;
+    private static final long MAX_EXTENT_TOTAL_ROWS = 1L << 32;
 
     private LanceOriginalInputCohort() {}
 
@@ -49,6 +52,7 @@ public final class LanceOriginalInputCohort {
         public Optional<LanceBlobAppendParent> appendParent() {
             if (!wireRequest.hasAppendBase()) return Optional.empty();
             var parent = wireRequest.getAppendBase();
+            LanceBlobExtentProfile.requireLegacyAppend(parent);
             return Optional.of(LanceBlobAppendParent.decode(parent, parent.getSnapshot().getCatalog(), datasetUri,
                     HexFormat.of().formatHex(parent.getSnapshot().getExactRevisionScopeSha256().toByteArray())));
         }
@@ -141,11 +145,39 @@ public final class LanceOriginalInputCohort {
     public static ElectedInputs reopen(String tenant, String queryId, String qualifiedTable,
             byte[] writeBinding, List<byte[]> fragments, SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected grant, Optional<LanceBlobAppendParent> parent) {
-        var original = parseLanceBinding(writeBinding, reservation, parent);
+        return reopen(tenant, queryId, qualifiedTable, writeBinding, fragments, reservation, grant, parent,
+                Optional.empty());
+    }
+
+    /** Same original bounded elected cohort with a current independently retained typed parent. */
+    public static ElectedInputs reopenExtentSuccessor(String tenant, String queryId, String qualifiedTable,
+            byte[] writeBinding, List<byte[]> fragments, SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected grant, LanceBlobExtentSuccessorParent parent) {
+        var original = reservation.baseSnapshot().orElseThrow();
+        if (reservation.base().rows() != parent.rows()
+                || reservation.base().version() != parent.snapshot().version()
+                || !org.pangrova.protocol.source.SourceSnapshotCodec.encodeExtent(
+                        original, parent.wire().getSnapshot().getCatalog()).equals(parent.wire().getSnapshot())) {
+            throw new IllegalArgumentException("Extent successor differs from its original reservation");
+        }
+        return reopen(tenant, queryId, qualifiedTable, writeBinding, fragments, reservation, grant, Optional.empty(),
+                Optional.of(parent));
+    }
+
+    private static ElectedInputs reopen(String tenant, String queryId, String qualifiedTable,
+            byte[] writeBinding, List<byte[]> fragments, SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected grant, Optional<LanceBlobAppendParent> parent,
+            Optional<LanceBlobExtentSuccessorParent> extentParent) {
+        Optional<LanceBlobAppendBase> originalParent = extentParent.map(LanceBlobExtentSuccessorParent::wire)
+                .or(() -> parent.map(LanceBlobAppendParent::wire));
+        var original = parseLanceBinding(writeBinding, reservation, originalParent);
         if (!original.hasOriginalInputAllocation() || original.hasOriginalInputTask()) {
             throw new IllegalStateException("Blob stage requires the durable original input allocation");
         }
         var allocation = original.getOriginalInputAllocation();
+        if (extentParent.isPresent() && (allocation.hasRetainedMedia() || allocation.hasRetainedFile())) {
+            throw new IllegalArgumentException("Extent successor requires original eager APPEND inputs");
+        }
         if (fragments.isEmpty() || fragments.size() > MAX_WINNERS) {
             throw new IllegalStateException("Blob stage requires its complete bounded elected input cohort");
         }
@@ -196,7 +228,10 @@ public final class LanceOriginalInputCohort {
                 .setTransactionUuid(ByteString.copyFrom(transaction)).setTimestampNanos(grant.timestampNanos())
                 .setStageBytes(grant.stageBytes()).setMetadataBytes(grant.metadataBytes())
                 .setAllocation(allocation).addAllWinners(winners).setRows(rows).setInputObjectBytes(bytes);
-        parent.ifPresent(value -> builder.setAppendBase(value.wire()));
+        originalParent.ifPresent(builder::setAppendBase);
+        if (extentParent.isPresent()) {
+            builder.setClosureProfile(LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK);
+        }
         var request = builder.build();
         if (allocation.hasRetainedMedia()) {
             var media = allocation.getRetainedMedia();
@@ -213,22 +248,25 @@ public final class LanceOriginalInputCohort {
                 throw new IllegalArgumentException("Retained FILE differs from its original singleton winner");
             }
         }
-        if (rows == 0 || rows > LanceBlobAppendParent.MAX_ROWS - parent.map(LanceBlobAppendParent::rows).orElse(0L)
-                || request.getSerializedSize() > MAX_WIRE) {
+        long rowBudget = extentParent.isPresent()
+                ? Math.min(LanceBlobAppendParent.MAX_ROWS,
+                        MAX_EXTENT_TOTAL_ROWS - extentParent.orElseThrow().rows())
+                : LanceBlobAppendParent.MAX_ROWS - parent.map(LanceBlobAppendParent::rows).orElse(0L);
+        if (rows == 0 || rows > rowBudget || request.getSerializedSize() > MAX_WIRE) {
             throw new IllegalStateException("Original Arrow input stage request is empty or exceeds its bound");
         }
         return new ElectedInputs(new InputRequest(request, original.getDatasetUri()), issuances);
     }
 
     private static LanceWriteBinding parseLanceBinding(byte[] writeBinding,
-            SourcePublicationReservation reservation, Optional<LanceBlobAppendParent> parent) {
+            SourcePublicationReservation reservation, Optional<LanceBlobAppendBase> parent) {
         try {
             var binding = WriteOutputBinding.parseFrom(writeBinding);
             var lance = binding.getLance();
             boolean originalOperation = parent.map(value ->
                             lance.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
                             && lance.getExpectedReadVersion() == reservation.base().version()
-                            && lance.getBaseSnapshot().equals(value.wire().getSnapshot()))
+                            && lance.getBaseSnapshot().equals(value.getSnapshot()))
                     .orElseGet(() -> lance.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
                             && lance.getExpectedReadVersion() == 0 && reservation.base().version() == 0);
             if (!binding.hasLance() || !originalOperation
