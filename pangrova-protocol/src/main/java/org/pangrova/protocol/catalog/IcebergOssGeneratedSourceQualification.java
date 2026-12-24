@@ -44,14 +44,28 @@ public record IcebergOssGeneratedSourceQualification(String workerId, String inv
     }
 
     /** Domain-separate immutable generation jobs whose output root and source-map budget semantics changed. */
-    public String generationIdentity(String original) {
+    public String generationIdentity(String original, long logicalReadAllowance) {
         if (!Sha256Digests.isSha256Hex(original)) throw mismatch();
+        requireLogicalReadAllowance(logicalReadAllowance);
         var digest = Sha256Digests.sha256();
-        Sha256Digests.updateUtf8Frame(digest, "iceberg-oss-local-generated-source-v1");
+        Sha256Digests.updateUtf8Frame(digest, "iceberg-oss-local-generated-source-v2");
         Sha256Digests.updateUtf8Frame(digest, original);
         Sha256Digests.updateUtf8Frame(digest, workerId);
         Sha256Digests.updateUtf8Frame(digest, localRoot);
+        Sha256Digests.updateUtf8Frame(digest, Long.toString(logicalReadAllowance));
         return java.util.HexFormat.of().formatHex(digest.digest());
+    }
+
+    /** Explicit existing logical task grant, bounded separately from one exact object closure. */
+    public static void requireLogicalReadAllowance(long bytes) {
+        if (bytes <= 0 || bytes > MAX_READ_BYTES) throw mismatch();
+    }
+
+    /** The exact whole-object membership is a lower bound; repeated/cache-hit reads still charge logical bytes. */
+    public static long admittedReadAllowance(long exactObjectBytes, long configuredAllowance) {
+        requireLogicalReadAllowance(configuredAllowance);
+        if (exactObjectBytes <= 0 || exactObjectBytes > configuredAllowance) throw mismatch();
+        return configuredAllowance;
     }
 
     /** Exact generation output namespace below the separately configured local artifact deployment. */

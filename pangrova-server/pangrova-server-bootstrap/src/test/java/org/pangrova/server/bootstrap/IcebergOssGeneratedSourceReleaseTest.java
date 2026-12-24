@@ -58,11 +58,20 @@ class IcebergOssGeneratedSourceReleaseTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(VerifiedRoleDeployment.icebergOssGeneratedSourceWorker(new String[0], worker)).isEmpty();
         String prior = "9".repeat(64);
-        assertThat(expected.generationIdentity(prior)).isNotEqualTo(prior)
-                .isEqualTo(expected.generationIdentity(prior));
+        assertThat(expected.generationIdentity(prior, 2048)).isNotEqualTo(prior)
+                .isEqualTo(expected.generationIdentity(prior, 2048))
+                .isNotEqualTo(expected.generationIdentity(prior, 2049));
         var moved = new org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification("worker",
                 digest(inventory), root.resolve("other-root").toString());
-        assertThat(expected.generationIdentity(prior)).isNotEqualTo(moved.generationIdentity(prior));
+        assertThat(expected.generationIdentity(prior, 2048)).isNotEqualTo(moved.generationIdentity(prior, 2048));
+        assertThat(org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification
+                .admittedReadAllowance(128, 2048)).isEqualTo(2048);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification
+                .admittedReadAllowance(2049, 2048)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification
+                .admittedReadAllowance(128, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification
+                .admittedReadAllowance(128, (1L << 30) + 1)).isInstanceOf(IllegalArgumentException.class);
         assertThat(expected.matches("worker", Files.readAllBytes(inventory))).isTrue();
         assertThat(expected.stagingRoot("tenant", "generated-values-" + "a".repeat(64), "b".repeat(64)))
                 .startsWith(root.resolve("local-artifacts").toString() + "/v2/tenants/");

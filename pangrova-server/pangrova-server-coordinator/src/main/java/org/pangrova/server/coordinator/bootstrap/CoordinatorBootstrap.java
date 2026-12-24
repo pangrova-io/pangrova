@@ -1518,6 +1518,8 @@ public final class CoordinatorBootstrap {
             throw new IllegalArgumentException("Generated OSS source requires authenticated durable indexing");
         }
         config.requireAuthenticatedTenancy();
+        IcebergOssGeneratedSourceQualification.requireLogicalReadAllowance(
+                config.trainingDatasetSourceReadBytesPerTask());
         icebergOssGeneratedSource = java.util.Objects.requireNonNull(installed);
     }
 

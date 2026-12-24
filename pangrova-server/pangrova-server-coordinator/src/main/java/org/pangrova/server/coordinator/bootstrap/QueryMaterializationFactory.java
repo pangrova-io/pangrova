@@ -117,7 +117,10 @@ final class QueryMaterializationFactory {
                 new SnapshotGenerationSplitPlanner(catalog), workerSelector(),
                 dependencies.config().baseIndexPath(), catalog, new OtelExecutionTraceContextFactory());
         if (generatedValuesOutput != null) service.installVersionedOutput(generatedValuesOutput);
-        if (icebergOssGeneratedSource != null) service.installIcebergOssGeneratedSource(icebergOssGeneratedSource);
+        if (icebergOssGeneratedSource != null) {
+            service.installIcebergOssGeneratedSource(icebergOssGeneratedSource,
+                    dependencies.config().trainingDatasetSourceReadBytesPerTask());
+        }
         var coordinator = new GeneratedValueMaterializationCoordinator(catalog, service,
                 dependencies.metadataDataSource(), new JdbcWriteCommitJournal(
                         dependencies.metadataDataSource()), dependencies.modelAuthority(),

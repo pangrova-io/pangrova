@@ -345,8 +345,14 @@ public final class DurableGeneratedValueBuildService {
 
     private volatile IcebergOssGeneratedSourceQualification icebergOssGeneratedSource;
 
-    public synchronized void installIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification installed) {
+    private long icebergOssSourceLogicalReadAllowance;
+
+    /** Frozen logical source grant is independently configured before any original generation is admitted. */
+    public synchronized void installIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification installed,
+            long logicalReadAllowance) {
         if (icebergOssGeneratedSource != null) throw new IllegalStateException("Original generated source already set");
+        IcebergOssGeneratedSourceQualification.requireLogicalReadAllowance(logicalReadAllowance);
+        icebergOssSourceLogicalReadAllowance = logicalReadAllowance;
         icebergOssGeneratedSource = Objects.requireNonNull(installed);
     }
 
@@ -370,7 +376,8 @@ public final class DurableGeneratedValueBuildService {
             throw new IllegalArgumentException("Generated OSS source cannot mix other source/output owners");
         }
         requireOriginalOssWorker(model, sink, tenant);
-        return maximum;
+        return IcebergOssGeneratedSourceQualification.admittedReadAllowance(
+                maximum, icebergOssSourceLogicalReadAllowance);
     }
 
     private void requireOriginalOssWorker(OperatorBinding model, OperatorBinding sink, String tenant) {
@@ -411,7 +418,7 @@ public final class DurableGeneratedValueBuildService {
                 throw new IllegalArgumentException(
                         "Only original qualified managed Iceberg OSS generation is supported");
             }
-            generation = icebergOssGeneratedSource.generationIdentity(generation);
+            generation = icebergOssGeneratedSource.generationIdentity(generation, icebergOssSourceLogicalReadAllowance);
         }
         String tenantScope = Sha256Digests.sha256Hex(tenantId).substring(0, 32);
         String jobId = "generated-values-build:tenant-" + tenantScope + ":" + artifactId
