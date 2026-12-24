@@ -1095,7 +1095,17 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertEqual(action.count('if-no-files-found: error'), 4)
         self.assertIn('same_run_identity | diff -u', script)
         self.assertIn('shasum -a 256 -c prefix.sha256', script)
-        self.assertIn('local_prefix_identity | cmp -s', script)
+        # The exact complete manifest, not a streaming cmp implementation,
+        # is the gate. Both local verification and staged restore fail closed.
+        self.assertIn('local_prefix_identity > "$actual" || exit 1', script)
+        self.assertIn('zip_longest(expected, actual)', script)
+        self.assertIn('if sealed != restored:', script)
+        self.assertIn('sys.exit(1)', script)
+        local_gate = script.split('if [[ "$operation" == verify-local ]]; then', 1)[1]
+        self.assertIn('verify_local_prefix_identity', local_gate)
+        restore_gate = script.split('tar -xzpf "$bundle/prefix.tar.gz" -C "$root"', 1)[1]
+        self.assertIn('verify_local_prefix_identity', restore_gate)
+        self.assertIn('Restored stage members differ from the sealed prefix', restore_gate)
         self.assertIn('verify_outputs', script.split('if [[ "$operation" == verify-local ]]; then', 1)[1])
         self.assertNotIn('continue-on-error', action)
         self.assertLess(native.index('Restore verified Native SDK on the test runner'),
