@@ -20,10 +20,11 @@ with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
             flight_ca_file=os.environ["PANGROVA_FLIGHT_CA"],
             flight_certificate_file=os.environ["PANGROVA_FLIGHT_CERT"],
             flight_key_file=os.environ["PANGROVA_FLIGHT_KEY"]) as client:
-    if mode in ("paged_publish", "multi_paged_publish", "recursive_paged_publish", "supersedes_paged_publish"):
+    if mode in ("paged_publish", "multi_paged_publish", "recursive_paged_publish", "supersedes_paged_publish", "singleton_paged_publish"):
         published_name = {"paged_publish": "raw_media", "multi_paged_publish": "paged_derived_multi_media",
                           "recursive_paged_publish": "paged_recursive_media",
-                          "supersedes_paged_publish": "paged_derived_multi_media"}[mode]
+                          "supersedes_paged_publish": "paged_derived_multi_media",
+                          "singleton_paged_publish": "paged_singleton_derived_media"}[mode]
         version = 2 if mode.startswith("supersedes_") else 1
         header = json.loads(raw_digest)
         declarations = json.loads(raw_root)
@@ -39,12 +40,15 @@ with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
         sys.exit(0)
 
     if mode in ("multi_paged_read", "multi_paged_deny", "recursive_paged_read", "recursive_paged_deny",
-                "supersedes_paged_read", "supersedes_paged_deny"):
+                "supersedes_paged_read", "supersedes_paged_deny", "singleton_paged_read", "singleton_paged_deny"):
         from pangrova.dataset import DatasetSourceVersion
         recursive = mode.startswith("recursive_")
         supersedes = mode.startswith("supersedes_")
-        name = "paged_recursive_media" if recursive else "paged_derived_multi_media"
-        member_prefix = "recursive" if recursive else ("supersedes" if supersedes else "derived")
+        singleton = mode.startswith("singleton_")
+        name = ("paged_singleton_derived_media" if singleton else
+                ("paged_recursive_media" if recursive else "paged_derived_multi_media"))
+        member_prefix = ("singleton" if singleton else
+                         ("recursive" if recursive else ("supersedes" if supersedes else "derived")))
         table = member_prefix + "_labels"
         version = 2 if supersedes else 1
         dataset = get_snapshot_dataset_manifest(client, "spec_catalog", "default", name, version)
@@ -83,7 +87,7 @@ with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
             with open_snapshot_dataset(client, dataset) as stream:
                 for batch in stream:
                     rows.extend(batch.column(0).to_pylist())
-            assert rows == ([43] if recursive else ([44] if supersedes else [42])), rows
+            assert rows == ([55] if singleton else ([43] if recursive else ([44] if supersedes else [42]))), rows
         print("Stage derived SQL/Flight and media mode=" + mode)
         sys.exit(0)
 

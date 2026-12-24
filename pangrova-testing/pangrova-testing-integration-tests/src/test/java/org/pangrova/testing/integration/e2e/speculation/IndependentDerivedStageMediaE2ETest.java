@@ -179,7 +179,16 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                 requireBoundFlight(processes, api, outPath, outManifest, List.of(7L));
             }
             String activeRead = null;
+            SingletonPagedOutput singleton = null;
+            String singletonRead = null;
             if (pagedSource) {
+                singleton = verifySingletonPagedOutput(processes, storage, stage, profile, horizon, srcPath,
+                        sourceManifest, sourceRoot, recipe.required("annotationApprovals"));
+                var singletonOpened = api.json("POST", singleton.path() + "/open-snapshot",
+                        JsonMapperFactory.shared().createObjectNode().put("manifestSha256", singleton.manifest()));
+                singletonRead = singletonOpened.required("readId").asText();
+                requireBoundReadRow(processes, singletonRead,
+                        DatasetDerivedMediaAuthority.subjectSha256(processes.authenticatedFixtureActor()), "ACTIVE");
                 var openRequest = JsonMapperFactory.shared().createObjectNode().put("manifestSha256", outManifest);
                 var opened = api.json("POST", outPath + "/open-snapshot", openRequest);
                 activeRead = opened.required("readId").asText();
@@ -190,17 +199,82 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                     command(annotation, UUID.randomUUID(), approved, "WITHDRAW", digest, target));
             if (activeRead != null) {
                 String revokedRead = activeRead;
+                String revokedSingleton = singletonRead;
                 String subject = DatasetDerivedMediaAuthority.subjectSha256(processes.authenticatedFixtureActor());
                 Awaitility.await("withdrawal drains the exact already opened derived read")
                         .atMost(Duration.ofSeconds(60))
-                        .untilAsserted(() -> requireBoundReadRow(processes, revokedRead, subject, "DRAINED"));
+                        .untilAsserted(() -> {
+                            requireBoundReadRow(processes, revokedRead, subject, "DRAINED");
+                            requireBoundReadRow(processes, revokedSingleton, subject, "DRAINED");
+                        });
             }
             int beforeDenied = storage.retainedMediaRequests();
             processes.verifyInstalledDerivedStageMedia(prefix + "deny", sourceManifest, sourceRoot, outManifest, outRoot);
+            if (singleton != null) {
+                processes.verifyInstalledDerivedStageMedia("singleton_paged_deny", Long.toString(singleton.snapshot()), "",
+                        singleton.manifest(), singleton.root());
+            }
             assertThat(storage.retainedMediaRequests()).isEqualTo(beforeDenied);
             processes.verifyInstalledDerivedStageMedia(prefix + "raw", sourceManifest, sourceRoot, outManifest, outRoot);
             storage.requireRetainedMediaTraffic();
         }
+    }
+
+    private record SingletonPagedOutput(String path, String manifest, String root, long snapshot) {}
+
+    private static SingletonPagedOutput verifySingletonPagedOutput(IndependentLocalProcesses processes,
+            IndependentStageStorage storage, org.pangrova.file.api.space.FileSpace stage,
+            org.pangrova.file.api.profile.StorageProfileRevision profile, Instant horizon, String sourcePath,
+            String sourceManifest, String sourceRoot, com.fasterxml.jackson.databind.JsonNode approvals) throws Exception {
+        var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+        var mapper = JsonMapperFactory.shared();
+        String table = "spec_catalog.default.singleton_labels";
+        processes.command("CREATE TABLE " + table + " (id BIGINT)", FLIGHT);
+        processes.command("INSERT INTO " + table + " VALUES (55)", FLIGHT);
+        long snapshot;
+        try (var c = processes.openJdbc(); var q = c.createStatement();
+                var rows = q.executeQuery("SELECT snapshot_id FROM " + table + "$refs WHERE name='main'")) {
+            assertThat(rows.next()).isTrue();
+            snapshot = rows.getLong(1);
+            assertThat(rows.next()).isFalse();
+        }
+        var members = new ArrayList<DatasetExternalMediaManifest.DeclaredMember>();
+        for (int i = 0; i < 9; i++) {
+            String id = "singleton-%02d".formatted(i);
+            members.add(retained(storage, stage, profile, horizon.plusSeconds(60), id, "transformed-" + id));
+        }
+        var left = new DatasetMediaPageDeclaration.Page(0,
+                new DatasetExternalMediaManifest.Declaration(members.subList(0, 8)), List.of());
+        var right = new DatasetMediaPageDeclaration.Page(1,
+                new DatasetExternalMediaManifest.Declaration(members.subList(8, 9)), List.of());
+        var header = new DatasetMediaPageDeclaration.Header(DatasetMediaPageDeclaration.FORMAT, 9,
+                DatasetMediaPageDeclaration.combine(
+                        DatasetMediaPageDeclaration.leafSha256(0, 8, left.canonicalWire()),
+                        DatasetMediaPageDeclaration.leafSha256(1, 1, right.canonicalWire())));
+        String name = "spec_catalog.default.paged_singleton_derived_media";
+        String path = BASE + "paged_singleton_derived_media/versions/1";
+        var definition = definition(table, snapshot, horizon, members.get(0));
+        definition.set("external_media", mapper.valueToTree(header));
+        var recipe = definition.putObject("external_media_derivation").put("programVersion", "singleton-labels")
+                .put("programSha256", "3".repeat(64)).put("parametersSha256", "4".repeat(64))
+                .putNull("modelSha256").putNull("supersedes")
+                .put("outputSchemaSha256", api.get(sourcePath).required("schemaSha256").asText());
+        recipe.set("outputDeclaration", mapper.valueToTree(header));
+        recipe.putObject("original").put("catalog", "spec_catalog").put("schema", "default")
+                .put("dataset", "raw_media").put("version", 1).put("manifestSha256", sourceManifest)
+                .put("mediaRootSha256", sourceRoot);
+        recipe.set("annotationApprovals", approvals);
+        processes.query("CREATE TRAINING DATASET " + name + " VERSION 1 AS '"
+                + definition.toString().replace("'", "''") + "'", FLIGHT);
+        processes.verifyInstalledDerivedStageMedia("singleton_paged_publish", mapper.writeValueAsString(header),
+                mapper.writeValueAsString(List.of(left.declaration(), right.declaration())), "", "");
+        String manifest = api.get(path).required("manifestSha256").asText();
+        String root = api.get(path + "/external-media?manifestSha256=" + manifest).required("mediaRootSha256").asText();
+        assertThat(root).isNotEqualTo(sourceRoot);
+        processes.command("INSERT INTO " + table + " VALUES (56)", FLIGHT);
+        processes.verifyInstalledDerivedStageMedia("singleton_paged_read", Long.toString(snapshot), "", manifest, root);
+        requireBoundFlight(processes, api, path, manifest, List.of(55L));
+        return new SingletonPagedOutput(path, manifest, root, snapshot);
     }
 
     private static void publishPagedOriginal(IndependentLocalProcesses processes, ObjectNode definition,

@@ -1299,14 +1299,14 @@ public final class TrainingDatasetStatementService {
             }
             boolean derived = original.has("external_media_derivation");
             boolean multi = org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.multi(original);
-            boolean managed = !nested && !derived && !multi;
+            boolean singleton = !nested && !derived && !multi;
             if (recipe.supersedes() != null && (nested || derived || !multi)) {
                 throw invalid("Paged audit predecessor requires the direct ordinary multi-source original");
             }
             if (recipe.supersedes() != null) {
                 requireOrdinaryAuditPredecessor(current, session, recipe);
             }
-            if (nested || derived || managed) {
+            if (nested || derived || singleton) {
                 var version = requireVersion(input);
                 if (version.state() != TrainingDatasetState.PUBLISHED
                         || !version.definition().retentionUntil().isAfter(clock.instant())
@@ -1323,10 +1323,10 @@ public final class TrainingDatasetStatementService {
                 if (derived && !ConnectorFormat.ICEBERG.formatName().equals(version.definition().source().format())) {
                     throw invalid("Ordinary recursive paged delivery requires independently retained Iceberg outputs");
                 }
-                if (managed) requireManagedPagedSource(version);
+                if (singleton) requireOrdinarySingletonPagedSource(version);
             }
             if (!derived) {
-                if (!multi && !managed) {
+                if (!multi && !singleton) {
                     throw invalid("Paged derived Dataset requires its original raw multi-source paged ancestry");
                 }
                 return rootRecipe;
@@ -1350,6 +1350,14 @@ public final class TrainingDatasetStatementService {
                 || version.definition().publicSnapshotVector()
                 || !ConnectorFormat.ICEBERG.formatName().equals(version.definition().source().format())) {
             throw invalid("Audit predecessor requires the exact independently retained earlier paged output");
+        }
+    }
+
+    private static void requireOrdinarySingletonPagedSource(Version source) {
+        if (source.definition().publicSnapshotVector()
+                || !java.util.Set.of(ConnectorFormat.ICEBERG.formatName(), ConnectorFormat.PAIMON.formatName(),
+                        ConnectorFormat.LANCE.formatName()).contains(source.definition().source().format())) {
+            throw invalid("Paged singleton media requires its original retained Iceberg, Paimon or Lance snapshot");
         }
     }
 
@@ -1413,7 +1421,7 @@ public final class TrainingDatasetStatementService {
                         && (original.sourceOwners().isEmpty() || original.derivedAuthority().isPresent()))) {
             throw invalid("Paged derived Dataset requires its qualified original paged input");
         } else if (original.sourceOwners().isEmpty() && original.derivedAuthority().isEmpty()) {
-            requireManagedPagedSource(requireVersion(inputKey));
+            requireOrdinarySingletonPagedSource(requireVersion(inputKey));
         }
         if (original.retainThrough().isBefore(outputHorizon)) {
             throw invalid("Derived media retention cannot outlive its exact required original input");
@@ -1452,10 +1460,7 @@ public final class TrainingDatasetStatementService {
         requireOwner.run();
         var witness = lifecycle.beginDerivedMediaAuthority(
                 target, intent, mediaAuthoritySubject(session.userIdentity()), clock.instant());
-        if (witness.complete()) {
-            requireManagedPagedWitness(recipe, inputs, witness);
-            return Optional.of(witness);
-        }
+        if (witness.complete()) return Optional.of(witness);
         var cursor = witness.next();
         boolean input = cursor.role() == DatasetDerivedMediaAuthority.Role.INPUT;
         var sourceKey = input ? recipe.requireOriginalInput(target) : recipe.requirePredecessor(target).orElseThrow();
@@ -1472,17 +1477,7 @@ public final class TrainingDatasetStatementService {
                 page.declaration().members());
         // The exact managed input custody is independently rechecked in the durable authority acknowledgement.
         requireOwner.run();
-        var updated = lifecycle.recordDerivedMediaAuthority(target, intent, witness, cursor, clock.instant());
-        if (updated.complete()) requireManagedPagedWitness(recipe, inputs, updated);
-        return Optional.of(updated);
-    }
-
-    private static void requireManagedPagedWitness(DatasetExternalMediaDerivation recipe, DerivedMediaInputs inputs,
-            DatasetDerivedMediaAuthority witness) {
-        if (recipe.pagedOutput() && inputs.input().sourceOwners().isEmpty()
-                && inputs.input().derivedAuthority().isEmpty() && witness.managedInputPage() < 0) {
-            throw invalid("Paged managed media requires at least one independently acknowledged original managed FILE");
-        }
+        return Optional.of(lifecycle.recordDerivedMediaAuthority(target, intent, witness, cursor, clock.instant()));
     }
 
     private void requireDerivedPublicationAvailable(Key key, String manifest,

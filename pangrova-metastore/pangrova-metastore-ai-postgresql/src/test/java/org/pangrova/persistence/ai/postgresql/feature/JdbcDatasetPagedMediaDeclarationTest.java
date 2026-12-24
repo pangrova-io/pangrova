@@ -2162,10 +2162,10 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         assertThat(witness.complete()).isTrue();
         assertThat(witness.managedInputPage()).isEqualTo(-1);
         var outputProof = provePagedDerivedFixture(store, target, output, false);
-        assertThatThrownBy(() -> store.markPagedDerivedSnapshotPublished(targetKey, target.publication(),
-                target.intent(), outputProof, witness, target.now()))
-                .hasMessageContaining("current paged source authorities");
-        assertThat(store.externalMediaPage(targetKey, 0)).isEmpty();
+        // Without any managed declarations this is an ordinary Stage-derived output, not a managed grant.
+        assertThat(store.markPagedDerivedSnapshotPublished(targetKey, target.publication(),
+                target.intent(), outputProof, witness, target.now()).state()).isEqualTo(TrainingDatasetState.PUBLISHED);
+        assertThat(store.externalMediaPage(targetKey, 0)).isPresent();
 
         // A plausible managed publication ID with the same retained URI/bytes has no original Stage winner.
         var ordinary = basePages.pages().get(0).declaration().members().get(0);
@@ -2180,7 +2180,70 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         assertThatThrownBy(() -> store.requirePagedMediaPublicationCustody(
                 incorrect, missing.intent(), 0, missing.now()))
                 .hasMessageContaining("not retained by the original accepted FILE snapshot");
+        var impossibleProof = new DatasetExternalMediaManifest(missing.logical().definitionSha256(),
+                missing.horizon(), List.of(ordinary.prove(ordinary.object(), ordinary.objectSha256(), missing.horizon())));
+        assertThatThrownBy(() -> store.recordPagedMediaProof(incorrect, missing.intent(), 0, impossibleProof, missing.now()))
+                .hasMessageContaining("not retained by the original accepted FILE snapshot");
         assertThat(store.externalMediaPage(incorrect, 0)).isEmpty();
+    }
+
+    @Test
+    void allOriginalSingletonFormatsBindOrdinaryPagedDerivedReadsWithoutManagedProof() throws SQLException {
+        verifyOrdinarySingletonFormats(SharedPostgresContainer.migratedDataSource("ordinary_singleton_formats"));
+    }
+
+    static void verifyOrdinarySingletonFormats(DataSource db) throws SQLException {
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        for (String format : List.of("ICEBERG", "PAIMON", "LANCE")) {
+            verifyOrdinarySingletonFormat(db, store, format);
+        }
+    }
+
+    private static void verifyOrdinarySingletonFormat(DataSource db, JdbcTrainingDatasetLifecycleStore store,
+            String format) throws SQLException {
+        String suffix = format.toLowerCase(java.util.Locale.ROOT);
+        var raw = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "ordinary_raw_" + suffix), 1);
+        var basePages = pages(9, false);
+        var input = preparePagedDerivedFixture(store, raw, basePages, null, false, format);
+        var base = provePagedDerivedFixture(store, input, basePages, false);
+        assertThat(store.markPagedSnapshotPublished(raw, input.publication(), input.intent(), base, input.now()).state())
+                .isEqualTo(TrainingDatasetState.PUBLISHED);
+        assertThat(store.sourceHolds(raw)).singleElement().satisfies(owner -> {
+            assertThat(owner.hold().source().format()).isEqualTo(format);
+            assertThat(owner.state()).isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetPinState.PINNED);
+        });
+        String root = store.externalMediaPage(raw, 0).orElseThrow().rootSha256();
+        var output = pages(9, false, false, false, false, true);
+        var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "ordinary_target_" + suffix), 1);
+        var target = preparePagedDerivedFixture(store, key, output, pagedDerivedRecipe(store, input, root, output.header()),
+                false);
+        var actor = new org.pangrova.security.api.identity.UserIdentity(
+                "owner", Set.of("local-review"), Map.of("tenant", "tenant-a"), input.now());
+        var witness = store.beginDerivedMediaAuthority(key, target.intent(),
+                DatasetDerivedMediaAuthority.subjectSha256(actor), target.now());
+        var outputProof = provePagedDerivedFixture(store, target, output, false);
+        assertThatThrownBy(() -> store.markPagedDerivedSnapshotPublished(key, target.publication(),
+                target.intent(), outputProof, witness, target.now()))
+                .hasMessageContaining("current paged source authorities");
+        var complete = completeDerivedWitness(store, target, witness);
+        assertThat(complete.inputChecked()).isEqualTo(2);
+        assertThat(complete.managedInputPage()).isEqualTo(-1);
+        assertThat(store.markPagedDerivedSnapshotPublished(key, target.publication(), target.intent(), outputProof,
+                complete, target.now()).state()).isEqualTo(TrainingDatasetState.PUBLISHED);
+        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(db);
+        var bound = prepareBoundDerivedRead(store, anchors, key, target.publication().manifestSha256(),
+                target.intent(), actor, complete, "ordinary-singleton-" + suffix, target.now());
+        assertThat(store.requireCurrentSnapshotRead(bound.request(), target.now()).state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.ACTIVE);
+        try (var c = db.getConnection(); var statement = c.prepareStatement(
+                "INSERT INTO pangrova_roles(role_name) VALUES(?)")) {
+            statement.setString(1, "singleton_authority_changed_" + suffix);
+            statement.executeUpdate();
+        }
+        assertThat(store.requestCloseIfAuthorizationRevoked(bound.request(), target.now()).orElseThrow().state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.CLOSING);
+        assertThat(anchors.releaseLocallyDrainedQuery(bound.anchor())).isTrue();
+        assertThat(store.reconcileSnapshotRead(bound.request(), target.now())).isTrue();
     }
 
     private static QualityInput preparePagedDerivedFixture(JdbcTrainingDatasetLifecycleStore store, Key key,
@@ -2191,8 +2254,14 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
     private static QualityInput preparePagedDerivedFixture(JdbcTrainingDatasetLifecycleStore store, Key key,
             CommittedPages media, com.fasterxml.jackson.databind.JsonNode recipe, boolean qualityRequired,
             boolean lance) {
+        return preparePagedDerivedFixture(store, key, media, recipe, qualityRequired, lance ? "LANCE" : "ICEBERG");
+    }
+
+    private static QualityInput preparePagedDerivedFixture(JdbcTrainingDatasetLifecycleStore store, Key key,
+            CommittedPages media, com.fasterxml.jackson.databind.JsonNode recipe, boolean qualityRequired,
+            String format) {
         var quality = qualityRequired ? qualityPages(media) : null;
-        var logical = enroll(store, key, media.header(), quality == null ? null : quality.header(), recipe, lance);
+        var logical = enroll(store, key, media.header(), quality == null ? null : quality.header(), recipe, format);
         var now = logical.createdAt();
         for (var page : media.pages()) {
             var admitted = quality == null ? page : new DatasetMediaPageDeclaration.Page(page.ordinal(),
@@ -2249,12 +2318,12 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
     private static TrainingDatasetVersion enroll(JdbcTrainingDatasetLifecycleStore store, Key key,
             DatasetMediaPageDeclaration.Header header, DatasetPagedMediaQualityDeclaration.Header quality,
             com.fasterxml.jackson.databind.JsonNode recipe) {
-        return enroll(store, key, header, quality, recipe, false);
+        return enroll(store, key, header, quality, recipe, "ICEBERG");
     }
 
     private static TrainingDatasetVersion enroll(JdbcTrainingDatasetLifecycleStore store, Key key,
             DatasetMediaPageDeclaration.Header header, DatasetPagedMediaQualityDeclaration.Header quality,
-            com.fasterxml.jackson.databind.JsonNode recipe, boolean lance) {
+            com.fasterxml.jackson.databind.JsonNode recipe, String format) {
         var source = JdbcTrainingDatasetLifecycleStoreTest.definition(key);
         var original = JdbcTrainingDatasetLifecycleStoreTest.catalogVersion(key.id(), key.version());
         var document = (com.fasterxml.jackson.databind.node.ObjectNode) CanonicalJsonMapper.readValueUnchecked(
@@ -2274,9 +2343,8 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 original.splitSpecJson(), original.schemaJson(), original.lineageJson(), json,
                 Sha256Digests.sha256Hex(json), original.createdAt());
         var originalSource = source.source();
-        var retained = lance ? new TrainingDatasetLifecycleStore.Source(originalSource.id(), originalSource.snapshot(),
-                "LANCE", originalSource.uuid(), originalSource.location(), originalSource.schemaFingerprint())
-                : originalSource;
+        var retained = new TrainingDatasetLifecycleStore.Source(originalSource.id(), originalSource.snapshot(),
+                format, originalSource.uuid(), originalSource.location(), originalSource.schemaFingerprint());
         var definition = new Definition(key, retained, source.columns(), source.outputSchemaBase64(),
                 source.outputSchemaSha256(), source.retentionUntil(),
                 SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex(key.id().datasetName()

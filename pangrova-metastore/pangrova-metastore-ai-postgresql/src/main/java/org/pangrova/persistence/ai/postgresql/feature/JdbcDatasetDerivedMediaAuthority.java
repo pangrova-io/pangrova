@@ -174,7 +174,7 @@ final class JdbcDatasetDerivedMediaAuthority {
         if (ordinaryRecursiveRecipe(connection, target, roster)) {
             requireOrdinaryPagedDelivery(connection, target, version, roster, current, true, false);
             requireCurrentPublishedAncestor(connection, roster.input(), current, now);
-        } else if (ordinaryManagedRecipe(connection, target, roster, version)
+        } else if (ordinarySingletonRecipe(connection, target, roster, version)
                 || ordinarySupersedesRecipe(connection, target, roster, version)) {
             requireOrdinaryPagedDelivery(connection, target, version, roster, current, false, true);
         }
@@ -345,18 +345,18 @@ final class JdbcDatasetDerivedMediaAuthority {
         }
     }
 
-    private static boolean ordinaryManagedRecipe(Connection connection, Key target, Roster roster, Version version)
+    private static boolean ordinarySingletonRecipe(Connection connection, Key target, Roster roster, Version version)
             throws SQLException {
         var recipe = recipe(connection, target);
         return recipe.has("outputDeclaration") && roster.predecessor() == null && !recipe.has("nativeGeneratedValue")
                 && "ICEBERG".equals(version.definition().source().format())
-                && managedOriginalShape(connection, roster.input());
+                && singletonOriginalShape(connection, roster.input());
     }
 
-    private static boolean managedOriginalShape(Connection connection, Original input) throws SQLException {
+    private static boolean singletonOriginalShape(Connection connection, Original input) throws SQLException {
         return input.header() != null && input.originalSourceOwners().isEmpty()
                 && !input.version().definition().publicSnapshotVector()
-                && "LANCE".equals(input.version().definition().source().format())
+                && Set.of("ICEBERG", "PAIMON", "LANCE").contains(input.version().definition().source().format())
                 && !JdbcDatasetMediaApprovalChain.hasDerivation(connection, input.key());
     }
 
@@ -397,15 +397,17 @@ final class JdbcDatasetDerivedMediaAuthority {
             var inputRecipe = recipe(connection, input.key());
             if (!inputRecipe.has("outputDeclaration")) throw unavailable();
         } else if (roster.input().originalSourceOwners().isEmpty()) {
-            // An actual acknowledged managed page is mandatory: no singleton, unqualified FILE
-            // or ordinary Stage source can obtain this route merely by declaring LANCE.
-            if (!allowStandaloneExtension || current.managedInputPage() < 0
-                    || !managedOriginalShape(connection, roster.input())
+            // V420 derives the managed-page marker from every immutable declaration acknowledgement;
+            // -1 is an ordinary complete Stage roster, never permission for an unproved managed FILE.
+            if (!allowStandaloneExtension || !singletonOriginalShape(connection, roster.input())
                     || JdbcDatasetSourceHolds.requireSingle(connection, roster.input().version()).state()
                             != TrainingDatasetPinState.PINNED) {
                 throw unavailable();
             }
-            requireComplete(connection, roster, current);
+            if (current.managedInputPage() >= 0) {
+                if (!"LANCE".equals(roster.input().version().definition().source().format())) throw unavailable();
+                requireComplete(connection, roster, current);
+            }
         } else if (current.managedInputPage() >= 0) {
             throw unavailable();
         }
