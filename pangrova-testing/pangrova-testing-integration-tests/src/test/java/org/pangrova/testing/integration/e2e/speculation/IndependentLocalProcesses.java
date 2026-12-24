@@ -1617,6 +1617,26 @@ final class IndependentLocalProcesses implements AutoCloseable {
         startQueryControlPlane();
     }
 
+    /** The original SDK write receipt is already published. Reopen only as ordinary retained readers. */
+    void restartOrdinaryReadersAfterIcebergWrite() throws Exception {
+        if (!originalSdkWrites || !"iceberg-static".equals(compactionProvider) || compactionManifest == null
+                || coordinatorQualification != null || stageStorage != null) {
+            throw new IllegalStateException("Expected the completed independent Iceberg SDK write fixture");
+        }
+        stopWorkers();
+        stopCoordinator();
+        // Never replay a signed writer deployment with a successor Worker incarnation.
+        compactionWorkers = Map.of();
+        compactionManifest = null;
+        compactionProvider = null;
+        originalSdkWrites = false;
+        workerReleaseArguments = List.of();
+        coordinatorReleaseArguments = List.of();
+        startQueryControlPlane();
+        startSecondWorker();
+        enrollOrdinaryWorkers();
+    }
+
     @FunctionalInterface
     interface WhileCoordinatorStopped {
         void run() throws Exception;

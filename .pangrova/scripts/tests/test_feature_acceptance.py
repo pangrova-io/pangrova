@@ -175,6 +175,40 @@ class FeatureAcceptanceTest(unittest.TestCase):
         wanted["Three-format materialized Dataset on S3"] = "failed"
         self.assertEqual(statuses(), wanted)
 
+    def test_s3_tensor_cases_require_each_actual_original_method_and_roles(self):
+        names = ("Iceberg retained Tensor Dataset on S3", "Paimon APPEND retained Tensor Dataset on S3",
+                 "Lance retained Tensor Dataset on S3")
+        rows = [next(row for row in capture.FEATURES if row[0] == name) for name in names]
+        self.name = capture.PACKAGE + "IndependentDatasetSnapshotE2ETest"
+        self.path = self.root / f"TEST-{self.name}.xml"
+        self.assertTrue(all(row[2] == "IndependentDatasetSnapshotE2ETest" for row in rows))
+
+        def statuses():
+            return [next(row["status"] for row in capture.matrix(self.args)["features"]
+                         if row["feature"] == name) for name in names]
+
+        for index, row in enumerate(rows):
+            self.method = row[3]
+            self.write()
+            expected = ["not-run"] * 3
+            expected[index] = "observed-local"
+            self.assertEqual(statuses(), expected)
+            self.write(outcome="failure")
+            expected[index] = "failed"
+            self.assertEqual(statuses(), expected)
+            self.write(outcome="skipped")
+            expected[index] = "skipped"
+            self.assertEqual(statuses(), expected)
+            self.write(roles=["coordinator", "local-worker-1", "cli"])
+            expected[index] = "unverified-topology"
+            self.assertEqual(statuses(), expected)
+            self.write(runtime="2" * 64)
+            expected[index] = "different-runtime"
+            self.assertEqual(statuses(), expected)
+        self.method = "icebergRetainedTensorValuesReachTheInstalledPythonWheel"
+        self.write()
+        self.assertEqual(statuses(), ["not-run"] * 3)
+
     def test_oss_tensor_cases_cannot_inherit_other_format_or_source_evidence(self):
         names = ("Iceberg retained Tensor Dataset on OSS", "Paimon APPEND retained Tensor Dataset on OSS")
         rows = [next(row for row in capture.FEATURES if row[0] == name) for name in names]

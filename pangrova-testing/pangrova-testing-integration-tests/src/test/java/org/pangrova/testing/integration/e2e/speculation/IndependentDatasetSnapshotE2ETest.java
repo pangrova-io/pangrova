@@ -148,7 +148,8 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                 }
 
                 // Same public SQL / published Dataset / Flight / installed wheel contract as the local case.
-                publishAndReadTensors(processes, source, snapshot);
+                publishAndReadTensors(processes, source, snapshot,
+                        new TensorReadOwner(lance ? "LANCE" : "ICEBERG", incarnation));
                 assertThat(tensorSourceVersion(processes, source, incarnation)).isNotEqualTo(snapshot);
                 assertThat(scalar(processes, "SELECT COUNT(*) FROM " + source)).isEqualTo(4);
                 var latest = objects.listObjectVersions(r -> r.bucket("fixture-bucket").prefix(prefix + "/"));
@@ -238,7 +239,7 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                 assertThat(snapshot).isPositive();
                 // The published owner, not a local directory or a same-name catalog, proves the S3 fixture.
                 assertThat(selected.root().scope().tableRoot()).startsWith("s3://");
-                publishAndReadTensors(processes, source, snapshot, selected.fingerprint());
+                publishAndReadTensors(processes, source, snapshot, new TensorReadOwner("PAIMON", selected.fingerprint()));
                 assertThat(serving.select(key, java.util.OptionalLong.empty()).orElseThrow()
                         .publication().snapshot()).isGreaterThan(snapshot);
                 assertThat(scalar(processes, "SELECT COUNT(*) FROM " + source)).isEqualTo(4);
@@ -262,8 +263,10 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
         publishAndReadTensors(processes, source, snapshot, null);
     }
 
+    private record TensorReadOwner(String format, String originalIdentity) {}
+
     private static void publishAndReadTensors(IndependentLocalProcesses processes, String source, long snapshot,
-            String paimonFingerprint) throws Exception {
+            TensorReadOwner remoteOwner) throws Exception {
         processes.command("INSERT INTO " + source
                 + " VALUES (4, X'3f8000003f8000003f8000003f800000', X'', ARRAY[2,2])", FLIGHT);
 
@@ -274,7 +277,7 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                 "schema", Map.of("id", "BIGINT", "tensor", "VARBINARY", "empty_tensor", "VARBINARY",
                         "variable_tensor", "VARBINARY", "tensor_shape", "ARRAY(INTEGER)"),
                 "lineage", List.of(source), "retention_until_epoch_ms",
-                Instant.now().plus(Duration.ofMinutes(paimonFingerprint == null ? 4 : 15)).toEpochMilli(),
+                Instant.now().plus(Duration.ofMinutes(remoteOwner == null ? 4 : 15)).toEpochMilli(),
                 "read_strategy", "SNAPSHOT",
                 "variable_tensor_columns", Map.of("variable_tensor",
                         Map.of("shape_column", "tensor_shape", "dtype", "float32",
@@ -294,21 +297,20 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
         String manifest = metadata.path("manifestSha256").asText();
         assertThat(manifest).matches("[0-9a-f]{64}");
         processes.verifyInstalledFixedTensorClient(manifest, source, Long.toString(snapshot));
-        if (paimonFingerprint != null) {
-            verifyPaimonTensorReopen(processes, source, snapshot, paimonFingerprint, manifest);
+        if (remoteOwner != null) {
+            verifyRemoteTensorReopen(processes, source, snapshot, remoteOwner, manifest);
         }
         processes.query("ALTER TRAINING DATASET " + DATASET + " RETIRE VERSION 1", FLIGHT);
-        if (paimonFingerprint != null) {
+        if (remoteOwner != null) {
             var closed = JsonMapperFactory.shared().valueToTree(Map.of("manifestSha256", manifest));
             assertThat(new Api(processes).request("POST", API + "/open-snapshot", closed).statusCode())
                     .isEqualTo(409);
         }
     }
 
-    private static void verifyPaimonTensorReopen(IndependentLocalProcesses processes, String source, long snapshot,
-            String fingerprint, String manifest) throws Exception {
-        var db = processes.metadataDataSource();
-        assertThat(IndependentPaimonDatasetSnapshotE2ETest.activeOwners(db, fingerprint)).isOne();
+    private static void verifyRemoteTensorReopen(IndependentLocalProcesses processes, String source, long snapshot,
+            TensorReadOwner owner, String manifest) throws Exception {
+        requireOriginalTensorHold(processes, source, snapshot, owner);
         String otherManifest = (manifest.startsWith("0") ? "1" : "0").repeat(64);
         var request = JsonMapperFactory.shared().valueToTree(Map.of("manifestSha256", otherManifest));
         assertThat(new Api(processes).request("POST", API + "/open-snapshot", request).statusCode())
@@ -319,12 +321,17 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                     AND dataset_name='reference_dataset' AND version=1
                 """, otherManifest)).isZero();
 
-        // Query results before and after a real process replacement must use the original accepted Paimon owner.
+        // All three versioned fixtures already have two original Workers. The Iceberg
+        // fixture has a signed SDK write deployment bound to those exact incarnations.
         long originalCoordinator = processes.coordinatorPid();
         long originalFirstWorker = processes.pid("local-worker-1");
         long originalSecondWorker = processes.pid("local-worker-2");
-        processes.restartQueryCoordinator();
-        processes.startSecondWorker();
+        if (owner.format().equals("ICEBERG")) {
+            processes.restartOrdinaryReadersAfterIcebergWrite();
+        } else {
+            processes.restartQueryCoordinator();
+            processes.startSecondWorker();
+        }
         assertThat(processes.coordinatorPid()).isNotEqualTo(originalCoordinator);
         assertThat(processes.pid("local-worker-1")).isNotEqualTo(originalFirstWorker);
         assertThat(processes.pid("local-worker-2")).isNotEqualTo(originalSecondWorker);
@@ -335,10 +342,20 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
         assertThat(reopened.path("sourceVersions").get(0).path("sourceId").asText()).isEqualTo(source);
         assertThat(reopened.path("sourceVersions").get(0).path("snapshot").asText())
                 .isEqualTo(Long.toString(snapshot));
-        assertThat(reopened.path("sourceVersions").get(0).path("format").asText()).isEqualTo("PAIMON");
-        assertThat(IndependentPaimonDatasetSnapshotE2ETest.activeOwners(db, fingerprint)).isOne();
+        assertThat(reopened.path("sourceVersions").get(0).path("format").asText()).isEqualTo(owner.format());
+        requireOriginalTensorHold(processes, source, snapshot, owner);
         processes.verifyInstalledFixedTensorClient(manifest, source, Long.toString(snapshot));
         assertThat(processes.reports().forwardingFailures()).isEmpty();
+    }
+
+    private static void requireOriginalTensorHold(IndependentLocalProcesses processes, String source, long snapshot,
+            TensorReadOwner owner) throws Exception {
+        if (owner.format().equals("PAIMON")) {
+            assertThat(IndependentPaimonDatasetSnapshotE2ETest.activeOwners(
+                    processes.metadataDataSource(), owner.originalIdentity())).isOne();
+        } else {
+            assertThat(activeHolds(processes, source, snapshot, owner.originalIdentity())).isPositive();
+        }
     }
 
     private static void verifySnapshot(Sources sources) throws Exception {
