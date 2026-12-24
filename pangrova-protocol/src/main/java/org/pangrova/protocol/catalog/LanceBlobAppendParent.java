@@ -103,8 +103,11 @@ public final class LanceBlobAppendParent {
             var wire = LanceBlobAppendBase.newBuilder().setSnapshot(snapshot).setReceipts(retained)
                     .setRows(inventory.getRows()).setSemanticSchemaSha256(inventory.getSemanticSchemaSha256())
                     .setBlobFieldId(inventory.getBlobFieldIds(0))
-                    .setFieldRowsSha256(observation.getFieldRows(0).getRowsSha256()).build();
-            return decode(wire, catalog, accepted.datasetUri(), accepted.exactRevisionScopeSha256());
+                    .setFieldRowsSha256(observation.getFieldRows(0).getRowsSha256());
+            if (observation.getFieldRows(0).hasSegmentSeal()) {
+                wire.setFieldSegmentSeal(observation.getFieldRows(0).getSegmentSeal());
+            }
+            return decode(wire.build(), catalog, accepted.datasetUri(), accepted.exactRevisionScopeSha256());
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed original Blob APPEND parent", malformed);
         }
@@ -148,6 +151,9 @@ public final class LanceBlobAppendParent {
                 || wire.getReceipts().getObjectsCount() <= 0
                 || wire.getReceipts().getObjectsCount() >= MAX_MEMBERS) {
             throw new IllegalArgumentException("Invalid bounded managed Blob APPEND parent");
+        }
+        if (wire.hasFieldSegmentSeal()) {
+            LanceBlobCandidateCodec.requireSegmentSeal(wire.getRows(), wire.getFieldSegmentSeal());
         }
         var snapshot = SourceSnapshotCodec.decode(wire.getSnapshot(), catalog);
         if (!SourceSnapshotCodec.encode(snapshot, catalog).equals(wire.getSnapshot())

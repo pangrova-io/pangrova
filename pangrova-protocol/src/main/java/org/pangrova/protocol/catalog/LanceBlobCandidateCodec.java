@@ -6,6 +6,7 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
 import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
+import org.pangrova.protocol.v2.LanceBlobRowSegmentSeal;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.v2.LanceBlobStageMemberRequest;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
@@ -23,6 +24,8 @@ public final class LanceBlobCandidateCodec {
 
     private static final int MAX_OBSERVATION_BYTES = 1024;
     private static final int MAX_ROWS = 4096;
+    private static final int SEGMENT_ROWS = 256;
+    private static final int SEGMENT_FORMAT_VERSION = 2;
     private static final int MAX_DATA_MEMBERS = 256;
 
     private LanceBlobCandidateCodec() {}
@@ -412,6 +415,15 @@ public final class LanceBlobCandidateCodec {
         return result;
     }
 
+    /** Validate the optional V2 root without admitting a new authority or larger original row extent. */
+    static void requireSegmentSeal(long rows, LanceBlobRowSegmentSeal seal) {
+        if (rows <= 0 || rows > MAX_ROWS || seal.getFormatVersion() != SEGMENT_FORMAT_VERSION
+                || seal.getSegmentCount() != (rows + SEGMENT_ROWS - 1) / SEGMENT_ROWS
+                || seal.getRootSha256().size() != 32 || !seal.getUnknownFields().asMap().isEmpty()) {
+            throw new IllegalArgumentException("Invalid original managed Blob segment seal");
+        }
+    }
+
     /** The original V1 field witness must remain exact during both observation and parent replay. */
     static void requireOriginalFieldRows(LanceBlobStageInventory inventory, LanceBlobCandidateObserveResult result) {
         if (!LanceBlobStageEvidence.qualifiedField(inventory)
@@ -419,6 +431,9 @@ public final class LanceBlobCandidateCodec {
             throw new IllegalArgumentException("SDK candidate field rows differ from the original inventory field");
         }
         var field = result.getFieldRows(0);
+        if (field.hasSegmentSeal()) {
+            requireSegmentSeal(inventory.getRows(), field.getSegmentSeal());
+        }
         if (!field.hasFieldId() || field.getFieldId() != inventory.getBlobFieldIds(0)
                 || field.getRowsSha256().size() != 32 || !field.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("SDK candidate field rows differ from the original inventory field");

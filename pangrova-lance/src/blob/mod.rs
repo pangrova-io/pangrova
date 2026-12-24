@@ -14,6 +14,9 @@ pub(crate) mod stage_store;
 pub(crate) mod managed_write;
 
 #[cfg(feature = "official-candidate")]
+mod row_segment_seal;
+
+#[cfg(feature = "official-candidate")]
 pub(crate) mod stage_lease;
 
 #[cfg(feature = "official-candidate")]

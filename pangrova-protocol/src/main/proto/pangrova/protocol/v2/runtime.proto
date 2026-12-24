@@ -1041,6 +1041,14 @@ message LanceBlobReadResult {
 // Original accepted managed Blob APPEND base. Identical full retained
 // membership is independently reopened by the stage and candidate observer.
 // This is evidence selected by the existing source owner, not a new grant.
+// Optional V2 content commitment in the original bounded independently observed
+// field receipt. No segments or provider payloads are persisted here.
+message LanceBlobRowSegmentSeal {
+  uint32 format_version = 1;  // Exactly 2.
+  uint32 segment_count = 2;   // ceil(original stable rows / 256).
+  bytes root_sha256 = 3;
+}
+
 message LanceBlobAppendBase {
   AcceptedSourceSnapshotRef snapshot = 1;
   LancePartitionReadReceipts receipts = 2;
@@ -1048,6 +1056,7 @@ message LanceBlobAppendBase {
   bytes semantic_schema_sha256 = 4;
   optional int32 blob_field_id = 5;
   bytes field_rows_sha256 = 6; // Original independently observed stable-row media facts.
+  LanceBlobRowSegmentSeal field_segment_seal = 7;
 }
 
 // Original elected input set reopened from the write and task journals.
@@ -1162,6 +1171,7 @@ message LanceBlobCandidateObserveResult {
     // SDK manifest field ID is not a schema ordinal; zero is valid.
     optional int32 field_id = 1;
     bytes rows_sha256 = 2;  // Original stable-row fact framing for this field.
+    LanceBlobRowSegmentSeal segment_seal = 3;
   }
   // One independent seal per original inventory field, in original schema order.
   repeated FieldRows field_rows = 8;

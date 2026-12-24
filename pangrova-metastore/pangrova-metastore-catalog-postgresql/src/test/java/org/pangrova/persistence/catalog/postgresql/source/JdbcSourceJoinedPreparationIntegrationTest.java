@@ -199,6 +199,12 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         exerciseOriginalOssAppend(true);
     }
 
+    private static org.pangrova.protocol.v2.LanceBlobRowSegmentSeal testSegmentSeal() {
+        return org.pangrova.protocol.v2.LanceBlobRowSegmentSeal.newBuilder()
+                .setFormatVersion(2).setSegmentCount(1)
+                .setRootSha256(ByteString.copyFrom(HexFormat.of().parseHex("23".repeat(32)))).build();
+    }
+
     private static void exerciseOriginalOssAppend(boolean heldMedia) throws Exception {
         exerciseOriginalOssAppend(heldMedia, MigratedPostgres.create());
     }
@@ -273,6 +279,9 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var base = original.appendParent().orElseThrow();
         assertThat(base.snapshot().membershipId()).isEqualTo(parent.reference().membershipId());
         assertThat(base.members()).containsExactlyElementsOf(inherited);
+        assertThat(base.wire().getFieldSegmentSeal()).isEqualTo(testSegmentSeal());
+        assertThat(base.wire().getFieldRowsSha256()).isEqualTo(ByteString.copyFrom(SCHEMA_BYTES));
+
         assertThat(original.wireRequest().getRows()).isEqualTo(heldMedia ? 1 : 2);
         if (heldMedia) {
             assertThat(original.wireRequest().getAllocation().getRetainedMedia()).isEqualTo(media.orElseThrow());
@@ -330,15 +339,17 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var independentlyOwned = Map.of(read, anchor, otherRead, otherAnchor);
         var authority = new JdbcManagedSourceCatalog(source, DEPLOYMENT, independentlyOwned::get,
                 new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
-            @Override public List<ModelSnapshot> observe(Connection connection, String principal, Set<String> names) {
-                throw new AssertionError("Blob read must not acquire model authority");
-            }
-            @Override public void requireCurrent(Connection connection, String principal, List<ModelSnapshot> models) {
-                assertThat(models).isEmpty();
-            }
-        }, (connection, principal, authorization) -> {
-            throw new AssertionError("Historical Blob read must not request write permission");
-        });
+                    @Override public List<ModelSnapshot> observe(Connection connection, String principal,
+                            Set<String> names) {
+                        throw new AssertionError("Blob read must not acquire model authority");
+                    }
+                    @Override public void requireCurrent(Connection connection, String principal,
+                            List<ModelSnapshot> models) {
+                        assertThat(models).isEmpty();
+                    }
+                }, (connection, principal, authorization) -> {
+                    throw new AssertionError("Historical Blob read must not request write permission");
+                });
         var scope = new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(read, TENANT, name);
         var identity = org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(first.reference());
         var window = org.pangrova.connector.api.index.SnapshotPinOwner.forBlobRead(read);
@@ -804,14 +815,20 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         try (var connection = fixture.source().getConnection()) {
             assertThat(JdbcLanceBlobStages.originalReadersJoined(connection, reservation)).isFalse();
         }
+        // Deliberate test-only observer evidence: S3 historical receipts have V1 only,
+        // OSS exercises immutable storage and replay of the additive V2 metadata.
+        var fieldRows = LanceBlobCandidateObserveResult.FieldRows.newBuilder()
+                .setFieldId(0).setRowsSha256(ByteString.copyFrom(SCHEMA_BYTES));
+        if (reservation.base().datasetUri().startsWith("oss://")) {
+            fieldRows.setSegmentSeal(testSegmentSeal());
+        }
         var actual = LanceBlobCandidateObserveResult.newBuilder().setSdkJoined(true)
                 .setOriginalObserver(original.issue(observer.invocation()).getOriginalObserver())
                 .setSelectionSha256(ProtocolChecksums.sha256(selection.wireSelection().toByteArray()).getDigest())
                 .setInventorySha256(inventory.getInventorySha256())
                 .setPhysicalSchemaSha256(inventory.getPhysicalSchemaSha256())
                 .setSemanticSchemaSha256(inventory.getSemanticSchemaSha256())
-                .setRows(inventory.getRows()).addFieldRows(LanceBlobCandidateObserveResult.FieldRows.newBuilder()
-                        .setFieldId(0).setRowsSha256(ByteString.copyFrom(SCHEMA_BYTES))).build();
+                .setRows(inventory.getRows()).addFieldRows(fieldRows).build();
         var observed = authority.observeBlobCandidate(reservation, observer.invocation(),
                 original, actual.toByteArray());
         assertThat(observed.candidate()).isEqualTo(candidate);

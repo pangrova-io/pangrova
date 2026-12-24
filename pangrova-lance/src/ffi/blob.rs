@@ -17,7 +17,7 @@ use crate::{
         LanceBlobPlanResult, LanceBlobPlacement, LanceBlobReadRequest, LanceBlobReadResult,
         LanceBlobSelection, LanceReadObjectReceipt, SecurityContext,
         lance_blob_candidate_observe_result::FieldRows,
-        LanceBlobAppendBase, LanceBlobCandidateObserveRequest, LanceBlobCandidateObserveResult,
+        LanceBlobAppendBase, LanceBlobCandidateObserveRequest, LanceBlobCandidateObserveResult, LanceBlobRowSegmentSeal,
         OriginalArrowRetainedMediaInput,
     },
     storage::exact_object::ExactObject,
@@ -25,7 +25,7 @@ use crate::{
         JoinedReadSource, JoinedReadTask, JOINED_RANGE_BYTES},
     blob::retained_source::{digest32, joined_source, joined_source_at, manifest_input, RetainedSource},
     blob::managed_write::{digest_object_window, observe_managed_blob_candidate_with_parent,
-        ManagedBlobCandidateExpectation, ManagedBlobParent, ManagedBlobParentExpectation,
+        ManagedBlobCandidateExpectation, ManagedBlobParent, ManagedBlobParentExpectation, ObservedManagedBlobCandidate,
         ResolvedManagedBlobSource, RetainedBlobAppendInput},
     table::managed_reference::{lance_object_membership_digest, remaining_commit_time, validate, validate_joined_ordinary, ordinary_provider},
     table::snapshot::{PartitionObjectRequirement, PreparedBlob, ReadMembership, SnapshotReadInput, SnapshotReadSession, MAX_DECODED_BYTES},
@@ -485,6 +485,29 @@ async fn resolve_exact_retained_append_input(
     }, budget })
 }
 
+/// Encode the one original field witness for both S3 and OSS source owners.
+fn observed_field_rows(observation: &ObservedManagedBlobCandidate) -> Result<Vec<FieldRows>, String> {
+    observation.field_rows().map_err(|error| error.to_string())?.into_iter().map(|(id, rows)| {
+        let (segment_count, root) = observation.segment_root(id).map_err(|e| e.to_string())?;
+        Ok(FieldRows { field_id: Some(id), rows_sha256: rows.to_vec(),
+            segment_seal: Some(LanceBlobRowSegmentSeal { format_version: 2,
+                segment_count, root_sha256: root.to_vec() }) })
+    }).collect()
+}
+
+/// Decode only the optional segment commitment from the original retained parent receipt.
+fn original_segment_root(base: &LanceBlobAppendBase) -> Result<Option<(u32, [u8; 32])>, String> {
+    base.field_segment_seal.as_ref().map(|seal| {
+        if seal.format_version != 2 || u64::from(seal.segment_count) != base.rows.div_ceil(256)
+            || seal.segment_count == 0 {
+            return Err("Invalid original Blob parent segment seal format or extent".to_owned());
+        }
+        let root = seal.root_sha256.as_slice().try_into()
+            .map_err(|_| "Missing original Blob parent segment root".to_owned())?;
+        Ok((seal.segment_count, root))
+    }).transpose()
+}
+
 /// Reopen the original accepted V289 parent on the already admitted joined
 /// source owner. The original full selected digest and every actual retained
 /// byte are checked; neither a current object lookup nor a new lease is issued.
@@ -537,6 +560,7 @@ pub(crate) async fn reopen_blob_append_parent(
             .map_err(|_| "Missing original Blob parent semantic identity")?,
         rows_digest: base.field_rows_sha256.as_slice().try_into()
             .map_err(|_| "Missing original Blob parent row seal")?,
+        segment_root: original_segment_root(base)?,
         field_id, metadata_budget,
     };
     ManagedBlobParent::reopen(source.root.clone(), manifest, receipts, &original).await
@@ -609,6 +633,7 @@ pub(crate) async unsafe fn reopen_oss_blob_append_parent(
             .map_err(|_| "Missing original Blob parent semantic identity")?,
         rows_digest: base.field_rows_sha256.as_slice().try_into()
             .map_err(|_| "Missing original Blob parent row seal")?,
+        segment_root: original_segment_root(base)?,
         field_id, metadata_budget,
     };
     let parent = ManagedBlobParent::reopen(source.root().clone(), manifest, receipts, &original).await
@@ -803,8 +828,7 @@ async fn run_candidate(
             physical_schema_sha256: crate::read::physical_file::physical_shape_digest(&schema)
                 .map_err(|error| error.to_string())?.to_vec(),
             semantic_schema_sha256: SemanticSchemaIdentityV3::from_arrow(&schema).digest().to_vec(),
-            field_rows: observation.field_rows().map_err(|error| error.to_string())?.into_iter()
-                .map(|(id, rows)| FieldRows { field_id: Some(id), rows_sha256: rows.to_vec() }).collect(),
+            field_rows: observed_field_rows(&observation)?,
             rows: observation.manifest.next_row_id, sdk_joined: true,
             original_observer: request.original_observer.clone(),
         })
@@ -1029,8 +1053,7 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
         physical_schema_sha256: crate::read::physical_file::physical_shape_digest(&schema)
             .map_err(|error| error.to_string())?.to_vec(),
         semantic_schema_sha256: SemanticSchemaIdentityV3::from_arrow(&schema).digest().to_vec(),
-        field_rows: observation.field_rows().map_err(|error| error.to_string())?.into_iter()
-            .map(|(id, rows)| FieldRows { field_id: Some(id), rows_sha256: rows.to_vec() }).collect(),
+        field_rows: observed_field_rows(&observation)?,
         rows: observation.manifest.next_row_id, sdk_joined: true,
         original_observer: request.original_observer.clone(),
     })
@@ -1682,7 +1705,7 @@ mod original_append_owner_tests {
                     objects, selected_membership_sha256: Some(membership.clone()),
                     complete_membership_sha256: Some(membership), physical_projection: vec![],
                 }), rows: 4, semantic_schema_sha256: old.semantic_schema_sha256.to_vec(),
-                blob_field_id: Some(old.qualified_blob_field_id().unwrap()), field_rows_sha256: original_row_facts().to_vec(),
+                blob_field_id: Some(old.qualified_blob_field_id().unwrap()), field_rows_sha256: original_row_facts().to_vec(), field_segment_seal: None,
             };
             let selected = base.receipts.as_ref().unwrap();
             let mut receipts = vec![selected.manifest.as_ref().unwrap()];

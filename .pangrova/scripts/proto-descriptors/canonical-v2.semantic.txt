@@ -6104,6 +6104,12 @@ file {
     field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
   }
   message_type {
+    name: "LanceBlobRowSegmentSeal"
+    field { name: "format_version" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "formatVersion" }
+    field { name: "segment_count" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "segmentCount" }
+    field { name: "root_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "rootSha256" }
+  }
+  message_type {
     name: "LanceBlobAppendBase"
     field { name: "snapshot" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "snapshot" }
     field { name: "receipts" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "receipts" }
@@ -6111,6 +6117,7 @@ file {
     field { name: "semantic_schema_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "semanticSchemaSha256" }
     field { name: "blob_field_id" number: 5 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "blobFieldId" proto3_optional: true }
     field { name: "field_rows_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "fieldRowsSha256" }
+    field { name: "field_segment_seal" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobRowSegmentSeal" json_name: "fieldSegmentSeal" }
     oneof_decl { name: "_blob_field_id" }
   }
   message_type {
@@ -6219,6 +6226,7 @@ file {
       name: "FieldRows"
       field { name: "field_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "fieldId" proto3_optional: true }
       field { name: "rows_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "rowsSha256" }
+      field { name: "segment_seal" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobRowSegmentSeal" json_name: "segmentSeal" }
       oneof_decl { name: "_field_id" }
     }
     reserved_range { start: 5 end: 6 }

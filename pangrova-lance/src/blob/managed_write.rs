@@ -449,6 +449,7 @@ pub(crate) struct ManagedBlobParent {
     pub(crate) manifest_object: ExactObject,
     pub(crate) receipts: HashMap<(Option<u32>, Path), ExactObject>,
     rows_digest: [u8; 32],
+    segment_root: Option<(u32, [u8; 32])>,
     field_id: i32,
 }
 
@@ -461,6 +462,7 @@ pub(crate) struct ManagedBlobParentExpectation<'a> {
     pub(crate) semantic_schema_sha256: [u8; 32],
     pub(crate) field_id: i32,
     pub(crate) rows_digest: [u8; 32],
+    pub(crate) segment_root: Option<(u32, [u8; 32])>,
     pub(crate) metadata_budget: u64,
 }
 
@@ -498,7 +500,7 @@ impl ManagedBlobParent {
         }
         require_managed_blob_table_policy(schema.metadata())?;
         Ok(Self { root, manifest, manifest_object, receipts,
-            rows_digest: original.rows_digest, field_id: original.field_id })
+            rows_digest: original.rows_digest, segment_root: original.segment_root, field_id: original.field_id })
     }
 
     fn overlay(&self, stage: Arc<GeneratedStageStore>, metadata_budget: u64)
@@ -947,6 +949,8 @@ pub(crate) struct ObservedManagedBlobCandidate {
     pub(crate) manifest: Manifest,
     /// Original unmodified V1 seal of the complete verified stable-ID domain.
     seals: BTreeMap<i32, [u8; 32]>,
+    /// V2 root computed from the same actual independent payload observations.
+    segment_roots: BTreeMap<i32, (u32, [u8; 32])>,
     /// Stable ID of the first newly appended fact (zero for CREATE).
     first_row: u64,
     /// Only the newly admitted suffix, including explicit NULL witnesses.
@@ -975,6 +979,11 @@ impl ObservedManagedBlobCandidate {
                 .ok_or_else(|| invalid("Missing observed managed Blob field"))?;
             Ok((field.id, *digest))
         }).collect()
+    }
+
+    pub(crate) fn segment_root(&self, field: i32) -> Result<(u32, [u8; 32])> {
+        self.segment_roots.get(&field).copied()
+            .ok_or_else(|| invalid("Missing observed managed Blob segment root"))
     }
 
     #[cfg(test)]
@@ -1148,7 +1157,15 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
     let mut seals = original.blob_field_ids.iter().map(|&field| {
         (field, start_rows_sha256(original.rows))
     }).collect::<BTreeMap<_, _>>();
+    let mut segment_roots = original.blob_field_ids.iter().map(|&field| {
+        super::row_segment_seal::RowSegmentSeal::new(field, original.rows)
+            .map(|seal| (field, seal)).ok_or_else(|| invalid("Invalid managed Blob segment extent"))
+    }).collect::<Result<BTreeMap<_, _>>>()?;
     let mut inherited = parent.map(|prior| (prior.field_id, start_rows_sha256(preceding_rows)));
+    let mut inherited_segments = parent.filter(|prior| prior.segment_root.is_some()).map(|prior| {
+        super::row_segment_seal::RowSegmentSeal::new(prior.field_id, preceding_rows)
+            .ok_or_else(|| invalid("Invalid managed Blob parent segment extent"))
+    }).transpose()?;
     for fragment in actual.fragments.iter() {
         for file in &fragment.files {
             if file.base_id.is_some() { return Err(invalid("Unexpected foreign managed Blob data carrier")); }
@@ -1190,10 +1207,16 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
             } else { None };
             update_rows_sha256(seals.get_mut(&field)
                 .ok_or_else(|| invalid("Missing observed managed Blob field seal"))?, &fact);
+            let segment_fact = fact.as_ref().map(|value| (value.size, &value.digest));
+            segment_roots.get_mut(&field).and_then(|seal| seal.push(segment_fact))
+                .ok_or_else(|| invalid("Observed managed Blob segment extent differs"))?;
             if id < preceding_rows {
                 if let Some((parent_field, hash)) = inherited.as_mut() {
                     if field == *parent_field {
                         update_rows_sha256(hash, &fact);
+                        if let Some(seal) = inherited_segments.as_mut() {
+                            seal.push(segment_fact).ok_or_else(|| invalid("Observed parent segment extent differs"))?;
+                        }
                     }
                 }
             } else {
@@ -1211,8 +1234,18 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
             return Err(invalid("Managed Blob APPEND differs from the independently observed inherited row seal"));
         }
     }
+    if let Some(prior) = parent {
+        if let Some(expected) = prior.segment_root {
+            if inherited_segments.and_then(|seal| seal.finish()) != Some(expected) {
+                return Err(invalid("Managed Blob APPEND differs from the independently observed inherited segment root"));
+            }
+        }
+    }
     let seals = seals.into_iter().map(|(field, hash)| (field, hash.finalize().into())).collect();
-    Ok(ObservedManagedBlobCandidate { manifest: actual, seals, first_row: preceding_rows, media })
+    let segment_roots = segment_roots.into_iter().map(|(field, seal)| seal.finish()
+        .map(|root| (field, root)).ok_or_else(|| invalid("Incomplete observed managed Blob segment root")))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    Ok(ObservedManagedBlobCandidate { manifest: actual, seals, segment_roots, first_row: preceding_rows, media })
 }
 
 #[cfg(test)]
@@ -1341,6 +1374,7 @@ pub(crate) mod tests {
                 semantic_schema_sha256: old.semantic_schema_sha256,
                 field_id: old.qualified_blob_field_id().unwrap(),
                 rows_digest: ObservedManagedBlobCandidate::rows_sha256(&row_facts),
+                segment_root: None,
                 metadata_budget: 4 * 1024 * 1024,
             };
             let mut parent = ManagedBlobParent::reopen(root, manifest, retained, &base_facts).await.unwrap();
@@ -1367,6 +1401,23 @@ pub(crate) mod tests {
             let error = rejected.err().expect("Incorrect inherited digest must reject APPEND");
             assert!(error.to_string().contains("independently observed inherited row seal"));
             assert_eq!(parent.manifest.version, 1);
+
+            let mut prior_segments = super::super::row_segment_seal::RowSegmentSeal::new(
+                parent.field_id, row_facts.len() as u64).unwrap();
+            for fact in &row_facts {
+                prior_segments.push(fact.as_ref().map(|fact| (fact.size, &fact.digest))).unwrap();
+            }
+            let prior_segments = prior_segments.finish().unwrap();
+            let mut wrong_segments = prior_segments;
+            wrong_segments.1[0] ^= 1;
+            parent.segment_root = Some(wrong_segments);
+            let rejected = prepare_managed_blob_append(&std::env::temp_dir(), ordinary_media(false),
+                8 * 1024 * 1024, 16 * 1024 * 1024, 4 * 1024 * 1024, &"2e".repeat(32),
+                Uuid::new_v4(), 2200, &parent).await;
+            assert!(rejected.err().expect("Incorrect inherited segment root must reject APPEND")
+                .to_string().contains("independently observed inherited segment root"));
+            assert_eq!(parent.manifest.version, 1);
+            parent.segment_root = Some(prior_segments);
 
             // Actual private generated-stage part and concat over the same
             // retained parent. The selected managed source is its own
