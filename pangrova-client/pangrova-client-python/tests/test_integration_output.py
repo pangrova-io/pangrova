@@ -14,7 +14,8 @@ from pangrova.dataset import DatasetReadError
 from pangrova.files import FileClient, FileLocation, FileSpace
 from pangrova.integrations import (ApplicationCheckpoint, LocalCheckpointStore, FileOutputAttempt,
                                    FileOutputIntent, FileOutputOutcomeUncertain, SingleFileOutputAuthority,
-                                   submit_file_output_with_authority, submit_stage_output_with_authority)
+                                   submit_file_output_with_authority, submit_stage_output_with_authority,
+                                   FileOutputRosterAttempt, FileRosterOutputAuthority, submit_file_roster_with_authority)
 from pangrova.integrations._output import (StageOutputIntent, VerifiedStageArtifact, require_published_stage_output,
                                           submit_or_observe_stage_output, verify_acknowledged_stage_artifact)
 from pangrova.stage import StageClient, StageSource
@@ -911,9 +912,9 @@ class BoundedFileRosterDriverTest(unittest.TestCase):
             with file_roster_stage_driver_fixture(directory, roster.outputs, expected) as (endpoint, origin, cert, state, local):
                 with Client(endpoint, token="fixture-token", ca_file=cert) as client:
                     files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
-                    claim, first = store._claim_file_roster_next(initial, roster, payloads)
+                    claim, first = store.claim_file_roster_next(initial, roster, frozenset(payloads))
                     ack = files.put_file(first.location, io.BytesIO(payloads[first.location.path]), size=first.size)
-                    saved = store._record_file_roster_ack(initial, claim, ack)
+                    saved = store.record_file_roster_ack(initial, claim, ack)
                     self.assertFalse(saved.entered)
                     restarted = LocalCheckpointStore(db)
                     self.assertEqual(restarted.pending_file_roster_output(initial), saved)
@@ -990,3 +991,274 @@ class BoundedFileRosterDriverTest(unittest.TestCase):
                             self.assertEqual(first.result(timeout=10)[0], expected)
                             self.assertEqual(state["put"], 3)
                             self.assertEqual(state["stage"], 1)
+
+
+
+class ExternalFileRosterAuthorityFixture(ExternalSingleFileAuthorityFixture):
+    """Test-owned v3 roster in the *same* original external application row."""
+    def pending_file_roster_output(self, previous):
+        with closing(sqlite3.connect(self.path)) as con:
+            pending = self._owned(con, previous)
+        if pending is None:
+            return None
+        value = json.loads(pending)
+        if value.get("version") == 1:
+            StageOutputIntent.from_wire(value)
+            return None
+        return FileOutputRosterAttempt.from_wire(value)
+
+    def claim_file_roster_next(self, previous, intent, available_paths):
+        if type(available_paths) is not frozenset or any(type(path) is not str for path in available_paths):
+            raise TypeError("Only available FILE paths may enter the external application CAS")
+        with closing(sqlite3.connect(self.path)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            pending = self._owned(con, previous)
+            if pending is None:
+                saved = FileOutputRosterAttempt(intent)
+            else:
+                value = json.loads(pending)
+                if value.get("version") != 3:
+                    raise DatasetReadError("Use exact original Stage attempt")
+                saved = FileOutputRosterAttempt.from_wire(value)
+                if saved.intent != intent or self._wire(saved) != pending:
+                    raise DatasetReadError("Changed original durable FILE roster")
+                if saved.entered:
+                    raise FileOutputOutcomeUncertain(saved)
+            self._current_candidate(previous, intent)
+            if saved.complete:
+                return saved, None
+            remaining = intent.outputs[len(saved.acknowledged):]
+            if any(item.location.path not in available_paths for item in remaining):
+                raise DatasetReadError("Every unentered FILE requires its original bounded payload")
+            claimed = replace(saved, entered=True)
+            self._replace(con, previous, pending, claimed)
+            return claimed, remaining[0]
+
+    def record_file_roster_ack(self, previous, claimed, ack):
+        if not claimed.entered or claimed.complete:
+            raise DatasetReadError("Exact entered FILE roster member required")
+        saved = replace(claimed, acknowledged=claimed.acknowledged + (ack,), entered=False)
+        with closing(sqlite3.connect(self.path)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            pending = self._owned(con, previous)
+            self._current_candidate(previous, claimed.intent)
+            if pending != self._wire(claimed):
+                raise DatasetReadError("Original entered FILE roster member fenced")
+            self._replace(con, previous, pending, saved)
+        return saved
+
+    def transition_file_roster_to_stage(self, previous, saved, stage_intent):
+        if saved.entered or not saved.complete:
+            raise DatasetReadError("Every exact original FILE requires its actual ACK")
+        first = saved.intent.outputs[0]
+        artifacts = []
+        for original, ack in zip(saved.intent.outputs, saved.acknowledged, strict=True):
+            location = original.location
+            space = FileSpace(location.kind, location.catalog, location.schema, location.space)
+            artifacts.append(VerifiedStageArtifact(
+                space, StageSource(location.path, ack.version, original.size), original.content_sha256,
+                "application/octet-stream"))
+        exact = StageOutputIntent(first.candidate, first.transform_sha256, first.stage_id,
+                                  first.destination_table_id, tuple(artifacts))
+        if stage_intent != exact:
+            raise DatasetReadError("External application Stage differs from original verified FILE roster")
+        with closing(sqlite3.connect(self.path)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            pending = self._owned(con, previous)
+            self._current_candidate(previous, saved.intent)
+            if pending != self._wire(saved):
+                raise DatasetReadError("Exact original FILE roster owner fenced")
+            self._replace(con, previous, pending, exact)
+        return True
+
+
+class ExternalFileRosterAuthorityTest(unittest.TestCase):
+    def build(self):
+        return BoundedFileRosterDriverTest().build()
+
+    def test_actual_ordered_roster_durable_external_prefix_and_application_cas(self):
+        from ecosystem_file_driver_fixture import file_roster_stage_driver_fixture
+        initial, roster, payloads, expected = self.build()
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            owner = ExternalFileRosterAuthorityFixture(directory / "external.db")
+            self.assertIsInstance(owner, FileRosterOutputAuthority)
+            owner.enroll(initial)
+            with file_roster_stage_driver_fixture(directory, roster.outputs, expected) as (endpoint, origin, cert, state, local):
+                def before_put():
+                    saved = ExternalFileRosterAuthorityFixture(owner.path).pending_file_roster_output(initial)
+                    self.assertTrue(saved.entered)
+                    self.assertEqual(len(saved.acknowledged), state["put"] - 1)
+                state["before_put"] = before_put
+                with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    with self.assertRaisesRegex(DatasetReadError, "Every unentered FILE"):
+                        submit_file_roster_with_authority(owner, initial, files, stage, roster,
+                                                         {next(iter(payloads)): next(iter(payloads.values()))})
+                    self.assertEqual(state["grants"], {})
+                    self.assertIsNone(owner.pending_file_roster_output(initial))
+                    actual, status = submit_file_roster_with_authority(owner, initial, files, stage, roster, payloads,
+                                                                       window_bytes=5)
+                    self.assertEqual((actual, status.state), (expected, "PUBLISHED"))
+                    self.assertEqual({path: file.read_bytes() for path, file in local.items()}, payloads)
+                    self.assertEqual(state["put_records"], [item.location.path for item in roster.outputs])
+                    self.assertEqual(state["head"], len(roster.outputs))
+                    self.assertEqual(state["stage"], 1)
+                    self.assertEqual(owner.confirm_stage_output(initial, stage, actual), roster.candidate)
+
+    def test_second_unknown_ack_or_failed_save_permanently_blocks_roster(self):
+        from ecosystem_file_driver_fixture import file_roster_stage_driver_fixture
+        initial, roster, payloads, expected = self.build()
+
+        class SaveFailed(ExternalFileRosterAuthorityFixture):
+            def record_file_roster_ack(self, previous, claimed, ack):
+                if len(claimed.acknowledged) == 1:
+                    raise IOError("Application durable second ACK unavailable")
+                return super().record_file_roster_ack(previous, claimed, ack)
+
+        for loss in ("network", "application"):
+            with self.subTest(loss=loss), TemporaryDirectory() as directory:
+                directory = Path(directory)
+                owner = (SaveFailed if loss == "application" else ExternalFileRosterAuthorityFixture)(
+                    directory / "external.db")
+                owner.enroll(initial)
+                with file_roster_stage_driver_fixture(directory, roster.outputs, expected) as (endpoint, origin, cert, state, local):
+                    if loss == "network":
+                        state["lost_ack_path"] = roster.outputs[1].location.path
+                    with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                        files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                        with self.assertRaises(FileOutputOutcomeUncertain):
+                            submit_file_roster_with_authority(owner, initial, files, stage, roster, payloads)
+                        saved = owner.pending_file_roster_output(initial)
+                        self.assertTrue(saved.entered)
+                        self.assertEqual(len(saved.acknowledged), 1)
+                        self.assertFalse(local[roster.outputs[2].location.path].exists())
+                        state["lost_ack_path"] = None
+                        replacement = ExternalFileRosterAuthorityFixture(owner.path)
+                        for proposed in (payloads, None):
+                            with self.assertRaises(FileOutputOutcomeUncertain):
+                                submit_file_roster_with_authority(replacement, initial, files, stage, roster, proposed)
+                        successor = replacement.handoff(initial, "replacement")
+                        self.assertEqual(replacement.pending_file_roster_output(successor), saved)
+                        with self.assertRaises(FileOutputOutcomeUncertain):
+                            submit_file_roster_with_authority(replacement, successor, files, stage, roster, payloads)
+                        self.assertEqual(state["put_records"], [item.location.path for item in roster.outputs[:2]])
+                        self.assertEqual((state["head"], state["get"], state["stage"]), (0, 0, 0))
+
+    def test_known_prefix_reopens_remaining_only_then_no_payload_stage_recovery(self):
+        from ecosystem_file_driver_fixture import file_roster_stage_driver_fixture
+        initial, roster, payloads, expected = self.build()
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            owner = ExternalFileRosterAuthorityFixture(directory / "external.db")
+            owner.enroll(initial)
+            with file_roster_stage_driver_fixture(directory, roster.outputs, expected) as (endpoint, origin, cert, state, _):
+                with Client(endpoint, token="fixture-token", ca_file=cert, max_retries=0) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    claim, first = owner.claim_file_roster_next(initial, roster, frozenset(payloads))
+                    ack = files.put_file(first.location, io.BytesIO(payloads[first.location.path]), size=first.size)
+                    saved = owner.record_file_roster_ack(initial, claim, ack)
+                    replacement = ExternalFileRosterAuthorityFixture(owner.path)
+                    self.assertEqual(replacement.pending_file_roster_output(initial), saved)
+                    remaining = {path: data for path, data in payloads.items() if path != first.location.path}
+                    state["bad_get_path"] = roster.outputs[1].location.path
+                    with self.assertRaisesRegex(DatasetReadError, "bytes differ"):
+                        submit_file_roster_with_authority(replacement, initial, files, stage, roster, remaining)
+                    self.assertEqual((state["put"], state["stage"]), (3, 0))
+                    self.assertTrue(replacement.pending_file_roster_output(initial).complete)
+                    state["bad_get_path"] = None
+                    state["stage_lost"] = True
+                    with self.assertRaises(RequestError):
+                        submit_file_roster_with_authority(replacement, initial, files, stage, roster, None)
+                    self.assertEqual((state["put"], state["stage"]), (3, 1))
+                    self.assertEqual(replacement.pending_stage_output(initial), expected)
+                    state["stage_lost"] = False
+                    self.assertEqual(submit_stage_output_with_authority(
+                        replacement, initial, stage, expected).state, "PUBLISHED")
+                    self.assertEqual(replacement.confirm_stage_output(initial, stage, expected), roster.candidate)
+                    self.assertEqual((state["put"], state["stage"]), (3, 1))
+
+    def test_invalid_next_claim_or_changed_pending_never_dispatches(self):
+        from ecosystem_file_driver_fixture import file_roster_stage_driver_fixture
+        initial, roster, payloads, expected = self.build()
+
+        class WrongNext(ExternalFileRosterAuthorityFixture):
+            def claim_file_roster_next(self, previous, intent, available_paths):
+                claimed, _ = super().claim_file_roster_next(previous, intent, available_paths)
+                return claimed, intent.outputs[1]
+
+        class ChangedPending(ExternalFileRosterAuthorityFixture):
+            def pending_file_roster_output(self, previous):
+                return None
+
+        for owner_type in (WrongNext, ChangedPending):
+            with self.subTest(owner_type=owner_type), TemporaryDirectory() as directory:
+                directory = Path(directory)
+                owner = owner_type(directory / "external.db")
+                owner.enroll(initial)
+                with file_roster_stage_driver_fixture(directory, roster.outputs, expected) as (endpoint, origin, cert, state, _):
+                    with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                        files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                        with self.assertRaises(DatasetReadError):
+                            submit_file_roster_with_authority(owner, initial, files, stage, roster, payloads)
+                        self.assertEqual((state["put"], state["head"], state["get"], state["stage"]), (0, 0, 0, 0))
+                        self.assertEqual(state["grants"], {})
+
+    def test_concurrent_external_connections_one_original_roster_dispatch(self):
+        from ecosystem_file_driver_fixture import file_roster_stage_driver_fixture
+        from threading import Event
+        initial, roster, payloads, expected = self.build()
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            owner = ExternalFileRosterAuthorityFixture(directory / "external.db")
+            owner.enroll(initial)
+            entered, release = Event(), Event()
+            with file_roster_stage_driver_fixture(directory, roster.outputs, expected) as (endpoint, origin, cert, state, _):
+                def before_put():
+                    if state["put"] == 1:
+                        entered.set()
+                        if not release.wait(10):
+                            raise AssertionError("External application race was not completed")
+                state["before_put"] = before_put
+
+                def run():
+                    authority = ExternalFileRosterAuthorityFixture(owner.path)
+                    with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                        files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                        return submit_file_roster_with_authority(authority, initial, files, stage, roster, payloads)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(run)
+                    try:
+                        self.assertTrue(entered.wait(10))
+                        later = pool.submit(run)
+                        with self.assertRaises(FileOutputOutcomeUncertain):
+                            later.result(timeout=10)
+                    finally:
+                        release.set()
+                    actual, status = first.result(timeout=20)
+                    self.assertEqual((actual, status.state), (expected, "PUBLISHED"))
+                    self.assertEqual(state["put_records"], [item.location.path for item in roster.outputs])
+                    self.assertEqual(state["stage"], 1)
+
+    def test_wrong_payload_or_client_never_claims_external_roster(self):
+        from ecosystem_file_driver_fixture import file_roster_stage_driver_fixture
+        initial, roster, payloads, expected = self.build()
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            owner = ExternalFileRosterAuthorityFixture(directory / "external.db")
+            owner.enroll(initial)
+            with file_roster_stage_driver_fixture(directory, roster.outputs, expected) as (endpoint, origin, cert, state, _):
+                with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    path = roster.outputs[0].location.path
+                    with self.assertRaisesRegex(ValueError, "frozen application attempt"):
+                        submit_file_roster_with_authority(owner, initial, files, stage, roster,
+                                                         {**payloads, path: payloads[path] + b"x"})
+                    with self.assertRaisesRegex(ValueError, "outside the frozen roster"):
+                        submit_file_roster_with_authority(owner, initial, files, stage, roster,
+                                                         {**payloads, "other": b"x"})
+                    with Client(endpoint, token="other-fixture-token", ca_file=cert) as other:
+                        with self.assertRaisesRegex(ValueError, "one original authenticated client"):
+                            submit_file_roster_with_authority(owner, initial, files, StageClient(other), roster, payloads)
+                    self.assertIsNone(owner.pending_file_roster_output(initial))
+                    self.assertEqual(state["grants"], {})

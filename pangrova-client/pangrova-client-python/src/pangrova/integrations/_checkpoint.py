@@ -482,8 +482,10 @@ class LocalCheckpointStore:
             raise DatasetReadError("Stored FILE roster differs from exact saved evidence")
         return attempt
 
-    def _claim_file_roster_next(self, previous, intent, payloads):
+    def claim_file_roster_next(self, previous, intent, available_paths):
         from ._output import FileOutputRosterAttempt, FileOutputOutcomeUncertain
+        if type(available_paths) is not frozenset:
+            raise TypeError("Only original available FILE paths may enter the application roster CAS")
         with closing(sqlite3.connect(self.database)) as con, con:
             self._begin_mutation(con)
             identity, row = self._owned_pending(con, previous)
@@ -503,7 +505,7 @@ class LocalCheckpointStore:
             if saved.complete:
                 return saved, None
             remaining = intent.outputs[len(saved.acknowledged):]
-            if any(item.location.path not in payloads for item in remaining):
+            if any(item.location.path not in available_paths for item in remaining):
                 raise DatasetReadError("Every unentered FILE requires its original bounded payload")
             # All supplied immutable bytes were verified before entering the CAS.
             # Only constant-size roster identities are changed inside this transaction.
@@ -511,7 +513,7 @@ class LocalCheckpointStore:
             self._replace_pending(con, identity, row, self._file_attempt_wire(claimed))
             return claimed, remaining[0]
 
-    def _record_file_roster_ack(self, previous, claimed, ack):
+    def record_file_roster_ack(self, previous, claimed, ack):
         if not claimed.entered or claimed.complete:
             raise DatasetReadError("Exact entered FILE roster member required to save ACK")
         saved = replace(claimed, acknowledged=claimed.acknowledged + (ack,), entered=False)
@@ -535,7 +537,7 @@ class LocalCheckpointStore:
                 or artifact.mime_type != "application/octet-stream"):
             raise DatasetReadError("Stage artifact differs from the exact verified saved FILE ACK")
 
-    def _transition_file_roster_to_stage(self, previous, saved, stage_intent):
+    def transition_file_roster_to_stage(self, previous, saved, stage_intent):
         if saved.entered or not saved.complete:
             raise DatasetReadError("Every original FILE must have its actual durable ACK")
         intent = saved.intent
@@ -565,64 +567,13 @@ class LocalCheckpointStore:
         permanently blocks the roster; do not retry, clear or infer success.
         All members must pass conditional readback before one original Stage
         POST; recovery after that admission is the original GET-only path.
-        This remains application-owned local CAS, not distributed exactly-once.
+        This remains application-owned CAS, not distributed exactly-once.
         """
-        from io import BytesIO
-        from math import isfinite
-        from time import monotonic
-        from ..files import FileClient
-        from ..stage import StageClient
-        from ._output import (FileOutputRosterIntent, FileOutputOutcomeUncertain, StageOutputIntent,
-                              submit_or_observe_stage_output, verify_acknowledged_stage_artifact)
-        if (not isinstance(files, FileClient) or not isinstance(stage, StageClient)
-                or files._client is not stage._client or not isinstance(intent, FileOutputRosterIntent)
-                or type(verification_timeout) not in (int, float) or not isfinite(verification_timeout)
-                or not 0 < verification_timeout <= 600
-                or type(window_bytes) is not int or not 1 <= window_bytes <= 64 * 1024 * 1024
-                or (payloads is not None and type(payloads) is not dict)):
-            raise ValueError("Use one original authenticated client, exact bounded FILE roster and verification")
-        supplied = {} if payloads is None else dict(payloads)
-        originals = {item.location.path: item for item in intent.outputs}
-        if not originals.keys() >= supplied.keys():
-            raise ValueError("Unexpected FILE payload outside the frozen roster")
-        for path, payload in supplied.items():
-            originals[path].require_payload(payload)
-        while True:
-            attempt, original = self._claim_file_roster_next(previous, intent, supplied)
-            if original is None:
-                break
-            if self.pending_file_roster_output(previous) != attempt:
-                raise DatasetReadError("Original FILE roster changed before dispatch")
-            try:
-                ack = files.put_file(original.location, BytesIO(supplied[original.location.path]), size=original.size)
-                self._record_file_roster_ack(previous, attempt, ack)
-            except Exception as failure:
-                raise FileOutputOutcomeUncertain(attempt) from failure
-        deadline = monotonic() + verification_timeout
-        artifacts = []
-        for original, ack in zip(intent.outputs, attempt.acknowledged):
-            if self.pending_file_roster_output(previous) != attempt:
-                raise DatasetReadError("Original FILE roster changed before verification")
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                raise TimeoutError("FILE roster verification deadline exceeded")
-            artifacts.append(verify_acknowledged_stage_artifact(
-                files, ack, original.content_sha256, "application/octet-stream", max_bytes=original.size,
-                timeout=remaining, window_bytes=window_bytes))
-        first = intent.outputs[0]
-        stage_intent = StageOutputIntent(first.candidate, first.transform_sha256, first.stage_id,
-                                         first.destination_table_id, tuple(artifacts))
+        from ._file_authority import submit_file_roster_with_authority
 
-        def mark(value):
-            exact = StageOutputIntent.from_wire(value)
-            reserved = self._transition_file_roster_to_stage(previous, attempt, exact)
-            if self.pending_stage_output(previous) != exact:
-                raise DatasetReadError("Original Stage roster changed before dispatch")
-            return reserved
-
-        if monotonic() >= deadline:
-            raise TimeoutError("FILE roster verification deadline exceeded")
-        return stage_intent, submit_or_observe_stage_output(stage, stage_intent, mark)
+        return submit_file_roster_with_authority(
+            self, previous, files, stage, intent, payloads, verification_timeout=verification_timeout,
+            window_bytes=window_bytes)
 
     def pending_multipart_file_output(self, previous: ApplicationCheckpoint):
         """Retrieve only the saved original multipart session and immutable ACK."""
