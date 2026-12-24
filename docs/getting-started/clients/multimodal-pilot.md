@@ -712,17 +712,42 @@ acceptance remain separate evidence requirements.
 
 ### Required industry cases and source eligibility
 
-The mandatory industry set is 11 cases: seven existing independently qualified
-real-source cases (text/SFT, image/text, OCR, audio, video, LeRobot and EuroSAT),
-and four cases that remained at the scope revision (ROS 2/MCAP, multi-sensor
-driving, industrial visual inspection and nonhuman DICOM). This scope revision preserves all 12 synthetic
-compatibility recipes, including separate KITTI and nuScenes tests; it does not
-claim that twelve real cases or any full production deployment have qualified.
-At the scope revision, real-source evidence is 7/11 and formal production
-acceptance is 0/11. Subsequent VisA PCB3 original-source acquisition and two
-independent governed FILE/TLS restores bring local real-source evidence to
-8/11; production acceptance remains 0/11. Track new evidence independently
-by case and exact revision.
+The initial scope required 11 real-source cases. Seven had qualified at the
+scope revision (text/SFT, image/text, OCR, audio, video, LeRobot and EuroSAT);
+the subsequent independently acquired and twice restored VisA PCB3 brought
+historical local evidence to 8/11, with formal production acceptance 0/11.
+Three cases (C07 ROS 2/MCAP, C08 full multi-sensor driving and C12 physical
+CT DICOM) were explicitly excluded from the current mandatory real-source
+set after bounded source and eligibility attempts; they did not pass.
+The current mandatory original-source set is C01–C06, C10 and C11 (eight
+cases): local actual-source evidence 8/8, formal production acceptance 0/8.
+All 12 synthetic compatibility recipes and their original strict contracts
+remain unchanged, including separate KITTI and nuScenes tests.
+
+Reasons for excluding the three original-source targets, not for relaxing
+the underlying capability or format requirements:
+
+- C07: The original NVIDIA R2B v1 source contains all four required
+  channels, but both relevant original chunks for the bounded 100 ms
+  common window have a zero header CRC. The exact-chunk checksum
+  requirement rejects them; no ROS 2 qualification was claimed.
+- C08: The full FZI-AURA source requires eligible access and terms.
+  A lawful real Boreas same-recording single-camera/LiDAR calibration
+  control was independently restored twice through FILE/TLS (five exact
+  objects in each restore): 97,669 positive-depth projected points,
+  41,833 in frame and 9.377 ms association skew. It lacks the full
+  independently qualified multiple-camera, ego-pose, label and source
+  split contract, so is partial evidence only, not C08 qualification.
+- C12: The actual physical CC-Radiomics-Phantom TCIA ZIP (22.68 MiB,
+  123 members) was refused by the original strict technical-text check
+  before pixel decode; the repeat archive differed. A prior Philips
+  source also failed the privacy admission. Do not relax the original
+  technical-metadata or privacy contract, or admit human data.
+
+Restore an excluded real-source target only after a lawful equivalent
+source completes its original strict semantic and independent readback
+requirements. Track the real-source evidence independently from the format,
+engine, and formal production gates.
 
 - Driving combines the former KITTI and nuScenes real-source requirements:
   verify at least two calibrated cameras, LiDAR, source timestamps,

@@ -204,7 +204,8 @@ alongside each supported workflow.
 The following 14 architecture milestones are the parent roadmap. The 12
 protocol packages and 32 ecosystem tasks are assigned to those milestones,
 not additional parallel implementations. The existing eight multimodal groups,
-11 mandatory industry case qualifications and 12 existing synthetic compatibility
+eight current mandatory original-source case qualifications (11 historical)
+and 12 existing synthetic compatibility
 recipes remain separately tracked. Stable
 identifiers support issue and PR traceability. **Planned** means not yet
 implemented; **in progress** includes source changes, fixtures or draft PRs
@@ -400,7 +401,7 @@ Lance is the multimodal-native focus for Blob and retrieval workloads.
 | M24 data supply | Exact FILE/Blob windows, bounded streaming/deadline/retry, multipart thresholds/receipts and performance, source authorization and failure recovery, real full-size and deployed load benchmarks. |
 | M25 quality | Frozen membership, labels/split, actual slice hash and near-duplicate evidence, independent exact ANN recall/coverage, quality report thresholds, producer attestation distinct from authorized validation/model execution. |
 | M26 annotation/derivative/feedback | Original and derived owner, exact transform/source and approval versions, withdrawn ancestry denied through public SQL/Flight and FILE; managed Stage/Lance custody and intact original readability. |
-| Cases (11 required industry cases) | The original C08/C09 capabilities form one required real multi-sensor driving case. C09 is an optional compatibility identifier, not a second production requirement. Each lawful actual source, synthetic compatibility recipe and formal deployment run is separately recorded with provenance, exact byte/row/metadata validation, public consumption, recovery and negatives. |
+| Cases (8 current required real-source cases; 11 historical) | The original C08/C09 capabilities form one historical full multi-sensor driving source target. C09 remains an optional compatibility identifier, not a second production requirement. Each lawful actual source, synthetic compatibility recipe and formal deployment run is separately recorded with provenance, exact byte/row/metadata validation, public consumption, recovery and negatives. |
 | M27 production | Genuine cross-host storage tiers, high-load concurrency, bounded consumption, long-running stability, fault injection, restart, upgrade/rollback and production handoff. |
 
 | Case | Detailed minimum contract |
@@ -421,15 +422,16 @@ Synthetic corpus tests, lawful actual source cases, and formal deployment
 cases are distinct evidence tiers. A candidate PR does not establish a
 released feature. Track current qualification in the existing matrices and
 actual PR test results. Never use restricted or privacy-uncertain datasets
-or unrelated substitutes as completed cases. The mandatory industry-case
-set is C01–C08 and C10–C12 (11). C09 is retained as an optional
-compatibility identifier; none of the existing 12 synthetic case/offline
-regression selectors is removed. Additional sources qualify only after
-license/privacy admission and actual original-byte/semantic replay, not
-merely by changing the required case name. The VisA PCB3 original-source
-qualification and two independent local FILE/TLS restores bring the
-recorded local real-source count to 8/11; formal production acceptance
-remains 0/11 and all 12 synthetic compatibility selectors are preserved.
+or unrelated substitutes as completed cases. The historical mandatory industry-case
+set was C01–C08 and C10–C12 (11). VisA PCB3 original-source qualification
+and two independent local FILE/TLS restores brought the historical local
+count to 8/11, production 0/11. The current mandatory original-source set
+is C01–C06 and C10–C11 (8), local 8/8 and formal production 0/8.
+C07, C08 and C12 were excluded after bounded eligibility/source attempts;
+none passed. C09 remains optional. All 12 synthetic compatibility selectors
+and original strict minimum contracts are preserved. Restore any excluded
+real-source target only after lawful complete equivalent source qualification,
+license/privacy admission and original-byte/semantic replay.
 
 ### File transfer, Native performance and engineering
 
