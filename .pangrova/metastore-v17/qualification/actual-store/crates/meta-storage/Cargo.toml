@@ -1,0 +1,13 @@
+[package]
+name = "meta-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "../../../../../../pangrova-metastore/pangrova-metastore-server/crates/meta-storage/src/lib.rs"
+
+[dependencies]
+rocksdb.workspace = true
+librocksdb-sys.workspace = true

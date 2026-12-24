@@ -1,0 +1,10 @@
+//! Isolated official OpenRaft storage adapter candidate, not a production TypeConfig.
+//! The canonical typed codec and actual lifecycle owner must be supplied by the Meta workspace.
+mod bounds;
+mod store;
+mod canonical;
+pub use canonical::CanonicalLogCodec;
+pub use store::{LogCodec, Marker, StoreAdapter, StoreReader, StoreLimits};
+
+#[cfg(test)]
+pub mod qualification;

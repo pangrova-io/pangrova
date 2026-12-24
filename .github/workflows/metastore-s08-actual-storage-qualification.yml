@@ -1,0 +1,117 @@
+name: V17 S08 actual typed durable storage qualification
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+    paths:
+      - 'pangrova-metastore/pangrova-metastore-server/**'
+      - '.pangrova/metastore-v17/qualification/actual-store/**'
+      - '.github/workflows/metastore-s08-actual-storage-qualification.yml'
+      - '.pangrova/metastore-v17/qualification/rust/Cargo.lock'
+      - 'pangrova-lance/rust-toolchain.toml'
+  workflow_dispatch:
+    inputs:
+      expected-sha:
+        description: Exact branch commit to qualify
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    name: Select exact actual storage source change
+    runs-on: ubuntu-24.04
+    outputs:
+      selected: ${{ steps.scope.outputs.selected }}
+      tested-sha: ${{ steps.scope.outputs.tested-sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Confirm source and scope
+        id: scope
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || inputs.expected-sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          BEFORE_SHA: ${{ github.event.before }}
+        shell: bash
+        run: |
+          python3 .pangrova/metastore-v17/qualification/actual-store/test_qualification_inputs.py
+          bash .pangrova/metastore-v17/qualification/actual-store/select-s08-scope.sh
+
+  qualify:
+    name: Actual typed RocksDB and OpenRaft log adapter (Linux x86_64)
+    needs: select
+    if: needs.select.outputs.selected == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TESTED_SHA: ${{ needs.select.outputs.tested-sha }}
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
+      RUSTFLAGS: '-D warnings'
+      STORE: .pangrova/metastore-v17/qualification/actual-store
+      PROBE: .pangrova/metastore-v17/qualification/actual-store
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.select.outputs.tested-sha }}
+          persist-credentials: false
+      - name: Verify exact host and pinned compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/s08-evidence"
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          channel="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' pangrova-lance/rust-toolchain.toml)"
+          test "$channel" = 1.98.1
+          rustup toolchain install "$channel" --profile minimal
+          export RUSTUP_TOOLCHAIN="$channel"
+          test "$(rustc -vV | sed -n 's/^host: //p')" = x86_64-unknown-linux-gnu
+          [[ "$(rustc --version)" == "rustc $channel "* ]]
+          [[ "$(cargo --version)" == "cargo $channel "* ]]
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev
+          resource_dir="$(clang -print-resource-dir)"
+          test -s "$resource_dir/include/stdbool.h"
+          libclang_dir="$(dirname "$(dirname "$resource_dir")")"
+          test -n "$(find "$libclang_dir" -maxdepth 1 -name 'libclang.so*' -print -quit)"
+          echo "LIBCLANG_PATH=$libclang_dir" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS=-resource-dir=$resource_dir" >> "$GITHUB_ENV"
+          {
+            printf 'source.commit=%s\n' "$TESTED_SHA"
+            rustc -vV
+            cargo --version
+            clang --version
+            c++ --version
+            uname -a
+          } > "$RUNNER_TEMP/s08-evidence/toolchain.txt"
+          sha256sum "$STORE/Cargo.lock" .pangrova/metastore-v17/qualification/rust/Cargo.lock > "$RUNNER_TEMP/s08-evidence/lock-sha256.txt"
+      - name: Resolve actual workspace and verify approved locked registry bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --manifest-path "$STORE/Cargo.toml" --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > "$RUNNER_TEMP/s08-metadata.json"
+          cargo tree --manifest-path "$STORE/Cargo.toml" --locked -e normal,build > "$RUNNER_TEMP/s08-evidence/dependency-tree.txt"
+          python3 "$PROBE/verify-r0-lock-subset.py" .pangrova/metastore-v17/qualification/rust/Cargo.lock "$STORE/Cargo.lock" "$RUNNER_TEMP/s08-metadata.json" "$RUNNER_TEMP/s08-evidence/selected-host-packages.json"
+      - name: Execute actual linked storage and concrete typed log adapter tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --lib -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/s08-evidence/actual-tests.log"
+          python3 "$PROBE/test_qualification_inputs.py" "$RUNNER_TEMP/s08-evidence/actual-tests.log"
+          git diff --exit-code -- "$STORE/Cargo.lock" .pangrova/metastore-v17/qualification/rust/Cargo.lock
+      - name: Preserve actual source and result evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: v17-s08-actual-storage-${{ needs.select.outputs.tested-sha }}
+          path: ${{ runner.temp }}/s08-evidence
+          if-no-files-found: error
+          retention-days: 14
