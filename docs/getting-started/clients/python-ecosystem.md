@@ -165,6 +165,40 @@ authenticate remote ranks, provide a multi-host durable store, perform DDP
 collectives, qualify GPU state or substitute for the application's external
 distributed control plane.
 
+The optional `examples/python/torch_collective_network.py` shows how to attach
+remote processes to that same application's single durable owner, rather than
+mounting SQLite remotely or adding a Pangrova service. A trusted application
+enrolls an exact original `TorchCollectivePlan` locally, installs a server TLS
+certificate and trusted client CA, and configures distinct SHA-256 certificate
+fingerprints for its driver and each rank. It constructs
+`CollectiveNetworkOwner(local_owner, plan, driver_fingerprint, rank_fingerprints)`
+and serves it through `CollectiveTLSServer` with a TLS context requiring client
+certificates. A remote rank uses its own verified HTTPS context with
+`RemoteCollectiveOwner` to submit its original receipt and exact CPU artifacts.
+The driver passes the complete original proposal to
+`commit_collective_step(proposal, remote_owner)`. The authenticated rank reports
+are transient and bounded; only the existing local durable CAS persists the
+complete step and all artifacts atomically. Rank reports are not step
+acknowledgements. Unknown commit results must use one exact current lookup
+through `recover_collective_step`, never resubmit the commit. Each authenticated
+rank may reopen only its own exact committed state. The original durable
+generation fence also invalidates old network admission; the trusted application
+must enroll and deploy the next fixed plan with the proper rank identities.
+No remote enrollment, ownership transfer, arbitrary URI, or automatic retry
+is provided.
+
+This is a single application-host reference with its own private durable disk,
+not HA or distributed SQLite, and it is not a public Pangrova endpoint.
+Provision certificates and keys independently for the authorized ranks;
+use the application's external deployment controls, a bounded volume,
+timeouts, credential rotation and host recovery. Transient report buffers
+are not durable before the complete CAS; if the service restarts before
+commit, the application must reconcile the original pending plan and arrange
+new reports, not infer a committed step. Local loopback mTLS, separate CPU
+processes, actual dropped commit acknowledgement and durable owner restart are
+component evidence only; physical multi-host and GPU/DDP deployment remain
+separate acceptance requirements.
+
 This SDK contract supplies no external durable store, no collective model
 synchronization and no Pangrova-owned training-progress authority. The existing
 local checkpoint on SQLite is still expressly single-process.

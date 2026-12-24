@@ -150,6 +150,16 @@ class LocalCollectiveOwner:
             self._read_artifact(con, digest, size)
         return proposal
 
+    def require_pending(self, plan):
+        """Read the original pending plan and artifact limits, never reserve or advance it."""
+        if not isinstance(plan, TorchCollectivePlan):
+            raise TypeError("Original authorized collective plan required")
+        with self._transaction() as con:
+            current, pending, limit, total, _ = self._root(con)
+            if current != plan.previous_commit_sha256 or pending != plan.wire():
+                raise DatasetReadError("Original durable application owner fenced")
+            return limit, total
+
     def compare_and_swap(self, proposal):
         if not isinstance(proposal, TorchCollectiveStep):
             raise TypeError("Exact original proposal required")
@@ -188,12 +198,26 @@ class LocalCollectiveOwner:
                 raise DatasetReadError("Application exact root CAS did not advance once")
         return proposal.commit_sha256
 
-    def lookup(self, expected_commit_sha256):
+    @staticmethod
+    def _require_network_plan(proposal, pending, expected):
+        if expected is None:
+            return
+        if not isinstance(expected, TorchCollectivePlan) or proposal.plan != expected:
+            raise DatasetReadError("Committed receipt is outside the authenticated network plan")
+        if pending is not None:
+            next_plan = TorchCollectivePlan.from_wire(pending)
+            if (next_plan.run_sha256, next_plan.epoch, next_plan.generation) != (
+                    expected.run_sha256, expected.epoch, expected.generation):
+                raise DatasetReadError("Original network generation is fenced")
+
+    def lookup(self, expected_commit_sha256, *, network_plan=None):
         with self._transaction() as con:
-            current, _, limit, _, _ = self._root(con)
+            current, pending, limit, _, _ = self._root(con)
             if current != expected_commit_sha256:
                 raise DatasetReadError("No exact current committed application receipt")
-            return self._committed(con, current, limit)
+            proposal = self._committed(con, current, limit)
+            self._require_network_plan(proposal, pending, network_plan)
+            return proposal
 
     def authorize_next(self, previous, candidate):
         """Trusted application authorizes the one next exact rank plan."""
@@ -228,15 +252,16 @@ class LocalCollectiveOwner:
                     current, replacement.wire()):
                 raise DatasetReadError("Application generation fence did not advance exactly once")
 
-    def rank_state(self, expected_commit_sha256, rank):
+    def rank_state(self, expected_commit_sha256, rank, *, network_plan=None):
         """Read current durable state and exact cursor(s), without advancement."""
         from pangrova.integrations.torch_checkpoint import TorchCPUState
 
         with self._transaction() as con:
-            current, _, limit, _, _ = self._root(con)
+            current, pending, limit, _, _ = self._root(con)
             if current != expected_commit_sha256:
                 raise DatasetReadError("No exact current committed application receipt")
             proposal = self._committed(con, current, limit)
+            self._require_network_plan(proposal, pending, network_plan)
             if type(rank) is not int or not 0 <= rank < len(proposal.receipts):
                 raise ValueError("Original committed rank required")
             receipt = proposal.receipts[rank]
