@@ -1,0 +1,100 @@
+//! Canonical archive control command, not a general remote KV transaction.
+//! Actual ingress must authenticate the specific original archive actor role;
+//! normal command operation identity and receipt namespace remain separate.
+use super::*;
+use super::{index_pages::OriginalPath,transfer::{ArchiveActor,SlotKind}};
+use crate::{command_model::MetaScopeRoute,immutable_root_ref::ImmutableObjectTarget};
+use serde::{Serialize,Deserialize};
+/// Bounded sparse physical path plus typed leaf/actor/target framing.
+pub const MIN_ARCHIVE_COMMAND_BYTES:usize=2*1024*1024;
+
+#[derive(Clone,Debug)]
+pub enum ArchiveAction{
+ AdvanceWatermark,
+ IssueSafetyBarrier{backup:super::backup_proof::VerifiedBackupCoverage},
+ Begin{operation_id:Vec<u8>,target:ImmutableObjectTarget},
+ ClaimRecovery{sequence:u64},
+ Start{sequence:u64,kind:SlotKind},
+ Acknowledge{sequence:u64,kind:SlotKind,original:ImmutableObjectRef},
+ Confirm{sequence:u64,kind:SlotKind,original:ImmutableObjectRef,observed_sha256:Hash,retention:super::safety::FixedRetentionEvidence},
+ ReserveIndex{sequence:u64,leaf:ArchiveLeaf,path:OriginalPath,target:ImmutableObjectTarget},
+ Retire{sequence:u64,leaf:ArchiveLeaf,path:OriginalPath,index:ImmutableObjectRef},
+}
+fn append_kind(p:&mut Vec<u8>,kind:SlotKind){p.push(match kind{SlotKind::Receipt=>1,SlotKind::Index=>2});}
+fn read_kind(r:&mut Cursor<'_>)->Result<SlotKind,CodecError>{match r.u8()?{1=>Ok(SlotKind::Receipt),2=>Ok(SlotKind::Index),_=>Err(CodecError::Kind)}}
+fn seq(p:&mut Vec<u8>,sequence:u64)->Result<(),CodecError>{if sequence==0{return Err(CodecError::Bounds)}p.extend(sequence.to_be_bytes());Ok(())}
+fn bytes(p:&mut Vec<u8>,raw:&[u8])->Result<(),CodecError>{p.extend(u32::try_from(raw.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());p.extend(raw);Ok(())}
+fn read_bytes<'a>(r:&mut Cursor<'a>,max:usize)->Result<&'a[u8],CodecError>{let n=usize::try_from(r.u32()?).map_err(|_|CodecError::Bounds)?;if n>max{return Err(CodecError::Bounds)}r.take(n)}
+
+impl ArchiveAction{
+ fn encode(&self,limits:ArchiveLimits)->Result<Vec<u8>,CodecError>{
+  let mut p=Vec::new();match self{
+   Self::AdvanceWatermark=>p.push(8),
+   Self::IssueSafetyBarrier{backup}=>{p.push(9);backup.append(&mut p)?;},
+   Self::Begin{operation_id,target}=>{opaque(operation_id)?;p.push(1);framed(&mut p,operation_id)?;target.append(&mut p,limits.max_object_bytes)?;},
+   Self::ClaimRecovery{sequence}=>{p.push(2);seq(&mut p,*sequence)?;},
+   Self::Start{sequence,kind}=>{p.push(3);seq(&mut p,*sequence)?;append_kind(&mut p,*kind);},
+   Self::Acknowledge{sequence,kind,original}=>{p.push(4);seq(&mut p,*sequence)?;append_kind(&mut p,*kind);original.append(&mut p,limits.max_object_bytes)?;},
+   Self::Confirm{sequence,kind,original,observed_sha256,retention}=>{p.push(5);seq(&mut p,*sequence)?;append_kind(&mut p,*kind);original.append(&mut p,limits.max_object_bytes)?;if original.content_sha256!=*observed_sha256{return Err(CodecError::Checksum)}p.extend(observed_sha256);retention.append(&mut p)?;retention.require(original,retention.required_through,retention.observed_at,limits.max_object_bytes)?;},
+   Self::ReserveIndex{sequence,leaf,path,target}=>{p.push(6);seq(&mut p,*sequence)?;bytes(&mut p,&leaf.encode(limits)?)?;bytes(&mut p,&path.encode(limits)?)?;target.append(&mut p,limits.max_object_bytes)?;},
+   Self::Retire{sequence,leaf,path,index}=>{p.push(7);seq(&mut p,*sequence)?;bytes(&mut p,&leaf.encode(limits)?)?;bytes(&mut p,&path.encode(limits)?)?;index.append(&mut p,limits.max_object_bytes)?;},
+  }Ok(p)
+ }
+ fn decode(raw:&[u8],limits:ArchiveLimits)->Result<Self,CodecError>{
+  let mut r=Cursor::new(raw);let action=match r.u8()?{
+   8=>Self::AdvanceWatermark,
+   9=>Self::IssueSafetyBarrier{backup:super::backup_proof::VerifiedBackupCoverage::read(&mut r)?},
+   1=>Self::Begin{operation_id:read_frame(&mut r,MAX_OP_ID)?,target:ImmutableObjectTarget::read(&mut r,limits.max_object_bytes)?},
+   2=>Self::ClaimRecovery{sequence:r.u64()?},3=>Self::Start{sequence:r.u64()?,kind:read_kind(&mut r)?},
+   4=>Self::Acknowledge{sequence:r.u64()?,kind:read_kind(&mut r)?,original:ImmutableObjectRef::read(&mut r,limits.max_object_bytes)?},
+   5=>Self::Confirm{sequence:r.u64()?,kind:read_kind(&mut r)?,original:ImmutableObjectRef::read(&mut r,limits.max_object_bytes)?,observed_sha256:hash(&mut r)?,retention:super::safety::FixedRetentionEvidence::read(&mut r)?},
+   6=>Self::ReserveIndex{sequence:r.u64()?,leaf:ArchiveLeaf::decode(read_bytes(&mut r,limits.max_leaf_bytes)?,limits)?,path:OriginalPath::decode(read_bytes(&mut r,super::index_pages::MAX_PAGE_BYTES)?,limits)?,target:ImmutableObjectTarget::read(&mut r,limits.max_object_bytes)?},
+   7=>Self::Retire{sequence:r.u64()?,leaf:ArchiveLeaf::decode(read_bytes(&mut r,limits.max_leaf_bytes)?,limits)?,path:OriginalPath::decode(read_bytes(&mut r,super::index_pages::MAX_PAGE_BYTES)?,limits)?,index:ImmutableObjectRef::read(&mut r,limits.max_object_bytes)?},
+   _=>return Err(CodecError::Kind)};
+  r.finish()?;if action.encode(limits)?!=raw{return Err(CodecError::NonCanonical)}Ok(action)
+ }
+}
+/// Exact typed control payload carried by the sole canonical normal entry.
+/// `action` and `actor` are canonical bounded typed bytes (not generic RPC
+/// data), validated again using the committed scope policy during Apply.
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub struct ArchiveControlCommand{pub route:MetaScopeRoute,pub activation_version:u64,pub observed_at:InstantValue,pub expected_root:Hash,pub expected_policy_sha256:Hash,actor:Vec<u8>,action:Vec<u8>}
+impl ArchiveControlCommand{
+ pub fn new(route:MetaScopeRoute,activation_version:u64,observed_at:InstantValue,expected_root:Hash,expected_policy_sha256:Hash,actor:&ArchiveActor,action:&ArchiveAction,limits:ArchiveLimits)->Result<Self,CodecError>{let mut a=Vec::new();actor.append(&mut a)?;let c=Self{route,activation_version,observed_at,expected_root,expected_policy_sha256,actor:a,action:action.encode(limits)?};c.decode_for_policy(limits)?;Ok(c)}
+ pub fn decode_for_policy(&self,limits:ArchiveLimits)->Result<(ArchiveActor,ArchiveAction),CodecError>{
+  self.route.validate()?;self.observed_at.validate()?;if self.observed_at.nano%1000!=0||self.activation_version==0{return Err(CodecError::Bounds)}let mut r=Cursor::new(&self.actor);let actor=ArchiveActor::read(&mut r)?;r.finish()?;let action=ArchiveAction::decode(&self.action,limits)?;
+  match &action{ArchiveAction::ReserveIndex{leaf,..}|ArchiveAction::Retire{leaf,..} if leaf.scope_id!=self.route.scope_id=>return Err(CodecError::Inconsistent),_=>()};Ok((actor,action))
+ }
+ fn hard(max:usize)->ArchiveLimits{ArchiveLimits{max_object_bytes:8*1024*1024,max_receipt_payload:max,max_roster_anchors:max/40+1,max_leaf_bytes:authenticated_index::MAX_LEAF_BYTES}}
+ pub(crate) fn encode_payload(&self,max:usize)->Result<Vec<u8>,CodecError>{
+  self.decode_for_policy(Self::hard(max))?;let mut p=Vec::new();self.route.append(&mut p)?;self.observed_at.append(&mut p);p.extend(self.expected_root);p.extend(self.expected_policy_sha256);bytes(&mut p,&self.actor)?;bytes(&mut p,&self.action)?;if p.len()>max{return Err(CodecError::Bounds)}Ok(p)
+ }
+ pub(crate) fn decode_payload(raw:&[u8],activation_version:u64,max:usize)->Result<Self,CodecError>{
+  if raw.len()>max{return Err(CodecError::Bounds)}let mut r=Cursor::new(raw);let command=Self{route:MetaScopeRoute::read(&mut r)?,activation_version,observed_at:InstantValue::read(&mut r)?,expected_root:hash(&mut r)?,expected_policy_sha256:hash(&mut r)?,actor:read_bytes(&mut r,max)?.to_vec(),action:read_bytes(&mut r,max)?.to_vec()};r.finish()?;command.decode_for_policy(Self::hard(max))?;if command.encode_payload(max)?!=raw{return Err(CodecError::NonCanonical)}Ok(command)
+ }
+}
+
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub enum ArchiveControlRejection{StaleRoute,StaleRoot,StalePolicy,ActorOrTransferUnavailable,HotReceiptUnknown,RetentionNotSafe,InvalidProof,UnknownHeld}
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub enum ArchiveControlOutcome{Updated{state_sha256:Hash},Retired{root_commitment:Hash,receipt_sha256:Hash},NotAdmitted(ArchiveControlRejection)}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use crate::{command_model::{TypedCommand,RenewOwnedCommand,RenewOwnedIntent,FEATURE_RENEW_OWNED},state_model::ReceiptBudget,receipt_archive_model::retention::{ArchiveGenesis,FEATURE_ARCHIVE},immutable_root_ref::ObjectProvider};
+ fn t(epoch_second:i64)->InstantValue{InstantValue{epoch_second,nano:0}}
+ #[test]fn one_canonical_control_and_normal_archive_sidecar_outside_stable_intent(){
+  let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:b"scope".to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
+  let genesis=ArchiveGenesis::new(route.cluster_incarnation.clone(),route.scope_id.clone(),super::super::transfer::ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive/original".into()},t(100),1000,60000,1024*1024,8192).unwrap();
+  let budget=ReceiptBudget{max_roster_anchors:16,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0};let limits=genesis.retention.limits(&budget).unwrap();
+  let actor=ArchiveActor{execution_id:"execution".into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:1};
+  let command=TypedCommand::ArchiveControl(ArchiveControlCommand::new(route.clone(),1,t(101),genesis.root.commitment(limits).unwrap(),sha(&genesis.retention.encode(0).unwrap()),&actor,&ArchiveAction::AdvanceWatermark,limits).unwrap());
+  let raw=command.encode_payload(32768).unwrap();assert_eq!(TypedCommand::decode_payload(&raw,FEATURE_ARCHIVE,1,32768).unwrap(),command);
+  assert!(TypedCommand::decode_payload(&raw,0,1,32768).is_err());let mut malformed=raw.clone();malformed.push(0);assert!(TypedCommand::decode_payload(&malformed,FEATURE_ARCHIVE,1,32768).is_err());
+  let intent=RenewOwnedIntent{scope_id:route.scope_id.clone(),operation_id:b"op".to_vec(),owner_id:"owner".into(),owner_incarnation:"inc".into(),lease_millis:1000,absolute_deadline:t(120)};
+  let digest=intent.digest().unwrap();let mut normal=RenewOwnedCommand{route,intent_sha256:digest,intent,observed_at:t(101),activation_version:1,archive_evidence:None};
+  let without=TypedCommand::RenewOwned(normal.clone()).encode_payload(32768).unwrap();normal.archive_evidence=Some(genesis.empty_evidence(&budget).unwrap());assert_eq!(normal.intent.digest().unwrap(),digest);
+  let typed=TypedCommand::RenewOwned(normal);let with=typed.encode_payload(32768).unwrap();assert_ne!(without,with);assert_eq!(TypedCommand::decode_payload(&with,FEATURE_RENEW_OWNED|FEATURE_ARCHIVE,1,32768).unwrap(),typed);assert!(TypedCommand::decode_payload(&with,FEATURE_RENEW_OWNED,1,32768).is_err());
+ }
+}

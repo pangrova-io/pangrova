@@ -7,7 +7,7 @@ use openraft::{
     type_config::alias::{LeaderIdOf, LogIdOf, VoteOf},
     vote::RaftVote, OptionalSend, RaftLogReader, RaftTypeConfig,
 };
-use std::{collections::VecDeque, fmt::Debug, io, marker::PhantomData, ops::RangeBounds, sync::{atomic::{AtomicU64,Ordering},Arc,Mutex}, time::{Duration,Instant}};
+use std::{collections::VecDeque, fmt::Debug, io, marker::PhantomData, ops::RangeBounds, sync::{atomic::{AtomicU64,Ordering},Arc,Mutex,OnceLock}, time::{Duration,Instant}};
 use tokio::sync::Semaphore;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
@@ -15,6 +15,8 @@ pub enum Marker { Vote, Committed, Purged, First, Last }
 /// Canonical codecs are supplied by the single typed Meta model. No alternate encoding here.
 pub trait LogCodec<C: RaftTypeConfig>: Send + Sync + 'static {
     fn marker_key(&self, marker: Marker) -> &[u8];
+    fn id_term(&self,id:&LogIdOf<C>)->u64;
+    fn vote_term(&self,vote:&VoteOf<C>)->u64;
     fn log_key(&self, index: u64) -> [u8;8];
     fn log_end(&self) -> Vec<u8>;
     fn max_encoded_entry_bytes(&self) -> io::Result<usize>;
@@ -41,7 +43,7 @@ struct Inner<C: RaftTypeConfig, K> {
     db: GroupDb, codec: K, limits: StoreLimits, permits: Arc<Semaphore>,
     // One ordered local storage submission gate. The sequence invalidates buffered
     // replication pages after destructive changes; it is not a persisted Raft epoch.
-    gate: Mutex<u64>, delivery_epoch: AtomicU64, writer: Arc<tokio::sync::Mutex<()>>, _type: PhantomData<C>,
+    live:OnceLock<crate::live_horizon::LiveHorizon>, gate: Mutex<u64>, delivery_epoch: AtomicU64, writer: Arc<tokio::sync::Mutex<()>>, _type: PhantomData<C>,
 }
 pub struct StoreAdapter<C: RaftTypeConfig,K>(Arc<Inner<C,K>>);
 /// Reader handles have no mutation trait or public access to the write owner.
@@ -55,6 +57,12 @@ struct Meta<C: RaftTypeConfig> {
     first: Option<LogIdOf<C>>, last: Option<LogIdOf<C>>, purged: Option<LogIdOf<C>>,
 }
 impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
+    fn live_id(&self,id:&LogIdOf<C>)->io::Result<()>{
+        if let Some(horizon)=self.live.get(){horizon.check(id.index(),self.codec.id_term(id))?;}Ok(())
+    }
+    fn live_vote(&self,vote:&VoteOf<C>)->io::Result<()>{
+        if let Some(horizon)=self.live.get(){horizon.check(0,self.codec.vote_term(vote))?;}Ok(())
+    }
     fn key(&self,i:u64)->[u8;8] { self.codec.log_key(i) }
     fn end_key(&self,i:u64)->Vec<u8> { i.checked_add(1).map(|n|self.key(n).to_vec()).unwrap_or_else(||self.codec.log_end()) }
     fn corrupt<T>(&self, detail:&str)->io::Result<T> { self.db.quarantine(); Err(err(detail)) }
@@ -211,7 +219,7 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> StoreAdapter<C,K> {
             codec.max_encoded_vote_bytes()?,markers.map(|m|codec.marker_key(m)),codec.log_key(0).len(),
             codec.log_end().len(),limits.max_entries,limits.max_bytes,limits.page_entries,limits.page_bytes).map_err(ioerr)?;
         db.claim_log_owner().map_err(ioerr)?;
-        let this=Self(Arc::new(Inner{db,codec,limits,permits,gate:Mutex::new(0),delivery_epoch:AtomicU64::new(0),writer:Arc::new(tokio::sync::Mutex::new(())),_type:PhantomData}));
+        let this=Self(Arc::new(Inner{db,codec,limits,permits,live:OnceLock::new(),gate:Mutex::new(0),delivery_epoch:AtomicU64::new(0),writer:Arc::new(tokio::sync::Mutex::new(())),_type:PhantomData}));
         if let Err(e)=this.run(|s,_|s.verify_recovery()).await {this.0.db.quarantine();return Err(e);}
 
         Ok(this)
@@ -227,6 +235,48 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> StoreAdapter<C,K> {
         let permit=s.permits.clone().acquire_owned().await.map_err(ioerr)?;
         tokio::task::spawn_blocking(move||{let _permit=permit;let mut epoch=s.gate.lock().map_err(|_|{s.db.quarantine();err("log submission gate poisoned")})?;f(&s,&mut epoch)})
             .await.map_err(|e|{self.0.db.quarantine();ioerr(e)})?
+    }
+}
+impl StoreAdapter<crate::codec::MetaConfig,super::CanonicalLogCodec> {
+    /// Local exclusive pre-Raft verification before any RPC and election.
+    pub async fn verify_startup_state(&mut self,state:&crate::state_machine::StateMachine)
+        ->io::Result<super::StartupRelation>{
+        self.startup_reader().verify_startup_state(&state.startup_reader()).await
+    }
+    pub(crate) fn peer_guard(&self,horizon:crate::live_horizon::LiveHorizon,config:&openraft::Config)->io::Result<crate::peer::PeerFrameGuard>{
+        crate::peer::PeerFrameGuard::new(horizon,self.0.codec,self.0.limits,config)
+    }
+    pub(crate) fn startup_reader(&self)->StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
+        StoreReader(Self(self.0.clone()))
+    }
+    pub(crate) async fn verify_placement(&self,placement:&meta_protocol::state_model::GroupPlacementIdentity)->io::Result<()>{
+        let expected=crate::state_machine::physical_identity(placement)?;
+        self.run(move|s,_|s.db.require_identity(&expected).map_err(ioerr)).await
+    }
+    pub(crate) async fn arm_live(&mut self,state:&crate::state_machine::StateMachine,horizon:crate::live_horizon::LiveHorizon)->io::Result<()>{
+        state.arm_live(self.0.db.clone(),horizon).await?;
+        self.run_write(move|s,_|{
+            let v=s.db.read_view().map_err(ioerr)?;let m=s.meta(&v)?;
+            for id in [m.first,m.last,m.purged,s.read_id(&v,Marker::Committed)?].into_iter().flatten(){horizon.check_id(&id)?;}
+            if let Some(vote)=s.vote()?{horizon.check_vote(&vote)?;}
+            s.live.set(horizon).map_err(|_|err("live Raft log horizon already armed"))
+        }).await
+    }
+}
+impl StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
+    pub(crate) async fn verify_startup_state(&self,state:&crate::state_machine::StartupStateReader)
+        ->io::Result<super::StartupRelation>{
+        let applied=state.applied_for(self.0.0.db.clone()).await?;
+        self.0.run(move|s,_|{
+            let view=s.db.read_view().map_err(ioerr)?;
+            let m=s.meta(&view)?;
+            let committed=s.read_id(&view,Marker::Committed)?;
+            if s.vote()?.is_some_and(|v|v.leader_id.term==u64::MAX){return s.corrupt("live Raft vote term exhausted")}
+            let exact=|i|s.read_entry(&view,i).map(|e|e.log_id());
+            let result=super::startup::validate(m.first,m.last,m.purged,committed,applied,exact);
+            if result.is_err(){s.db.quarantine();}
+            result
+        }).await
     }
 }
 impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogReader<C> for StoreAdapter<C,K> {
@@ -348,13 +398,14 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
         if raw.len()>self.0.codec.max_encoded_vote_bytes()? {return Err(err("canonical Vote exceeded declared bound"));}
         self.run_write(move|s,epoch|{
             let k=s.codec.marker_key(Marker::Vote);
+            s.live_vote(&s.codec.decode_vote(&raw)?)?;
             if s.db.read(Family::HardState,k).map_err(ioerr)?.as_deref()==Some(raw.as_slice()){return Ok(());}
             let mut b=s.batch();b.put(Family::HardState,k,&raw).map_err(ioerr)?;
             s.fencing_commit(epoch,b)
         }).await
     }
     async fn save_committed(&mut self,id:Option<LogIdOf<C>>)->io::Result<()> {
-        self.run_write(move|s,_|{let mut b=s.batch();s.set_id(&mut b,Marker::Committed,id.as_ref())?;s.commit(b)}).await
+        self.run_write(move|s,_|{if let Some(id)=&id{s.live_id(id)?;}let mut b=s.batch();s.set_id(&mut b,Marker::Committed,id.as_ref())?;s.commit(b)}).await
     }
     async fn read_committed(&mut self)->io::Result<Option<LogIdOf<C>>> {
         self.run(|s,_|s.read_id(&s.db.read_view().map_err(ioerr)?,Marker::Committed)).await
@@ -388,6 +439,7 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
                 let mut previous:Option<LogIdOf<C>>=None;
                 for (id,bytes) in records {
                     let i=id.index();
+                    s.live_id(&id)?;
                     if previous.as_ref().is_some_and(|p|!follows(p,&id)){return Err(err("append input is not contiguous in advanced LogId order"));}
                     previous=Some(id.clone());
                     if m.purged.as_ref().is_some_and(|p|i<=p.index()){return Err(err("append intersects purged prefix"));}
@@ -414,6 +466,7 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
     }
     async fn truncate_after(&mut self,last:Option<LogIdOf<C>>)->io::Result<()> {
         self.run_write(move|s,epoch|{
+            if let Some(id)=&last{s.live_id(id)?;}
             let v=s.db.read_view().map_err(ioerr)?;let mut m=s.meta(&v)?;
             if let (Some(last),Some(p))=(&last,&m.purged) {
                 if last.index()<p.index(){return Err(err("truncate intersects purged prefix"));}
@@ -440,6 +493,7 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
     }
     async fn purge(&mut self,id:LogIdOf<C>)->io::Result<()> {
         self.run_write(move|s,epoch|{
+            s.live_id(&id)?;
             let v=s.db.read_view().map_err(ioerr)?;let mut m=s.meta(&v)?;
             if let Some(p)=&m.purged {if id.index()<p.index(){return Err(err("purge moves backwards"));}if id.index()==p.index(){return if id==*p {Ok(())}else{Err(err("purge boundary log id mismatch"))};}if id<=*p{return Err(err("purge moves backwards in advanced LogId order"));}}
             if let (Some(f),Some(l))=(&m.first,&m.last) {

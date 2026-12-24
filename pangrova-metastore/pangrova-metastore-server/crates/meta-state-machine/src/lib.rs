@@ -1,0 +1,15 @@
+//! Single deterministic committed domain transition and closure owner.
+//! No Raft, network, clock generation or independent storage commit.
+mod typed_apply;
+mod worker_apply;
+mod worker_snapshot;
+
+pub use typed_apply::{ApplyLimits,stage};
+pub use worker_apply::WorkerApplyLimits;
+pub use worker_snapshot::{WorkerSnapshotProof,require_member,require_retired_relationship};
+
+mod archive_admission_apply;
+mod archive_apply;
+mod archive_control_apply;
+mod watch_stage;
+pub use archive_admission_apply::{decide_selected,OperationIdentity};

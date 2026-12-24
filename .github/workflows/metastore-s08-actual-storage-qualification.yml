@@ -9,6 +9,14 @@ on:
       - '.github/workflows/metastore-s08-actual-storage-qualification.yml'
       - '.pangrova/metastore-v17/qualification/rust/Cargo.lock'
       - 'pangrova-lance/rust-toolchain.toml'
+      - 'pangrova-protocol/src/main/proto/pangrova/protocol/meta/v1/**'
+      - '.pangrova/scripts/proto-descriptors/canonical-v2.descriptor'
+      - 'pangrova-protocol/src/main/resources/function-contracts/sql-bindings.json'
+      - 'pangrova-protocol/src/main/resources/function-contracts/execution-selection.json'
+      - 'pangrova-protocol/src/main/java/org/pangrova/protocol/constants/BuiltInCapabilityIdentifiers.java'
+      - 'pangrova-protocol/src/main/java/org/pangrova/protocol/capability/BuiltInCapabilityCatalog.java'
+      - '.pangrova/scripts/proto-descriptor-diff.sh'
+      - 'pom.xml'
   workflow_dispatch:
     inputs:
       expected-sha:
@@ -55,13 +63,17 @@ jobs:
       CARGO_BUILD_JOBS: '2'
       CARGO_TERM_COLOR: never
       RUSTFLAGS: '-D warnings'
-      STORE: .pangrova/metastore-v17/qualification/actual-store
+      STORE: pangrova-metastore/pangrova-metastore-server
       PROBE: .pangrova/metastore-v17/qualification/actual-store
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.select.outputs.tested-sha }}
           persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
       - name: Verify exact host and pinned compiler
         shell: bash
         run: |
@@ -77,17 +89,23 @@ jobs:
           [[ "$(cargo --version)" == "cargo $channel "* ]]
           echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev
+          sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev cmake pkg-config
           resource_dir="$(clang -print-resource-dir)"
           test -s "$resource_dir/include/stdbool.h"
           libclang_dir="$(dirname "$(dirname "$resource_dir")")"
           test -n "$(find "$libclang_dir" -maxdepth 1 -name 'libclang.so*' -print -quit)"
           echo "LIBCLANG_PATH=$libclang_dir" >> "$GITHUB_ENV"
           echo "BINDGEN_EXTRA_CLANG_ARGS=-resource-dir=$resource_dir" >> "$GITHUB_ENV"
+          export MAVEN_REPO_LOCAL="$RUNNER_TEMP/s08-maven"
+          bash .pangrova/scripts/proto-descriptor-diff.sh --prepare-only
+          protoc="$MAVEN_REPO_LOCAL/com/google/protobuf/protoc/4.36.2/protoc-4.36.2-linux-x86_64.exe"
+          test "$("$protoc" --version)" = 'libprotoc 36.2'
+          echo "PROTOC=$protoc" >> "$GITHUB_ENV"
           {
             printf 'source.commit=%s\n' "$TESTED_SHA"
             rustc -vV
             cargo --version
+            "$protoc" --version
             clang --version
             c++ --version
             uname -a
@@ -101,11 +119,9 @@ jobs:
           cargo metadata --manifest-path "$STORE/Cargo.toml" --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > "$RUNNER_TEMP/s08-metadata.json"
           cargo tree --manifest-path "$STORE/Cargo.toml" --locked -e normal,build > "$RUNNER_TEMP/s08-evidence/dependency-tree.txt"
           python3 "$PROBE/verify-r0-lock-subset.py" .pangrova/metastore-v17/qualification/rust/Cargo.lock "$STORE/Cargo.lock" "$RUNNER_TEMP/s08-metadata.json" "$RUNNER_TEMP/s08-evidence/selected-host-packages.json"
-      - name: Reproduce exact advanced LogId regressions on actual pre-fix source
-        shell: bash
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/s08-pre-fix-target
-        run: bash "$PROBE/regressions/run_advanced_order_red.sh"
+      # The one-off pre-fix comparator was actually RED2 -> GREEN2 in
+      # frozen run51614862649. Keep its historical source/evidence recipe;
+      # every current regression test remains mandatory below.
       - name: Execute actual linked storage and concrete typed log adapter tests
         if: always() && steps.resolved.outcome == 'success'
         env:
@@ -116,10 +132,9 @@ jobs:
           test "$(git rev-parse HEAD)" = "$TESTED_SHA"
           test "$CARGO_TARGET_DIR" = "$RUNNER_TEMP/s08-current-target"
           test ! -e "$CARGO_TARGET_DIR"
-          # Cargo's relative local source paths can share a fingerprint across
-          # relocated workspaces. Never share target files with the old RED.
+          # One product workspace and an isolated fresh target; no alternate local test crate.
           cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --lib --no-run --message-format=json > "$RUNNER_TEMP/s08-evidence/current-build.jsonl"
-          python3 "$PROBE/verify-build-provenance.py" build "$RUNNER_TEMP/s08-evidence/current-build.jsonl" "$(git rev-parse --show-toplevel)" "$CARGO_TARGET_DIR" "$RUNNER_TEMP/s08-evidence/current-build-provenance.json" meta-protocol meta-raft meta-storage
+          python3 "$PROBE/verify-build-provenance.py" build "$RUNNER_TEMP/s08-evidence/current-build.jsonl" "$(git rev-parse --show-toplevel)" "$CARGO_TARGET_DIR" "$RUNNER_TEMP/s08-evidence/current-build-provenance.json" meta-protocol meta-raft meta-storage meta-state-machine meta-service meta-server
           # Preserve actual directed/ApplicationSuite results even when the
           # unmodified official Storage Suite fails. Neither outcome can
           # turn a failed Cargo test invocation green. --no-fail-fast

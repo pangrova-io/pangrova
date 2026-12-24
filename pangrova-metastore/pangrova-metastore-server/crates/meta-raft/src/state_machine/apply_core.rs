@@ -2,7 +2,7 @@
 //! claims the shared physical GroupDb. Snapshot selection uses the same
 //! generation/serialization boundary; no alternate store or public ingress.
 use crate::codec::{MetaConfig, encode_entry, log_from_library, log_to_library, stored_from_library, decode_stored_membership};
-use std::{io, sync::{Arc, Mutex}};
+use std::{io, sync::{Arc, Mutex, OnceLock}};
 use futures_util::{Stream, StreamExt};
 use meta_storage::{AtomicBatch, BatchLimits, CommitOutcome, Family, GroupDb, ReadView};
 use openraft::{OptionalSend, entry::{EntryPayload, RaftEntry}, storage::EntryResponder,
@@ -24,9 +24,11 @@ pub(crate) struct ApplyCore(Arc<Inner>);
 impl Clone for ApplyCore {fn clone(&self)->Self{Self(self.0.clone())}}
 pub(super) struct Inner {
     pub(super) db: GroupDb,
+    pub(super) live:OnceLock<crate::live_horizon::LiveHorizon>,
     pub(super) limits: BatchLimits,
     pub(super) entry_limits: EntryLimits,
-    pub(super) apply_limits: super::typed_apply::ApplyLimits,
+    pub(super) apply_limits: meta_state_machine::ApplyLimits,
+    snapshot_limits:meta_protocol::snapshot_model::SnapshotLimits,
     permits: Arc<Semaphore>,
     gate: Mutex<()>,
 }
@@ -67,6 +69,7 @@ impl Inner {
     }
 
     fn apply_one(&self, entry: EntryOf<MetaConfig>) -> io::Result<TypedResponse> {
+        if let Some(horizon)=self.live.get(){horizon.check_id(&entry.log_id)?;}
         self.db.check_healthy().map_err(ioerr)?;
         // Validate the actual typed entry through the canonical model's exact limits.
         encode_entry(&entry,self.entry_limits).map_err(ioerr)?;
@@ -95,9 +98,9 @@ impl Inner {
         // route/owner/receipt state and stages canonical mutations in this batch.
         let response=match &entry.payload {
             EntryPayload::Blank|EntryPayload::Membership(_)=>TypedResponse::ControlApplied{applied_revision:id.index()},
-            EntryPayload::Normal(command)=>super::typed_apply::stage(
-                &view,selected.generation,command,id.index(),selected.applied.0.as_ref().map(|v|v.index()),
-                &mut batch,self.apply_limits)?,
+            EntryPayload::Normal(command)=>meta_state_machine::stage(
+                &view,selected.generation,command,log_from_library(&id),selected.applied.0.as_ref().map(log_from_library),
+                &mut batch,self.apply_limits,self.snapshot_limits)?,
         };
         let applied_raw=log_from_library(&id).encode().map_err(ioerr)?;
         let membership_raw=stored_from_library(&membership).encode(self.entry_limits.membership).map_err(ioerr)?;
@@ -112,11 +115,11 @@ impl Inner {
 }
 
 impl ApplyCore {
-    pub(crate) fn claim(db: GroupDb, limits:BatchLimits, entry_limits:EntryLimits,apply_limits:super::typed_apply::ApplyLimits, permits:Arc<Semaphore>)->io::Result<Self>{
+    pub(crate) fn claim(db: GroupDb, limits:BatchLimits, entry_limits:EntryLimits,apply_limits:meta_state_machine::ApplyLimits,snapshot_limits:meta_protocol::snapshot_model::SnapshotLimits, permits:Arc<Semaphore>)->io::Result<Self>{
         db.require_limits(limits).map_err(ioerr)?;
         apply_limits.require_physical(limits,entry_limits.membership.max_payload_bytes)?;
         db.claim_state_owner().map_err(ioerr)?;
-        let result=Self(Arc::new(Inner{db,limits,entry_limits,apply_limits,permits,gate:Mutex::new(())}));
+        let result=Self(Arc::new(Inner{db,live:OnceLock::new(),limits,entry_limits,apply_limits,snapshot_limits,permits,gate:Mutex::new(())}));
         // Fail closed before serving against an unprovisioned/invalid generation.
         let view=result.0.db.read_view().map_err(ioerr)?;
         result.0.selected(&view)?;
@@ -138,6 +141,7 @@ impl ApplyCore {
         }).await.map_err(|e|{failure_check.db.quarantine();ioerr(e)})?
     }
 
+    pub(super) fn host_permits(&self)->Arc<Semaphore>{self.0.permits.clone()}
     pub(crate) async fn applied_state(&self)->io::Result<Applied>{
         self.run(|inner|{
             let view=inner.db.read_view().map_err(ioerr)?;

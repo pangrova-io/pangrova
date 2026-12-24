@@ -203,7 +203,7 @@ mod concrete {
     fn entry_limits()->EntryLimits {
         EntryLimits{max_entry_payload_bytes:65536,max_command_bytes:32768,
             membership:MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:256,max_payload_bytes:4096},
-            supported_features:FEATURE_RENEW_OWNED}
+            supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE}
     }
     fn limits()->StoreLimits {
         StoreLimits {batch:BatchLimits::new(256,128,131072,2*1024*1024).unwrap(),
@@ -214,7 +214,7 @@ mod concrete {
         let route=MetaScopeRoute{cluster_incarnation:b"fixture-cluster".to_vec(),group_id:b"fixture-group".to_vec(),scope_id:b"fixture-owner-scope".to_vec(),owner_epoch:11,directory_revision:3,authority_epoch:4};
         let intent=RenewOwnedIntent{scope_id:route.scope_id.clone(),operation_id:b"fixture-op".to_vec(),owner_id:" coordinator-执行 ".into(),owner_incarnation:"inc-ß".into(),lease_millis:30_000,
             absolute_deadline:InstantValue{epoch_second:1798000000,nano:500}};
-        TypedCommand::RenewOwned(RenewOwnedCommand{intent_sha256:intent.digest().unwrap(),route,intent,
+        TypedCommand::RenewOwned(RenewOwnedCommand{archive_evidence:None,intent_sha256:intent.digest().unwrap(),route,intent,
             observed_at:InstantValue{epoch_second:1798000000,nano:499},activation_version:1})
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]

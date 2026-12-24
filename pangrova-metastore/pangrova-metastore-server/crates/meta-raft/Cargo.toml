@@ -1,0 +1,16 @@
+[package]
+name = "meta-raft"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+
+[dependencies]
+openraft.workspace = true
+openraft-rt-tokio.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
+meta-protocol = { path = "../meta-protocol" }
+meta-storage = { path = "../meta-storage" }
+meta-state-machine = { path = "../meta-state-machine" }

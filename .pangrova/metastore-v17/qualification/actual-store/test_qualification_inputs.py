@@ -47,6 +47,24 @@ MANDATORY=(
     "state_machine::read_deadline::tests::actual_late_ready_and_clock_regression_rejected",
     "state_machine::worker_state_native_qualification::actual_worker_lifecycle_common_receipt_conflicts_snapshot_reopen",
     "state_machine::worker_state_native_qualification::actual_worker_shared_receipt_full_preserves_current_lease_across_reopen",
+    "group::tests::actual_pre_wal_admission_rechecks_after_lock_and_cas_without_mutation",
+    "snapshot_artifact::tests::exclusive_stage_and_exact_selected_artifact",
+    "snapshot_artifact::tests::concurrent_live_stage_budget_gc_and_interrupted_reopen",
+    "snapshot_artifact::tests::sealed_abandoned_snapshot_needs_selected_aware_collection",
+    "snapshot_artifact::tests::actual_process_interrupted_stage_reopen",
+    "official_suite::concrete::actual_pre_raft_startup_cross_owner_and_recovery_relation",
+    "official_suite::concrete::actual_live_horizon_rejects_all_durable_write_boundaries",
+    "official_suite::concrete::actual_streamed_snapshot_exact_bytes_and_original_local_selection",
+    "peer::tests::actual_peer_frame_bound_identity_and_original_response_variants",
+    "state_machine::native_qualification::actual_archive_control_root_cas_and_hot_miss_fail_closed",
+    "worker_state_native_qualification::worker_watch_native_qualification::actual_watch_complete_list_dense_pages_and_compaction_resync",
+    "worker_state_native_qualification::worker_watch_native_qualification::actual_watch_replay_and_receipt_full_only_advance_applied_progress",
+    "worker_state_native_qualification::worker_read_native_qualification::actual_worker_fixed_revision_list_does_not_mix_later_registry_write",
+    "worker_state_native_qualification::worker_read_native_qualification::actual_worker_point_and_list_never_translate_missing_lease_into_absence",
+    "worker_state_native_qualification::worker_read_native_qualification::actual_worker_future_registration_is_never_ready_in_a_pinned_read",
+    "config_model::tests::actual_exact_operator_json_and_strict_rejections",
+    "config_model::tests::actual_local_file_bound_permissions_and_symlink",
+    "config::tests::actual_host_config_validates_group_roster_limits_without_creating_storage",
 )
 OFFICIAL_STORAGE="official_suite::concrete::actual_unmodified_official_openraft_storage_suite"
 
@@ -128,9 +146,15 @@ def verify_test_log(text):
     print(f"explicit fixture OpenRaft original methods: {good_cases}/{len(expected_cases)}")
     if actual_cases!=expected_cases or any(not case_pattern.fullmatch(line) for line in actual_cases):
         problems.append("explicit fixture OpenRaft case roster/order/result or exact setup count differs")
+    begins=[line for line in lines if line.startswith("explicit fixture begin ")]
+    if begins!=[f"explicit fixture begin {name}" for name,_ in EXPLICIT_FIXTURE_CASES]:
+        problems.append("missing/duplicate/out-of-order explicit fixture start marker")
+    dispatch=[m.group(1) for line in lines if (m:=re.fullmatch(r"explicit fixture dispatcher future: (\d+) bytes",line))]
+    if len(dispatch)!=1 or not (0<int(dispatch[0])<=16384):
+        problems.append("missing/oversize actual explicit fixture dispatcher")
     summaries=[line for line in lines if line.startswith("test result:")]
-    if not summaries:
-        problems.append("missing actual Cargo test summaries")
+    if len(summaries)!=6:
+        problems.append("missing/duplicate actual Cargo test crate summaries")
     for line in summaries:
         if not re.fullmatch(r"test result: ok\. \d+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in .+",line):
             problems.append("unqualified test summary: "+line)
@@ -155,8 +179,9 @@ class QualificationInputs(unittest.TestCase):
                 lock_subset.verify_subset({("a","1"):"x"},bad)
     def test_actual_named_results(self):
         good="\n".join(f"test actual::{name} ... ok" for name in (*MANDATORY,OFFICIAL_STORAGE))
-        good+="\n"+"\n".join(f"explicit fixture case {name}: ok ({count} exact setup steps)" for name,count in EXPLICIT_FIXTURE_CASES)
-        summary=f"\ntest result: ok. {len(MANDATORY)+1} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s"
+        good+="\nexplicit fixture dispatcher future: 1272 bytes"
+        good+="\n"+"\n".join(f"explicit fixture begin {name}\nexplicit fixture case {name}: ok ({count} exact setup steps)" for name,count in EXPLICIT_FIXTURE_CASES)
+        summary=f"\ntest result: ok. {len(MANDATORY)+1} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s"*6
         verify_test_log(good+summary)
         for bad in (good.replace(MANDATORY[0], "unrelated"),
                     good.replace("... ok","... ignored",1),
@@ -166,7 +191,10 @@ class QualificationInputs(unittest.TestCase):
                     good.replace("explicit fixture case transfer_snapshot: ok (1 exact setup steps)",""),
                     good.replace("explicit fixture case transfer_snapshot: ok (1 exact setup steps)","explicit fixture case transfer_snapshot: FAILED (1 exact setup steps)"),
                     good.replace("explicit fixture case transfer_snapshot: ok (1 exact setup steps)","explicit fixture case transfer_snapshot: ok (0 exact setup steps)"),
-                    good+"\nexplicit fixture case transfer_snapshot: ok (1 exact setup steps)") :
+                    good+"\nexplicit fixture case transfer_snapshot: ok (1 exact setup steps)",
+                    good.replace("dispatcher future: 1272","dispatcher future: 16385"),
+                    good.replace("explicit fixture begin transfer_snapshot",""),
+                    good.replace("explicit fixture dispatcher future: 1272 bytes","")) :
             with self.assertRaises(ValueError):
                 verify_test_log(bad+summary)
     def test_select_exact_inputs(self):
@@ -192,7 +220,9 @@ class QualificationInputs(unittest.TestCase):
             self.assertEqual(select(new,scoped),(0,f"tested-sha={scoped}\nselected=true\n"))
             self.assertNotEqual(select(new,old)[0],0)
             self.assertNotEqual(select("0"*40,scoped)[0],0)
-            self.assertEqual(select("",scoped,"","workflow_dispatch"),(0,f"tested-sha={scoped}\nselected=true\n"))
+            idl=commit("pangrova-protocol/src/main/proto/pangrova/protocol/meta/v1/meta_peer.proto")
+            self.assertEqual(select(scoped,idl),(0,f"tested-sha={idl}\nselected=true\n"))
+            self.assertEqual(select("",idl,"","workflow_dispatch"),(0,f"tested-sha={idl}\nselected=true\n"))
 
 if __name__=="__main__":
     if len(sys.argv)==2:

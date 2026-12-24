@@ -3,6 +3,8 @@
 mod bounds;
 mod order;
 mod store;
+mod startup;
+pub use startup::StartupRelation;
 mod canonical;
 pub use canonical::CanonicalLogCodec;
 pub use store::{LogCodec, Marker, StoreAdapter, StoreReader, StoreLimits};

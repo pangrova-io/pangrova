@@ -10,13 +10,13 @@ fn ioerr(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 
 /// Validate both exact static and renewed lease facts through the sole
 /// canonical model. The physical caller obtains both from one pinned view.
-pub(crate) fn require_member(registration:WorkerRegistrationRecord,lease:WorkerLeaseRecord)->io::Result<WorkerMember>{
+pub fn require_member(registration:WorkerRegistrationRecord,lease:WorkerLeaseRecord)->io::Result<WorkerMember>{
     WorkerMember::join_records(registration,lease).map_err(ioerr)
 }
 
 /// Original logical Worker high-water row remains present even if retired;
 /// a tombstone cannot be converted to an absent row with a reused token.
-pub(crate) fn require_retired_relationship(current:&WorkerMember,retired:&WorkerRetiredIdentity)->io::Result<()>{
+pub fn require_retired_relationship(current:&WorkerMember,retired:&WorkerRetiredIdentity)->io::Result<()>{
     if current.fence.identity.worker_id!=retired.fence.identity.worker_id||current.revision<retired.retired_revision{
         return Err(invalid("worker retired identity lacks current logical highwater row"));
     }
@@ -40,7 +40,7 @@ struct Occupancy {
 /// One bounded per-scope proof inside the full state-machine generation scan.
 /// Current logical worker IDs are unique globally in the original owner
 /// domain (worker_registry.worker_id PK), not just per scope prefix.
-pub(crate) struct WorkerSnapshotProof{
+pub struct WorkerSnapshotProof{
     scopes:BTreeMap<Vec<u8>,Occupancy>,
     members:BTreeSet<String>,
     max_entries:usize,
@@ -49,7 +49,7 @@ pub(crate) struct WorkerSnapshotProof{
     identity_bytes:usize,
 }
 impl WorkerSnapshotProof{
-    pub(crate) fn new(max_entries:usize,max_identity_bytes:usize)->io::Result<Self>{
+    pub fn new(max_entries:usize,max_identity_bytes:usize)->io::Result<Self>{
         if max_entries==0||max_identity_bytes==0{return Err(invalid("worker snapshot proof bounds"))}
         Ok(Self{scopes:BTreeMap::new(),members:BTreeSet::new(),max_entries,max_identity_bytes,
             identity_entries:0,identity_bytes:0})
@@ -62,7 +62,7 @@ impl WorkerSnapshotProof{
         }
         Ok(())
     }
-    pub(crate) fn budget(&mut self,scope:&[u8],budget:WorkerRegistryBudget)->io::Result<()>{
+    pub fn budget(&mut self,scope:&[u8],budget:WorkerRegistryBudget)->io::Result<()>{
         budget.validate().map_err(ioerr)?;
         self.identity_budget(scope.len())?;
         if self.scopes.insert(scope.to_vec(),Occupancy{budget,members:0,retired:0,bytes:0}).is_some(){
@@ -80,17 +80,17 @@ impl WorkerSnapshotProof{
         }
         Ok(())
     }
-    pub(crate) fn registration(&mut self,scope:&[u8],member:&WorkerMember,bytes:u64)->io::Result<()>{
+    pub fn registration(&mut self,scope:&[u8],member:&WorkerMember,bytes:u64)->io::Result<()>{
         let id=&member.fence.identity.worker_id;
         self.identity_budget(id.len())?;
         if !self.members.insert(id.clone()){return Err(invalid("duplicate original logical worker id across scopes"))}
         self.add(scope,bytes,true,false)
     }
-    pub(crate) fn lease(&mut self,scope:&[u8],bytes:u64)->io::Result<()>{self.add(scope,bytes,false,false)}
-    pub(crate) fn retired(&mut self,scope:&[u8],bytes:u64)->io::Result<()>{self.add(scope,bytes,false,true)}
+    pub fn lease(&mut self,scope:&[u8],bytes:u64)->io::Result<()>{self.add(scope,bytes,false,false)}
+    pub fn retired(&mut self,scope:&[u8],bytes:u64)->io::Result<()>{self.add(scope,bytes,false,true)}
     /// Exact current occupancy and conservative future admitted worker bound.
     /// Receipt capacity is accounted only by the shared receipt budget.
-    pub(crate) fn finish(self)->io::Result<(u64,u64)>{
+    pub fn finish(self)->io::Result<(u64,u64)>{
         let mut future_records=0u64;let mut future_bytes=0u64;
         for(_,v)in self.scopes{
             if v.members!=v.budget.used_members||v.retired!=v.budget.used_retired_identities||v.bytes!=v.budget.used_bytes{

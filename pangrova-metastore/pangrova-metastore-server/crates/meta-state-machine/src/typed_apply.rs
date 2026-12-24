@@ -6,7 +6,7 @@ use meta_storage::{AtomicBatch,BatchLimits,Family,ReadView,ScanStart,StateFamily
 use meta_protocol::{
     command_model::{TypedCommand,TypedResponse,RenewalRejection},
     state_model::{self,AnchorState,OwnerIndex,ReceiptBudget,RenewalInput,OperationReceipt},
-    storage_model::max_encoded_envelope_bytes,
+    storage_model::{max_encoded_envelope_bytes,PersistedLogId},
 };
 fn err(msg:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,msg)}
 fn ioerr(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
@@ -19,14 +19,14 @@ pub struct ApplyLimits {
     pub scan_bytes:usize,
 }
 impl ApplyLimits {
-    pub(crate) fn validate(self)->io::Result<()> {
+    pub fn validate(self)->io::Result<()> {
         if self.max_anchors==0||self.max_anchors.checked_add(1).is_none()
             ||self.max_receipt_bytes==0||self.scan_records==0||self.scan_bytes==0 {
             return Err(err("invalid local typed apply limits"))
         }
         Ok(())
     }
-    pub(crate) fn require_committed_budget(self,budget:&ReceiptBudget)->io::Result<()> {
+    pub fn require_committed_budget(self,budget:&ReceiptBudget)->io::Result<()> {
         if usize::try_from(budget.max_roster_anchors).map_err(ioerr)?>self.max_anchors
             ||usize::try_from(budget.max_receipt_payload).map_err(ioerr)?>self.max_receipt_bytes{
             return Err(err("local physical capacity cannot serve committed scope receipt policy"))
@@ -34,7 +34,7 @@ impl ApplyLimits {
         Ok(())
     }
 
-    pub(crate) fn require_physical(self,batch:BatchLimits,membership_payload:usize)->io::Result<()> {
+    pub fn require_physical(self,batch:BatchLimits,membership_payload:usize)->io::Result<()> {
         self.validate()?;
         // Conservative upper bound across all original owner preimages and
         // possible changed primary/index writes, plus exact route/clock/
@@ -42,7 +42,7 @@ impl ApplyLimits {
         // Admission checks actual configured physical limit; nothing is
         // allocated here. Oversized local config fails before state claim.
         let n=self.max_anchors.checked_add(1).ok_or_else(||err("owner roster bound overflow"))?;
-        let entries=n.checked_mul(4).and_then(|v|v.checked_add(12))
+        let entries=n.checked_mul(4).and_then(|v|v.checked_add(14))
             .ok_or_else(||err("apply operation bound overflow"))?;
         let key=state_model::max_state_key_bytes();
         let value=state_model::max_state_value_bytes().map_err(ioerr)?
@@ -73,11 +73,15 @@ struct Original {
     anchor_key:Vec<u8>, anchor:AnchorState,
 }
 
-pub(crate) fn stage(view:&ReadView<'_>,generation:u64,command:&TypedCommand,
-    revision:u64,previous:Option<u64>,batch:&mut AtomicBatch,limits:ApplyLimits)->io::Result<TypedResponse>{
+pub fn stage(view:&ReadView<'_>,generation:u64,command:&TypedCommand,
+    applied:PersistedLogId,previous_id:Option<PersistedLogId>,batch:&mut AtomicBatch,limits:ApplyLimits,snapshot_limits:meta_protocol::snapshot_model::SnapshotLimits)->io::Result<TypedResponse>{
+    let revision=applied.index;let previous=previous_id.map(|v|v.index);
     limits.validate()?;
+    if let TypedCommand::ArchiveControl(c)=command{return super::archive_control_apply::stage_archive_control(view,generation,previous_id,applied,c,batch,limits,snapshot_limits);}
+    if let Some(response)=super::archive_admission_apply::gate_normal(view,generation,previous,revision,command,batch)?{return Ok(response)}
     match command {
-        TypedCommand::Worker(cmd)=>super::worker_apply::stage_worker(view,generation,cmd,revision,previous,batch,
+        TypedCommand::ArchiveControl(_)=>return Err(err("archive control unexpectedly entered normal planner")),
+        TypedCommand::Worker(cmd)=>super::worker_apply::stage_worker(view,generation,cmd,applied,previous_id,batch,
             super::worker_apply::WorkerApplyLimits{max_receipt_payload:limits.max_receipt_bytes}).map(TypedResponse::Worker),
         TypedCommand::RenewOwned(cmd)=>{
             cmd.validate().map_err(ioerr)?;

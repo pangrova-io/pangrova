@@ -1,0 +1,38 @@
+//! Additional exact current peer leaf binding, never a replacement for
+//! standard rustls certificate chain, hostname, expiry or signature checks.
+use rustls::{RootCertStore,client::{WebPkiServerVerifier,danger::{ServerCertVerifier,ServerCertVerified,HandshakeSignatureValid}},
+    pki_types::{CertificateDer,ServerName,UnixTime},DigitallySignedStruct,SignatureScheme,Error,CertificateError,DistinguishedName};
+use sha2::{Digest,Sha256};
+use std::{io,sync::Arc};
+
+#[derive(Debug)]
+pub struct PinnedPeerVerifier{
+    standard:Arc<WebPkiServerVerifier>,
+    expected_leaf:[u8;32],
+}
+impl PinnedPeerVerifier{
+    pub fn new(roots:Arc<RootCertStore>,expected_leaf:[u8;32],provider:Arc<rustls::crypto::CryptoProvider>)->io::Result<Arc<Self>>{
+        if roots.is_empty(){return Err(io::Error::other("trusted peer CA roots required"))}
+        let standard=WebPkiServerVerifier::builder_with_provider(roots,provider).build()
+            .map_err(|_|io::Error::other("standard peer TLS verifier configuration rejected"))?;
+        Ok(Arc::new(Self{standard,expected_leaf}))
+    }
+}
+impl ServerCertVerifier for PinnedPeerVerifier{
+    fn verify_server_cert(&self,end_entity:&CertificateDer<'_>,intermediates:&[CertificateDer<'_>],
+        server_name:&ServerName<'_>,ocsp_response:&[u8],now:UnixTime)->Result<ServerCertVerified,Error>{
+        let verified=self.standard.verify_server_cert(end_entity,intermediates,server_name,ocsp_response,now)?;
+        let observed:[u8;32]=Sha256::digest(end_entity.as_ref()).into();
+        if observed!=self.expected_leaf{return Err(Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure))}
+        Ok(verified)
+    }
+    fn verify_tls12_signature(&self,message:&[u8],cert:&CertificateDer<'_>,dss:&DigitallySignedStruct)->Result<HandshakeSignatureValid,Error>{
+        self.standard.verify_tls12_signature(message,cert,dss)
+    }
+    fn verify_tls13_signature(&self,message:&[u8],cert:&CertificateDer<'_>,dss:&DigitallySignedStruct)->Result<HandshakeSignatureValid,Error>{
+        self.standard.verify_tls13_signature(message,cert,dss)
+    }
+    fn supported_verify_schemes(&self)->Vec<SignatureScheme>{self.standard.supported_verify_schemes()}
+    fn requires_raw_public_keys(&self)->bool{self.standard.requires_raw_public_keys()}
+    fn root_hint_subjects(&self)->Option<&[DistinguishedName]>{self.standard.root_hint_subjects()}
+}

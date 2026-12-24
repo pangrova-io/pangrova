@@ -5,7 +5,7 @@ use std::io;
 use meta_storage::{AtomicBatch,BatchLimits,Family,ReadView};
 use meta_protocol::{
  state_model::{self,ReceiptBudget,OperationReceipt},
- storage_model::max_encoded_envelope_bytes,
+ storage_model::{max_encoded_envelope_bytes,PersistedLogId},
  worker_model::{self,WorkerCommand,WorkerInput,WorkerLeaseRecord,WorkerMember,WorkerOutcome,
     WorkerReceipt,WorkerRegistrationRecord,WorkerRegistryBudget,WorkerRetiredIdentity,
     MAX_WORKER_STATIC_PAYLOAD,MAX_WORKER_SMALL_PAYLOAD},
@@ -32,18 +32,19 @@ fn required(view:&ReadView<'_>,batch:&mut AtomicBatch,family:Family,key:&[u8])->
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct WorkerApplyLimits { pub max_receipt_payload:usize }
 impl WorkerApplyLimits{
- pub(crate) fn require_physical(self,limits:BatchLimits,membership_payload:usize)->io::Result<()>{
+ pub fn require_physical(self,limits:BatchLimits,membership_payload:usize)->io::Result<()>{
   if self.max_receipt_payload<184{return Err(err("worker committed receipt capacity not serviceable"))}
   let key=worker_model::max_worker_key_bytes().max(state_model::max_state_key_bytes());
   let static_size=max_encoded_envelope_bytes(MAX_WORKER_STATIC_PAYLOAD).map_err(ioerr)?;
   let small=max_encoded_envelope_bytes(MAX_WORKER_SMALL_PAYLOAD.max(self.max_receipt_payload).max(membership_payload)).map_err(ioerr)?;
-  let value=static_size.max(small);
+  let watch_slot=usize::try_from(meta_protocol::watch_model::max_slot_bytes().map_err(ioerr)?).map_err(ioerr)?;
+  let value=static_size.max(small).max(watch_slot);
   // Two actual large registration records (old compare and new put);
   // all other exact compares/writes are small, including original outer
   // generation, progress, membership and activation checks.
-  let entries=32usize;
+  let entries=40usize;
   let bytes=entries.checked_mul(key).and_then(|n|n.checked_add(static_size.checked_mul(2)?))
-    .and_then(|n|n.checked_add(small.checked_mul(entries-2)?)).ok_or_else(||err("worker physical batch bound overflow"))?;
+    .and_then(|n|n.checked_add(small.max(watch_slot).checked_mul(entries-2)?)).ok_or_else(||err("worker physical batch bound overflow"))?;
   if !limits.covers(entries,key,value,bytes){return Err(err("physical group batch cannot serve worker committed policy"))}Ok(())
  }
  fn require_budget(self,budget:&ReceiptBudget)->io::Result<()>{
@@ -57,7 +58,8 @@ impl WorkerApplyLimits{
 /// route. An existing operation receipt is read by the same shared operation
 /// key and exact typed decoder; there is no second ledger or fallback.
 pub(crate) fn stage_worker(view:&ReadView<'_>,generation:u64,command:&WorkerCommand,
- revision:u64,previous:Option<u64>,batch:&mut AtomicBatch,limits:WorkerApplyLimits)->io::Result<WorkerReceipt>{
+ applied:PersistedLogId,previous_id:Option<PersistedLogId>,batch:&mut AtomicBatch,limits:WorkerApplyLimits)->io::Result<WorkerReceipt>{
+ let revision=applied.index;let previous=previous_id.map(|p|p.index);
  command.validate().map_err(ioerr)?;
  let scope=&command.intent.scope_id;
  let route_key=state_model::route_key(generation,scope).map_err(ioerr)?;
@@ -147,6 +149,7 @@ pub(crate) fn stage_worker(view:&ReadView<'_>,generation:u64,command:&WorkerComm
  if let Some(next)=&plan.changed{
   if !plan.persist_receipt||next.revision!=revision||next.fence.identity!=*identity{return Err(err("worker changed without original exact receipt and identity"))}
   let (r,l)=next.split_records().map_err(ioerr)?;
+  super::watch_stage::stage_worker_change(view,generation,scope,applied,previous_id,l.clone(),plan.registration_changed,batch)?;
   let r=r.encode().map_err(ioerr)?;let l=l.encode().map_err(ioerr)?;
   let actual=worker_model::actual_record_bytes(&registration_key,&r).map_err(ioerr)?
     .checked_add(worker_model::actual_record_bytes(&lease_key,&l).map_err(ioerr)?).ok_or_else(||err("worker encoded bytes overflow"))?;

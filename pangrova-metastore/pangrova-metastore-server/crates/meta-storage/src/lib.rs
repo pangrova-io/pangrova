@@ -8,3 +8,6 @@ mod identity;
 pub use batch::{AtomicBatch, BatchError, BatchLimits, Family};
 pub use group::{CommitOutcome, GroupDb, GroupError, OrderedCursor, ScanPage, ScanRecord, ScanStart, ReadView, StateFamily};
 pub use identity::{GroupDirectory, IdentityError, StorageIdentity};
+
+mod snapshot_artifact;
+pub use snapshot_artifact::{ArtifactStore,StagingFile,SnapshotData,SnapshotTransferSource};

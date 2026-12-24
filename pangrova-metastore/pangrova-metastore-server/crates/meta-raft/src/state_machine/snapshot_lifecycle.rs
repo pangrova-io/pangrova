@@ -3,12 +3,15 @@
 //! No in-place active state overwrite and no alternate DB.
 use crate::codec::{MetaConfig,log_from_library,log_to_library,stored_from_library,decode_stored_membership};
 use std::{collections::{BTreeMap,BTreeSet}, io, sync::Arc};
+use sha2::Digest;
+use meta_protocol::watch_model::{self,WatchWatermark,WatchEvent,WatchClosure,WatchRelativeValue,FEATURE_WATCH_JOURNAL};
 use meta_storage::{AtomicBatch,CommitOutcome,Family,GroupDb,GroupDirectory,StorageIdentity,ReadView,ScanStart,StateFamily};
 use meta_protocol::{
     snapshot_model::{SnapshotContent,SnapshotFamily,SnapshotLimits,SnapshotManifest,SnapshotWriter,read_snapshot},
     state_model::{self,GroupPlacementIdentity,ReceiptBudget,RelativeValue,ValidatedRelativeRecord,ACTIVE_GENERATION_KEY,GENERATION_HIGH_WATER_KEY,
         LAST_APPLIED_KEY,APPLIED_MEMBERSHIP_KEY,SNAPSHOT_SELECTION_KEY},
     worker_model::{self,WorkerRelativeValue,WorkerRegistrationRecord,WorkerLeaseRecord,WorkerRetiredIdentity,WorkerRegistryBudget,WorkerLifecycle},
+    receipt_archive_model::{ArchiveRoot,retention::{ArchiveRetentionPolicy,FEATURE_ARCHIVE,advance_terminal_watermark},transfer::ArchiveTransferState,safety::ArchiveSafetyBarrier},
     storage_model::{CodecError,max_encoded_envelope_bytes,STORAGE_FORMAT},
 };
 use openraft::{
@@ -18,8 +21,10 @@ use openraft::{
 };
 use futures_util::Stream;
 use tokio::sync::Semaphore;
-use super::worker_snapshot::{WorkerSnapshotProof,require_member,require_retired_relationship};
-use super::{apply_core::{ApplyCore,Inner},snapshot_artifact::{ArtifactStore,SnapshotData},typed_apply::ApplyLimits};
+use meta_state_machine::{WorkerSnapshotProof,require_member,require_retired_relationship};
+use super::apply_core::{ApplyCore,Inner};
+use meta_storage::{ArtifactStore,SnapshotData,StagingFile};
+use meta_state_machine::ApplyLimits;
 
 fn err(s:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
 fn ioerr(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
@@ -56,6 +61,10 @@ impl SnapshotOwner {
         let rec=state_model::validate_relative_record(family==SnapshotFamily::Auxiliary,key,value,
             apply.max_receipt_bytes,apply.max_anchors)?;
         if manifest.last_applied.is_none_or(|id|rec.revision>id.index){return Err(CodecError::Inconsistent)}
+        if let RelativeValue::Watch(w)=&rec.value{
+            let id=manifest.last_applied.ok_or(CodecError::Inconsistent)?;
+            match &w.value{WatchRelativeValue::Event(e)=>if !e.position.log.at_or_before(id){return Err(CodecError::Inconsistent)},WatchRelativeValue::Watermark(m)=>m.require_applied(id)?}
+        }
         if let RelativeValue::Route{binding,..}=&rec.value {
             if binding.cluster_incarnation!=self.cluster||binding.group_id!=self.group{return Err(CodecError::Inconsistent)}
         }
@@ -93,6 +102,57 @@ impl SnapshotOwner {
             if !matches!(&v.value,RelativeValue::Worker(worker) if matches!(&worker.value,WorkerRelativeValue::Budget(_))){
                 return Err(err("canonical worker route lacks exact committed registry budget"));
             }
+            let watch_key=watch_model::watermark_key(generation,scope).map_err(ioerr)?;
+            let watch_raw=Self::get(view,Family::State,&watch_key)?;
+            let watch=WatchWatermark::decode(&watch_raw).map_err(ioerr)?;
+            watch.require_applied(manifest.last_applied.ok_or_else(||err("worker journal missing applied boundary"))?).map_err(ioerr)?;
+        }
+        if matches!(&rec.value,RelativeValue::Route{..}){
+        // Every provisioned logical scope has one explicit current archive
+        // root, retention policy and bounded pending transfer (no fallback).
+        // Decode each against the exact durable original receipt limits.
+        let key=state_model::receipt_budget_key(generation,scope).map_err(ioerr)?;
+        let (_,budget)=ReceiptBudget::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
+        let key=state_model::archive_retention_key(generation,scope).map_err(ioerr)?;
+        let (_,policy)=ArchiveRetentionPolicy::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
+        let limits=policy.limits(&budget).map_err(ioerr)?;
+        let key=state_model::archive_root_key(generation,scope).map_err(ioerr)?;
+        let (_,root)=ArchiveRoot::decode(&Self::get(view,Family::State,&key)?,limits).map_err(ioerr)?;
+        let key=state_model::archive_transfer_key(generation,scope).map_err(ioerr)?;
+        let (_,transfer)=ArchiveTransferState::decode(&Self::get(view,Family::State,&key)?,limits.max_object_bytes).map_err(ioerr)?;
+        let key=state_model::archive_safety_key(generation,scope).map_err(ioerr)?;
+        let (_,barrier)=ArchiveSafetyBarrier::decode(&Self::get(view,Family::State,&key)?,limits.max_object_bytes).map_err(ioerr)?;
+        if barrier.scope_id!=*scope{return Err(err("archive safety barrier scope mismatch"))}
+
+        let key=state_model::clock_key(generation,scope).map_err(ioerr)?;
+        let (_,clock)=state_model::decode_clock(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
+        let applied=manifest.last_applied.ok_or_else(||err("archive scope without explicit applied boundary"))?;
+        if policy.scope_id!=*scope||root.scope_id!=*scope||transfer.scope_id!=*scope||transfer.cluster_incarnation!=self.cluster
+            ||policy.safe_through_revision>applied.index||policy.safe_before>clock{return Err(err("archive scope/root/retention identity mismatch"))}
+        // Initial explicit zero watermark has no admitted receipt before it;
+        // a positive watermark must obey durable minimum replay window.
+        if policy.safe_through_revision>0{advance_terminal_watermark(&policy,applied.index,clock).map_err(ioerr)?;}
+        if let Some(v)=&barrier.verified{
+            let route_raw=Self::get(view,Family::State,&state_model::route_key(generation,scope).map_err(ioerr)?)?;
+            if v.route_sha256!=<sha2::Sha256 as sha2::Digest>::digest(&route_raw).as_slice()||!v.issued_at.at_or_before(applied)||v.current_covered_root!=root.commitment(limits).map_err(ioerr)?||!v.backup.applied().at_or_before(applied)||v.safe_before>clock{return Err(err("archive safety barrier exact current root/backup boundary mismatch"))}
+            v.backup.require(&self.cluster,&self.group,v.safe_through_revision,v.required_archive_through,clock).map_err(ioerr)?;
+            let key=state_model::anchor_key(generation,scope,&v.actor.execution_id).map_err(ioerr)?;
+            let (_,actor)=meta_protocol::state_model::AnchorState::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
+            if actor.anchor.execution_id!=v.actor.execution_id||actor.anchor.fencing_token<v.actor.fencing_token||(actor.anchor.fencing_token==v.actor.fencing_token&&(actor.anchor.owner_id!=v.actor.owner_id||actor.anchor.owner_incarnation!=v.actor.owner_incarnation)){return Err(err("archive safety barrier original actor highwater missing"))}
+        }
+        if let Some(active)=&transfer.active{
+            if active.root_commitment!=root.commitment(limits).map_err(ioerr)?{return Err(err("pending archive transfer differs from selected root"))}
+            let key=state_model::receipt_key(generation,scope,&active.operation_id).map_err(ioerr)?;
+            let raw=Self::get(view,Family::Auxiliary,&key)?;
+            if active.receipt.target.content_sha256!=active.receipt_sha256||active.receipt.target.size_bytes!=i64::try_from(raw.len()).map_err(ioerr)?
+                ||<[u8;32]>::from(sha2::Sha256::digest(&raw))!=active.receipt_sha256{return Err(err("pending archive transfer lacks exact retained hot receipt"))}
+            let key=state_model::anchor_key(generation,scope,&active.actor.execution_id).map_err(ioerr)?;
+            let (_,a)=meta_protocol::state_model::AnchorState::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
+            if a.anchor.execution_id!=active.actor.execution_id||a.anchor.fencing_token<active.actor.fencing_token
+                ||(a.anchor.fencing_token==active.actor.fencing_token&&(a.anchor.owner_id!=active.actor.owner_id||a.anchor.owner_incarnation!=active.actor.owner_incarnation)){
+                return Err(err("pending archive transfer lacks original execution actor highwater"));
+            }
+        }
         }
         match &rec.value {
             RelativeValue::Anchor(anchor)=>{
@@ -183,6 +243,30 @@ impl SnapshotOwner {
             workers.budget(worker_scope,budget)?;
         }
 
+        let watch_key=watch_model::watermark_key(generation,worker_scope).map_err(ioerr)?;
+        let watch_raw=view.read(Family::State,&watch_key).map_err(ioerr)?;
+        let mut watch=if let Some(raw)=watch_raw{
+            let watermark=WatchWatermark::decode(&raw).map_err(ioerr)?;
+            watermark.require_applied(manifest.last_applied.ok_or_else(||err("watch journal missing full applied identity"))?).map_err(ioerr)?;
+            if watermark.max_events>self.limits.max_records||watermark.max_bytes>self.limits.max_stream_bytes{return Err(err("watch policy exceeds complete snapshot capacity"))}
+            let mut closure=WatchClosure::new(worker_scope,watermark).map_err(ioerr)?;
+            let (lo,hi)=watch_model::event_range(generation,worker_scope).map_err(ioerr)?;
+            let mut cursor=view.state_cursor(StateFamily::Auxiliary,ScanStart::Inclusive(&lo),Some(&hi)).map_err(ioerr)?;
+            loop{
+                let page=cursor.next_page(apply.scan_records,apply.scan_bytes).map_err(ioerr)?;
+                if page.records.is_empty()&&page.has_more{return Err(err("watch closure cursor made no progress"))}
+                for row in page.records{
+                    let relative=self.relative(generation,&row.key)?;
+                    let event=WatchEvent::decode(&row.value).map_err(ioerr)?;
+                    if watch_model::event_key(generation,worker_scope,event.position.sequence).map_err(ioerr)?!=row.key{return Err(err("watch event key differs from canonical event"))}
+                    self.typed(manifest,SnapshotFamily::Auxiliary,&relative,&row.value,apply).map_err(ioerr)?;
+                    closure.event(&event).map_err(ioerr)?;
+                }
+                if !page.has_more{break}
+            }
+            closure.finish_events().map_err(ioerr)?;
+            Some(closure)
+        }else{None};
         // This first typed state machine can only grow original receipts;
         // nonreceipt state is preserved/renewed with fixed canonical lengths.
         // Commit scope maxima must collectively fit the group's local
@@ -212,9 +296,18 @@ impl SnapshotOwner {
                         }
                     }
                     if !matches!(&rec.value,RelativeValue::Receipt(_))
+                        && !matches!(&rec.value,RelativeValue::Watch(w) if matches!(&w.value,WatchRelativeValue::Event(_)))
                         && !matches!(&rec.value,RelativeValue::Worker(worker) if !matches!(&worker.value,WorkerRelativeValue::Budget(_))){
                         future_records=future_records.checked_add(1).ok_or_else(||err("snapshot future record count overflow"))?;
-                        let stored=row.key.len().checked_add(row.value.len()).ok_or_else(||err("snapshot future record byte overflow"))?;
+                        let value_bound=match &rec.value{
+                            RelativeValue::ArchiveRoot(_)=>max_encoded_envelope_bytes(meta_protocol::immutable_root_ref::MAX_ROOT_REF_BYTES+256).map_err(ioerr)?,
+                            RelativeValue::ArchiveRetention(_)=>max_encoded_envelope_bytes(512).map_err(ioerr)?,
+                            RelativeValue::ArchiveTransfer(_)=>max_encoded_envelope_bytes(64*1024).map_err(ioerr)?,
+                            RelativeValue::ArchiveSafety(_)=>max_encoded_envelope_bytes(32*1024).map_err(ioerr)?,
+                            RelativeValue::Watch(w) if matches!(&w.value,WatchRelativeValue::Watermark(_))=>max_encoded_envelope_bytes(128).map_err(ioerr)?,
+                            _=>row.value.len(),
+                        };
+                        let stored=row.key.len().checked_add(value_bound).ok_or_else(||err("snapshot future record byte overflow"))?;
                         future_bytes=future_bytes.checked_add(u64::try_from(stored).map_err(ioerr)?).ok_or_else(||err("snapshot future byte overflow"))?;
                     }
                     match &rec.value{
@@ -258,11 +351,15 @@ impl SnapshotOwner {
                                     let current=require_member(v.clone(),lease)?;
                                     workers.registration(scope,&current,amount)?;
                                 }
-                                WorkerRelativeValue::Lease(_)=>workers.lease(scope,amount)?,
+                                WorkerRelativeValue::Lease(lease)=>{workers.lease(scope,amount)?;watch.as_mut().ok_or_else(||err("worker lease lacks exact durable watch journal"))?.current_lease(lease).map_err(ioerr)?;},
                                 WorkerRelativeValue::Retired(_)=>workers.retired(scope,amount)?,
                                 WorkerRelativeValue::Budget(_)=>(),
                             }
                         }
+                        RelativeValue::Watch(w)=>match &w.value{
+                            WatchRelativeValue::Event(_)=>if watch.is_none(){return Err(err("watch event lacks original watermark"))},
+                            WatchRelativeValue::Watermark(watermark)=>{future_records=future_records.checked_add(watermark.max_events).ok_or_else(||err("watch future record overflow"))?;future_bytes=future_bytes.checked_add(watermark.max_bytes).ok_or_else(||err("watch future byte overflow"))?;}
+                        },
                         _=>(),
                     }
                     writer.push(family,&key,&row.value,&mut |_,_,_|Ok(rec.required_features))?;
@@ -270,6 +367,7 @@ impl SnapshotOwner {
                 if !page.has_more{break}
             }
         }
+        if let Some(watch)=watch{watch.finish().map_err(ioerr)?;}
         let (worker_records,worker_bytes)=workers.finish()?;
         future_records=future_records.checked_add(worker_records).ok_or_else(||err("worker record capacity sum overflow"))?;
         future_bytes=future_bytes.checked_add(worker_bytes).ok_or_else(||err("worker byte capacity sum overflow"))?;
@@ -475,6 +573,10 @@ impl SnapshotOwner {
         Ok(count)
     }
     fn install(&self,inner:&Inner,expected:&SnapshotMetaOf<MetaConfig>,mut data:SnapshotData)->io::Result<()>{
+        if let Some(horizon)=inner.live.get(){
+            if let Some(id)=expected.last_log_id.as_ref(){horizon.check_id(id)?;}
+            if let Some(id)=expected.last_membership.log_id().as_ref(){horizon.check_id(id)?;}
+        }
         let raw=data.manifest().to_vec();
         // Complete content/metadata validation before allocation or selection.
         let manifest=self.validate_artifact(data.read_handle()?,&raw,inner.apply_limits)?;
@@ -542,19 +644,21 @@ impl SnapshotOwner {
         allocation.put(Family::HardState,GENERATION_HIGH_WATER_KEY,&next_raw).map_err(ioerr)?;
         if inner.db.commit(allocation).map_err(ioerr)?!=CommitOutcome::Applied{return inner.corrupt("generation allocation changed")}
 
-        // The incoming owned handle may belong to another replica's artifact
-        // root. Make an exact bounded durable immutable copy in THIS group
-        // before selecting anything; never use a peer path.
-        let mut local_stage=self.artifacts.new_stage(manifest.content.bytes)?;
-        {
-            use std::io::Read;
-            let cap=manifest.content.bytes.checked_add(1).ok_or_else(||err("snapshot transport bound overflow"))?;
-            let copied=io::copy(&mut data.read_handle()?.take(cap),local_stage.writer())?;
-            if copied!=manifest.content.bytes{return Err(err("incoming snapshot file length differs from manifest"))}
-        }
-        let mut data=self.artifacts.seal(local_stage,raw.clone(),self.limits.max_stream_bytes,|file,m|{
-            self.validate_artifact(file,m,inner.apply_limits).map(|_|())
-        })?;
+        // The incoming local transport already sealed the exact artifact
+        // under THIS store's live immutable lease. Reuse after original
+        // full validation; a distinct actual replica needs one bounded copy.
+        let mut data=if self.artifacts.owns(&data)?{data}else{
+            let mut local_stage=self.artifacts.new_stage(manifest.content.bytes)?;
+            {
+                use std::io::Read;
+                let cap=manifest.content.bytes.checked_add(1).ok_or_else(||err("snapshot transport bound overflow"))?;
+                let copied=io::copy(&mut data.read_handle()?.take(cap),local_stage.writer())?;
+                if copied!=manifest.content.bytes{return Err(err("incoming snapshot file length differs from manifest"))}
+            }
+            self.artifacts.seal(local_stage,raw.clone(),self.limits.max_stream_bytes,|file,m|{
+                self.validate_artifact(file,m,inner.apply_limits).map(|_|())
+            })?
+        };
 
         let prefix=state_model::generation_prefix(next).map_err(ioerr)?;
         let mut stage_batch=AtomicBatch::new(inner.limits);let mut count=0usize;let mut bytes=0usize;
@@ -629,8 +733,16 @@ fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::en
     apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits)->io::Result<()>{
     apply.require_physical(batch,entry.membership.max_payload_bytes)?;
     let worker_enabled=entry.supported_features&worker_model::FEATURE_WORKER_REGISTRY!=0;
+    if worker_enabled!=(entry.supported_features&FEATURE_WATCH_JOURNAL!=0){return Err(err("worker and mandatory watch feature must activate together"))}
+    if entry.supported_features&FEATURE_ARCHIVE==0{return Err(err("current scope state requires archive feature8"))}
+    let normal_overhead=if worker_enabled{worker_model::MAX_WORKER_STATIC_PAYLOAD.checked_add(128*1024).ok_or_else(||err("archive worker entry bound overflow"))?}else{128*1024};
+    let min_command=meta_protocol::receipt_archive_model::control::MIN_ARCHIVE_COMMAND_BYTES.max(normal_overhead.checked_add(apply.max_receipt_bytes).ok_or_else(||err("archive command receipt bound overflow"))?);
+    let min_payload=min_command.checked_add(37).ok_or_else(||err("archive entry payload overflow"))?;
+    let encoded=entry.max_encoded_entry_bytes().map_err(ioerr)?;
+    if entry.max_command_bytes<min_command||entry.max_entry_payload_bytes<min_payload||!batch.covers(1,8,encoded,encoded.checked_add(8).ok_or_else(||err("archive encoded entry overflow"))?){return Err(err("configured physical entry cannot cover canonical archive path/receipt command"))}
+
     if worker_enabled{
-        super::worker_apply::WorkerApplyLimits{max_receipt_payload:apply.max_receipt_bytes}
+        meta_state_machine::WorkerApplyLimits{max_receipt_payload:apply.max_receipt_bytes}
             .require_physical(batch,entry.membership.max_payload_bytes)?;
     }
         if runtime.max_inactive_records<snapshot.max_records||runtime.max_inactive_bytes<snapshot.max_stream_bytes
@@ -645,6 +757,7 @@ fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::en
         let key=snapshot.max_key_bytes.checked_add(9).ok_or_else(||err("snapshot key bound overflow"))?;
         let mut min_value=state_model::max_state_value_bytes().map_err(ioerr)?
             .max(max_encoded_envelope_bytes(apply.max_receipt_bytes).map_err(ioerr)?);
+        min_value=min_value.max(max_encoded_envelope_bytes(64*1024).map_err(ioerr)?);
         if worker_enabled{min_value=min_value.max(max_encoded_envelope_bytes(worker_model::MAX_WORKER_STATIC_PAYLOAD).map_err(ioerr)?);}
         let min_key=state_model::max_state_key_bytes().max(if worker_enabled{worker_model::max_worker_key_bytes()}else{0});
         let min_record=min_key.checked_add(min_value).ok_or_else(||err("snapshot record bound overflow"))?;
@@ -672,16 +785,146 @@ fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::en
         }
     Ok(())
 }
+/// The one actual local private artifact owner. Network input staging never
+/// holds the Raft state-machine gate and cannot select a state generation.
+#[derive(Clone)]
+pub(crate) struct SnapshotReceiver{
+    owner:Arc<SnapshotOwner>,core:ApplyCore,db:GroupDb,apply:ApplyLimits,permits:Arc<Semaphore>,max_chunk:u64,
+}
+pub(crate) struct SnapshotReceive{
+    receiver:SnapshotReceiver,stage:StagingFile,manifest:Vec<u8>,bytes:u64,received:u64,
+    expected_sha:[u8;32],digest:sha2::Sha256,
+}
+struct HashRead<R>{reader:R,digest:sha2::Sha256}
+impl<R:io::Read> io::Read for HashRead<R>{
+    fn read(&mut self,buf:&mut [u8])->io::Result<usize>{
+        use sha2::Digest;
+        let n=self.reader.read(buf)?;self.digest.update(&buf[..n]);Ok(n)
+    }
+}
+impl SnapshotReceiver{
+    pub(crate) fn db_for_startup(&self)->GroupDb{self.db.clone()}
+    pub(crate) fn transport_bounds(&self)->(SnapshotLimits,u64){(self.owner.limits,self.max_chunk)}
+    pub(crate) fn same_owner(&self,other:&Self)->bool{
+        Arc::ptr_eq(&self.owner,&other.owner)&&self.db.same_instance(&other.db)
+    }
+    async fn allocate(&self,bytes:u64)->io::Result<StagingFile>{
+        let db=self.db.clone();let owner=self.owner.clone();
+        let permit=self.permits.clone().acquire_owned().await.map_err(ioerr)?;
+        tokio::task::spawn_blocking(move||{let _permit=permit;db.check_healthy().map_err(ioerr)?;
+            owner.artifacts.collect_abandoned_stages()?;owner.artifacts.new_stage(bytes)}).await.map_err(ioerr)?
+    }
+    pub(crate) async fn begin(&self,expected:&SnapshotMetaOf<MetaConfig>,manifest:Vec<u8>,bytes:u64,sha:[u8;32])
+        ->io::Result<SnapshotReceive>{
+        use sha2::Digest;
+        let owner=self.owner.clone();
+        let decoded=SnapshotManifest::decode(&manifest,owner.limits).map_err(ioerr)?;
+        if decoded.cluster_incarnation!=owner.cluster||decoded.group_id!=owner.group||
+            decoded.content.bytes!=bytes||owner.library_meta(&decoded)?!=*expected{
+            return Err(err("peer snapshot header differs from exact canonical manifest and scope"))
+        }
+        if bytes>owner.limits.max_stream_bytes{return Err(err("peer snapshot exceeds exact artifact bound"))}
+        let stage=match self.allocate(bytes).await{
+            Ok(stage)=>stage,
+            Err(e) if e.kind()==io::ErrorKind::StorageFull=>{
+                // A complete but unselected sealed transfer can be abandoned
+                // after network cancellation. Only the original selected-aware
+                // state owner may collect immutable artifacts. Do this once
+                // under its gate on actual quota pressure, never on every RPC.
+                let selected_owner=self.owner.clone();
+                self.core.run(move|inner|selected_owner.collect_artifacts(inner)).await?;
+                self.allocate(bytes).await?
+            },
+            Err(e)=>return Err(e),
+        };
+        Ok(SnapshotReceive{receiver:self.clone(),stage,manifest,bytes,received:0,expected_sha:sha,digest:sha2::Sha256::new()})
+    }
+}
+impl SnapshotReceive{
+    pub(crate) async fn chunk(mut self,offset:u64,data:Vec<u8>)->io::Result<Self>{
+        use std::io::Write;use sha2::Digest;
+        let count=u64::try_from(data.len()).map_err(ioerr)?;
+        if count==0||count>self.receiver.max_chunk||offset!=self.received||
+            self.received.checked_add(count).is_none_or(|v|v>self.bytes){
+            return Err(err("peer snapshot chunk violates exact offset or byte bound"))
+        }
+        let permit=self.receiver.permits.clone().acquire_owned().await.map_err(ioerr)?;
+        tokio::task::spawn_blocking(move||{
+            let _permit=permit;self.receiver.db.check_healthy().map_err(ioerr)?;
+            self.stage.writer().write_all(&data)?;self.digest.update(&data);self.received+=count;Ok(self)
+        }).await.map_err(ioerr)?
+    }
+    pub(crate) fn receiver(&self)->&SnapshotReceiver{&self.receiver}
+    pub(crate) async fn finish(self)->io::Result<SnapshotData>{
+        use sha2::Digest;
+        if self.received!=self.bytes||<[u8;32]>::from(self.digest.finalize())!=self.expected_sha{
+            return Err(err("peer snapshot incomplete or raw artifact digest mismatch"))
+        }
+        let permit=self.receiver.permits.clone().acquire_owned().await.map_err(ioerr)?;
+        tokio::task::spawn_blocking(move||{
+            let _permit=permit;let receiver=self.receiver;receiver.db.check_healthy().map_err(ioerr)?;
+            let owner=receiver.owner.clone();
+            owner.artifacts.seal(self.stage,self.manifest,owner.limits.max_stream_bytes,|file,manifest|{
+                // Raw transport digest != canonical domain-separated content
+                // digest. Verify both against actual disk bytes in one scan.
+                let mut reader=HashRead{reader:file,digest:sha2::Sha256::new()};
+                owner.validate_artifact(&mut reader,manifest,receiver.apply)?;
+                if <[u8;32]>::from(reader.digest.finalize())!=self.expected_sha{return Err(err("sealed raw snapshot artifact digest mismatch"))}
+                Ok(())
+            })
+        }).await.map_err(ioerr)?
+    }
+}
+/// Retains only a private same-owner startup progress capability across Raft::build.
+pub(crate) struct StartupStateReader(ApplyCore);
+impl StartupStateReader{
+    pub(crate) async fn applied_for(&self,expected:GroupDb)->io::Result<Option<LogIdOf<MetaConfig>>>{
+        self.0.run(move|inner|{
+            if !inner.db.same_instance(&expected){return Err(err("state and log owners differ"))}
+            let view=inner.db.read_view().map_err(ioerr)?;
+            Ok(inner.selected(&view)?.applied.0)
+        }).await
+    }
+    pub(crate) async fn membership_for(&self,expected:GroupDb)->io::Result<meta_protocol::storage_model::PersistedStoredMembership>{
+        self.0.run(move|inner|{
+            if !inner.db.same_instance(&expected){return Err(err("state and log owners differ"))}
+            let view=inner.db.read_view().map_err(ioerr)?;
+            Ok(stored_from_library(&inner.selected(&view)?.applied.1))
+        }).await
+    }
+}
+
 impl StateMachine{
+    pub(crate) async fn snapshot_receiver(&self,max_chunk:u64)->io::Result<SnapshotReceiver>{
+        if max_chunk==0||max_chunk>self.snapshots.limits.max_stream_bytes{return Err(err("invalid live snapshot chunk limit"))}
+        let (db,apply)=self.core.run(|inner|Ok((inner.db.clone(),inner.apply_limits))).await?;
+        Ok(SnapshotReceiver{owner:self.snapshots.clone(),core:self.core.clone(),db,apply,permits:self.core.host_permits(),max_chunk})
+    }
+    pub(crate) fn startup_reader(&self)->StartupStateReader{StartupStateReader(self.core.clone())}
+    pub(crate) async fn arm_live(&self,expected:GroupDb,horizon:crate::live_horizon::LiveHorizon)->io::Result<()>{
+        let owner=self.snapshots.clone();
+        self.core.run(move|inner|{
+            if !inner.db.same_instance(&expected){return Err(err("state and log owners differ"))}
+            let view=inner.db.read_view().map_err(ioerr)?;let selected=inner.selected(&view)?;
+            if let Some(id)=selected.applied.0.as_ref(){horizon.check_id(id)?;}
+            if let Some(id)=selected.applied.1.log_id().as_ref(){horizon.check_id(id)?;}
+            drop(view);
+            if let Some(snapshot)=owner.selected_snapshot(inner)?{
+                if let Some(id)=snapshot.meta.last_log_id.as_ref(){horizon.check_id(id)?;}
+                if let Some(id)=snapshot.meta.last_membership.log_id().as_ref(){horizon.check_id(id)?;}
+            }
+            inner.live.set(horizon).map_err(|_|err("live Raft state horizon already armed"))
+        }).await
+    }
     pub async fn claim(db:GroupDb,batch:meta_storage::BatchLimits,entry:meta_protocol::entry_model::EntryLimits,
         apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits,permits:Arc<Semaphore>,
         placement:&GroupPlacementIdentity)->io::Result<Self>{
         let identity=physical_identity(placement)?;
         db.require_identity(&identity).map_err(ioerr)?;
         require_configuration(batch,entry,apply,snapshot,runtime)?;
-        let snapshots=Arc::new(SnapshotOwner{artifacts:ArtifactStore::open(&db.snapshot_directory().map_err(ioerr)?,runtime.artifact_files,runtime.artifact_bytes)?,
+        let snapshots=Arc::new(SnapshotOwner{artifacts:ArtifactStore::open(&db,runtime.artifact_files,runtime.artifact_bytes)?,
             cluster:placement.cluster_incarnation.clone(),group:placement.group_id.clone(),limits:snapshot,runtime});
-        let core=ApplyCore::claim(db,batch,entry,apply,permits)?;
+        let core=ApplyCore::claim(db,batch,entry,apply,snapshot,permits)?;
         let owner=snapshots.clone();
         core.run(move|inner|{
             let view=inner.db.read_view().map_err(ioerr)?;

@@ -38,7 +38,7 @@ impl RenewalCase {
             let intent=RenewOwnedIntent{scope_id:route.scope_id.clone(),operation_id:operation.to_vec(),
                 owner_id:initial.anchor.owner_id.clone(),owner_incarnation:initial.anchor.owner_incarnation.clone(),
                 lease_millis:lease,absolute_deadline:t(2000)};
-            RenewOwnedCommand{intent_sha256:intent.digest().unwrap(),route:route.clone(),intent,observed_at:t(observed),activation_version:1}
+            RenewOwnedCommand{archive_evidence:Some(crate::state_machine::archive_fixture::evidence(&route,t(1000),&ReceiptBudget{max_roster_anchors:16,max_receipt_payload:RECEIPT_LIMIT as u32,max_count:2,max_bytes:1024*1024,used_count:0,used_bytes:0})),intent_sha256:intent.digest().unwrap(),route:route.clone(),intent,observed_at:t(observed),activation_version:1}
         };
         let first=command(b"op-a",LEASE,1010);
         let conflict=command(b"op-a",LEASE+1000,1011);
@@ -87,6 +87,7 @@ impl RenewalCase {
             record(SnapshotFamily::State,state_model::clock_key(GENERATION,s),state_model::encode_clock(clock,clock_revision))?,
             record(SnapshotFamily::State,state_model::receipt_budget_key(GENERATION,s),budget.encode(budget_revision))?,
         ];
+        for(f,key,value) in crate::state_machine::archive_fixture::records(&self.route,t(1000),&self.budget(),0){cells.push((f,relative(key)?,value));}
         for (op,receipt) in receipts {
             cells.push(record(SnapshotFamily::Auxiliary,state_model::receipt_key(GENERATION,s,op),state_model::encode_receipt(receipt,RECEIPT_LIMIT))?);
         }
@@ -136,9 +137,9 @@ mod tests {
     fn actual_canonical_seed_and_independent_application_workload_oracle() {
         let case=RenewalCase::new(b"fixture-cluster",b"fixture-group");
         let limits=SnapshotLimits{membership:MembershipLimits{max_configs:4,max_voters_per_config:8,max_nodes:8,max_endpoint_bytes:256,max_payload_bytes:4096},
-            supported_features:FEATURE_RENEW_OWNED,max_manifest_bytes:65536,max_records:32,max_stream_bytes:1024*1024,max_key_bytes:2048,max_value_bytes:65536};
+            supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE,max_manifest_bytes:65536,max_records:32,max_stream_bytes:1024*1024,max_key_bytes:2048,max_value_bytes:131072};
         let (manifest,bytes)=case.seed_snapshot(limits).unwrap();
-        assert_eq!(manifest.content.records,5);
+        assert_eq!(manifest.content.records,9);
         let mut restored=Vec::new();
         meta_protocol::snapshot_model::read_snapshot(bytes.as_slice(),&manifest,b"fixture-cluster",b"fixture-group",limits,
             |family,key,value| state_model::validate_relative_record(family==SnapshotFamily::Auxiliary,key,value,RECEIPT_LIMIT,16).map(|r|r.required_features),

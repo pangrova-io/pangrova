@@ -1,0 +1,19 @@
+[package]
+name = "meta-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+meta-protocol = { path = "../meta-protocol", features = ["rpc"] }
+meta-storage = { path = "../meta-storage" }
+meta-raft = { path = "../meta-raft" }
+meta-service = { path = "../meta-service" }
+openraft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tonic = { workspace = true, features = ["tls-aws-lc"] }
+rustls.workspace = true

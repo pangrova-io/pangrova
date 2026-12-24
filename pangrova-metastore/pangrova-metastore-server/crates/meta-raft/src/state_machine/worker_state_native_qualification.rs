@@ -41,7 +41,7 @@ impl Fixture{
   let route=MetaScopeRoute{cluster_incarnation:placement.cluster_incarnation.clone(),group_id:placement.group_id.clone(),
    scope_id:worker_model::WORKER_REGISTRY_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
   let membership=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
-  let supported_features=FEATURE_RENEW_OWNED|FEATURE_WORKER_REGISTRY;
+  let supported_features=FEATURE_RENEW_OWNED|FEATURE_WORKER_REGISTRY|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::watch_model::FEATURE_WATCH_JOURNAL;
   Self{root,dir,placement,route,max_receipts,batch:BatchLimits::new(256,2048,6*1024*1024,64*1024*1024).unwrap(),
    entry:EntryLimits{max_entry_payload_bytes:6*1024*1024,max_command_bytes:5*1024*1024,membership,supported_features},
    apply:ApplyLimits{max_anchors:8,max_receipt_bytes:8192,scan_records:16,scan_bytes:8*1024*1024},
@@ -54,12 +54,15 @@ impl Fixture{
   let scope=&self.route.scope_id;
   // Actual original snapshot install provisions exact zero-occupancy initial
   // route, clock, common receipt budget and Worker policy. No direct state put.
+  let budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:8192,max_count:self.max_receipts,max_bytes:1024*1024,used_count:0,used_bytes:0};
   let mut rows=vec![
    (SnapshotFamily::State,state_model::route_key(1,scope).unwrap(),state_model::encode_route(&self.route,1,0).unwrap()),
    (SnapshotFamily::State,state_model::clock_key(1,scope).unwrap(),state_model::encode_clock(t(1),0).unwrap()),
-   (SnapshotFamily::State,state_model::receipt_budget_key(1,scope).unwrap(),ReceiptBudget{max_roster_anchors:8,max_receipt_payload:8192,max_count:self.max_receipts,max_bytes:1024*1024,used_count:0,used_bytes:0}.encode(0).unwrap()),
+   (SnapshotFamily::State,state_model::receipt_budget_key(1,scope).unwrap(),budget.encode(0).unwrap()),
    (SnapshotFamily::State,worker_model::worker_budget_key(1,scope).unwrap(),WorkerRegistryBudget{max_lease_millis:60000,max_members:4,max_retired_identities:4,max_bytes:8*1024*1024,used_members:0,used_retired_identities:0,used_bytes:0}.encode(0).unwrap()),
   ];
+  rows.extend(super::archive_fixture::records(&self.route,t(1),&budget,0));
+  rows.push((SnapshotFamily::State,meta_protocol::watch_model::watermark_key(1,scope).unwrap(),meta_protocol::watch_model::WatchWatermark::initial(8).unwrap().encode().unwrap()));
   rows.sort_by(|a,b|(a.0,a.1.as_slice()).cmp(&(b.0,b.1.as_slice())));
   for(_,key,_)in &mut rows{*key=state_model::split_generation_key(key).unwrap().1.to_vec()}
   let snap=sm.fixture_snapshot(Some(Self::log_id(0)),StoredMembershipOf::<MetaConfig>::default(),rows).await.unwrap();
@@ -73,7 +76,7 @@ impl Fixture{
  fn log_id(index:u64)->LogIdOf<MetaConfig>{openraft::LogId::new(LeaderId{term:1,node_id:1},index)}
  fn command(&self,id:WorkerIdentity,op:u8,at:i64,action:WorkerAction)->WorkerCommand{
   let intent=WorkerIntent{scope_id:self.route.scope_id.clone(),operation_id:vec![op],identity:id,action,absolute_deadline:t(1000)};
-  WorkerCommand{route:self.route.clone(),intent_sha256:intent.digest().unwrap(),intent,observed_at:t(at),activation_version:1}
+  WorkerCommand{archive_evidence:Some(super::archive_fixture::evidence(&self.route,t(1),&ReceiptBudget{max_roster_anchors:8,max_receipt_payload:8192,max_count:self.max_receipts,max_bytes:1024*1024,used_count:0,used_bytes:0})),route:self.route.clone(),intent_sha256:intent.digest().unwrap(),intent,observed_at:t(at),activation_version:1}
  }
  fn initial(&self,id:WorkerIdentity,op:u8,at:i64)->WorkerCommand{
   self.command(id.clone(),op,at,WorkerAction::Register{mode:RegisterMode::Initial,expected:None,registration:registration(id),lease_millis:20000})
@@ -112,7 +115,7 @@ impl Fixture{
  fn renewal(&self,op:u8,at:i64)->RenewOwnedCommand{
   let intent=RenewOwnedIntent{scope_id:self.route.scope_id.clone(),operation_id:vec![op],owner_id:"original-coordinator".into(),
    owner_incarnation:"original-incarnation".into(),lease_millis:10000,absolute_deadline:t(1000)};
-  RenewOwnedCommand{route:self.route.clone(),intent_sha256:intent.digest().unwrap(),intent,observed_at:t(at),activation_version:1}
+  RenewOwnedCommand{archive_evidence:Some(super::archive_fixture::evidence(&self.route,t(1),&ReceiptBudget{max_roster_anchors:8,max_receipt_payload:8192,max_count:self.max_receipts,max_bytes:1024*1024,used_count:0,used_bytes:0})),route:self.route.clone(),intent_sha256:intent.digest().unwrap(),intent,observed_at:t(at),activation_version:1}
  }
 }
 impl Drop for Fixture{fn drop(&mut self){fs::remove_dir_all(&self.root).unwrap();}}
@@ -210,3 +213,6 @@ async fn actual_worker_shared_receipt_full_preserves_current_lease_across_reopen
  drop(sm);drop(db);let(db,mut sm)=f.reopen().await;assert_eq!(f.member(&db,&id),m);
  assert_eq!(sm.applied_state().await.unwrap().0,Some(Fixture::log_id(3)));drop(sm);drop(db);
 }
+
+mod worker_watch_native_qualification;
+mod worker_read_native_qualification;

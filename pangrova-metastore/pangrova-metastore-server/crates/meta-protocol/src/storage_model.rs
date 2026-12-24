@@ -20,7 +20,7 @@ pub fn max_encoded_envelope_bytes(max_payload: usize) -> Result<usize, CodecErro
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u16)]
-pub enum Kind { LogId = 1, Vote = 2, StoredMembership = 3, Entry = 4, ActiveGeneration = 5, RouteState = 6, AnchorState = 7, OwnerIndex = 8, RenewalReceipt = 9, ClockFloor = 10, SnapshotManifest = 11, GroupPlacementIdentity = 12, WorkerRegistration = 13, WorkerLease = 14, WorkerReceipt = 15, WorkerRetiredIdentity = 16, ReceiptBudget = 17, WorkerRegistryBudget = 18 }
+pub enum Kind { LogId = 1, Vote = 2, StoredMembership = 3, Entry = 4, ActiveGeneration = 5, RouteState = 6, AnchorState = 7, OwnerIndex = 8, RenewalReceipt = 9, ClockFloor = 10, SnapshotManifest = 11, GroupPlacementIdentity = 12, WorkerRegistration = 13, WorkerLease = 14, WorkerReceipt = 15, WorkerRetiredIdentity = 16, ReceiptBudget = 17, WorkerRegistryBudget = 18, ArchiveRoot = 19, ArchiveRetentionPolicy = 20, ArchiveTransferState = 21, ArchiveSafetyBarrier = 24, WatchEvent = 29, WatchWatermark = 30 }
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum CodecError { Truncated, Bounds, Kind, Schema, Feature, Checksum, Inconsistent, NonCanonical, Utf8 }
 impl fmt::Display for CodecError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "invalid persisted Meta value: {self:?}") } }
@@ -91,6 +91,12 @@ pub fn log_range<R: RangeBounds<u64>>(range: R) -> Option<(Vec<u8>, Vec<u8>)> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PersistedLogId { pub term: u64, pub node_id: u64, pub index: u64 }
 impl PersistedLogId {
+    /// Exact advanced leader/node/index order with no same-index alias.
+    /// An earlier durable boundary cannot belong to a future leadership ID.
+    pub fn at_or_before(self,current:Self)->bool{
+        self.index<=current.index&&(self.term,self.node_id,self.index)<=(current.term,current.node_id,current.index)
+            &&(self.index!=current.index||self==current)
+    }
     pub(crate) fn append_payload(self, bytes: &mut Vec<u8>) { bytes.extend(self.term.to_be_bytes()); bytes.extend(self.node_id.to_be_bytes()); bytes.extend(self.index.to_be_bytes()); }
     pub(crate) fn read_payload(r: &mut Cursor<'_>) -> Result<Self, CodecError> { Ok(Self { term:r.u64()?, node_id:r.u64()?, index:r.u64()? }) }
     pub fn encode(self) -> Result<Vec<u8>, CodecError> {

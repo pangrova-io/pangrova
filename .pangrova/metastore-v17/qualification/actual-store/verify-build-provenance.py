@@ -5,7 +5,6 @@ from pathlib import Path
 import re
 import sys
 
-PROBE=".pangrova/metastore-v17/qualification/actual-store"
 SOURCE="pangrova-metastore/pangrova-metastore-server/crates"
 
 def sha(path):
@@ -33,7 +32,7 @@ def verify_build(json_log,source_root,target_root,expected):
             raise ValueError(f"local test executable not freshly compiled: {name}")
         manifest=Path(item["manifest_path"]).resolve(strict=True)
         src=Path(target["src_path"]).resolve(strict=True)
-        if manifest!=(source_root/PROBE/"crates"/name/"Cargo.toml").resolve(strict=True):
+        if manifest!=(source_root/SOURCE/name/"Cargo.toml").resolve(strict=True):
             raise ValueError(f"local compiler manifest differs from exact checkout: {name}")
         if src!=(source_root/SOURCE/name/"src/lib.rs").resolve(strict=True):
             raise ValueError(f"local compiler source differs from exact checkout: {name}")

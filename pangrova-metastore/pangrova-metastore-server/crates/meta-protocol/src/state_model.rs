@@ -37,6 +37,16 @@ pub fn anchor_key(g:u64,s:&[u8],id:&str)->Result<Vec<u8>,CodecError>{identity(id
 pub fn owner_index_prefix(g:u64,s:&[u8],owner:&str,inc:&str)->Result<Vec<u8>,CodecError>{identity(owner,128)?;identity(inc,64)?;key(g,3,s,&[owner.as_bytes(),inc.as_bytes()])}
 pub fn owner_index_key(g:u64,s:&[u8],owner:&str,inc:&str,id:&str)->Result<Vec<u8>,CodecError>{identity(id,128)?;let mut k=owner_index_prefix(g,s,owner,inc)?;framed(&mut k,id.as_bytes())?;Ok(k)}
 pub fn receipt_key(g:u64,s:&[u8],op:&[u8])->Result<Vec<u8>,CodecError>{opaque(op)?;key(g,4,s,&[op])}
+// Exact stable scope receipt roster; a range never includes another owner's receipt.
+pub fn receipt_range(g:u64,s:&[u8])->Result<(Vec<u8>,Vec<u8>),CodecError>{
+ let start=key(g,4,s,&[])?;let mut end=start.clone();
+ let pos=end.iter().rposition(|b|*b!=u8::MAX).ok_or(CodecError::Bounds)?;
+ end[pos]+=1;end.truncate(pos+1);Ok((start,end))
+}
+pub fn archive_root_key(g:u64,s:&[u8])->Result<Vec<u8>,CodecError>{key(g,11,s,&[])}
+pub fn archive_retention_key(g:u64,s:&[u8])->Result<Vec<u8>,CodecError>{key(g,12,s,&[])}
+pub fn archive_transfer_key(g:u64,s:&[u8])->Result<Vec<u8>,CodecError>{key(g,13,s,&[])}
+pub fn archive_safety_key(g:u64,s:&[u8])->Result<Vec<u8>,CodecError>{key(g,16,s,&[])}
 pub fn clock_key(g:u64,s:&[u8])->Result<Vec<u8>,CodecError>{key(g,5,s,&[])}
 pub fn receipt_budget_key(g:u64,s:&[u8])->Result<Vec<u8>,CodecError>{key(g,6,s,&[])}
 fn identity(s:&str,max:usize)->Result<(),CodecError>{text(s)?;if s.chars().count()>max||s.contains('\0'){return Err(CodecError::Bounds)}Ok(())}
@@ -241,10 +251,13 @@ pub enum RelativeValue {
     Route{binding:MetaScopeRoute,activation_version:u64}, Anchor(AnchorState),
     OwnerIndex{owner_id:String,owner_incarnation:String,execution_id:String,index:OwnerIndex},
     Receipt(OperationReceipt),Clock(InstantValue),ReceiptBudget(ReceiptBudget),Worker(crate::worker_model::WorkerRelativeRecord),
+    Watch(crate::watch_model::WatchRelativeRecord),
+    ArchiveRoot(crate::receipt_archive_model::ArchiveRoot),ArchiveRetention(crate::receipt_archive_model::retention::ArchiveRetentionPolicy),ArchiveTransfer(crate::receipt_archive_model::transfer::ArchiveTransferState),ArchiveSafety(crate::receipt_archive_model::safety::ArchiveSafetyBarrier),
 }
 #[derive(Debug)]
 pub struct ValidatedRelativeRecord{pub scope_id:Vec<u8>,pub revision:u64,pub required_features:u64,pub value:RelativeValue}
 pub fn validate_relative_record(auxiliary:bool,k:&[u8],value:&[u8],max_receipt:usize,max_anchors:usize)->Result<ValidatedRelativeRecord,CodecError>{
+    if matches!(k.first(),Some(21..=22)){let record=crate::watch_model::validate_watch_relative_record(auxiliary,k,value)?;return Ok(ValidatedRelativeRecord{scope_id:record.scope_id.clone(),revision:record.revision,required_features:record.required_features,value:RelativeValue::Watch(record)})}
     if matches!(k.first(),Some(7..=10)){let record=crate::worker_model::validate_worker_relative_record(auxiliary,k,value)?;return Ok(ValidatedRelativeRecord{scope_id:record.scope_id.clone(),revision:record.revision,required_features:crate::worker_model::FEATURE_WORKER_REGISTRY,value:RelativeValue::Worker(record)})}
     let mut c=Cursor::new(k);let kind=c.u8()?;if c.u8()?!=1{return Err(CodecError::NonCanonical)}
     let scope=read_frame(&mut c,128)?;opaque(&scope)?;
@@ -255,9 +268,13 @@ pub fn validate_relative_record(auxiliary:bool,k:&[u8],value:&[u8],max_receipt:u
         (4,true)=>{let op=read_frame(&mut c,128)?;let v=decode_operation_receipt(value,max_receipt,max_anchors)?;if matches!(&v,OperationReceipt::Worker(_)){crate::worker_model::require_worker_registry_scope(&scope)?;}let actual=v.operation_id()?;let rev=v.applied_revision()?;if actual!=op.as_slice(){return Err(CodecError::Inconsistent)}(receipt_key(1,&scope,&op)?,rev,RelativeValue::Receipt(v))},
         (5,false)=>{let(rev,t)=decode_clock(value)?;(clock_key(1,&scope)?,rev,RelativeValue::Clock(t))},
         (6,false)=>{let(rev,b)=ReceiptBudget::decode(value)?;(receipt_budget_key(1,&scope)?,rev,RelativeValue::ReceiptBudget(b))},
+        (11,false)=>{let limits=crate::receipt_archive_model::ArchiveLimits{max_object_bytes:8*1024*1024,max_receipt_payload:max_receipt,max_roster_anchors:max_anchors,max_leaf_bytes:crate::authenticated_index::MAX_LEAF_BYTES};let(rev,r)=crate::receipt_archive_model::ArchiveRoot::decode(value,limits)?;if r.scope_id!=scope{return Err(CodecError::Inconsistent)}(archive_root_key(1,&scope)?,rev,RelativeValue::ArchiveRoot(r))},
+        (12,false)=>{let(rev,p)=crate::receipt_archive_model::retention::ArchiveRetentionPolicy::decode(value)?;if p.scope_id!=scope{return Err(CodecError::Inconsistent)}(archive_retention_key(1,&scope)?,rev,RelativeValue::ArchiveRetention(p))},
+        (13,false)=>{let(rev,t)=crate::receipt_archive_model::transfer::ArchiveTransferState::decode(value,8*1024*1024)?;if t.scope_id!=scope{return Err(CodecError::Inconsistent)}(archive_transfer_key(1,&scope)?,rev,RelativeValue::ArchiveTransfer(t))},
+        (16,false)=>{let(rev,b)=crate::receipt_archive_model::safety::ArchiveSafetyBarrier::decode(value,8*1024*1024)?;if b.scope_id!=scope{return Err(CodecError::Inconsistent)}(archive_safety_key(1,&scope)?,rev,RelativeValue::ArchiveSafety(b))},
         _=>return Err(CodecError::Kind)};
     c.finish()?;if canonical.get(9..)!=Some(k){return Err(CodecError::NonCanonical)}
-    Ok(ValidatedRelativeRecord{scope_id:scope,revision,required_features:match &value{RelativeValue::Route{..}|RelativeValue::Clock(_)|RelativeValue::ReceiptBudget(_)=>0,RelativeValue::Receipt(r)=>r.required_features(),_=>FEATURE_RENEW_OWNED},value})
+    Ok(ValidatedRelativeRecord{scope_id:scope,revision,required_features:match &value{RelativeValue::Route{..}|RelativeValue::Clock(_)|RelativeValue::ReceiptBudget(_)=>0,RelativeValue::Receipt(r)=>r.required_features(),RelativeValue::ArchiveRoot(_)|RelativeValue::ArchiveRetention(_)|RelativeValue::ArchiveTransfer(_)|RelativeValue::ArchiveSafety(_)=>crate::receipt_archive_model::retention::FEATURE_ARCHIVE,_=>FEATURE_RENEW_OWNED},value})
 }
 
 #[cfg(test)]

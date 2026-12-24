@@ -65,6 +65,7 @@ jobs:
       PROTOC_CLASSIFIER: ${{ matrix.protoc }}
       CARGO_BUILD_JOBS: '2'
       CARGO_TERM_COLOR: never
+      RUSTFLAGS: '-D warnings'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -94,11 +95,13 @@ jobs:
           echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
           if [[ "$RUNNER_OS" == Linux ]]; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev openssl
+            sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev openssl cmake pkg-config
           fi
           command -v clang
           command -v c++
           command -v openssl
+          command -v cmake
+          command -v pkg-config
           resource_dir="$(clang -print-resource-dir)"
           test -s "$resource_dir/include/stdbool.h"
           libclang_dir="$(dirname "$(dirname "$resource_dir")")"
@@ -178,6 +181,14 @@ jobs:
                "dependencies": sorted(label(packages[d]) for d in n["dependencies"])}
               for n in sorted(metadata["resolve"]["nodes"], key=lambda n: label(packages[n["id"]]))
           ]
+          features_by_name = {n["package"].split("@",1)[0]: set(n["features"]) for n in graph}
+          if "aws_lc_rs" not in features_by_name.get("rustls", set()) or "ring" in features_by_name.get("rustls", set()):
+              raise ValueError("selected rustls must use AWS-LC only")
+          if "tls-aws-lc" not in features_by_name.get("tonic", set()) or "tls-ring" in features_by_name.get("tonic", set()) or "ring" in features_by_name.get("rustls-webpki", set()):
+              raise ValueError("selected transport/WebPKI must not activate ring")
+          for required in ("aws-lc-rs","aws-lc-sys","serde_json","zmij"):
+              if required not in features_by_name:
+                  raise ValueError("new exact dependency absent from selected host graph: "+required)
           Path(sys.argv[2]).write_text(json.dumps({"scope": "test-only selected host declared-license inventory", "registry_archives_verified": verified, "packages": inventory, "graph": graph}, indent=2) + "\n")
           PY
       - name: Compile, link and execute selected native release qualification

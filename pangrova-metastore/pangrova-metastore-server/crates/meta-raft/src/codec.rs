@@ -53,7 +53,7 @@ fn entry_to_library(e:PersistedEntry)->Result<EntryOf<MetaConfig>,CodecError>{le
 pub fn encode_entry(e:&EntryOf<MetaConfig>, limits:EntryLimits)->Result<Vec<u8>,CodecError>{entry_from_library(e).encode(limits)}
 pub fn decode_entry(expected_index:u64,bytes:&[u8],limits:EntryLimits)->Result<EntryOf<MetaConfig>,CodecError>{entry_to_library(PersistedEntry::decode(expected_index,bytes,limits)?)}
 #[test] fn actual_typed_entry_roundtrip_key_and_feature_fences(){
-    let limits=EntryLimits{max_entry_payload_bytes:65536,max_command_bytes:32768,membership:meta_protocol::storage_model::MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:256,max_payload_bytes:4096},supported_features:meta_protocol::command_model::FEATURE_RENEW_OWNED};
+    let limits=EntryLimits{max_entry_payload_bytes:65536,max_command_bytes:32768,membership:meta_protocol::storage_model::MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:256,max_payload_bytes:4096},supported_features:meta_protocol::command_model::FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE};
     let blank=EntryOf::<MetaConfig>{log_id:openraft::LogId::new(LeaderId{term:0,node_id:0},0),payload:EntryPayload::Blank};
     let member=EntryOf::<MetaConfig>{log_id:openraft::LogId::new(LeaderId{term:5,node_id:1},7),payload:EntryPayload::Membership(Membership::new(vec![BTreeSet::from([0,1]),BTreeSet::from([1,2])],BTreeMap::from([(0,BasicNode{addr:"a".into()}),(1,BasicNode{addr:"b".into()}),(2,BasicNode{addr:"c".into()}),(3,BasicNode{addr:"learner".into()})])).unwrap())};
     let normal=EntryOf::<MetaConfig>{log_id:openraft::LogId::new(LeaderId{term:5,node_id:2},8),payload:EntryPayload::Normal(TypedCommand::RenewOwned(entry_command_fixture()))};
@@ -68,5 +68,5 @@ fn entry_command_fixture()->meta_protocol::command_model::RenewOwnedCommand {
     use meta_protocol::command_model::{MetaScopeRoute,RenewOwnedIntent,RenewOwnedCommand,InstantValue};
     let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group-A".to_vec(),scope_id:b"original-atomic-owner-scope".to_vec(),owner_epoch:(1u64<<63)+1,directory_revision:3,authority_epoch:4};
     let intent=RenewOwnedIntent{scope_id:route.scope_id.clone(),operation_id:b"op-a".to_vec(),owner_id:" coordinator-执行 ".into(),owner_incarnation:"inc-ß".into(),lease_millis:30_000,absolute_deadline:InstantValue{epoch_second:1798000000,nano:500}};
-    RenewOwnedCommand{intent_sha256:intent.digest().unwrap(),route,intent,observed_at:InstantValue{epoch_second:1798000000,nano:499},activation_version:1}
+    RenewOwnedCommand{archive_evidence:None,intent_sha256:intent.digest().unwrap(),route,intent,observed_at:InstantValue{epoch_second:1798000000,nano:499},activation_version:1}
 }

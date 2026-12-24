@@ -26,6 +26,8 @@ mod tests {
     #[test]
     fn upstream_dependencies_link_and_exact_wire() {
         let config = openraft::Config::default();
+        let json = serde_json::from_str::<u64>("18446744073709551615").unwrap();
+        assert_eq!(json,u64::MAX); // local operator config dependency only
         assert!(config.heartbeat_interval > 0);
         let expected = Envelope { exact_id: (1_u64 << 53) + 1, digest: vec![42; 32] };
         assert_eq!(Envelope::decode(expected.encode_to_vec().as_slice()).unwrap(), expected);
@@ -33,6 +35,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn generated_grpc_mutual_tls_and_rejections() {
+        // The one new actual qualified TLS provider, no ring fallback.
+        rustls::crypto::aws_lc_rs::default_provider().install_default().expect("exclusive AWS-LC provider");
         let cert_root = std::path::PathBuf::from(std::env::var_os("PANGROVA_R0_CERT_DIR").expect("explicit test certificate directory"));
         let read = |name| std::fs::read(cert_root.join(name)).unwrap();
         let ca_cert = Certificate::from_pem(read("ca.pem"));

@@ -13,7 +13,15 @@ if [[ "$EVENT_NAME" == pull_request && "$EVENT_ACTION" == synchronize ]]; then
     .pangrova/metastore-v17/qualification/actual-store \
     .github/workflows/metastore-s08-actual-storage-qualification.yml \
     .pangrova/metastore-v17/qualification/rust/Cargo.lock \
-    pangrova-lance/rust-toolchain.toml || status=$?
+    pangrova-lance/rust-toolchain.toml \
+    pangrova-protocol/src/main/proto/pangrova/protocol/meta/v1 \
+    .pangrova/scripts/proto-descriptors/canonical-v2.descriptor \
+    pangrova-protocol/src/main/resources/function-contracts/sql-bindings.json \
+    pangrova-protocol/src/main/resources/function-contracts/execution-selection.json \
+    pangrova-protocol/src/main/java/org/pangrova/protocol/constants/BuiltInCapabilityIdentifiers.java \
+    pangrova-protocol/src/main/java/org/pangrova/protocol/capability/BuiltInCapabilityCatalog.java \
+    .pangrova/scripts/proto-descriptor-diff.sh \
+    pom.xml || status=$?
   case "$status" in
     0) echo "selected=false" >> "$GITHUB_OUTPUT"
        echo "Actual storage inputs unchanged; no new qualification issued."

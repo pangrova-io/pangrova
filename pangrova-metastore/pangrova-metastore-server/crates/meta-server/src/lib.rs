@@ -1,0 +1,5 @@
+//! One product host assembly. All physical groups use the real recovered
+//! owner; network role authority is supplied by the committed directory.
+mod config_model;
+pub mod config;
+pub mod runtime;

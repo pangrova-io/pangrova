@@ -1,0 +1,215 @@
+//! Actual selected OpenRaft peer network factory over generated Tonic mTLS.
+//! A current committed directory resolver binds source and target placement,
+//! stable endpoint and certificate; every call rechecks exact route identity.
+//! No arbitrary endpoint from a caller, no default network/permission fallback.
+use crate::{peer_service::{id,optional_id,vote,encode_id,encode_vote},peer_tls::PinnedPeerVerifier};
+use meta_protocol::{rpc as wire,state_model::GroupPlacementIdentity,storage_model::PersistedLogId};
+use meta_raft::{codec::{MetaConfig,encode_entry,stored_from_library},peer::{PeerFrameGuard,PeerRole},
+    node::PeerTransportLimits,state_machine::{SnapshotData,SnapshotTransferSource}};
+use openraft::{RaftNetworkFactory,RaftNetworkV2,OptionalSend,entry::RaftEntry,
+    impls::BasicNode,network::RPCOption,
+    raft::{AppendEntriesRequest,AppendResult,AppendError,ConflictHint,VoteRequest,VoteResponse,SnapshotResponse},
+    errors::{RPCError,Unreachable,StreamingError,ReplicationClosed},
+    type_config::alias::{VoteOf,SnapshotOf}};
+use rustls::{RootCertStore,crypto::CryptoProvider};
+use std::{future::Future,io,sync::Arc,time::Duration};
+use tonic::{Request,transport::{Channel,ClientTlsConfig,Endpoint,Identity}};
+use tokio::{sync::Semaphore,time::Instant};
+use tokio_stream::wrappers::ReceiverStream;
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct PeerEndpoint{
+    pub local:GroupPlacementIdentity,pub remote:GroupPlacementIdentity,pub membership_log_id:PersistedLogId,pub remote_role:PeerRole,
+    pub https_uri:String,pub dns_name:String,pub server_leaf_sha256:[u8;32],
+}
+/// Return only current trusted committed directory assignment, never an
+/// unverified redirect. Availability of local exact revision is required.
+pub trait PeerEndpointResolver:Send+Sync+'static{
+    fn resolve<'a>(&'a self,local:&'a GroupPlacementIdentity,target:u64)
+        ->impl Future<Output=io::Result<PeerEndpoint>>+Send+'a;
+}
+impl<R:PeerEndpointResolver> PeerEndpointResolver for Arc<R>{
+    fn resolve<'a>(&'a self,local:&'a GroupPlacementIdentity,target:u64)->impl Future<Output=io::Result<PeerEndpoint>>+Send+'a{
+        self.as_ref().resolve(local,target)
+    }
+}
+type Client=wire::meta_peer_service_client::MetaPeerServiceClient<Channel>;
+struct Settings<R>{
+    local:GroupPlacementIdentity,resolver:R,roots:Arc<RootCertStore>,provider:Arc<CryptoProvider>,
+    identity:Identity,guard:PeerFrameGuard,limits:PeerTransportLimits,connect_timeout:Duration,permits:Arc<Semaphore>,
+}
+pub struct PeerNetworkFactory<R>{settings:Arc<Settings<R>>}
+pub struct PeerConnection<R>{
+    settings:Arc<Settings<R>>,target:u64,membership_address:String,
+    channel:Option<(PeerEndpoint,Client)>,
+}
+// A canceled/timed-out RPC drops this guard, aborting the async producer.
+// An already submitted blocking chunk read may finish under its owned permit;
+// no further chunks can start, and no successful response is fabricated.
+struct AbortProducer(tokio::task::AbortHandle);
+impl Drop for AbortProducer{fn drop(&mut self){self.0.abort();}}
+fn deadline(ttl:Duration)->io::Result<Instant>{
+    Instant::now().checked_add(ttl).filter(|end|*end>Instant::now()).ok_or_else(||io::Error::other("invalid peer RPC deadline"))
+}
+fn remaining(end:Instant)->io::Result<Duration>{
+    end.checked_duration_since(Instant::now()).filter(|left|!left.is_zero())
+        .ok_or_else(||io::Error::other("peer RPC absolute deadline expired"))
+}
+fn unavailable()->io::Error{io::Error::other("current authenticated peer route unavailable")}
+fn rpc_error(e:impl std::fmt::Display)->RPCError<MetaConfig>{RPCError::Unreachable(Unreachable::new(&io::Error::other(e.to_string())))}
+fn stream_error(e:impl std::fmt::Display)->StreamingError<MetaConfig>{StreamingError::Unreachable(Unreachable::new(&io::Error::other(e.to_string())))}
+fn required<T>(v:Option<T>)->io::Result<T>{v.ok_or_else(||io::Error::other("incomplete canonical peer response"))}
+fn wire_route(e:&PeerEndpoint)->wire::PeerRoute{
+    wire::PeerRoute{cluster_incarnation:e.local.cluster_incarnation.clone(),group_id:e.local.group_id.clone(),
+        sender_node_id:Some(e.local.node_id),target_node_id:Some(e.remote.node_id),
+        sender_storage_generation:Some(e.local.storage_generation),target_storage_generation:Some(e.remote.storage_generation),
+        membership_revision:Some(e.membership_log_id.index)}
+}
+impl<R:PeerEndpointResolver> PeerNetworkFactory<R>{
+    pub fn new(local:GroupPlacementIdentity,resolver:R,roots:Arc<RootCertStore>,provider:Arc<CryptoProvider>,
+        identity:Identity,guard:PeerFrameGuard,limits:PeerTransportLimits,connect_timeout:Duration,permits:Arc<Semaphore>)->io::Result<Self>{
+        local.encode().map_err(|_|unavailable())?;
+        if roots.is_empty()||connect_timeout.is_zero()||permits.is_closed()||
+            limits.grpc_message_bytes>wire::canonical_codec::MAX_WIRE_BYTES{return Err(unavailable())}
+        Ok(Self{settings:Arc::new(Settings{local,resolver,roots,provider,identity,guard,limits,connect_timeout,permits})})
+    }
+}
+impl<R:PeerEndpointResolver> RaftNetworkFactory<MetaConfig> for PeerNetworkFactory<R>{
+    type Network=PeerConnection<R>;
+    async fn new_client(&mut self,target:u64,node:&BasicNode)->Self::Network{
+        PeerConnection{settings:self.settings.clone(),target,membership_address:node.addr.clone(),channel:None}
+    }
+}
+impl<R:PeerEndpointResolver> PeerConnection<R>{
+    async fn client(&mut self)->io::Result<(PeerEndpoint,Client)>{
+        let e=match self.settings.resolver.resolve(&self.settings.local,self.target).await{
+            Ok(e)=>e,Err(error)=>{self.channel=None;return Err(error)}
+        };
+        if e.local!=self.settings.local||e.remote.cluster_incarnation!=e.local.cluster_incarnation||
+            e.remote.group_id!=e.local.group_id||e.remote.node_id!=self.target||
+            e.remote.node_id==e.local.node_id||e.https_uri!=self.membership_address{
+            self.channel=None;return Err(unavailable())
+        }
+        if e.remote.encode().is_err(){self.channel=None;return Err(unavailable())}
+        if let Some((cached,client))=&self.channel{
+            if *cached==e{return Ok((e,client.clone()))}
+        }
+        // Different current identity/cert/revision => discard the whole TLS
+        // connection/config (including any old resumption state).
+        self.channel=None;
+        let ep=Endpoint::from_shared(e.https_uri.clone()).map_err(|_|unavailable())?;
+        if ep.uri().scheme_str()!=Some("https")||ep.uri().host()!=Some(e.dns_name.as_str())||
+            ep.uri().path()!="/"||ep.uri().query().is_some(){return Err(unavailable())}
+        let pin=PinnedPeerVerifier::new(self.settings.roots.clone(),e.server_leaf_sha256,self.settings.provider.clone())?;
+        let tls=ClientTlsConfig::new().domain_name(e.dns_name.clone()).identity(self.settings.identity.clone());
+        let channel=ep.connect_timeout(self.settings.connect_timeout).tls_config_with_verifier(tls,pin)
+            .map_err(|_|unavailable())?.connect().await.map_err(|_|unavailable())?;
+        let size=self.settings.limits.grpc_message_bytes;
+        let client=Client::new(channel).max_encoding_message_size(size).max_decoding_message_size(size);
+        // Enrollment may change during the TLS handshake.
+        self.require_current(&e).await?;
+        self.channel=Some((e.clone(),client.clone()));Ok((e,client))
+    }
+    async fn require_current(&mut self,expected:&PeerEndpoint)->io::Result<()>{
+        if matches!(self.settings.resolver.resolve(&self.settings.local,self.target).await,Ok(ref actual) if actual==expected){return Ok(())}
+        self.channel=None;Err(unavailable())
+    }
+    async fn vote_rpc(&mut self,req:VoteRequest<MetaConfig>,end:Instant,pre:bool)->Result<VoteResponse<MetaConfig>,RPCError<MetaConfig>>{
+        let (endpoint,mut client)=self.client().await.map_err(rpc_error)?;
+        if endpoint.remote_role!=PeerRole::Voter{return Err(rpc_error("vote target is not an exact current voter"))}
+        let mut request=Request::new(wire::PeerVoteRequest{route:Some(wire_route(&endpoint)),vote:Some(encode_vote(req.vote)),
+            last_log_id:req.last_log_id.map(encode_id),leadership_transfer_from:req.leadership_transfer_from.map(encode_vote)});
+        request.set_timeout(remaining(end).map_err(rpc_error)?);
+        let wire=if pre{client.pre_vote(request).await}else{client.vote(request).await}.map_err(rpc_error)?.into_inner();
+        let response=VoteResponse{vote:vote(required(wire.vote).map_err(rpc_error)?).map_err(rpc_error)?,
+            vote_granted:required(wire.vote_granted).map_err(rpc_error)?,last_log_id:optional_id(wire.last_log_id).map_err(rpc_error)?};
+        self.settings.guard.validate_vote_response(&response).map_err(rpc_error)?;
+        self.require_current(&endpoint).await.map_err(rpc_error)?;remaining(end).map_err(rpc_error)?;Ok(response)
+    }
+    async fn append_rpc(&mut self,rpc:AppendEntriesRequest<MetaConfig>,end:Instant)->Result<AppendResult<MetaConfig>,RPCError<MetaConfig>>{
+        let (endpoint,mut client)=self.client().await.map_err(rpc_error)?;
+        let limits=self.settings.limits;
+        if rpc.entries.len()>limits.max_append_entries{return Err(rpc_error("peer append count"))}
+        let mut entries=Vec::with_capacity(rpc.entries.len());let mut total=0usize;
+        for entry in &rpc.entries{
+            let bytes=encode_entry(entry,limits.entry).map_err(rpc_error)?;
+            total=total.checked_add(bytes.len()).and_then(|v|v.checked_add(8)).ok_or_else(||rpc_error("peer append overflow"))?;
+            if total>limits.max_append_bytes{return Err(rpc_error("peer append bytes"))}
+            entries.push(wire::EncodedEntry{index:Some(entry.index()),canonical_entry:bytes});
+        }
+        let mut request=Request::new(wire::PeerAppendRequest{route:Some(wire_route(&endpoint)),vote:Some(encode_vote(rpc.vote)),
+            previous_log_id:rpc.prev_log_id.map(encode_id),entries,leader_commit:rpc.leader_commit.map(encode_id)});
+        request.set_timeout(remaining(end).map_err(rpc_error)?);let wire=client.append_entries(request).await.map_err(rpc_error)?.into_inner();
+        use wire::peer_append_response::Result as W;
+        let response=match required(wire.result).map_err(rpc_error)?{
+            W::Accepted(a)=>Ok(optional_id(a.last_accepted).map_err(rpc_error)?),
+            W::HigherVote(v)=>Err(AppendError::HigherVote(vote(v).map_err(rpc_error)?)),
+            W::Conflict(c)=>{
+                let log_id=id(required(c.log_id).map_err(rpc_error)?).map_err(rpc_error)?;
+                let hint=if let Some(h)=c.hint{
+                    if h.log_ids.len()>8{return Err(rpc_error("peer conflict hint bound"))}
+                    Some(ConflictHint::new(h.log_ids.into_iter().map(id).collect::<Result<Vec<_>,_>>().map_err(rpc_error)?))
+                }else{None};
+                Err(AppendError::Conflict{log_id,hint})
+            }
+        };
+        self.settings.guard.validate_append_response(&rpc,&response).map_err(rpc_error)?;
+        self.require_current(&endpoint).await.map_err(rpc_error)?;remaining(end).map_err(rpc_error)?;Ok(response)
+    }
+    async fn snapshot_rpc(&mut self,leader:VoteOf<MetaConfig>,snapshot:SnapshotOf<MetaConfig,SnapshotData>,end:Instant)
+        ->Result<SnapshotResponse<MetaConfig>,StreamingError<MetaConfig>>{
+        let (endpoint,mut client)=self.client().await.map_err(stream_error)?;
+        let limits=self.settings.limits;
+        let permit=self.settings.permits.clone().acquire_owned().await.map_err(stream_error)?;
+        let meta=snapshot.meta;
+        let mut source=tokio::task::spawn_blocking(move||{let _permit=permit;
+            SnapshotTransferSource::prepare(snapshot.snapshot,limits.snapshot.max_stream_bytes,limits.max_chunk_bytes)
+        }).await.map_err(stream_error)?.map_err(stream_error)?;
+        let header=wire::PeerSnapshotHeader{route:Some(wire_route(&endpoint)),vote:Some(encode_vote(leader)),last_log_id:meta.last_log_id.map(encode_id),
+            canonical_stored_membership:stored_from_library(&meta.last_membership).encode(limits.snapshot.membership).map_err(stream_error)?,
+            canonical_snapshot_manifest:source.manifest().to_vec(),artifact_bytes:Some(source.artifact_bytes()),artifact_sha256:source.artifact_sha256().to_vec()};
+        let(tx,rx)=tokio::sync::mpsc::channel(1);
+        let permits=self.settings.permits.clone();
+        let producer=tokio::spawn(async move{
+            use wire::peer_snapshot_frame::Value;
+            tx.send(wire::PeerSnapshotFrame{value:Some(Value::Header(header))}).await.map_err(|_|unavailable())?;
+            loop{
+                let permit=permits.clone().acquire_owned().await.map_err(|_|unavailable())?;
+                let (returned,chunk)=tokio::task::spawn_blocking(move||{let _permit=permit;let chunk=source.next_chunk()?;Ok::<_,io::Error>((source,chunk))})
+                    .await.map_err(|_|unavailable())??;
+                source=returned;
+                let Some((offset,data))=chunk else{return Ok::<_,io::Error>(())};
+                tx.send(wire::PeerSnapshotFrame{value:Some(Value::Chunk(wire::PeerSnapshotChunk{offset:Some(offset),data}))}).await.map_err(|_|unavailable())?;
+            }
+        });
+        let _abort=AbortProducer(producer.abort_handle());
+        let mut req=Request::new(ReceiverStream::new(rx));req.set_timeout(remaining(end).map_err(stream_error)?);
+        let reply=client.install_snapshot(req).await.map_err(stream_error)?.into_inner();
+        // ReceiverStream is dropped on completion/error; producer cannot
+        // continue reading indefinitely, and join preserves actual outcome.
+        let sent=producer.await.map_err(stream_error)?;
+        sent.map_err(stream_error)?;
+        let response=SnapshotResponse{vote:vote(required(reply.vote).map_err(stream_error)?).map_err(stream_error)?};
+        self.settings.guard.validate_snapshot_response(&response).map_err(stream_error)?;
+        self.require_current(&endpoint).await.map_err(stream_error)?;remaining(end).map_err(stream_error)?;Ok(response)
+    }
+}
+impl<R:PeerEndpointResolver> RaftNetworkV2<MetaConfig> for PeerConnection<R>{
+    type SnapshotData=SnapshotData;
+    async fn append_entries(&mut self,rpc:AppendEntriesRequest<MetaConfig>,option:RPCOption)->Result<AppendResult<MetaConfig>,RPCError<MetaConfig>>{
+        let end=deadline(option.hard_ttl()).map_err(rpc_error)?;tokio::time::timeout_at(end,self.append_rpc(rpc,end)).await.map_err(rpc_error)?
+    }
+    async fn vote(&mut self,rpc:VoteRequest<MetaConfig>,option:RPCOption)->Result<VoteResponse<MetaConfig>,RPCError<MetaConfig>>{
+        let end=deadline(option.hard_ttl()).map_err(rpc_error)?;tokio::time::timeout_at(end,self.vote_rpc(rpc,end,false)).await.map_err(rpc_error)?
+    }
+    async fn pre_vote(&mut self,rpc:VoteRequest<MetaConfig>,option:RPCOption)->Result<VoteResponse<MetaConfig>,RPCError<MetaConfig>>{
+        let end=deadline(option.hard_ttl()).map_err(rpc_error)?;tokio::time::timeout_at(end,self.vote_rpc(rpc,end,true)).await.map_err(rpc_error)?
+    }
+    async fn full_snapshot(&mut self,vote:VoteOf<MetaConfig>,snapshot:SnapshotOf<MetaConfig,SnapshotData>,
+        cancel:impl Future<Output=ReplicationClosed>+OptionalSend+'static,option:RPCOption)->Result<SnapshotResponse<MetaConfig>,StreamingError<MetaConfig>>{
+        let end=deadline(option.hard_ttl()).map_err(stream_error)?;tokio::select!{
+            closed=cancel=>Err(StreamingError::Closed(closed)),
+            result=tokio::time::timeout_at(end,self.snapshot_rpc(vote,snapshot,end))=>result.map_err(stream_error)?,
+        }
+    }
+}

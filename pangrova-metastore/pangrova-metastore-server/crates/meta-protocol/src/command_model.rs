@@ -64,24 +64,25 @@ impl RenewOwnedIntent {
 /// recheck exact committed ownership and expiry; codec validity grants nothing.
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct RenewOwnedCommand {
+    pub archive_evidence:Option<crate::receipt_archive_model::retention::ArchiveAdmissionEvidence>,
     pub route:MetaScopeRoute, pub intent:RenewOwnedIntent, pub intent_sha256:[u8;32],
     pub observed_at:InstantValue, pub activation_version:u64,
 }
 impl RenewOwnedCommand {
     pub fn validate(&self)->Result<(),CodecError>{self.route.validate()?;self.intent.validate()?;self.observed_at.validate()?;if self.route.scope_id!=self.intent.scope_id||self.intent.digest()?!=self.intent_sha256||self.activation_version==0||self.observed_at>=self.intent.absolute_deadline{return Err(CodecError::Inconsistent)}Ok(())}
-    pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.validate()?;self.route.append(p)?;self.intent.append(p)?;p.extend(self.intent_sha256);self.observed_at.append(p);Ok(())}
-    pub(crate) fn read(r:&mut Cursor<'_>,activation_version:u64)->Result<Self,CodecError>{let command=Self{route:MetaScopeRoute::read(r)?,intent:RenewOwnedIntent::read(r)?,intent_sha256:r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,observed_at:InstantValue::read(r)?,activation_version};command.validate()?;Ok(command)}
+    pub(crate) fn append(&self,p:&mut Vec<u8>,max:usize)->Result<(),CodecError>{self.validate()?;self.route.append(p)?;self.intent.append(p)?;p.extend(self.intent_sha256);self.observed_at.append(p);crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::append_optional(self.archive_evidence.as_ref(),p,max)}
+    pub(crate) fn read(r:&mut Cursor<'_>,activation_version:u64,max:usize)->Result<Self,CodecError>{let command=Self{route:MetaScopeRoute::read(r)?,intent:RenewOwnedIntent::read(r)?,intent_sha256:r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,observed_at:InstantValue::read(r)?,archive_evidence:crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::read_optional(r,max)?,activation_version};command.validate()?;Ok(command)}
 }
 
 #[derive(Clone,Eq,PartialEq,Serialize,Deserialize)]
-pub enum TypedCommand { RenewOwned(RenewOwnedCommand), Worker(crate::worker_model::WorkerCommand) }
-impl fmt::Debug for TypedCommand { fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result { f.write_str(match self{Self::RenewOwned(_)=>"TypedCommand::RenewOwned",Self::Worker(_)=>"TypedCommand::Worker"}) } }
-impl fmt::Display for TypedCommand { fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result { f.write_str(match self{Self::RenewOwned(_)=>"RenewOwned",Self::Worker(_)=>"Worker"}) } }
+pub enum TypedCommand { RenewOwned(RenewOwnedCommand), Worker(crate::worker_model::WorkerCommand), ArchiveControl(crate::receipt_archive_model::control::ArchiveControlCommand) }
+impl fmt::Debug for TypedCommand { fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result { f.write_str(match self{Self::RenewOwned(_)=>"TypedCommand::RenewOwned",Self::Worker(_)=>"TypedCommand::Worker",Self::ArchiveControl(_)=>"TypedCommand::ArchiveControl"}) } }
+impl fmt::Display for TypedCommand { fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result { f.write_str(match self{Self::RenewOwned(_)=>"RenewOwned",Self::Worker(_)=>"Worker",Self::ArchiveControl(_)=>"ArchiveControl"}) } }
 impl TypedCommand {
-    pub fn required_features(&self)->u64{match self{Self::RenewOwned(_)=>FEATURE_RENEW_OWNED,Self::Worker(_)=>crate::worker_model::FEATURE_WORKER_REGISTRY}}
-    pub fn activation_version(&self)->u64{match self{Self::RenewOwned(v)=>v.activation_version,Self::Worker(v)=>v.activation_version}}
-    pub fn encode_payload(&self,max:usize)->Result<Vec<u8>,CodecError>{let mut p=Vec::new();match self{Self::RenewOwned(v)=>{p.extend(1u16.to_be_bytes());v.append(&mut p)?;},Self::Worker(v)=>{p.extend(2u16.to_be_bytes());p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);}}if p.len()>max{return Err(CodecError::Bounds)}Ok(p)}
-    pub fn decode_payload(p:&[u8],features:u64,activation_version:u64,max:usize)->Result<Self,CodecError>{if p.len()>max{return Err(CodecError::Bounds)}let mut r=Cursor::new(p);let v=match r.u16()?{1=>{if features!=FEATURE_RENEW_OWNED{return Err(CodecError::Feature)}Self::RenewOwned(RenewOwnedCommand::read(&mut r,activation_version)?)},2=>{if features!=crate::worker_model::FEATURE_WORKER_REGISTRY{return Err(CodecError::Feature)}let len=r.rest.len();Self::Worker(crate::worker_model::WorkerCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},_=>return Err(CodecError::Kind)};r.finish()?;Ok(v)}
+    pub fn required_features(&self)->u64{match self{Self::RenewOwned(_)=>FEATURE_RENEW_OWNED|crate::receipt_archive_model::retention::FEATURE_ARCHIVE,Self::Worker(_)=>crate::worker_model::FEATURE_WORKER_REGISTRY|crate::receipt_archive_model::retention::FEATURE_ARCHIVE|crate::watch_model::FEATURE_WATCH_JOURNAL,Self::ArchiveControl(_)=>crate::receipt_archive_model::retention::FEATURE_ARCHIVE}}
+    pub fn activation_version(&self)->u64{match self{Self::RenewOwned(v)=>v.activation_version,Self::Worker(v)=>v.activation_version,Self::ArchiveControl(v)=>v.activation_version}}
+    pub fn encode_payload(&self,max:usize)->Result<Vec<u8>,CodecError>{let mut p=Vec::new();match self{Self::RenewOwned(v)=>{p.extend(1u16.to_be_bytes());v.append(&mut p,max)?;},Self::Worker(v)=>{p.extend(2u16.to_be_bytes());p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);},Self::ArchiveControl(v)=>{p.extend(3u16.to_be_bytes());p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);}}if p.len()>max{return Err(CodecError::Bounds)}Ok(p)}
+    pub fn decode_payload(p:&[u8],features:u64,activation_version:u64,max:usize)->Result<Self,CodecError>{if p.len()>max{return Err(CodecError::Bounds)}let mut r=Cursor::new(p);let v=match r.u16()?{1=>{if features!=(FEATURE_RENEW_OWNED|crate::receipt_archive_model::retention::FEATURE_ARCHIVE){return Err(CodecError::Feature)}Self::RenewOwned(RenewOwnedCommand::read(&mut r,activation_version,max)?)},2=>{if features!=(crate::worker_model::FEATURE_WORKER_REGISTRY|crate::receipt_archive_model::retention::FEATURE_ARCHIVE|crate::watch_model::FEATURE_WATCH_JOURNAL){return Err(CodecError::Feature)}let len=r.rest.len();Self::Worker(crate::worker_model::WorkerCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},3=>{if features!=crate::receipt_archive_model::retention::FEATURE_ARCHIVE{return Err(CodecError::Feature)}let len=r.rest.len();Self::ArchiveControl(crate::receipt_archive_model::control::ArchiveControlCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},_=>return Err(CodecError::Kind)};r.finish()?;Ok(v)}
 }
 
 /// Original immutable receipt facts, not a new lease. The eventual state
@@ -93,13 +94,13 @@ pub struct AnchorReceipt { pub execution_id:String,pub owner_id:String,pub owner
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub enum RenewalRejection { StaleRoute, WrongOwner, ExpiredIntent, Capacity, Conflict }
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
-pub enum TypedResponse { Worker(crate::worker_model::WorkerReceipt), ControlApplied { applied_revision:u64 }, NotAdmitted { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64 }, RenewOwned { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64, anchors:Vec<AnchorReceipt> }, Rejected { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64, reason:RenewalRejection } }
+pub enum TypedResponse { ArchiveUnavailable{operation_id:Vec<u8>,intent_sha256:[u8;32],applied_revision:u64}, ArchiveControl{applied_revision:u64,sequence:u64,outcome:crate::receipt_archive_model::control::ArchiveControlOutcome}, Worker(crate::worker_model::WorkerReceipt), ControlApplied { applied_revision:u64 }, NotAdmitted { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64 }, RenewOwned { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64, anchors:Vec<AnchorReceipt> }, Rejected { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64, reason:RenewalRejection } }
 
 #[cfg(test)]
 pub(crate) fn fixture()->RenewOwnedCommand{
     let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group-A".to_vec(),scope_id:b"original-atomic-owner-scope".to_vec(),owner_epoch:(1u64<<63)+1,directory_revision:3,authority_epoch:4};
     let intent=RenewOwnedIntent{scope_id:route.scope_id.clone(),operation_id:b"op-a".to_vec(),owner_id:" coordinator-执行 ".into(),owner_incarnation:"inc-ß".into(),lease_millis:30_000,absolute_deadline:InstantValue{epoch_second:1798000000,nano:500}};
-    RenewOwnedCommand{intent_sha256:intent.digest().unwrap(),route,intent,observed_at:InstantValue{epoch_second:1798000000,nano:499},activation_version:1}
+    RenewOwnedCommand{archive_evidence:None,intent_sha256:intent.digest().unwrap(),route,intent,observed_at:InstantValue{epoch_second:1798000000,nano:499},activation_version:1}
 }
 #[cfg(test)]
 mod tests {
@@ -108,10 +109,10 @@ mod tests {
         let v=fixture();let digest=v.intent_sha256;let mut reroute=v.clone();reroute.route.group_id=b"group-B".to_vec();reroute.route.owner_epoch+=1;reroute.route.directory_revision+=1;assert_eq!(reroute.intent.digest().unwrap(),digest);assert!(reroute.validate().is_ok());
         let a=TypedCommand::RenewOwned(v.clone());let b=TypedCommand::RenewOwned(reroute);assert_ne!(a.encode_payload(32768).unwrap(),b.encode_payload(32768).unwrap());
         for change in 0..6 {let mut i=v.intent.clone();match change{0=>i.scope_id.push(1),1=>i.operation_id.push(1),2=>i.owner_id.push('x'),3=>i.owner_incarnation.push('x'),4=>i.lease_millis+=1,_=>i.absolute_deadline.nano+=1};assert_ne!(i.digest().unwrap(),digest);}
-        let bytes=a.encode_payload(32768).unwrap();assert_eq!(TypedCommand::decode_payload(&bytes,FEATURE_RENEW_OWNED,1,32768).unwrap(),a);
-        assert_eq!(TypedCommand::decode_payload(&bytes,0,1,32768),Err(CodecError::Feature));assert_eq!(TypedCommand::decode_payload(&bytes,FEATURE_RENEW_OWNED,0,32768),Err(CodecError::Inconsistent));
+        let bytes=a.encode_payload(32768).unwrap();assert_eq!(TypedCommand::decode_payload(&bytes,FEATURE_RENEW_OWNED|crate::receipt_archive_model::retention::FEATURE_ARCHIVE,1,32768).unwrap(),a);
+        assert_eq!(TypedCommand::decode_payload(&bytes,0,1,32768),Err(CodecError::Feature));assert_eq!(TypedCommand::decode_payload(&bytes,FEATURE_RENEW_OWNED|crate::receipt_archive_model::retention::FEATURE_ARCHIVE,0,32768),Err(CodecError::Inconsistent));
     }
-    #[test] fn reject_bad_digest_scope_expiry_input_and_bounds(){let good=fixture();for change in 0..7{let mut x=good.clone();match change{0=>x.intent_sha256[0]^=1,1=>x.route.scope_id.push(1),2=>x.observed_at=x.intent.absolute_deadline,3=>x.intent.lease_millis=0,4=>x.intent.owner_id="\u{2003}".into(),5=>x.intent.absolute_deadline.nano=1_000_000_000,_=>x.route.owner_epoch=0};assert!(x.validate().is_err(),"change {change}");}let bytes=TypedCommand::RenewOwned(good).encode_payload(32768).unwrap();assert_eq!(TypedCommand::decode_payload(&bytes,FEATURE_RENEW_OWNED,1,1),Err(CodecError::Bounds));}
+    #[test] fn reject_bad_digest_scope_expiry_input_and_bounds(){let good=fixture();for change in 0..7{let mut x=good.clone();match change{0=>x.intent_sha256[0]^=1,1=>x.route.scope_id.push(1),2=>x.observed_at=x.intent.absolute_deadline,3=>x.intent.lease_millis=0,4=>x.intent.owner_id="\u{2003}".into(),5=>x.intent.absolute_deadline.nano=1_000_000_000,_=>x.route.owner_epoch=0};assert!(x.validate().is_err(),"change {change}");}let bytes=TypedCommand::RenewOwned(good).encode_payload(32768).unwrap();assert_eq!(TypedCommand::decode_payload(&bytes,FEATURE_RENEW_OWNED|crate::receipt_archive_model::retention::FEATURE_ARCHIVE,1,1),Err(CodecError::Bounds));}
 }
 #[cfg(test)]
 mod common_worker_entry_test{
@@ -122,10 +123,10 @@ mod common_worker_entry_test{
    let mut route=fixture().route;route.scope_id=crate::worker_model::WORKER_REGISTRY_SCOPE.to_vec();
    let identity=WorkerIdentity{worker_id:"worker-执行".into(),admission_domain_id:"00000000-0000-0000-0000-000000000001".into(),incarnation_id:"00000000-0000-0000-0000-000000000002".into()};
    let intent=WorkerIntent{scope_id:route.scope_id.clone(),operation_id:b"worker-op".to_vec(),identity:identity.clone(),action:WorkerAction::Renew{expected:WorkerFence{identity,generation:4,token:5},lease_millis:30000},absolute_deadline:InstantValue{epoch_second:120,nano:123_456}};
-   let c=TypedCommand::Worker(WorkerCommand{route,intent_sha256:intent.digest().unwrap(),intent,observed_at:InstantValue{epoch_second:100,nano:123_000},activation_version:1});
-   let limits=EntryLimits{max_entry_payload_bytes:65536,max_command_bytes:32768,membership:MembershipLimits{max_configs:2,max_voters_per_config:4,max_nodes:4,max_endpoint_bytes:128,max_payload_bytes:4096},supported_features:FEATURE_RENEW_OWNED|FEATURE_WORKER_REGISTRY};
+   let c=TypedCommand::Worker(WorkerCommand{archive_evidence:None,route,intent_sha256:intent.digest().unwrap(),intent,observed_at:InstantValue{epoch_second:100,nano:123_000},activation_version:1});
+   let limits=EntryLimits{max_entry_payload_bytes:65536,max_command_bytes:32768,membership:MembershipLimits{max_configs:2,max_voters_per_config:4,max_nodes:4,max_endpoint_bytes:128,max_payload_bytes:4096},supported_features:FEATURE_RENEW_OWNED|FEATURE_WORKER_REGISTRY|crate::receipt_archive_model::retention::FEATURE_ARCHIVE|crate::watch_model::FEATURE_WATCH_JOURNAL};
    let entry=PersistedEntry{log_id:PersistedLogId{term:1,node_id:2,index:3},body:EntryBody::Normal(c.clone())};let bytes=entry.encode(limits).unwrap();assert_eq!(PersistedEntry::decode(3,&bytes,limits).unwrap(),entry);
    assert_eq!(PersistedEntry::decode(3,&bytes,EntryLimits{supported_features:FEATURE_RENEW_OWNED,..limits}),Err(CodecError::Feature));
-   let p=c.encode_payload(32768).unwrap();assert_eq!(TypedCommand::decode_payload(&p,FEATURE_RENEW_OWNED,1,32768),Err(CodecError::Feature));assert_eq!(TypedCommand::decode_payload(&p,FEATURE_WORKER_REGISTRY,1,32768).unwrap(),c);
+   let p=c.encode_payload(32768).unwrap();assert_eq!(TypedCommand::decode_payload(&p,FEATURE_RENEW_OWNED,1,32768),Err(CodecError::Feature));assert_eq!(TypedCommand::decode_payload(&p,FEATURE_WORKER_REGISTRY|crate::receipt_archive_model::retention::FEATURE_ARCHIVE|crate::watch_model::FEATURE_WATCH_JOURNAL,1,32768).unwrap(),c);
  }
 }

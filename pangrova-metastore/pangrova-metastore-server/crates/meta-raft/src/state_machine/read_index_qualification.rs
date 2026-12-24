@@ -67,26 +67,68 @@ async fn read_current(raft:&Node,request:ReadRequest,grant:Option<&FixtureGrant>
  }))).await;
  let outcome=match result{Ok(Ok(Ok(v)))=>v,Err(_)=>ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded),_=>ReadOutcome::Unavailable(ReadFailure::Unavailable)};publish_checked(outcome,deadline)
 }
-#[derive(Clone)]struct InProcess{nodes:Arc<Mutex<BTreeMap<u64,Node>>>,blocked:Arc<AtomicBool>}
+type FixtureIngress=crate::node::PeerIngress<FixturePeerAuthority>;
+#[derive(Clone)]
+struct FixturePeerAuthority{voters:Arc<BTreeMap<u64,crate::peer::VerifiedPeer>>}
+impl crate::peer::PeerAuthorizer for FixturePeerAuthority{
+ type Context=crate::peer::VerifiedPeer;
+ fn authorize<'a>(&'a self,context:&'a Self::Context,target:&'a GroupPlacementIdentity)->impl Future<Output=io::Result<crate::peer::VerifiedPeer>>+Send+'a{
+  async move{
+   if self.voters.get(&context.placement.node_id)!=Some(context)||context.placement.cluster_incarnation!=target.cluster_incarnation||
+      context.placement.group_id!=target.group_id{return Err(io::Error::other("fixture peer authority denied"))}
+   Ok(context.clone())
+  }
+ }
+}
+#[derive(Clone)]struct InProcess{
+ nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureIngress>>>>,blocked:Arc<AtomicBool>,
+ local:crate::peer::VerifiedPeer,guard:crate::peer::PeerFrameGuard,
+}
 struct Peer{net:InProcess,target:u64}
-impl Peer{fn target(&self)->Result<Node,Unreachable<MetaConfig>>{if self.net.blocked.load(Ordering::SeqCst){return Err(Unreachable::new(&io::Error::other("fixture partition")))}self.net.nodes.lock().unwrap().get(&self.target).cloned().ok_or_else(||Unreachable::new(&io::Error::other("fixture peer absent")))}}
+impl Peer{
+ fn target(&self)->Result<Arc<FixtureIngress>,Unreachable<MetaConfig>>{
+  if self.net.blocked.load(Ordering::SeqCst){return Err(Unreachable::new(&io::Error::other("fixture partition")))}
+  self.net.nodes.lock().unwrap().get(&self.target).cloned().ok_or_else(||Unreachable::new(&io::Error::other("fixture peer absent")))
+ }
+}
 impl RaftNetworkFactory<MetaConfig> for InProcess{type Network=Peer;async fn new_client(&mut self,target:u64,_:&BasicNode)->Peer{Peer{net:self.clone(),target}}}
 impl RaftNetworkV2<MetaConfig> for Peer{
  type SnapshotData=SnapshotData;
- async fn append_entries(&mut self,rpc:AppendEntriesRequest<MetaConfig>,_:RPCOption)->Result<AppendResult<MetaConfig>,RPCError<MetaConfig>>{self.target().map_err(RPCError::Unreachable)?.append_entries(rpc).await.map_err(|e|RPCError::Unreachable(Unreachable::new(&e)))}
- async fn vote(&mut self,rpc:VoteRequest<MetaConfig>,_:RPCOption)->Result<VoteResponse<MetaConfig>,RPCError<MetaConfig>>{self.target().map_err(RPCError::Unreachable)?.vote(rpc).await.map_err(|e|RPCError::Unreachable(Unreachable::new(&e)))}
- async fn pre_vote(&mut self,rpc:VoteRequest<MetaConfig>,_:RPCOption)->Result<VoteResponse<MetaConfig>,RPCError<MetaConfig>>{self.target().map_err(RPCError::Unreachable)?.pre_vote(rpc).await.map_err(|e|RPCError::Unreachable(Unreachable::new(&e)))}
- async fn full_snapshot(&mut self,vote:VoteOf<MetaConfig>,snapshot:SnapshotOf<MetaConfig,Self::SnapshotData>,_:impl Future<Output=ReplicationClosed>+OptionalSend+'static,_:RPCOption)->Result<SnapshotResponse<MetaConfig>,StreamingError<MetaConfig>>{self.target().map_err(StreamingError::Unreachable)?.install_full_snapshot(vote,snapshot).await.map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))}
+ async fn append_entries(&mut self,rpc:AppendEntriesRequest<MetaConfig>,_:RPCOption)->Result<AppendResult<MetaConfig>,RPCError<MetaConfig>>{
+  let reply=self.target().map_err(RPCError::Unreachable)?.append(&self.net.local,rpc.clone()).await.map_err(|e|RPCError::Unreachable(Unreachable::new(&e)))?;
+  self.net.guard.validate_append_response(&rpc,&reply).map_err(|e|RPCError::Unreachable(Unreachable::new(&e)))?;Ok(reply)
+ }
+ async fn vote(&mut self,rpc:VoteRequest<MetaConfig>,_:RPCOption)->Result<VoteResponse<MetaConfig>,RPCError<MetaConfig>>{
+  let reply=self.target().map_err(RPCError::Unreachable)?.vote(&self.net.local,rpc).await.map_err(|e|RPCError::Unreachable(Unreachable::new(&e)))?;
+  self.net.guard.validate_vote_response(&reply).map_err(|e|RPCError::Unreachable(Unreachable::new(&e)))?;Ok(reply)
+ }
+ async fn pre_vote(&mut self,rpc:VoteRequest<MetaConfig>,_:RPCOption)->Result<VoteResponse<MetaConfig>,RPCError<MetaConfig>>{
+  let reply=self.target().map_err(RPCError::Unreachable)?.pre_vote(&self.net.local,rpc).await.map_err(|e|RPCError::Unreachable(Unreachable::new(&e)))?;
+  self.net.guard.validate_vote_response(&reply).map_err(|e|RPCError::Unreachable(Unreachable::new(&e)))?;Ok(reply)
+ }
+ async fn full_snapshot(&mut self,vote:VoteOf<MetaConfig>,snapshot:SnapshotOf<MetaConfig,Self::SnapshotData>,_:impl Future<Output=ReplicationClosed>+OptionalSend+'static,_:RPCOption)->Result<SnapshotResponse<MetaConfig>,StreamingError<MetaConfig>>{
+  let target=self.target().map_err(StreamingError::Unreachable)?;
+  let mut source=super::SnapshotTransferSource::prepare(snapshot.snapshot,2*1024*1024,65536).map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))?;
+  let mut receive=target.begin_snapshot(&self.net.local,vote,snapshot.meta,source.manifest().to_vec(),source.artifact_bytes(),source.artifact_sha256())
+      .await.map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))?;
+  while let Some((offset,chunk))=source.next_chunk().map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))?{
+      receive=receive.write_chunk(offset,chunk).await.map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))?;
+  }
+  let reply=target.finish_snapshot(&self.net.local,receive).await.map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))?;
+  self.net.guard.validate_snapshot_response(&reply).map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))?;Ok(reply)
+ }
 }
 struct Root(PathBuf);
 impl Drop for Root{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
 fn private(path:&PathBuf){let mut b=std::fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}b.create(path).unwrap();}
 fn initial_records(route:&MetaScopeRoute,t:InstantValue)->Vec<(SnapshotFamily,Vec<u8>,Vec<u8>)>{
  let scope=&route.scope_id;let g=1;
+ let budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0};
  let mut r=vec![
   (SnapshotFamily::State,state_model::route_key(g,scope).unwrap(),state_model::encode_route(route,1,0).unwrap()),
   (SnapshotFamily::State,state_model::clock_key(g,scope).unwrap(),state_model::encode_clock(shift(t,-5),0).unwrap()),
-  (SnapshotFamily::State,state_model::receipt_budget_key(g,scope).unwrap(),ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0}.encode(0).unwrap())];
+  (SnapshotFamily::State,state_model::receipt_budget_key(g,scope).unwrap(),budget.encode(0).unwrap())];
+ r.extend(super::archive_fixture::records(route,shift(t,-5),&budget,0));
  for(id,expires)in [("live",shift(t,60)),("expired",shift(t,-1))]{
   let a=AnchorState{anchor:AnchorReceipt{execution_id:id.into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:7,acquired_at:shift(t,-10),expires_at:expires},version:1,recovery_drain_state:0,coordinator_work_token:None,coordinator_work_identity:None,coordinator_work_exited:false,quality_parent:None};
   r.push((SnapshotFamily::State,state_model::anchor_key(g,scope,id).unwrap(),a.encode(0).unwrap()));
@@ -95,24 +137,27 @@ fn initial_records(route:&MetaScopeRoute,t:InstantValue)->Vec<(SnapshotFamily,Ve
  r.sort_by(|a,b|(a.0,a.1.as_slice()).cmp(&(b.0,b.1.as_slice())));
  for(_,key,_)in &mut r{*key=state_model::split_generation_key(key).unwrap().1.to_vec()}r
 }
-async fn make_node(root:&Root,node:u64,net:InProcess,route:&MetaScopeRoute,t:InstantValue,members:&Membership<u64,BasicNode>)->Node{
+async fn make_node(root:&Root,node:u64,nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureIngress>>>>,blocked:Arc<AtomicBool>,authority:FixturePeerAuthority,route:&MetaScopeRoute,t:InstantValue,members:&Membership<u64,BasicNode>)->Arc<FixtureIngress>{
  let dir=root.0.join(format!("node-{node}"));private(&dir);let directory=GroupDirectory::new(&dir,std::ffi::OsStr::new("data")).unwrap();
  let placement=GroupPlacementIdentity{cluster_incarnation:route.cluster_incarnation.clone(),group_id:route.group_id.clone(),node_id:node,storage_generation:1};
  let membership=MembershipLimits{max_configs:4,max_voters_per_config:16,max_nodes:32,max_endpoint_bytes:256,max_payload_bytes:4096};
- let batch=BatchLimits::new(512,4096,262144,16*1024*1024).unwrap();
- let entry=EntryLimits{max_entry_payload_bytes:65536,max_command_bytes:32768,membership,supported_features:FEATURE_RENEW_OWNED};
+ let batch=BatchLimits::new(512,4096,3*1024*1024,32*1024*1024).unwrap();
+ let entry=EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE};
  let apply=ApplyLimits{max_anchors:16,max_receipt_bytes:32768,scan_records:17,scan_bytes:1024*1024};
- let snapshot=SnapshotLimits{membership,supported_features:FEATURE_RENEW_OWNED,max_manifest_bytes:65536,max_records:128,max_stream_bytes:2*1024*1024,max_key_bytes:2048,max_value_bytes:131072};
+ let snapshot=SnapshotLimits{membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE,max_manifest_bytes:65536,max_records:128,max_stream_bytes:2*1024*1024,max_key_bytes:2048,max_value_bytes:131072};
  let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:2*1024*1024,artifact_files:32,artifact_bytes:32*1024*1024,max_inactive_records:512,max_inactive_bytes:8*1024*1024,gc_records:16,gc_bytes:2*1024*1024,uniqueness_records:128,uniqueness_bytes:2*1024*1024};
  let permits=Arc::new(Semaphore::new(4));let(db,mut state)=StateMachine::create_new(&directory,&placement,batch,entry,apply,snapshot,runtime,permits.clone()).await.unwrap();
  // Exact verified recovery checkpoint common to these actual replicas. No raw state writes.
  let id=LogId::new(LeaderId{term:0,node_id:0},0);let m=StoredMembership::new(Some(id),members.clone());
  let seed=state.fixture_snapshot(Some(id),m,initial_records(route,t)).await.unwrap();state.install_snapshot(&seed.meta,seed.snapshot).await.unwrap();
- let mut logs=StoreAdapter::<MetaConfig,_>::open(db,CanonicalLogCodec::new(entry),StoreLimits{batch,max_entries:128,max_bytes:1024*1024,page_entries:16,page_bytes:131072,recovery_timeout:Duration::from_secs(60)},permits).await.unwrap();
+ let log_limits=StoreLimits{batch,max_entries:128,max_bytes:8*1024*1024,page_entries:2,page_bytes:3*1024*1024,recovery_timeout:Duration::from_secs(60)};
+ let codec=CanonicalLogCodec::new(entry);let mut logs=StoreAdapter::<MetaConfig,_>::open(db,codec,log_limits,permits).await.unwrap();
  // Restore exact log boundary of the same verified snapshot.
  logs.purge(id).await.unwrap();logs.save_committed(Some(id)).await.unwrap();
- let config=Arc::new(Config{cluster_name:"v17-readindex-qualification".into(),heartbeat_interval:50,election_timeout_min:150,election_timeout_max:300,..Default::default()}.validate().unwrap());
- Raft::new(node,config,net,logs,state).await.unwrap()
+ let config=Arc::new(Config{cluster_name:"v17-readindex-qualification".into(),max_payload_entries:2,max_append_entries:Some(2),snapshot_max_chunk_size:65536,heartbeat_interval:50,election_timeout_min:150,election_timeout_max:300,..Default::default()}.validate().unwrap());
+ let horizon=crate::live_horizon::LiveHorizon::new(1024,1024).unwrap();
+ let local=authority.voters.get(&node).unwrap().clone();
+ Arc::new(crate::node::PreparedGroup::prepare_owned(&placement,config,|guard,_|Ok(InProcess{nodes,blocked,local,guard}),logs,state,horizon).await.unwrap().run().bind_peer_authority(authority))
 }
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 async fn actual_three_replica_readindex_same_state_and_partition(){
@@ -120,9 +165,22 @@ async fn actual_three_replica_readindex_same_state_and_partition(){
  let route=MetaScopeRoute{cluster_incarnation:b"read-index-fixture-cluster".to_vec(),group_id:b"read-index-fixture-group".to_vec(),scope_id:b"original-owner-scope".to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
  let nodes: BTreeMap<_,_>=(0..3u64).map(|id|(id,BasicNode{addr:format!("local-fixture-{id}")})).collect();
  let members=Membership::new(vec![BTreeSet::from([0,1,2])],nodes).unwrap();
- let net=InProcess{nodes:Arc::new(Mutex::new(BTreeMap::new())),blocked:Arc::new(AtomicBool::new(false))};
- for id in 0..3u64{let node=make_node(&root,id,net.clone(),&route,t,&members).await;net.nodes.lock().unwrap().insert(id,node);}
- let copies:Vec<_>=net.nodes.lock().unwrap().values().cloned().collect();
+ let authority=FixturePeerAuthority{voters:Arc::new((0..3u64).map(|id|(id,crate::peer::VerifiedPeer{
+  placement:GroupPlacementIdentity{cluster_incarnation:route.cluster_incarnation.clone(),group_id:route.group_id.clone(),node_id:id,storage_generation:1},
+  process_incarnation:format!("fixture-process-{id}").into_bytes(),role:crate::peer::PeerRole::Voter,membership_log_id:meta_protocol::storage_model::PersistedLogId{term:0,node_id:0,index:0}})).collect())};
+ let nodes=Arc::new(Mutex::new(BTreeMap::new()));let blocked=Arc::new(AtomicBool::new(false));
+ let mut running=Vec::new();for id in 0..3u64{let node=make_node(&root,id,nodes.clone(),blocked.clone(),authority.clone(),&route,t,&members).await;nodes.lock().unwrap().insert(id,node.clone());running.push(node);}
+ for node in &running{node.wait_for_recovery(Duration::from_secs(15)).await.unwrap();}
+ let copies:Vec<_>=running.iter().map(|node|node.qualification_raft()).collect();
+ // Actual peer guard receives transport-authorized fixture identities; a
+ // different group and a high vote are denied before either can reach Raft.
+ let wrong={let mut p=authority.voters.get(&0).unwrap().clone();p.placement.group_id.push(1);p};
+ let bad=VoteRequest::new(openraft::impls::Vote::new(2,0),None);
+ assert!(running[1].vote(&wrong,bad).await.is_err());
+ let extreme=VoteRequest::new(openraft::impls::Vote::new(u64::MAX,0),None);
+ assert!(running[1].vote(authority.voters.get(&0).unwrap(),extreme).await.unwrap_err().to_string().contains("horizon exhausted"));
+ let forged=VoteRequest::new(openraft::impls::Vote::new(2,2),None);
+ assert!(running[1].vote(authority.voters.get(&0).unwrap(),forged).await.is_err());
  let leader=tokio::time::timeout(Duration::from_secs(15),async{loop{for node in &copies{if let Ok(Ok(_))=tokio::time::timeout(Duration::from_millis(300),node.ensure_linearizable(ReadPolicy::ReadIndex)).await{return node.clone()}}tokio::time::sleep(Duration::from_millis(50)).await;}}).await.expect("actual elected leader and fresh quorum");
  let grant=FixtureGrant{scope_id:route.scope_id.clone()};let calls=AtomicUsize::new(0);
  let req=|id:&str|ReadRequest{route:route.clone(),execution_id:id.into(),absolute_deadline:shift(now().unwrap(),5),minimum_applied_revision:Some(1)};
@@ -133,7 +191,7 @@ async fn actual_three_replica_readindex_same_state_and_partition(){
  // Actual consensus client_write changes the same original live anchor;
  // subsequent fresh ReadIndex must observe the exact durable receipt.
  let accepted=now().unwrap();let intent=RenewOwnedIntent{scope_id:route.scope_id.clone(),operation_id:b"actual-readindex-renew".to_vec(),owner_id:"owner".into(),owner_incarnation:"inc".into(),lease_millis:120_000,absolute_deadline:shift(accepted,5)};
- let command=TypedCommand::RenewOwned(RenewOwnedCommand{route:route.clone(),intent_sha256:intent.digest().unwrap(),intent,observed_at:accepted,activation_version:1});
+ let command=TypedCommand::RenewOwned(RenewOwnedCommand{archive_evidence:Some(super::archive_fixture::evidence(&route,shift(t,-5),&ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0})),route:route.clone(),intent_sha256:intent.digest().unwrap(),intent,observed_at:accepted,activation_version:1});
  let written=tokio::time::timeout(Duration::from_secs(5),leader.client_write(command)).await.unwrap().unwrap();
  let renewed=match written.response(){TypedResponse::RenewOwned{anchors,..}=>{assert_eq!(anchors.len(),1);anchors[0].clone()},v=>panic!("actual renewal did not commit: {v:?}")};
  assert_eq!(renewed.expires_at,shift(accepted,120));
@@ -142,7 +200,7 @@ async fn actual_three_replica_readindex_same_state_and_partition(){
  let mut stale=req("live");stale.route.owner_epoch+=1;assert_eq!(read_current(&leader,stale,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::StaleRoute));
  let mut future=req("live");future.minimum_applied_revision=Some(u64::MAX);assert_eq!(read_current(&leader,future,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::Unavailable));
  let mut expired=req("live");expired.absolute_deadline=shift(now().unwrap(),-1);assert_eq!(read_current(&leader,expired,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded));
- net.blocked.store(true,Ordering::SeqCst);let mut partition=req("live");partition.absolute_deadline=shift(now().unwrap(),1);
+ blocked.store(true,Ordering::SeqCst);let mut partition=req("live");partition.absolute_deadline=shift(now().unwrap(),1);
  assert!(matches!(read_current(&leader,partition,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));
- for node in &copies{let _=node.shutdown().await;}net.nodes.lock().unwrap().clear();drop(leader);drop(copies);
+ for node in &running{node.shutdown().await.unwrap();}nodes.lock().unwrap().clear();drop(leader);drop(copies);
 }

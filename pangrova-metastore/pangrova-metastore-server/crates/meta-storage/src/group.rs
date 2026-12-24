@@ -20,7 +20,9 @@ pub enum GroupError {
     Poisoned,
     LogOwnerClaimed,
     StateOwnerClaimed,
+    ArtifactOwnerClaimed,
     ReadViewCapacity,
+    CommitAdmissionRejected,
     CommitOutcomeUnknown,
     IoUncertain(rocksdb::Error),
     DirectoryIo(io::Error),
@@ -36,9 +38,11 @@ impl fmt::Display for GroupError {
             Self::IteratorInvariant => f.write_str("inconsistent native ordered group iterator"),
             Self::Batch(err) => err.fmt(f),
             Self::ReadViewCapacity => f.write_str("group pinned read-view count exhausted"),
+            Self::ArtifactOwnerClaimed => f.write_str("group already has a snapshot artifact lifecycle"),
             Self::StateOwnerClaimed => f.write_str("group already has a state-machine writer lifecycle"),
             Self::LogOwnerClaimed => f.write_str("group already has a log writer lifecycle"),
             Self::Poisoned => f.write_str("group storage unhealthy; reopen only through recovery owner"),
+            Self::CommitAdmissionRejected => f.write_str("local pre-WAL admission no longer valid; no write attempted"),
             Self::CommitOutcomeUnknown => f.write_str("atomic write may be durable; resolve through original recovery owner, never retry blindly"),
             Self::IoUncertain(err) => write!(f, "RocksDB I/O outcome uncertain: {err}"),
             Self::DirectoryIo(err) => write!(f, "group storage directory I/O: {err}"),
@@ -64,6 +68,7 @@ struct Inner {
     failed: AtomicBool,
     log_owner_claimed: AtomicBool,
     state_owner_claimed: AtomicBool,
+    artifact_owner_claimed: AtomicBool,
     pinned_views: AtomicUsize,
     limits: BatchLimits,
 }
@@ -131,6 +136,9 @@ fn verify_identity(db: &DB, expected: &StorageIdentity) -> Result<(), GroupError
 
 impl GroupDb {
     /// Quarantine this same physical handle after a verified typed invariant failure.
+    /// True only for the same live physical owner handle. Placement equality alone
+    /// is not proof two independently opened handles share one state/log owner.
+    pub fn same_instance(&self,other:&Self)->bool { Arc::ptr_eq(&self.0,&other.0) }
     pub fn quarantine(&self) { self.0.failed.store(true, Ordering::Release); }
 
     /// One opaque log writer lifecycle per physical handle; reader clones do not
@@ -149,6 +157,16 @@ impl GroupDb {
         self.require_healthy()?;
         if self.0.state_owner_claimed.swap(true, Ordering::AcqRel) {
             return Err(GroupError::StateOwnerClaimed);
+        }
+        self.require_healthy()
+    }
+
+    /// One private artifact registry per live physical GroupDb. A failed
+    /// owner construction must reopen through original group recovery.
+    pub(crate) fn claim_artifact_owner(&self) -> Result<(), GroupError> {
+        self.require_healthy()?;
+        if self.0.artifact_owner_claimed.swap(true,Ordering::AcqRel){
+            return Err(GroupError::ArtifactOwnerClaimed)
         }
         self.require_healthy()
     }
@@ -251,7 +269,7 @@ impl GroupDb {
 
     fn from_db(db: DB, identity: StorageIdentity, directory: GroupDirectory, limits: BatchLimits) -> Self {
         Self(Arc::new(Inner {
-            db, identity, directory, writer: Mutex::new(()), failed: AtomicBool::new(false), log_owner_claimed: AtomicBool::new(false), state_owner_claimed: AtomicBool::new(false), pinned_views:AtomicUsize::new(0), limits,
+            db, identity, directory, writer: Mutex::new(()), failed: AtomicBool::new(false), log_owner_claimed: AtomicBool::new(false), state_owner_claimed: AtomicBool::new(false), artifact_owner_claimed: AtomicBool::new(false), pinned_views:AtomicUsize::new(0), limits,
         }))
     }
 
@@ -289,6 +307,16 @@ impl GroupDb {
     /// A RocksDB I/O failure may be uncertain, so poison this live handle.
     /// Its owner may recover only using the actual durable state.
     pub fn commit(&self, batch: AtomicBatch) -> Result<CommitOutcome, GroupError> {
+        self.commit_checked(batch,||Ok(()))
+    }
+
+    /// Narrow internal use: validate the already authorized local deadline
+    /// after the exact writer lock and CAS, immediately before native WAL.
+    /// No provider/network I/O, storage operation, mutation, or blocking
+    /// work is legal in this callback. CompareFailed never invokes it.
+    /// A failed validation is a known pre-write rejection, not I/O unknown.
+    pub fn commit_checked(&self,batch:AtomicBatch,before_write:impl FnOnce()->Result<(),GroupError>)->Result<CommitOutcome,GroupError>{
+
         batch.validate_for_commit(self.0.limits)?;
         let _guard = self.0.writer.lock().map_err(|_| {
             self.0.failed.store(true, Ordering::Release);
@@ -315,6 +343,11 @@ impl GroupDb {
                     family(&self.0.db, Family::RaftLog)?, start, end,
                 ),
             }
+        }
+        self.require_healthy()?;
+        if before_write().is_err(){
+            self.require_healthy()?;
+            return Err(GroupError::CommitAdmissionRejected);
         }
         self.require_healthy()?;
         self.0.db.write_opt(native, &synchronous_write_options()).map_err(|err| self.mark_io(err))?;
@@ -678,6 +711,60 @@ mod tests {
     }
 
     #[test]
+    fn actual_pre_wal_admission_rechecks_after_lock_and_cas_without_mutation(){
+        use std::{sync::mpsc,time::{Duration,Instant}};
+        let root=TestRoot::new("pre-wal-admission");
+        let d=directory(&root,"a");
+        let db=GroupDb::create_new(&d,&identity(b"group-a"),limits()).unwrap();
+        let mut initial=AtomicBatch::new(limits());
+        initial.put(Family::State,b"selector",b"old").unwrap();
+        db.commit(initial).unwrap();
+        // Compare-false must be known exactly, and must not call admission.
+        let mut wrong=AtomicBatch::new(limits());
+        wrong.compare(Family::State,b"selector",Some(b"wrong")).unwrap();
+        wrong.put(Family::State,b"selector",b"bad").unwrap();
+        assert_eq!(db.commit_checked(wrong,||panic!("compare-false called admission")).unwrap(),CommitOutcome::CompareFailed);
+
+        // Hold the actual native writer lock while a real waiting caller's
+        // monotonic deadline expires. No callback may run before lock/CAS.
+        let writer=db.0.writer.lock().unwrap();
+        let (started,seen)=mpsc::channel();
+        let called=Arc::new(AtomicUsize::new(0));let worker_calls=called.clone();
+        let copy=db.clone();
+        let deadline=Instant::now()+Duration::from_millis(40);
+        let worker=std::thread::spawn(move||{
+            let mut next=AtomicBatch::new(limits());
+            next.compare(Family::State,b"selector",Some(b"old")).unwrap();
+            next.put(Family::State,b"selector",b"new").unwrap();
+            next.put(Family::Auxiliary,b"receipt",b"new").unwrap();
+            started.send(()).unwrap();
+            copy.commit_checked(next,||{
+                worker_calls.fetch_add(1,Ordering::AcqRel);
+                if Instant::now()>=deadline{Err(GroupError::CommitAdmissionRejected)}else{Ok(())}
+            })
+        });
+        seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(called.load(Ordering::Acquire),0);
+        while Instant::now()<deadline{std::thread::sleep(Duration::from_millis(1))}
+        drop(writer);
+        assert!(matches!(worker.join().unwrap(),Err(GroupError::CommitAdmissionRejected)));
+        assert_eq!(called.load(Ordering::Acquire),1);
+        assert_eq!(db.read(Family::State,b"selector").unwrap().unwrap(),b"old");
+        assert!(db.read(Family::Auxiliary,b"receipt").unwrap().is_none());
+        db.check_healthy().unwrap();
+        drop(db);
+        let reopened=GroupDb::open_existing(&d,&identity(b"group-a"),limits()).unwrap();
+        assert_eq!(reopened.read(Family::State,b"selector").unwrap().unwrap(),b"old");
+        assert!(reopened.read(Family::Auxiliary,b"receipt").unwrap().is_none());
+        let mut next=AtomicBatch::new(limits());
+        next.compare(Family::State,b"selector",Some(b"old")).unwrap();
+        next.put(Family::State,b"selector",b"new").unwrap();
+        next.put(Family::Auxiliary,b"receipt",b"new").unwrap();
+        assert_eq!(reopened.commit_checked(next,||Ok(())).unwrap(),CommitOutcome::Applied);
+        assert_eq!(reopened.read(Family::Auxiliary,b"receipt").unwrap().unwrap(),b"new");
+    }
+
+    #[test]
     fn same_group_snapshot_directory_reopens_and_never_repairs_missing() {
         let root=TestRoot::new("snapshot-placement");
         let d=directory(&root,"a");let identity=identity(b"group-a");
@@ -751,6 +838,10 @@ mod tests {
         assert!(matches!(reader.claim_log_owner(), Err(GroupError::LogOwnerClaimed)));
         assert!(reader.check_healthy().is_ok());
         reader.claim_state_owner().unwrap();
+        let artifact=crate::ArtifactStore::open(&db,4,128).unwrap();
+        assert!(crate::ArtifactStore::open(&reader,4,128).is_err());
+        drop(artifact);
+        assert!(crate::ArtifactStore::open(&db,4,128).is_err());
         assert!(matches!(db.claim_state_owner(), Err(GroupError::StateOwnerClaimed)));
         db.quarantine();
         assert!(matches!(reader.check_healthy(), Err(GroupError::Poisoned)));

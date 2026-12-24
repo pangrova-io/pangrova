@@ -31,10 +31,13 @@ fn uuid(s: &str) -> bool {
             b == b'-'
         } else { b.is_ascii_digit() || (b'a'..=b'f').contains(&b) })
 }
+fn validate_worker_id(worker_id:&str)->Result<(),CodecError>{
+    text(worker_id)?;
+    if worker_id.chars().count()>128||worker_id.contains('\0'){return Err(CodecError::Bounds)}Ok(())
+}
 impl WorkerIdentity {
     fn validate(&self) -> Result<(), CodecError> {
-        text(&self.worker_id)?;
-        if self.worker_id.chars().count()>128||self.worker_id.contains('\0'){return Err(CodecError::Bounds)}
+        validate_worker_id(&self.worker_id)?;
         if !uuid(&self.admission_domain_id) || !uuid(&self.incarnation_id) { return Err(CodecError::Bounds); }
         Ok(())
     }
@@ -157,9 +160,12 @@ pub struct WorkerFence {
     pub token: i64,
 }
 impl WorkerFence {
+    pub fn validate(&self)->Result<(),CodecError>{
+        if self.generation==0||self.token<=0{return Err(CodecError::Bounds)}
+        self.identity.validate()
+    }
     fn append(&self,out:&mut Vec<u8>)->Result<(),CodecError>{
-        if self.generation==0 || self.token<=0 {return Err(CodecError::Bounds)}
-        self.identity.append(out)?;
+        self.validate()?;self.identity.append(out)?;
         out.extend(self.generation.to_be_bytes());
         out.extend(self.token.to_be_bytes());
         Ok(())
@@ -234,6 +240,7 @@ impl WorkerIntent {
 }
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct WorkerCommand {
+    pub archive_evidence:Option<crate::receipt_archive_model::retention::ArchiveAdmissionEvidence>,
     pub route: MetaScopeRoute,
     pub intent: WorkerIntent,
     pub intent_sha256: [u8;32],
@@ -576,6 +583,7 @@ impl WorkerCommand {
         let intent=self.intent.canonical_bytes()?;
         p.extend(u32::try_from(intent.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());p.extend(intent);
         p.extend(self.intent_sha256);self.observed_at.append(&mut p);
+        crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::append_optional(self.archive_evidence.as_ref(),&mut p,max)?;
         if p.len()>max{return Err(CodecError::Bounds)}Ok(p)
     }
     pub fn decode_payload(bytes:&[u8],activation_version:u64,max:usize)->Result<Self,CodecError>{
@@ -584,8 +592,8 @@ impl WorkerCommand {
         let route=MetaScopeRoute::read(&mut r)?;let n=r.u32()? as usize;
         let intent=WorkerIntent::decode_canonical(r.take(n)?)?;
         let intent_sha256=r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?;
-        let observed_at=InstantValue::read(&mut r)?;r.finish()?;
-        let v=Self{route,intent,intent_sha256,observed_at,activation_version};v.validate()?;Ok(v)
+        let observed_at=InstantValue::read(&mut r)?;let archive_evidence=crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::read_optional(&mut r,max)?;r.finish()?;
+        let v=Self{route,intent,intent_sha256,observed_at,activation_version,archive_evidence};v.validate()?;Ok(v)
     }
 }
 
@@ -609,7 +617,7 @@ mod tests {
  fn route()->MetaScopeRoute{MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:WORKER_REGISTRY_SCOPE.to_vec(),owner_epoch:1,directory_revision:2,authority_epoch:3}}
  fn command(n:u8,op:u8,at:i64,action:WorkerAction)->WorkerCommand{
    let route=route();let intent=WorkerIntent{scope_id:route.scope_id.clone(),operation_id:vec![op],identity:id(n),action,absolute_deadline:t(1000)};
-   let intent_sha256=intent.digest().unwrap();WorkerCommand{route,intent,intent_sha256,observed_at:t(at),activation_version:1}
+   let intent_sha256=intent.digest().unwrap();WorkerCommand{route,intent,intent_sha256,observed_at:t(at),activation_version:1,archive_evidence:None}
  }
  fn initial()->WorkerCommand{command(1,1,10,WorkerAction::Register{mode:RegisterMode::Initial,expected:None,registration:reg(1),lease_millis:10_000})}
  fn receipt_budget()->ReceiptBudget{ReceiptBudget{max_roster_anchors:1,max_receipt_payload:8192,max_count:100,max_bytes:1000000,used_count:0,used_bytes:0}}
@@ -850,7 +858,7 @@ mod tests {
    for (n,action) in actions.into_iter().enumerate(){
      let c=command(1,2+n as u8,11,action);let typed=TypedCommand::Worker(c);
      let bytes=typed.encode_payload(32768).unwrap();
-     assert_eq!(TypedCommand::decode_payload(&bytes,FEATURE_WORKER_REGISTRY,1,32768).unwrap(),typed);
+     assert_eq!(TypedCommand::decode_payload(&bytes,FEATURE_WORKER_REGISTRY|crate::receipt_archive_model::retention::FEATURE_ARCHIVE|crate::watch_model::FEATURE_WATCH_JOURNAL,1,32768).unwrap(),typed);
    }
    let mut stale=m.fence.clone();stale.token+=1;
    let drain=command(1,5,11,WorkerAction::BeginDrain{expected:stale});
@@ -864,6 +872,14 @@ mod tests {
    let b=worker_budget(Some(&m),None);let mut rb=receipt_budget();rb.max_count=1;rb.used_count=1;rb.used_bytes=100;
    let p=plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(1),current:Some(&m),receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&rb,worker_budget:&b},&withdraw,2).unwrap();
    assert_eq!(p.receipt.outcome,WorkerOutcome::NotAdmitted);assert!(!p.persist_receipt&&p.changed.is_none()&&p.retired.is_none());
+ }
+
+ #[test] fn read_registration_range_and_point_use_exact_same_canonical_key(){
+   let scope=WORKER_REGISTRY_SCOPE;let id=id(1);let (start,end)=registration_range(9,scope).unwrap();
+   let key=registration_key(9,scope,&id).unwrap();assert_eq!(registration_key_by_id(9,scope,&id.worker_id).unwrap(),key);
+   assert!(start<key&&key<end);assert!(!(start<=lease_key(9,scope,&id).unwrap()&&lease_key(9,scope,&id).unwrap()<end));
+   assert_eq!(lease_key_by_id(9,scope,&id.worker_id).unwrap(),lease_key(9,scope,&id).unwrap());
+   assert!(registration_key_by_id(9,scope,"worker\0A").is_err());assert!(registration_range(9,b"other").is_err());
  }
 
 }
@@ -977,10 +993,23 @@ fn worker_key(g:u64,tag:u8,scope:&[u8],parts:&[&[u8]])->Result<Vec<u8>,CodecErro
  for p in parts{framed(&mut k,p)?;}Ok(k)
 }
 pub fn registration_key(g:u64,scope:&[u8],identity:&WorkerIdentity)->Result<Vec<u8>,CodecError>{
- identity.validate()?;worker_key(g,7,scope,&[identity.worker_id.as_bytes()])
+ identity.validate()?;registration_key_by_id(g,scope,&identity.worker_id)
+}
+pub fn registration_key_by_id(g:u64,scope:&[u8],worker_id:&str)->Result<Vec<u8>,CodecError>{
+ validate_worker_id(worker_id)?;worker_key(g,7,scope,&[worker_id.as_bytes()])
 }
 pub fn lease_key(g:u64,scope:&[u8],identity:&WorkerIdentity)->Result<Vec<u8>,CodecError>{
- identity.validate()?;worker_key(g,8,scope,&[identity.worker_id.as_bytes()])
+ identity.validate()?;lease_key_by_id(g,scope,&identity.worker_id)
+}
+pub fn lease_key_by_id(g:u64,scope:&[u8],worker_id:&str)->Result<Vec<u8>,CodecError>{
+ validate_worker_id(worker_id)?;worker_key(g,8,scope,&[worker_id.as_bytes()])
+}
+/// Exact canonical registration key interval, not a separate logical index.
+/// Ordering is the existing generation/scope/length-framed key bytes.
+pub fn registration_range(g:u64,scope:&[u8])->Result<(Vec<u8>,Vec<u8>),CodecError>{
+ let start=worker_key(g,7,scope,&[])?;
+ let mut end=start.clone();let i=end.iter().rposition(|b|*b!=u8::MAX).ok_or(CodecError::Bounds)?;
+ end[i]+=1;end.truncate(i+1);Ok((start,end))
 }
 pub fn retired_identity_key(g:u64,scope:&[u8],identity:&WorkerIdentity)->Result<Vec<u8>,CodecError>{
  identity.validate()?;worker_key(g,9,scope,&[identity.worker_id.as_bytes(),identity.admission_domain_id.as_bytes(),identity.incarnation_id.as_bytes()])

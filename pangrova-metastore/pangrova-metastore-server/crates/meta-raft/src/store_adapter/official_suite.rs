@@ -155,11 +155,11 @@ mod concrete {
     pub(super) fn config()->Config {
         let membership=MembershipLimits{max_configs:4,max_voters_per_config:16,max_nodes:32,max_endpoint_bytes:256,max_payload_bytes:4096};
         Config {
-            log:StoreLimits{batch:BatchLimits::new(512,4096,262144,16*1024*1024).unwrap(),
-                max_entries:128,max_bytes:1024*1024,page_entries:16,page_bytes:131072,recovery_timeout:Duration::from_secs(60)},
-            entry:EntryLimits{max_entry_payload_bytes:65536,max_command_bytes:32768,membership,supported_features:FEATURE_RENEW_OWNED},
+            log:StoreLimits{batch:BatchLimits::new(512,4096,3*1024*1024,32*1024*1024).unwrap(),
+                max_entries:128,max_bytes:8*1024*1024,page_entries:2,page_bytes:3*1024*1024,recovery_timeout:Duration::from_secs(60)},
+            entry:EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE},
             apply:ApplyLimits{max_anchors:16,max_receipt_bytes:32768,scan_records:17,scan_bytes:1024*1024},
-            snapshot:SnapshotLimits{membership,supported_features:FEATURE_RENEW_OWNED,max_manifest_bytes:65536,
+            snapshot:SnapshotLimits{membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE,max_manifest_bytes:65536,
                 max_records:128,max_stream_bytes:2*1024*1024,max_key_bytes:2048,max_value_bytes:131072},
             runtime:SnapshotRuntimeLimits{stage_records:16,stage_bytes:2*1024*1024,artifact_files:32,artifact_bytes:32*1024*1024,
                 max_inactive_records:512,max_inactive_bytes:8*1024*1024,gc_records:16,gc_bytes:2*1024*1024,
@@ -177,6 +177,141 @@ mod concrete {
         // Intentionally unmodified: record actual upstream fixture mismatch
         // if strict initial-zero/contiguous application rejects sparse setup.
         builder.run_official().await.unwrap();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn actual_pre_raft_startup_cross_owner_and_recovery_relation(){
+        use crate::store_adapter::StartupRelation;
+        use openraft::{entry::RaftEntry,storage::{RaftLogStorage,IOFlushed,StorageHelper}};
+        fn e(term:u64,node_id:u64,index:u64)->EntryOf<MetaConfig>{
+            EntryOf::<MetaConfig>::new_blank(LogId::new(LeaderId{term,node_id},index))
+        }
+        async fn append(log:&mut LogStore,entries:Vec<EntryOf<MetaConfig>>){
+            let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();
+            log.append(entries,IOFlushed::signal(tx)).await.unwrap();
+            rx.await.unwrap().unwrap();
+        }
+        async fn apply(state:&mut StateMachine,entries:Vec<EntryOf<MetaConfig>>){
+            state.apply(futures_util::stream::iter(entries.into_iter().map(|e|Ok((e,None))))).await.unwrap();
+        }
+        let c=config();let permits=Arc::new(Semaphore::new(2));let factory_permits=permits.clone();
+        let builder=NativeSuiteBuilder::new(CanonicalLogCodec::new(c.entry),c.log,permits,
+            move|fresh|create(fresh,c,factory_permits.clone())).unwrap();
+        let(_guard,mut log,mut state)=builder.build().await.unwrap();
+        let(_foreign_guard,_foreign_log,foreign)=builder.build().await.unwrap();
+        assert!(log.verify_startup_state(&foreign).await.is_err());
+        assert_eq!(log.verify_startup_state(&state).await.unwrap(),StartupRelation::Empty);
+        let entries=vec![e(0,0,0),e(1,1,1),e(2,1,2)];
+        append(&mut log,entries.clone()).await;
+        apply(&mut state,entries[..2].to_vec()).await;
+        log.save_committed(Some(entries[2].log_id())).await.unwrap();
+        assert_eq!(log.verify_startup_state(&state).await.unwrap(),StartupRelation::ReplayCommitted);
+        StorageHelper::new(&mut log,&mut state).with_id(0).get_initial_state().await.unwrap();
+        assert_eq!(log.verify_startup_state(&state).await.unwrap(),StartupRelation::LocalConsistent);
+        assert_eq!(state.applied_state().await.unwrap().0,Some(entries[2].log_id()));
+
+        let(_ahead_guard,mut ahead_log,mut ahead_state)=builder.build().await.unwrap();
+        append(&mut ahead_log,entries[..2].to_vec()).await;
+        apply(&mut ahead_state,entries.clone()).await;
+        assert_eq!(ahead_log.verify_startup_state(&ahead_state).await.unwrap(),StartupRelation::AppliedAheadOfLocalLog);
+        StorageHelper::new(&mut ahead_log,&mut ahead_state).with_id(2).get_initial_state().await.unwrap();
+        assert_eq!(ahead_log.verify_startup_state(&ahead_state).await.unwrap(),StartupRelation::LocalConsistent);
+        assert_eq!(ahead_state.get_current_snapshot().await.unwrap().unwrap().meta.last_log_id,Some(entries[2].log_id()));
+
+        let(_bad_guard,mut bad_log,mut bad_state)=builder.build().await.unwrap();
+        append(&mut bad_log,vec![e(0,0,0),e(1,1,1),e(3,1,2)]).await;
+        apply(&mut bad_state,vec![e(0,0,0),e(2,2,1)]).await;
+        // Original upstream helper only compares tail vs applied; this
+        // contradictory interior must be rejected before actual Raft starts.
+        assert!(bad_log.verify_startup_state(&bad_state).await.is_err());
+        assert!(bad_log.get_log_state().await.is_err());
+
+        let(_max_guard,mut max_log,max_state)=builder.build().await.unwrap();
+        append(&mut max_log,vec![e(1,1,u64::MAX)]).await;
+        assert_eq!(max_log.get_log_state().await.unwrap().last_log_id.unwrap().index,u64::MAX);
+        assert!(max_log.verify_startup_state(&max_state).await.is_err());
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn actual_live_horizon_rejects_all_durable_write_boundaries(){
+        use crate::live_horizon::LiveHorizon;
+        use openraft::{entry::RaftEntry,storage::{RaftLogStorage,IOFlushed},RaftLogReader,impls::Vote};
+        fn e(term:u64,index:u64)->EntryOf<MetaConfig>{EntryOf::<MetaConfig>::new_blank(LogId::new(LeaderId{term,node_id:0},index))}
+        let c=config();let permits=Arc::new(Semaphore::new(2));let factory_permits=permits.clone();
+        let builder=NativeSuiteBuilder::new(CanonicalLogCodec::new(c.entry),c.log,permits,
+            move|fresh|create(fresh,c,factory_permits.clone())).unwrap();
+        let cap=LiveHorizon::new(3,2).unwrap();
+        let(_guard,mut log,mut state)=builder.build().await.unwrap();
+        log.arm_live(&state,cap).await.unwrap();
+        let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();
+        assert!(log.append(vec![e(0,0),e(1,1),e(1,2),e(1,3),e(1,4)],IOFlushed::signal(tx)).await
+            .unwrap_err().to_string().contains("horizon exhausted"));
+        assert!(rx.await.unwrap().is_err());
+        assert!(log.get_log_state().await.unwrap().last_log_id.is_none());
+        assert!(log.save_vote(&Vote::new(3,0)).await.is_err());
+        assert!(log.read_vote().await.unwrap().is_none());
+        assert!(log.save_committed(Some(e(1,4).log_id())).await.is_err());
+        assert!(log.read_committed().await.unwrap().is_none());
+        assert!(log.purge(e(1,4).log_id()).await.is_err());
+        assert!(log.truncate_after(Some(e(1,4).log_id())).await.is_err());
+        assert!(log.get_log_state().await.unwrap().last_purged_log_id.is_none());
+        let valid=vec![e(0,0),e(1,1),e(2,2),e(2,3)];
+        let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();
+        log.append(valid.clone(),IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();
+        log.save_vote(&Vote::new(2,0)).await.unwrap();log.save_committed(Some(e(2,3).log_id())).await.unwrap();
+        state.apply(futures_util::stream::iter(valid.into_iter().map(|entry|Ok((entry,None))))).await.unwrap();
+        assert_eq!(state.applied_state().await.unwrap().0,Some(e(2,3).log_id()));
+        // Invalid snapshot cannot advance state beyond qualified live horizon,
+        // even though canonical physical staging retains the full u64 domain.
+        let candidate=state.fixture_snapshot(Some(e(2,4).log_id()),Default::default(),vec![]).await.unwrap();
+        assert!(state.install_snapshot(&candidate.meta,candidate.snapshot).await.unwrap_err().to_string().contains("horizon exhausted"));
+        assert_eq!(state.applied_state().await.unwrap().0,Some(e(2,3).log_id()));
+        assert!(state.apply(futures_util::stream::iter([Ok((e(2,4),None))])).await.unwrap_err().to_string().contains("horizon exhausted"));
+        assert!(state.applied_state().await.is_err()); // failed live apply quarantines same owner
+        assert!(log.get_log_state().await.is_err());
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn actual_streamed_snapshot_exact_bytes_and_original_local_selection(){
+        use crate::state_machine::SnapshotTransferSource;
+        let c=config();let permits=Arc::new(Semaphore::new(2));let factory_permits=permits.clone();
+        let builder=NativeSuiteBuilder::new(CanonicalLogCodec::new(c.entry),c.log,permits,
+            move|fresh|create(fresh,c,factory_permits.clone())).unwrap();
+        let(cluster,group)=builder.fixture_scope();let case=RenewalCase::new(cluster,group);
+        let(_leader_guard,_leader_log,mut leader)=builder.build().await.unwrap();
+        let(_target_guard,_target_log,mut target)=builder.build().await.unwrap();
+        let id=LogId::new(LeaderId{term:0,node_id:0},0);
+        let seed=leader.fixture_snapshot(Some(id),Default::default(),case.seed_records().unwrap()).await.unwrap();
+        leader.install_snapshot(&seed.meta,seed.snapshot).await.unwrap();
+        let receiver=target.snapshot_receiver(16).await.unwrap();
+        let foreign=leader.snapshot_receiver(16).await.unwrap();
+        assert!(!receiver.same_owner(&foreign));
+        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let meta=snapshot.meta;
+        let mut source=SnapshotTransferSource::prepare(snapshot.snapshot,c.snapshot.max_stream_bytes,16).unwrap();
+        assert!(source.artifact_bytes()>16);
+        let manifest=source.manifest().to_vec();let bytes=source.artifact_bytes();let digest=source.artifact_sha256();
+        assert!(receiver.begin(&meta,manifest.clone(),bytes+1,digest).await.is_err());
+        let broken=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();
+        let (_,chunk)=source.next_chunk().unwrap().unwrap();
+        assert!(broken.chunk(1,chunk.clone()).await.is_err());
+        assert_eq!(target.applied_state().await.unwrap().0,None);
+        // Raw wrong hash cannot be treated as the canonical domain digest
+        // or as a complete valid artifact. Physical stage remains unselected.
+        let mut wrong=digest;wrong[0]^=1;
+        let mut receive=receiver.begin(&meta,manifest.clone(),bytes,wrong).await.unwrap();
+        receive=receive.chunk(0,chunk).await.unwrap();
+        while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
+        assert!(receive.finish().await.err().unwrap().to_string().contains("raw artifact digest mismatch"));
+        assert_eq!(target.applied_state().await.unwrap().0,None);
+        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();
+        let mut source=SnapshotTransferSource::prepare(snapshot.snapshot,c.snapshot.max_stream_bytes,16).unwrap();
+        let mut receive=receiver.begin(&meta,manifest,bytes,digest).await.unwrap();
+        while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
+        let owned=receive.finish().await.unwrap();
+        target.install_snapshot(&meta,owned).await.unwrap();
+        assert_eq!(target.applied_state().await.unwrap().0,Some(id));
+        assert_eq!(leader.qualification_records().await.unwrap(),target.qualification_records().await.unwrap());
+        assert_eq!(target.get_current_snapshot().await.unwrap().unwrap().meta,meta);
     }
 
     impl ApplicationCase<StateMachine> for RenewalCase {
