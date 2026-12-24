@@ -62,10 +62,24 @@ final class IndependentFrozenStageNativePublication {
         processes.allowCatalog(CATALOG, "default");
         processes.configureStageStorage(storage);
         processes.enableOrdinaryWriteReceipts();
+        if (!managedDataset) processes.enableBlobExtentFixtureWorkers();
         processes.startCoordinatorAndFirstWorker();
+        if (!managedDataset) processes.startSecondWorker();
         processes.enrollOrdinaryWorkers();
         var destination = createSources(storage, processes);
-        var enrollment = enrollFrozenStage(root, storage, processes, destination, false);
+        if (!managedDataset) {
+            // The legacy governed FILE source is independent of its managed Blob target.
+            // Freeze the target's actual zero-version source before any new P2 write.
+            processes.command("CREATE TABLE " + CATALOG
+                    + ".default.records (id BIGINT, payload STRUCT(data VARBINARY, uri VARCHAR))"
+                    + " WITH ('lance.blob.managed'='true', 'lance.blob.column.payload'='true')",
+                    ResultProtocol.GRPC_TLS);
+            var report = root.resolve("allocated-replay-copy-target.json");
+            var cohort = IndependentLancePartitionDatasetE2ETest.originalGenesisFixtureCohort(
+                    processes.metadataDataSource(), CATALOG, storage.directEndpoint(), true, report);
+            processes.enrollBlobExtentFixture(cohort, report);
+        }
+        var enrollment = enrollFrozenStage(root, storage, processes, destination, !managedDataset);
         var scope = enrollment.scope();
         var worker = enrollment.worker();
         long bootstrapCoordinator = processes.coordinatorPid();
@@ -373,14 +387,17 @@ final class IndependentFrozenStageNativePublication {
         var db = processes.metadataDataSource();
         var flight = ResultProtocol.GRPC_TLS;
         String table = CATALOG + ".default.records";
-        processes.command("CREATE TABLE " + table + " (id BIGINT, payload STRUCT(data VARBINARY, uri VARCHAR))"
-                + " WITH ('lance.blob.managed'='true', 'lance.blob.column.payload'='true')", flight);
         OriginalBlobAdmissionEvidence.install(db);
         // The same-tenant writer can publish a literal to this target. The SDK checks row 101 below.
         try (var connection = processes.openInsertOnlyJdbc(); var writer = connection.createStatement()) {
             writer.execute("INSERT INTO " + table + " SELECT CAST(101 AS BIGINT), "
                     + "ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR))");
         }
+        var first = IndependentLancePartitionDatasetE2ETest.extentFixtureSnapshot(db, CATALOG, 1);
+        IndependentLancePartitionDatasetE2ETest.requireDirectGenesisFixture(db, first.membershipId());
+        IndependentLancePartitionDatasetE2ETest.requireExactExtentFixtureObjects(
+                db, first.membershipId(), storage.objects(), storage.managedBucket(), true);
+        IndependentLancePartitionDatasetE2ETest.requireExtentIndependentObservation(db, first.membershipId());
         var rejected = processes.executeSql("INSERT INTO " + table + " SELECT CAST(202 AS BIGINT), "
                 + "ROW(data => CAST(NULL AS VARBINARY), uri => 's3://unbound/object')", flight);
         assertThat(rejected.exitCode()).isNotZero();
@@ -410,6 +427,8 @@ final class IndependentFrozenStageNativePublication {
                         && PublishedLanceSchemaOracle.retainedFileCommitted(db, execution, source.fingerprint()));
         PublishedLanceSchemaOracle.verifyFileCopy(db, CATALOG, storage,
                 root.resolve("copied-file-snapshot"), source, execution, original, 2);
+        var second = IndependentLancePartitionDatasetE2ETest.extentFixtureSnapshot(db, CATALOG, 2);
+        requireTypedReplayCopy(db, storage, first, second, 2);
         String statementSql = "INSERT INTO " + table + " SELECT CAST(303 AS BIGINT), BLOB_SLICE('"
                 + CATALOG + ".default." + TABLE + "', '" + COLUMN + "', " + source.version()
                 + ", '" + reference.publicationId() + "')";
@@ -419,6 +438,8 @@ final class IndependentFrozenStageNativePublication {
                         db, command.queryId(), source.fingerprint()));
         PublishedLanceSchemaOracle.verifyFileCopy(db, CATALOG, storage,
                 root.resolve("sql-copied-file-snapshot"), source, command.queryId(), original, 3);
+        var third = IndependentLancePartitionDatasetE2ETest.extentFixtureSnapshot(db, CATALOG, 3);
+        requireTypedReplayCopy(db, storage, second, third, 3);
         rejectUnauthorizedCopies(processes, statementSql, reference.publicationId(), source.fingerprint());
         try (var connection = processes.openJdbc(); var statement = connection.createStatement();
                 var rows = statement.executeQuery("SELECT id FROM " + table + " ORDER BY id")) {
@@ -430,6 +451,19 @@ final class IndependentFrozenStageNativePublication {
             assertThat(rows.getLong(1)).isEqualTo(303);
             assertThat(rows.next()).isFalse();
         }
+    }
+
+    private static void requireTypedReplayCopy(javax.sql.DataSource db, IndependentStageStorage storage,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot prior,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot current, long rows) throws Exception {
+        IndependentLancePartitionDatasetE2ETest.requireExtentFixtureRowCount(
+                db, current.membershipId(), prior.membershipId(), rows, true);
+        IndependentLancePartitionDatasetE2ETest.requireExactExtentFixtureObjects(
+                db, current.membershipId(), storage.objects(), storage.managedBucket(), true);
+        IndependentLancePartitionDatasetE2ETest.requireExtentIndependentObservation(db, current.membershipId());
+        assertThat(IndependentLancePartitionDatasetE2ETest.extentFixtureRoot(db, current.membershipId())
+                .getParentPackSha256()).isEqualTo(IndependentLancePartitionDatasetE2ETest
+                        .extentFixtureRoot(db, prior.membershipId()).getPackSha256());
     }
 
     private static void rejectUnauthorizedCopies(IndependentLocalProcesses processes, String sql,

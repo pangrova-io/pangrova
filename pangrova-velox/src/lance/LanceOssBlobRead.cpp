@@ -296,14 +296,34 @@ std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateO
 #endif
 }
 
+// Extend only the original bounded parent roster, preserving exact ordered
+// deduplication across the selected descriptor and detached payload receipts.
+#if defined(PANGROVA_LINK_OSS_READER)
+static void appendTypedRetainedMediaOwners(std::vector<const pb::LanceReadObjectReceipt*>& roster,
+    const pb::LanceBlobAppendBase& base, const pb::OriginalArrowRetainedMediaInput& media) {
+  require(closure_profile::extentRetainedMediaParent(media, base, media.execution_id()));
+  const auto add = [&](const pb::LanceReadObjectReceipt& receipt) {
+    const auto found = std::find_if(roster.begin(), roster.end(), [&](const auto* original) {
+      return original->relative_path() == receipt.relative_path();
+    });
+    if (found == roster.end()) roster.push_back(&receipt);
+    else require((*found)->SerializeAsString() == receipt.SerializeAsString());
+  };
+  for (const auto& receipt : media.selection().descriptor_objects()) add(receipt);
+  add(media.payload());
+  require(roster.size() <= 642);
+}
+#endif
+
 void withQualifiedOssBlobAppendParent(const protocol::v2::LanceBlobAppendBase& base,
     const protocol::v2::CatalogExecutionBinding& catalog, const std::string& tenant,
     const std::string& datasetUri, const std::string& ownerSha256, uint64_t deadlineEpochMs,
     const std::string& localStorage, const std::function<void(std::span<LanceCJoinedReadOwner>)>& call,
-    const protocol::v2::LanceBlobExtentSuccessorWitness* successor) {
+    const protocol::v2::LanceBlobExtentSuccessorWitness* successor,
+    const protocol::v2::OriginalArrowRetainedMediaInput* retained) {
 #if !defined(PANGROVA_LINK_OSS_READER)
   (void)base; (void)catalog; (void)tenant; (void)datasetUri; (void)ownerSha256;
-  (void)deadlineEpochMs; (void)localStorage; (void)call; (void)successor;
+  (void)deadlineEpochMs; (void)localStorage; (void)call; (void)successor; (void)retained;
   throw std::invalid_argument("Original OSS Blob APPEND requires the linked V4 read owner");
 #else
   pb::ObjectStoreExecutionBinding storage;
@@ -338,6 +358,7 @@ void withQualifiedOssBlobAppendParent(const protocol::v2::LanceBlobAppendBase& b
     for (const auto& member : base.receipts().objects()) parent.push_back(&member);
     if (base.has_segment_manifest()) parent.push_back(&base.segment_manifest());
   }
+  if (retained) { require(successor != nullptr); appendTypedRetainedMediaOwners(parent, base, *retained); }
   try {
     LanceOriginalReadOwners owners(LanceOriginalReadOwners::OssBlobAppendParentTag{}, base.snapshot(), original,
         parent, storage, tenant, lease, deadlineEpochMs, Lease::Deadline::max(),
@@ -414,6 +435,7 @@ std::string runQualifiedOssBlobAppendCandidate(const protocol::v2::LanceBlobCand
     for (const auto& member : base.receipts().objects()) parent.push_back(&member);
     if (base.has_segment_manifest()) parent.push_back(&base.segment_manifest());
   }
+  if (successor && selection.has_retained_media()) appendTypedRetainedMediaOwners(parent, base, selection.retained_media());
   std::vector<const pb::LanceReadObjectReceipt*> candidate{&selection.manifest(), &selection.transaction()};
   for (const auto& member : selection.data_and_media()) candidate.push_back(&member);
   if (selection.has_segment_manifest()) candidate.push_back(&selection.segment_manifest());

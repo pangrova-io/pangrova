@@ -572,6 +572,79 @@ mod successor_stage_tests {
     }
 
     #[test]
+    fn original_detached_media_requires_both_actual_sparse_members_and_frozen_parent() {
+        use crate::canonical::pangrova::protocol::v2::{LanceBlobAppendBase,LanceBlobSelection,
+            LanceBlobMemberProof,LanceBlobPlanResult,LanceBlobDescriptor,LanceBlobPlacement,
+            OriginalArrowRetainedMediaInput,LancePartitionReadReceipts};
+        use crate::blob::member_root::Reference;
+        let parent=source(1,[1;32],2);
+        let scope=blob_extent_scope(&parent).unwrap();
+        let data=receipt(&parent,"data/descriptor.lance",64,hash(b"descriptor"),"data-version");
+        let payload=receipt(&parent,"_blobs/detached.bin",128,hash(b"payload"),"payload-version");
+        let make_member=|r:&LanceReadObjectReceipt,role|Member{relative_path:r.relative_path.clone(),
+            role,created_version:1,created_intent:[1;32],size:r.revision.as_ref().unwrap().size_bytes.unwrap(),
+            receipt:hash(&r.encode_to_vec())};
+        let reference=Reference::build(scope,1,[1;32],&[make_member(&data,3),make_member(&payload,4)]).unwrap();
+        let proof=|r:&LanceReadObjectReceipt,role|LanceBlobMemberProof{relative_path:r.relative_path.clone(),role,
+            created_version:1,created_intent_sha256:vec![1;32],
+            sparse_proof:reference.prove(&r.relative_path).unwrap().encode().unwrap()};
+        let pack_hash=hash(b"pack");
+        let pack=receipt(&parent,&format!("_pangrova/blob-extents/{}/{}.bin",parent.membership_id,hex_digest(&pack_hash)),
+            128,pack_hash,"pack-version");
+        let root=LanceBlobExtentRoot{format_version:1,source_scope_sha256:scope.to_vec(),version:1,rows:1,
+            blob_field_id:Some(7),data_objects:2,data_bytes:192,publication_intent_sha256:vec![1;32],
+            member_root_sha256:reference.root.commitment().to_vec(),pack_bytes:128,pack_index_bytes:32,
+            pack_sha256:pack_hash.to_vec(),pack_index_sha256:hash(b"pack-index").to_vec(),
+            row_root_sha256:hash(b"rows").to_vec(),..Default::default()};
+        let manifest=receipt(&parent,&parent.manifest_relative_path,parent.size_bytes,hash(b"manifest"),"manifest-version");
+        let semantic=hash(b"semantic");
+        let base=LanceBlobAppendBase{snapshot:Some(parent.clone()),rows:1,blob_field_id:Some(7),
+            semantic_schema_sha256:semantic.to_vec(),closure_profile:2,extent_root:Some(root.clone()),
+            extent_pack:Some(pack.clone()),receipts:Some(LancePartitionReadReceipts{manifest:Some(manifest.clone()),
+                closure_profile:2,..Default::default()}),..Default::default()};
+        let selection=LanceBlobSelection{accepted_snapshot:Some(parent.clone()),manifest:Some(manifest),
+            closure_profile:2,extent_role_sha256:vec![9;32],extent_root:Some(root),extent_pack:Some(pack),
+            descriptor_objects:vec![data.clone()],member_proofs:vec![proof(&data,3)],field_id:7,field_name:"payload".into(),
+            semantic_schema_sha256:Some(checksum(semantic)),stable_row_id:0,object_read_budget_bytes:1024,metadata_budget_bytes:65536,decoded_byte_budget:1024,
+            selected_membership_sha256:Some(checksum(crate::table::managed_reference::lance_object_membership_digest(
+                &parent.dataset_uri,&parent.exact_revision_scope_sha256,&[data.clone()]).unwrap())),..Default::default()};
+        let plan=LanceBlobPlanResult{selection_sha256:Some(checksum(hash(&selection.encode_to_vec()))),
+            sdk_joined:true,field_name:"payload".into(),blob_descriptor:Some(LanceBlobDescriptor{
+                placement:LanceBlobPlacement::Managed as i32,relative_path:payload.relative_path.clone(),
+                length:128,expected_object_bytes:Some(128),..Default::default()}),..Default::default()};
+        let media=OriginalArrowRetainedMediaInput{selection:Some(selection),original_plan:Some(plan),
+            payload:Some(payload.clone()),payload_member_proof:Some(proof(&payload,4)),range_offset:7,
+            range_length:32,range_sha256:Some(checksum(hash(b"range"))),destination_column:"payload".into(),
+            execution_id:"execution".into(),source_hold_id:"original-blob-write:execution:generation:0:attempt:retained-media".into(),
+            external_reference:false};
+        let validate=crate::ffi::blob::require_extent_retained_media;
+        assert!(validate(&base,&media).is_ok());
+        let mut bad=media.clone();bad.payload_member_proof=None;assert!(validate(&base,&bad).is_err());
+        let mut bad=media.clone();bad.payload_member_proof.as_mut().unwrap().role=3;assert!(validate(&base,&bad).is_err());
+        let mut bad=media.clone();bad.payload.as_mut().unwrap().revision.as_mut().unwrap().version_id="other".into();
+        assert!(validate(&base,&bad).is_err());
+        let mut bad=media.clone();bad.payload_member_proof.as_mut().unwrap().sparse_proof[3]^=1;
+        assert!(validate(&base,&bad).is_err());
+        let mut bad=media.clone();bad.selection.as_mut().unwrap().member_proofs[0].role=4;
+        assert!(validate(&base,&bad).is_err());
+        let mut bad=media.clone();bad.source_hold_id="wrong".into();assert!(validate(&base,&bad).is_err());
+        let mut bad=media.clone();bad.range_offset=127;assert!(validate(&base,&bad).is_err());
+        let mut reference=media.clone();reference.external_reference=true;assert!(validate(&base,&reference).is_ok());
+        let mut bad=base.clone();bad.closure_profile=0;assert!(validate(&bad,&media).is_err());
+        // Inline payload is exactly the original DATA descriptor carrier: no detached field.
+        let mut inline=media.clone();
+        inline.payload=Some(data.clone());inline.payload_member_proof=None;
+        let plan=inline.original_plan.as_mut().unwrap();
+        let d=plan.blob_descriptor.as_mut().unwrap();d.placement=LanceBlobPlacement::Inline as i32;
+        d.relative_path=data.relative_path.clone();d.length=64;d.expected_object_bytes=Some(64);
+        assert!(validate(&base,&inline).is_ok());
+        inline.external_reference=true;assert!(validate(&base,&inline).is_err());inline.external_reference=false;
+        inline.payload_member_proof=Some(proof(&data,3));assert!(validate(&base,&inline).is_err());
+        inline.payload_member_proof=None;inline.payload.as_mut().unwrap().revision.as_mut().unwrap().version_id="wrong".into();
+        assert!(validate(&base,&inline).is_err());
+    }
+
+    #[test]
     fn direct_create_pack_has_no_parent_and_reopens_as_first_typed_version() {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async{
             let parent=source(1,[1;32],2); let catalog=parent.catalog.as_ref().unwrap();

@@ -171,6 +171,8 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
                 held, proofs, actual)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> authority.selectOriginalExtent(another, identity, proofs))
                 .isInstanceOf(IllegalStateException.class);
+        verifyOriginalMediaOwner(authority, scope, another, key, identity,
+                SourceRetentionIdentity.from(reservation.baseSnapshot().orElseThrow()), proofs, expected);
         // The legacy reader never inherits the typed route or its pin.
         assertThatThrownBy(() -> authority.acceptedExactClosure(accepted)).isInstanceOf(IllegalStateException.class);
         authority.unpinRetainedSnapshot(key, identity, SnapshotPinOwner.forBlobRead(read));
@@ -181,6 +183,33 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
         assertThat(anchors.release(owner)).isTrue();
         assertThatThrownBy(() -> authority.selectOriginalExtent(scope, identity, proofs))
                 .isInstanceOf(ExecutionOwnerLostException.class);
+    }
+
+    private static void verifyOriginalMediaOwner(JdbcManagedSourceCatalog authority,
+            OriginalInputDefinitionScope scope, OriginalInputDefinitionScope another,
+            org.pangrova.connector.api.metadata.SourceTableKey key, SourceRetentionIdentity identity,
+            SourceRetentionIdentity historical, List<LanceBlobMemberProof> proofs,
+            List<LanceReadObjectReceipt> expected) {
+        // An existing ordinary BlobRead pin is not the original retained-media APPEND owner.
+        assertThatThrownBy(() -> authority.selectOriginalExtentMedia(scope, identity, proofs))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> authority.pinOriginalExtentMedia(scope, historical))
+                .isInstanceOf(RuntimeException.class);
+        var held = authority.pinOriginalExtentMedia(scope, identity);
+        assertThat(held.snapshot().reference().membershipId()).isEqualTo(identity.membershipId());
+        var selected = authority.selectOriginalExtentMedia(scope, identity, proofs);
+        assertThat(selected.receipts()).containsExactlyElementsOf(expected);
+        assertThatThrownBy(() -> authority.selectOriginalExtentMedia(another, identity, proofs))
+                .isInstanceOf(IllegalStateException.class);
+        var altered = proofs.get(0).toBuilder().setCreatedIntentSha256(ByteString.fromHex("0".repeat(64))).build();
+        assertThatThrownBy(() -> authority.selectOriginalExtentMedia(scope, identity, List.of(altered)))
+                .isInstanceOf(RuntimeException.class);
+        authority.unpinRetainedSnapshot(key, identity, SnapshotPinOwner.forOriginalRetainedMedia(scope.executionId()));
+        assertThatThrownBy(() -> authority.selectOriginalExtentMedia(scope, identity, proofs))
+                .isInstanceOf(IllegalStateException.class);
+        // Releasing media ownership leaves the ordinary query hold intact.
+        assertThat(authority.selectOriginalExtent(scope, identity, proofs).receipts())
+                .containsExactlyElementsOf(expected);
     }
 
     /** Actual catalog owner contracts on synthetic accepted metadata; no signed provider operation is implied. */

@@ -175,9 +175,6 @@ public final class LanceOriginalInputCohort {
             throw new IllegalStateException("Blob stage requires the durable original input allocation");
         }
         var allocation = original.getOriginalInputAllocation();
-        if (extentParent.isPresent() && allocation.hasRetainedMedia()) {
-            throw new IllegalArgumentException("Extent successor requires independently qualified retained media");
-        }
         if (fragments.isEmpty() || fragments.size() > MAX_WINNERS) {
             throw new IllegalStateException("Blob stage requires its complete bounded elected input cohort");
         }
@@ -235,7 +232,11 @@ public final class LanceOriginalInputCohort {
         var request = builder.build();
         if (allocation.hasRetainedMedia()) {
             var media = allocation.getRetainedMedia();
-            NativeLanceBlobCodec.requireOriginalInputParent(media, original, parent.orElseThrow());
+            if (extentParent.isPresent()) {
+                NativeLanceBlobCodec.requireOriginalExtentInputParent(media, original, extentParent.orElseThrow());
+            } else {
+                NativeLanceBlobCodec.requireOriginalInputParent(media, original, parent.orElseThrow());
+            }
             if (rows != 1 || winners.size() != 1 || !media.getExecutionId().equals(queryId)
                     || media.getRangeLength() > grant.stageBytes() - bytes) {
                 throw new IllegalArgumentException("Retained media differs from its original singleton winner grant");

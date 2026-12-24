@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.OriginalBlobCreateScope;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
@@ -40,6 +41,15 @@ public final class LanceBlobExtentProfile {
                 snapshot.acceptedOriginRevision(), snapshot.tenant(), snapshot.tableId(), snapshot.generation(),
                 snapshot.datasetUri(), snapshot.schemaSha256(),
                 HexFormat.of().parseHex(snapshot.exactRevisionScopeSha256()));
+    }
+
+    /** Same canonical source scope from the original empty definition before write reservation. */
+    public static byte[] sourceScope(OriginalBlobCreateScope creation) {
+        var table = creation.table();
+        var deployment = creation.deployment();
+        return sourceScope(deployment.catalog(), deployment.incarnation(), deployment.revision(),
+                table.key().tenant(), table.tableId(), table.generation(), table.datasetUri(), table.schemaSha256(),
+                HexFormat.of().parseHex(creation.exactRevisionScopeSha256()));
     }
 
     /** Exactly the same stable source domain, from a real CREATE allocation, not a parent. */
@@ -290,10 +300,11 @@ public final class LanceBlobExtentProfile {
             CatalogExecutionBinding catalog, String datasetUri, String scope) {
         if (input.getClosureProfileValue() != 2 || !input.hasAppendBase() || input.hasCreateReservation()
                 || !input.hasAllocation()
-                || input.getAllocation().hasRetainedMedia()
+                || (input.getAllocation().hasRetainedMedia() && input.getAllocation().hasRetainedFile())
                 || input.getMetadataBytes() < MAX_PACK_BYTES) throw unsupported();
-        if (input.getAllocation().hasRetainedFile() && input.getAppendBase().getClosureProfileValue() != 2) {
-            throw new IllegalArgumentException("Retained FILE requires an already typed accepted APPEND parent");
+        if ((input.getAllocation().hasRetainedFile() || input.getAllocation().hasRetainedMedia())
+                && input.getAppendBase().getClosureProfileValue() != 2) {
+            throw new IllegalArgumentException("Retained input requires an already typed accepted APPEND parent");
         }
         return requireExtentParent(input.getAppendBase(), catalog, datasetUri, scope);
     }
@@ -310,6 +321,7 @@ public final class LanceBlobExtentProfile {
             }
             var allocation = value.getInput().getAllocation();
             if (allocation.hasRetainedMedia()) {
+                if (allocation.getRetainedMedia().hasPayloadMemberProof()) throw unsupported();
                 requireLegacyBlobSelection(allocation.getRetainedMedia().getSelection());
             }
             if (allocation.hasRetainedFile()) {
@@ -338,6 +350,7 @@ public final class LanceBlobExtentProfile {
             requireLegacyAppend(value.getAppendBase());
         }
         if (value.hasRetainedMedia()) {
+            if (value.getRetainedMedia().hasPayloadMemberProof()) throw unsupported();
             requireLegacyBlobSelection(value.getRetainedMedia().getSelection());
         }
         if (value.hasRetainedFile()) {

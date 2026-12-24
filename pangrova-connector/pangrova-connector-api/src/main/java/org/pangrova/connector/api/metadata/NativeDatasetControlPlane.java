@@ -40,6 +40,11 @@ public interface NativeDatasetControlPlane {
         throw new UnsupportedOperationException("Realtime event initialization is not qualified");
     }
 
+    /** Version-zero managed Blob first write requires its actual signed source and Worker cohort. */
+    default boolean supportsOriginalBlobExtentCreate(ConnectorSession session, OriginalBlobCreateScope scope) {
+        return false;
+    }
+
     /** Typed accepted Blob APPEND is qualified only by its actual original Native owner and Worker cohort. */
     default boolean supportsOriginalBlobExtentAppend(ConnectorSession session, AcceptedSourceSnapshot accepted) {
         return false;

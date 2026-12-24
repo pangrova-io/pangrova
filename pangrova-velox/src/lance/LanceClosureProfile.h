@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pangrova/protocol/v2/runtime.pb.h"
+#include <algorithm>
 
 namespace pangrova::lance::closure_profile {
 
@@ -47,7 +48,8 @@ inline bool legacy(const protocol::v2::LanceBlobStageInputRequest& value) {
   const auto& allocation = value.allocation();
   return value.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_LEGACY &&
       !value.has_create_reservation() && (!value.has_append_base() || legacy(value.append_base())) &&
-      (!allocation.has_retained_media() || legacy(allocation.retained_media().selection())) &&
+      (!allocation.has_retained_media() || (legacy(allocation.retained_media().selection()) &&
+       !allocation.retained_media().has_payload_member_proof())) &&
       (!allocation.has_retained_file() || legacy(allocation.retained_file().source_snapshot()));
 }
 
@@ -137,10 +139,80 @@ inline bool successorWitness(const protocol::v2::LanceBlobAppendBase& base,
       value.ByteSizeLong() <= 16ULL * 1024 * 1024;
 }
 
+// Same accepted table/source and detached MEDIA proof; the Rust original
+// owner independently verifies the committed member and reselects the SDK cell.
+inline bool extentRetainedMedia(const protocol::v2::OriginalArrowRetainedMediaInput& media,
+    const protocol::v2::AcceptedSourceSnapshotRef& parent, const std::string& execution) {
+  using namespace protocol::v2;
+  const auto& selection = media.selection();
+  const auto& plan = media.original_plan();
+  const auto& descriptor = plan.blob_descriptor();
+  if (!media.GetReflection()->GetUnknownFields(media).empty() || !extentSelection(selection) ||
+      selection.accepted_snapshot().SerializeAsString() != parent.SerializeAsString() ||
+      (!parent.dataset_uri().starts_with("s3://") && !parent.dataset_uri().starts_with("oss://")) ||
+      (media.external_reference() && (!parent.dataset_uri().starts_with("s3://") ||
+       descriptor.placement() != LANCE_BLOB_PLACEMENT_MANAGED)) ||
+      !media.has_payload() ||
+      !media.has_original_plan() || !plan.sdk_joined() || plan.is_null() || !plan.has_blob_descriptor() ||
+      descriptor.has_base_id() ||
+      descriptor.relative_path() != media.payload().relative_path() ||
+      media.range_length() == 0 || media.range_length() > 64ULL * 1024 * 1024 - 64 * 1024 ||
+      media.range_offset() > descriptor.length() || media.range_length() > descriptor.length() - media.range_offset() ||
+      execution.empty() || media.execution_id() != execution ||
+      media.source_hold_id() != "original-blob-write:" + execution + ":generation:0:attempt:retained-media" ||
+      media.destination_column().empty() || media.destination_column() != selection.field_name() ||
+      media.range_sha256().algorithm() != Checksum::ALGORITHM_SHA256 || media.range_sha256().digest().size() != 32) {
+    return false;
+  }
+  for (const auto& proof : selection.member_proofs()) {
+    if (proof.role() != 3) return false;
+  }
+  const auto sameCarrier = std::find_if(selection.descriptor_objects().begin(), selection.descriptor_objects().end(),
+      [&](const auto& receipt) { return receipt.relative_path() == media.payload().relative_path(); });
+  if (descriptor.placement() == LANCE_BLOB_PLACEMENT_INLINE) {
+    return !media.has_payload_member_proof() && media.payload().relative_path().starts_with("data/") &&
+        sameCarrier != selection.descriptor_objects().end() &&
+        sameCarrier->SerializeAsString() == media.payload().SerializeAsString();
+  }
+  return descriptor.placement() == LANCE_BLOB_PLACEMENT_MANAGED &&
+      media.has_payload_member_proof() && media.payload_member_proof().role() == 4 &&
+      media.payload_member_proof().relative_path() == media.payload().relative_path() &&
+      media.payload().relative_path().starts_with("_blobs/") && sameCarrier == selection.descriptor_objects().end();
+}
+
+inline bool extentRetainedMediaParent(const protocol::v2::OriginalArrowRetainedMediaInput& media,
+    const protocol::v2::LanceBlobAppendBase& parent, const std::string& execution) {
+  const auto& selection = media.selection();
+  return successorParent(parent) && extentRetainedMedia(media, parent.snapshot(), execution) &&
+      selection.extent_root().SerializeAsString() == parent.extent_root().SerializeAsString() &&
+      selection.extent_pack().SerializeAsString() == parent.extent_pack().SerializeAsString() &&
+      selection.manifest().SerializeAsString() == parent.receipts().manifest().SerializeAsString() &&
+      selection.field_id() == parent.blob_field_id();
+}
+
+inline bool extentStageMedia(const protocol::v2::LanceBlobStageInputRequest& value) {
+  return !value.allocation().has_retained_media() ||
+      (!value.allocation().has_retained_file() && value.rows() == 1 && value.winners_size() == 1 &&
+       value.allocation().maximum_rows() == 1 && extentRetainedMediaParent(value.allocation().retained_media(),
+          value.append_base(), value.winners(0).task_attempt().query_or_job_id()));
+}
+
+inline bool extentObserverMedia(const protocol::v2::LanceBlobCandidateObserveRequest& value) {
+  const auto& selection = value.selection();
+  const auto& stage = value.stage();
+  const auto& parent = selection.append_base();
+  return !selection.has_retained_media() ||
+      (!selection.has_retained_file() && stage.has_extent_successor_witness() &&
+       selection.inventory().rows() > parent.rows() && selection.inventory().rows() - parent.rows() == 1 &&
+       parent.snapshot().dataset_uri() == stage.dataset_uri() &&
+       parent.snapshot().tenant_id() == stage.security().tenant_id() &&
+       extentRetainedMediaParent(selection.retained_media(), parent, stage.execution_id()));
+}
+
 inline bool extentSuccessor(const protocol::v2::LanceBlobStageInputRequest& value) {
   return value.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
       value.has_append_base() && !value.has_create_reservation() && successorParent(value.append_base()) &&
-      !value.allocation().has_retained_media() && extentStageFile(value);
+      extentStageMedia(value) && extentStageFile(value);
 }
 
 inline bool createReservation(const protocol::v2::SourcePublicationReservation& value) {
@@ -180,7 +252,8 @@ inline bool legacy(const protocol::v2::LanceBlobCandidateObserveRequest& value) 
   return legacy(value.stage()) && legacy(selection.inventory()) &&
       selection.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_LEGACY &&
       !selection.has_create_reservation() && !selection.has_extent_pack() && (!selection.has_append_base() || legacy(selection.append_base())) &&
-      (!selection.has_retained_media() || legacy(selection.retained_media().selection())) &&
+      (!selection.has_retained_media() || (legacy(selection.retained_media().selection()) &&
+       !selection.retained_media().has_payload_member_proof())) &&
       (!selection.has_retained_file() || legacy(selection.retained_file().source_snapshot()));
 }
 
@@ -213,7 +286,7 @@ inline bool extentSuccessorObserver(const protocol::v2::LanceBlobCandidateObserv
       selection.closure_profile() == stage.closure_profile() && inventory.closure_profile() == stage.closure_profile() &&
       !stage.has_input() && !stage.has_extent_finalize() && stage.has_extent_successor_witness() &&
       selection.has_append_base() && !selection.has_create_reservation() && successorWitness(base, stage.extent_successor_witness()) &&
-      selection.has_extent_pack() && !selection.has_segment_manifest() && !selection.has_retained_media() &&
+      selection.has_extent_pack() && !selection.has_segment_manifest() && extentObserverMedia(value) &&
       extentObserverFile(value) && inventory.has_producer_extent_root() &&
       inventory.producer_extent_root().parent_pack_sha256() == base.extent_root().pack_sha256() &&
       inventory.rows() > base.rows() && inventory.rows() <= (1ULL << 32) && inventory.rows() - base.rows() <= 4096 &&

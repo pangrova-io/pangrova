@@ -108,12 +108,13 @@ public final class OriginalArrowInputStorageAuthority {
         return authority;
     }
 
-    /** Same original typed accepted source, never a generic flat or retained-media allocation. */
+    /** Same original typed accepted source, including only its exact supported retained input. */
     private static void requireExtentParent(LanceWriteBinding output, String executionId, String tenant, boolean oss,
             Map<String, String> properties, String prefix, Map<String, String> options) {
         var allocation = output.getOriginalInputAllocation();
         if (!output.getUnknownFields().asMap().isEmpty() || !allocation.getUnknownFields().asMap().isEmpty()
-                || output.hasOrdinaryFile() || allocation.hasRetainedMedia() || (oss && allocation.hasRetainedFile())
+                || output.hasOrdinaryFile() || (allocation.hasRetainedMedia() && allocation.hasRetainedFile())
+                || (oss && allocation.hasRetainedFile())
                 || output.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
                 || output.getExpectedReadVersion() < 1) {
             throw new IllegalArgumentException("Original typed Blob input requires its exact supported APPEND");
@@ -134,6 +135,13 @@ public final class OriginalArrowInputStorageAuthority {
             throw new IllegalArgumentException("Original typed Blob input differs from its accepted parent route");
         }
         OriginalArrowInputTaskPlan.requireUnissuedAllocation(output);
+        if (allocation.hasRetainedMedia()) {
+            var media = allocation.getRetainedMedia();
+            if (!media.getExecutionId().equals(executionId)) {
+                throw new IllegalArgumentException("Original typed retained media differs from its task owner");
+            }
+            org.pangrova.protocol.catalog.NativeLanceBlobCodec.requireOriginalInput(media, output);
+        }
         if (allocation.hasRetainedFile()) {
             org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.requireRetainedFile(
                     output, executionId, tenant);

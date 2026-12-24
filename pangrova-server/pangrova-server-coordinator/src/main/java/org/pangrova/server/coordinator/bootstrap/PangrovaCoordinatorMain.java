@@ -110,8 +110,7 @@ public final class PangrovaCoordinatorMain {
                     .ifPresent(bootstrap::configureNativeIndexOutput);
             CoordinatorGeneratedAnnModelDeployment.load(args, coordinatorArtifact)
                     .ifPresent(bootstrap::configureGeneratedAnnModel);
-            CoordinatorBlobExtentDeployment.load(args, coordinatorArtifact)
-                    .ifPresent(bootstrap::configureBlobExtent);
+            configureBlobExtent(args, bootstrap);
             VerifiedRoleDeployment.icebergOssGeneratedSource(args, coordinatorArtifact, java.util.Optional.empty())
                     .ifPresent(bootstrap::configureIcebergOssGeneratedSource);
             CoordinatorGeneratedValuesReadDeployment.load(args, coordinatorArtifact)
@@ -145,6 +144,15 @@ public final class PangrovaCoordinatorMain {
         CoordinatorRetainedStageFileDeployment.load(args,
                 VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
                 .ifPresent(bootstrap::configureRetainedStageFileRead);
+    }
+
+    /** Packaged and embedded hosts verify the identical source-scoped extent release and running artifact. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void configureBlobExtent(String[] args, CoordinatorBootstrap bootstrap)
+            throws java.io.IOException, java.net.URISyntaxException {
+        CoordinatorBlobExtentDeployment.load(args,
+                VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
+                .ifPresent(bootstrap::configureBlobExtent);
     }
 
     private static void configureLanceOssStableMutation(String[] args, CoordinatorBootstrap bootstrap,

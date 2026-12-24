@@ -125,6 +125,17 @@ final class LanceCatalogStore {
         return table;
     }
 
+    org.pangrova.connector.api.metadata.OriginalBlobCreateScope originalBlobCreateScope(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, LanceTableHandle table) {
+        requireCatalog(scope.table().catalog());
+        if (!(authority instanceof org.pangrova.protocol.catalog.SourceExactClosureAuthority exact)) {
+            throw new IllegalStateException("Original Blob CREATE scope owner is unavailable");
+        }
+        var original = exact.originalBlobCreateScope(scope, state(table));
+        LanceSnapshotResolver.requireExactEmptyDefinition(decode(original.table()), table);
+        return original;
+    }
+
     /** One current accepted original Blob owner, explicit profile for either remote provider. */
     org.pangrova.protocol.catalog.SourceExactClosureAuthority.OriginalBlobAppendBase originalBlobAppendBase(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, LanceTableHandle table) {
@@ -137,26 +148,6 @@ final class LanceCatalogStore {
             throw new IllegalStateException("Original Blob APPEND profile differs from the exact selected table");
         }
         return base;
-    }
-
-    Snapshot originalOssBlobAppendDefinition(org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
-            LanceTableHandle table) {
-        requireCatalog(scope.table().catalog());
-        if (!(authority instanceof LanceSourceDefinitions.Blob original)) {
-            throw new IllegalStateException("Private original OSS Blob APPEND definition owner is unavailable");
-        }
-        var accepted = original.loadOriginalOssBlobAppendDefinition(scope).orElseThrow();
-        var base = accepted.table();
-        var expected = state(table);
-        if (!base.key().equals(expected.key()) || !base.tableId().equals(expected.tableId())
-                || !base.datasetUri().equals(expected.datasetUri()) || base.version() != expected.version()
-                || base.generation() != expected.generation() || base.revision() != expected.revision()
-                || base.rows() != expected.rows() || !java.security.MessageDigest.isEqual(
-                        base.schemaSha256(), expected.schemaSha256())
-                || !java.security.MessageDigest.isEqual(expected.payload(), base.payload())) {
-            throw new IllegalArgumentException("Original OSS Blob APPEND definition is no longer current");
-        }
-        return new Snapshot(decode(accepted.table()), accepted.reference());
     }
 
     Snapshot originalOssBlobReadDefinition(org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,

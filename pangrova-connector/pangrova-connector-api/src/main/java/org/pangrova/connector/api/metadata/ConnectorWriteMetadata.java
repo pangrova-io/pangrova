@@ -62,6 +62,13 @@ public interface ConnectorWriteMetadata {
         return table.sqlOriginalInputLimits();
     }
 
+    /** Check an exact original-input target before preparing any source or issuing a write. */
+    @org.pangrova.common.api.annotation.Experimental
+    default void requireOriginalInputWriteQualification(ConnectorSession session, ConnectorTableHandle table,
+            boolean retained) {
+        throw new UnsupportedOperationException("Original input write is unavailable");
+    }
+
     /** Internal first-write allocation for the connector's original durable declaration.
      * Only the server-authored admitted write path supplies this bounded envelope. */
     @org.pangrova.common.api.annotation.Experimental

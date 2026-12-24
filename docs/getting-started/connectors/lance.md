@@ -465,10 +465,11 @@ CREATE TABLE lake_lance.sales.assets (
 );
 ```
 
-For the separately qualified extent-pack route, stop after the definition
-and complete source-scoped enrollment below before submitting the first
-INSERT. The example uses the original explicit managed declaration; ordinary
-CREATE TABLE AS SELECT does not carry these Blob properties and is unchanged.
+New managed Blob writes require the extent-pack publication profile (P2).
+Stop after the version-zero definition and complete source-scoped enrollment
+below before submitting the first INSERT. The example uses the original
+explicit managed declaration; ordinary CREATE TABLE AS SELECT does not
+carry these Blob properties and is unchanged.
 
 ```sql
 INSERT INTO lake_lance.sales.assets
@@ -481,16 +482,17 @@ values to the official writer. The SDK chooses placement in file format
 struct is SQL NULL. A present struct with missing data or an external URI
 is rejected. A failed write does not advance the accepted version.
 
-On the existing legacy route, the table holds at most 4,096 rows. The Worker enforces a
-16 MiB batch limit including Arrow overhead. A statement can stage up to
+Historical legacy publications and already-issued legacy recovery retain
+the original 4,096-row bound. The Worker enforces a 16 MiB batch limit
+including Arrow overhead. A statement can stage up to
 16 Arrow objects, 8 MiB each and 16 MiB in total. The existing snapshot,
 staged input and output must each meet their corresponding object and byte
 budgets. Overwrite, row mutations and schema changes are unavailable for
 this profile.
 
-An independently signed, source-scoped extent-pack release is an explicit
-opt-in to the original managed publication owner. The source implements
-three distinct origins under that owner:
+Every new managed Blob write requires an independently signed, source-scoped
+extent-pack (P2) release under the original managed publication owner. The
+source implements three distinct P2 origins under that owner:
 
 - Direct CREATE uses a real allocated version-zero definition and the
   original CREATE reservation. The first accepted version is 1, with no
@@ -498,8 +500,12 @@ three distinct origins under that owner:
   4,096 rows, 256 data/media members and 256 MiB of data/media bytes;
   the original input, stage and pack budgets also apply.
 - First conversion from an accepted legacy snapshot reopens its complete
-  bounded legacy membership. A previously enrolled legacy attempt is
-  not upgraded.
+  bounded legacy membership within the original 4,096-row cumulative
+  conversion limit. Only original eager inputs are admitted for the first
+  conversion; retained media and FILE writes require an accepted P2 parent.
+  A previously issued, durably enrolled legacy (P1)
+  stage is recoverable only as that exact original attempt; a new P1
+  stage cannot be issued.
 - Typed APPEND reopens its exact accepted extent parent, with the same
   stable source scope and an actual prior pack receipt.
 
@@ -507,10 +513,16 @@ All three use the existing journal, preparation and publication CAS.
 The producer's transaction binds its actual Worker incarnation; an
 independent observer must be another currently qualified process. The
 producer freezes the original prefix receipts before sealing the exact
-versioned extent pack. The retired observer independently reopens that
-pack and the applicable original evidence before publication. A missing
-qualification does not authorize a typed write; the existing bounded legacy
-route is not silently reinterpreted as typed. No release is installed by
+versioned extent pack. After the producer stage retires, an independent
+observer reopens that pack and the applicable original evidence before publication. The original
+current definition or accepted parent and signed Worker cohort must be
+admitted before issuing write tasks, opening a retained source or issuing
+storage work. These are checked again
+against the durable original publication reservation. A missing, stale or
+mismatched qualification rejects the new write; it never selects P1 as a
+fallback. An empty version-zero table definition may still be allocated
+before its exact source is independently qualified. Historical P1 reads
+continue under their original exact owner. No release is installed by
 default, and source or component tests do not qualify a deployment.
 
 #### Provision an exact source-scoped extent qualification
@@ -627,7 +639,8 @@ The repository contains the source and formal fixture for this procedure,
 not an externally issued production acceptance. In particular, linked
 Native, actual provider and historical read acceptance are independent
 qualification requirements. Do not enable it using component-only reports.
-The existing legacy limits remain exact.
+The original legacy limits remain exact for historical P1 publications and
+previously issued P1 attempts; new writes do not start a P1 attempt.
 
 A qualified successor reopens the exact accepted parent and only
 root-reachable prior pack references. Discovery and verification reject
@@ -671,7 +684,8 @@ pack could become eligible only after a separately supported root replacement ac
 removes its last reference and all original holds and release receipts are proved.
 No such accepted-root replacement is admitted by this append profile.
 
-The independent candidate observer also records an additive V2 stable-row
+For historical legacy receipts and exact already-issued P1 recovery, the
+independent candidate observer also records an additive V2 stable-row
 segment commitment in its existing bounded field receipt (distinct from
 Lance's Blob v2 encoding). Each segment covers exactly 256 stable-ID facts,
 except the final partial segment; null and present empty media remain distinct.
@@ -766,7 +780,10 @@ the manifest and reads the exact object version. A later append does not
 change the selected version. A retired publication, replaced table or changed
 enrolled Worker fails the request. Discard any incomplete output and resolve
 the desired retained version again. This read path does not enable public OSS
-writes or SQL `BLOB_SLICE` on OSS.
+writes or SQL `BLOB_SLICE` on OSS. The separately admitted private
+same-parent OSS materialization path uses the current P2 retained source
+and the original qualified OSS Worker lease; it cannot create S3 External
+references or broaden public OSS admission.
 
 #### Copying a managed or inline Blob value
 
@@ -791,9 +808,17 @@ INSERT INTO lake_lance.sales.assets
 SELECT CAST(606 AS BIGINT), BLOB_SLICE('payload', 5, 3);
 ```
 
-Both forms require INSERT on the target and unrestricted SELECT on the
-source field. The server pins the source and verifies the selected bytes
-before publication. Supply columns in table order. Use literals or cast
+Both forms require an already accepted P2 destination, its current signed
+source-scoped role, INSERT on the target and unrestricted SELECT on the
+same current source field. There is no retained-input first-conversion
+fallback. The server checks the destination before pinning or reading
+the source. It retains the original write-owned hold and verifies the
+selected bytes before publication. Detached managed media carries an
+authenticated MEDIA member proof in `payload_member_proof` (field 11),
+against the accepted extent root. An inline value uses the original DATA
+proof and the exact same descriptor carrier receipt; field 11 must be
+absent. Both bind the original accepted parent, field, pack, manifest, held
+source and exact byte range. Supply columns in table order. Use literals or cast
 literals for the remaining values. A column list, FROM, filters and
 multiple slices are unsupported. The whole value or selected range must
 contain 1 to 67,043,328 bytes (64 MiB minus 64 KiB) and fit within a managed
@@ -826,17 +851,21 @@ INSERT INTO lake_lance.sales.assets
 SELECT CAST(909 AS BIGINT), BLOB_SLICE('payload', 8, 3, 23, 70001, 'external');
 ```
 
-The source must belong to the same table, column and current APPEND parent.
-The same size limits, INSERT privilege and unrestricted SELECT on the source
-column apply as for copying. The Worker reads the selected bytes to verify
+The source must belong to the same table, column and current accepted P2
+APPEND parent, with an exact authenticated managed MEDIA receipt. The same
+size limits, INSERT privilege and unrestricted SELECT on the source column
+apply as for copying. The Worker reads the selected bytes to verify
 the range. The SDK writes a new row without copying the payload into another
 media object. An independent Worker checks the physical descriptor and range
 against the original selection before publication.
 
 The descriptor contains a private locator bound to the original S3 receipt.
-Each accepted descendant retains the original object's ownership record
-and exact version after the write pin is released. `read_blob` and client
-media reads use that version even when another object has replaced the
+The successor retains the authenticated inherited member, not a new media
+object or a duplicated membership entry. Each accepted descendant retains
+the original object's ownership record and exact version after the write
+pin is released. Later successors independently verify that inherited
+receipt and resolved descriptor range when reopening an old partial tail.
+`read_blob` and client media reads use that version even when another object has replaced the
 current key. Keep historical S3 versions available. A missing version
 causes the read to fail. A generic SDK reader needs the corresponding
 receipt resolver to read the bytes through this locator.
@@ -885,9 +914,11 @@ The four-argument form of `BLOB_SLICE` copies a whole managed FILE that
 was published by an [exact Stage import](../catalogs/volumes-stages-files.md#stage-import-source-selection).
 Use it in the same single-row `INSERT ... SELECT` position as a Blob slice.
 The source and destination must be separate managed Lance tables on
-versioned S3. The destination must already have a published version. The
-deployment must include the independently signed retained FILE reader and
-the ordinary managed Blob writer.
+versioned S3. The destination must already have an accepted P2 version,
+and the deployment must include its signed extent writer role and the
+independently signed original retained FILE reader. The FILE retains its
+original exact published source identity; it is not relabeled as a typed
+Blob source.
 
 ```sql
 INSERT INTO lake.default.assets

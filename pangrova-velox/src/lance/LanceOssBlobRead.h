@@ -73,7 +73,8 @@ void withQualifiedOssBlobAppendParent(const protocol::v2::LanceBlobAppendBase& b
     const protocol::v2::CatalogExecutionBinding& catalog, const std::string& tenant,
     const std::string& datasetUri, const std::string& ownerSha256, uint64_t deadlineEpochMs,
     const std::string& localStorage, const std::function<void(std::span<LanceCJoinedReadOwner>)>& call,
-    const protocol::v2::LanceBlobExtentSuccessorWitness* successor = nullptr);
+    const protocol::v2::LanceBlobExtentSuccessorWitness* successor = nullptr,
+    const protocol::v2::OriginalArrowRetainedMediaInput* retained = nullptr);
 
 // Independent original APPEND observer; separate finite parent/candidate rosters
 // share the same original cumulative lease, retaining the existing caps.

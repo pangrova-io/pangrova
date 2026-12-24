@@ -434,19 +434,75 @@ pub(crate) async fn resolve_oss_retained_append_input(
     resolve_exact_retained_append_input(source, base, media).await
 }
 
+/// Require the same exact original typed parent, with descriptor DATA membership
+/// and the detached MEDIA receipt authenticated separately by the accepted root.
+pub(crate) fn require_extent_retained_media(base:&LanceBlobAppendBase,media:&OriginalArrowRetainedMediaInput)
+        ->Result<(),String>{
+    let parent=base.snapshot.as_ref().ok_or("Missing typed retained media parent")?;
+    let selection=media.selection.as_ref().ok_or("Missing typed retained media selection")?;
+    let root=base.extent_root.as_ref().ok_or("Missing original typed retained media root")?;
+    let receipts=base.receipts.as_ref().ok_or("Missing typed retained media manifest")?;
+    let payload=media.payload.as_ref().ok_or("Missing detached typed MEDIA receipt")?;
+    crate::table::managed_reference::validate_extent_snapshot(parent)?;
+    crate::blob::extent_pack_read::require_selection(selection)?;
+    let plan=media.original_plan.as_ref().ok_or("Missing retained media SDK plan")?;
+    let descriptor=plan.blob_descriptor.as_ref().ok_or("Missing retained media SDK descriptor")?;
+    let carrier=match LanceBlobPlacement::try_from(descriptor.placement){
+        Ok(LanceBlobPlacement::Managed)=>{
+            let proof=media.payload_member_proof.as_ref().ok_or("Missing detached typed MEDIA proof")?;
+            crate::blob::extent_pack_read::require_member(parent,root,payload,proof)?;
+            proof.role==4&&payload.relative_path.starts_with("_blobs/")
+                &&!selection.descriptor_objects.iter().any(|member|member.relative_path==payload.relative_path)
+        },
+        Ok(LanceBlobPlacement::Inline)=>media.payload_member_proof.is_none()&&payload.relative_path.starts_with("data/")
+            &&selection.descriptor_objects.contains(payload),
+        _=>false,
+    };
+    if !carrier||base.closure_profile!=2||!matches!(ordinary_provider(&parent.dataset_uri)?,Provider::S3|Provider::Oss)
+        ||selection.accepted_snapshot.as_ref()!=Some(parent)||selection.extent_root.as_ref()!=Some(root)
+        ||selection.extent_pack!=base.extent_pack||selection.manifest!=receipts.manifest
+        ||selection.field_id!=base.blob_field_id.ok_or("Missing original typed Blob field")?
+        ||selection.field_name!=media.destination_column||media.destination_column.is_empty()
+        ||selection.metadata_budget_bytes==0||selection.metadata_budget_bytes>METADATA_BUDGET
+        ||selection.decoded_byte_budget==0||selection.decoded_byte_budget>MAX_DECODED_BYTES as u64
+        ||selection.member_proofs.iter().any(|member|member.role!=3)
+        ||plan.selection_sha256.as_ref()!=Some(&checksum(&selection.encode_to_vec()))
+        ||plan.is_null||!plan.sdk_joined||plan.field_name!=selection.field_name
+        ||descriptor.base_id.is_some()
+        ||descriptor.relative_path!=payload.relative_path
+        ||media.range_offset.checked_add(media.range_length).is_none_or(|end|end>descriptor.length)
+        ||media.execution_id.is_empty()||media.source_hold_id!=format!(
+            "original-blob-write:{}:generation:0:attempt:retained-media",media.execution_id)
+        ||media.range_length==0||media.range_length>64*1024*1024-64*1024
+        ||selection.object_read_budget_bytes==0||selection.object_read_budget_bytes>MAX_BACKEND_BYTES
+        ||media.range_length.checked_mul(2).is_none_or(|bytes|bytes>selection.object_read_budget_bytes)
+        ||digest32(selection.semantic_schema_sha256.as_ref())?!=base.semantic_schema_sha256.as_slice()
+        ||(media.external_reference&&(!parent.dataset_uri.starts_with("s3://")
+            ||descriptor.placement!=LanceBlobPlacement::Managed as i32)) {
+        return Err("Typed retained media differs from its original held detached managed source".into());
+    }
+    digest32(media.range_sha256.as_ref())?;
+    Ok(())
+}
+
 async fn resolve_exact_retained_append_input(
     source: &impl BlobReadSource, base: &LanceBlobAppendBase,
     media: &OriginalArrowRetainedMediaInput,
 ) -> Result<RetainedBlobAppendInput, String> {
     let selection = media.selection.as_ref().ok_or("Missing original retained media selection")?;
-    crate::table::managed_reference::require_legacy_blob_selection(selection)?;
+    let typed=base.closure_profile==2;
     let parent = base.snapshot.as_ref().ok_or("Missing original retained media parent")?;
+    let payload = media.payload.as_ref().ok_or("Missing original retained media receipt")?;
+    if typed {
+        require_extent_retained_media(base,media)?;
+    } else {
+    if media.payload_member_proof.is_some(){return Err("Legacy retained media cannot carry typed proof".into())}
+    crate::table::managed_reference::require_legacy_blob_selection(selection)?;
     if base.closure_profile != 0 || base.extent_root.is_some() || base.extent_pack.is_some() || !base.legacy_origins.is_empty() {
         return Err("Extent-pack parent is not admitted by the original flat Blob APPEND".into());
     }
     let receipts = base.receipts.as_ref().ok_or("Missing original retained media parent receipts")?;
     crate::table::managed_reference::require_legacy_receipts(receipts)?;
-    let payload = media.payload.as_ref().ok_or("Missing original retained media receipt")?;
     if selection.accepted_snapshot.as_ref() != Some(parent)
         || selection.field_id != base.blob_field_id.ok_or("Missing original retained media field")?
         || selection.field_name != media.destination_column || media.destination_column.is_empty()
@@ -468,6 +524,7 @@ async fn resolve_exact_retained_append_input(
             &selection.descriptor_objects)? != digest32(selection.selected_membership_sha256.as_ref())?
     {
         return Err("Retained media differs from its original exact descriptor selection".into());
+    }
     }
     let (observed, prepared) = plan(source, selection).await?;
     if Some(&observed) != media.original_plan.as_ref() || observed.is_null || !observed.sdk_joined
@@ -559,7 +616,7 @@ fn require_extent_candidate_request(request:&LanceBlobCandidateObserveRequest)->
     if base.is_some()==create.is_some(){return Err("Original extent requires exactly one CREATE or APPEND authority".into())}
     if stage.closure_profile!=2 || selection.closure_profile!=2 || stage.extent_finalize.is_some()
         || selection.extent_pack.is_none() || selection.segment_manifest.is_some()
-        || selection.retained_media.is_some()
+        || (selection.retained_media.is_some() && selection.retained_file.is_some())
         || inventory.producer_extent_root.is_none() || inventory.producer_segment_seal.is_some()
         || inventory.producer_tree_seal.is_some() || inventory.rows>1u64<<32 {
         return Err("Invalid original first extent conversion observer".into());
@@ -568,6 +625,16 @@ fn require_extent_candidate_request(request:&LanceBlobCandidateObserveRequest)->
         require_extent_retained_file(stage,base.ok_or("Retained FILE extent requires its original APPEND parent")?,inventory.rows,file)?;
     }
     let successor=stage.extent_successor_witness.as_ref();
+    if let Some(media)=selection.retained_media.as_ref(){
+        let base=base.ok_or("Missing original typed retained media parent")?;
+        require_extent_retained_media(base,media)?;
+        if successor.is_none()||base.rows.checked_add(1)!=Some(inventory.rows)
+            ||media.execution_id!=stage.execution_id||base.snapshot.as_ref().is_none_or(|parent|
+                parent.dataset_uri!=stage.dataset_uri||stage.security.as_ref().is_none_or(|security|
+                    security.tenant_id!=parent.tenant_id)){
+            return Err("Typed retained media differs from its original APPEND invocation".into())
+        }
+    }
     let mut create_scope=None;
     if let Some(witness)=successor{
         let base=base.ok_or("Missing original typed successor parent")?;
@@ -786,6 +853,7 @@ fn require_legacy_candidate_request(request: &LanceBlobCandidateObserveRequest) 
         return Err("Extent-pack candidate is not admitted by the original flat Blob observer".into());
     }
     if let Some(media) = selection.retained_media.as_ref() {
+        if media.payload_member_proof.is_some(){return Err("Legacy retained media cannot carry typed proof".into())}
         crate::table::managed_reference::require_legacy_blob_selection(
             media.selection.as_ref().ok_or("Missing original retained media selection")?)?;
     }
@@ -997,14 +1065,33 @@ pub(crate) async fn reopen_s3_extent_parent(storage:&StorageContext,source:&Reta
     storage.require_source_revision_scope(dataset,scope)?;
     reopen_extent_parent(source,base,witness,metadata_budget).await
 }
+pub(crate) fn retained_extent_roster<'a>(base:&'a LanceBlobAppendBase,witness:&'a LanceBlobExtentSuccessorWitness,
+        media:Option<&'a OriginalArrowRetainedMediaInput>)->Result<Vec<&'a LanceReadObjectReceipt>,String>{
+    let mut roster=successor_receipts(base,witness)?;
+    if let Some(media)=media{
+        require_extent_retained_media(base,media)?;
+        let selection=media.selection.as_ref().unwrap();
+        for receipt in selection.descriptor_objects.iter().chain(media.payload.iter()){
+            if let Some(prior)=roster.iter().find(|prior|prior.relative_path==receipt.relative_path){
+                if *prior!=receipt{return Err("Typed retained MEDIA conflicts with original parent receipt".into())}
+            }else{roster.push(receipt);}
+        }
+    }
+    if roster.len()>642{return Err("Typed retained MEDIA exceeds original finite joined parent roster".into())}
+    Ok(roster)
+}
+
 pub(crate) async unsafe fn reopen_oss_extent_parent(base:&LanceBlobAppendBase,witness:&LanceBlobExtentSuccessorWitness,
-        owners:&mut[LanceCJoinedReadOwner],task:Arc<JoinedReadTask>,metadata_budget:u64)
-        ->Result<(ManagedBlobParent,ExtentPacks),String>{
-    let roster=successor_receipts(base,witness)?;
+        media:Option<&OriginalArrowRetainedMediaInput>,owners:&mut[LanceCJoinedReadOwner],task:Arc<JoinedReadTask>,metadata_budget:u64)
+        ->Result<(ManagedBlobParent,ExtentPacks,Option<RetainedBlobAppendInput>),String>{
+    let roster=retained_extent_roster(base,witness,media)?;
     let accepted=base.snapshot.as_ref().unwrap();
     let source=unsafe{NativeJoinedBlobSource::take_root(&accepted.dataset_uri,&accepted.exact_revision_scope_sha256,
         &roster,owners,task,642)}?;
-    reopen_extent_parent(&source,base,witness,metadata_budget).await
+    let (parent,packs)=reopen_extent_parent(&source,base,witness,metadata_budget).await?;
+    let resolved=if let Some(media)=media{Some(resolve_oss_retained_append_input(&source,base,media).await?)}
+        else{None};
+    Ok((parent,packs,resolved))
 }
 
 /// Reopen the original accepted V289 parent on the already admitted joined
@@ -1335,11 +1422,21 @@ async fn run_candidate(
         }
         // Independently reselect the original SDK source before comparing
         // the candidate External descriptor, including its exact byte offset.
-        let external = if let Some(media) = selection.retained_media.as_ref().filter(|value| value.external_reference) {
-            let base = selection.append_base.as_ref().ok_or("Missing retained external Blob parent")?;
-            resolve_retained_append_input(&source, base, media).await?.source.external_requirement()
-                .map_err(|error| error.to_string())?
-        } else { None };
+        let mut external=None;
+        if let Some(media)=selection.retained_media.as_ref().filter(|value|extent||value.external_reference){
+            let base=selection.append_base.as_ref().ok_or("Missing original retained Blob parent")?;
+            let resolved=resolve_retained_append_input(&source,base,media).await?;
+            external=resolved.source.external_requirement().map_err(|error|error.to_string())?;
+            if extent&&external.is_some(){
+                let object=resolved.source.object;
+                let key=(None,object.location().clone());
+                if let Some(prior)=objects.get(&key){
+                    if prior.blob_receipt()!=object.blob_receipt()||prior.size()!=object.size(){
+                        return Err("Typed external reference differs from its retained original object".into())
+                    }
+                }else{objects.insert(key,object);}
+            }
+        }
         let original = ManagedBlobCandidateExpectation {
             external,
             intent: &intent, transaction_id, timestamp_nanos: u128::from(inventory.timestamp_nanos),
@@ -1649,6 +1746,9 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
         let stage = request.stage.as_ref().ok_or("Missing original Blob invocation")?;
         let base = selection.append_base.as_ref().ok_or("Missing original retained media parent")?;
         let source_cell = media.selection.as_ref().ok_or("Missing original retained media candidate cell")?;
+        if extent {
+            require_extent_retained_media(base,media)?;
+        } else {
         if base.closure_profile != 0 || base.extent_root.is_some() || base.extent_pack.is_some() || !base.legacy_origins.is_empty() {
             return Err("Extent-pack parent is not admitted by the original flat Blob APPEND".into());
         }
@@ -1659,6 +1759,7 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
             || !receipts.objects.contains(media.payload.as_ref().ok_or("Missing original payload")?)
             || media.range_length == 0 || media.range_length > 64 * MIB - 64 * 1024 {
             return Err("Original OSS retained media candidate differs from its same source row".into());
+        }
         }
         observation.require_retained_append(source_cell.field_id, base.rows, media.range_length,
             digest32(media.range_sha256.as_ref())?).map_err(|error| error.to_string())?;
@@ -2378,8 +2479,8 @@ unsafe fn observe_oss_append_joined(
         let result = complete_command(stage.deadline_epoch_ms, async {
             let result = async {
                 let (parent,packs)=if let Some(witness)=stage.extent_successor_witness.as_ref(){
-                    let (parent,packs)=unsafe{reopen_oss_extent_parent(base,witness,parent_slots,task.clone(),
-                        selection.metadata_budget_bytes).await}?;
+                    let (parent,packs,_resolved)=unsafe{reopen_oss_extent_parent(base,witness,selection.retained_media.as_ref(),
+                        parent_slots,task.clone(),selection.metadata_budget_bytes).await}?;
                     (parent,Some(packs))
                 }else{
                     let mut original=base.clone(); if selection.closure_profile==2 {original.legacy_origins.clear();}
@@ -2667,7 +2768,7 @@ mod original_append_owner_tests {
                     .unwrap().clone();
                 let length = expected.len() as u64;
                 let execution = "fixture-original-oss-held-append";
-                let media = OriginalArrowRetainedMediaInput { external_reference: false, selection: Some(selected_cell), original_plan: Some(plan),
+                let media = OriginalArrowRetainedMediaInput { payload_member_proof: None, external_reference: false, selection: Some(selected_cell), original_plan: Some(plan),
                     payload: Some(payload), destination_column: "payload".into(), execution_id: execution.into(),
                     source_hold_id: format!("original-blob-write:{execution}:generation:0:attempt:retained-media"),
                     range_offset: if inline { 1 } else { 17 }, range_length: length,

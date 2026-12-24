@@ -374,6 +374,13 @@ public interface NativeDatasetReadReceiptPort {
         throw new UnsupportedOperationException("Connector has no qualified retained media input");
     }
 
+    /** Typed same-parent retained media, under the original held source and exact selected payload proof. */
+    default OriginalArrowRetainedMediaInput originalRetainedExtentMedia(ConnectorSession session,
+            SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, MediaSelection requested,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        throw new UnsupportedOperationException("Connector has no qualified original extent retained media owner");
+    }
+
     /** Private current original source, with the independent actual retained read owner. */
     @org.pangrova.common.api.annotation.Internal
     default OriginalArrowRetainedMediaInput originalPinnedOssRetainedMedia(ConnectorSession session,

@@ -667,6 +667,8 @@ message OriginalArrowRetainedMediaInput {
   string execution_id = 9;
   // Explicit S3 same-parent reference. False always materializes the selected bytes.
   bool external_reference = 10;
+  // Detached MEDIA member of the original accepted extent; never a descriptor DATA proof.
+  LanceBlobMemberProof payload_member_proof = 11;
 }
 
 // One attempt's fixed, originally reserved immutable object slots. The

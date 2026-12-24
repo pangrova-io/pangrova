@@ -825,6 +825,28 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
+    /** A real version-zero definition is metadata only; it cannot stand in for an accepted snapshot. */
+    @Override
+    public boolean supportsOriginalBlobExtentCreate(ConnectorSession session,
+            org.pangrova.connector.api.metadata.OriginalBlobCreateScope source) {
+        var owner = session.getQueryAuthority().orElseThrow();
+        var binding = catalogBinding();
+        if (owner.isClosed() || !source.table().key().tenant().equals(security(session).getTenantId())
+                || !source.deployment().catalog().equals(binding.getCatalogName())
+                || !source.deployment().incarnation().equals(binding.getCatalogIncarnationId())
+                || source.deployment().revision() != binding.getCatalogRevision()) {
+            throw new SecurityException("Original Blob CREATE extent differs from the current query source");
+        }
+        try (var operation = owner.enterOperation()) {
+            var qualified = Objects.requireNonNull(dependencies.blobExtentQualification.get())
+                    .filter(value -> value.matches(source));
+            if (qualified.isEmpty()) return false;
+            qualified.orElseThrow().eligible(
+                    dependencies.workers().get().stream().filter(dependencies.blobExtentReady).toList());
+            return true;
+        }
+    }
+
     @Override
     public org.pangrova.connector.api.metadata.NativeDatasetInputSchema managedBlobInputSchema(
             ConnectorSession session, List<ConnectorTableMetadata.Column> columns, List<String> declaredColumns) {
@@ -1638,18 +1660,29 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         private final RetainedReadOwner owner;
         private long remaining = TOTAL_PROOF_GRANT;
         private final Optional<ExtentAppendOwner> appendOwner;
+        private final boolean originalMedia;
         private final java.util.Map<String, LanceBlobMemberProof> knownProofs = new java.util.HashMap<>();
         private boolean pendingRpc;
 
         private ExtentReadActivity(ConnectorSession session, OriginalInputDefinitionScope scope,
                 SourceExactClosureAuthority.ExtentReadSnapshot held, ExtentWorker selected) {
-            this(session, scope, held, selected, Optional.empty());
+            this(session, scope, held, selected, Optional.empty(), false);
         }
 
         private ExtentReadActivity(ConnectorSession session, OriginalInputDefinitionScope scope,
                 SourceExactClosureAuthority.ExtentReadSnapshot held, ExtentWorker selected,
                 Optional<ExtentAppendOwner> appendOwner) {
+            this(session, scope, held, selected, appendOwner, false);
+        }
+
+        private ExtentReadActivity(ConnectorSession session, OriginalInputDefinitionScope scope,
+                SourceExactClosureAuthority.ExtentReadSnapshot held, ExtentWorker selected,
+                Optional<ExtentAppendOwner> appendOwner, boolean originalMedia) {
+            if (originalMedia && appendOwner.isPresent()) {
+                throw new IllegalArgumentException("Original extent media hold cannot be a write-reservation witness");
+            }
             this.appendOwner = appendOwner;
+            this.originalMedia = originalMedia;
             // The old partial leaf contains at most 255 stable rows. This
             // separate bounded write proof allowance is cumulative across
             // joined metadata operations, never a new provider read grant.
@@ -1769,6 +1802,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 return write.authority().resolveOriginalExtentAppendAncestor(write.reservation(), write.grant(),
                         catalogBinding(), need);
             }
+            if (originalMedia) {
+                return extentAuthority().resolveOriginalExtentMediaAncestor(scope,
+                        SourceRetentionIdentity.from(snapshot), catalogBinding(), need);
+            }
             return extentAuthority().resolveOriginalExtentAncestor(scope, SourceRetentionIdentity.from(snapshot),
                     catalogBinding(), need);
         }
@@ -1801,10 +1838,18 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
 
         private SourceExactClosureAuthority.ExtentSelectedMembers members(List<LanceBlobMemberProof> proofs) {
-            var selectedMembers = appendOwner.isPresent()
-                    ? appendOwner.orElseThrow().authority().selectOriginalExtentAppendMembers(
-                            appendOwner.orElseThrow().reservation(), appendOwner.orElseThrow().grant(), proofs)
-                    : extentAuthority().selectOriginalExtent(scope, SourceRetentionIdentity.from(snapshot), proofs);
+            final SourceExactClosureAuthority.ExtentSelectedMembers selectedMembers;
+            if (appendOwner.isPresent()) {
+                var write = appendOwner.orElseThrow();
+                selectedMembers = write.authority().selectOriginalExtentAppendMembers(
+                        write.reservation(), write.grant(), proofs);
+            } else if (originalMedia) {
+                selectedMembers = extentAuthority().selectOriginalExtentMedia(
+                        scope, SourceRetentionIdentity.from(snapshot), proofs);
+            } else {
+                selectedMembers = extentAuthority().selectOriginalExtent(
+                        scope, SourceRetentionIdentity.from(snapshot), proofs);
+            }
             requireSameExtentSnapshot(snapshot, selectedMembers.held());
             if (!selectedMembers.held().closure().equals(held.closure())
                     || !selectedMembers.held().semanticSchemaSha256().equals(held.semanticSchemaSha256())) {
@@ -2246,6 +2291,108 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var descriptor = blobPartition(snapshot, located.page(), located.partition());
         return openRetainedBlobCell(session, key, pin, snapshot, descriptor,
                 located.offset(), stableRowId, field.id(), column, worker);
+    }
+
+    @Override
+    public org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput originalRetainedExtentMedia(
+            ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot,
+            MediaSelection requested, TableIdentity identity) {
+        var query = session.getQueryAuthority().orElseThrow();
+        if (!SnapshotPinOwner.forOriginalRetainedMedia(query.queryId()).equals(pin)) {
+            throw new IllegalArgumentException("Original typed retained media requires its actual write hold");
+        }
+        Objects.requireNonNull(requested, "requested");
+        if (snapshot.datasetUri().startsWith("oss://") && requested instanceof BlobSlice) {
+            throw new IllegalArgumentException("OSS retained media requires an exact trusted selection");
+        }
+        var scope = extentReadScope(session, key, snapshot, identity);
+        var worker = extentWorker(snapshot, Optional.empty(), Optional.empty());
+        var authority = extentAuthority();
+        try (var permit = query.enterOperation();
+                var attempt = dependencies.beginOriginalMedia(query, key, snapshot.deployment(),
+                        SourceRetentionIdentity.from(snapshot), authority)) {
+            ExtentReadActivity activity = null;
+            boolean pinConfirmed = false;
+            try {
+                var held = authority.pinOriginalExtentMedia(scope, SourceRetentionIdentity.from(snapshot));
+                pinConfirmed = true;
+                requireSameExtentSnapshot(snapshot, held);
+                activity = new ExtentReadActivity(session, scope, held, worker, Optional.empty(), true);
+                var result = originalExtentMediaInput(activity, pin, requested);
+                attempt.joined();
+                return result;
+            } catch (RuntimeException | LinkageError failure) {
+                // A failed or unconfirmed original pin or entered RPC cannot authorize release.
+                if (pinConfirmed && (activity == null || !activity.pendingRpc)) attempt.joined();
+                throw failure;
+            }
+        }
+    }
+
+    private org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput originalExtentMediaInput(
+            ExtentReadActivity activity, SnapshotPinOwner pin, MediaSelection requested) {
+        final ExtentCell cell;
+        final RetainedMediaCell range;
+        boolean external = false;
+        if (requested instanceof BlobSlice slice) {
+            if (slice.version() != activity.snapshot.version() || activity.snapshot.datasetUri().startsWith("oss://")) {
+                throw new IllegalArgumentException("BLOB_SLICE requires the current managed S3 publication");
+            }
+            cell = activity.cell(new BlobWindow(slice.column(), slice.stableRowId(), 0, 0), true);
+            range = slice.resolve(cell.selection(), cell.plan()).orElseThrow(() ->
+                    new IllegalArgumentException("Original typed media lacks its exact accepted selected range"));
+            external = slice.externalReference();
+        } else {
+            range = (RetainedMediaCell) requested;
+            cell = activity.cell(new BlobWindow(range.column(), range.stableRowId(), 0, 0), true);
+            if (cell.selection().getPartitionId() != range.partitionId()
+                    || cell.selection().getPhysicalOffset() != range.physicalOffset()
+                    || cell.selection().getFieldId() != range.fieldId()) {
+                throw new IllegalArgumentException("Original typed retained media differs from exact cell coordinates");
+            }
+        }
+        var plan = cell.plan();
+        if (plan.getIsNull() || cell.payload() == null || cell.proof() == null) {
+            throw new IllegalArgumentException("Original typed retained media requires a present exact carrier");
+        }
+        var descriptor = plan.getBlobDescriptor();
+        var payload = cell.payload();
+        var proof = cell.proof();
+        if (!NativeLanceBlobCodec.isRetainedCopySource(cell.selection(), descriptor)
+                || !range.column().equals(plan.getFieldName())
+                || range.rangeOffset() > descriptor.getLength()
+                || range.rangeLength() > descriptor.getLength() - range.rangeOffset()) {
+            throw new IllegalArgumentException("Original typed retained media differs from its exact accepted range");
+        }
+        // Detached MEDIA has a distinct authenticated member; inline DATA is already in the descriptor roster.
+        int role = proof.getRole();
+        if (role != 3 && role != 4) {
+            throw new IllegalArgumentException("Original retained media lacks its authenticated carrier");
+        }
+        Checksum digest;
+        if (activity.snapshot.datasetUri().startsWith("s3://") && range.rangeOffset() == 0
+                && descriptor.getObjectOffset() == 0 && range.rangeLength() == descriptor.getLength()
+                && payload.getRevision().getSizeBytes() == descriptor.getLength()) {
+            digest = payload.getContentSha256();
+        } else {
+            var sha = Sha256Digests.sha256();
+            for (long offset = 0; offset < range.rangeLength();) {
+                int length = (int) Math.min(range.rangeLength() - offset, NativeLanceBlobCodec.MAX_RANGE_BYTES);
+                var read = activity.read(cell, Math.addExact(range.rangeOffset(), offset), length);
+                sha.update(read.getData().asReadOnlyByteBuffer());
+                offset = Math.addExact(offset, length);
+            }
+            digest = Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                    .setDigest(ByteString.copyFrom(sha.digest())).build();
+        }
+        activity.current();
+        var input = org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput.newBuilder()
+                .setSelection(cell.selection()).setOriginalPlan(plan).setPayload(payload)
+                .setRangeOffset(range.rangeOffset()).setRangeLength(range.rangeLength()).setRangeSha256(digest)
+                .setDestinationColumn(range.column()).setSourceHoldId(pin.id())
+                .setExecutionId(activity.scope.executionId()).setExternalReference(external);
+        if (role == 4) input.setPayloadMemberProof(proof);
+        return input.build();
     }
 
     @Override
@@ -3802,6 +3949,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             publication = prepareQualifiedExtent(session, reservation, grant, dispatch, stages, enrollment, typedBase,
                     qualified.orElseThrow());
         } else {
+            if (stages.reopenBlobStage(reservation).isEmpty()) {
+                throw new IllegalStateException("Legacy Blob recovery requires its already-issued original stage");
+            }
             publication = dispatch.dispatcher().completePublication(reservation, grant, dispatch.execution(),
                     this::blobStageEndpoint, this::independentObservationTarget, dispatch.current());
         }
@@ -3832,7 +3982,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     /** FILE uses only an already accepted typed S3 APPEND; the original P1 FILE path is unchanged. */
     static boolean supportsOriginalExtentInput(org.pangrova.protocol.v2.LanceWriteBinding original) {
         var allocation = original.getOriginalInputAllocation();
-        if (allocation.hasRetainedMedia()) return false;
+        if (allocation.hasRetainedMedia() && allocation.hasRetainedFile()) return false;
+        if (allocation.hasRetainedMedia()) {
+            return original.hasBaseSnapshot() && original.getBaseSnapshot().getClosureProfileValue() == 2
+                    && original.getExpectedReadVersion() > 0
+                    && original.getOperation()
+                            == org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND;
+        }
         return !allocation.hasRetainedFile() || (original.hasBaseSnapshot()
                 && original.getBaseSnapshot().getClosureProfileValue() == 2
                 && original.getExpectedReadVersion() > 0
@@ -3846,15 +4002,18 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         if (enrollment < 0 || enrollment > 2) {
             throw new IllegalArgumentException("Unrecognized original Blob closure enrollment");
         }
-        if (typedBase || enrollment == 2) {
-            if (enrollment == 1 || !supportedExtentInput || !qualified) {
-                throw new IllegalStateException("Original Blob extent requires its supported exact input and current "
-                        + "signed source qualification without a legacy enrollment");
+        if (enrollment == 1) {
+            if (typedBase) {
+                throw new IllegalStateException("Accepted typed Blob parent cannot recover a legacy enrollment");
             }
-            return true;
+            // Only the original durably enrolled legacy attempt may recover its existing physical stage.
+            return false;
         }
-        // Existing legacy attempts and unqualified input kinds never switch physical producers.
-        return enrollment == 0 && supportedExtentInput && qualified;
+        if (!supportedExtentInput || !qualified) {
+            throw new IllegalStateException(
+                    "New original Blob writes require an exact supported input and signed P2 role");
+        }
+        return true;
     }
 
     private Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> prepareQualifiedExtent(

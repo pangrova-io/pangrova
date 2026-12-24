@@ -732,6 +732,23 @@ pub(crate) async fn prepare_managed_blob_extent_successor(
         intent_id, transaction_id, timestamp_nanos, Some(parent), None, true).await
 }
 
+/// Same original SDK part/copy path, after exact typed parent and detached MEDIA proof.
+pub(crate) async fn prepare_managed_blob_extent_successor_resolved(
+    spill: &FsPath, input: Box<dyn RecordBatchReader + Send>,
+    input_budget: usize, stage_budget: u64, metadata_budget: u64,
+    intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128,
+    parent: &ManagedBlobParent, media: RetainedBlobAppendInput,
+) -> Result<PreparedManagedBlob> {
+    if !parent.is_extent() || managed_schema_fields(&input.schema())?.len() != 1
+        || metadata_budget < 1024 * 1024 || media.source.row != 0
+        || media.source.length == 0 || media.source.length > 64 * 1024 * 1024 - 64 * 1024
+        {
+        return Err(invalid("Typed Blob retained APPEND requires one exact detached managed source"));
+    }
+    prepare_managed_blob_fields(spill,input,input_budget,stage_budget,metadata_budget,
+        intent_id,transaction_id,timestamp_nanos,Some(parent),Some(media),true).await
+}
+
 async fn prepare_managed_blob_fields(
     parent: &FsPath, input: Box<dyn RecordBatchReader + Send>,
     input_budget: usize, stage_budget: u64, metadata_budget: u64,
@@ -747,7 +764,7 @@ async fn prepare_managed_blob_fields(
         return Err(invalid("Managed Blob CREATE requires bounded original write authority and intent"));
     }
     let typed_successor = base.is_some_and(|prior| prior.extent);
-    if typed_successor && (!capture_extent || media.is_some()) {
+    if typed_successor && !capture_extent {
         return Err(invalid("Typed Blob successor requires the explicitly selected eager append profile"));
     }
     let schema = input.schema();
@@ -787,6 +804,9 @@ async fn prepare_managed_blob_fields(
         ..Default::default()
     };
     let external = media.as_ref().map(|input| input.source.external_requirement()).transpose()?.flatten();
+    let external_object=if typed_successor&&external.is_some(){
+        media.as_ref().map(|input|input.source.object.clone())
+    }else{None};
     let (sdk_read_version, operation, scratch) = if let Some(media) = media {
         // A single elected logical row carries a payload-free Blob cell.
         // All physical part/media bytes stay in the original bounded stage.
@@ -937,6 +957,14 @@ async fn prepare_managed_blob_fields(
     // observations, then independently derive SDK-selected closure from
     // the candidate manifest and every bounded physical Blob descriptor.
     let mut receipts = base.map(|prior| prior.receipts.clone()).unwrap_or_default();
+    if let Some(object)=external_object{
+        let key=(None,object.location().clone());
+        if let Some(prior)=receipts.get(&key){
+            if prior.blob_receipt()!=object.blob_receipt()||prior.size()!=object.size(){
+                return Err(invalid("Typed external reference differs from its original exact member"))
+            }
+        }else{receipts.insert(key,object);}
+    }
     let mut objects = BTreeMap::new();
     let mut members = Vec::new();
     let mut closed = stage.seal()?;
@@ -1226,7 +1254,7 @@ pub(crate) async fn observe_managed_blob_candidate_profile(
         return Err(invalid("Blob extent observation requires its original singleton and no parentless external media"));
     }
     let typed_successor = parent.is_some_and(|prior| prior.extent);
-    if typed_successor && (!capture_extent || original.external.is_some()) {
+    if typed_successor && !capture_extent {
         return Err(invalid("Typed Blob observer requires original eager extent successor"));
     }
     let metadata_budget = original.metadata_budget;
@@ -1254,8 +1282,11 @@ pub(crate) async fn observe_managed_blob_candidate_profile(
     }
     if let Some(reference) = &original.external {
         let prior = parent.ok_or_else(|| invalid("External Blob requires its retained parent"))?;
+        let selected=if typed_successor{receipts.get(&(None,reference.object_path.clone()))}
+            else{prior.receipts.get(&(None,reference.object_path.clone()))};
         if original.rows != preceding_rows + 1 || original.blob_field_ids.as_slice() != [prior.field_id]
-            || !prior.receipts.contains_key(&(None, reference.object_path.clone())) {
+            || selected.is_none_or(|object|!matches!(reference.placement,BlobPlacement::External(digest)
+                if object.blob_receipt()==Some(digest))) {
             return Err(invalid("External Blob differs from its retained parent and single-row grant"));
         }
     }
@@ -1574,6 +1605,11 @@ async fn observe_extent_successor_rows(
                 || (old.blob_receipt().is_none() && old.verify().await? != object.verify().await?) {
                 return Err(invalid("Typed Blob successor changed an original selected tail receipt"));
             }
+        } else if original.external.as_ref().is_some_and(|reference|reference.object_path==*path) {
+            if !matches!(original.external.as_ref().unwrap().placement,BlobPlacement::External(digest)
+                if object.blob_receipt()==Some(digest)) {
+                return Err(invalid("Typed external reference lacks its original inherited exact member"))
+            }
         } else {
             new_paths.insert(path.clone());
             new_bytes = new_bytes.checked_add(object.size())
@@ -1643,15 +1679,26 @@ async fn observe_extent_successor_rows(
         let fact = if let Some(prepared) = accepted.prepare_managed_blob_at(&rows,id,field).await? {
             let required = prepared.requirement();
             if required.base_id.is_some()
-                || !matches!(required.placement, BlobPlacement::Inline | BlobPlacement::Managed) {
-                return Err(invalid("Typed Blob successor requires original eager managed payload"));
+                || !matches!(required.placement, BlobPlacement::Inline | BlobPlacement::Managed | BlobPlacement::External(_)) {
+                return Err(invalid("Typed Blob successor requires original managed or exact inherited payload"));
             }
-            let selected = if id < first { &mut old_selected } else { &mut new_selected };
-            let authority = if id < first { &old_paths } else { &new_paths };
-            if !authority.contains(&required.object_path) {
-                return Err(invalid("Typed Blob payload is outside its original selected delta or tail"));
+            if id>=first {
+                let external=matches!(required.placement,BlobPlacement::External(_)).then_some(required);
+                if external!=original.external.as_ref() {
+                    return Err(invalid("Typed Blob external descriptor differs from its original held exact range"));
+                }
             }
-            selected.insert(required.object_path.clone());
+            if id<first {
+                if !old_paths.contains(&required.object_path) {
+                    return Err(invalid("Typed Blob old payload is outside its original selected tail"));
+                }
+                old_selected.insert(required.object_path.clone());
+            }else if !matches!(required.placement,BlobPlacement::External(_)){
+                if !new_paths.contains(&required.object_path){
+                    return Err(invalid("Typed Blob new payload is outside its original delta"));
+                }
+                new_selected.insert(required.object_path.clone());
+            }
             let blob = prepared.open().await?;
             let mut cursor = blob.cursor(0..blob.size(),CHUNK).await?;
             let mut digest = Sha256::new();
@@ -1803,6 +1850,13 @@ pub(crate) mod tests {
     async fn reopen_qualification_tree(prepared: &PreparedManagedBlob,
             parent: Option<&ManagedBlobParent>, transaction_id: Uuid, timestamp_nanos: u128)
             -> Result<ObservedManagedBlobCandidate> {
+        reopen_qualification_tree_external(prepared,parent,transaction_id,timestamp_nanos,None).await
+    }
+
+    async fn reopen_qualification_tree_external(prepared: &PreparedManagedBlob,
+            parent: Option<&ManagedBlobParent>, transaction_id: Uuid, timestamp_nanos: u128,
+            source:Option<(BlobRequirement,ExactObject)>)
+            -> Result<ObservedManagedBlobCandidate> {
         let metadata_budget = 4 * 1024 * 1024;
         let root = parent.map(|parent| parent.root.clone()).unwrap_or_else(|| prepared.stage.root().clone());
         let intent = prepared.manifest.tag.as_deref().ok_or_else(|| invalid("Missing original intent"))?;
@@ -1835,8 +1889,12 @@ pub(crate) mod tests {
                 return Err(invalid("Independent qualification retained member differs"));
             }
         }
+        let external=source.map(|(requirement,object)|{
+            receipts.insert((None,object.location().clone()),object);
+            requirement
+        });
         let original = ManagedBlobCandidateExpectation {
-            external: None, intent, transaction_id, timestamp_nanos, rows: prepared.manifest.next_row_id,
+            external, intent, transaction_id, timestamp_nanos, rows: prepared.manifest.next_row_id,
             manifest_sha256: prepared.manifest_sha256, transaction_sha256: prepared.transaction_sha256,
             physical_schema_sha256: prepared.physical_schema_sha256,
             semantic_schema_sha256: prepared.semantic_schema_sha256,
@@ -2148,6 +2206,77 @@ pub(crate) mod tests {
                 Some(&partial),final_tx,4000).await.unwrap().extent_successor().unwrap());
             assert!(final_stage.manifest.fragments.iter().take(next.manifest.fragments.len())
                 .eq(next.manifest.fragments.iter()));
+        });
+    }
+
+    #[test]
+    fn typed_retained_media_copy_external_and_next_tail_reopen_actual_sdk() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async{
+            let spill=std::env::temp_dir();let budget=4*1024*1024;
+            let schema=ordinary_media(false).schema();
+            let input=RecordBatchIterator::new(ordinary_media(false).chain(null_media(252)),schema.clone());
+            let intent="61".repeat(32);
+            let old=prepare_managed_blob_extent_create(&spill,Box::new(input),budget,
+                8*budget as u64,budget as u64,&intent,Uuid::new_v4(),1000).await.unwrap();
+            let field=old.qualified_blob_field_id().unwrap();
+            assert_eq!(old.manifest.next_row_id,256);
+            let root=old.stage.root().clone();
+            let base=ManagedBlobExtentParentExpectation{membership:&intent,version:1,rows:256,
+                manifest_sha256:old.manifest_sha256,physical_schema_sha256:old.physical_schema_sha256,
+                semantic_schema_sha256:old.semantic_schema_sha256,field_id:field,metadata_budget:budget as u64};
+            let aligned=ManagedBlobParent::reopen_extent(root.clone(),
+                exact_prepared_manifest(&old,&root).await,HashMap::new(),&base).await.unwrap();
+            let member=old.members.iter().find(|member|member.relative_path.starts_with("_blobs/")).unwrap();
+            // Private fixture receipt; separately verified real sparse proof is tested by extent_stage.
+            let held=old.objects[&member.relative_path].clone().with_blob_receipt([42;32]);
+            let length=2*1024*1024-29;let digest=Sha256::digest(vec![7u8;length as usize]).into();
+            let DataType::Struct(fields)=schema.field(1).data_type() else{unreachable!()};
+            let logical=StructArray::new(fields.clone(),vec![
+                Arc::new(LargeBinaryArray::from_iter([None::<&[u8]>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+            ],Some(NullBuffer::from(vec![true])));
+            let input=RecordBatch::try_new(schema.clone(),vec![
+                Arc::new(Int64Array::from(vec![256])),Arc::new(logical),
+            ]).unwrap();
+            for external in [false,true]{
+                let source=||ResolvedManagedBlobSource{external_path:external.then(||member.relative_path.clone()),
+                    row:0,object:held.clone(),offset:17,length,sha256:digest};
+                let tx=Uuid::new_v4();let next_intent=if external{"63"}else{"62"}.repeat(32);
+                let prepared=prepare_managed_blob_extent_successor_resolved(&spill,
+                    Box::new(RecordBatchIterator::new([Ok(input.clone())],schema.clone())),budget,
+                    8*budget as u64,budget as u64,&next_intent,tx,2000,&aligned,RetainedBlobAppendInput{
+                        source:source(),budget:MetadataReadBudget::new(length*if external{1}else{2})}).await.unwrap();
+                assert_eq!(prepared.manifest.next_row_id,257);
+                assert_eq!(prepared.extent_successor().unwrap().suffix,vec![Some((length,digest))]);
+                assert!(prepared.extent_successor().unwrap().old_tail.is_empty());
+                assert_eq!(prepared.members.iter().filter(|m|m.relative_path.starts_with("_blobs/")).count(),
+                    usize::from(!external));
+                if !external {
+                    assert_eq!(prepared.extent_successor().unwrap(),reopen_qualification_tree(&prepared,
+                        Some(&aligned),tx,2000).await.unwrap().extent_successor().unwrap());
+                    continue;
+                }
+                let requirement=source().external_requirement().unwrap().unwrap();
+                assert!(reopen_qualification_tree(&prepared,Some(&aligned),tx,2000).await.is_err());
+                assert!(reopen_qualification_tree_external(&prepared,Some(&aligned),tx,2000,
+                    Some((requirement.clone(),held.clone().with_blob_receipt([43;32])))).await.is_err());
+                let observed=reopen_qualification_tree_external(&prepared,Some(&aligned),tx,2000,
+                    Some((requirement,held.clone()))).await.unwrap();
+                assert_eq!(prepared.extent_successor().unwrap(),observed.extent_successor().unwrap());
+                let next_base=ManagedBlobExtentParentExpectation{membership:&next_intent,version:2,rows:257,
+                    manifest_sha256:prepared.manifest_sha256,physical_schema_sha256:prepared.physical_schema_sha256,
+                    semantic_schema_sha256:prepared.semantic_schema_sha256,field_id:field,metadata_budget:budget as u64};
+                let mut tail=exact_delta_objects(&prepared,&aligned).await;
+                tail.insert((None,held.location().clone()),held.clone());
+                let partial=ManagedBlobParent::reopen_extent(root.clone(),
+                    exact_prepared_manifest(&prepared,&root).await,tail,&next_base).await.unwrap();
+                let final_tx=Uuid::new_v4();
+                let successor=prepare_managed_blob_extent_successor(&spill,null_media(1),budget,8*budget as u64,
+                    budget as u64,&"64".repeat(32),final_tx,3000,&partial).await.unwrap();
+                assert_eq!(successor.extent_successor().unwrap().old_tail,vec![Some((length,digest))]);
+                assert_eq!(successor.extent_successor().unwrap(),reopen_qualification_tree(&successor,
+                    Some(&partial),final_tx,3000).await.unwrap().extent_successor().unwrap());
+            }
         });
     }
 

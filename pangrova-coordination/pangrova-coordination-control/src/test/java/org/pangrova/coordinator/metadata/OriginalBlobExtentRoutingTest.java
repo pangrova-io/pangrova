@@ -27,8 +27,9 @@ class OriginalBlobExtentRoutingTest {
             .setCatalogRevision(3).setConfigurationFingerprint(checksum(digest("configuration"))).build();
 
     @Test
-    void legacyEagerMayConvertOnlyBeforeOriginalEnrollment() {
-        assertThat(WorkerNativeDatasetControl.selectOriginalBlobExtent(0, false, true, false)).isFalse();
+    void newEagerRequiresExactRoleAndOnlyExistingLegacyEnrollmentCanRecover() {
+        assertThatThrownBy(() -> WorkerNativeDatasetControl.selectOriginalBlobExtent(0, false, true, false))
+                .isInstanceOf(IllegalStateException.class);
         assertThat(WorkerNativeDatasetControl.selectOriginalBlobExtent(0, false, true, true)).isTrue();
         assertThat(WorkerNativeDatasetControl.selectOriginalBlobExtent(1, false, true, false)).isFalse();
         assertThat(WorkerNativeDatasetControl.selectOriginalBlobExtent(1, false, true, true)).isFalse();
@@ -38,10 +39,11 @@ class OriginalBlobExtentRoutingTest {
     }
 
     @Test
-    void specialLegacyRetainedInputNeverSwitchesEvenWithQualification() {
-        for (int enrollment : new int[]{0, 1}) {
-            assertThat(WorkerNativeDatasetControl.selectOriginalBlobExtent(enrollment, false, false, false)).isFalse();
-            assertThat(WorkerNativeDatasetControl.selectOriginalBlobExtent(enrollment, false, false, true)).isFalse();
+    void newUnsupportedInputCannotSelectLegacyAndExistingLegacySpecialInputCanRecover() {
+        for (boolean qualified : new boolean[]{false, true}) {
+            assertThatThrownBy(() -> WorkerNativeDatasetControl.selectOriginalBlobExtent(0, false, false, qualified))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(WorkerNativeDatasetControl.selectOriginalBlobExtent(1, false, false, qualified)).isFalse();
         }
         assertThatThrownBy(() -> WorkerNativeDatasetControl.selectOriginalBlobExtent(2, false, false, true))
                 .isInstanceOf(IllegalStateException.class);
@@ -72,6 +74,11 @@ class OriginalBlobExtentRoutingTest {
             var signed = new LanceBlobExtentQualification(
                     "a".repeat(64), "b".repeat(64), LanceBlobExtentQualification.cohort(creation));
             assertThat(signed.matches(accepted(reservation))).isTrue();
+            var definition = new org.pangrova.connector.api.metadata.OriginalBlobCreateScope(
+                    reservation.base(), new SourceCatalogDeployment("lake", "incarnation", 3),
+                    reservation.exactRevisionScopeSha256());
+            assertThat(signed.matches(definition)).isTrue();
+            assertThat(LanceBlobExtentQualification.cohort(definition)).isEqualTo(signed.cohort());
             assertThat(WorkerNativeDatasetControl.qualifiedOriginalBlobExtent(
                     reservation, CATALOG, Optional.of(signed))).contains(signed);
             assertThat(WorkerNativeDatasetControl.qualifiedOriginalBlobExtent(
@@ -130,6 +137,29 @@ class OriginalBlobExtentRoutingTest {
         assertThat(WorkerNativeDatasetControl.supportsOriginalExtentInput(typed.toBuilder()
                 .setOriginalInputAllocation(typed.getOriginalInputAllocation().toBuilder().setRetainedMedia(
                         org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput.getDefaultInstance())).build()))
+                .isFalse();
+    }
+    @Test
+    void retainedMediaOnlyUsesCurrentP2AppendAndCannotMixWithFileOrCreate() {
+        var typed = org.pangrova.protocol.v2.LanceWriteBinding.newBuilder()
+                .setOperation(org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND)
+                .setDatasetUri("s3://bucket/db/t").setExpectedReadVersion(1)
+                .setBaseSnapshot(org.pangrova.protocol.v2.AcceptedSourceSnapshotRef.newBuilder()
+                        .setClosureProfileValue(2).setVersion(1))
+                .setOriginalInputAllocation(org.pangrova.protocol.v2.OriginalArrowInputAllocation.newBuilder()
+                        .setRetainedMedia(org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput.getDefaultInstance()))
+                .build();
+        assertThat(WorkerNativeDatasetControl.supportsOriginalExtentInput(typed)).isTrue();
+        assertThat(WorkerNativeDatasetControl.supportsOriginalExtentInput(
+                typed.toBuilder().setBaseSnapshot(typed.getBaseSnapshot().toBuilder().setClosureProfileValue(0))
+                        .build())).isFalse();
+        assertThat(WorkerNativeDatasetControl.supportsOriginalExtentInput(
+                typed.toBuilder().clearBaseSnapshot().setExpectedReadVersion(0)
+                        .setOperation(org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE)
+                        .build())).isFalse();
+        assertThat(WorkerNativeDatasetControl.supportsOriginalExtentInput(typed.toBuilder()
+                .setOriginalInputAllocation(typed.getOriginalInputAllocation().toBuilder().setRetainedFile(
+                        org.pangrova.protocol.v2.OriginalArrowRetainedFileInput.getDefaultInstance())).build()))
                 .isFalse();
     }
 }

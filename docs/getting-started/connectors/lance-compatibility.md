@@ -44,6 +44,15 @@ semantics. A directly qualified version-zero managed definition uses the origina
 CREATE reservation to seal version 1 without an accepted parent or parent
 pack. The original first conversion still independently reopens the
 complete bounded legacy parent; no 4,096-row grant is silently widened.
+New managed Blob writes require the original exact signed P2 source role
+before input dispatch. Existing historical P1 receipts and already-issued
+P1 recovery remain readable/recoverable without permitting new P1
+attempts. P2 retained-media writes use the exact same-parent original
+hold: inline DATA uses its descriptor proof with no field 11, detached
+MEDIA uses the separate authenticated payload member proof (field 11),
+and S3 external references
+retain their original inherited member. Private OSS materializes only under
+its original qualified owner; it does not enable public OSS BLOB_SLICE.
 Typed successors reopen the exact accepted extent parent and original prior
 pack receipts. See [source-scoped qualification](lance.md#provision-an-exact-source-scoped-extent-qualification)
 for the existing operator trust chain. These source routes do not qualify

@@ -3773,6 +3773,7 @@ file {
     field { name: "source_hold_id" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceHoldId" }
     field { name: "execution_id" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
     field { name: "external_reference" number: 10 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "externalReference" }
+    field { name: "payload_member_proof" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobMemberProof" json_name: "payloadMemberProof" }
   }
   message_type {
     name: "OriginalArrowInputTaskIssuance"

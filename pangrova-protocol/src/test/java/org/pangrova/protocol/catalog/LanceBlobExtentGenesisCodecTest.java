@@ -6,6 +6,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.OriginalBlobCreateScope;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceTableKey;
@@ -96,6 +97,34 @@ class LanceBlobExtentGenesisCodecTest {
             assertThatThrownBy(() -> LanceBlobExtentProfile.requireRoot(
                     root.toBuilder().setParentPackSha256(digest("fake parent")).build(), accepted))
                     .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    void originalEmptyDefinitionAndDurableGenesisHaveIdenticalStableProviderScope() {
+        for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
+            var reservation = reservation(provider);
+            var base = reservation.base();
+            var deployment = accepted(reservation).deployment();
+            var scope = new OriginalBlobCreateScope(base, deployment, reservation.exactRevisionScopeSha256());
+            assertThat(LanceBlobExtentProfile.sourceScope(scope))
+                    .isEqualTo(LanceBlobExtentProfile.genesis(reservation, CATALOG).stableScope().toByteArray())
+                    .isEqualTo(LanceBlobExtentProfile.sourceScope(accepted(reservation)));
+            for (var invalid : List.of(
+                    new SourceTableState(base.key(), base.tableId(), base.datasetUri(), base.generation(),
+                            base.revision(), 1, 1, base.schemaSha256(), base.payload()),
+                    new SourceTableState(base.key(), base.tableId(), base.datasetUri(), base.generation(),
+                            base.revision(), 0, 1, base.schemaSha256(), base.payload()),
+                    new SourceTableState(base.key(), base.tableId(), "/tmp/local", base.generation(),
+                            base.revision(), 0, 0, base.schemaSha256(), base.payload()))) {
+                assertThatThrownBy(() -> new OriginalBlobCreateScope(invalid, deployment, SCOPE))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            assertThatThrownBy(() -> new OriginalBlobCreateScope(base, deployment, ""))
+                    .isInstanceOf(IllegalArgumentException.class);
+            var another = new OriginalBlobCreateScope(base, deployment, Sha256Digests.sha256Hex("different route"));
+            assertThat(LanceBlobExtentProfile.sourceScope(another))
+                    .isNotEqualTo(LanceBlobExtentProfile.sourceScope(scope));
         }
     }
 

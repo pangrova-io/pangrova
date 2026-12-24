@@ -201,14 +201,16 @@ public final class NativeLanceBlobCodec {
     private static AcceptedSourceSnapshot requireOriginalInput(OriginalArrowRetainedMediaInput input,
             org.pangrova.protocol.v2.OriginalArrowInputAllocation allocation, CatalogExecutionBinding catalog,
             org.pangrova.protocol.v2.AcceptedSourceSnapshotRef parent) {
-        if (!input.getUnknownFields().asMap().isEmpty() || !input.hasSelection() || !input.hasOriginalPlan()
-                || !input.hasPayload() || !input.hasRangeSha256() || input.getExecutionId().isBlank()
-                || !SnapshotPinOwner.forOriginalRetainedMedia(input.getExecutionId()).id()
-                        .equals(input.getSourceHoldId()) || input.getDestinationColumn().isBlank()
-                || allocation.getMaximumRows() != 1 || !allocation.getWriteColumnNamesList()
-                        .contains(input.getDestinationColumn())
-                || !parent.equals(input.getSelection().getAcceptedSnapshot())) {
+        requireOriginalMediaIdentity(input, parent);
+        if (allocation.getMaximumRows() != 1 || allocation.hasRetainedFile()
+                || !allocation.getWriteColumnNamesList().contains(input.getDestinationColumn())) {
             throw new IllegalArgumentException("Retained Blob requires an original singleton APPEND allocation");
+        }
+        if (parent.getClosureProfileValue() == 2) {
+            return requireOriginalExtentMedia(input, catalog, parent);
+        }
+        if (input.hasPayloadMemberProof()) {
+            throw new IllegalArgumentException("Legacy retained Blob cannot carry a typed payload proof");
         }
         // Only an already issued exact same-parent original APPEND may use the private OSS selection.
         var snapshot = requireSelection(input.getSelection(), catalog, parent.getDatasetUri().startsWith("oss://"));
@@ -229,6 +231,118 @@ public final class NativeLanceBlobCodec {
         requireInlineCarrier(input.getSelection(), descriptor, input.getPayload());
         NativeDatasetReadReceiptCodec.digest(input.getRangeSha256());
         return snapshot;
+    }
+
+    private static void requireOriginalMediaIdentity(OriginalArrowRetainedMediaInput input,
+            org.pangrova.protocol.v2.AcceptedSourceSnapshotRef parent) {
+        if (!input.getUnknownFields().asMap().isEmpty() || !input.hasSelection() || !input.hasOriginalPlan()
+                || !input.hasPayload() || !input.hasRangeSha256() || input.getExecutionId().isBlank()
+                || !SnapshotPinOwner.forOriginalRetainedMedia(input.getExecutionId()).id()
+                        .equals(input.getSourceHoldId()) || input.getDestinationColumn().isBlank()
+                || !parent.equals(input.getSelection().getAcceptedSnapshot())) {
+            throw new IllegalArgumentException("Retained Blob requires its original same-parent held cell");
+        }
+    }
+
+    /** Existing same-parent exact copies and original S3 managed references, never OSS external references. */
+    private static AcceptedSourceSnapshot requireOriginalExtentMedia(OriginalArrowRetainedMediaInput input,
+            CatalogExecutionBinding catalog, org.pangrova.protocol.v2.AcceptedSourceSnapshotRef parent) {
+        requireOriginalMediaIdentity(input, parent);
+        var selected = input.getSelection();
+        boolean oss = parent.getDatasetUri().startsWith("oss://");
+        if (parent.getClosureProfileValue() != 2 || (oss && input.getExternalReference())) {
+            throw new IllegalArgumentException("Typed retained media requires its exact original provider mode");
+        }
+        var snapshot = requireExtentSelection(selected, catalog, oss);
+        requirePlan(selected, input.getOriginalPlan());
+        var descriptor = input.getOriginalPlan().getBlobDescriptor();
+        if (input.getOriginalPlan().getIsNull()
+                || !isRetainedCopySource(selected, descriptor)
+                || (input.getExternalReference() && !isRetainedReferenceSource(selected, descriptor))
+                || !input.getDestinationColumn().equals(input.getOriginalPlan().getFieldName())
+                || !input.getDestinationColumn().equals(selected.getFieldName())
+                || input.getRangeOffset() < 0 || input.getRangeLength() <= 0
+                || input.getRangeLength() > MAX_RETAINED_INPUT_BYTES
+                || input.getRangeOffset() > descriptor.getLength()
+                || input.getRangeLength() > descriptor.getLength() - input.getRangeOffset()) {
+            throw new IllegalArgumentException("Typed retained media differs from its exact original managed range");
+        }
+        var proof = originalExtentMediaProof(input, descriptor);
+        requireExtentPayload(snapshot, selected, descriptor, input.getPayload(), proof);
+        NativeDatasetReadReceiptCodec.digest(input.getRangeSha256());
+        return snapshot;
+    }
+
+    private static LanceBlobMemberProof originalExtentMediaProof(OriginalArrowRetainedMediaInput input,
+            LanceBlobDescriptor descriptor) {
+        if (descriptor.getPlacement() == LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED) {
+            if (!input.hasPayloadMemberProof() || input.getPayloadMemberProof().getRole() != 4) {
+                throw new IllegalArgumentException("Managed retained media requires its detached MEDIA proof");
+            }
+            return input.getPayloadMemberProof();
+        }
+        if (descriptor.getPlacement() == LanceBlobPlacement.LANCE_BLOB_PLACEMENT_INLINE
+                && !input.hasPayloadMemberProof()) {
+            var selection = input.getSelection();
+            for (int i = 0; i < selection.getDescriptorObjectsCount(); i++) {
+                if (selection.getDescriptorObjects(i).equals(input.getPayload())) {
+                    return selection.getMemberProofs(i);
+                }
+            }
+        }
+        throw new IllegalArgumentException("Inline retained media requires only its original DATA carrier proof");
+    }
+
+    private static void requireOriginalExtentMediaMembership(OriginalArrowRetainedMediaInput input,
+            org.pangrova.protocol.v2.LanceBlobAppendBase parent) {
+        var selection = input.getSelection();
+        if (parent.getClosureProfileValue() != 2 || !parent.getSnapshot().equals(selection.getAcceptedSnapshot())
+                || selection.getFieldId() != parent.getBlobFieldId()
+                || !selection.getSemanticSchemaSha256().getDigest().equals(parent.getSemanticSchemaSha256())
+                || !selection.getManifest().equals(parent.getReceipts().getManifest())
+                || !selection.getExtentRoot().equals(parent.getExtentRoot())
+                || !selection.getExtentPack().equals(parent.getExtentPack())) {
+            throw new IllegalArgumentException("Typed retained media differs from its original exact parent pack");
+        }
+    }
+
+    /** Recheck the exact already accepted P2 parent using the original frozen allocation. */
+    public static void requireOriginalExtentInputParent(OriginalArrowRetainedMediaInput input,
+            LanceWriteBinding write, LanceBlobExtentSuccessorParent parent) {
+        requireOriginalInput(input, write);
+        requireOriginalExtentMediaMembership(input, parent.wire());
+    }
+
+    /** Original single elected input and its unchanged exact parent; no new read authority. */
+    public static void requireOriginalExtentStageInput(org.pangrova.protocol.v2.LanceBlobStageInputRequest original,
+            CatalogExecutionBinding catalog, String executionId, org.pangrova.protocol.v2.LanceBlobAppendBase parent) {
+        var input = original.getAllocation().getRetainedMedia();
+        requireOriginalInput(input, original.getAllocation(), catalog, parent.getSnapshot());
+        requireOriginalExtentMediaMembership(input, parent);
+        requireOriginalExtentMediaStageBounds(original, executionId, input);
+    }
+
+    private static void requireOriginalExtentMediaStageBounds(
+            org.pangrova.protocol.v2.LanceBlobStageInputRequest original, String executionId,
+            OriginalArrowRetainedMediaInput input) {
+        if (!executionId.equals(input.getExecutionId()) || original.getRows() != 1
+                || original.getWinnersCount() != 1 || original.getInputObjectBytes() <= 0
+                || original.getWinners(0).getRowsWritten() != 1
+                || original.getWinners(0).getInputBytes() != original.getInputObjectBytes()
+                || original.getInputObjectBytes() > original.getStageBytes()
+                || input.getRangeLength() > original.getStageBytes() - original.getInputObjectBytes()) {
+            throw new IllegalArgumentException("Typed retained media differs from its original singleton stage bounds");
+        }
+    }
+
+    /** Independently reopen the candidate's original held media and exact P2 membership. */
+    static void requireOriginalExtentMediaCandidate(OriginalArrowRetainedMediaInput input,
+            CatalogExecutionBinding catalog, String executionId, org.pangrova.protocol.v2.LanceBlobAppendBase parent) {
+        if (!executionId.equals(input.getExecutionId())) {
+            throw new IllegalArgumentException("Typed retained media differs from its original execution");
+        }
+        requireOriginalExtentMedia(input, catalog, parent.getSnapshot());
+        requireOriginalExtentMediaMembership(input, parent);
     }
 
     /** Reconcile the selected source against the already sealed original V289 parent; no new storage lookup. */
@@ -259,7 +373,8 @@ public final class NativeLanceBlobCodec {
         var snapshot = requireSelection(selected, catalog);
         requirePlan(selected, input.getOriginalPlan());
         var descriptor = input.getOriginalPlan().getBlobDescriptor();
-        if (!input.getExternalReference() || !isRetainedReferenceSource(selected, descriptor)
+        if (input.hasPayloadMemberProof() || !input.getExternalReference()
+                || !isRetainedReferenceSource(selected, descriptor)
                 || !SnapshotPinOwner.forOriginalRetainedMedia(input.getExecutionId()).id()
                         .equals(input.getSourceHoldId())
                 || !selected.getFieldName().equals(input.getDestinationColumn())

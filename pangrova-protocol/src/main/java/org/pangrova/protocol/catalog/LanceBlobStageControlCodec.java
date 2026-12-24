@@ -132,6 +132,10 @@ public final class LanceBlobStageControlCodec {
                         throw new IllegalArgumentException("Retained FILE requires its singleton extent stage budget");
                     }
                 }
+                if (input.getAllocation().hasRetainedMedia()) {
+                    NativeLanceBlobCodec.requireOriginalExtentStageInput(input, stage.getCatalog(),
+                            stage.getExecutionId(), input.getAppendBase());
+                }
                 requireExtentSuccessorWitness(stage, input.getAppendBase(), parent);
             }
         }

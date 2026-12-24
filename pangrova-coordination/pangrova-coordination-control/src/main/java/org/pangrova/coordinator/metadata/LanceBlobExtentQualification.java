@@ -47,6 +47,11 @@ public record LanceBlobExtentQualification(String acceptanceSha256, String inven
         return cohort(creation.datasetUri(), creation.stableScope().toByteArray());
     }
 
+    static String cohort(org.pangrova.connector.api.metadata.OriginalBlobCreateScope source) {
+        Objects.requireNonNull(source);
+        return cohort(source.table().datasetUri(), LanceBlobExtentProfile.sourceScope(source));
+    }
+
     private static String cohort(String datasetUri, byte[] stableScope) {
         String provider;
         if (datasetUri.startsWith("s3://")) {
@@ -67,6 +72,10 @@ public record LanceBlobExtentQualification(String acceptanceSha256, String inven
 
     boolean matches(Genesis creation) {
         return cohort.equals(cohort(creation));
+    }
+
+    boolean matches(org.pangrova.connector.api.metadata.OriginalBlobCreateScope source) {
+        return cohort.equals(cohort(source));
     }
 
     /** Bind the already persisted original transaction UUID to one actual elected Worker incarnation. */

@@ -12,8 +12,8 @@ use crate::{
     blob::extent_stage::{CreateExtentAuthority,LegacyExtentPrior},
     canonical::pangrova::protocol::v2::{CatalogExecutionBinding,LanceBlobStageInputRequest,LanceBlobAppendBase, LanceBlobExtentSuccessorWitness, OriginalArrowRetainedMediaInput},
     blob::managed_write::{prepare_managed_blob_append, prepare_managed_blob_append_resolved, prepare_managed_blob_create,
-        managed_blob_input_schema, PreparedManagedBlob, prepare_managed_blob_extent_create,prepare_managed_blob_extent_migration,prepare_managed_blob_extent_successor},
-    ffi::blob::{reopen_blob_append_parent, reopen_oss_blob_append_parent, reopen_s3_extent_parent,reopen_oss_extent_parent,successor_receipts,resolve_retained_append_input, resolve_oss_retained_append_input},
+        managed_blob_input_schema, PreparedManagedBlob, prepare_managed_blob_extent_create,prepare_managed_blob_extent_migration,prepare_managed_blob_extent_successor,prepare_managed_blob_extent_successor_resolved},
+    ffi::blob::{reopen_blob_append_parent, reopen_oss_blob_append_parent, reopen_s3_extent_parent,reopen_oss_extent_parent,retained_extent_roster,resolve_retained_append_input, resolve_oss_retained_append_input},
     blob::retained_source::{digest32,joined_source},
     ffi::storage::{LanceCStorage,LanceCBuffer,into_c_buffer},
     storage::joined_owner::{JoinedReadTask, native_owner::LanceCJoinedReadOwner},
@@ -377,7 +377,18 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_append_extent_successor(
     base:*const u8,base_len:usize,witness:*const u8,witness_len:usize,deadline:u64,info:*mut LanceCBlobStageInfo,
 )->*mut LanceCBlobStage{
     unsafe{blob_stage_successor(stream,options,storage,base,base_len,witness,witness_len,
-        ptr::null_mut(),0,deadline,info)}
+        ptr::null(),0,ptr::null_mut(),0,deadline,info)}
+}
+
+/// Original same-parent retained MEDIA, with independent detached sparse proof.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_append_extent_successor_retained(
+    stream:*mut FFI_ArrowArrayStream,options:*const LanceCBlobStageOptions,storage:*const LanceCStorage,
+    base:*const u8,base_len:usize,witness:*const u8,witness_len:usize,media:*const u8,media_len:usize,
+    deadline:u64,info:*mut LanceCBlobStageInfo,
+)->*mut LanceCBlobStage{
+    unsafe{blob_stage_successor(stream,options,storage,base,base_len,witness,witness_len,
+        media,media_len,ptr::null_mut(),0,deadline,info)}
 }
 
 #[no_mangle]
@@ -387,13 +398,23 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_append_extent_successor_from_joine
     owners:*mut LanceCJoinedReadOwner,count:usize,deadline:u64,info:*mut LanceCBlobStageInfo,
 )->*mut LanceCBlobStage{
     unsafe{blob_stage_successor(stream,options,ptr::null(),base,base_len,witness,witness_len,
-        owners,count,deadline,info)}
+        ptr::null(),0,owners,count,deadline,info)}
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_append_extent_successor_retained_from_joined(
+    stream:*mut FFI_ArrowArrayStream,options:*const LanceCBlobStageOptions,
+    base:*const u8,base_len:usize,witness:*const u8,witness_len:usize,media:*const u8,media_len:usize,
+    owners:*mut LanceCJoinedReadOwner,count:usize,deadline:u64,info:*mut LanceCBlobStageInfo,
+)->*mut LanceCBlobStage{
+    unsafe{blob_stage_successor(stream,options,ptr::null(),base,base_len,witness,witness_len,
+        media,media_len,owners,count,deadline,info)}
 }
 
 unsafe fn blob_stage_successor(
     stream:*mut FFI_ArrowArrayStream,options:*const LanceCBlobStageOptions,storage:*const LanceCStorage,
     base:*const u8,base_len:usize,witness:*const u8,witness_len:usize,
-    owners:*mut LanceCJoinedReadOwner,count:usize,deadline:u64,info:*mut LanceCBlobStageInfo,
+    media:*const u8,media_len:usize,owners:*mut LanceCJoinedReadOwner,count:usize,deadline:u64,info:*mut LanceCBlobStageInfo,
 )->*mut LanceCBlobStage{
     ffi(ptr::null_mut(),||{
         if stream.is_null(){return Err("Missing typed successor Arrow stream".into())}
@@ -411,7 +432,16 @@ unsafe fn blob_stage_successor(
         if base.encode_to_vec()!=raw_base||witness.encode_to_vec()!=raw_witness{
             return Err("Original typed successor parent or witness is not canonical".into())
         }
-        let roster=successor_receipts(&base,&witness)?;
+        let media=if media.is_null()&&media_len==0{None}else{
+            if media.is_null()||media_len==0||media_len>16*1024*1024{
+                return Err("Typed retained media requires its original bounded authority".into())
+            }
+            let bytes=unsafe{slice::from_raw_parts(media,media_len)};
+            let value=OriginalArrowRetainedMediaInput::decode(bytes).map_err(|e|e.to_string())?;
+            if value.encode_to_vec()!=bytes{return Err("Typed retained media input is not canonical".into())}
+            Some(value)
+        };
+        let roster=retained_extent_roster(&base,&witness,media.as_ref())?;
         let accepted=base.snapshot.as_ref().unwrap();
         let catalog=accepted.catalog.as_ref().unwrap();
         let directory=parse_required_string(options.spill_directory,"spill_directory",4096)?;
@@ -420,23 +450,34 @@ unsafe fn blob_stage_successor(
         let task=Arc::new(JoinedReadTask::default());
         let (prepared,(prior,ancestors))=runtime.block_on(async{
             let result=async{
-                let (parent,packs)=if let Some(storage)=unsafe{storage.as_ref()}{
+                let (parent,packs,resolved)=if let Some(storage)=unsafe{storage.as_ref()}{
                     if count!=0{return Err("S3 successor has unexpected joined authorities".into())}
                     let context=storage.context();
                     let source=joined_source(context,accepted,deadline,768*1024*1024,task.clone())?;
-                    reopen_s3_extent_parent(context,&source,&base,&witness,catalog,&accepted.tenant_id,
-                        &accepted.dataset_uri,&accepted.exact_revision_scope_sha256,options.metadata_bytes).await?
+                    let (parent,packs)=reopen_s3_extent_parent(context,&source,&base,&witness,catalog,&accepted.tenant_id,
+                        &accepted.dataset_uri,&accepted.exact_revision_scope_sha256,options.metadata_bytes).await?;
+                    let resolved=if let Some(media)=media.as_ref(){
+                        Some(resolve_retained_append_input(&source,&base,media).await?)
+                    }else{None};
+                    (parent,packs,resolved)
                 }else{
                     if owners.is_null()||count!=roster.len()||count>642{
                         return Err("Typed successor differs from its exact joined roster".into())
                     }
                     let slots=unsafe{slice::from_raw_parts_mut(owners,count)};
-                    unsafe{reopen_oss_extent_parent(&base,&witness,slots,task.clone(),options.metadata_bytes).await}?
+                    unsafe{reopen_oss_extent_parent(&base,&witness,media.as_ref(),slots,task.clone(),options.metadata_bytes).await}?
                 };
-                let prepared=prepare_managed_blob_extent_successor(Path::new(&directory),Box::new(input),
-                    usize::try_from(options.input_bytes).map_err(|e|e.to_string())?,options.stage_bytes,
-                    options.metadata_bytes,&hex_digest(&options.intent_sha256),Uuid::from_bytes(options.transaction_uuid),
-                    u128::from(options.timestamp_nanos),&parent).await.map_err(|e|e.to_string())?;
+                let input_bytes=usize::try_from(options.input_bytes).map_err(|e|e.to_string())?;
+                let intent=hex_digest(&options.intent_sha256);
+                let transaction=Uuid::from_bytes(options.transaction_uuid);
+                let timestamp=u128::from(options.timestamp_nanos);
+                let prepared=if let Some(resolved)=resolved{
+                    prepare_managed_blob_extent_successor_resolved(Path::new(&directory),Box::new(input),input_bytes,
+                        options.stage_bytes,options.metadata_bytes,&intent,transaction,timestamp,&parent,resolved).await
+                }else{
+                    prepare_managed_blob_extent_successor(Path::new(&directory),Box::new(input),input_bytes,
+                        options.stage_bytes,options.metadata_bytes,&intent,transaction,timestamp,&parent).await
+                }.map_err(|e|e.to_string())?;
                 Ok::<_,String>((prepared,packs))
             }.await;
             task.close().await.map_err(|e|e.to_string())?;

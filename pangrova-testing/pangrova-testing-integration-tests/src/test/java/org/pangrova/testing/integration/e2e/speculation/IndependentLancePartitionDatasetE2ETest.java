@@ -1258,6 +1258,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
 
     static org.pangrova.protocol.v2.LanceBlobExtentRoot requireDirectGenesisFixture(DataSource db,
             String membership) throws Exception {
+        return requireDirectGenesisFixture(db, membership, 1);
+    }
+
+    private static org.pangrova.protocol.v2.LanceBlobExtentRoot requireDirectGenesisFixture(DataSource db,
+            String membership, long expectedRows) throws Exception {
         try (var c = db.getConnection(); var query = c.prepareStatement("""
                 SELECT p.base_version,p.published_version,p.inherited_membership,p.exact_receipt_protocol,p.row_count,
                        i.protocol,i.base_membership,s.data_count,s.data_bytes,
@@ -1279,7 +1284,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 assertThat(row.getString("inherited_membership")).isNull();
                 assertThat(row.getString("base_membership")).isNull();
                 assertThat(row.getInt("exact_receipt_protocol")).isEqualTo(3);
-                assertThat(row.getLong("row_count")).isOne();
+                assertThat(row.getLong("row_count")).isEqualTo(expectedRows);
                 assertThat(row.getInt("protocol")).isEqualTo(2);
                 assertThat(row.getLong("normalized_members")).isZero();
                 assertThat(row.getLong("data_count")).isEqualTo(row.getLong("delta_members")).isBetween(1L, 256L);
@@ -1289,6 +1294,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         }
         var root = extentFixtureRoot(db, membership);
         assertThat(root.getVersion()).isOne();
+        assertThat(root.getRows()).isEqualTo(expectedRows);
         assertThat(root.getParentPackSha256()).isEmpty();
         return root;
     }
@@ -1325,6 +1331,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.allowCatalog(CATALOG, "default");
                 processes.enableOrdinaryWriteReceipts();
                 processes.enableBlobExtentFixtureWorkers();
+                processes.useHistoricalBlobRuntime();
                 processes.startCoordinatorAndFirstWorker();
                 processes.startSecondWorker();
                 processes.enrollOrdinaryWorkers();
@@ -1340,6 +1347,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 requireKeys(processes, "", 101L);
                 try (var s3 = client(endpoint)) {
                     requireExactExtentFixtureObjects(db, legacy.membershipId(), s3, false);
+                    // Original P1 was truly published by its prior packaged runtime. Only now
+                    // replace both Workers and Coordinator, preserving PG and provider bytes.
+                    processes.upgradeHistoricalBlobRuntime();
+                    assertThat(extentFixtureSnapshot(db, 1)).isEqualTo(legacy);
+                    requireKeys(processes, "", 101L);
                     var report = evidence.resolve("legacy-parent.json");
                     JsonMapperFactory.shared().writeValue(report.toFile(), Map.of("testOnly", true,
                             "legacyMembership", legacy.membershipId(), "legacyVersion", legacy.version(),
@@ -1388,22 +1400,20 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 createLanceCatalog(processes, endpoint);
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, payload STRUCT(data VARBINARY, uri VARCHAR))"
                         + " WITH ('lance.blob.managed'='true', 'lance.blob.column.payload'='true')", FLIGHT);
+                var db = processes.metadataDataSource();
+                var report = evidence.resolve("allocated-original-source.json");
+                var cohort = originalGenesisFixtureCohort(db, CATALOG, endpoint, false, report);
+                processes.enrollBlobExtentFixture(cohort, report);
                 String insert = "INSERT INTO " + SOURCE + " SELECT CAST(n AS BIGINT), ";
                 String inline = "ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR))";
                 processes.command(insert + "CASE WHEN 1=1 THEN NULL ELSE " + inline
                         + " END FROM GENERATE_SERIES(1, 4092) AS s(n)", FLIGHT);
-                var db = processes.metadataDataSource();
-                var legacy = extentFixtureSnapshot(db, 1);
-                requireExtentFixtureRowCount(db, legacy.membershipId(), null, 4092, false);
+                var first = extentFixtureSnapshot(db, 1);
+                requireDirectGenesisFixture(db, first.membershipId(), 4092);
                 try (var s3 = client(endpoint)) {
-                    requireExactExtentFixtureObjects(db, legacy.membershipId(), s3, false);
-                    var report = evidence.resolve("legacy-parent.json");
-                    String cohort = org.pangrova.coordinator.metadata.LanceBlobExtentQualification.cohort(legacy);
-                    JsonMapperFactory.shared().writeValue(report.toFile(), Map.of("testOnly", true,
-                            "legacyMembership", legacy.membershipId(), "legacyVersion", legacy.version(),
-                            "scope", cohort, "note", "Legacy prefix verified; test-only successor qualification"));
-                    processes.enrollBlobExtentFixture(cohort, report);
-                    verifyExtentFixtureSuccessors(processes, db, s3, legacy, insert);
+                    requireExactExtentFixtureObjects(db, first.membershipId(), s3, true);
+                    requireExtentIndependentObservation(db, first.membershipId());
+                    verifyExtentFixtureSuccessors(processes, db, s3, first, insert);
                 }
                 assertThat(acceptedVersion(db)).isEqualTo(4);
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
@@ -1416,8 +1426,8 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     }
 
     private static void verifyExtentFixtureSuccessors(IndependentLocalProcesses processes, DataSource db, S3Client s3,
-            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot legacy, String insert) throws Exception {
-        var previous = legacy;
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot first, String insert) throws Exception {
+        var previous = first;
         String[] payloads = {"41ff00", "42fe01", "43fd02"};
         for (int index = 0; index < payloads.length; index++) {
             int baseRows = 4092 + 4 * index;
@@ -1428,6 +1438,8 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
             requireExtentFixtureRowCount(db, current.membershipId(), previous.membershipId(), baseRows + 4, true);
             requireExactExtentFixtureObjects(db, current.membershipId(), s3, true);
             requireExtentIndependentObservation(db, current.membershipId());
+            assertThat(extentFixtureRoot(db, current.membershipId()).getParentPackSha256())
+                    .isEqualTo(extentFixtureRoot(db, previous.membershipId()).getPackSha256());
             previous = current;
         }
         processes.enrollOrdinaryWorkers();
@@ -1521,18 +1533,18 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 createLanceCatalog(processes, endpoint);
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, payload STRUCT(data VARBINARY, uri VARCHAR))"
                         + " WITH ('lance.blob.managed'='true', 'lance.blob.column.payload'='true')", FLIGHT);
+                var db = processes.metadataDataSource();
+                var report = evidence.resolve("allocated-original-source.json");
+                var cohort = originalGenesisFixtureCohort(db, CATALOG, endpoint, false, report);
+                processes.enrollBlobExtentFixture(cohort, report);
                 String insert = "INSERT INTO " + SOURCE + " SELECT ";
                 processes.command(insert + "CAST(101 AS BIGINT), ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR))",
                         FLIGHT);
-                var db = processes.metadataDataSource();
-                var legacy = extentFixtureSnapshot(db, 1);
+                var first = extentFixtureSnapshot(db, 1);
+                requireDirectGenesisFixture(db, first.membershipId());
                 try (var s3 = client(endpoint)) {
-                    requireExactExtentFixtureObjects(db, legacy.membershipId(), s3, false);
-                    var legacyReport = evidence.resolve("legacy-parent.json");
-                    String cohort = org.pangrova.coordinator.metadata.LanceBlobExtentQualification.cohort(legacy);
-                    JsonMapperFactory.shared().writeValue(legacyReport.toFile(), Map.of("testOnly", true,
-                            "legacyMembership", legacy.membershipId(), "scope", cohort));
-                    processes.enrollBlobExtentFixture(cohort, legacyReport);
+                    requireExactExtentFixtureObjects(db, first.membershipId(), s3, true);
+                    requireExtentIndependentObservation(db, first.membershipId());
                     var media = new byte[96 * 1024];
                     new java.util.Random(5963L).nextBytes(media);
                     processes.command(insert + "CAST(205 AS BIGINT), ROW(data => X'"
@@ -1767,6 +1779,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
             try {
                 processes.allowCatalog(CATALOG, "default");
                 processes.enableOrdinaryWriteReceipts();
+                processes.enableBlobExtentFixtureWorkers();
                 processes.startCoordinatorAndFirstWorker();
                 processes.startSecondWorker();
                 processes.enrollOrdinaryWorkers();
@@ -1774,10 +1787,14 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, payload STRUCT(data VARBINARY, uri VARCHAR))"
                         + " WITH ('lance.blob.managed'='true', 'lance.blob.column.payload'='true')", FLIGHT);
                 var db = processes.metadataDataSource();
+                var enrolled = oracle.resolve("allocated-original-source.json");
+                processes.enrollBlobExtentFixture(originalGenesisFixtureCohort(db, CATALOG, endpoint, false, enrolled),
+                        enrolled);
                 var insert = "INSERT INTO " + SOURCE + " SELECT ";
                 var media = "ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR))";
                 processes.command(insert + "CAST(101 AS BIGINT), " + media, FLIGHT);
                 assertThat(acceptedVersion(db)).isOne();
+                requireDirectGenesisFixture(db, extentFixtureSnapshot(db, 1).membershipId());
                 processes.command(insert + "CAST(205 AS BIGINT), ROW(data => X'', uri => CAST(NULL AS VARCHAR))",
                         FLIGHT);
                 assertThat(acceptedVersion(db)).isEqualTo(2);
@@ -1806,6 +1823,16 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 requireInlineBlobCopy(processes, db, insert);
                 try (var s3 = client(endpoint)) {
                     requireExternalBlob(processes, db, insert, s3, original);
+                    for (int version = 1; version <= 10; version++) {
+                        var current = extentFixtureSnapshot(db, version);
+                        requireExactExtentFixtureObjects(db, current.membershipId(), s3, true);
+                        requireExtentIndependentObservation(db, current.membershipId());
+                        if (version > 1) {
+                            var prior = extentFixtureSnapshot(db, version - 1);
+                            assertThat(extentFixtureRoot(db, current.membershipId()).getParentPackSha256())
+                                    .isEqualTo(extentFixtureRoot(db, prior.membershipId()).getPackSha256());
+                        }
+                    }
                     PublishedLanceSchemaOracle.verifyBlob(db, CATALOG, s3, oracle);
                     ManagedBlobRetentionOracle.requireProtectedHistory(processes, CATALOG, original);
                     rejectFilteredBlobSource(processes, db, insert);
@@ -1830,6 +1857,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
             try (var s3 = client(endpoint)) {
                 processes.allowCatalog(CATALOG, "default");
                 processes.enableOrdinaryWriteReceipts();
+                processes.useHistoricalBlobRuntime();
                 processes.startCoordinatorAndFirstWorker();
                 processes.startSecondWorker();
                 processes.enrollOrdinaryWorkers();
@@ -1852,6 +1880,17 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     }
                 }
                 assertThat(acceptedVersion(db)).isEqualTo(11);
+                var original = extentFixtureSnapshot(db, 1);
+                var current = extentFixtureSnapshot(db, 11);
+                requireExactExtentFixtureObjects(db, original.membershipId(), s3, false);
+                requireExactExtentFixtureObjects(db, current.membershipId(), s3, false);
+                processes.upgradeHistoricalBlobRuntime();
+                assertThat(extentFixtureSnapshot(db, 1)).isEqualTo(original);
+                assertThat(extentFixtureSnapshot(db, 11)).isEqualTo(current);
+                var reopened = processes.query("SELECT id FROM " + SOURCE + " ORDER BY id", FLIGHT);
+                assertThat(IndependentLocalProcesses.outputRows(reopened.output())).containsExactly(
+                        List.of("1"), List.of("2"), List.of("3"), List.of("4"), List.of("5"), List.of("6"),
+                        List.of("7"), List.of("8"), List.of("9"), List.of("10"), List.of("11"));
                 ManagedBlobRetentionOracle.requireExpired(processes, CATALOG, s3, java.util.HexFormat.of().parseHex(packed));
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {

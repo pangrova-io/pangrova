@@ -71,18 +71,17 @@ final class JdbcLanceOriginalInputs {
         boolean media = LanceOriginalInputCohort.retainedMedia(intent.writeOutputBinding()).isPresent();
         boolean file = LanceOriginalInputCohort.retainedFile(intent.writeOutputBinding(),
                 intent.queryId(), intent.tenantId()).isPresent();
-        if (media) {
-            throw new IllegalArgumentException("Extent stage requires an independently qualified retained media input");
-        }
         if (reservation.base().version() == 0) {
-            if (file) throw new IllegalArgumentException("Extent CREATE cannot borrow a retained FILE");
+            if (file || media) {
+                throw new IllegalArgumentException("Extent CREATE cannot borrow a retained input");
+            }
             return reopenExtentCreation(c, intent, reservation, grant);
         }
         if (JdbcLanceBlobExtentParents.originalIsExtent(c, reservation)) {
             return reopenExtentSuccessor(c, intent, reservation, grant);
         }
-        if (file) {
-            throw new IllegalArgumentException("Legacy retained FILE APPEND cannot silently convert its parent");
+        if (file || media) {
+            throw new IllegalArgumentException("Legacy retained input APPEND cannot silently convert its parent");
         }
         var original = reopen(c, intent, reservation, grant);
         var parent = original.appendParent().orElseThrow();
@@ -164,10 +163,57 @@ final class JdbcLanceOriginalInputs {
             var elected = LanceOriginalInputCohort.reopenExtentSuccessor(intent.tenantId(), intent.queryId(),
                     intent.catalogName() + "." + intent.tableName(), intent.writeOutputBinding(),
                     intent.fragments(), reservation, grant, parent);
-            return new LanceBlobStageAuthority.ExtentInput(
-                    verifyElected(c, intent, reservation, elected), parent.prior());
+            var verified = verifyElected(c, intent, reservation, elected);
+            var allocation = verified.wireRequest().getAllocation();
+            if (allocation.hasRetainedMedia()) {
+                requireExtentMediaReceipts(c, reservation, allocation.getRetainedMedia());
+            }
+            return new LanceBlobStageAuthority.ExtentInput(verified, parent.prior());
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed original extent successor binding", malformed);
+        }
+    }
+
+    private record MediaReceipt(org.pangrova.protocol.v2.LanceBlobMemberProof proof,
+            org.pangrova.protocol.v2.LanceReadObjectReceipt receipt) {}
+
+    /** Original held source is already authorized; re-open each selected creator receipt from that same closure. */
+    private static void requireExtentMediaReceipts(Connection c, SourcePublicationReservation reservation,
+            org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput media) throws SQLException {
+        var reference = reservation.baseSnapshot().orElseThrow();
+        var selection = media.getSelection();
+        if (selection.getMemberProofsCount() != selection.getDescriptorObjectsCount()) {
+            throw new IllegalArgumentException("Original extent media lacks its exact carrier proofs");
+        }
+        var selected = new java.util.TreeMap<String, MediaReceipt>();
+        for (int i = 0; i < selection.getMemberProofsCount(); i++) {
+            putMediaReceipt(selected, selection.getMemberProofs(i), selection.getDescriptorObjects(i));
+        }
+        if (media.hasPayloadMemberProof()) {
+            putMediaReceipt(selected, media.getPayloadMemberProof(), media.getPayload());
+        } else {
+            var inline = selected.get(media.getPayload().getRelativePath());
+            if (inline == null || inline.proof().getRole() != 3 || !inline.receipt().equals(media.getPayload())
+                    || media.getOriginalPlan().getBlobDescriptor().getPlacement()
+                            != org.pangrova.protocol.v2.LanceBlobPlacement.LANCE_BLOB_PLACEMENT_INLINE) {
+                throw new IllegalArgumentException("Original extent inline media lacks its exact DATA carrier");
+            }
+        }
+        var actual = JdbcLanceBlobExtentSelectedMembers.selected(c, reference,
+                selected.values().stream().map(MediaReceipt::proof).toList());
+        if (!actual.equals(selected.values().stream().map(MediaReceipt::receipt).toList())) {
+            throw new IllegalArgumentException("Original extent media differs from its retained creator receipts");
+        }
+    }
+
+    private static void putMediaReceipt(java.util.Map<String, MediaReceipt> selected,
+            org.pangrova.protocol.v2.LanceBlobMemberProof proof,
+            org.pangrova.protocol.v2.LanceReadObjectReceipt receipt) {
+        var next = new MediaReceipt(proof, receipt);
+        var existing = selected.putIfAbsent(proof.getRelativePath(), next);
+        if (!proof.getRelativePath().equals(receipt.getRelativePath())
+                || (existing != null && !existing.equals(next))) {
+            throw new IllegalArgumentException("Original extent media carrier receipts disagree");
         }
     }
 

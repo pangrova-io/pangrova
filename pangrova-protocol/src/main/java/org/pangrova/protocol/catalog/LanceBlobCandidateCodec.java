@@ -267,8 +267,8 @@ public final class LanceBlobCandidateCodec {
         var inventory = LanceBlobExtentStageSeal.storedInventory(selection.getInventory().toByteArray());
         if (stage.getClosureProfileValue() != 2 || selection.hasAppendBase() == selection.hasCreateReservation()
                 || !selection.hasManifest() || !selection.hasTransaction() || !selection.hasExtentPack()
-                || selection.hasSegmentManifest() || selection.hasRetainedMedia()
-                || (selection.hasCreateReservation() && selection.hasRetainedFile())
+                || selection.hasSegmentManifest() || (selection.hasRetainedMedia() && selection.hasRetainedFile())
+                || (selection.hasCreateReservation() && (selection.hasRetainedFile() || selection.hasRetainedMedia()))
                 || !selection.getUnknownFields().asMap().isEmpty()
                 || !inventory.hasProducerExtentRoot() || inventory.getBlobFieldIdsCount() != 1
                 || inventory.getBlobFieldIds(0) < 0 || inventory.getRows() <= 0
@@ -282,8 +282,9 @@ public final class LanceBlobCandidateCodec {
                 || !inventory.getPublicationIntentSha256().equals(stage.getPublicationIntentSha256())) {
             throw new IllegalArgumentException("Invalid bounded original extent candidate");
         }
-        if (selection.hasRetainedFile() && selection.getAppendBase().getClosureProfileValue() != 2) {
-            throw new IllegalArgumentException("Retained FILE requires an already typed accepted APPEND parent");
+        if ((selection.hasRetainedFile() || selection.hasRetainedMedia())
+                && selection.getAppendBase().getClosureProfileValue() != 2) {
+            throw new IllegalArgumentException("Retained input requires an already typed accepted APPEND parent");
         }
         var root = inventory.getProducerExtentRoot();
         LanceBlobExtentStageSeal.Origin origin;
@@ -322,6 +323,18 @@ public final class LanceBlobCandidateCodec {
                         || root.getRows() != prior.rows() + 1) {
                     throw new IllegalArgumentException(
                             "Retained FILE candidate differs from the original extent APPEND");
+                }
+            }
+            if (selection.hasRetainedMedia()) {
+                if (root.getRows() != prior.rows() + 1) {
+                    throw new IllegalArgumentException("Typed retained media requires one original APPEND row");
+                }
+                NativeLanceBlobCodec.requireOriginalExtentMediaCandidate(selection.getRetainedMedia(),
+                        stage.getCatalog(), stage.getExecutionId(), selection.getAppendBase());
+                if (selection.getRetainedMedia().getExternalReference()
+                        && selection.getDataAndMediaList().stream().anyMatch(member ->
+                                member.getRelativePath().startsWith("_blobs/"))) {
+                    throw new IllegalArgumentException("External extent candidate cannot include newly copied media");
                 }
             }
             origin = prior;
@@ -435,7 +448,21 @@ public final class LanceBlobCandidateCodec {
             org.pangrova.protocol.v2.LanceBlobAppendBase parent, long metadataBudget, byte[] retirement,
             java.util.List<CatalogObjectMembership.ExactReceipt> receipts,
             Optional<org.pangrova.protocol.v2.OriginalArrowRetainedFileInput> file) {
+        return extentSelection(datasetUri, inventory, parent, metadataBudget, retirement, receipts,
+                Optional.empty(), file);
+    }
+
+    /** Exact same-parent held media or separate held FILE, never both. */
+    public static OriginalSelection extentSelection(String datasetUri, LanceBlobStageInventory inventory,
+            org.pangrova.protocol.v2.LanceBlobAppendBase parent, long metadataBudget, byte[] retirement,
+            java.util.List<CatalogObjectMembership.ExactReceipt> receipts,
+            Optional<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput> media,
+            Optional<org.pangrova.protocol.v2.OriginalArrowRetainedFileInput> file) {
+        if (media.isPresent() && file.isPresent()) {
+            throw new IllegalArgumentException("Original extent candidate requires one retained input kind");
+        }
         var builder = LanceBlobCandidateSelection.newBuilder().setAppendBase(parent);
+        media.ifPresent(builder::setRetainedMedia);
         file.ifPresent(builder::setRetainedFile);
         return extentSelection(datasetUri, inventory, builder, metadataBudget, retirement, receipts);
     }

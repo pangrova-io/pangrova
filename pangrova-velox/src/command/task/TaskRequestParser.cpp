@@ -3008,7 +3008,11 @@ executor::WriteConfigInfo parseWriteOptions(
     if (lance.base_snapshot().closure_profile() != proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK ||
         !originalInput || lance.operation() != proto::LANCE_WRITE_OPERATION_APPEND ||
         lance.expected_read_version() == 0 || lance.has_ordinary_file() ||
-        lance.original_input_allocation().has_retained_media() ||
+        (lance.original_input_allocation().has_retained_media() &&
+         (lance.original_input_allocation().has_retained_file() ||
+          lance.original_input_allocation().maximum_rows() != 1 ||
+          !pangrova::lance::closure_profile::extentRetainedMedia(lance.original_input_allocation().retained_media(),
+              lance.base_snapshot(), attempt.query_or_job_id()))) ||
         (lance.original_input_allocation().has_retained_file() &&
          (!lance.dataset_uri().starts_with("s3://") ||
           !pangrova::lance::closure_profile::legacy(lance.original_input_allocation().retained_file().source_snapshot()) ||
@@ -3017,7 +3021,7 @@ executor::WriteConfigInfo parseWriteOptions(
           lance.original_input_allocation().retained_file().source_snapshot().table_id() == lance.base_snapshot().table_id() ||
           lance.original_input_allocation().retained_file().source_snapshot().dataset_uri() == lance.dataset_uri())) ||
         lance.base_snapshot().exact_revision_scope_sha256().size() != 32) {
-      throw std::invalid_argument("Extent-pack base requires its original eager or retained FILE Arrow APPEND task");
+      throw std::invalid_argument("Extent-pack base requires its original eager or qualified retained Arrow APPEND task");
     }
   }
   const auto& catalog = lance.catalog();
@@ -3194,7 +3198,10 @@ executor::WriteConfigInfo parseWriteOptions(
   if (originalInput) {
     const auto& input = lance.original_input_allocation();
     if ((input.has_retained_media() &&
-         !pangrova::lance::closure_profile::legacy(input.retained_media().selection())) ||
+         !(lance.has_base_snapshot() && pangrova::lance::closure_profile::extentRetainedMedia(
+              input.retained_media(), lance.base_snapshot(), attempt.query_or_job_id())) &&
+         (!pangrova::lance::closure_profile::legacy(input.retained_media().selection()) ||
+          input.retained_media().has_payload_member_proof())) ||
         (input.has_retained_file() &&
          !pangrova::lance::closure_profile::legacy(input.retained_file().source_snapshot()))) {
       throw std::invalid_argument("Extent-pack retained input cannot enter the original legacy writer");

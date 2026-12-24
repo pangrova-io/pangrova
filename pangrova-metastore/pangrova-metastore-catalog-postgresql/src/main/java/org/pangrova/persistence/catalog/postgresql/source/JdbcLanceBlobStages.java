@@ -104,20 +104,15 @@ final class JdbcLanceBlobStages {
             }
             return issued;
         }
-        if (protocol == 2) {
-            if (reservation.base().version() == 0) {
-                if (JdbcSourceExactClosures.originalClosureEnrollment(c, reservation) != 2) {
-                    throw new IllegalStateException("Original extent CREATE must enroll before its stage issuance");
-                }
-            } else {
-                JdbcSourceExactClosures.enrollExtent(c, deployment, reservation);
+        if (protocol != 2) {
+            throw new IllegalStateException("New managed Blob stages require the original extent profile");
+        }
+        if (reservation.base().version() == 0) {
+            if (JdbcSourceExactClosures.originalClosureEnrollment(c, reservation) != 2) {
+                throw new IllegalStateException("Original extent CREATE must enroll before its stage issuance");
             }
         } else {
-            if (reservation.base().version() > 0) {
-                var intent = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId());
-                JdbcLanceBlobParents.original(c, reservation, intent.writeOutputBinding());
-            }
-            JdbcSourceExactClosures.enroll(c, deployment, reservation);
+            JdbcSourceExactClosures.enrollExtent(c, deployment, reservation);
         }
         var invocation = JdbcSourcePreparationInvocations.issue(c, reservation, owner, 0, "", endpoint, requestDigest);
         try (var insert = c.prepareStatement("""
@@ -639,9 +634,11 @@ final class JdbcLanceBlobStages {
         var allocation = input.request().wireRequest().getAllocation();
         var file = allocation.hasRetainedFile() ? Optional.of(allocation.getRetainedFile())
                 : Optional.<org.pangrova.protocol.v2.OriginalArrowRetainedFileInput>empty();
+        var media = allocation.hasRetainedMedia() ? Optional.of(allocation.getRetainedMedia())
+                : Optional.<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput>empty();
         return LanceBlobCandidateCodec.extentSelection(reservation.base().datasetUri(), inventory,
                 input.request().wireRequest().getAppendBase(), stage.issued().expected().metadataBytes(), proof,
-                receipts, file);
+                receipts, media, file);
     }
 
     static Optional<LanceBlobCandidateObserveResult> extentCandidate(Connection c,

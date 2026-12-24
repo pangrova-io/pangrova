@@ -16,9 +16,11 @@ import org.pangrova.protocol.v2.LanceBlobStageControlRequest;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
@@ -363,7 +365,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
             assertThat(original.wireRequest().getAllocation().getRetainedMedia()).isEqualTo(media.orElseThrow());
             authority.validateOriginalOssBlobMedia(scope, identity, pin);
         }
-        var issued = authority.issueBlobStage(reservation, grant, "https://worker.invalid", original.sha256());
+        var issued = historicalStage(fixture, grant, original.sha256());
         var evidence = authority.observeBlobStage(reservation, issued.invocation(),
                 stageInventory(reservation, grant.transaction(), heldMedia ? 1 : 2));
         for (int ordinal = 0; ordinal < evidence.inventory().getMembersCount(); ordinal++) {
@@ -549,6 +551,150 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     }
 
     @Test
+    void originalExtentRetainedMediaPublishesThroughTheHeldSourceAndOriginalJournal() throws Exception {
+        exerciseExtentRetainedMedia(MigratedPostgres.create(), false, false, false);
+    }
+
+    @Test
+    void originalOssExtentRetainedMediaUsesItsCurrentHeldParent() throws Exception {
+        exerciseExtentRetainedMedia(MigratedPostgres.create(), true, false, false);
+    }
+
+    @Test
+    void originalS3ExtentRetainedMediaExternalReferenceKeepsOriginalReceipt() throws Exception {
+        exerciseExtentRetainedMedia(MigratedPostgres.create(), false, true, false);
+    }
+
+    @Test
+    void originalS3ExtentRetainedInlineUsesExactDataCarrier() throws Exception {
+        exerciseExtentRetainedMedia(MigratedPostgres.create(), false, false, true);
+    }
+
+    @Test
+    void originalOssExtentRetainedInlineUsesExactDataCarrier() throws Exception {
+        exerciseExtentRetainedMedia(MigratedPostgres.create(), true, false, true);
+    }
+
+    @Test
+    void originalOssExtentExternalReferenceCannotIssueAnInput() throws Exception {
+        exerciseExtentRetainedMedia(MigratedPostgres.create(), true, true, false);
+    }
+
+    /** Actual PG custody, original elected journal and acceptance. Native/provider bytes remain synthetic. */
+    static void exerciseExtentRetainedMedia(DataSource source, boolean oss, boolean external, boolean inline)
+            throws Exception {
+        var parent = exerciseExtentConversion(source, oss);
+        var execution = "fixture-extent-retained-media";
+        var owner = new JdbcExecutionAnchorStore(source).tryAcquire(execution, "coordinator", "process",
+                Duration.ofMinutes(10)).orElseThrow();
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName(DEPLOYMENT.catalog())
+                .setConnectorProvider("lance").setCatalogIncarnationId(DEPLOYMENT.incarnation())
+                .setCatalogRevision(DEPLOYMENT.revision())
+                .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[]{1})).build();
+        var name = new QualifiedTableName(DEPLOYMENT.catalog(), KEY.table().schema(), KEY.table().table());
+        var declaration = new WriteDeclarationSnapshot(name, SCHEMA, SCHEMA, false);
+        var authorization = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(List.of(
+                new DeferredAuthorizationScope.TablePermission(name, Set.of(), Privilege.INSERT,
+                        AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty()),
+                new DeferredAuthorizationScope.TablePermission(name, Set.of("payload"), Privilege.SELECT,
+                        AuthorizedReadMode.RAW_READ, DeferredAuthorizationScope.PolicySnapshot.empty())),
+                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of()))));
+        var authority = new JdbcManagedSourceCatalog(source, DEPLOYMENT, ignored -> owner,
+                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
+                    @Override public List<ModelSnapshot> observe(Connection c, String principal,
+                            Set<String> names) { return List.of(); }
+                    @Override public void requireCurrent(Connection c, String principal, List<ModelSnapshot> expected) {
+                        assertThat(expected).isEmpty();
+                    }
+                }, (connection, principal, deferred) -> {
+                    assertThat(principal).isEqualTo(PRINCIPAL);
+                    assertThat(deferred.definitionSnapshot().orElseThrow().declaration()).isEqualTo(declaration);
+                    return Set.of("fixture-writer");
+                });
+        var scope = new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(execution, TENANT, name);
+        var media = heldExtentMedia(source, authority, scope, parent, catalog, external, inline);
+        if (oss && external) {
+            long publications = count(source, "managed_source_publications");
+            assertThatThrownBy(() -> originalFixture(source, owner, catalog, parent.table().datasetUri(), execution,
+                    Optional.of(parent.reference()), Optional.of(media), true, 1))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(count(source, "managed_source_publications")).isEqualTo(publications);
+            authority.unpinRetainedSnapshot(KEY, SourceRetentionIdentity.from(parent.reference()),
+                    SnapshotPinOwner.forOriginalRetainedMedia(execution));
+            return;
+        }
+        var input = originalFixture(source, owner, catalog, parent.table().datasetUri(), execution,
+                Optional.of(parent.reference()), Optional.of(media), true, 1);
+        String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
+                execution, TENANT, DEPLOYMENT.catalog(), KEY.table().toString(), "INSERT",
+                parent.reference().version(), input.allocation(), PRINCIPAL, authorization, null), input.fragments());
+        var entry = new WriteCommitEntry(execution, DEPLOYMENT.catalog(), KEY.table().toString(),
+                WriteCommitState.PENDING, System.currentTimeMillis(), input.fragments(), "INSERT", fingerprint,
+                TENANT, PRINCIPAL, authorization, parent.reference().version(), input.allocation(), fingerprint,
+                owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(), null, null, null);
+        var journal = new JdbcWriteCommitJournal(source);
+        journal.recordIntent(entry);
+        var reservation = authority.reserve(parent.table(), input.fragments(), entry.commitContext());
+        var accepted = completeOriginalExtent(source, authority, reservation, catalog, owner, parent, input.fragments(),
+                entry, journal, 1);
+        assertThat(accepted.table().rows()).isEqualTo(parent.table().rows() + 1);
+        // Original joined producer and observer have committed exactly one new version. The old hold
+        // must be released by the existing acceptance transaction, not early by media planning.
+        try (var c = source.getConnection(); var query = c.prepareStatement("""
+                SELECT released_at IS NOT NULL FROM managed_source_retained_snapshot_pins
+                WHERE fingerprint=? AND owner_namespace=? AND owner_attempt=?
+                """)) {
+            var pin = SnapshotPinOwner.forOriginalRetainedMedia(execution);
+            query.setString(1, parent.reference().membershipId());
+            query.setString(2, pin.indexId());
+            query.setString(3, pin.attemptId());
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getBoolean(1)).isTrue();
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
+    private static org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput heldExtentMedia(DataSource source,
+            JdbcManagedSourceCatalog authority,
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceSnapshot parent,
+            CatalogExecutionBinding catalog, boolean external, boolean inline) throws Exception {
+        var identity = SourceRetentionIdentity.from(parent.reference());
+        var held = authority.pinOriginalExtentMedia(scope, identity);
+        var root = held.closure().extentPack().root();
+        var facts = fixturePriorFacts(source, parent.reference());
+        var oracle = new SparseOracle(root.getSourceScopeSha256().toByteArray(), facts);
+        var carrier = facts.stream().filter(fact -> fact.role() == 3).findFirst().orElseThrow();
+        var payload = inline ? carrier : facts.stream().filter(fact -> fact.role() == 4).findFirst().orElseThrow();
+        var selected = authority.selectOriginalExtentMedia(scope, identity, List.of(oracle.proof(carrier)));
+        var selection = org.pangrova.protocol.catalog.NativeLanceBlobCodec.bindExtent(held, catalog,
+                0, 0, 0L, "payload", selected, 65536, 65536, 65536,
+                extentDigest("synthetic fixture role qualification"));
+        var payloadProof = oracle.proof(payload);
+        assertThat(authority.selectOriginalExtentMedia(scope, identity, List.of(payloadProof)).receipts())
+                .containsExactly(payload.wire());
+        var payloadBytes = payload.wire().getRevision().getSizeBytes();
+        var plan = org.pangrova.protocol.v2.LanceBlobPlanResult.newBuilder().setSdkJoined(true)
+                .setFieldName("payload").setSelectionSha256(ProtocolChecksums.sha256(selection.toByteArray()))
+                .setBlobDescriptor(org.pangrova.protocol.v2.LanceBlobDescriptor.newBuilder()
+                        .setPlacement(inline ? org.pangrova.protocol.v2.LanceBlobPlacement.LANCE_BLOB_PLACEMENT_INLINE
+                                : org.pangrova.protocol.v2.LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED)
+                        .setRelativePath(payload.wire().getRelativePath()).setLength(payloadBytes)).build();
+        var input = org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput.newBuilder()
+                .setSelection(selection).setOriginalPlan(plan).setPayload(payload.wire())
+                .setDestinationColumn("payload")
+                .setExecutionId(scope.executionId())
+                .setSourceHoldId(SnapshotPinOwner.forOriginalRetainedMedia(scope.executionId()).id())
+                .setRangeLength(payloadBytes).setRangeSha256(payload.wire().getContentSha256())
+                .setExternalReference(external);
+        if (!inline) {
+            input.setPayloadMemberProof(payloadProof);
+        }
+        return input.build();
+    }
+
+    @Test
     void originalExtentRetainedFileFailsBeforeStageWithoutSeparateTaskReadRoot() throws Exception {
         exerciseExtentFileRejection(MigratedPostgres.create(), true);
     }
@@ -687,9 +833,17 @@ class JdbcSourceJoinedPreparationIntegrationTest {
             SourcePublicationReservation reservation, CatalogExecutionBinding catalog, ExecutionAnchor owner,
             SourceSnapshot parent, List<byte[]> fragments, WriteCommitEntry entry, JdbcWriteCommitJournal journal)
             throws Exception {
+        return completeOriginalExtent(source, authority, reservation, catalog, owner, parent, fragments,
+                entry, journal, 2);
+    }
+
+    private static SourceSnapshot completeOriginalExtent(DataSource source, JdbcManagedSourceCatalog authority,
+            SourcePublicationReservation reservation, CatalogExecutionBinding catalog, ExecutionAnchor owner,
+            SourceSnapshot parent, List<byte[]> fragments, WriteCommitEntry entry, JdbcWriteCommitJournal journal, int deltaRows)
+            throws Exception {
         var fixture = new Fixture(source, authority, reservation, catalog, owner);
         long version = reservation.base().version();
-        long nextRows = Math.addExact(reservation.base().rows(), 2);
+        long nextRows = Math.addExact(reservation.base().rows(), deltaRows);
         String execution = reservation.executionId();
         var grant = new LanceBlobStageEvidence.Expected(UUID.fromString(version == 1
                 ? "10203040-5060-8080-90a0-b0c0d0e0f002" : "10203040-5060-8080-90a0-b0c0d0e0f004"),
@@ -712,7 +866,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         }
         assertThat(authority.originalClosureEnrollment(reservation)).isEqualTo(2);
         var original = authority.originalExtentBlobInputRequest(reservation, grant);
-        assertThat(original.request().rows()).isEqualTo(2);
+        assertThat(original.request().rows()).isEqualTo(deltaRows);
         assertThat(original.request().wireRequest().getClosureProfileValue()).isEqualTo(2);
         var prior = original.origin();
         if (version == 0) {
@@ -760,7 +914,18 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         org.pangrova.protocol.catalog.LanceBlobStageControlCodec.requireRequest(
                 org.pangrova.protocol.v2.RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
                 prepareControl.build());
-        var initial = extentInitial(reservation, grant, prior);
+        var initial = extentInitial(reservation, grant, prior, deltaRows);
+        var allocation = original.request().wireRequest().getAllocation();
+        if (allocation.hasRetainedMedia() && allocation.getRetainedMedia().getExternalReference()) {
+            var extra = initial.toBuilder().addMembers(0,
+                    extentMember(Member.Role.MEDIA, "_blobs/copied-" + reservation.fingerprint(), 13))
+                    .setTotalBytes(initial.getTotalBytes() + 13);
+            extra.setInventorySha256(extentInventoryDigest(extra.getMembersList(), false));
+            assertThatThrownBy(() -> authority.observeExtentBlobInitial(reservation, issued.invocation(),
+                    extra.build().toByteArray())).isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("must not issue a newly copied member");
+            assertThat(authority.reopenExtentBlobInventory(reservation)).isEmpty();
+        }
         var proof = authority.observeExtentBlobInitial(reservation, issued.invocation(), initial.toByteArray());
         var receipts = new java.util.ArrayList<ExactReceipt>();
         for (int ordinal = 0; ordinal < initial.getMembersCount(); ordinal++) {
@@ -1102,12 +1267,17 @@ class JdbcSourceJoinedPreparationIntegrationTest {
 
     private static LanceBlobStageInventory extentInitial(SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected expected, LanceBlobExtentStageSeal.Origin prior) {
+        return extentInitial(reservation, expected, prior, 2);
+    }
+
+    private static LanceBlobStageInventory extentInitial(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected expected, LanceBlobExtentStageSeal.Origin prior, int deltaRows) {
         var tx = expected.transaction();
         var b = LanceBlobStageInventory.newBuilder().setClosureProfileValue(2)
                 .setPublicationIntentSha256(ByteString.fromHex(reservation.fingerprint()))
                 .setTransactionUuid(ByteString.copyFrom(ByteBuffer.allocate(16)
                         .putLong(tx.getMostSignificantBits()).putLong(tx.getLeastSignificantBits()).array()))
-                .setTimestampNanos(expected.timestampNanos()).setVersion(prior.version() + 1).setRows(prior.rows() + 2)
+                .setTimestampNanos(expected.timestampNanos()).setVersion(prior.version() + 1).setRows(prior.rows() + deltaRows)
                 .addBlobFieldIds(prior instanceof LanceBlobExtentStageSeal.PriorExtent parent ? parent.field() : 0)
                 .setPhysicalSchemaSha256(ByteString.copyFrom(reservation.base().schemaSha256()))
                 .setSemanticSchemaSha256(prior instanceof LanceBlobExtentStageSeal.PriorExtent parent
@@ -1338,7 +1508,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(count(fixture.source(), "retired_physical_write_issuance")).isEqualTo(2);
         assertThat(authority.originalBlobInputRequest(reservation, grant)).isEqualTo(request);
         var requestDigest = request.sha256();
-        var issued = authority.issueBlobStage(reservation, grant, "https://worker.invalid", requestDigest);
+        var issued = historicalStage(fixture, grant, requestDigest);
         assertThat(issued.firstDispatch()).isTrue();
         assertThat(authority.reopenBlobStage(reservation).orElseThrow().firstDispatch()).isFalse();
         assertThat(authority.reopenBlobInventory(reservation)).isEmpty();
@@ -1807,6 +1977,66 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     private static Member stageMember(Member.Role role, String path, byte[] bytes) {
         return Member.newBuilder().setRole(role).setRelativePath(path).setSizeBytes(bytes.length)
                 .setSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(bytes))).build();
+    }
+
+    private static LanceBlobStageAuthority.StageGrant historicalStage(Fixture fixture,
+            LanceBlobStageEvidence.Expected grant, byte[] digest) throws Exception {
+        var authority = fixture.authority();
+        var reservation = fixture.reservation();
+        assertThatThrownBy(() -> authority.issueBlobStage(reservation, grant, "https://worker.invalid", digest))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("New managed Blob stages require");
+        assertThat(authority.originalClosureEnrollment(reservation)).isZero();
+        assertThat(authority.reopenBlobStage(reservation)).isEmpty();
+        LanceBlobStageAuthority.StageGrant seeded;
+        try (var c = fixture.source().getConnection()) {
+            c.setAutoCommit(false);
+            seeded = HistoricalLanceBlobStageFixture.seed(c, DEPLOYMENT, reservation, fixture.owner(), grant,
+                    "https://worker.invalid", digest);
+            c.commit();
+        }
+        assertThat(authority.issueBlobStage(reservation, grant, "https://worker.invalid", digest).firstDispatch())
+                .isFalse();
+        return seeded;
+    }
+
+    @Test
+    void originalS3ExtentCreationPreflightUsesOnlyTheCurrentRoot() throws Exception {
+        exerciseCreationPreflight(MigratedPostgres.create(), false);
+    }
+
+    @Test
+    void originalOssExtentCreationPreflightUsesOnlyTheCurrentRoot() throws Exception {
+        exerciseCreationPreflight(MigratedPostgres.create(), true);
+    }
+
+    static void exerciseCreationPreflight(DataSource source, boolean oss) throws Exception {
+        var fixture = fixture(true, oss, source);
+        var reservation = fixture.reservation();
+        var table = reservation.base();
+        var name = new QualifiedTableName(DEPLOYMENT.catalog(), KEY.table().schema(), KEY.table().table());
+        var scope = new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(EXECUTION, TENANT, name);
+        var authority = fixture.authority();
+        long reservations = count(source, "managed_source_publications");
+        var result = authority.originalBlobCreateScope(scope, table);
+        assertThat(result.deployment()).isEqualTo(DEPLOYMENT);
+        assertThat(result.table().tableId()).isEqualTo(table.tableId());
+        assertThat(result.table().version()).isZero();
+        assertThat(result.exactRevisionScopeSha256()).isEqualTo(reservation.exactRevisionScopeSha256());
+        var wrongOwner = new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope("different", TENANT, name);
+        assertThatThrownBy(() -> authority.originalBlobCreateScope(wrongOwner, table))
+                .isInstanceOf(SecurityException.class);
+        var wrongRows = new org.pangrova.connector.api.metadata.SourceTableState(table.key(), table.tableId(),
+                table.datasetUri(), table.generation(), table.revision(), 0, 1, table.schemaSha256(), table.payload());
+        assertThatThrownBy(() -> authority.originalBlobCreateScope(scope, wrongRows))
+                .isInstanceOf(SecurityException.class);
+        var stale = new org.pangrova.connector.api.metadata.SourceTableState(table.key(), table.tableId(),
+                table.datasetUri(), table.generation(), table.revision() + 1, 0, 0, table.schemaSha256(),
+                table.payload());
+        assertThatThrownBy(() -> authority.originalBlobCreateScope(scope, stale))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(count(source, "managed_source_publications")).isEqualTo(reservations);
+        assertThat(authority.originalClosureEnrollment(reservation)).isZero();
+        assertThat(authority.reopenExtentBlobStage(reservation)).isEmpty();
     }
 
     private static Fixture fixture() throws Exception {

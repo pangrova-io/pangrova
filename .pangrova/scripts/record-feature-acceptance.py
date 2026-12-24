@@ -165,6 +165,13 @@ FEATURES = (
     ("Lance managed Blob direct typed CREATE and successor on S3", "Versioned MinIO (fixture-signed)",
      "IndependentLancePartitionDatasetE2ETest", "ordinaryBlobExtentCreatesFirstTypedVersionAndReopensItsSuccessor",
      "Actual allocated version-zero scope admits two signed Workers before first publication; exact provider receipts, independent observations, P2 version one with no parent, and original historical ranges after version two and Coordinator replacement"),
+    ("Lance managed Blob same-parent retained media append and external reference on S3",
+     "Versioned MinIO (fixture-signed)", "IndependentLancePartitionDatasetE2ETest",
+     "managedBlobSqlPreservesNullAndEmptyAcrossAppend",
+     "Direct typed genesis, exact managed and inline retained copy, unchanged inherited external member and subsequent append; original provider replacement, independent SDK bytes and raw authorization"),
+    ("Lance legacy managed Blob expiry across packaged runtime upgrade", "Versioned MinIO",
+     "IndependentLancePartitionDatasetE2ETest", "expireRetainedBlobThroughJdbcKeepsTheInheritedExternalWindow",
+     "True prior packaged P1 source owner and independently replaced current runtime; exact original retired versions only, inherited window remains readable"),
     ("Lance managed Blob extent migration on S3", "Versioned MinIO (fixture-signed)",
      "IndependentLancePartitionDatasetE2ETest", "ordinaryBlobExtentMigrationPreservesExactVersionAndHistoricalRows",
      "Original public SQL converts the legacy parent to an exact extent pack, verifies provider versions and independent observer, and reopens historical rows and ranges after Coordinator replacement"),
@@ -233,6 +240,47 @@ ROLE_EVENT = re.compile(r"^\d{2}:\d{2}:\d{2}\.\d+ \[[^\r\n]+?\] INFO\s+"
                         r"\.IndependentLocalProcesses -- event=local_process_spawn role=([\w-]+) pid=([1-9]\d*) manifest=[^\r\n]+? "
                         r"manifestSha256=([0-9a-f]{64}) nativeSha256=([0-9a-f]{64})(?:\s|$)", re.MULTILINE)
 ROLES = {"coordinator", "local-worker-1", "local-worker-2", "cli"}
+HISTORICAL_BLOB_SOURCE = "c45fc83a43efd22dd7f4dcdeb48ade33f9196d55"
+HISTORICAL_BLOB_CASES = {
+    (PACKAGE + "IndependentLancePartitionDatasetE2ETest", "ordinaryBlobExtentMigrationPreservesExactVersionAndHistoricalRows"),
+    (PACKAGE + "IndependentLancePartitionDatasetE2ETest", "expireRetainedBlobThroughJdbcKeepsTheInheritedExternalWindow"),
+    (PACKAGE + "IndependentOssManagedBlobPublicationE2ETest", "privateOriginalOssExtentMigrationAndSuccessorUseExactProviderVersions"),
+    (PACKAGE + OSS_BLOB_SUITE, OSS_BLOB_CASE),
+}
+HISTORICAL_ROLE_EVENT = re.compile(r"^\d{2}:\d{2}:\d{2}\.\d+ \[[^\r\n]+?\] INFO\s+"
+    r"(?:org\.pangrova\.testing\.integration\.e2e\.speculation|o\.p\.t\.i\.e\.s)"
+    r"\.IndependentLocalProcesses -- event=historical_process_spawn sourceCommit=([0-9a-f]{40}) "
+    r"role=([\w-]+) pid=([1-9]\d*) manifest=[^\r\n]+? manifestSha256=([0-9a-f]{64}) "
+    r"nativeSha256=([0-9a-f]{64})(?:\s|$)", re.MULTILINE)
+HISTORICAL_UPGRADE_EVENT = re.compile(r"^\d{2}:\d{2}:\d{2}\.\d+ \[[^\r\n]+?\] INFO\s+"
+    r"(?:org\.pangrova\.testing\.integration\.e2e\.speculation|o\.p\.t\.i\.e\.s)"
+    r"\.IndependentLocalProcesses -- event=historical_blob_runtime_upgraded sourceCommit=([0-9a-f]{40}) "
+    r"priorManifestSha256=([0-9a-f]{64}) priorNativeSha256=([0-9a-f]{64}) "
+    r"currentManifestSha256=([0-9a-f]{64}) currentNativeSha256=([0-9a-f]{64})(?:\s|$)", re.MULTILINE)
+
+
+def historical_blob_evidence(output, manifest, native, current_pids):
+    upgrades = HISTORICAL_UPGRADE_EVENT.findall(output)
+    if len(upgrades) != 1:
+        return None
+    source, prior_manifest, prior_native, current_manifest, current_native = upgrades[0]
+    if (source != HISTORICAL_BLOB_SOURCE or prior_manifest == manifest
+            or (current_manifest, current_native) != (manifest, native)):
+        return None
+    roles = {}
+    for observed_source, role, pid, observed_manifest, observed_native in HISTORICAL_ROLE_EVENT.findall(output):
+        if (observed_source, observed_manifest, observed_native) != (source, prior_manifest, prior_native):
+            return None
+        roles.setdefault(role, set()).add(int(pid))
+    if not ROLES.issubset(roles):
+        return None
+    pids = {pid for role in ROLES for pid in roles[role]}
+    if pids & current_pids or len(pids) != sum(len(roles[role]) for role in ROLES):
+        return None
+    return {"sourceCommit": source, "manifestSha256": prior_manifest, "nativeSha256": prior_native,
+            "processes": {role: sorted(values) for role, values in sorted(roles.items())}}
+
+
 DATASET_BLOB_REST_EVENT = re.compile(
     r"^\d{2}:\d{2}:\d{2}\.\d+ \[[^\r\n]+?\] INFO\s+"
     r"(?:org\.pangrova\.testing\.integration\.e2e\.speculation|o\.p\.t\.i\.e\.s)"
@@ -337,6 +385,11 @@ def case_observation(case, filename, checksum, manifest_hash, native_hash, origi
     distinct = {pid for role in expected_roles for pid in roles.get(role, ())}
     if not expected_roles.issubset(roles) or len(distinct) != sum(len(roles[r]) for r in expected_roles):
         return {**evidence, "status": "unverified-topology"}
+    if (case.get("classname"), evidence["method"]) in HISTORICAL_BLOB_CASES:
+        prior = historical_blob_evidence(case.findtext("system-out", ""), manifest_hash, native_hash, distinct)
+        if prior is None:
+            return {**evidence, "status": "unverified-assertion"}
+        evidence["historicalRuntime"] = prior
     return {**evidence, "status": {"local": "observed-local", "linked": "observed-linked",
                                    "image": "passed-image"}[origin]}
 

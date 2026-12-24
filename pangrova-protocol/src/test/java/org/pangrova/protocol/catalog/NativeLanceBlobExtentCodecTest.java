@@ -1,6 +1,16 @@
 package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput;
+import org.pangrova.protocol.v2.OriginalArrowInputAllocation;
+import org.pangrova.protocol.v2.LanceWriteBinding;
+import org.pangrova.protocol.v2.LanceWriteOperation;
+import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
+import org.pangrova.protocol.v2.LanceOriginalArrowInputFragment;
+import org.pangrova.protocol.v2.LanceBlobStageControlRequest;
+import org.pangrova.protocol.v2.LanceBlobExtentSuccessorWitness;
+import org.pangrova.protocol.v2.RuntimeCommandType;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -162,6 +172,115 @@ class NativeLanceBlobExtentCodecTest {
             assertThatThrownBy(() -> NativeLanceBlobCodec.requireExtentProofRequest(request.toBuilder()
                     .setRelativePath("data/../outside").build(), oss)).isInstanceOf(IllegalArgumentException.class);
         }
+    }
+
+    @Test
+    void typedRetainedManagedMediaBindsDetachedProofToTheSameAcceptedParent() {
+        var f = fixture(StorageType.S3, 3, 4096);
+        var selected = f.selection();
+        var range = readRequest(f, false);
+        var media = OriginalArrowRetainedMediaInput.newBuilder().setSelection(selected)
+                .setOriginalPlan(range.getOriginalPlan()).setPayload(range.getPayload())
+                .setPayloadMemberProof(range.getPayloadMemberProof()).setRangeOffset(2).setRangeLength(3)
+                .setRangeSha256(ProtocolChecksums.sha256(new byte[]{1, 2, 3}))
+                .setDestinationColumn("payload").setExecutionId("query")
+                .setSourceHoldId(SnapshotPinOwner.forOriginalRetainedMedia("query").id()).build();
+        var allocation = OriginalArrowInputAllocation.newBuilder().setMaximumRows(1)
+                .addWriteColumnNames("payload").setRetainedMedia(media).build();
+        var write = LanceWriteBinding.newBuilder().setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND)
+                .setCatalog(f.catalog()).setBaseSnapshot(selected.getAcceptedSnapshot())
+                .setOriginalInputAllocation(allocation).build();
+        var closure = AcceptedSourceClosure.extentPack(f.snapshot(),
+                NativeDatasetReadReceiptCodec.decodeObject(f.snapshot().datasetUri(), selected.getManifest()),
+                selected.getExtentRoot(),
+                NativeDatasetReadReceiptCodec.decodeObject(f.snapshot().datasetUri(), selected.getExtentPack()));
+        var parent = LanceBlobExtentSuccessorParent.original(f.snapshot(), closure,
+                selected.getSemanticSchemaSha256().getDigest(), f.catalog());
+        assertThat(SourceSnapshotCodec.encodeExtent(NativeLanceBlobCodec.requireOriginalInput(media, write), f.catalog()))
+                .isEqualTo(selected.getAcceptedSnapshot());
+        NativeLanceBlobCodec.requireOriginalExtentInputParent(media, write, parent);
+        var stage = LanceBlobStageInputRequest.newBuilder().setClosureProfileValue(2).setRows(1)
+                .setInputObjectBytes(24).setStageBytes(27).setAllocation(allocation).setAppendBase(parent.wire())
+                .addWinners(LanceOriginalArrowInputFragment.newBuilder().setRowsWritten(1).setInputBytes(24)).build();
+        NativeLanceBlobCodec.requireOriginalExtentStageInput(stage, f.catalog(), "query", parent.wire());
+        NativeLanceBlobCodec.requireOriginalExtentMediaCandidate(media, f.catalog(), "query", parent.wire());
+        var issued = stage.toBuilder().setMetadataBytes(LanceBlobCandidateCodec.MAX_METADATA_BYTES)
+                .setPublicationIntentSha256(digest("new typed media intent")).build();
+        var envelope = LanceBlobStageControlRequest.newBuilder().setClosureProfileValue(2)
+                .setCatalog(f.catalog()).setSecurity(SECURITY).setExecutionId("query").setExecutionOwner(OWNER)
+                .setControlEpoch(1).setDeadlineEpochMs(1000).setInvocationId("b".repeat(32))
+                .setPublicationIntentSha256(issued.getPublicationIntentSha256())
+                .setDatasetUri(f.snapshot().datasetUri()).setExactRevisionScopeSha256(ByteString.fromHex(SCOPE))
+                .setInput(issued).setRequestSha256(ProtocolChecksums.sha256(issued.toByteArray()).getDigest())
+                .setExtentSuccessorWitness(LanceBlobExtentSuccessorWitness.newBuilder()
+                        .addTailReceipts(range.getPayload()).addTailProofs(f.mediaProof())
+                        .addTailReceipts(selected.getDescriptorObjects(0)).addTailProofs(f.dataProof())).build();
+        LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
+                envelope);
+        var reference = media.toBuilder().setExternalReference(true).build();
+        NativeLanceBlobCodec.requireOriginalInput(reference, write);
+        NativeLanceBlobCodec.requireOriginalExtentInputParent(reference, write, parent);
+        NativeLanceBlobCodec.requireOriginalExtentMediaCandidate(reference, f.catalog(), "query", parent.wire());
+        var inline = readRequest(f, true);
+        var inlineMedia = media.toBuilder().setOriginalPlan(inline.getOriginalPlan()).setPayload(inline.getPayload())
+                .clearPayloadMemberProof().build();
+        NativeLanceBlobCodec.requireOriginalInput(inlineMedia, write);
+        NativeLanceBlobCodec.requireOriginalExtentMediaCandidate(inlineMedia, f.catalog(), "query", parent.wire());
+        assertThatThrownBy(() -> NativeLanceBlobCodec.requireOriginalInput(
+                inlineMedia.toBuilder().setPayloadMemberProof(f.dataProof()).build(), write))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("original DATA carrier proof");
+        assertThatThrownBy(() -> NativeLanceBlobCodec.requireOriginalInput(
+                inlineMedia.toBuilder().setPayload(range.getPayload()).build(), write))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> NativeLanceBlobCodec.requireOriginalInput(
+                inlineMedia.toBuilder().setExternalReference(true).build(), write))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (var invalid : List.of(media.toBuilder().clearPayloadMemberProof().build(),
+                media.toBuilder().setPayloadMemberProof(f.dataProof()).build(),
+                media.toBuilder().setPayloadMemberProof(f.mediaProof().toBuilder()
+                        .setSparseProof(ByteString.copyFrom(new byte[]{0, 0}))).build(),
+                media.toBuilder().setPayload(selected.getDescriptorObjects(0)).build(),
+                media.toBuilder().setRangeLength(5).build(),
+                media.toBuilder().setSourceHoldId("other").build())) {
+            assertThatThrownBy(() -> NativeLanceBlobCodec.requireOriginalInput(invalid, write))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> NativeLanceBlobCodec.requireOriginalExtentStageInput(
+                stage.toBuilder().setStageBytes(26).build(), f.catalog(), "query", parent.wire()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> NativeLanceBlobCodec.requireOriginalExtentMediaCandidate(media, f.catalog(),
+                "query", parent.wire().toBuilder().setExtentPack(selected.getManifest()).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> NativeLanceBlobCodec.requireOriginalExtentMediaCandidate(media, f.catalog(),
+                "foreign-execution", parent.wire())).isInstanceOf(IllegalArgumentException.class);
+        var legacy = selected.toBuilder().setClosureProfileValue(0)
+                .setAcceptedSnapshot(selected.getAcceptedSnapshot().toBuilder().setClosureProfileValue(0)).build();
+        assertThatThrownBy(() -> NativeLanceBlobCodec.requireOriginalInput(
+                media.toBuilder().setSelection(legacy).build(),
+                write.toBuilder().setBaseSnapshot(legacy.getAcceptedSnapshot()).build()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Legacy retained Blob");
+        var oss = fixture(StorageType.OSS, 3, 4096);
+        var ossRange = readRequest(oss, false);
+        var ossMedia = media.toBuilder().setSelection(oss.selection()).setOriginalPlan(ossRange.getOriginalPlan())
+                .setPayload(ossRange.getPayload()).setPayloadMemberProof(ossRange.getPayloadMemberProof()).build();
+        var ossWrite = write.toBuilder().setCatalog(oss.catalog())
+                .setBaseSnapshot(oss.selection().getAcceptedSnapshot()).build();
+        assertThat(SourceSnapshotCodec.encodeExtent(NativeLanceBlobCodec.requireOriginalInput(ossMedia, ossWrite),
+                oss.catalog())).isEqualTo(oss.selection().getAcceptedSnapshot());
+        var ossInline = readRequest(oss, true);
+        var ossInlineMedia = ossMedia.toBuilder().setOriginalPlan(ossInline.getOriginalPlan())
+                .setPayload(ossInline.getPayload()).clearPayloadMemberProof().build();
+        NativeLanceBlobCodec.requireOriginalInput(ossInlineMedia, ossWrite);
+        assertThatThrownBy(() -> NativeLanceBlobCodec.requireOriginalInput(
+                ossMedia.toBuilder().setExternalReference(true).build(), ossWrite))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("original provider mode");
+        assertThatThrownBy(() -> NativeLanceBlobCodec.requireOriginalInput(
+                ossInlineMedia.toBuilder().setPayloadMemberProof(oss.dataProof()).build(), ossWrite))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> NativeLanceBlobCodec.requireOriginalInput(
+                ossMedia.toBuilder().setPayloadMemberProof(f.mediaProof().toBuilder()
+                        .setRelativePath("data/other.lance")).build(), ossWrite))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

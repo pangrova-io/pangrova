@@ -5,6 +5,8 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.OriginalInputDefinitionScope;
+import org.pangrova.connector.api.metadata.OriginalBlobCreateScope;
+import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
@@ -125,6 +127,12 @@ public interface SourceExactClosureAuthority extends AcceptedSourceClosure.Looku
         }
     }
 
+    /** Recheck the exact current empty managed definition and provider route without creating a publication. */
+    default OriginalBlobCreateScope originalBlobCreateScope(OriginalInputDefinitionScope scope,
+            SourceTableState selected) {
+        throw new UnsupportedOperationException("Original Blob CREATE scope is not qualified");
+    }
+
     /** Metadata discovery of the original current positive definition; absent only for no positive source. */
     default java.util.Optional<OriginalBlobAppendBase> currentOriginalBlobAppendBase(
             OriginalInputDefinitionScope scope) {
@@ -160,6 +168,26 @@ public interface SourceExactClosureAuthority extends AcceptedSourceClosure.Looku
     default ExtentReadSnapshot pinOriginalExtentTraining(OriginalInputDefinitionScope scope,
             SourceRetentionIdentity identity, SnapshotPinOwner owner) {
         throw new UnsupportedOperationException("Original typed Dataset pin is not qualified");
+    }
+
+    /** Use the original retained-media hold for the already accepted typed source, not a new read owner. */
+    default ExtentReadSnapshot pinOriginalExtentMedia(OriginalInputDefinitionScope scope,
+            SourceRetentionIdentity identity) {
+        throw new UnsupportedOperationException("Original typed retained media is not qualified");
+    }
+
+    /** Resolve selected typed receipts under the original retained-media hold. */
+    default ExtentSelectedMembers selectOriginalExtentMedia(OriginalInputDefinitionScope scope,
+            SourceRetentionIdentity identity, List<LanceBlobMemberProof> proofs) {
+        throw new UnsupportedOperationException("Original typed retained media is not qualified");
+    }
+
+    /** Resolve only an exact reached pack ancestor under the same original retained-media hold. */
+    default org.pangrova.protocol.v2.LanceBlobExtentPackReference resolveOriginalExtentMediaAncestor(
+            OriginalInputDefinitionScope scope, SourceRetentionIdentity identity,
+            org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
+            org.pangrova.protocol.v2.LanceBlobExtentPriorNeed need) {
+        throw new UnsupportedOperationException("Original typed retained media ancestor is not qualified");
     }
 
     /** Pin only the exact typed extent using the original Query Blob owner. No implicit legacy fallback. */

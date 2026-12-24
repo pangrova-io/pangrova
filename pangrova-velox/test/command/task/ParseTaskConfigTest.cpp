@@ -2590,7 +2590,7 @@ TEST(ParseTaskConfigTest, ParsesIssuedPrivateOriginalArrowProducerWithExactScope
 
   // The eager input producer only writes its original private Arrow slots.
   // An accepted P2 base uses the same producer, while the stage independently
-  // proves the actual extent successor. Retained media and incomplete retained FILE stay closed.
+  // proves the actual extent successor. Incomplete retained inputs stay closed.
   output->set_operation(proto::LANCE_WRITE_OPERATION_APPEND);
   output->set_expected_read_version(42);
   auto* base = output->mutable_base_snapshot();
@@ -2652,6 +2652,61 @@ TEST(ParseTaskConfigTest, ParsesIssuedPrivateOriginalArrowProducerWithExactScope
   wrongFile = fileRequest;
   wrongFile.clear_worker_local_retained_file();
   EXPECT_THROW(parseTaskConfig(serializeRaw(wrongFile)), std::invalid_argument);
+
+  // The Arrow producer admits the exact original retained media envelope;
+  // the stage independently verifies actual cryptographic DATA/MEDIA membership.
+  auto mediaRequest = request;
+  auto* mediaTarget = mediaRequest.mutable_execution_options()->mutable_write()->mutable_output_binding()->mutable_lance();
+  auto* mediaAllocation = mediaTarget->mutable_original_input_allocation();
+  mediaAllocation->set_maximum_rows(1);
+  auto* media = mediaAllocation->mutable_retained_media();
+  media->set_execution_id(mediaRequest.attempt().query_or_job_id());
+  media->set_source_hold_id("original-blob-write:" + media->execution_id() + ":generation:0:attempt:retained-media");
+  media->set_destination_column("id");
+  media->set_range_offset(1); media->set_range_length(2);
+  media->mutable_range_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  media->mutable_range_sha256()->set_digest(sha256("ab"));
+  auto* cell = media->mutable_selection();
+  *cell->mutable_accepted_snapshot() = mediaTarget->base_snapshot();
+  cell->set_closure_profile(proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK);
+  cell->set_extent_role_sha256(std::string(32, 'r'));
+  cell->set_field_name("id"); cell->set_field_id(7);
+  cell->mutable_extent_root()->set_version(42);
+  cell->mutable_extent_root()->set_blob_field_id(7);
+  cell->mutable_extent_pack()->set_relative_path("_pangrova/blob-extents/fixture.bin");
+  cell->add_descriptor_objects()->set_relative_path("data/descriptor.lance");
+  auto* dataProof = cell->add_member_proofs();
+  dataProof->set_role(3); dataProof->set_relative_path("data/descriptor.lance");
+  media->mutable_payload()->set_relative_path("_blobs/member.bin");
+  media->mutable_payload_member_proof()->set_role(4);
+  media->mutable_payload_member_proof()->set_relative_path("_blobs/member.bin");
+  auto* plan = media->mutable_original_plan();
+  plan->set_sdk_joined(true);
+  auto* descriptor = plan->mutable_blob_descriptor();
+  descriptor->set_placement(proto::LANCE_BLOB_PLACEMENT_MANAGED);
+  descriptor->set_relative_path("_blobs/member.bin"); descriptor->set_length(8);
+  const auto refreshMedia = [](auto& value) {
+    auto* target = value.mutable_execution_options()->mutable_write()->mutable_output_binding()->mutable_lance();
+    target->mutable_original_input_task()->mutable_logical_allocation_sha256()->set_digest(
+        sha256(target->original_input_allocation().SerializeAsString()));
+  };
+  refreshMedia(mediaRequest);
+  EXPECT_TRUE(parseTaskConfig(serializeRaw(mediaRequest)).write_config.lance_output->original_input.has_value());
+  media->set_external_reference(true);
+  refreshMedia(mediaRequest);
+  EXPECT_TRUE(parseTaskConfig(serializeRaw(mediaRequest)).write_config.lance_output->original_input.has_value());
+  media->set_external_reference(false);
+  media->clear_payload_member_proof();
+  refreshMedia(mediaRequest);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(mediaRequest)), std::invalid_argument);
+  *media->mutable_payload() = cell->descriptor_objects(0);
+  descriptor->set_placement(proto::LANCE_BLOB_PLACEMENT_INLINE);
+  descriptor->set_relative_path(media->payload().relative_path());
+  refreshMedia(mediaRequest);
+  EXPECT_TRUE(parseTaskConfig(serializeRaw(mediaRequest)).write_config.lance_output->original_input.has_value());
+  media->mutable_payload_member_proof()->set_role(3);
+  refreshMedia(mediaRequest);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(mediaRequest)), std::invalid_argument);
 
   const auto reject = [&](auto mutate) {
     auto bad = request;
