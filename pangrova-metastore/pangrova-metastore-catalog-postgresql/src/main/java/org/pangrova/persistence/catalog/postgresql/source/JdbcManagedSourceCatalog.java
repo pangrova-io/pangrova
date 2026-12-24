@@ -5247,34 +5247,24 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
-    @Override public org.pangrova.protocol.v2.LanceBlobExtentPackReference resolveOriginalExtentAppendAncestor(
+    @Override public ExtentAncestor resolveOriginalExtentAppendAncestor(
             SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant,
-            org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
-            org.pangrova.protocol.v2.LanceBlobExtentPriorNeed need) {
-        if (!need.getUnknownFields().asMap().isEmpty() || need.getReceiptSha256().size() != 32
-                || need.getPageSha256().size() != 32) {
-            throw new IllegalArgumentException("Invalid original extent append ancestor link");
-        }
-        var hex = java.util.HexFormat.of();
-        var link = new JdbcLanceBlobAncestorPacks.PriorPackRange(need.getVersion(), "",
-                hex.formatHex(need.getReceiptSha256().toByteArray()), need.getOffset(), need.getLength(),
-                hex.formatHex(need.getPageSha256().toByteArray()));
+            ExtentAncestorRequest request) {
+        var link = new JdbcLanceBlobAncestorPacks.PriorPackRange(request.version(), "",
+                request.receiptSha256(), request.offset(), request.length(), request.pageSha256());
         return blobStageTransaction(reservation, c -> {
             var held = originalExtentAppendWitness(c, reservation, grant);
-            if (!held.catalog().equals(catalog)) {
-                throw new IllegalArgumentException("Original extent append ancestor differs from elected catalog");
-            }
+            request.requireElectedCatalog(held.request());
             var ancestor = JdbcLanceBlobAncestorPacks.resolve(c, held.snapshot().snapshot().reference(),
                     held.parent(), link);
-            return org.pangrova.protocol.v2.LanceBlobExtentPackReference.newBuilder()
-                    .setSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encodeExtent(
-                            ancestor.reference(), catalog))
-                    .setRoot(ancestor.closure().extentPack().root()).setPack(ancestor.receipt()).build();
+            request.requireCatalogFor(ancestor.reference());
+            return new ExtentAncestor(ancestor.reference(), ancestor.closure());
         });
     }
 
     private record OriginalExtentAppendWitness(ExtentReadSnapshot snapshot,
-            JdbcLanceBlobExtentParents.ExtentParent parent, org.pangrova.protocol.v2.CatalogExecutionBinding catalog) {}
+            JdbcLanceBlobExtentParents.ExtentParent parent,
+            org.pangrova.protocol.catalog.LanceOriginalInputCohort.InputRequest request) {}
 
     /**
      * The original PREPARING write reservation itself protects this accepted parent.
@@ -5298,15 +5288,12 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                         input.request().sha256()))) {
             throw new IllegalArgumentException("Original extent append witness differs from its issued stage");
         }
-        var base = input.request().wireRequest().getAppendBase();
-        if (base.getClosureProfileValue() != 2 || !base.hasExtentRoot() || !base.hasExtentPack()) {
-            throw new IllegalStateException("Original extent append witness requires a typed accepted parent");
-        }
+        input.requireOriginalAppendBase();
         var parent = JdbcLanceBlobExtentParents.original(c, reservation);
-        if (!parent.prior().equals(input.origin())
-                || !parent.closure().extentPack().root().equals(base.getExtentRoot())) {
+        if (!parent.prior().equals(input.origin())) {
             throw new IllegalStateException("Original extent append witness differs from actual accepted root");
         }
+        input.requireOriginalAppendParent(parent.closure());
         var reference = reservation.baseSnapshot().orElseThrow();
         JdbcLanceBlobRetention.requireReadable(c, reference.membershipId());
         if (reference.datasetUri().startsWith("oss://")) {
@@ -5317,7 +5304,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         }
         var snapshot = new ExtentReadSnapshot(new SourceSnapshot(reservation.base(), reference),
                 parent.closure(), parent.prior().semanticSchema());
-        return new OriginalExtentAppendWitness(snapshot, parent, base.getSnapshot().getCatalog());
+        return new OriginalExtentAppendWitness(snapshot, parent, input.request());
     }
 
     private LanceBlobStageAuthority.ExtentInput originalExtentInput(Connection c,
@@ -5990,42 +5977,31 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                         new ExtentReadSnapshot(held, parent.closure(), parent.prior().semanticSchema()));
     }
 
-    @Override public org.pangrova.protocol.v2.LanceBlobExtentPackReference resolveOriginalExtentAncestor(
+    @Override public ExtentAncestor resolveOriginalExtentAncestor(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity,
-            org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
-            org.pangrova.protocol.v2.LanceBlobExtentPriorNeed need) {
-        return resolveOriginalExtentAncestor(scope, identity, catalog, need,
+            ExtentAncestorRequest request) {
+        return resolveOriginalExtentAncestor(scope, identity, request,
                 SnapshotPinOwner.forBlobRead(scope.executionId()));
     }
 
-    @Override public org.pangrova.protocol.v2.LanceBlobExtentPackReference resolveOriginalExtentMediaAncestor(
+    @Override public ExtentAncestor resolveOriginalExtentMediaAncestor(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity,
-            org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
-            org.pangrova.protocol.v2.LanceBlobExtentPriorNeed need) {
-        return resolveOriginalExtentAncestor(scope, identity, catalog, need,
+            ExtentAncestorRequest request) {
+        return resolveOriginalExtentAncestor(scope, identity, request,
                 SnapshotPinOwner.forOriginalRetainedMedia(scope.executionId()));
     }
 
-    private org.pangrova.protocol.v2.LanceBlobExtentPackReference resolveOriginalExtentAncestor(
+    private ExtentAncestor resolveOriginalExtentAncestor(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity,
-            org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
-            org.pangrova.protocol.v2.LanceBlobExtentPriorNeed need, SnapshotPinOwner owner) {
-        if (!need.getUnknownFields().asMap().isEmpty()
-                || need.getReceiptSha256().size() != 32 || need.getPageSha256().size() != 32) {
-            throw new IllegalArgumentException("Invalid original extent ancestor link");
-        }
-        var hex = java.util.HexFormat.of();
-        var link = new JdbcLanceBlobAncestorPacks.PriorPackRange(need.getVersion(), "",
-                hex.formatHex(need.getReceiptSha256().toByteArray()), need.getOffset(), need.getLength(),
-                hex.formatHex(need.getPageSha256().toByteArray()));
+            ExtentAncestorRequest request, SnapshotPinOwner owner) {
+        var link = new JdbcLanceBlobAncestorPacks.PriorPackRange(request.version(), "",
+                request.receiptSha256(), request.offset(), request.length(), request.pageSha256());
         return originalExtentRead(scope, identity, RetainedSourceSnapshotOperation.VALIDATE, owner,
                 (c, held, parent) -> {
                     // The signed original Worker has reached this link, not granted another source read.
                     var ancestor = JdbcLanceBlobAncestorPacks.resolve(c, held.reference(), parent, link);
-                    return org.pangrova.protocol.v2.LanceBlobExtentPackReference.newBuilder()
-                            .setSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encodeExtent(
-                                    ancestor.reference(), catalog))
-                            .setRoot(ancestor.closure().extentPack().root()).setPack(ancestor.receipt()).build();
+                    request.requireCatalogFor(ancestor.reference());
+                    return new ExtentAncestor(ancestor.reference(), ancestor.closure());
                 });
     }
 

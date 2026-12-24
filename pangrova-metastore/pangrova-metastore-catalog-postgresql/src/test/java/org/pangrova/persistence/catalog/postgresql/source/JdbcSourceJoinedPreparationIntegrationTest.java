@@ -1227,16 +1227,23 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                         .setOffset(closure.extentPack().root().getPackIndexBytes()).setLength(1)
                         .setPageSha256(extentDigest("fixture actual range not read")).build();
                 connection.commit();
-                var resolved = authority.resolveOriginalExtentAppendAncestor(reservation, grant, catalog, need);
+                var query = org.pangrova.protocol.catalog.SourceExactClosureAuthority.ExtentAncestorRequest
+                        .fromWire(catalog, need);
+                var resolved = org.pangrova.protocol.catalog.NativeLanceBlobCodec.extentAncestorReference(
+                        authority.resolveOriginalExtentAppendAncestor(reservation, grant, query), query);
                 assertThat(resolved.getPack()).isEqualTo(pack);
                 assertThat(resolved.getRoot()).isEqualTo(closure.extentPack().root());
-                assertThatThrownBy(() -> authority.resolveOriginalExtentAppendAncestor(reservation, grant, catalog,
-                        need.toBuilder().setVersion(0).build())).isInstanceOf(IllegalStateException.class);
-                assertThatThrownBy(() -> authority.resolveOriginalExtentAppendAncestor(reservation, grant, catalog,
-                        need.toBuilder().setReceiptSha256(extentDigest("another receipt")).build()))
+                assertThatThrownBy(() -> authority.resolveOriginalExtentAppendAncestor(reservation, grant,
+                        org.pangrova.protocol.catalog.SourceExactClosureAuthority.ExtentAncestorRequest.fromWire(
+                                catalog, need.toBuilder().setVersion(0).build())))
                         .isInstanceOf(IllegalStateException.class);
                 assertThatThrownBy(() -> authority.resolveOriginalExtentAppendAncestor(reservation, grant,
-                        catalog.toBuilder().setCatalogRevision(catalog.getCatalogRevision() + 1).build(), need))
+                        org.pangrova.protocol.catalog.SourceExactClosureAuthority.ExtentAncestorRequest.fromWire(
+                                catalog, need.toBuilder().setReceiptSha256(extentDigest("another receipt")).build())))
+                        .isInstanceOf(IllegalStateException.class);
+                assertThatThrownBy(() -> authority.resolveOriginalExtentAppendAncestor(reservation, grant,
+                        org.pangrova.protocol.catalog.SourceExactClosureAuthority.ExtentAncestorRequest.fromWire(
+                                catalog.toBuilder().setCatalogRevision(catalog.getCatalogRevision() + 1).build(), need)))
                         .isInstanceOf(IllegalArgumentException.class);
                 witness.addAncestors(resolved);
             }

@@ -1797,17 +1797,20 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
 
         private LanceBlobExtentPackReference resolveAncestor(LanceBlobExtentPriorNeed need) {
+            var request = SourceExactClosureAuthority.ExtentAncestorRequest.fromWire(catalogBinding(), need);
+            SourceExactClosureAuthority.ExtentAncestor ancestor;
             if (appendOwner.isPresent()) {
                 var write = appendOwner.orElseThrow();
-                return write.authority().resolveOriginalExtentAppendAncestor(write.reservation(), write.grant(),
-                        catalogBinding(), need);
+                ancestor = write.authority().resolveOriginalExtentAppendAncestor(write.reservation(), write.grant(),
+                        request);
+            } else if (originalMedia) {
+                ancestor = extentAuthority().resolveOriginalExtentMediaAncestor(scope,
+                        SourceRetentionIdentity.from(snapshot), request);
+            } else {
+                ancestor = extentAuthority().resolveOriginalExtentAncestor(scope,
+                        SourceRetentionIdentity.from(snapshot), request);
             }
-            if (originalMedia) {
-                return extentAuthority().resolveOriginalExtentMediaAncestor(scope,
-                        SourceRetentionIdentity.from(snapshot), catalogBinding(), need);
-            }
-            return extentAuthority().resolveOriginalExtentAncestor(scope, SourceRetentionIdentity.from(snapshot),
-                    catalogBinding(), need);
+            return NativeLanceBlobCodec.extentAncestorReference(ancestor, request);
         }
 
         private List<LanceBlobExtentPackReference> successorDependencies() {

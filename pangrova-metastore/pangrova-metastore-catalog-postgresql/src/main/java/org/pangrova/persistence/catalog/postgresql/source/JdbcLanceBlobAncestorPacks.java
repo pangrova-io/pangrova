@@ -1,15 +1,11 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
-import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
-import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
-import org.pangrova.protocol.storage.ObjectRevisionCodec;
-import org.pangrova.protocol.v2.Checksum;
-import org.pangrova.protocol.v2.LanceReadObjectReceipt;
+import org.pangrova.protocol.catalog.NativeLanceBlobCodec;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -41,7 +37,7 @@ final class JdbcLanceBlobAncestorPacks {
 
     /** Exact typed ancestor seal plus the link's expected range; not evidence that page IO occurred. */
     record AncestorPack(AcceptedSourceSnapshot reference, AcceptedSourceClosure closure,
-            LanceReadObjectReceipt receipt, PriorPackRange range) {}
+            PriorPackRange range) {}
 
     /**
      * Private original-owner operation. Call only within the same transaction that has already validated
@@ -54,25 +50,25 @@ final class JdbcLanceBlobAncestorPacks {
                 || link.version() >= current.version()) {
             throw invalid();
         }
-        var currentRoot = held.closure().extentPack().root();
-        if (currentRoot.getParentPackSha256().isEmpty()) throw invalid();
+        var currentRoot = held.closure().extentPack();
+        if (currentRoot.parentPackSha256().isEmpty()) throw invalid();
         var ancestor = reference(c, current, link);
         var accepted = JdbcLanceBlobExtentParents.accepted(c, ancestor).closure();
-        var root = accepted.extentPack().root();
-        if (!root.getSourceScopeSha256().equals(currentRoot.getSourceScopeSha256())
+        var root = accepted.extentPack();
+        if (!Sha256Digests.equalSha256(root.sourceScopeSha256(), currentRoot.sourceScopeSha256())
                 || !Arrays.equals(LanceBlobExtentProfile.sourceScope(current),
                         LanceBlobExtentProfile.sourceScope(ancestor))
                 || (link.version() == current.version() - 1
-                        && !root.getPackSha256().equals(currentRoot.getParentPackSha256()))
-                || link.offset() < root.getPackIndexBytes() || link.offset() > root.getPackBytes()
-                || link.length() > root.getPackBytes() - link.offset()) {
+                        && !Sha256Digests.equalSha256(root.packSha256(), currentRoot.parentPackSha256()))
+                || link.offset() < root.packIndexBytes() || link.offset() > root.packBytes()
+                || link.length() > root.packBytes() - link.offset()) {
             throw invalid();
         }
-        var wire = packReceipt(ancestor, accepted.extentPack().pack());
-        if (!Sha256Digests.equalSha256(Sha256Digests.sha256Hex(wire.toByteArray()), link.receiptSha256())) {
+        if (!Sha256Digests.equalSha256(NativeLanceBlobCodec.extentPackReceiptSha256(ancestor, root),
+                link.receiptSha256())) {
             throw invalid();
         }
-        return new AncestorPack(ancestor, accepted, wire, link);
+        return new AncestorPack(ancestor, accepted, link);
     }
 
     /** Existing partial unique accepted-version index; only the requested ancestor, never an ancestry scan. */
@@ -115,14 +111,6 @@ final class JdbcLanceBlobAncestorPacks {
                 return result;
             }
         }
-    }
-
-    private static LanceReadObjectReceipt packReceipt(AcceptedSourceSnapshot reference, ExactReceipt pack) {
-        return LanceReadObjectReceipt.newBuilder()
-                .setRelativePath(pack.uri().substring(reference.datasetUri().length() + 1))
-                .setRevision(ObjectRevisionCodec.encode(pack.revision()))
-                .setContentSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
-                        .setDigest(ByteString.fromHex(pack.sha256()))).build();
     }
 
     private static IllegalStateException invalid() {

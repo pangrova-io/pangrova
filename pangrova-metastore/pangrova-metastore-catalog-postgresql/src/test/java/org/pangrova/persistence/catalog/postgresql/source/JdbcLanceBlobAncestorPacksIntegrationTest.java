@@ -88,7 +88,7 @@ class JdbcLanceBlobAncestorPacksIntegrationTest {
         var validNeed = org.pangrova.protocol.v2.LanceBlobExtentPriorNeed.newBuilder().setVersion(first.version())
                 .setOffset(25).setLength(20).setReceiptSha256(ByteString.copyFrom(new byte[32]))
                 .setPageSha256(ByteString.fromHex(PAGE)).build();
-        assertThatThrownBy(() -> authority.resolveOriginalExtentAncestor(scope, identity, catalog, validNeed))
+        assertThatThrownBy(() -> authority.resolveOriginalExtentAncestor(scope, identity, ancestorRequest(catalog, validNeed)))
                 .isInstanceOf(IllegalStateException.class);
         var held = authority.pinOriginalExtent(scope, identity);
         var pin = SnapshotPinOwner.forBlobRead(execution);
@@ -108,7 +108,7 @@ class JdbcLanceBlobAncestorPacksIntegrationTest {
             var probe = JdbcLanceBlobExtentClosureMigrationTest.probe(c);
             var oldResult = JdbcLanceBlobAncestorPacks.resolve(probe.connection(), latest, tip, oldRange);
             assertThat(oldResult.reference().membershipId()).isEqualTo(first.membershipId());
-            assertThat(oldResult.receipt()).isEqualTo(oldReceipt);
+            assertThat(wire(oldResult.reference(), oldResult.closure().extentPack().pack())).isEqualTo(oldReceipt);
             assertThat(oldResult.range()).isEqualTo(oldRange);
             oldNeed = validNeed.toBuilder().setReceiptSha256(ByteString.fromHex(oldRange.receiptSha256())).build();
             expected = org.pangrova.protocol.v2.LanceBlobExtentPackReference.newBuilder()
@@ -117,23 +117,34 @@ class JdbcLanceBlobAncestorPacksIntegrationTest {
 
             assertThat(probe.statements()).hasSize(3).noneMatch(sql -> sql.contains("closure_members"));
             var parent = JdbcLanceBlobAncestorPacks.resolve(c, latest, tip, immediateRange);
-            assertThat(parent.receipt()).isEqualTo(immediateReceipt);
+            assertThat(wire(parent.reference(), parent.closure().extentPack().pack())).isEqualTo(immediateReceipt);
             assertOrdinaryMismatches(c, latest, tip, first, oldReceipt, oldRange);
             fence.requireCurrent(c, owner.executionId(), owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken());
             c.rollback();
         }
-        assertThat(authority.resolveOriginalExtentAncestor(scope, identity, catalog, oldNeed)).isEqualTo(expected);
-        assertThatThrownBy(() -> authority.resolveOriginalExtentAncestor(scope, identity, catalog,
-                oldNeed.toBuilder().setVersion(latest.version()).build())).isInstanceOf(IllegalStateException.class);
-        assertThatThrownBy(() -> authority.resolveOriginalExtentAncestor(scope, identity, catalog, validNeed))
+        var request = ancestorRequest(catalog, oldNeed);
+        var resolved = authority.resolveOriginalExtentAncestor(scope, identity, request);
+        assertThat(org.pangrova.protocol.catalog.NativeLanceBlobCodec.extentAncestorReference(
+                resolved, request)).isEqualTo(expected);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.NativeLanceBlobCodec.extentAncestorReference(
+                resolved, ancestorRequest(catalog, validNeed))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> authority.resolveOriginalExtentAncestor(scope, identity, ancestorRequest(catalog,
+                oldNeed.toBuilder().setVersion(latest.version()).build()))).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> authority.resolveOriginalExtentAncestor(scope, identity, ancestorRequest(catalog, validNeed)))
                 .isInstanceOf(IllegalStateException.class);
-        assertThatThrownBy(() -> authority.resolveOriginalExtentAncestor(scope, identity,
-                catalog.toBuilder().setCatalogRevision(latest.deployment().revision() + 1).build(), oldNeed))
+        assertThatThrownBy(() -> authority.resolveOriginalExtentAncestor(scope, identity, ancestorRequest(
+                catalog.toBuilder().setCatalogRevision(latest.deployment().revision() + 1).build(), oldNeed)))
                 .isInstanceOf(IllegalArgumentException.class);
         authority.unpinRetainedSnapshot(key, identity, pin);
-        assertThatThrownBy(() -> authority.resolveOriginalExtentAncestor(scope, identity, catalog, oldNeed))
+        assertThatThrownBy(() -> authority.resolveOriginalExtentAncestor(scope, identity, request))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(anchors.release(owner)).isTrue();
+    }
+
+    private static org.pangrova.protocol.catalog.SourceExactClosureAuthority.ExtentAncestorRequest ancestorRequest(
+            org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
+            org.pangrova.protocol.v2.LanceBlobExtentPriorNeed need) {
+        return org.pangrova.protocol.catalog.SourceExactClosureAuthority.ExtentAncestorRequest.fromWire(catalog, need);
     }
 
     private static AcceptedSourceSnapshot append(Connection c, AcceptedSourceSnapshot base, String id, String execution,

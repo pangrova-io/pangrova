@@ -14,6 +14,9 @@ import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.LanceBlobExtentPriorNeed;
 import org.pangrova.protocol.v2.LanceBlobMemberProof;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 
@@ -62,6 +65,61 @@ public interface SourceExactClosureAuthority extends AcceptedSourceClosure.Looku
                     || !table.key().tenant().equals(reference.tenant())
                     || !java.util.Arrays.equals(table.schemaSha256(), reference.schemaSha256())) {
                 throw new IllegalArgumentException("Typed extent differs from its original held snapshot");
+            }
+        }
+    }
+
+    /** Immutable original link and exact catalog witness, not a provider or read grant. */
+    final class ExtentAncestorRequest {
+        private final CatalogExecutionBinding catalog;
+        private final LanceBlobExtentPriorNeed need;
+
+        private ExtentAncestorRequest(CatalogExecutionBinding catalog, LanceBlobExtentPriorNeed need) {
+            this.catalog = Objects.requireNonNull(catalog);
+            this.need = Objects.requireNonNull(need);
+            if (!need.getUnknownFields().asMap().isEmpty() || need.getReceiptSha256().size() != 32
+                    || need.getPageSha256().size() != 32) {
+                throw new IllegalArgumentException("Invalid original extent ancestor link");
+            }
+        }
+
+        public static ExtentAncestorRequest fromWire(CatalogExecutionBinding catalog, LanceBlobExtentPriorNeed need) {
+            return new ExtentAncestorRequest(catalog, need);
+        }
+
+        public long version() { return need.getVersion(); }
+        public long offset() { return need.getOffset(); }
+        public int length() { return need.getLength(); }
+        public String receiptSha256() {
+            return java.util.HexFormat.of().formatHex(need.getReceiptSha256().toByteArray());
+        }
+        public String pageSha256() {
+            return java.util.HexFormat.of().formatHex(need.getPageSha256().toByteArray());
+        }
+
+        /** Match the exact elected write catalog while the original reservation is held. */
+        public void requireElectedCatalog(LanceOriginalInputCohort.InputRequest request) {
+            if (!request.wireRequest().getAppendBase().getSnapshot().getCatalog().equals(catalog)) {
+                throw new IllegalArgumentException("Original extent append ancestor differs from elected catalog");
+            }
+        }
+
+        /** Same catalog validation the canonical native reference encoder applies. */
+        public void requireCatalogFor(AcceptedSourceSnapshot reference) {
+            SourceSnapshotCodec.encodeExtent(reference, catalog);
+        }
+
+        CatalogExecutionBinding catalog() { return catalog; }
+    }
+
+    /** Original accepted ancestor and its sole existing typed closure; no alternate receipt representation. */
+    record ExtentAncestor(AcceptedSourceSnapshot reference, AcceptedSourceClosure closure) {
+        public ExtentAncestor {
+            Objects.requireNonNull(reference);
+            Objects.requireNonNull(closure);
+            closure.extentPack();
+            if (!closure.publication().equals(SourceRetentionIdentity.from(reference))) {
+                throw new IllegalArgumentException("Original ancestor closure differs from its accepted reference");
             }
         }
     }
@@ -183,10 +241,8 @@ public interface SourceExactClosureAuthority extends AcceptedSourceClosure.Looku
     }
 
     /** Resolve only an exact reached pack ancestor under the same original retained-media hold. */
-    default org.pangrova.protocol.v2.LanceBlobExtentPackReference resolveOriginalExtentMediaAncestor(
-            OriginalInputDefinitionScope scope, SourceRetentionIdentity identity,
-            org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
-            org.pangrova.protocol.v2.LanceBlobExtentPriorNeed need) {
+    default ExtentAncestor resolveOriginalExtentMediaAncestor(
+            OriginalInputDefinitionScope scope, SourceRetentionIdentity identity, ExtentAncestorRequest request) {
         throw new UnsupportedOperationException("Original typed retained media ancestor is not qualified");
     }
 
@@ -196,10 +252,8 @@ public interface SourceExactClosureAuthority extends AcceptedSourceClosure.Looku
     }
 
     /** Exact metadata only for a reached ancestor link from the original current pinned extent Worker. */
-    default org.pangrova.protocol.v2.LanceBlobExtentPackReference resolveOriginalExtentAncestor(
-            OriginalInputDefinitionScope scope, SourceRetentionIdentity identity,
-            org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
-            org.pangrova.protocol.v2.LanceBlobExtentPriorNeed need) {
+    default ExtentAncestor resolveOriginalExtentAncestor(
+            OriginalInputDefinitionScope scope, SourceRetentionIdentity identity, ExtentAncestorRequest request) {
         throw new UnsupportedOperationException("No original retained extent ancestor owner");
     }
 

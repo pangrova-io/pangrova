@@ -165,6 +165,22 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
                 throw new IllegalArgumentException("Extent input requires its exact original CREATE or APPEND");
             }
         }
+
+        /** Recheck the original pre-validated APPEND's typed accepted parent inside the catalog transaction. */
+        public void requireOriginalAppendBase() {
+            var base = request.wireRequest().getAppendBase();
+            if (base.getClosureProfileValue() != 2 || !base.hasExtentRoot() || !base.hasExtentPack()) {
+                throw new IllegalStateException("Original extent append witness requires a typed accepted parent");
+            }
+        }
+
+        /** Check the root of the same typed APPEND allocation after the original retained parent lookup. */
+        public void requireOriginalAppendParent(AcceptedSourceClosure closure) {
+            requireOriginalAppendBase();
+            if (!closure.extentPack().root().equals(request.wireRequest().getAppendBase().getExtentRoot())) {
+                throw new IllegalStateException("Original extent append witness differs from actual accepted root");
+            }
+        }
     }
 
     /** The original durable prefix and, if present, the one exact terminal inventory. Not a publication grant. */
@@ -197,10 +213,9 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
     }
 
     /** Resolve an authenticated prior pack link within the same original write owner. */
-    default org.pangrova.protocol.v2.LanceBlobExtentPackReference resolveOriginalExtentAppendAncestor(
+    default SourceExactClosureAuthority.ExtentAncestor resolveOriginalExtentAppendAncestor(
             SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant,
-            org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
-            org.pangrova.protocol.v2.LanceBlobExtentPriorNeed need) {
+            SourceExactClosureAuthority.ExtentAncestorRequest request) {
         throw new UnsupportedOperationException("Original extent append ancestor witness is unavailable");
     }
 

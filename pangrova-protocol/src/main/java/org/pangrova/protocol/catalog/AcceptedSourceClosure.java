@@ -25,6 +25,16 @@ public final class AcceptedSourceClosure {
             Objects.requireNonNull(root);
             Objects.requireNonNull(pack);
         }
+
+        public long packBytes() { return root.getPackBytes(); }
+        public long packIndexBytes() { return root.getPackIndexBytes(); }
+        public String sourceScopeSha256() {
+            return HexFormat.of().formatHex(root.getSourceScopeSha256().toByteArray());
+        }
+        public String packSha256() { return HexFormat.of().formatHex(root.getPackSha256().toByteArray()); }
+        public String parentPackSha256() {
+            return HexFormat.of().formatHex(root.getParentPackSha256().toByteArray());
+        }
     }
 
     /** Read the original durable seal without exposing admission, cleanup or object enumeration to a plugin. */
