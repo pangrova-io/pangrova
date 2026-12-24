@@ -504,6 +504,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
         return operations.call(() -> {
             FileAccessDescriptor checked = require(descriptor, "head");
             FileStat stat = accessor(checked).head(location(checked), checked.path());
+            require(checked, "head");
             completed(checked, AuditEventType.FILE_METADATA_READ, 0);
             return stat;
         });

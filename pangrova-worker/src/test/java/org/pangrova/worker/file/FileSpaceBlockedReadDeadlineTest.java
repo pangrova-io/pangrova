@@ -71,6 +71,40 @@ class FileSpaceBlockedReadDeadlineTest {
         }
     }
 
+    @Test
+    void actualProviderHeadCannotReturnOrAuditSuccessAfterOriginalDescriptorExpiry() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicLong(1_000);
+        var expire = new java.util.concurrent.atomic.AtomicBoolean();
+        var heads = new AtomicInteger();
+        var audits = new AtomicInteger();
+        var provider = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        provider.createContext("/", exchange -> {
+            heads.incrementAndGet();
+            if (expire.get()) clock.set(2_000);
+            respond(exchange, new CountDownLatch(0), new AtomicInteger());
+        });
+        provider.start();
+        try (var worker = new FileSpaceFileResource(new ObjectStoreAccessorFactory(java.util.List.of(
+                new org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider(
+                        StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test-secret"))))),
+                "blocked-head-test", JsonMapperFactory.create(), clock::get, event -> audits.incrementAndGet())) {
+            var exact = descriptor(provider, "head", 2_000);
+            assertThat(worker.head(exact).size()).isEqualTo(4);
+            assertThat(audits).hasValue(1);
+            expire.set(true);
+            assertThatThrownBy(() -> worker.head(exact)).isInstanceOfSatisfying(
+                    org.pangrova.common.exception.PangrovaException.class, failure -> assertThat(failure.getErrorCode())
+                            .isEqualTo(org.pangrova.common.enums.PangrovaErrorCode.ACCESS_DENIED));
+            assertThat(audits).hasValue(1);
+            int count = heads.get();
+            assertThatThrownBy(() -> worker.head(exact))
+                    .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+            assertThat(heads).hasValue(count);
+        } finally {
+            provider.stop(0);
+        }
+    }
+
     private static FileAccessDescriptor descriptor(HttpServer provider, String operation, long deadline) {
         return new FileAccessDescriptor("stalled", StorageType.S3, "bucket", "",
                 "http://127.0.0.1:" + provider.getAddress().getPort(), "us-east-1", true,
