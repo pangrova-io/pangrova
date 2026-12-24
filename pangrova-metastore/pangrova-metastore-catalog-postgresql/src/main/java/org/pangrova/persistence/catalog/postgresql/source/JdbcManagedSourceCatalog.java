@@ -68,6 +68,7 @@ import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
 import org.pangrova.protocol.catalog.RealtimeMergeAuthority;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
+import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
@@ -4721,7 +4722,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
             }
             var baseSnapshot = base.version() == 0 ? Optional.<AcceptedSourceSnapshot>empty()
-                : Optional.of((originalOssExtentAppend(intent) ? exactOriginalOssExtentSnapshot(connection, base)
+                : Optional.of((LanceBlobExtentProfile.isOriginalOssExtentAppend(intent.writeOutputBinding())
+                        ? exactOriginalOssExtentSnapshot(connection, base)
                         : originalBlob ? exactOriginalOssBlobSnapshot(connection, base)
                         : exactSnapshot(connection, base, JdbcLanceOrdinaryWinners.ordinary(intent))).reference());
             var authority = JdbcSourceRevisionReceipts.findAuthority(connection, context.commitFingerprint());
@@ -6137,44 +6139,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     private static boolean originalOssBlob(WriteCommitEntry intent) {
         return LanceInitialOssBlobDefinition.isInitialOssCreate(intent.writeOutputBinding())
-                || originalOssExtentAppend(intent)
+                || LanceBlobExtentProfile.isOriginalOssExtentAppend(intent.writeOutputBinding())
                 || org.pangrova.protocol.catalog.LanceBlobAppendParent.isOriginalOssAppend(intent.writeOutputBinding());
-    }
-
-    /** Only the canonical original typed APPEND binding may recover the same private OSS route. */
-    private static boolean originalOssExtentAppend(WriteCommitEntry intent) {
-        try {
-            byte[] raw = intent.writeOutputBinding();
-            var output = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(raw);
-            if (!output.hasLance()) return false;
-            var lance = output.getLance();
-            if (!lance.getDatasetUri().startsWith("oss://") || !lance.hasBaseSnapshot()
-                    || lance.getBaseSnapshot().getClosureProfileValue() != 2) return false;
-            if (!java.security.MessageDigest.isEqual(raw, output.toByteArray())
-                    || !output.getUnknownFields().asMap().isEmpty() || !lance.getUnknownFields().asMap().isEmpty()
-                    || !lance.hasOriginalInputAllocation() || lance.hasOriginalInputTask() || lance.hasOrdinaryFile()
-                    || lance.getOriginalInputAllocation().hasRetainedFile()
-                    || lance.getOperation() != org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
-                    || lance.getExpectedReadVersion() <= 0) {
-                throw new IllegalArgumentException("Invalid original typed OSS Blob APPEND binding");
-            }
-            if (lance.getOriginalInputAllocation().hasRetainedMedia()) {
-                org.pangrova.protocol.catalog.NativeLanceBlobCodec.requireOriginalInput(
-                        lance.getOriginalInputAllocation().getRetainedMedia(), lance);
-            }
-            var reference = org.pangrova.protocol.source.SourceSnapshotCodec.decodeExtent(
-                    lance.getBaseSnapshot(), lance.getCatalog());
-            if (!reference.datasetUri().equals(lance.getDatasetUri())
-                    || reference.version() != lance.getExpectedReadVersion()
-                    || reference.exactRevisionScopeSha256().length() != 64
-                    || !java.security.MessageDigest.isEqual(reference.schemaSha256(),
-                            lance.getSchemaFenceSha256().getDigest().toByteArray())) {
-                throw new IllegalArgumentException("Original typed OSS Blob APPEND differs from its exact base");
-            }
-            return true;
-        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
-            throw new IllegalArgumentException("Malformed original Lance write binding", malformed);
-        }
     }
 
     private void requireOriginalExtentSeal(Connection c, AcceptedSourceSnapshot reference, boolean accepted)
@@ -6517,7 +6483,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 throw new IllegalStateException("Published source intent cannot be aborted");
             }
             if (reservation.base().version() > 0) {
-                var acceptedBase = (originalOssExtentAppend(intent)
+                var acceptedBase = (LanceBlobExtentProfile.isOriginalOssExtentAppend(intent.writeOutputBinding())
                         ? exactOriginalOssExtentSnapshot(connection, reservation.base())
                         : originalOssBlob(intent) ? exactOriginalOssBlobSnapshot(connection, reservation.base())
                         : exactSnapshot(connection, reservation.base(), JdbcLanceOrdinaryWinners.ordinary(intent)))

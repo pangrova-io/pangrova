@@ -1,10 +1,12 @@
 package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.OriginalBlobCreateScope;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
@@ -16,6 +18,8 @@ import org.pangrova.protocol.v2.LanceBlobSelection;
 import org.pangrova.protocol.v2.LanceBlobStageControlRequest;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.v2.LancePartitionReadReceipts;
+import org.pangrova.protocol.v2.LanceWriteOperation;
+import org.pangrova.protocol.v2.WriteOutputBinding;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -29,6 +33,41 @@ public final class LanceBlobExtentProfile {
     private static final long MAX_PACK_BYTES = 1024 * 1024;
 
     private LanceBlobExtentProfile() {}
+
+    /** Only the canonical original typed APPEND binding may recover the same private OSS route. */
+    public static boolean isOriginalOssExtentAppend(byte[] raw) {
+        try {
+            var output = WriteOutputBinding.parseFrom(raw);
+            if (!output.hasLance()) return false;
+            var lance = output.getLance();
+            if (!lance.getDatasetUri().startsWith("oss://") || !lance.hasBaseSnapshot()
+                    || lance.getBaseSnapshot().getClosureProfileValue() != 2) return false;
+            if (!MessageDigest.isEqual(raw, output.toByteArray())
+                    || !output.getUnknownFields().asMap().isEmpty() || !lance.getUnknownFields().asMap().isEmpty()
+                    || !lance.hasOriginalInputAllocation() || lance.hasOriginalInputTask() || lance.hasOrdinaryFile()
+                    || lance.getOriginalInputAllocation().hasRetainedFile()
+                    || lance.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                    || lance.getExpectedReadVersion() <= 0) {
+                throw new IllegalArgumentException("Invalid original typed OSS Blob APPEND binding");
+            }
+            if (lance.getOriginalInputAllocation().hasRetainedMedia()) {
+                NativeLanceBlobCodec.requireOriginalInput(
+                        lance.getOriginalInputAllocation().getRetainedMedia(), lance);
+            }
+            var reference = SourceSnapshotCodec.decodeExtent(
+                    lance.getBaseSnapshot(), lance.getCatalog());
+            if (!reference.datasetUri().equals(lance.getDatasetUri())
+                    || reference.version() != lance.getExpectedReadVersion()
+                    || reference.exactRevisionScopeSha256().length() != 64
+                    || !MessageDigest.isEqual(reference.schemaSha256(),
+                            lance.getSchemaFenceSha256().getDigest().toByteArray())) {
+                throw new IllegalArgumentException("Original typed OSS Blob APPEND differs from its exact base");
+            }
+            return true;
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original Lance write binding", malformed);
+        }
+    }
 
     /** Stable append-only source identity, distinct from an individual accepted version. */
     public static byte[] sourceScope(AcceptedSourceSnapshot snapshot) {
