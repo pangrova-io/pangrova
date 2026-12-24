@@ -40,7 +40,22 @@ final class DatasetMediaRangeCache {
     }
 
     // The authoritative digest never originates from the external backing storage.
-    private record Entry(Stored bytes, String windowSha256, int weight, long insertedAt) {}
+    private static final class Entry {
+        private final Stored bytes;
+        private final String windowSha256;
+        private final int weight;
+        private final long insertedAt;
+        // All lifecycle state is guarded by the original cache monitor.
+        private int readers;
+        private boolean retired;
+
+        private Entry(Stored bytes, String windowSha256, int weight, long insertedAt) {
+            this.bytes = bytes;
+            this.windowSha256 = windowSha256;
+            this.weight = weight;
+            this.insertedAt = insertedAt;
+        }
+    }
 
     private final LongSupplier ticks;
     private final int totalBudget;
@@ -75,33 +90,59 @@ final class DatasetMediaRangeCache {
         this.externalBacking = externalBacking;
     }
 
-    synchronized JoinedWindow get(Key key) {
-        var entry = entries.get(key);
-        if (entry == null) {
+    JoinedWindow get(Key key) {
+        Entry entry;
+        Entry disposable = null;
+        boolean acquired = false;
+        synchronized (this) {
+            entry = entries.get(key);
+            if (entry == null) {
+                return null;
+            }
+            if (expired(entry)) {
+                disposable = retire(key, entry);
+            } else {
+                entry.readers++;
+                acquired = true;
+            }
+        }
+        if (disposable != null) {
+            discard(key, disposable);
+        }
+        if (!acquired) {
             return null;
         }
-        if (ticks.getAsLong() - entry.insertedAt() >= TTL_NANOS) {
-            remove(key);
-            return null;
-        }
+
+        JoinedWindow actual = null;
         try {
-            var observed = entry.bytes().read();
-            if (observed == null) {
-                remove(key);
-                return null;
+            // A slow backing read must not hold the shared cache monitor.
+            var observed = entry.bytes.read();
+            if (observed != null) {
+                var exact = observed.require(key.object(), key.interval());
+                if (Sha256Digests.equalSha256(entry.windowSha256, exact.windowSha256())) {
+                    actual = exact;
+                }
             }
-            var actual = observed.require(key.object(), key.interval());
-            if (!Sha256Digests.equalSha256(entry.windowSha256(), actual.windowSha256())
-                    || ticks.getAsLong() - entry.insertedAt() >= TTL_NANOS) {
-                remove(key);
-                return null;
-            }
-            return actual;
         } catch (IOException | IllegalArgumentException unavailable) {
-            // The only miss fallback remains the caller's freshly authorized exact Worker request.
-            remove(key);
-            return null;
+            // The only fallback remains the caller's freshly authorized exact Worker request.
+        } finally {
+            synchronized (this) {
+                if (actual == null || entry.retired || expired(entry)) {
+                    actual = null;
+                    retire(key, entry);
+                }
+                entry.readers--;
+                disposable = entry.retired && entry.readers == 0 ? entry : null;
+            }
+            if (disposable != null) {
+                discard(key, disposable);
+            }
         }
+        return actual;
+    }
+
+    private boolean expired(Entry entry) {
+        return ticks.getAsLong() - entry.insertedAt >= TTL_NANOS;
     }
 
     synchronized void put(Key key, JoinedWindow transfer) {
@@ -125,10 +166,16 @@ final class DatasetMediaRangeCache {
         // Select victims before updating counters; the budget is exact under the short lock.
         while (tenantWeights.getOrDefault(tenant, 0) > tenantBudget - weight) {
             var victim = entries.keySet().stream().filter(item -> item.identity().tenant().equals(tenant))
-                    .findFirst().orElseThrow();
+                    .findFirst().orElse(null);
+            if (victim == null) {
+                return;
+            }
             remove(victim);
         }
         while (used > totalBudget - weight) {
+            if (entries.isEmpty()) {
+                return;
+            }
             remove(entries.keySet().iterator().next());
         }
         Stored stored;
@@ -168,17 +215,38 @@ final class DatasetMediaRangeCache {
     }
 
     private void remove(Key key) {
-        var entry = entries.remove(key);
+        var entry = entries.get(key);
         if (entry != null) {
-            used -= entry.weight();
-            tenantWeights.compute(key.identity().tenant(),
-                    (tenant, amount) -> amount == entry.weight() ? null : amount - entry.weight());
-            try {
-                entry.bytes().discard();
-            } catch (IOException unavailable) {
-                // The backing store is responsible for disabling further storage on a failed removal.
-                // The original cache index has already removed the entry.
+            var disposable = retire(key, entry);
+            if (disposable != null) {
+                discard(key, disposable);
             }
+        }
+    }
+
+    // Called with the monitor held. Retired entries remain charged until the last read drains and
+    // disposal succeeds. They cannot be reused, even if the same key has since been inserted.
+    private Entry retire(Key key, Entry entry) {
+        if (entry.retired) {
+            return null;
+        }
+        entries.remove(key, entry);
+        entry.retired = true;
+        return entry.readers == 0 ? entry : null;
+    }
+
+    private void discard(Key key, Entry entry) {
+        try {
+            entry.bytes.discard();
+        } catch (IOException unavailable) {
+            // Unknown physical disposal must not free capacity. A failed reference removal also
+            // disables further backing writes. No retired bytes are eligible for a cache hit.
+            return;
+        }
+        synchronized (this) {
+            used -= entry.weight;
+            tenantWeights.compute(key.identity().tenant(),
+                    (tenant, amount) -> amount == entry.weight ? null : amount - entry.weight);
         }
     }
 }

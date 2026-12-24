@@ -40,6 +40,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -75,7 +76,7 @@ class DatasetExternalMediaProofsTest {
     }
 
     void verifyExactWindow(FileSpaceAuthority authority) throws Exception {
-        verifyExactWindow(authority, new DatasetMediaRangeCache(), null, null);
+        verifyExactWindow(authority, new DatasetMediaRangeCache(), null, null, null);
     }
 
     @Test
@@ -90,6 +91,7 @@ class DatasetExternalMediaProofsTest {
             }
         };
         var backingDelay = new AtomicReference<Runnable>(() -> {});
+        var cacheTicks = new AtomicLong();
         try (var backing = new LocalReferenceMediaRangeBackend(parent)) {
             DatasetMediaRangeCache.Backend controlled = exact -> {
                 var original = backing.store(exact);
@@ -104,14 +106,15 @@ class DatasetExternalMediaProofsTest {
                     @Override public void discard() throws java.io.IOException { original.discard(); }
                 };
             };
-            verifyExactWindow(authority, new DatasetMediaRangeCache(System::nanoTime,
+            verifyExactWindow(authority, new DatasetMediaRangeCache(cacheTicks::get,
                     DatasetMediaRangeCache.TOTAL_BYTES, DatasetMediaRangeCache.TENANT_BYTES, controlled),
-                    parent, backingDelay);
+                    parent, backingDelay, cacheTicks);
         }
     }
 
     private void verifyExactWindow(FileSpaceAuthority authority, DatasetMediaRangeCache rangeCache,
-            java.nio.file.Path referenceDirectory, AtomicReference<Runnable> backingDelay) throws Exception {
+            java.nio.file.Path referenceDirectory, AtomicReference<Runnable> backingDelay,
+            AtomicLong cacheTicks) throws Exception {
         var stage = new FileSpace(UUID.randomUUID(), FileSpaceType.STAGE, "media", "raw", "landing",
                 true, "media", "s3://acme/stage/landing", "", false, "", "alice", Instant.EPOCH, Instant.EPOCH);
         var profile = new StorageProfile("media", StorageType.S3, "acme", "",
@@ -377,6 +380,43 @@ class DatasetExternalMediaProofsTest {
                 assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
                         List.of(tail, head), currentDataset, datasetRevokedRoot)).hasSize(2);
                 assertThat(observed.get()).isEqualTo(datasetBefore + 2);
+
+                // A warm backing read can take time. Original Stage/Dataset authority must
+                // still be current before returning the exact bytes to the caller.
+                int warmBefore = observed.get();
+                backingDelay.set(() -> privileges.rejectAt = privileges.readProfileChecks.get() + 1);
+                try {
+                    assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                            List.of(tail, head), () -> {}, stageRevokedRoot))
+                            .isInstanceOf(AccessDeniedException.class);
+                    assertThat(observed.get()).isEqualTo(warmBefore);
+                } finally {
+                    backingDelay.set(() -> {});
+                    privileges.rejectAt = Integer.MAX_VALUE;
+                }
+                backingDelay.set(() -> revoked.set(true));
+                try {
+                    assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                            List.of(tail, head), currentDataset, datasetRevokedRoot))
+                            .hasMessageContaining("Dataset revoked during backing store");
+                    assertThat(observed.get()).isEqualTo(warmBefore);
+                } finally {
+                    backingDelay.set(() -> {});
+                    revoked.set(false);
+                }
+
+                // TTL expires during the read, not before it. Reuse is rejected; the only fallback
+                // is the original authorized exact Worker transport, not the late cached bytes.
+                int expiredBefore = observed.get();
+                backingDelay.set(() -> {
+                    cacheTicks.addAndGet(java.time.Duration.ofSeconds(30).toNanos());
+                    backingDelay.set(() -> {});
+                });
+                var refreshed = access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), () -> {}, faultRoot);
+                assertThat(refreshed).extracting(DatasetExternalMediaWindowBatch.Part::windowSha256)
+                        .isEqualTo(original.stream().map(DatasetExternalMediaWindowBatch.Part::windowSha256).toList());
+                assertThat(observed.get()).isEqualTo(expiredBefore + 1);
 
                 var deadlineRoot = new DatasetMediaRangeCache.Identity(
                         TENANT, CALLER.principal(), "a".repeat(64), "2".repeat(64));

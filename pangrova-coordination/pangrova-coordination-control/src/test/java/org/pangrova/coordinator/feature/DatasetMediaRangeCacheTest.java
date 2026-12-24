@@ -10,10 +10,16 @@ import org.pangrova.file.api.access.StageObjectRetention.Challenge;
 import org.pangrova.file.api.access.StageObjectRetention.JoinedWindow;
 import org.pangrova.file.api.access.StageObjectRetention.Window;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -175,6 +181,128 @@ class DatasetMediaRangeCacheTest {
                 java.nio.file.Files.delete(blocker);
                 java.nio.file.Files.delete(path);
             }
+        }
+    }
+
+    @Test
+    void concurrentReadersAreRetiredButChargedUntilTheLastReaderAndDiscardDrain() throws Exception {
+        var ticks = new AtomicLong();
+        var first = key("a", "1", "v1");
+        var independent = key("b", "2", "v1");
+        var successor = key("a", "3", "v1");
+        var reads = new CountDownLatch(2);
+        var releaseFirst = new CountDownLatch(1);
+        var releaseSecond = new CountDownLatch(1);
+        var discardStarted = new CountDownLatch(1);
+        var releaseDiscard = new CountDownLatch(1);
+        var readNumber = new AtomicInteger();
+        var stores = new AtomicInteger();
+        var discards = new AtomicInteger();
+        DatasetMediaRangeCache.Backend backing = exact -> {
+            int store = stores.incrementAndGet();
+            return new DatasetMediaRangeCache.Stored() {
+                @Override
+                public JoinedWindow read() throws IOException {
+                    if (store == 1) {
+                        int sequence = readNumber.incrementAndGet();
+                        reads.countDown();
+                        await(sequence == 1 ? releaseFirst : releaseSecond);
+                    }
+                    return exact;
+                }
+
+                @Override
+                public void discard() throws IOException {
+                    if (store == 1) {
+                        discards.incrementAndGet();
+                        discardStarted.countDown();
+                        await(releaseDiscard);
+                    }
+                }
+            };
+        };
+        var cache = new DatasetMediaRangeCache(ticks::get, 2050, 1025, backing);
+        cache.put(first, proof(first));
+        cache.put(independent, proof(independent));
+        var executor = Executors.newFixedThreadPool(3);
+        try {
+            var completion = new ExecutorCompletionService<JoinedWindow>(executor);
+            completion.submit(() -> cache.get(first));
+            completion.submit(() -> cache.get(first));
+            assertThat(reads.await(3, TimeUnit.SECONDS)).isTrue();
+            var other = executor.submit(() -> cache.get(independent));
+            assertThat(other.get(3, TimeUnit.SECONDS)).isNotNull();
+
+            // Same-tenant eviction invalidates eligibility but must not discard active reads or
+            // overcommit the physical budget, even when no indexed victim remains for that tenant.
+            cache.put(successor, proof(successor));
+            assertThat(cache.get(first)).isNull();
+            assertThat(cache.get(successor)).isNull();
+            assertThat(stores.get()).isEqualTo(2);
+            assertThat(discards.get()).isZero();
+            releaseFirst.countDown();
+            var completedFirst = completion.poll(3, TimeUnit.SECONDS);
+            assertThat(completedFirst).isNotNull();
+            assertThat(completedFirst.get()).isNull();
+            assertThat(discards.get()).isZero();
+            releaseSecond.countDown();
+            assertThat(discardStarted.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(discards.get()).isOne();
+            cache.put(successor, proof(successor));
+            assertThat(stores.get()).isEqualTo(2);
+            assertThat(cache.get(independent)).isNotNull();
+            releaseDiscard.countDown();
+            var completedSecond = completion.poll(3, TimeUnit.SECONDS);
+            assertThat(completedSecond).isNotNull();
+            assertThat(completedSecond.get()).isNull();
+            cache.put(successor, proof(successor));
+            assertThat(stores.get()).isEqualTo(3);
+            assertThat(cache.get(successor)).isNotNull();
+            assertThat(cache.get(first)).isNull();
+        } finally {
+            releaseFirst.countDown();
+            releaseSecond.countDown();
+            releaseDiscard.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void backingFailureAndFailedDisposalDoNotReleaseUnknownPhysicalCapacity() {
+        var key = key("a", "1", "v1");
+        var successor = key("b", "2", "v1");
+        var stores = new AtomicInteger();
+        var cache = new DatasetMediaRangeCache(System::nanoTime, 1025, 1025, exact -> {
+            stores.incrementAndGet();
+            return new DatasetMediaRangeCache.Stored() {
+                @Override
+                public JoinedWindow read() throws IOException {
+                    throw new IOException("original backing read failed");
+                }
+
+                @Override
+                public void discard() throws IOException {
+                    throw new IOException("unknown backing disposal");
+                }
+            };
+        });
+        cache.put(key, proof(key));
+        assertThat(cache.get(key)).isNull();
+        assertThat(cache.get(key)).isNull();
+        cache.put(successor, proof(successor));
+        assertThat(stores.get()).isOne();
+        assertThat(cache.get(successor)).isNull();
+    }
+
+    private static void await(CountDownLatch latch) throws IOException {
+        try {
+            if (!latch.await(5, TimeUnit.SECONDS)) {
+                throw new IOException("timed out waiting for fixture");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("fixture interrupted", interrupted);
         }
     }
 
