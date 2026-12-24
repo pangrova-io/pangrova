@@ -165,7 +165,7 @@ class DatasetMediaRangeCacheTest {
             try (var files = java.nio.file.Files.walk(parent)) {
                 path = files.filter(item -> item.getFileName().toString().endsWith(".bytes")).findFirst().orElseThrow();
             }
-            java.nio.file.Files.delete(path);
+            var original = java.nio.file.Files.move(path, path.resolveSibling("original-fixture"));
             java.nio.file.Files.createDirectory(path);
             var blocker = java.nio.file.Files.write(path.resolve("fixture"), new byte[] {1});
             try {
@@ -180,6 +180,9 @@ class DatasetMediaRangeCacheTest {
             } finally {
                 java.nio.file.Files.delete(blocker);
                 java.nio.file.Files.delete(path);
+                // Restore the exact owned inode for the fixture's final successful close.
+                // A missing original is independently tested as an uncertain physical outcome.
+                java.nio.file.Files.move(original, path);
             }
         }
     }

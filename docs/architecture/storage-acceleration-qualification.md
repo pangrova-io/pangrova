@@ -370,3 +370,10 @@ and the original authorization owner remain required.
 A slow external backing miss rechecks the same original grant and current
 Stage/Dataset authority before the original Worker fetch; a cold/no-I/O miss
 does not add redundant authority checks. Final authorization remains mandatory.
+
+The local reference backend also binds each owned private pathname to its
+original stable file identity. A missing or replaced inode is an unknown
+physical outcome: refuse the cache read or deletion rather than removing
+an unrelated file, disable further fills, and keep any unresolved charge.
+This is the original private single-process filesystem profile, not a
+guarantee against a concurrent same-UID adversary or a remote filesystem.

@@ -10,8 +10,10 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.util.HashSet;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -21,8 +23,9 @@ import java.util.Set;
 final class LocalReferenceMediaRangeBackend implements DatasetMediaRangeCache.Backend, AutoCloseable {
     private final Path root;
     private final Object rootIdentity;
-    private final Set<Path> owned = new HashSet<>();
+    private final Map<Path, Object> owned = new HashMap<>();
     private boolean disabled;
+    private boolean closed;
 
     LocalReferenceMediaRangeBackend(Path privateParent) throws IOException {
         if (!Files.isDirectory(privateParent, LinkOption.NOFOLLOW_LINKS)) {
@@ -41,14 +44,10 @@ final class LocalReferenceMediaRangeBackend implements DatasetMediaRangeCache.Ba
     @Override
     public synchronized DatasetMediaRangeCache.Stored store(JoinedWindow exact) throws IOException {
         requireAvailable();
-        Path pending = Files.createTempFile(root, "pending-", ".tmp",
-                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-        owned.add(pending);
+        Path pending = createOwned("pending-", ".tmp");
         Path committed;
         try {
-            committed = Files.createTempFile(root, "window-", ".bytes",
-                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-            owned.add(committed);
+            committed = createOwned("window-", ".bytes");
         } catch (IOException failure) {
             try {
                 discard(pending);
@@ -58,6 +57,7 @@ final class LocalReferenceMediaRangeBackend implements DatasetMediaRangeCache.Ba
             throw failure;
         }
         try {
+            requireOwned(pending);
             try (var out = FileChannel.open(pending, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
                 var input = ByteBuffer.wrap(exact.bytes());
                 while (input.hasRemaining()) {
@@ -66,9 +66,16 @@ final class LocalReferenceMediaRangeBackend implements DatasetMediaRangeCache.Ba
                 out.force(true);
             }
             // Verify the complete admitted interval before making any backing handle visible.
+            requireOwned(pending);
             readExact(pending, exact);
+            Object pendingIdentity = requireOwned(pending);
+            requireOwned(committed);
             Files.move(pending, committed, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             owned.remove(pending);
+            // A successful rename transfers the identity of the original written file,
+            // not the identity of the empty destination placeholder.
+            owned.put(committed, pendingIdentity);
+            requireOwned(committed);
             return new LocalWindow(committed, exact);
         } catch (IOException | IllegalArgumentException failure) {
             try {
@@ -101,13 +108,57 @@ final class LocalReferenceMediaRangeBackend implements DatasetMediaRangeCache.Ba
         @Override public JoinedWindow read() throws IOException {
             synchronized (LocalReferenceMediaRangeBackend.this) {
                 requireAvailable();
-                if (!owned.contains(path)) throw new IOException("Original reference media handle was removed");
-                return new JoinedWindow(challenge, window, readBytes(path, window.length()), digest);
+                requireOwned(path);
+                byte[] bytes = readBytes(path, window.length());
+                requireOwned(path);
+                return new JoinedWindow(challenge, window, bytes, digest);
             }
         }
 
         @Override public void discard() throws IOException {
             LocalReferenceMediaRangeBackend.this.discard(path);
+        }
+    }
+
+    private Path createOwned(String prefix, String suffix) throws IOException {
+        try {
+            Path path = Files.createTempFile(root, prefix, suffix,
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+            requireOriginalDirectory();
+            owned.put(path, privateFileIdentity(path));
+            return path;
+        } catch (IOException unknownIdentity) {
+            // The file may exist but cannot be established as ours. Do not unlink it or
+            // proceed with another write; the cache retains its uncertain capacity charge.
+            disabled = true;
+            throw unknownIdentity;
+        }
+    }
+
+    private static Object privateFileIdentity(Path path) throws IOException {
+        var attributes = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!attributes.isRegularFile() || attributes.fileKey() == null
+                || !Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS)
+                        .equals(PosixFilePermissions.fromString("rw-------"))) {
+            throw new IOException("Reference media backing lacks a private stable file identity");
+        }
+        return attributes.fileKey();
+    }
+
+    private Object requireOwned(Path path) throws IOException {
+        Object expected = owned.get(path);
+        if (expected == null) {
+            throw new IOException("Original reference media handle was removed");
+        }
+        try {
+            requireOriginalDirectory();
+            if (!expected.equals(privateFileIdentity(path))) {
+                throw new IOException("Original reference media file identity changed");
+            }
+            return expected;
+        } catch (IOException unknownIdentity) {
+            disabled = true;
+            throw unknownIdentity;
         }
     }
 
@@ -150,10 +201,11 @@ final class LocalReferenceMediaRangeBackend implements DatasetMediaRangeCache.Ba
     }
 
     private synchronized void discard(Path path) throws IOException {
-        if (!owned.contains(path)) return;
+        if (!owned.containsKey(path)) return;
         try {
-            requireOriginalDirectory();
-            Files.deleteIfExists(path);
+            requireOwned(path);
+            // A missing name is not proof of disposal: the original could have been moved.
+            Files.delete(path);
             owned.remove(path);
         } catch (IOException failure) {
             // Avoid accumulating untracked files after a failed eviction. New writes stop.
@@ -164,9 +216,10 @@ final class LocalReferenceMediaRangeBackend implements DatasetMediaRangeCache.Ba
 
     @Override
     public synchronized void close() throws IOException {
+        if (closed) return;
         disabled = true;
         IOException failed = null;
-        for (var path : Set.copyOf(owned)) {
+        for (var path : Set.copyOf(owned.keySet())) {
             try {
                 discard(path);
             } catch (IOException failure) {
@@ -176,6 +229,7 @@ final class LocalReferenceMediaRangeBackend implements DatasetMediaRangeCache.Ba
         }
         if (failed != null) throw failed;
         requireOriginalDirectory();
-        Files.deleteIfExists(root);
+        Files.delete(root);
+        closed = true;
     }
 }
