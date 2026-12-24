@@ -4,7 +4,7 @@
 # This helper never installs the historical JAR classifier into the current reactor.
 set -euo pipefail
 export LC_ALL=C
-readonly historical_commit='c45fc83a43efd22dd7f4dcdeb48ade33f9196d55'
+readonly historical_commit='588a7bf7926692ad07ca5c310f5bab46e7c29fb7'
 [[ $# -eq 5 ]] || {
     echo 'Expected archive, archive SHA-256, historical image ID, pinned checkout, empty stage directory' >&2
     exit 1

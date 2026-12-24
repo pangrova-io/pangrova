@@ -1475,7 +1475,7 @@ class WorkflowPolicyTest(unittest.TestCase):
                                                 overrides={'production-regression': result}).returncode, 0)
 
     def test_historical_upgrade_requires_exact_prior_artifacts_and_runtime(self):
-        prior = 'c45fc83a43efd22dd7f4dcdeb48ade33f9196d55'
+        prior = '588a7bf7926692ad07ca5c310f5bab46e7c29fb7'
         production = self.workflow.split('  production-regression:\n', 1)[1].split('  tpch-performance:', 1)[0]
         for job in ('historical-production-image', 'historical-oss-linked'):
             self.assertIn(f"needs.{job}.result == 'success'", production)

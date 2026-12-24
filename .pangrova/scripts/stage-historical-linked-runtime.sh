@@ -6,7 +6,7 @@ export LC_ALL=C
 prior=$(realpath "$1")
 canonical=$(realpath "$2")
 linked=$(realpath "$3")
-source_commit=c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+source_commit=588a7bf7926692ad07ca5c310f5bab46e7c29fb7
 [[ "$(git -C "$prior" rev-parse HEAD)" == "$source_commit" ]]
 [[ -z "$(git -C "$prior" status --porcelain --untracked-files=no)" ]]
 [[ "$(cat "$linked/source.commit")" == "$source_commit" ]]

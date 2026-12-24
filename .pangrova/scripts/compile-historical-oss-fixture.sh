@@ -6,7 +6,7 @@ export LC_ALL=C
 prior=$(realpath "$1")
 stage=$(realpath "$2")
 classes=$(realpath "$3")
-source_commit=c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+source_commit=588a7bf7926692ad07ca5c310f5bab46e7c29fb7
 [[ "$(git -C "$prior" rev-parse HEAD)" == "$source_commit" ]]
 [[ -z "$(git -C "$prior" status --porcelain --untracked-files=no)" ]]
 [[ -d "$classes" && -z "$(find "$classes" -mindepth 1 -maxdepth 1 -print -quit)" ]]
