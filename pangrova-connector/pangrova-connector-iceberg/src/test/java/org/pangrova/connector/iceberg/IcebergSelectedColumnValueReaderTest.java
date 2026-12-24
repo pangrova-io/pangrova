@@ -75,11 +75,50 @@ class IcebergSelectedColumnValueReaderTest {
                     new SchemaTableName("db", "orders_archive")));
             var support = metadata.getScopedIndexSupport(IcebergIndexTestSessions.scoped("cat", "db")).orElseThrow();
             assertThat(support.selectedScalarFiles(source)).hasValue(List.of(facts(file)));
+            assertThatThrownBy(() -> metadata.getScopedIndexSupport(null)).isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> metadata.getScopedIndexSupport(IcebergIndexTestSessions.scoped("other", "db")))
+                    .isInstanceOf(SecurityException.class);
+            var otherSchema = metadata.getScopedIndexSupport(IcebergIndexTestSessions.scoped("cat", "other"))
+                    .orElseThrow();
+            assertThatThrownBy(() -> otherSchema.selectedScalarFiles(source)).isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> support.getSnapshotAwareMetadata("other", "orders_archive"))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> support.listDataFiles("other", "db", "orders_archive"))
+                    .isInstanceOf(SecurityException.class);
+            verifyScopedPin(support, source);
             try (var reader = support.getColumnValueReader(source, List.of(facts(file))).orElseThrow();
                     var rows = reader.readColumns(path, List.of("id"))) {
                 assertThat(rows.next()).containsExactly(17L);
                 assertThat(rows.hasNext()).isFalse();
             }
+        }
+    }
+
+    private static void verifyScopedPin(org.pangrova.connector.api.metadata.ConnectorIndexCapabilities support,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection source) {
+        var pins = support.getSnapshotPinProvider().orElseThrow();
+        String snapshot = Long.toString(source.snapshotId().orElseThrow());
+        String table = "orders_archive";
+        var owner = new org.pangrova.connector.api.index.SnapshotPinOwner("scoped-index", 0, "attempt");
+        assertThatThrownBy(() -> pins.pinSnapshot("other", "db", table, snapshot, owner))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> pins.pinSnapshot("cat", "other", table, snapshot, owner))
+                .isInstanceOf(SecurityException.class);
+        assertThat(pins.getSnapshotPinsForIndex("cat", "db", table, owner.indexId())).isEmpty();
+        pins.pinSnapshot("cat", "db", table, snapshot, owner);
+        try {
+            pins.validateSnapshotPin("cat", "db", table, snapshot, owner);
+            assertThatThrownBy(() -> pins.unpinSnapshot("other", "db", table, snapshot, owner))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> pins.validateSnapshotPin("cat", "other", table, snapshot, owner))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> pins.getPinnedSnapshots("other", "db", table))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> pins.getSnapshotPinsForIndex("cat", "other", table, owner.indexId()))
+                    .isInstanceOf(SecurityException.class);
+            pins.validateSnapshotPin("cat", "db", table, snapshot, owner);
+        } finally {
+            pins.unpinSnapshot("cat", "db", table, snapshot, owner);
         }
     }
 

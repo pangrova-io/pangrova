@@ -245,7 +245,7 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
 
     @Override
     public Optional<SnapshotPinProvider> getSnapshotPinProvider() {
-        return Optional.of(new IcebergSnapshotPinProvider(catalog, reads, session));
+        return Optional.of(IcebergSnapshotPinProvider.forIndex(catalog, reads, session));
     }
 
     SnapshotPinProvider retainedSnapshotPinProvider(ConnectorSession caller) {
