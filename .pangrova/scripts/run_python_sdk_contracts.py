@@ -25,6 +25,8 @@ CORE_SUITES = frozenset({
     "test_multimodal_visa_source.py",
     "test_multimodal_fzi_source.py",
     "test_multimodal_retained_case.py",
+    "test_multimodal_real_case_replay.py",
+    "test_stage_authority.py",
 })
 FILE_CONSUMER_SUITE = "test_file_consumer_contract.py"
 ACCEPTANCE_SUITES = frozenset({

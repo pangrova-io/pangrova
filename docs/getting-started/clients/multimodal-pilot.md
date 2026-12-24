@@ -724,6 +724,67 @@ cases): local actual-source evidence 8/8, formal production acceptance 0/8.
 All 12 synthetic compatibility recipes and their original strict contracts
 remain unchanged, including separate KITTI and nuScenes tests.
 
+#### Reproduce an original-source case with the existing SDK
+
+The opt-in runner only accepts the eight current IDs and separately acquired
+original source paths. It never fetches originals, relaxes a qualifier or
+republishes an existing Stage prefix. Cases C01–C05, C10 and C11 execute their
+source-specific prepare/verify commands, upload through the original public FILE
+SDK into a fresh isolated prefix, and restore twice in separate processes.
+Both restored rosters must match the independently hashed prepared members,
+the original FILE receipt and the original semantic verification result.
+Only then is a private `real-case-evidence.json` written. Keep the work
+directory private, including its receipt files; no original artifacts belong
+in the Apache-licensed repository. The FILE result does not authenticate a
+source-acquisition claim, prove a native retained read or certify production.
+
+| ID | Already acquired original input | Original qualifier |
+| --- | --- | --- |
+| C01 | Directory `iceberg-originals` | `multimodal_iceberg_manuals.py` |
+| C02 | `hubble_deep_field.jpg` | `multimodal_hubble_pair.py` |
+| C03 | `c03-29.pdf` | `multimodal_published_scan.py` |
+| C04 | `1272-128104-0000.flac` | `multimodal_librispeech.py` |
+| C05 | `flower.mp4` | `multimodal_mdn_video.py` |
+| C06 | Seven pinned SO-101 original files | `lerobot_real_so101.py` (independent local TLS, not Stage) |
+| C10 | Original PCB3 member root, pinned split and acquisition capture | `qualify_visa.py` |
+| C11 | Directory `eurosat-source` containing the two pinned TIFFs | `multimodal_eurosat.py` |
+
+For C01–C05 and C11, use the exact source paths and dependency instructions
+in the individual sections. For example:
+
+```bash
+CASE=C01
+SOURCE=/path/to/iceberg-originals
+python examples/python/multimodal_real_case_replay.py --case "$CASE" \
+  --source "$SOURCE" --work-dir "$CASE-evidence" \
+  --catalog lake --schema media --stage landing --worker-origin "$WORKER"
+```
+
+For C10 use the exact PCB3 input and original capture/split:
+
+```bash
+python examples/python/multimodal_real_case_replay.py --case C10 \
+  --source /path/to/authorized-originals --official-split /path/to/1cls.csv \
+  --capture-manifest /path/to/observed-capture.json --work-dir C10-evidence \
+  --catalog lake --schema media --stage landing --worker-origin "$WORKER"
+```
+
+The original SO-101 path needs the installed SDK, LeRobot 0.7.1 and its seven
+pinned source files. It separately runs the existing independent local TLS
+qualification (six telemetry rows, 12 decoded RGB hashes and four packet
+windows), not a Stage upload or deployed-server claim:
+
+```bash
+python examples/python/multimodal_real_case_replay.py --case C06 \
+  --source /path/to/so101-files --work-dir C06-evidence
+```
+
+Use a new private work directory on each invocation. An interrupted operation
+does not write a success report and is not automatically retried or cleaned
+up remotely. Review the original upload receipts before restarting under a
+new prefix. Formal Native/Flight, retention, HA and production qualification
+remain independent. Running one case never qualifies the other seven.
+
 Reasons for excluding the three original-source targets, not for relaxing
 the underlying capability or format requirements:
 
@@ -855,9 +916,10 @@ real case or deployment is qualified by the existence of these tools.
 For an independently admitted VisA source, the local qualification script uses
 the publisher's exact release and the original
 [one-class split at its pinned revision](https://github.com/amazon-science/spot-diff/blob/2a692ab575001cbde74d402d897a7286086c6199/split_csv/1cls.csv).
-The example's default selection is `candle/Data/Images/Normal/0836.JPG`
-(train), `candle/Data/Images/Anomaly/048.JPG` (test) and its exact original
-`candle/Data/Masks/Anomaly/048.png`. The original 10,821-member split is
+The qualified selection is `pcb3/Data/Images/Normal/0854.JPG` (train),
+`pcb3/Data/Images/Anomaly/004.JPG` (test) and its exact original
+`pcb3/Data/Masks/Anomaly/004.png`. The script's separate candle defaults
+are not the recorded PCB3 qualification. The original 10,821-member split is
 checked for distinct paths and proper mask ownership. Preserve all original
 bytes; do not apply the optional MVTec-shape data preparation or mask
 binarization before custody verification.
@@ -879,6 +941,7 @@ This manifest is a local input, **not** a self-authenticating publisher grant.
 python examples/python/qualify_visa.py prepare \
   --source-root /path/to/authorized-originals --official-split /path/to/1cls.csv \
   --capture-manifest /path/to/observed-capture.json --directory visa-input \
+  --normal pcb3/Data/Images/Normal/0854.JPG --defect pcb3/Data/Images/Anomaly/004.JPG \
   --report visa-expected.json --manifest visa-files.json
 ```
 
@@ -909,8 +972,22 @@ The VisA PCB3 qualification acquired the original normal training image
 `0854.JPG`, anomaly test image `004.JPG`, and matching mask `004.png` in
 three exact conditional 206 ranges from the CC BY 4.0 publisher TAR (ETag
 `05c830591a1172938cb714895c9e0cfb-113`). The pinned original split blob
-is `b92269792db47fe3f7de6a67e29c7bb04acee0f2`; decoded dimensions are
-1562 × 960 and the mask contains 22,765 positive pixels. The original
+is `b92269792db47fe3f7de6a67e29c7bb04acee0f2` (SHA-256
+`a48557e6033318cb90556f706196bc9d247a776a23ea51aecee5a80dd0332995`).
+For an independent bounded acquisition of the same public archive, its
+observed length was 1,929,840,640 bytes. Require HTTP 206, exact Content-Range
+and conditional If-Match for the ETag above; obtain each original 512-byte
+TAR header and payload, check the header checksum, member name and exact
+size, then compare the payload SHA-256. Do not accept a full 200 response.
+
+| Exact member | Header offset | Payload bytes | Original SHA-256 |
+| --- | ---: | ---: | --- |
+| `pcb3/Data/Images/Normal/0854.JPG` | 1500027904 | 141531 | `a1a857e2f380ac7da04086cef2d769f29ce1be9e65f457ffbb23bf56d7efafa8` |
+| `pcb3/Data/Images/Anomaly/004.JPG` | 1490440704 | 139784 | `592e4588daadf77158dad0561872ee43a5042ff825173d929e054b063f5fc142` |
+| `pcb3/Data/Masks/Anomaly/004.png` | 1635068416 | 2630 | `8ea41a51796297a5b5abaf2ebda17010e2e3f5e48b2bba8aac9d83df87dad5b9` |
+
+The decoded dimensions are 1562 × 960 and the mask contains 22,765 positive
+pixels. The original
 qualifier and two independent local SDK FILE/TLS restores preserved all five
 exact objects. The preserved positive report SHA-256 is
 `b204cabcf37e96248f7c44bc91b2c08ea6b1262ba3b43674ed84b95dae274782`.
@@ -1421,14 +1498,15 @@ PUBLISHING or PUBLISHED versions use the same original SDK publication
 progress. A failed, retired or different version is explicitly rejected. No
 replacement Dataset or automatic fallback is created.
 
-This is a common retained-source qualification path for the 11 approved
-industry cases. Separately run each source-specific independent decoder and
+This is a common retained-source qualification path for the eight current
+mandatory original-source cases; the C06 offline source qualification does
+not itself establish a deployed retained read. Separately run each source-specific independent decoder and
 verify the original publisher license before publication; the driver does not
 certify those facts. Record the deployed exact revision, source/decoder result
 and both independent receipts. Local contract tests verify paged requests,
 snapshot Flight result shape and media-window integrity; they do not demonstrate
 a cloud deployment, cancellation/withdrawal, production-scale capacity or all
-11 real source acquisitions. Retire the Dataset using the existing lifecycle
+eight current real source acquisitions (historically 8/11). Retire the Dataset using the existing lifecycle
 only after its retention and independent consumers permit it; the tool does
 not delete the caller's objects.
 
