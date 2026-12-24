@@ -4,6 +4,7 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
 import org.pangrova.persistence.query.api.commit.CdcPreparedExecution;
+import org.pangrova.persistence.query.api.commit.CdcPreparedExecutionStore;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 
 import javax.sql.DataSource;
@@ -15,7 +16,7 @@ import java.util.List;
 import java.util.Objects;
 
 /** Retains the exact successful CDC Worker cohort under the original live publication authority. */
-public final class JdbcCdcPreparedExecutionStore {
+public final class JdbcCdcPreparedExecutionStore implements CdcPreparedExecutionStore {
     private final DataSource dataSource;
 
     public JdbcCdcPreparedExecutionStore(DataSource dataSource) {
@@ -23,6 +24,7 @@ public final class JdbcCdcPreparedExecutionStore {
     }
 
     /** Atomically retains every original joined task or none; no connector side effect is authorized here. */
+    @Override
     public void record(CdcPreparedExecution prepared) {
         Objects.requireNonNull(prepared, "prepared");
         var intent = prepared.intent();
@@ -45,11 +47,8 @@ public final class JdbcCdcPreparedExecutionStore {
         }
     }
 
-    /** One original retained receipt, with its immutable original ownership and commit identity. */
-    public record RetainedTask(String originalOwner, String originalIncarnation, long originalToken,
-            String commitFingerprint, CdcPreparedExecution.JoinedTask joinedTask) { }
-
     /** Bounded observation; no receipt is inferred for a missing or expired execution. */
+    @Override
     public List<RetainedTask> observe(String executionId) {
         try (var connection = dataSource.getConnection()) {
             return readCohort(connection, executionId);
@@ -59,6 +58,7 @@ public final class JdbcCdcPreparedExecutionStore {
     }
 
     /** Confirms the actual existing successor only if its original cohort and checkpoint remain exact. */
+    @Override
     public boolean confirmRecovered(ExecutionAnchor claim, List<RetainedTask> observed) {
         if (observed.isEmpty() || observed.size() > CdcPreparedExecution.MAX_TASKS) return false;
         try (var connection = dataSource.getConnection()) {
