@@ -1095,7 +1095,17 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertEqual(action.count('if-no-files-found: error'), 4)
         self.assertIn('same_run_identity | diff -u', script)
         self.assertIn('shasum -a 256 -c prefix.sha256', script)
-        self.assertIn('local_prefix_identity | cmp -s', script)
+        # The exact complete manifest, not a streaming cmp implementation,
+        # is the gate. Both local verification and staged restore fail closed.
+        self.assertIn('local_prefix_identity > "$actual" || exit 1', script)
+        self.assertIn('zip_longest(expected, actual)', script)
+        self.assertIn('if sealed != restored:', script)
+        self.assertIn('sys.exit(1)', script)
+        local_gate = script.split('if [[ "$operation" == verify-local ]]; then', 1)[1]
+        self.assertIn('verify_local_prefix_identity', local_gate)
+        restore_gate = script.split('tar -xzpf "$bundle/prefix.tar.gz" -C "$root"', 1)[1]
+        self.assertIn('verify_local_prefix_identity', restore_gate)
+        self.assertIn('Restored stage members differ from the sealed prefix', restore_gate)
         self.assertIn('verify_outputs', script.split('if [[ "$operation" == verify-local ]]; then', 1)[1])
         self.assertNotIn('continue-on-error', action)
         self.assertLess(native.index('Restore verified Native SDK on the test runner'),
@@ -1226,25 +1236,24 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('-am -DskipTests)', job)
         self.assertIn('python3 "$canonicalizer" "jmh-base/$jar" "$executables/base.jar"', job)
         self.assertIn('python3 "$canonicalizer" "$jar" "$executables/candidate.jar"', job)
-        sweeps = (
-            'measure "$executables/base.jar" phase1-base',
-            'measure "$executables/candidate.jar" phase2-candidate',
-            'measure "$executables/candidate.jar" phase3-candidate',
-            'measure "$executables/base.jar" phase4-base',
-        )
-        self.assertEqual([line.strip() for line in job.splitlines()
-                          if line.strip().startswith('measure "$executables/')], list(sweeps))
-        self.assertIn('record-jmh-resources.py', job)
-        self.assertIn('--phase "$2" --cpu "$cpu" --jar "$1" --receipt "target/jmh/$2.resources.jsonl"', job)
-        self.assertIn('java --add-opens=java.base/java.nio=ALL-UNNAMED -jar "$1"', job)
-        self.assertIn('-f 1 -wi 2 -i 3', job)
+        self.assertIn('run-jmh-paired.py', job)
+        self.assertIn('--base "$executables/base.jar" --candidate "$executables/candidate.jar"', job)
+        self.assertIn('--cpu "$cpu" --evidence-dir target/jmh', job)
         self.assertIn('target/jmh/phase1-base.json target/jmh/phase4-base.json target/jmh/base.json', job)
         self.assertIn('target/jmh/phase2-candidate.json target/jmh/phase3-candidate.json target/jmh/candidate.json', job)
-        self.assertIn('-foe true', job)
+        paired = (ROOT / 'pangrova-testing/pangrova-testing-benchmark/scripts/run-jmh-paired.py').read_text()
+        self.assertIn('CASE_COUNT = 36', paired)
+        self.assertIn('"-f", "1", "-wi", "2", "-i", "3", "-t", "1", "-foe", "true"', paired)
+        self.assertIn('"-jvmArgsAppend", "-Xms512m -Xmx512m"', paired)
+        self.assertIn('record-jmh-resources.py', paired)
+        self.assertIn('PHASES = ("phase1-base", "phase2-candidate", "phase3-candidate", "phase4-base")', paired)
         self.assertIn('target/jmh/candidate.json target/jmh/base.json 0.10', job)
         self.assertIn('sha256sum "jmh-base/$jar" "$jar"', job)
         self.assertIn('--harnesses "$RUNNER_TEMP/jmh-executables/candidate.jar"', job)
         self.assertIn('path: target/jmh/', job)
+        measure = job.split('- name: Measure the base and candidate on the same runner', 1)[1]
+        measure = measure.split('- name: Check for regressions', 1)[0].split('run: |', 1)[1]
+        subprocess.run(['bash', '-n'], input=textwrap.dedent(measure), text=True, check=True)
 
     def test_jmh_base_is_verified_against_the_real_merge_graph(self):
         with tempfile.TemporaryDirectory() as repo:

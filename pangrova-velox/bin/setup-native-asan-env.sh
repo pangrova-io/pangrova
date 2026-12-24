@@ -21,7 +21,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   source "$ASAN_SCRIPT_DIR/resolve-darwin-openssl.sh"
   configure_darwin_openssl "$PANGROVA_BREW"
   BISON_PREFIX="$("$PANGROVA_BREW" --prefix bison 2>/dev/null || true)"
-  FLEX_PREFIX="$("$PANGROVA_BREW" --prefix flex 2>/dev/null || true)"
+  FLEX_PREFIX="${PANGROVA_FLEX_PREFIX:-$("$PANGROVA_BREW" --prefix flex 2>/dev/null || true)}"
 fi
 VELOX_HOME="${VELOX_HOME:-$PANGROVA_HOME/velox}"
 WORK_DIR="${PANGROVA_NATIVE_BUILD_DIR:-${TMPDIR:-/tmp}/pangrova-native-build}"
