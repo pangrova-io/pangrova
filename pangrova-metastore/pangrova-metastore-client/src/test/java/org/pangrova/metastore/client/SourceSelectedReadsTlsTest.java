@@ -1,0 +1,359 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
+import io.grpc.stub.StreamObserver;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.CatalogCellVerifier.CatalogState;
+import org.pangrova.metastore.client.CatalogCellVerifier.CatalogType;
+import org.pangrova.metastore.client.CatalogCellVerifier.CatalogUse;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.CatalogDraft;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.CatalogProjection;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DraftIntent;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.ProviderActor;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.Start;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.FreezeQuery;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.Issuer;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.Owner;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.Property;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.PropertyName;
+import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.CatalogConfigTransferObservation;
+import org.pangrova.protocol.meta.v1.CatalogConfigTransferReadPurpose;
+import org.pangrova.protocol.meta.v1.RaftLogId;
+import org.pangrova.protocol.meta.v1.CurrentSourceActorObservation;
+import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorRequest;
+import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorResponse;
+import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
+import org.pangrova.protocol.meta.v1.ReadCatalogConfigTransferRequest;
+import org.pangrova.protocol.meta.v1.ReadCatalogConfigTransferResponse;
+import org.pangrova.protocol.meta.v1.ReadSourceQueryAdmissionRequest;
+import org.pangrova.protocol.meta.v1.ReadSourceQueryAdmissionResponse;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
+import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.SourceQueryAdmissionObservation;
+import org.pangrova.protocol.meta.v1.SourceQueryFrozenOutcome;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.cert.CertificateFactory;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+final class SourceSelectedReadsTlsTest {
+    @TempDir Path temporary;
+    private static final MetaRoute ROUTE = new MetaRoute(new byte[]{1}, new byte[]{2},
+            ByteString.copyFromUtf8("system/security-source-publication/v1").toByteArray(), 1, 1, 1);
+    private static final String SUBJECT = "21".repeat(32);
+    private static final String POLICY = "22".repeat(32);
+    private static final String ACCEPTANCE = "23".repeat(32);
+    private static final ProviderActor STARTER = new ProviderActor("19".repeat(32), 3);
+    private static final ProviderActor VERIFIER = new ProviderActor("20".repeat(32), 4);
+    private static final CatalogConfigTransferReadPurpose LIVE =
+            CatalogConfigTransferReadPurpose.CATALOG_CONFIG_TRANSFER_READ_PURPOSE_LIVE_ORIGINAL_DDL;
+    private static final CatalogConfigTransferReadPurpose CUSTODY =
+            CatalogConfigTransferReadPurpose.CATALOG_CONFIG_TRANSFER_READ_PURPOSE_ORIGINAL_STARTED_CUSTODY;
+    private static final Issuer ISSUER = new Issuer(new Owner("tenant", "writer"), "13".repeat(32), 1);
+    private static final UUID SESSION = UUID.fromString("01010101-0101-0101-0101-010101010101");
+    private static final FreezeQuery QUERY = new FreezeQuery(ISSUER, "create-catalog", SESSION, 0, "08".repeat(32),
+            List.of(new Property(PropertyName.CATALOG, "lake")));
+
+    /** Actual mTLS transport and original selected observation codec, not an independent real Rust root ledger. */
+    @Test
+    void currentIndependentVerifierAndLateOriginalCustodyCannotExchangeAuthority() throws Exception {
+        try (var f = new Fixture()) {
+            var original = original();
+            Instant expired = Instant.now().minusSeconds(1);
+            Instant live = Instant.now().plusSeconds(30);
+            var client = f.client.sourceCatalogAuthority(ROUTE);
+            var custodyWorkflow = workflow(live);
+            var custody = assertInstanceOf(SourceCatalogAuthorityClient.VerifiedTransfer.class,
+                    client.readTransfer(original, SUBJECT, new Start(STARTER), expired, live, CUSTODY,
+                            POLICY, ACCEPTANCE, custodyWorkflow));
+            assertEquals("original-version", custody.acknowledged().orElseThrow().revision().versionId());
+            assertThrows(IllegalStateException.class, () -> custody.requireLiveVerification(custodyWorkflow));
+            var liveWorkflow = workflow(live);
+            var selected = assertInstanceOf(SourceCatalogAuthorityClient.VerifiedTransfer.class,
+                    client.readTransfer(original, SUBJECT, new Start(VERIFIER), live, live, LIVE,
+                            POLICY, ACCEPTANCE, liveWorkflow));
+            assertEquals(STARTER, selected.originalStarter().orElseThrow());
+            selected.requireLiveVerification(liveWorkflow);
+            assertThrows(IllegalStateException.class, () -> selected.requireLiveVerification(workflow(live)));
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.readTransfer(original, SUBJECT, new Start(VERIFIER), expired, live,
+                            CUSTODY, POLICY, ACCEPTANCE, workflow(live))).getStatus().getCode());
+            f.service.mode = 1;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.readTransfer(original, SUBJECT, new Start(VERIFIER), live, live,
+                            LIVE, POLICY, ACCEPTANCE, workflow(live))).getStatus().getCode());
+        }
+    }
+
+    @Test
+    void changedStartTargetAndPolicyDoNotProduceVerifiedTransfer() throws Exception {
+        try (var f = new Fixture()) {
+            Instant live = Instant.now().plusSeconds(30);
+            var client = f.client.sourceCatalogAuthority(ROUTE);
+            for (int mode : List.of(2, 3, 4)) {
+                f.service.mode = mode;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.readTransfer(original(), SUBJECT, new Start(STARTER), live, live,
+                                LIVE, POLICY, ACCEPTANCE, workflow(live))).getStatus().getCode());
+            }
+        }
+    }
+
+    @Test
+    void genuineSelectedFreezeTimesAndReadMustBindAllOriginalQueryFields() throws Exception {
+        try (var f = new Fixture()) {
+            Instant live = Instant.now().plusSeconds(30);
+            var client = f.client.sourceIssuerAuthority(ROUTE);
+            var originalWorkflow = workflow(live);
+            var frozen = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedAdmission.class,
+                    client.freeze(QUERY, live, originalWorkflow));
+            frozen.requireLive(originalWorkflow);
+            assertThrows(IllegalArgumentException.class, () -> frozen.requireLive(workflow(live)));
+            assertEquals(f.service.admitted, frozen.admission().admittedAt());
+            assertEquals(f.service.expires, frozen.admission().expiresAt());
+            var selected = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedAdmission.class,
+                    client.readAdmission(QUERY, live, live, workflow(live)));
+            assertEquals(frozen.admission(), selected.admission());
+            f.service.mode = 5;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.readAdmission(QUERY, live, live, workflow(live))).getStatus().getCode());
+            f.service.mode = 6;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.freeze(QUERY, live, workflow(live))).getStatus().getCode());
+            f.service.mode = 7;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.freeze(QUERY, live, workflow(live))).getStatus().getCode());
+            f.service.mode = 8;
+            var historical = assertInstanceOf(SourceIssuerAuthorityClient.HistoricalAdmission.class,
+                    client.freeze(QUERY, live, workflow(live)));
+            assertEquals(f.service.admitted.minusSeconds(60), historical.admission().admittedAt());
+        }
+    }
+
+    @Test
+    void selectedRoleAndWorkflowAreNotInterchangeable() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(30);
+            var provider = f.client.sourceCatalogAuthority(ROUTE);
+            var issuer = f.client.sourceIssuerAuthority(ROUTE);
+            var live = workflow(deadline);
+            var actor = provider.currentProviderActor(deadline, live);
+            assertEquals(new ProviderActor(f.service.selfCertificate, 2), provider.requireProviderActor(actor, live));
+            assertThrows(StatusRuntimeException.class,
+                    () -> issuer.requireIssuerActor(ISSUER.owner(), actor, live));
+            assertThrows(StatusRuntimeException.class,
+                    () -> provider.requireProviderActor(actor, workflow(deadline)));
+            var issuerProof = issuer.currentIssuerActor(deadline, live);
+            assertEquals(new Issuer(ISSUER.owner(), f.service.selfCertificate, 2),
+                    issuer.requireIssuerActor(ISSUER.owner(), issuerProof, live));
+            assertThrows(StatusRuntimeException.class, () -> provider.requireProviderActor(issuerProof, live));
+        }
+    }
+
+    @Test
+    void stalledWallCannotExtendCurrentActorProofBeyondMonotonicInterval() {
+        Instant observed = Instant.ofEpochSecond(100);
+        var expiry = SourceAuthorityActorClient.ActorProofExpiry.from(10, observed, observed.plusSeconds(4),
+                observed, Duration.ofSeconds(60).toNanos());
+        assertTrue(expiry.live(observed, 10 + Duration.ofSeconds(3).toNanos()));
+        assertFalse(expiry.live(observed, 10 + Duration.ofSeconds(4).toNanos()));
+        assertFalse(expiry.live(observed.plusSeconds(4), 10));
+    }
+
+    @Test
+    void malformedCurrentActorObservationCannotMintAProof() throws Exception {
+        try (var f = new Fixture()) {
+            for (int mode = 9; mode <= 15; mode++) {
+                f.service.mode = mode;
+                Instant deadline = Instant.now().plusSeconds(30);
+                assertThrows(StatusRuntimeException.class, () -> f.client.sourceCatalogAuthority(ROUTE)
+                        .currentProviderActor(deadline, workflow(deadline)));
+            }
+        }
+    }
+
+    private static final class FixtureService extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
+        volatile int mode;
+        String selfCertificate;
+
+        @Override
+        public void readCurrentSourceActor(ReadCurrentSourceActorRequest request,
+                StreamObserver<ReadCurrentSourceActorResponse> out) {
+            Instant now = Instant.now().minusMillis(10);
+            var route = request.getRoute();
+            var root = route.toBuilder().setScopeId(ByteString.copyFromUtf8("system/root-directory/v1"));
+            if (mode == 10) root.setGroupId(ByteString.copyFromUtf8("foreign"));
+            var builder = CurrentSourceActorObservation.newBuilder().setRoute(route).setRootRoute(root)
+                    .setRegistryRoute(mode == 11 ? route.toBuilder().setAuthorityEpoch(99).build() : route)
+                    .setApplied(log()).setObservedAt(at(mode == 12 ? now.plusSeconds(10) : now))
+                    .setExpiresAt(at(mode == 13 ? now.plusSeconds(6) : mode == 14 ? now : now.plusSeconds(4)))
+                    .setRole(mode == 9 ? RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER : request.getExpectedRole())
+                    .setCertificateSha256(bytes(selfCertificate)).setEnrollmentRevision(mode == 15 ? 9 : 2)
+                    .setEnrollmentSha256(bytes("a1".repeat(32))).setPermanentProcessSha256(bytes("a2".repeat(32)));
+            out.onNext(ReadCurrentSourceActorResponse.newBuilder().setObservation(builder).build());
+            out.onCompleted();
+        }
+
+        final Instant admitted = Instant.now().minusSeconds(1);
+        final Instant expires = admitted.plusSeconds(60);
+        final String admission = SourceIssuerIntentCodec.admissionCommitment(QUERY, admitted, expires);
+
+        @Override
+        public void readCatalogConfigTransfer(ReadCatalogConfigTransferRequest request,
+                StreamObserver<ReadCatalogConfigTransferResponse> out) {
+            try {
+                var original = original();
+                var target = original.draft().target();
+                var observation = CatalogConfigTransferObservation.newBuilder()
+                        .setRoute(request.getOriginal().getRoute()).setApplied(log()).setObservedAt(at(Instant.now()))
+                        .setCellRevision(7).setPurpose(request.getPurpose()).setPhase(mode == 1 ? 2 : 3)
+                        .setTransferSha256(bytes("24".repeat(32)))
+                        .setCanonicalImmutableTarget(ByteString.copyFrom(ImmutableRootRefCodec.encodeTarget(target,
+                                4 * 1024 * 1024)))
+                        .setOriginalStartSha256(bytes(mode == 2 ? "25".repeat(32)
+                                : SourceCatalogIntentCodec.startSha256(original, STARTER)))
+                        .setOriginalStartCertificateSha256(bytes(STARTER.certificate()))
+                        .setOriginalStartEnrollmentRevision(STARTER.enrollmentRevision())
+                        .setProviderPolicySha256(bytes(mode == 4 ? "26".repeat(32) : POLICY))
+                        .setProviderAcceptanceSha256(bytes(ACCEPTANCE));
+                if (mode != 1) {
+                    var ref = new ObjectRef(target.target().acknowledged("original-version"),
+                            mode == 3 ? "27".repeat(32) : target.contentSha256());
+                    try (var buffer = new ByteArrayOutputStream(); var output = new DataOutputStream(buffer)) {
+                        ImmutableRootRefCodec.writeObject(output, ref);
+                        observation.setCanonicalAcknowledgedRef(ByteString.copyFrom(buffer.toByteArray()));
+                    }
+                }
+                out.onNext(ReadCatalogConfigTransferResponse.newBuilder().setObservation(observation).build());
+                out.onCompleted();
+            } catch (Exception e) {
+                out.onError(Status.INTERNAL.withCause(e).asRuntimeException());
+            }
+        }
+
+        @Override
+        public void mutateSourceAuthority(SourceAuthorityMutationRequest request,
+                StreamObserver<SourceAuthorityMutationResponse> out) {
+            Instant start = mode == 6 ? admitted.minusSeconds(1) : mode == 7 ? admitted.plusSeconds(30)
+                    : mode == 8 ? admitted.minusSeconds(60) : admitted;
+            Instant end = mode == 8 ? admitted.minusSeconds(30) : expires;
+            String sha = mode == 7 || mode == 8 ? SourceIssuerIntentCodec.admissionCommitment(QUERY, start, end)
+                    : admission;
+            var receipt = SourceAuthorityMutationReceipt.newBuilder().setOperationId(request.getOperationId())
+                    .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
+                    .setAppliedRevision(7).setQueryFrozen(SourceQueryFrozenOutcome.newBuilder()
+                            .setAdmissionSha256(bytes(sha)).setAdmittedAt(at(start)).setExpiresAt(at(end)));
+            out.onNext(SourceAuthorityMutationResponse.newBuilder().setReceipt(receipt).build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void readSourceQueryAdmission(ReadSourceQueryAdmissionRequest request,
+                StreamObserver<ReadSourceQueryAdmissionResponse> out) {
+            var original = request.getOriginal();
+            var value = SourceQueryAdmissionObservation.newBuilder().setRoute(original.getRoute()).setApplied(log())
+                    .setCellRevision(7).setObservedAt(at(Instant.now())).setTenant(ISSUER.owner().tenant())
+                    .setPrincipal(ISSUER.owner().principal()).setQueryOperationId(ByteString.copyFromUtf8(QUERY.query()))
+                    .setSessionId(ByteString.copyFrom(ByteBuffer.allocate(16).putLong(SESSION.getMostSignificantBits())
+                            .putLong(SESSION.getLeastSignificantBits()).array()))
+                    .setSessionRevision(QUERY.revision()).setAdmittedAt(at(admitted)).setExpiresAt(at(expires))
+                    .setRawRequestFingerprint(bytes(mode == 5 ? "30".repeat(32) : QUERY.rawRequestSha256()))
+                    .setScopedRequestFingerprint(bytes(SourceIssuerIntentCodec.scopedRequestCommitment(QUERY)))
+                    .setEffectivePropertiesSha256(bytes(SourceIssuerIntentCodec.propertiesCommitment(
+                            QUERY.effectiveProperties()))).setAdmissionSha256(bytes(admission));
+            out.onNext(ReadSourceQueryAdmissionResponse.newBuilder().setObservation(value).build());
+            out.onCompleted();
+        }
+    }
+
+    private final class Fixture implements AutoCloseable {
+        final TestTlsAuthority authority;
+        final io.grpc.Server server;
+        final MetaClient client;
+        final FixtureService service = new FixtureService();
+
+        Fixture() throws Exception {
+            authority = new TestTlsAuthority(temporary);
+            var serverIdentity = authority.issue("meta", "localhost", false);
+            var clientIdentity = authority.issue("actor", "localhost", false);
+            service.selfCertificate = fingerprint(clientIdentity.certificateChain());
+            var ssl = GrpcSslContexts.forServer(serverIdentity.certificateChain().toFile(),
+                    serverIdentity.privateKey().toFile()).trustManager(authority.root().toFile())
+                    .clientAuth(ClientAuth.REQUIRE).build();
+            server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+                    .sslContext(ssl).addService(service).build().start();
+            client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), new byte[]{1}, new byte[]{2},
+                    authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
+                    fingerprint(serverIdentity.certificateChain())));
+        }
+
+        @Override public void close() throws Exception {
+            client.close();
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            authority.close();
+        }
+    }
+
+    private static String fingerprint(Path path) throws Exception {
+        try (var input = Files.newInputStream(path)) {
+            return Sha256Digests.sha256Hex(CertificateFactory.getInstance("X.509").generateCertificate(input).getEncoded());
+        }
+    }
+
+    private static DraftIntent original() {
+        var projection = new CatalogProjection("lake", "lance", "inc", CatalogType.CONNECTOR,
+                CatalogState.ACTIVE, CatalogUse.SERVING, 1, List.of("tenant"), Optional.empty());
+        var target = new ObjectTarget(new ExactObjectRevision.Target(StorageType.S3, "44".repeat(32),
+                "private/config", 42), "15".repeat(32));
+        var owner = new DdlOwner(new ExecutionAnchor("create-catalog", "coord", "inc", 3,
+                Instant.ofEpochSecond(1), Instant.ofEpochSecond(200)), "19".repeat(32), 1);
+        return new DraftIntent("create-catalog", "tenant", "writer", owner, Optional.empty(),
+                new CatalogDraft(projection, target, "2c".repeat(32)));
+    }
+
+    private static MetaCallDeadline workflow(Instant deadline) {
+        return MetaCallDeadline.start(deadline, Duration.ofSeconds(15));
+    }
+
+    private static AnchorInstant at(Instant time) {
+        return AnchorInstant.newBuilder().setEpochSecond(time.getEpochSecond()).setNano(time.getNano()).build();
+    }
+
+    private static ByteString bytes(String hex) { return ByteString.copyFrom(HexFormat.of().parseHex(hex)); }
+    private static RaftLogId log() { return RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(8).build(); }
+}

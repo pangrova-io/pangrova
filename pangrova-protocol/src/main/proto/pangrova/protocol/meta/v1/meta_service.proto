@@ -1623,6 +1623,9 @@ message CatalogConfigQualificationReceipt {
 service SourceAuthorityService {
   rpc MutateSourceAuthority(SourceAuthorityMutationRequest) returns (SourceAuthorityMutationResponse);
   rpc ResolveSourceAuthority(ResolveSourceAuthorityRequest) returns (ResolveSourceAuthorityResponse);
+  rpc ReadCatalogConfigTransfer(ReadCatalogConfigTransferRequest) returns (ReadCatalogConfigTransferResponse);
+  rpc ReadSourceQueryAdmission(ReadSourceQueryAdmissionRequest) returns (ReadSourceQueryAdmissionResponse);
+  rpc ReadCurrentSourceActor(ReadCurrentSourceActorRequest) returns (ReadCurrentSourceActorResponse);
 }
 message SourceAcceptOperationIntent { bytes canonical_original_body = 1; }
 message SourceRevokeOperationIntent { bytes canonical_original_body = 1; }
@@ -1679,7 +1682,11 @@ message SourceSqlSessionOutcome {
   repeated SourceSqlProperty properties = 4;
   optional bool closed = 5;
 }
-message SourceQueryFrozenOutcome { bytes admission_sha256 = 1; }
+message SourceQueryFrozenOutcome {
+  bytes admission_sha256 = 1;
+  AnchorInstant admitted_at = 2; // Original committed observation, never caller time.
+  AnchorInstant expires_at = 3;
+}
 message SourceCatalogChangedOutcome {
   optional bytes descriptor_sha256 = 1;
   optional uint64 revision = 2;
@@ -1778,5 +1785,96 @@ message ResolveSourceAuthorityResponse {
     SourceAuthorityMutationReceipt receipt = 1; // never entered on replay
     SourceAuthorityMissing missing = 2;
     SourceAuthorityUnavailable unavailable = 3;
+  }
+}
+
+
+// Exact original selected pending configuration transfer. This is status only,
+// not a new START authorization or an arbitrary provider read.
+enum CatalogConfigTransferReadPurpose {
+  CATALOG_CONFIG_TRANSFER_READ_PURPOSE_UNSPECIFIED = 0;
+  CATALOG_CONFIG_TRANSFER_READ_PURPOSE_LIVE_ORIGINAL_DDL = 1;
+  CATALOG_CONFIG_TRANSFER_READ_PURPOSE_ORIGINAL_STARTED_CUSTODY = 2;
+}
+message ReadCatalogConfigTransferRequest {
+  SourceAuthorityMutationRequest original = 1; // exact original Reserve or Start
+  AnchorInstant status_deadline = 2;
+  CatalogConfigTransferReadPurpose purpose = 3; // mandatory explicit purpose
+}
+message CatalogConfigTransferObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  optional uint64 cell_revision = 4;
+  CatalogConfigTransferReadPurpose purpose = 5;
+  optional uint32 phase = 6;
+  bytes transfer_sha256 = 7;
+  bytes canonical_immutable_target = 8; // existing exact original object target codec
+  optional bytes original_start_sha256 = 9;
+  optional bytes canonical_acknowledged_ref = 10; // existing exact original immutable ref codec
+  optional bytes verified_descriptor_sha256 = 11;
+  bytes provider_policy_sha256 = 12;
+  bytes provider_acceptance_sha256 = 13;
+  optional bytes original_start_certificate_sha256 = 14;
+  optional uint64 original_start_enrollment_revision = 15;
+}
+message ReadCatalogConfigTransferResponse {
+  oneof result {
+    CatalogConfigTransferObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+message ReadSourceQueryAdmissionRequest {
+  SourceAuthorityMutationRequest original = 1; // exact original FreezeQuery
+  AnchorInstant status_deadline = 2;
+}
+message SourceQueryAdmissionObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  optional uint64 cell_revision = 4;
+  string tenant = 5;
+  string principal = 6;
+  bytes query_operation_id = 7;
+  bytes session_id = 8;
+  optional uint64 session_revision = 9;
+  AnchorInstant admitted_at = 10;
+  AnchorInstant expires_at = 11;
+  bytes raw_request_fingerprint = 12;
+  bytes scoped_request_fingerprint = 13;
+  bytes effective_properties_sha256 = 14;
+  bytes admission_sha256 = 15;
+}
+message ReadSourceQueryAdmissionResponse {
+  oneof result {
+    SourceQueryAdmissionObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+
+// Current TLS self identity only; never a source, DDL, provider or mutation grant.
+message ReadCurrentSourceActorRequest {
+  ReadRoute route = 1;
+  RootEnrollmentRole expected_role = 2; // only AuthenticationIssuer or CatalogConfigProvider
+  AnchorInstant absolute_deadline = 3;
+}
+message CurrentSourceActorObservation {
+  ReadRoute route = 1;
+  ReadRoute root_route = 2;
+  ReadRoute registry_route = 3;
+  RaftLogId applied = 4;
+  AnchorInstant observed_at = 5;
+  AnchorInstant expires_at = 6;
+  RootEnrollmentRole role = 7;
+  bytes certificate_sha256 = 8;
+  optional uint64 enrollment_revision = 9;
+  bytes enrollment_sha256 = 10;
+  bytes permanent_process_sha256 = 11;
+}
+message ReadCurrentSourceActorResponse {
+  oneof result {
+    CurrentSourceActorObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
   }
 }

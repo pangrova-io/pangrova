@@ -201,6 +201,16 @@ impl OriginalQueryAdmission{
             admitted_at:InstantValue::read(&mut r)?,expires_at:InstantValue::read(&mut r)?,raw_request_fingerprint:hash(&mut r)?,scoped_request_fingerprint:hash(&mut r)?,effective_properties_sha256:hash(&mut r)?};
         r.finish()?;if v.encode(rev)?!=bytes{return Err(CodecError::NonCanonical);}Ok((rev,v))
     }
+    pub fn require_intent(&self,intent:&FreezeQueryIntent)->Result<(),CodecError>{
+        self.append(&mut Vec::new())?;
+        if self.owner!=intent.actor.owner||self.query_operation_id!=intent.query_operation_id||self.session_id!=intent.session_id||
+            self.session_revision!=intent.expected_revision||self.raw_request_fingerprint!=intent.raw_request_fingerprint||
+            self.effective_properties_sha256!=intent.effective_properties.commitment()?{return Err(CodecError::Inconsistent)}Ok(())
+    }
+    pub fn require_live_intent(&self,intent:&FreezeQueryIntent,now:InstantValue)->Result<(),CodecError>{
+        self.require_intent(intent)?;now.validate()?;
+        if now<self.admitted_at||now>=self.expires_at{return Err(CodecError::Inconsistent)}Ok(())
+    }
     pub fn evidence(&self)->Result<OriginalSqlAdmissionEvidence<'_>,CodecError>{
         Ok(OriginalSqlAdmissionEvidence{query_operation_id:&self.query_operation_id,tenant:&self.owner.tenant,principal:&self.owner.principal,
             session_id:self.session_id,session_revision:self.session_revision,admitted_at:self.admitted_at,expires_at:self.expires_at,

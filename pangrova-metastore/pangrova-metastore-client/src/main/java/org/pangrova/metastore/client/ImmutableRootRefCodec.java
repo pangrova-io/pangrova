@@ -160,7 +160,7 @@ final class ImmutableRootRefCodec {
         return utf8(exact(in, length));
     }
 
-    private static void writeObject(DataOutputStream out, ObjectRef object) throws IOException {
+    static void writeObject(DataOutputStream out, ObjectRef object) throws IOException {
         var ref = object.revision();
         out.writeByte(provider(ref.provider()));
         out.write(digest(ref.scopeSha256()));
@@ -168,6 +168,18 @@ final class ImmutableRootRefCodec {
         frame(out, ref.versionId().getBytes(StandardCharsets.UTF_8));
         out.writeLong(ref.sizeBytes());
         out.write(digest(object.contentSha256()));
+    }
+
+    static ObjectRef decodeObject(byte[] bytes, long maxObjectBytes) throws IOException {
+        byte[] owned = bytes.clone();
+        try (var input = new DataInputStream(new ByteArrayInputStream(owned));
+                var canonical = new ByteArrayOutputStream(); var output = new DataOutputStream(canonical)) {
+            ObjectRef ref = readObject(input);
+            if (ref.revision().sizeBytes() > maxObjectBytes) throw invalid();
+            writeObject(output, ref);
+            if (input.read() != -1 || !Arrays.equals(owned, canonical.toByteArray())) throw invalid();
+            return ref;
+        }
     }
 
     static ObjectRef readObject(DataInputStream in) throws IOException {

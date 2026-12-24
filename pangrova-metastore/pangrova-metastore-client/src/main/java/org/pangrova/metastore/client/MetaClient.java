@@ -110,6 +110,18 @@ public final class MetaClient implements AutoCloseable {
         return new MetaBackupAuthorityClient(channel, route, logicalId, processIncarnation);
     }
 
+    /** Sole original source catalog authority through this authenticated channel. */
+    public SourceCatalogAuthorityClient sourceCatalogAuthority(MetaRoute route) {
+        requireRoute(route);
+        return new SourceCatalogAuthorityClient(channel, route);
+    }
+
+    /** Sole current AuthenticationIssuer source authority through this authenticated channel. */
+    public SourceIssuerAuthorityClient sourceIssuerAuthority(MetaRoute route) {
+        requireRoute(route);
+        return new SourceIssuerAuthorityClient(channel, route);
+    }
+
     private void requireRoute(MetaRoute route) {
         if (closed.get() || !config.matches(route)) {
             throw new IllegalStateException("Meta endpoint is closed or not the exact directory group");

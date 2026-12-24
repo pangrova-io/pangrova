@@ -455,7 +455,7 @@ impl<'de> Deserialize<'de> for SourceAuthorityCommand{
 /// One existing shared operation receipt variant; no second receipt key.
 /// A historical success is never itself permission for a public retry.
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub enum SourceOutcome{Accepted{native_root_sha256:Hash,version:u64,head_revision:u64,manifest_sha256:Hash},RevokedInsert{removed_count:u32,authorization_revision:u64,recorded_at:InstantValue},SubjectAttested{attestation_sha256:Hash},SqlSession{session_id:[u8;16],revision:u64,expires_at:InstantValue,properties:SqlProperties,closed:bool},QueryFrozen{admission_sha256:Hash},CatalogChanged{descriptor_sha256:Option<Hash>,revision:u64},SourceAllocated{allocation_sha256:Hash},SourcePrepared{allocation_sha256:Hash,stage_sha256:Hash,candidate_sha256:Hash},StageProgress{action:u8,phase:u8,ordinal:Option<u16>,state_sha256:Hash},TaskProgress{action:u8,state_sha256:Hash},Qualified{stable_scope_sha256:Hash,native_acceptance_sha256:Hash,frame_authority_sha256:Hash},CatalogConfigQualified{policy_sha256:Hash,acceptance_sha256:Hash},BootstrapPage{progress_sha256:Hash},BootstrapComplete{receipt_sha256:Hash},CatalogConfigProgress{action:u8,phase:u8,transfer_sha256:Hash}}
+pub enum SourceOutcome{Accepted{native_root_sha256:Hash,version:u64,head_revision:u64,manifest_sha256:Hash},RevokedInsert{removed_count:u32,authorization_revision:u64,recorded_at:InstantValue},SubjectAttested{attestation_sha256:Hash},SqlSession{session_id:[u8;16],revision:u64,expires_at:InstantValue,properties:SqlProperties,closed:bool},QueryFrozen{admission_sha256:Hash,admitted_at:InstantValue,expires_at:InstantValue},CatalogChanged{descriptor_sha256:Option<Hash>,revision:u64},SourceAllocated{allocation_sha256:Hash},SourcePrepared{allocation_sha256:Hash,stage_sha256:Hash,candidate_sha256:Hash},StageProgress{action:u8,phase:u8,ordinal:Option<u16>,state_sha256:Hash},TaskProgress{action:u8,state_sha256:Hash},Qualified{stable_scope_sha256:Hash,native_acceptance_sha256:Hash,frame_authority_sha256:Hash},CatalogConfigQualified{policy_sha256:Hash,acceptance_sha256:Hash},BootstrapPage{progress_sha256:Hash},BootstrapComplete{receipt_sha256:Hash},CatalogConfigProgress{action:u8,phase:u8,transfer_sha256:Hash}}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct SourceAuthorityReceipt{
     pub operation_id:Vec<u8>,pub intent_sha256:Hash,pub applied_revision:u64,pub absolute_deadline:InstantValue,
@@ -477,7 +477,8 @@ impl SourceAuthorityReceipt{
                 if session_id==[0;16]||revision>4096{return Err(CodecError::Bounds);}
                 expires_at.validate()?;p.push(4);p.extend(session_id);p.extend(revision.to_be_bytes());expires_at.append(&mut p);properties.append(&mut p)?;p.push(u8::from(closed));
             }
-            SourceOutcome::QueryFrozen{admission_sha256}=>{nonzero(&admission_sha256)?;p.push(5);p.extend(admission_sha256);}
+            SourceOutcome::QueryFrozen{admission_sha256,admitted_at,expires_at}=>{nonzero(&admission_sha256)?;admitted_at.validate()?;expires_at.validate()?;
+                if admitted_at>=expires_at{return Err(CodecError::Inconsistent)}p.push(5);p.extend(admission_sha256);admitted_at.append(&mut p);expires_at.append(&mut p);}
             SourceOutcome::CatalogChanged{descriptor_sha256,revision}=>{if revision==0{return Err(CodecError::Bounds);}p.push(6);optional_hash(&mut p,descriptor_sha256)?;p.extend(revision.to_be_bytes());}
             SourceOutcome::SourceAllocated{allocation_sha256}=>{nonzero(&allocation_sha256)?;p.push(7);p.extend(allocation_sha256);}
             SourceOutcome::SourcePrepared{allocation_sha256,stage_sha256,candidate_sha256}=>{p.push(8);for h in [&allocation_sha256,&stage_sha256,&candidate_sha256]{nonzero(h)?;p.extend(h);}}
@@ -503,7 +504,7 @@ impl SourceAuthorityReceipt{
             2=>SourceOutcome::RevokedInsert{removed_count:r.u32()?,authorization_revision:r.u64()?,recorded_at:InstantValue::read(&mut r)?},3=>SourceOutcome::SubjectAttested{attestation_sha256:hash(&mut r)?},
             4=>SourceOutcome::SqlSession{session_id:r.take(16)?.try_into().map_err(|_|CodecError::Truncated)?,revision:r.u64()?,expires_at:InstantValue::read(&mut r)?,properties:SqlProperties::read(&mut r)?,
                 closed:match r.u8()?{0=>false,1=>true,_=>return Err(CodecError::NonCanonical)}},
-            5=>SourceOutcome::QueryFrozen{admission_sha256:hash(&mut r)?},6=>SourceOutcome::CatalogChanged{descriptor_sha256:read_optional_hash(&mut r)?,revision:r.u64()?},7=>SourceOutcome::SourceAllocated{allocation_sha256:hash(&mut r)?},8=>SourceOutcome::SourcePrepared{allocation_sha256:hash(&mut r)?,stage_sha256:hash(&mut r)?,candidate_sha256:hash(&mut r)?},9=>SourceOutcome::StageProgress{action:r.u8()?,phase:r.u8()?,ordinal:match r.u8()?{0=>None,1=>Some(r.u16()?),_=>return Err(CodecError::NonCanonical)},state_sha256:hash(&mut r)?},10=>SourceOutcome::TaskProgress{action:r.u8()?,state_sha256:hash(&mut r)?},11=>SourceOutcome::Qualified{stable_scope_sha256:hash(&mut r)?,native_acceptance_sha256:hash(&mut r)?,frame_authority_sha256:hash(&mut r)?},12=>SourceOutcome::CatalogConfigQualified{policy_sha256:hash(&mut r)?,acceptance_sha256:hash(&mut r)?},13=>SourceOutcome::BootstrapPage{progress_sha256:hash(&mut r)?},14=>SourceOutcome::BootstrapComplete{receipt_sha256:hash(&mut r)?},15=>SourceOutcome::CatalogConfigProgress{action:r.u8()?,phase:r.u8()?,transfer_sha256:hash(&mut r)?},_=>return Err(CodecError::Kind)};
+            5=>SourceOutcome::QueryFrozen{admission_sha256:hash(&mut r)?,admitted_at:InstantValue::read(&mut r)?,expires_at:InstantValue::read(&mut r)?},6=>SourceOutcome::CatalogChanged{descriptor_sha256:read_optional_hash(&mut r)?,revision:r.u64()?},7=>SourceOutcome::SourceAllocated{allocation_sha256:hash(&mut r)?},8=>SourceOutcome::SourcePrepared{allocation_sha256:hash(&mut r)?,stage_sha256:hash(&mut r)?,candidate_sha256:hash(&mut r)?},9=>SourceOutcome::StageProgress{action:r.u8()?,phase:r.u8()?,ordinal:match r.u8()?{0=>None,1=>Some(r.u16()?),_=>return Err(CodecError::NonCanonical)},state_sha256:hash(&mut r)?},10=>SourceOutcome::TaskProgress{action:r.u8()?,state_sha256:hash(&mut r)?},11=>SourceOutcome::Qualified{stable_scope_sha256:hash(&mut r)?,native_acceptance_sha256:hash(&mut r)?,frame_authority_sha256:hash(&mut r)?},12=>SourceOutcome::CatalogConfigQualified{policy_sha256:hash(&mut r)?,acceptance_sha256:hash(&mut r)?},13=>SourceOutcome::BootstrapPage{progress_sha256:hash(&mut r)?},14=>SourceOutcome::BootstrapComplete{receipt_sha256:hash(&mut r)?},15=>SourceOutcome::CatalogConfigProgress{action:r.u8()?,phase:r.u8()?,transfer_sha256:hash(&mut r)?},_=>return Err(CodecError::Kind)};
         let v=Self{operation_id,intent_sha256,applied_revision:rev,absolute_deadline,outcome};r.finish()?;if v.encode(max)?!=bytes{return Err(CodecError::NonCanonical);}Ok(v)
     }
 }
@@ -833,9 +834,8 @@ impl SourceAuthorityCommand{
         match (current.existing_admission,existing){
             (Some(old),Some(receipt))=>{
                 receipt_matches(self,receipt)?;
-                if old.owner!=i.actor.owner||old.query_operation_id!=i.query_operation_id||old.session_id!=i.session_id||old.session_revision!=i.expected_revision
-                    ||old.raw_request_fingerprint!=i.raw_request_fingerprint||old.effective_properties_sha256!=i.effective_properties.commitment()?
-                    ||receipt.outcome!=(SourceOutcome::QueryFrozen{admission_sha256:old.commitment()?}){return Err(CodecError::Inconsistent);}
+                old.require_intent(i)?;
+                if receipt.outcome!=(SourceOutcome::QueryFrozen{admission_sha256:old.commitment()?,admitted_at:old.admitted_at,expires_at:old.expires_at}){return Err(CodecError::Inconsistent);}
                 return Ok((None,receipt.clone()));
             }
             (None,None)=>{},
@@ -845,7 +845,7 @@ impl SourceAuthorityCommand{
         let admission=sessions::plan_freeze(current.head,current.selected_revision,&i.actor.owner,i.session_id,i.expected_revision,&i.query_operation_id,
             i.raw_request_fingerprint,i.effective_properties.clone(),current.issuer.effective_at)?;
         let receipt=SourceAuthorityReceipt{operation_id:self.operation_id.clone(),intent_sha256:self.intent_sha256,applied_revision,absolute_deadline:self.absolute_deadline,
-            outcome:SourceOutcome::QueryFrozen{admission_sha256:admission.commitment()?}};
+            outcome:SourceOutcome::QueryFrozen{admission_sha256:admission.commitment()?,admitted_at:admission.admitted_at,expires_at:admission.expires_at}};
         admission.encode(applied_revision)?;receipt.encode(MAX_CELL)?;Ok((Some(admission),receipt))
     }
     pub fn plan_attest(&self,current:&CurrentSubjectIssuer<'_>,existing_attestation:Option<&SourceSubjectAttestation>,
@@ -1067,9 +1067,28 @@ mod tests{
         body.iter().map(|v|format!("{v:02x}")).collect::<String>(),op.iter().map(|v|format!("{v:02x}")).collect::<String>(),hex(&command.intent_sha256),hex(&sub.statement_sha256),hex(&i.subject_attestation_sha256));
       let (cells,delete,entered,_)=plan(&i,None,None,None).unwrap();assert!(!delete&&!entered);
       let CatalogCell::ConfigTransfer(reserved)=&cells[0] else{panic!()};
+      let target_bytes=reserved.canonical_target_bytes().unwrap();let mut target_cursor=Cursor::new(&target_bytes);
+      assert_eq!(crate::immutable_root_ref::ImmutableObjectTarget::read(&mut target_cursor,4*1024*1024).unwrap(),draft.target);
+      target_cursor.finish().unwrap();assert_eq!(reserved.canonical_acknowledged_ref_bytes().unwrap(),None);
+      use crate::source_catalog_model::CatalogConfigReadPurpose::*;
+      let policy_sha=policy.commitment().unwrap();
+      assert!(reserved.require_read_purpose(&i,policy_sha,[26;32],LiveOriginalDdl).is_ok());
+      assert!(reserved.require_read_purpose(&i,policy_sha,[26;32],OriginalStartedCustody).is_err());
       i.action=CatalogMutation::Start{draft:draft.clone(),actor:actor.clone()};print_wire("START",&i);
       let (cells,_,entered,start_receipt)=plan(&i,Some(reserved),Some(&actor),None).unwrap();assert!(entered);
       let CatalogCell::ConfigTransfer(started)=&cells[0] else{panic!()};
+      assert!(reserved.require_read_purpose(&i,policy_sha,[26;32],LiveOriginalDdl).is_ok());
+      assert!(reserved.require_read_purpose(&i,policy_sha,[26;32],OriginalStartedCustody).is_err());
+      assert!(started.require_read_purpose(&i,policy_sha,[26;32],OriginalStartedCustody).is_ok());
+      assert!(started.require_read_purpose(&i,policy_sha,[26;32],LiveOriginalDdl).is_ok());
+      assert!(started.require_read_purpose(&i,policy_sha,[27;32],OriginalStartedCustody).is_err());
+      let mut foreign_read=i.clone();foreign_read.action=CatalogMutation::Start{draft:draft.clone(),actor:CatalogConfigActor{certificate_sha256:[99;32],enrollment_revision:3}};
+      assert!(started.require_read_purpose(&foreign_read,policy_sha,[26;32],OriginalStartedCustody).is_err());
+      let mut other= i.clone();other.owner.fence+=1;assert!(started.require_read_purpose(&other,policy_sha,[26;32],OriginalStartedCustody).is_err());
+      let mut coordinator_read=i.clone();coordinator_read.action=CatalogMutation::Reserve(draft.clone());
+      assert!(started.require_read_purpose(&foreign_read,policy_sha,[26;32],LiveOriginalDdl).is_err());
+      assert!(started.require_read_purpose(&coordinator_read,policy_sha,[26;32],LiveOriginalDdl).is_ok());
+      assert!(started.require_read_purpose(&coordinator_read,policy_sha,[26;32],OriginalStartedCustody).is_err());
       let FrameTransferPhase::Started{start_sha256:start}=started.phase else{panic!()};println!("CATALOG_DDL_ORIGINAL_START_SHA={}",hex(&start));
       assert!(plan(&i,Some(started),Some(&actor),None).is_err());
       let (cells,_,entered,old)=plan(&i,Some(started),Some(&actor),Some(&start_receipt)).unwrap();assert!(cells.is_empty()&&!entered&&old==start_receipt);
@@ -1085,6 +1104,13 @@ mod tests{
       i.action=CatalogMutation::Ack{draft:draft.clone(),actor:actor.clone(),start,revision:exact.clone()};print_wire("ACK",&i);
       let (cells,_,entered,_)=plan(&i,Some(started),Some(&actor),None).unwrap();assert!(!entered);
       let CatalogCell::ConfigTransfer(acked)=&cells[0] else{panic!()};
+      let ref_bytes=acked.canonical_acknowledged_ref_bytes().unwrap().unwrap();let mut ref_cursor=Cursor::new(&ref_bytes);
+      assert_eq!(ImmutableObjectRef::read(&mut ref_cursor,4*1024*1024).unwrap(),exact);ref_cursor.finish().unwrap();
+      assert!(acked.require_read_purpose(&i,policy_sha,[26;32],OriginalStartedCustody).is_err()); // mutation ACK is not read intent
+      let mut read=i.clone();read.action=CatalogMutation::Start{draft:draft.clone(),actor:actor.clone()};
+      assert!(acked.require_read_purpose(&read,policy_sha,[26;32],OriginalStartedCustody).is_ok());
+      assert!(acked.require_read_purpose(&foreign_read,policy_sha,[26;32],LiveOriginalDdl).is_ok());
+      assert!(acked.require_read_purpose(&foreign_read,policy_sha,[26;32],OriginalStartedCustody).is_err());
       let mut wrong_version=exact.clone();wrong_version.version_id="different-provider-version".into();
       i.action=CatalogMutation::Verify{draft:draft.clone(),actor:actor.clone(),start,revision:wrong_version,observed_projection:draft.projection.clone(),observed_fingerprint:draft.configuration_fingerprint_sha256};
       assert!(plan(&i,Some(acked),Some(&actor),None).is_err());
@@ -1094,6 +1120,8 @@ mod tests{
       i.action=CatalogMutation::Verify{draft:draft.clone(),actor:actor.clone(),start,revision:exact,observed_projection:draft.projection.clone(),observed_fingerprint:draft.configuration_fingerprint_sha256};print_wire("VERIFY",&i);
       let (cells,_,entered,_)=plan(&i,Some(acked),Some(&actor),None).unwrap();assert!(!entered);
       let CatalogCell::ConfigTransfer(verified)=&cells[0] else{panic!()};
+      assert!(verified.require_read_purpose(&read,policy_sha,[26;32],OriginalStartedCustody).is_ok());
+      assert!(verified.require_read_purpose(&foreign_read,policy_sha,[26;32],LiveOriginalDdl).is_ok());
       i.action=CatalogMutation::Save(draft.clone());print_wire("SAVE",&i);
       let (cells,delete,entered,saved)=plan(&i,Some(verified),None,None).unwrap();assert!(delete&&!entered);
       let CatalogCell::Current(published)=&cells[0] else{panic!()};assert_eq!(published, &verified.descriptor().unwrap());
@@ -1290,7 +1318,9 @@ mod tests{
         let actor=SessionActor{owner:owner.clone(),issuer_certificate_sha256:enrolled.certificate_sha256,enrollment_revision:1};
         let mut roster=SqlTenantRoster{tenant:owner.tenant.clone(),active:vec![]};
         let original=SqlSessionIntent{actor:actor.clone(),mutation:SqlSessionMutation::Open{session_id:[1;16],open_key_sha256:[2;32],properties:SqlProperties(vec![SqlProperty::Catalog("lake".into())]),lifetime_ms:1000}};
+        let emit=|label:&str,c:&SourceAuthorityCommand|{println!("ISSUER_{}_BODY={}\nISSUER_{}_OP={}\nISSUER_{}_DIGEST={}",label,c.intent.encode_body().unwrap().iter().map(|v|format!("{v:02x}")).collect::<String>(),label,c.operation_id.iter().map(|v|format!("{v:02x}")).collect::<String>(),label,hex(&c.intent_sha256));};
         let op=original.shared_operation_id().unwrap();let open=command(SourceIntent::SqlSession(original.clone()),&op);
+        emit("OPEN",&open);
         let verified=||CurrentSessionIssuer{root:&root,route:&route,enrollment:&enrolled,enrollment_revision:1,certificate_sha256:enrolled.certificate_sha256,authenticated_owner:&owner,effective_at:at(10)};
         let current=CurrentSqlMutation{issuer:verified(),activation_version:1,head:None,selected_revision:None,open_index:None,tenant_roster:&roster};
         let opened=open.plan_sql_session(&current,None,1).unwrap();
@@ -1306,22 +1336,36 @@ mod tests{
         let freeze=FreezeQueryIntent{actor:actor.clone(),query_operation_id:b"revoke".to_vec(),session_id:head.session_id,expected_revision:0,raw_request_fingerprint:[8;32],
             effective_properties:SqlProperties(vec![SqlProperty::Catalog("lake".into())])};
         let freeze_cmd=command(SourceIntent::FreezeQuery(freeze.clone()),&freeze.shared_operation_id().unwrap());
+        emit("FREEZE",&freeze_cmd);
         let freeze_current=CurrentQueryFreeze{issuer:verified(),activation_version:1,head:&head,selected_revision:&zero,existing_admission:None};
         let (admission,freeze_receipt)=freeze_cmd.plan_freeze_query(&freeze_current,None,2).unwrap();let admission=admission.unwrap();
         assert_eq!(OriginalQueryAdmission::decode(&admission.encode(2).unwrap()).unwrap().1,admission);
+        assert_eq!(freeze_receipt.outcome,SourceOutcome::QueryFrozen{admission_sha256:admission.commitment().unwrap(),admitted_at:at(10),expires_at:at(11)});
+        assert!(admission.require_live_intent(&freeze,at(10)).is_ok());
+        assert!(admission.require_live_intent(&freeze,at(11)).is_err());
+        let mut foreign=freeze.clone();foreign.actor.owner.principal="foreign".into();assert!(admission.require_live_intent(&foreign,at(10)).is_err());
+        let mut wrong=freeze.clone();wrong.raw_request_fingerprint=[99;32];assert!(admission.require_live_intent(&wrong,at(10)).is_err());
+        println!("ISSUER_ADMISSION_SHA={}\nISSUER_PROPERTIES_SHA={}",hex(&admission.commitment().unwrap()),hex(&admission.effective_properties_sha256));
         let set=SqlSessionIntent{actor:actor.clone(),mutation:SqlSessionMutation::Set{session_id:head.session_id,expected_revision:0,assignment_operation_id:b"set".to_vec(),property:SqlProperty::Schema("raw".into())}};
         let set=command(SourceIntent::SqlSession(set.clone()),&set.shared_operation_id().unwrap());
+        emit("SET",&set);
         let current=CurrentSqlMutation{issuer:verified(),activation_version:1,head:Some(&head),selected_revision:Some(&zero),open_index:None,tenant_roster:&roster};
         let changes=set.plan_sql_session(&current,None,3).unwrap();let mut next_revision=None;
         for cell in changes.session_changes{match cell{SqlSessionCell::Head(h)=>head=h,SqlSessionCell::Revision(r)=>next_revision=Some(r),_=>panic!()}}
         let next=next_revision.unwrap();assert_eq!(head.current_revision,1);
         let close=SqlSessionIntent{actor,mutation:SqlSessionMutation::Close{session_id:head.session_id}};
         let close=command(SourceIntent::SqlSession(close.clone()),&close.shared_operation_id().unwrap());
+        emit("CLOSE",&close);
         let current=CurrentSqlMutation{issuer:verified(),activation_version:1,head:Some(&head),selected_revision:Some(&next),open_index:None,tenant_roster:&roster};
         for cell in close.plan_sql_session(&current,None,4).unwrap().session_changes{match cell{SqlSessionCell::Head(h)=>head=h,SqlSessionCell::TenantRoster(r)=>roster=r,_=>panic!()}}
         assert!(roster.active.is_empty());assert!(head.closed_at.is_some());
         let replay=CurrentQueryFreeze{issuer:verified(),activation_version:1,head:&head,selected_revision:&zero,existing_admission:Some(&admission)};
         assert_eq!(freeze_cmd.plan_freeze_query(&replay,Some(&freeze_receipt),5).unwrap(),(None,freeze_receipt.clone()));
+        let restored=SourceAuthorityReceipt::decode(&freeze_receipt.encode(MAX_CELL).unwrap(),MAX_CELL).unwrap();
+        assert_eq!(restored,freeze_receipt);
+        let mut changed=restored.clone();
+        changed.outcome=SourceOutcome::QueryFrozen{admission_sha256:admission.commitment().unwrap(),admitted_at:at(9),expires_at:at(11)};
+        assert!(freeze_cmd.plan_freeze_query(&replay,Some(&changed),5).is_err());
         let new=CurrentQueryFreeze{issuer:verified(),activation_version:1,head:&head,selected_revision:&zero,existing_admission:None};
         assert!(freeze_cmd.plan_freeze_query(&new,None,5).is_err());
         let mut subject=subject();subject.session_id=admission.session_id;subject.session_revision=admission.session_revision;
@@ -1329,6 +1373,8 @@ mod tests{
         let current=CurrentSubjectIssuer{route:&route,root_route:&root,enrollment:&enrolled,enrollment_revision:1,original_admission:admission.evidence().unwrap(),current_at:at(10)};
         let mut issuance=command(SourceIntent::AttestSubject(subject.clone()),&subject.issuance_operation_id().unwrap());
         issuance.absolute_deadline=at(11);issuance.intent_sha256=issuance.digest().unwrap();
+        emit("SUBJECT",&issuance);
+        println!("ISSUER_SUBJECT_SHA={}",hex(&subject.commitment().unwrap()));
         let (attested,receipt)=issuance.plan_attest(&current,None,None,5,1).unwrap();let attested=attested.unwrap();
         assert_eq!(SourceSubjectAttestation::decode(&attested.encode(5).unwrap()).unwrap().1,attested);
         assert_eq!(issuance.plan_attest(&current,Some(&attested),Some(&receipt),6,1).unwrap(),(None,receipt));

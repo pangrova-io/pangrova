@@ -35,7 +35,7 @@ pub mod scope_recovery_apply;
 pub mod execution_owner_apply;
 
 pub mod source_authority_apply;
-pub use source_authority_apply::qualify_source_transport;
+pub use source_authority_apply::{qualify_source_transport,read_catalog_config_transfer,read_source_query_admission};
 
 pub mod source_bootstrap_apply;
 

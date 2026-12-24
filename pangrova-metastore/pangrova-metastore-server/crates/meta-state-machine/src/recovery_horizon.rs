@@ -8,13 +8,16 @@ fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 pub(crate) fn require_current(view:&ReadView<'_>,g:u64,prior:PersistedLogId,route:&MetaScopeRoute,now:InstantValue,membership_limits:MembershipLimits,batch:&mut AtomicBatch)->io::Result<bool>{
  let key=group_recovery_floor_key(g).map_err(err)?;
  let Some(raw)=view.read(Family::State,&key).map_err(err)?else{return Ok(false)};
- let floor=GroupRecoveryFloor::decode(&raw).map_err(err)?;
- floor.require_applied(prior).map_err(err)?;
  let membership_raw=view.read(Family::HardState,APPLIED_MEMBERSHIP_KEY).map_err(err)?.ok_or_else(||err("recovery horizon requires selected membership"))?;
  let membership=PersistedStoredMembership::decode(&membership_raw,membership_limits).map_err(err)?;
  // ApplyCore already compares the one exact physical membership preimage.
  batch.compare(Family::State,&key,Some(&raw)).map_err(err)?;
- floor.permits_new_effect(route,prior,membership.log_id,now).map_err(err)
+ require_current_read(&raw,prior,route,now,membership.log_id)
+}
+/// Same canonical durable floor check for a pinned read that authorizes new physical work.
+pub(crate) fn require_current_read(raw:&[u8],prior:PersistedLogId,route:&MetaScopeRoute,now:InstantValue,membership:Option<PersistedLogId>)->io::Result<bool>{
+ let floor=GroupRecoveryFloor::decode(raw).map_err(err)?;
+ floor.permits_new_effect(route,prior,membership,now).map_err(err)
 }
 /// Only positive custody acknowledgements for previously durably started
 /// external work survive this gate. Their respective original selected

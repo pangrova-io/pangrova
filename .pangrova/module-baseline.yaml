@@ -2447,6 +2447,7 @@ artifacts:
       test:
         - pangrova-common
         - pangrova-coordination-api
+        - pangrova-execution-api
         - pangrova-metastore-api
         - pangrova-protocol
         - pangrova-testing-kit

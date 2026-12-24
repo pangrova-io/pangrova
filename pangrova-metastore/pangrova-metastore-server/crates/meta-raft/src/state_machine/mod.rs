@@ -84,7 +84,7 @@ pub use root_group_read::{RootGroupStatus,RootGroupObservation};
 pub(crate) mod source_bootstrap_read;
 pub use source_bootstrap_read::{SourceBootstrapStatus,CatalogConfigQualificationOriginal};
 pub(crate) mod source_authority_read;
-pub use source_authority_read::{SourceAuthorityOriginal,SourceAuthorityStatus};
+pub use source_authority_read::{SourceAuthorityOriginal,SourceAuthorityStatus,SourceSelectedObservation,CurrentSourceActorObservation};
 
 pub use root_scope_read::{RootScopeStatus,RootScopeRecoveryState};
 pub use root_snapshot_slot_read::{RootSnapshotSlot,RootSnapshotSlotObservation,RootSnapshotSlotVersion,RootSnapshotVersionDetails};

@@ -1,0 +1,350 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import com.google.protobuf.Message;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.MethodDescriptor;
+import io.grpc.Status;
+import io.grpc.stub.ClientCalls;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.CatalogAction;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DraftIntent;
+import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.CatalogConfigTransferObservation;
+import org.pangrova.protocol.meta.v1.CatalogConfigTransferReadPurpose;
+import org.pangrova.protocol.meta.v1.ReadCatalogConfigTransferRequest;
+import org.pangrova.protocol.meta.v1.ReadCatalogConfigTransferResponse;
+import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
+import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
+import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
+import org.pangrova.protocol.meta.v1.SourceAuthorityEntered;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMissing;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
+import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
+import org.pangrova.protocol.meta.v1.SourceCatalogOperationIntent;
+
+import java.io.IOException;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.Optional;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/** Original catalog transactions on the sole current authenticated Meta channel. No automatic retries. */
+@Internal
+public final class SourceCatalogAuthorityClient {
+    private static final int MAX_FRAME = 512 * 1024;
+    private static final ByteString SOURCE_SCOPE = ByteString.copyFromUtf8("system/security-source-publication/v1");
+    private static final ByteString ZERO_DIGEST = ByteString.copyFrom(new byte[32]);
+    private static final MethodDescriptor<SourceAuthorityMutationRequest, SourceAuthorityMutationResponse> MUTATE =
+            MetaWireCodec.strict(SourceAuthorityServiceGrpc.getMutateSourceAuthorityMethod(),
+                    SourceAuthorityMutationResponse.parser(), MAX_FRAME);
+    private static final MethodDescriptor<ResolveSourceAuthorityRequest, ResolveSourceAuthorityResponse> RESOLVE =
+            MetaWireCodec.strict(SourceAuthorityServiceGrpc.getResolveSourceAuthorityMethod(),
+                    ResolveSourceAuthorityResponse.parser(), MAX_FRAME);
+    private static final int MAX_READ_FRAME = 16 * 1024;
+    private static final long MAX_CONFIG_BYTES = 4 * 1024 * 1024;
+    private static final MethodDescriptor<ReadCatalogConfigTransferRequest, ReadCatalogConfigTransferResponse> READ =
+            MetaWireCodec.strict(SourceAuthorityServiceGrpc.getReadCatalogConfigTransferMethod(),
+                    ReadCatalogConfigTransferResponse.parser(), MAX_READ_FRAME);
+    private final Channel channel;
+    private final ReadRoute route;
+
+    SourceCatalogAuthorityClient(Channel channel, MetaRoute route) {
+        this.channel = Objects.requireNonNull(channel);
+        this.route = CurrentAnchorReplyCodec.encodeRoute(route);
+        if (!SOURCE_SCOPE.equals(this.route.getScopeId())) throw new IllegalArgumentException("Wrong source scope");
+    }
+
+    /** Select this actual channel's current dedicated actor; no caller-supplied certificate. */
+    public SourceAuthorityActorClient.VerifiedCurrentActor currentProviderActor(Instant deadline,
+            MetaCallDeadline workflow) {
+        return SourceAuthorityActorClient.read(channel, route,
+                RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_CATALOG_CONFIG_PROVIDER,
+                deadline, workflow);
+    }
+
+    /** Bind the selected live proof to this exact provider channel and original workflow. */
+    public SourceCatalogIntentCodec.ProviderActor requireProviderActor(
+            SourceAuthorityActorClient.VerifiedCurrentActor selected, MetaCallDeadline workflow) {
+        selected.require(channel, route,
+                RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_CATALOG_CONFIG_PROVIDER,
+                workflow);
+        return new SourceCatalogIntentCodec.ProviderActor(selected.certificate(), selected.enrollmentRevision());
+    }
+
+    public sealed interface MutationResult permits Committed, Entered, Unavailable {}
+
+    public sealed interface ResolutionResult permits Committed, Missing, Unavailable {}
+
+    /** Durable original outcome, including replay. This result never grants a fresh provider START. */
+    public record Committed(SourceAuthorityMutationReceipt receipt) implements MutationResult, ResolutionResult {}
+
+    /** Only a genuinely new committed START may return this one-shot outcome. */
+    public static final class Entered implements MutationResult {
+        private final SourceAuthorityMutationReceipt receipt;
+        private final MetaCallDeadline workflow;
+        private final AtomicBoolean claimed = new AtomicBoolean();
+
+        private Entered(SourceAuthorityMutationReceipt receipt, MetaCallDeadline workflow) {
+            this.receipt = receipt;
+            this.workflow = workflow;
+        }
+
+        public SourceAuthorityMutationReceipt receipt() { return receipt; }
+
+        /** Claim this exact genuinely new START once, immediately before original physical I/O. */
+        public String claimStart(DraftIntent original, String subject, SourceCatalogIntentCodec.Start action,
+                Instant originalDeadline, MetaCallDeadline originalWorkflow) {
+            var encoded = SourceCatalogIntentCodec.encodeIntent(original, subject, action, originalDeadline);
+            if (workflow != originalWorkflow || !receipt.getOperationId().equals(encoded.operationId())
+                    || !receipt.getIntentSha256().equals(encoded.intentSha256())) {
+                throw new IllegalArgumentException("Changed original catalog START");
+            }
+            workflow.requireLive();
+            if (!claimed.compareAndSet(false, true)) throw new IllegalStateException("Original START already claimed");
+            workflow.requireLive();
+            return SourceCatalogIntentCodec.startSha256(original, action.actor());
+        }
+    }
+
+    /** Explicit hot/cold absence observation, not permission to retry an uncertain provider action. */
+    public record Missing(SourceAuthorityMissing observation) implements ResolutionResult {}
+
+    public record Unavailable(SourceAuthorityUnavailable.Reason reason)
+            implements MutationResult, ResolutionResult, TransferRead {}
+
+    /** Perform the exact original action without automatically retrying an uncertain result. */
+    public MutationResult mutate(DraftIntent original, String subject, CatalogAction action,
+            Instant originalDeadline, MetaCallDeadline workflow) {
+        workflow.limit(originalDeadline);
+        var request = request(original, subject, action, originalDeadline);
+        var response = unary(MUTATE, request, workflow);
+        return switch (response.getResultCase()) {
+            case RECEIPT -> new Committed(requireReceipt(request, original, action, response.getReceipt()));
+            case ENTERED -> {
+                var entered = response.getEntered();
+                if (action.tag() != 2 || entered.getKind() != SourceAuthorityEntered.Kind.CATALOG_CONFIG
+                        || !entered.hasReceipt()) throw invalid("Unexpected source provider entry");
+                yield new Entered(requireReceipt(request, original, action, entered.getReceipt()), workflow);
+            }
+            case UNAVAILABLE -> unavailable(response.getUnavailable());
+            default -> throw invalid("Absent source mutation result");
+        };
+    }
+
+    /** Resolve original intent under a separate live status cap, without changing its stable original deadline. */
+    public ResolutionResult resolve(DraftIntent original, String subject, CatalogAction action,
+            Instant originalDeadline,
+            Instant statusDeadline, MetaCallDeadline statusWorkflow) {
+        statusWorkflow.limit(statusDeadline);
+        var request = request(original, subject, action, originalDeadline);
+        var response = unary(RESOLVE, ResolveSourceAuthorityRequest.newBuilder().setOriginal(request)
+                .setStatusDeadline(instant(statusDeadline)).build(), statusWorkflow);
+        return switch (response.getResultCase()) {
+            case RECEIPT -> new Committed(requireReceipt(request, original, action, response.getReceipt()));
+            case MISSING -> new Missing(requireMissing(request, statusDeadline, response.getMissing()));
+            case UNAVAILABLE -> unavailable(response.getUnavailable());
+            default -> throw invalid("Absent source resolution result");
+        };
+    }
+
+    public sealed interface TransferRead permits VerifiedTransfer, Unavailable {}
+
+    /** Exact selected current original slot. Custody-only proof never gives permission for new SDK I/O. */
+    public static final class VerifiedTransfer implements TransferRead {
+        private final CatalogConfigTransferObservation observation;
+        private final ObjectTarget target;
+        private final Optional<ObjectRef> acknowledged;
+        private final Optional<SourceCatalogIntentCodec.ProviderActor> originalStarter;
+        private final MetaCallDeadline workflow;
+
+        private VerifiedTransfer(CatalogConfigTransferObservation observation, ObjectTarget target,
+                Optional<ObjectRef> acknowledged, Optional<SourceCatalogIntentCodec.ProviderActor> originalStarter,
+                MetaCallDeadline workflow) {
+            this.observation = observation;
+            this.target = target;
+            this.acknowledged = acknowledged;
+            this.originalStarter = originalStarter;
+            this.workflow = workflow;
+        }
+
+        public CatalogConfigTransferObservation observation() { return observation; }
+        public ObjectTarget target() { return target; }
+        public Optional<ObjectRef> acknowledged() { return acknowledged; }
+        public Optional<SourceCatalogIntentCodec.ProviderActor> originalStarter() { return originalStarter; }
+
+        /** New physical verification requires an explicit live original foreground read. */
+        public void requireLiveVerification(MetaCallDeadline expected) {
+            if (workflow != expected || observation.getPurpose()
+                    != CatalogConfigTransferReadPurpose.CATALOG_CONFIG_TRANSFER_READ_PURPOSE_LIVE_ORIGINAL_DDL
+                    || observation.getPhase() != 3) {
+                throw new IllegalStateException("Catalog read does not authorize original verification");
+            }
+            workflow.requireLive();
+        }
+    }
+
+    /** Read only the original pending transfer under an explicit live or exact START custody purpose. */
+    public TransferRead readTransfer(DraftIntent original, String subject, CatalogAction action,
+            Instant originalDeadline, Instant statusDeadline, CatalogConfigTransferReadPurpose purpose,
+            String expectedPolicySha256, String expectedAcceptanceSha256, MetaCallDeadline workflow) {
+        workflow.limit(statusDeadline);
+        boolean custody = purpose
+                == CatalogConfigTransferReadPurpose.CATALOG_CONFIG_TRANSFER_READ_PURPOSE_ORIGINAL_STARTED_CUSTODY;
+        if ((action.tag() != 1 && action.tag() != 2) || custody && action.tag() != 2
+                || !custody && purpose
+                    != CatalogConfigTransferReadPurpose.CATALOG_CONFIG_TRANSFER_READ_PURPOSE_LIVE_ORIGINAL_DDL) {
+            throw new IllegalArgumentException("Unsupported original catalog read purpose");
+        }
+        var request = request(original, subject, action, originalDeadline);
+        var response = unary(READ, ReadCatalogConfigTransferRequest.newBuilder().setOriginal(request)
+                .setStatusDeadline(instant(statusDeadline)).setPurpose(purpose).build(), workflow);
+        if (response.hasUnavailable()) return unavailable(response.getUnavailable());
+        if (!response.hasObservation()) throw invalid("Missing original catalog transfer observation");
+        return requireTransfer(original, action, response.getObservation(), statusDeadline, purpose,
+                expectedPolicySha256, expectedAcceptanceSha256, workflow);
+    }
+
+    private VerifiedTransfer requireTransfer(DraftIntent original, CatalogAction action,
+            CatalogConfigTransferObservation value, Instant statusDeadline, CatalogConfigTransferReadPurpose purpose,
+            String expectedPolicy, String expectedAcceptance, MetaCallDeadline workflow) {
+        SourceAuthorityChecks.requireCut(route, value.getRoute(), value.getApplied(), value.hasCellRevision(),
+                value.getCellRevision(), value.getObservedAt(), statusDeadline);
+        if (value.getPurpose() != purpose || !value.hasPhase() || value.getPhase() < 1 || value.getPhase() > 4
+                || !SourceAuthorityChecks.digestMatches(expectedPolicy, value.getProviderPolicySha256())
+                || !SourceAuthorityChecks.digestMatches(expectedAcceptance, value.getProviderAcceptanceSha256())) {
+            throw invalid("Changed original catalog transfer authority");
+        }
+        requireDigest(value.getTransferSha256());
+        int phase = value.getPhase();
+        if (value.hasOriginalStartSha256() != (phase >= 2)
+                || value.hasOriginalStartCertificateSha256() != (phase >= 2)
+                || value.hasOriginalStartEnrollmentRevision() != (phase >= 2)
+                || value.hasCanonicalAcknowledgedRef() != (phase >= 3)
+                || value.hasVerifiedDescriptorSha256() != (phase == 4)) {
+            throw invalid("Malformed original catalog transfer phase");
+        }
+        var starter = Optional.<SourceCatalogIntentCodec.ProviderActor>empty();
+        if (phase >= 2) {
+            requireDigest(value.getOriginalStartCertificateSha256());
+            if (value.getOriginalStartEnrollmentRevision() <= 0) throw invalid("Invalid original START actor");
+            var actor = new SourceCatalogIntentCodec.ProviderActor(
+                    HexFormat.of().formatHex(value.getOriginalStartCertificateSha256().toByteArray()),
+                    value.getOriginalStartEnrollmentRevision());
+            if (!SourceAuthorityChecks.digestMatches(SourceCatalogIntentCodec.startSha256(original, actor),
+                    value.getOriginalStartSha256())) {
+                throw invalid("Changed original catalog START identity");
+            }
+            boolean custody = purpose
+                    == CatalogConfigTransferReadPurpose.CATALOG_CONFIG_TRANSFER_READ_PURPOSE_ORIGINAL_STARTED_CUSTODY;
+            if (action instanceof SourceCatalogIntentCodec.Start requested
+                    && (custody || phase == 2) && !actor.equals(requested.actor())) {
+                throw invalid("Original catalog START belongs to another provider");
+            }
+            starter = Optional.of(actor);
+        } else if (purpose
+                == CatalogConfigTransferReadPurpose.CATALOG_CONFIG_TRANSFER_READ_PURPOSE_ORIGINAL_STARTED_CUSTODY) {
+            throw invalid("Unstarted source has no custody");
+        }
+        if (phase == 4) requireDigest(value.getVerifiedDescriptorSha256());
+        try {
+            ObjectTarget target = ImmutableRootRefCodec.decodeTarget(value.getCanonicalImmutableTarget().toByteArray(),
+                    MAX_CONFIG_BYTES);
+            if (!target.equals(original.draft().target())) throw invalid("Changed original catalog target");
+            var acknowledged = Optional.<ObjectRef>empty();
+            if (phase >= 3) {
+                ObjectRef ref = ImmutableRootRefCodec.decodeObject(value.getCanonicalAcknowledgedRef().toByteArray(),
+                        MAX_CONFIG_BYTES);
+                target.requireMatches(ref, MAX_CONFIG_BYTES);
+                acknowledged = Optional.of(ref);
+            }
+            workflow.requireLive();
+            return new VerifiedTransfer(value, target, acknowledged, starter, workflow);
+        } catch (IOException | IllegalArgumentException malformed) {
+            throw invalid("Malformed exact original catalog object identity");
+        }
+    }
+
+    private SourceAuthorityMutationRequest request(DraftIntent original, String subject, CatalogAction action,
+            Instant deadline) {
+        var encoded = SourceCatalogIntentCodec.encodeIntent(original, subject, action, deadline);
+        return SourceAuthorityMutationRequest.newBuilder().setRoute(route).setOperationId(encoded.operationId())
+                .setIntentSha256(encoded.intentSha256()).setAbsoluteDeadline(instant(deadline))
+                .setCatalog(SourceCatalogOperationIntent.newBuilder()
+                        .setCanonicalOriginalBody(encoded.canonicalOriginalBody())).build();
+    }
+
+    private static SourceAuthorityMutationReceipt requireReceipt(SourceAuthorityMutationRequest request,
+            DraftIntent original, CatalogAction action, SourceAuthorityMutationReceipt receipt) {
+        SourceAuthorityChecks.requireReceipt(request, receipt);
+        if (action.tag() == 5) {
+            var changed = receipt.getCatalogChanged();
+            if (!receipt.hasCatalogChanged() || !changed.hasRevision()
+                    || changed.getRevision() != original.draft().projection().revision()
+                    || !changed.hasDescriptorSha256()) throw invalid("Wrong catalog publication outcome");
+            requireDigest(changed.getDescriptorSha256());
+        } else {
+            var progress = receipt.getCatalogConfigProgress();
+            if (!receipt.hasCatalogConfigProgress() || !progress.hasAction() || !progress.hasPhase()
+                    || progress.getAction() != action.tag() || progress.getPhase() != action.tag()) {
+                throw invalid("Wrong catalog transfer outcome");
+            }
+            requireDigest(progress.getTransferSha256());
+        }
+        return receipt;
+    }
+
+    private static SourceAuthorityMissing requireMissing(SourceAuthorityMutationRequest request, Instant statusDeadline,
+            SourceAuthorityMissing missing) {
+        var log = missing.getApplied();
+        if (!missing.getOperationId().equals(request.getOperationId())
+                || !missing.getIntentSha256().equals(request.getIntentSha256())
+                || !missing.hasApplied() || !log.hasTerm() || !log.hasNodeId() || !log.hasIndex()
+                || log.getIndex() == 0
+                || Long.compareUnsigned(log.getIndex(), request.getRoute().getDirectoryRevision()) < 0
+                || !missing.hasObservedAt()
+                || !CurrentAnchorReplyCodec.decodeInstant(missing.getObservedAt()).isBefore(statusDeadline)
+                || CurrentAnchorReplyCodec.decodeInstant(missing.getObservedAt()).isAfter(Instant.now())) {
+            throw invalid("Wrong exact source absence observation");
+        }
+        return missing;
+    }
+
+    private static Unavailable unavailable(SourceAuthorityUnavailable value) {
+        var reason = value.getReason();
+        if (reason == SourceAuthorityUnavailable.Reason.REASON_UNSPECIFIED
+                || reason == SourceAuthorityUnavailable.Reason.UNRECOGNIZED) throw invalid("Unknown source rejection");
+        return new Unavailable(reason);
+    }
+
+    private static void requireDigest(ByteString value) {
+        if (value.size() != 32 || value.equals(ZERO_DIGEST)) throw invalid("Invalid source outcome digest");
+    }
+
+    private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request,
+            MetaCallDeadline deadline) {
+        if (request.getSerializedSize() > MAX_FRAME) throw new IllegalArgumentException("Source frame bound");
+        var response = ClientCalls.blockingUnaryCall(channel, method, CallOptions.DEFAULT
+                .withDeadlineAfter(deadline.remainingNanos(), TimeUnit.NANOSECONDS), request);
+        deadline.requireLive();
+        return response;
+    }
+
+    private static AnchorInstant instant(Instant value) {
+        return AnchorInstant.newBuilder().setEpochSecond(value.getEpochSecond()).setNano(value.getNano()).build();
+    }
+
+    private static RuntimeException invalid(String message) {
+        return Status.DATA_LOSS.withDescription(message).asRuntimeException();
+    }
+}

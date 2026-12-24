@@ -2,7 +2,7 @@
 //! co-located root/registry/source read, and the same state-owner transport
 //! and original action qualification before any receipt disclosure.
 use std::{io,sync::Arc};
-use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},source_publication_model::{SourceIntent,SourceAuthorityCommand,SourceAuthorityReceipt},source_transport_model::{SourceTransportActor,registry_scope},root_directory_model::{self,RootActorEnrollment,RootActorProcess,ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,ArchiveLimits,retention::ArchiveRetentionPolicy}};
+use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},source_publication_model::{SourceIntent,SourceAuthorityCommand,SourceAuthorityReceipt},source_transport_model::{SourceTransportActor,registry_scope},root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,ArchiveLimits,retention::ArchiveRetentionPolicy}};
 use meta_storage::{ReadView,Family};
 use super::{StateMachine,apply_core::{Inner,Selected},authority_read::{decode_scope,decode_group,exact_membership,require_ready_root},current_anchor_read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 type ActualRaft=openraft::Raft<crate::codec::MetaConfig,StateMachine>;
@@ -25,8 +25,9 @@ fn selected_route(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u
  let(revision,physical,activation)=state_model::decode_route(&raw).map_err(err)?;if revision>applied.index||physical!=route{return inner.corrupt("source transport selected route mismatch")}
  Ok(Ok((route,activation)))
 }
-fn select(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,original:&SourceAuthorityOriginal,certificate:[u8;32])->io::Result<Result<(SourceAuthorityCommand,ArchiveRoot,ArchiveLimits),ReadFailure>>{
- if original.route.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
+fn select_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,expected_route:&MetaScopeRoute,role:&RootActorRole,certificate:[u8;32],expected_revision:Option<u64>)->io::Result<Result<(MetaScopeRoute,u64,SourceTransportActor),ReadFailure>>{
+ if expected_route.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
+ if certificate==[0;32]{return Ok(Err(ReadFailure::PermissionDenied))}
  if let Err(e)=require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
  let Some(raw)=view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(err)?else{return inner.corrupt("source actor root marker missing")};
  let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(err)?;
@@ -34,21 +35,31 @@ fn select(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group
  let Some(descriptor)=decode_group(inner,view,selected,group,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
  if let Err(e)=exact_membership(selected,&descriptor,cluster,group,applied){return Ok(Err(e))}
  let(root,_)=match selected_route(inner,view,selected,cluster,group,applied,observed,ROOT_DIRECTORY_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
- let(target,activation)=match selected_route(inner,view,selected,cluster,group,applied,observed,SECURITY_SOURCE_PUBLICATION_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};if target!=original.route{return Ok(Err(ReadFailure::StaleRoute))}
- let(role,expected_certificate,expected_revision)=original.intent.transport_subject();
- if certificate!=expected_certificate||certificate==[0;32]{return Ok(Err(ReadFailure::PermissionDenied))}
- let registry_id=registry_scope(&role).map_err(err)?;
- let(registry,_)=match selected_route(inner,view,selected,cluster,group,applied,observed,registry_id)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
  let g=selected.generation;
  let Some(actor_raw)=view.read(Family::State,&root_directory_model::actor_enrollment_key(g,certificate).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};
- let(revision,actor)=RootActorEnrollment::decode(&actor_raw).map_err(err)?;if expected_revision.is_some_and(|r|r!=revision){return Ok(Err(ReadFailure::PermissionDenied))}
+ let(revision,actor)=RootActorEnrollment::decode(&actor_raw).map_err(err)?;
+ if actor.certificate_sha256!=certificate||actor.role!=*role||!actor.active||actor.cluster_incarnation!=cluster||actor.root_authority_epoch!=root.authority_epoch||expected_revision.is_some_and(|r|r!=revision){return Ok(Err(ReadFailure::PermissionDenied))}
  let process=RootActorProcess::for_actor(&actor).map_err(err)?;
  let Some(process_raw)=view.read(Family::State,&process.key(g).map_err(err)?).map_err(err)?else{return inner.corrupt("source transport actual root actor process missing")};
- let Ok(transport_actor)=SourceTransportActor::from_selected(&role,root,registry,&target,certificate,&actor_raw,&process_raw,applied)else{return Ok(Err(ReadFailure::PermissionDenied))};
- let membership=crate::codec::stored_from_library(&selected.applied.1);
- if !meta_state_machine::qualify_source_transport(view,g,applied,&target,&original.intent,&transport_actor,observed,membership,inner.apply_limits,inner.crypto_provider()?)?{return Ok(Err(ReadFailure::PermissionDenied))}
+ let(target,activation)=match selected_route(inner,view,selected,cluster,group,applied,observed,SECURITY_SOURCE_PUBLICATION_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+ if &target!=expected_route{return Ok(Err(ReadFailure::StaleRoute))}
+ let registry_id=registry_scope(role).map_err(err)?;
+ let(registry,_)=match selected_route(inner,view,selected,cluster,group,applied,observed,registry_id)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+ let Ok(transport_actor)=SourceTransportActor::from_selected(role,root,registry,&target,certificate,&actor_raw,&process_raw,applied)else{return Ok(Err(ReadFailure::PermissionDenied))};
+ Ok(Ok((target,activation,transport_actor)))
+}
+fn select_transport(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,original:&SourceAuthorityOriginal,certificate:[u8;32])->io::Result<Result<SourceAuthorityCommand,ReadFailure>>{
+ let(role,expected_certificate,expected_revision)=original.intent.transport_subject();
+ if certificate!=expected_certificate{return Ok(Err(ReadFailure::PermissionDenied))}
+ let(target,activation,transport_actor)=match select_actor(inner,view,selected,cluster,group,applied,observed,&original.route,&role,certificate,expected_revision)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
  let command=SourceAuthorityCommand{route:target,operation_id:original.operation_id.clone(),absolute_deadline:original.absolute_deadline,intent:original.intent.clone(),intent_sha256:original.intent_sha256,observed_at:observed,activation_version:activation,archive_evidence:None,transport_actor};
  if command.digest().map_err(err)?!=command.intent_sha256{return Ok(Err(ReadFailure::PermissionDenied))}
+ Ok(Ok(command))
+}
+fn select(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,original:&SourceAuthorityOriginal,certificate:[u8;32])->io::Result<Result<(SourceAuthorityCommand,ArchiveRoot,ArchiveLimits),ReadFailure>>{
+ let command=match select_transport(inner,view,selected,cluster,group,applied,observed,original,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+ let g=selected.generation;let membership=crate::codec::stored_from_library(&selected.applied.1);
+ if !meta_state_machine::qualify_source_transport(view,g,applied,&command.route,&command.intent,&command.transport_actor,observed,membership,inner.apply_limits,inner.crypto_provider()?)?{return Ok(Err(ReadFailure::PermissionDenied))}
  let scope=SECURITY_SOURCE_PUBLICATION_SCOPE;
  let Some(raw)=view.read(Family::State,&state_model::receipt_budget_key(g,scope).map_err(err)?).map_err(err)?else{return inner.corrupt("source receipt budget missing")};
  let(br,budget)=ReceiptBudget::decode(&raw).map_err(err)?;
@@ -87,5 +98,36 @@ pub(crate) async fn resolve(root:&ActualRaft,original:SourceAuthorityOriginal,ce
    Ok(Some(r))=>Ok(Ok(SourceAuthorityStatus::Receipt(r))),
    Ok(None)=>Ok(Ok(if archive.count==0{SourceAuthorityStatus::KnownMissing{applied,observed}}else{SourceAuthorityStatus::Unavailable})),
    Err(e)=>Ok(Err(e))}
+ }).await?;Ok(cut.value)
+}
+
+#[derive(Clone,Debug)]
+pub struct SourceSelectedObservation<T>{pub route:MetaScopeRoute,pub applied:PersistedLogId,pub observed:InstantValue,pub revision:u64,pub value:T}
+pub(crate) async fn read_catalog_config_transfer(root:&ActualRaft,original:SourceAuthorityOriginal,purpose:meta_protocol::source_catalog_model::CatalogConfigReadPurpose,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceSelectedObservation<meta_protocol::source_catalog_model::CatalogConfigTransfer>,ReadFailure>{
+ let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+  let command=match select_transport(inner,view,selected,cluster,group,applied,observed,&original,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let membership=crate::codec::stored_from_library(&selected.applied.1);
+  let Some((revision,value))=meta_state_machine::read_catalog_config_transfer(view,selected.generation,applied,&command.route,&command.intent,purpose,&command.transport_actor,observed,membership,inner.apply_limits,inner.crypto_provider()?)?else{return Ok(Err(ReadFailure::PermissionDenied))};
+  Ok(Ok(SourceSelectedObservation{route:command.route,applied,observed,revision,value}))
+ }).await?;Ok(cut.value)
+}
+pub(crate) async fn read_source_query_admission(root:&ActualRaft,original:SourceAuthorityOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceSelectedObservation<meta_protocol::source_sql_session_model::OriginalQueryAdmission>,ReadFailure>{
+ let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+  let command=match select_transport(inner,view,selected,cluster,group,applied,observed,&original,certificate)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let membership=crate::codec::stored_from_library(&selected.applied.1);
+  let Some((revision,value))=meta_state_machine::read_source_query_admission(view,selected.generation,applied,&command.route,&command.intent,&command.transport_actor,observed,membership,inner.apply_limits,inner.crypto_provider()?)?else{return Ok(Err(ReadFailure::PermissionDenied))};
+  Ok(Ok(SourceSelectedObservation{route:command.route,applied,observed,revision,value}))
+ }).await?;Ok(cut.value)
+}
+
+
+#[derive(Clone,Debug)]pub struct CurrentSourceActorObservation{pub route:MetaScopeRoute,pub applied:PersistedLogId,pub observed:InstantValue,pub expires_at:InstantValue,pub role:RootActorRole,pub actor:SourceTransportActor}
+pub(crate) async fn read_current_source_actor(root:&ActualRaft,route:MetaScopeRoute,role:RootActorRole,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CurrentSourceActorObservation,ReadFailure>{
+ if !matches!(role,RootActorRole::AuthenticationIssuer|RootActorRole::CatalogConfigProvider){return Err(ReadFailure::PermissionDenied)}
+ let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+  let(route,_,actor)=match select_actor(inner,view,selected,cluster,group,applied,observed,&route,&role,certificate,None)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let expires_at=deadline.absolute.min(state_model::plus_millis(deadline.start_wall,5000).map_err(err)?);
+  if expires_at<=observed{return Ok(Err(ReadFailure::DeadlineExceeded))}
+  Ok(Ok(CurrentSourceActorObservation{route,applied,observed,expires_at,role,actor}))
  }).await?;Ok(cut.value)
 }

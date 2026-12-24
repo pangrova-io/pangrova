@@ -18,7 +18,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 proto="$PROTO_ROOT/pangrova/protocol/meta/v1/meta_service.proto"
 python3 - "$R0_LOCK" "$proto" "$PROTO_ROOT/pangrova/protocol/meta/v1/meta_types.proto" <<'PY'
 import hashlib,pathlib,sys
-expected=["47b81c7b392c15c10f58b0208d5960c2a5245cece994958d1a2ac3173b2be4b2","bf58ec6e15d1de07418d347cc00200ba7fa17f3a744080897bd012db3f762615","afbf992d1f11432d40d334fd10b6b38806f6cb15cf8b1582d941f91eebf68d97"]
+expected=["47b81c7b392c15c10f58b0208d5960c2a5245cece994958d1a2ac3173b2be4b2","35b9ee49025e44f5dcf73af6de9030c3499502a47a7dc0f567c90bf20554f0b4","afbf992d1f11432d40d334fd10b6b38806f6cb15cf8b1582d941f91eebf68d97"]
 for path,digest in zip(sys.argv[1:],expected):
     if hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()!=digest:
         raise SystemExit("exact selected lock or canonical Meta proto differs")
@@ -32,7 +32,7 @@ cp "$codec" "$here/raw_grpc_test.rs" "$OUT/"
 export PROTOC
 "$RUSTC" --edition=2021 -L "dependency=$RUST_DEPS" --extern "tonic_prost_build=$TONIC_PROST_BUILD_RLIB" "$here/gen_strict_grpc.rs" -o "$OUT/gen"
 "$OUT/gen" "$proto" "$PROTO_ROOT" "$OUT/generated"
-[[ "$(grep -c 'crate::canonical_codec::CanonicalCodec::default' "$OUT/generated/pangrova.protocol.meta.v1.rs")" -eq 78 ]]
+[[ "$(grep -c 'crate::canonical_codec::CanonicalCodec::default' "$OUT/generated/pangrova.protocol.meta.v1.rs")" -eq 84 ]]
 ! grep -q 'tonic_prost::ProstCodec::default' "$OUT/generated/pangrova.protocol.meta.v1.rs"
 "$RUSTC" --edition=2021 --test -D warnings -L "dependency=$RUST_DEPS" --extern "prost=$PROST_RLIB" --extern "tonic=$TONIC_RLIB" --extern "tokio=$TOKIO_RLIB" --extern "tokio_stream=$TOKIO_STREAM_RLIB" "$OUT/raw_grpc_test.rs" -o "$OUT/raw-grpc-test"
 certdir="$(mktemp -d)";trap 'rm -rf -- "$certdir"' EXIT;umask 077

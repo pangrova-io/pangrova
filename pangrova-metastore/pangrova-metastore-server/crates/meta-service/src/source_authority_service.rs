@@ -5,7 +5,7 @@ use std::sync::Arc;
 use meta_protocol::{rpc as wire,command_model::{InstantValue,TypedResponse},source_publication_model::{SourceIntent,SourceAuthorityReceipt,SourceOutcome,SourceAuthorityRejection,MAX_SOURCE_COMMAND_BYTES},source_sql_session_model::SqlProperty};
 use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,SourceAuthorityOriginal,SourceAuthorityStatus,read_deadline::{ReadDeadline,DeadlineFailure}}};
 use tonic::{Request,Response,Status};use tokio::sync::Semaphore;
-use super::{anchor_service::{invalid,required,route,time,wire_time},peer_service::certificate};
+use super::{anchor_service::{invalid,required,route,time,wire_time,wire_route},peer_service::certificate};
 fn digest(v:Vec<u8>)->Result<[u8;32],Status>{let h:[u8;32]=v.try_into().map_err(|_|invalid("exact source intent SHA"))?;if h==[0;32]{return Err(invalid("zero source intent SHA"))}Ok(h)}
 fn decode(w:wire::SourceAuthorityMutationRequest)->Result<SourceAuthorityOriginal,Status>{
  use wire::source_authority_mutation_request::Action;
@@ -28,7 +28,7 @@ fn receipt(r:SourceAuthorityReceipt)->Result<wire::SourceAuthorityMutationReceip
   let properties=properties.0.into_iter().map(|p|wire::SourceSqlProperty{value:Some(match p{SqlProperty::Catalog(v)=>Value::Catalog(v),SqlProperty::Schema(v)=>Value::Schema(v),SqlProperty::Timezone(v)=>Value::Timezone(v),SqlProperty::Locale(v)=>Value::Locale(v)})}).collect();
   O::SqlSession(wire::SourceSqlSessionOutcome{session_id:session_id.to_vec(),revision:Some(revision),expires_at:Some(wire_time(expires_at)),properties,closed:Some(closed)})
  },
- SourceOutcome::QueryFrozen{admission_sha256}=>O::QueryFrozen(wire::SourceQueryFrozenOutcome{admission_sha256:admission_sha256.to_vec()}),
+ SourceOutcome::QueryFrozen{admission_sha256,admitted_at,expires_at}=>O::QueryFrozen(wire::SourceQueryFrozenOutcome{admission_sha256:admission_sha256.to_vec(),admitted_at:Some(wire_time(admitted_at)),expires_at:Some(wire_time(expires_at))}),
  SourceOutcome::CatalogChanged{descriptor_sha256,revision}=>O::CatalogChanged(wire::SourceCatalogChangedOutcome{descriptor_sha256:descriptor_sha256.map(|v|v.to_vec()),revision:Some(revision)}),
  SourceOutcome::SourceAllocated{allocation_sha256}=>O::Allocated(wire::SourceAllocatedOutcome{allocation_sha256:allocation_sha256.to_vec()}),
  SourceOutcome::SourcePrepared{allocation_sha256,stage_sha256,candidate_sha256}=>O::Prepared(wire::SourcePreparedOutcome{allocation_sha256:allocation_sha256.to_vec(),stage_sha256:stage_sha256.to_vec(),candidate_sha256:candidate_sha256.to_vec()}),
@@ -46,7 +46,7 @@ fn rejected(r:SourceAuthorityRejection)->wire::SourceAuthorityUnavailable{unavai
 pub struct SourceAuthorityService{root:Arc<RunningGroup>,clock:Arc<dyn TrustedReadClock>,admission:Arc<Semaphore>}
 impl SourceAuthorityService{
  pub fn new(root:Arc<RunningGroup>,clock:Arc<dyn TrustedReadClock>,maximum_concurrent:usize)->std::io::Result<Self>{if maximum_concurrent==0||maximum_concurrent>64{return Err(std::io::Error::other("invalid source authority admission"))}Ok(Self{root,clock,admission:Arc::new(Semaphore::new(maximum_concurrent))})}
- pub fn into_server(self)->wire::source_authority_service_server::SourceAuthorityServiceServer<Self>{wire::source_authority_service_server::SourceAuthorityServiceServer::new(self).max_decoding_message_size(MAX_SOURCE_COMMAND_BYTES+4096).max_encoding_message_size(16384)}
+ pub fn into_server(self)->SourceAuthorityTransport<Self>{SourceAuthorityTransport::new(self)}
  fn deadline(&self,absolute:InstantValue)->Result<ReadDeadline,ReadFailure>{ReadDeadline::start(self.clock.now().map_err(|_|ReadFailure::Unavailable)?,absolute).map_err(|e|match e{DeadlineFailure::Exceeded=>ReadFailure::DeadlineExceeded,DeadlineFailure::ClockRegressed=>ReadFailure::Unavailable})}
 }
 #[tonic::async_trait]
@@ -78,5 +78,82 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
    SourceAuthorityStatus::Unavailable=>Ok(R::Unavailable(unavailable(9)))}}
   .await.unwrap_or_else(|e|R::Unavailable(failure(e)));
   Ok(Response::new(wire::ResolveSourceAuthorityResponse{result:Some(result)}))
+ }
+ async fn read_catalog_config_transfer(&self,request:Request<wire::ReadCatalogConfigTransferRequest>)->Result<Response<wire::ReadCatalogConfigTransferResponse>,Status>{
+  use wire::read_catalog_config_transfer_response::Result as R;
+  use meta_protocol::{source_catalog_model::CatalogConfigReadPurpose as P,source_input_frame::FrameTransferPhase as F};
+  let certificate=certificate(&request)?;let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("source authority admission"))?;
+  let w=request.into_inner();let absolute=time(required(w.status_deadline,"independent catalog transfer status deadline")?)?;
+  let purpose=match w.purpose{1=>P::LiveOriginalDdl,2=>P::OriginalStartedCustody,_=>return Err(invalid("explicit original transfer read purpose"))};let purpose_wire=w.purpose;
+  let original=decode(required(w.original,"exact original catalog Reserve or Start")?)?;
+  let result=async{let d=self.deadline(absolute)?;let v=self.root.read_catalog_config_transfer(original,purpose,certificate,d,self.clock.clone()).await?;
+   let transfer=v.value;
+   let start=match &transfer.phase{F::Reserved=>None,F::Started{start_sha256}|F::Acknowledged{start_sha256,..}|F::Verified{start_sha256,..}=>Some(start_sha256.to_vec())};
+   let verified=if matches!(&transfer.phase,F::Verified{..}){Some(transfer.descriptor().and_then(|d|d.commitment()).map_err(|_|ReadFailure::Unavailable)?.to_vec())}else{None};
+   Ok(R::Observation(wire::CatalogConfigTransferObservation{route:Some(wire_route(v.route)),applied:Some(wire::RaftLogId{term:Some(v.applied.term),node_id:Some(v.applied.node_id),index:Some(v.applied.index)}),observed_at:Some(wire_time(v.observed)),cell_revision:Some(v.revision),purpose:purpose_wire,phase:Some(transfer.phase.number().into()),transfer_sha256:transfer.commitment().map_err(|_|ReadFailure::Unavailable)?.to_vec(),canonical_immutable_target:transfer.canonical_target_bytes().map_err(|_|ReadFailure::Unavailable)?,original_start_sha256:start,canonical_acknowledged_ref:transfer.canonical_acknowledged_ref_bytes().map_err(|_|ReadFailure::Unavailable)?,verified_descriptor_sha256:verified,provider_policy_sha256:transfer.provider_policy_sha256.to_vec(),provider_acceptance_sha256:transfer.provider_acceptance_sha256.to_vec(),original_start_certificate_sha256:transfer.start_actor.as_ref().map(|a|a.certificate_sha256.to_vec()),original_start_enrollment_revision:transfer.start_actor.as_ref().map(|a|a.enrollment_revision)}))
+  }.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadCatalogConfigTransferResponse{result:Some(result)}))
+ }
+ async fn read_source_query_admission(&self,request:Request<wire::ReadSourceQueryAdmissionRequest>)->Result<Response<wire::ReadSourceQueryAdmissionResponse>,Status>{
+  use wire::read_source_query_admission_response::Result as R;
+  let certificate=certificate(&request)?;let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("source authority admission"))?;
+  let w=request.into_inner();let absolute=time(required(w.status_deadline,"independent query status deadline")?)?;let original=decode(required(w.original,"exact original FreezeQuery")?)?;
+  let result=async{let d=self.deadline(absolute)?;let v=self.root.read_source_query_admission(original,certificate,d,self.clock.clone()).await?;let a=v.value;
+   let admission_sha256=a.commitment().map_err(|_|ReadFailure::Unavailable)?.to_vec();
+   Ok(R::Observation(wire::SourceQueryAdmissionObservation{route:Some(wire_route(v.route)),applied:Some(wire::RaftLogId{term:Some(v.applied.term),node_id:Some(v.applied.node_id),index:Some(v.applied.index)}),observed_at:Some(wire_time(v.observed)),cell_revision:Some(v.revision),tenant:a.owner.tenant,principal:a.owner.principal,query_operation_id:a.query_operation_id,session_id:a.session_id.to_vec(),session_revision:Some(a.session_revision),admitted_at:Some(wire_time(a.admitted_at)),expires_at:Some(wire_time(a.expires_at)),raw_request_fingerprint:a.raw_request_fingerprint.to_vec(),scoped_request_fingerprint:a.scoped_request_fingerprint.to_vec(),effective_properties_sha256:a.effective_properties_sha256.to_vec(),admission_sha256}))
+  }.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadSourceQueryAdmissionResponse{result:Some(result)}))
+ }
+ async fn read_current_source_actor(&self,request:Request<wire::ReadCurrentSourceActorRequest>)->Result<Response<wire::ReadCurrentSourceActorResponse>,Status>{
+  use wire::read_current_source_actor_response::Result as R;
+  use meta_protocol::root_directory_model::RootActorRole;
+  let certificate=certificate(&request)?;let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("source authority admission"))?;
+  let w=request.into_inner();let absolute=time(required(w.absolute_deadline,"current source actor deadline")?)?;
+  let target=route(required(w.route,"exact source route")?)?;
+  let role=match w.expected_role{4=>RootActorRole::AuthenticationIssuer,7=>RootActorRole::CatalogConfigProvider,_=>return Err(invalid("exact source self role"))};
+  let role_wire=w.expected_role;
+  let result=async{let d=self.deadline(absolute)?;let v=self.root.read_current_source_actor(target,role,certificate,d,self.clock.clone()).await?;
+   Ok(R::Observation(wire::CurrentSourceActorObservation{route:Some(wire_route(v.route)),root_route:Some(wire_route(v.actor.root_route)),registry_route:Some(wire_route(v.actor.registry_route)),applied:Some(wire::RaftLogId{term:Some(v.applied.term),node_id:Some(v.applied.node_id),index:Some(v.applied.index)}),observed_at:Some(wire_time(v.observed)),expires_at:Some(wire_time(v.expires_at)),role:role_wire,certificate_sha256:v.actor.certificate_sha256.to_vec(),enrollment_revision:Some(v.actor.enrollment_revision),enrollment_sha256:v.actor.enrollment_sha256.to_vec(),permanent_process_sha256:v.actor.permanent_process_sha256.to_vec()}))
+  }.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadCurrentSourceActorResponse{result:Some(result)}))
+ }
+}
+
+
+// The exact original typed source intents may require the existing source body
+// limit. TLS self identity is a small ordinary request, and is bounded by the
+// generated decoder before message allocation/handler entry instead.
+use std::{convert::Infallible,task::{Context,Poll}};
+use tonic::{body::Body as TonicBody,codegen::{Body,BoxFuture,Service,StdError,http},server::NamedService};
+use wire::source_authority_service_server::{SourceAuthorityService as SourceRpc,SourceAuthorityServiceServer};
+const SELF_ACTOR_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadCurrentSourceActor";
+const ORDINARY_BYTES:usize=16*1024;
+pub struct SourceAuthorityTransport<T:SourceRpc>{ordinary:SourceAuthorityServiceServer<T>,source:SourceAuthorityServiceServer<T>}
+impl<T:SourceRpc> Clone for SourceAuthorityTransport<T>{fn clone(&self)->Self{Self{ordinary:self.ordinary.clone(),source:self.source.clone()}}}
+impl<T:SourceRpc> SourceAuthorityTransport<T>{pub fn new(service:T)->Self{let inner=Arc::new(service);Self{
+ ordinary:SourceAuthorityServiceServer::from_arc(inner.clone()).max_decoding_message_size(ORDINARY_BYTES).max_encoding_message_size(ORDINARY_BYTES),
+ source:SourceAuthorityServiceServer::from_arc(inner).max_decoding_message_size(MAX_SOURCE_COMMAND_BYTES+4096).max_encoding_message_size(ORDINARY_BYTES),
+}}}
+impl<T:SourceRpc> NamedService for SourceAuthorityTransport<T>{const NAME:&'static str=<SourceAuthorityServiceServer<T> as NamedService>::NAME;}
+impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> where B:Body+Send+'static,B::Error:Into<StdError>+Send+'static{
+ type Response=http::Response<TonicBody>;type Error=Infallible;type Future=BoxFuture<Self::Response,Self::Error>;
+ fn poll_ready(&mut self,_:&mut Context<'_>)->Poll<Result<(),Self::Error>>{Poll::Ready(Ok(()))}
+ fn call(&mut self,req:http::Request<B>)->Self::Future{if req.uri().path()==SELF_ACTOR_PATH{self.ordinary.call(req)}else{self.source.call(req)}}
+}
+#[cfg(test)]mod transport_tests{
+ use super::*;use std::sync::atomic::{AtomicUsize,Ordering};use tokio::{net::TcpListener,sync::oneshot};
+ struct Probe{entered:Arc<AtomicUsize>}
+ #[tonic::async_trait]impl SourceRpc for Probe{
+  async fn mutate_source_authority(&self,_:Request<wire::SourceAuthorityMutationRequest>)->Result<Response<wire::SourceAuthorityMutationResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
+  async fn resolve_source_authority(&self,_:Request<wire::ResolveSourceAuthorityRequest>)->Result<Response<wire::ResolveSourceAuthorityResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
+  async fn read_catalog_config_transfer(&self,_:Request<wire::ReadCatalogConfigTransferRequest>)->Result<Response<wire::ReadCatalogConfigTransferResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
+  async fn read_source_query_admission(&self,_:Request<wire::ReadSourceQueryAdmissionRequest>)->Result<Response<wire::ReadSourceQueryAdmissionResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
+  async fn read_current_source_actor(&self,_:Request<wire::ReadCurrentSourceActorRequest>)->Result<Response<wire::ReadCurrentSourceActorResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::ReadCurrentSourceActorResponse{result:None}))}
+ }
+ #[tokio::test]async fn source_self_actor_ordinary_limit_precedes_generated_handler(){
+  let entered=Arc::new(AtomicUsize::new(0));let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();let(stop,stopped)=oneshot::channel();
+  let task=tokio::spawn(tonic::transport::Server::builder().add_service(SourceAuthorityTransport::new(Probe{entered:entered.clone()})).serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener),async{let _=stopped.await;}));
+  let mut client=wire::source_authority_service_client::SourceAuthorityServiceClient::connect(format!("http://{address}")).await.unwrap().max_encoding_message_size(MAX_SOURCE_COMMAND_BYTES+4096);
+  let large=wire::ReadCurrentSourceActorRequest{route:Some(wire::ReadRoute{scope_id:vec![1;ORDINARY_BYTES+1],..Default::default()}),..Default::default()};
+  let status=client.read_current_source_actor(large).await.unwrap_err();assert!(matches!(status.code(),tonic::Code::OutOfRange|tonic::Code::ResourceExhausted));assert_eq!(entered.load(Ordering::SeqCst),0);
+  client.read_current_source_actor(wire::ReadCurrentSourceActorRequest::default()).await.unwrap();assert_eq!(entered.load(Ordering::SeqCst),1);
+  drop(client);let _=stop.send(());task.await.unwrap().unwrap();
  }
 }

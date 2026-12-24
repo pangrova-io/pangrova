@@ -45,8 +45,11 @@ impl Selected<'_, '_>{
   let(rev,v)=SourceCell::decode(&raw).map_err(err)?;prior(rev,self.previous)?;if v.key(self.generation).map_err(err)?!=key{return Err(err("selected source key/body mismatch"))}Ok(Some(v))
  }
  fn catalog(&mut self,key:Vec<u8>)->io::Result<Option<CatalogCell>>{
+  Ok(self.catalog_record(key)?.map(|(_,cell)|cell))
+ }
+ fn catalog_record(&mut self,key:Vec<u8>)->io::Result<Option<(u64,CatalogCell)>>{
   let Some(raw)=self.get(key.clone())?else{return Ok(None)};
-  let(rev,v)=CatalogCell::decode(&raw).map_err(err)?;prior(rev,self.previous)?;if v.key(self.generation).map_err(err)?!=key{return Err(err("selected catalog key/body mismatch"))}Ok(Some(v))
+  let(rev,v)=CatalogCell::decode(&raw).map_err(err)?;prior(rev,self.previous)?;if v.key(self.generation).map_err(err)?!=key{return Err(err("selected catalog key/body mismatch"))}Ok(Some((rev,v)))
  }
  fn session(&mut self,key:Vec<u8>)->io::Result<Option<SqlSessionCell>>{
   let Some(raw)=self.get(key.clone())?else{return Ok(None)};
@@ -63,6 +66,7 @@ impl Selected<'_, '_>{
    let key=meta_protocol::scope_recovery_release::scope_recovery_qualified_key(self.generation,scope).map_err(err)?;
    let Some(raw)=self.get(key)?else{return Ok(None)};
    let q=meta_protocol::scope_recovery_release::ScopeRecoveryQualified::decode(&raw).map_err(err)?;
+   prior(q.activated.index,self.previous)?;
    if q.require_route(&selected,self.applied).is_err(){return Ok(None)}
   }
   let Some(raw)=self.get(root_directory_model::group_key(self.generation,&route.group_id).map_err(err)?)?else{return Ok(None)};
@@ -183,9 +187,12 @@ impl Selected<'_, '_>{
   if v.query_operation_id!=query{return Err(err("selected original subject key/body mismatch"))}Ok(Some(v))
  }
  fn admission(&mut self,query:&[u8])->io::Result<Option<OriginalQueryAdmission>>{
+  Ok(self.admission_record(query)?.map(|(_,v)|v))
+ }
+ fn admission_record(&mut self,query:&[u8])->io::Result<Option<(u64,OriginalQueryAdmission)>>{
   let Some(raw)=self.get(sql::sql_query_admission_key(self.generation,query).map_err(err)?)?else{return Ok(None)};
   let(rev,v)=OriginalQueryAdmission::decode(&raw).map_err(err)?;prior(rev,self.previous)?;
-  if v.query_operation_id!=query{return Err(err("selected original SQL admission key/body mismatch"))}Ok(Some(v))
+  if v.query_operation_id!=query{return Err(err("selected original SQL admission key/body mismatch"))}Ok(Some((rev,v)))
  }
  fn compare(&self,batch:&mut AtomicBatch)->io::Result<()>{
   for ((family,key),raw) in &self.raw{batch.compare(*family,key,raw.as_deref()).map_err(err)?;}Ok(())
@@ -250,6 +257,90 @@ fn old_receipt(decision:&AdmissionDecision)->io::Result<Option<&SourceAuthorityR
  match decision{AdmissionDecision::ProvenNewOperation=>Ok(None),AdmissionDecision::ExactReplay(OperationReceipt::SourceAuthority(r))=>Ok(Some(r)),
   AdmissionDecision::ExactReplay(_)=>Err(err("source authority exact replay changed receipt kind")),_=>Ok(None)}
 }
+type ConfigQualification=meta_protocol::source_qualification_model::InstallCatalogConfigQualification;
+fn selected_source_transport(selected:&mut Selected<'_,'_>,target:&MetaScopeRoute,intent:&SourceIntent,
+ transport:&meta_protocol::source_transport_model::SourceTransportActor,now:meta_protocol::command_model::InstantValue,
+ provider:&rustls::crypto::CryptoProvider)->io::Result<Option<(SourceScopePolicy,ConfigQualification)>>{
+ let g=selected.generation;let applied=selected.applied;
+ let Some((current,_))=selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)?else{return Ok(None)};
+ if &current!=target||!selected.require_transport(intent,transport,target,applied)?{return Ok(None)}
+ let Some(raw)=selected.get(state_model::clock_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?)?else{return Ok(None)};
+ let(rev,floor)=state_model::decode_clock(&raw).map_err(err)?;prior(rev,selected.previous)?;
+ if now<floor{return Ok(None)}
+ let Some(policy)=selected.source_policy()?else{return Ok(None)};
+ let Some(raw)=selected.get(meta_protocol::source_qualification_model::catalog_config_qualification_key(g).map_err(err)?)?else{return Ok(None)};
+ let(rev,config)=ConfigQualification::decode(&raw).map_err(err)?;prior(rev,selected.previous)?;
+ if config.verify(&policy,provider).is_err(){return Ok(None)}
+ Ok(Some((policy,config)))
+}
+fn exact_catalog_subject(selected:&mut Selected<'_,'_>,i:&catalog::CatalogMutationIntent,policy:&SourceScopePolicy)->io::Result<Option<SourceSubjectAttestation>>{
+ let Some(draft)=i.action.draft()else{return Ok(None)};
+ if policy.catalog_config_provider.require_draft(draft).is_err(){return Ok(None)}
+ let Some(subject)=selected.subject(&i.query_operation_id)?else{return Ok(None)};
+ if i.owner.require_query(&i.query_operation_id).is_err()||subject.principal!=i.actor_principal||subject.tenant!=i.tenant||
+ subject.commitment().map_err(err)?!=i.subject_attestation_sha256||subject.statement_sha256!=i.statement_sha256(&i.query_operation_id).map_err(err)?{return Ok(None)}
+ Ok(Some(subject))
+}
+fn live_catalog_authority(selected:&mut Selected<'_,'_>,i:&catalog::CatalogMutationIntent,subject:&SourceSubjectAttestation,
+ target:&MetaScopeRoute,now:meta_protocol::command_model::InstantValue)->io::Result<bool>{
+ let Some(draft)=i.action.draft()else{return Ok(false)};
+ if selected.ddl_owner(&i.owner,target,now)?.is_none(){return Ok(false)}
+ let Some(o)=load_subject(selected,&i.query_operation_id)?else{return Ok(false)};
+ if o.current(target,now)?.require(target,subject).is_err(){return Ok(false)}
+ let Some(acl)=load_acl(selected,&i.tenant,&i.actor_principal)?else{return Ok(false)};let refs=acl.refs();
+ Ok(acl.view(&refs).require_catalog(&i.actor_principal,&i.tenant,&draft.projection.name,if draft.projection.revision==1{"CREATE_CATALOG"}else{"ALTER_CATALOG"}).is_ok())
+}
+fn exact_catalog_slot(i:&catalog::CatalogMutationIntent,t:&catalog::CatalogConfigTransfer,policy:&SourceScopePolicy,config:&ConfigQualification)->io::Result<bool>{
+ Ok(t.require_original(i,policy.catalog_config_provider.commitment().map_err(err)?,config.acceptance_sha256(policy).map_err(err)?).is_ok())
+}
+/// Exact read-only original pending catalog transfer. The only late custody
+/// exception is the still-enrolled original START actor and its own previously
+/// entered slot. This cannot enter provider I/O, acknowledge, verify, or save.
+pub fn read_catalog_config_transfer(
+ view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,target:&MetaScopeRoute,intent:&SourceIntent,
+ purpose:catalog::CatalogConfigReadPurpose,transport:&meta_protocol::source_transport_model::SourceTransportActor,now:meta_protocol::command_model::InstantValue,
+ membership:meta_protocol::storage_model::PersistedStoredMembership,limits:super::typed_apply::ApplyLimits,provider:&rustls::crypto::CryptoProvider,
+)->io::Result<Option<(u64,catalog::CatalogConfigTransfer)>>{
+ let SourceIntent::Catalog(i)=intent else{return Ok(None)};
+ if !matches!(i.action,CatalogMutation::Reserve(_)|CatalogMutation::Start{..}){return Ok(None)}
+ let mut selected=Selected{view,generation:g,previous:applied.index,raw:BTreeMap::new(),bytes:0,max_records:limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
+ max_bytes:limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),exhausted:false,membership,applied};
+ let Some((policy,config))=selected_source_transport(&mut selected,target,intent,transport,now,provider)?else{return Ok(None)};
+ let Some(subject)=exact_catalog_subject(&mut selected,i,&policy)?else{return Ok(None)};
+ let draft=i.action.draft().ok_or_else(||err("missing original catalog draft"))?;
+ let Some((rev,CatalogCell::ConfigTransfer(t)))=selected.catalog_record(catalog::catalog_config_transfer_key(g,&draft.projection.name).map_err(err)?)?else{return Ok(None)};
+ if t.require_read_purpose(i,policy.catalog_config_provider.commitment().map_err(err)?,config.acceptance_sha256(&policy).map_err(err)?,purpose).is_err(){return Ok(None)}
+ if purpose==catalog::CatalogConfigReadPurpose::LiveOriginalDdl{
+  if !live_catalog_authority(&mut selected,i,&subject,target,now)?{return Ok(None)}
+  let Some(raw)=selected.get(meta_protocol::group_recovery_floor::group_recovery_floor_key(g).map_err(err)?)?else{return Ok(None)};
+  if !super::recovery_horizon::require_current_read(&raw,applied,target,now,selected.membership.log_id)?{return Ok(None)}
+ }
+ if selected.exhausted{return Ok(None)}
+ Ok(Some((rev,t)))
+}
+fn live_query_issuer(selected:&mut Selected<'_,'_>,i:&sql::FreezeQueryIntent,target:&MetaScopeRoute,now:meta_protocol::command_model::InstantValue)->io::Result<bool>{
+ let Some((enrollment,enrollment_revision,root))=selected.issuer(i.actor.issuer_certificate_sha256)?else{return Ok(false)};
+ let current=CurrentSessionIssuer{root:&root,route:target,enrollment:&enrollment,enrollment_revision,certificate_sha256:i.actor.issuer_certificate_sha256,authenticated_owner:&i.actor.owner,effective_at:now};
+ Ok(current.require(target,&i.actor.owner,&i.actor.issuer_certificate_sha256,i.actor.enrollment_revision).is_ok()&&active_tenant_member(selected,&i.actor.owner.tenant,&i.actor.owner.principal)?)
+}
+/// Exact original admitted query under selected current AuthenticationIssuer and
+/// owner. May survive later session SET/close, but never the original admission
+/// expiry, tenant membership removal or current recovery authority cutoff.
+pub fn read_source_query_admission(
+ view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,target:&MetaScopeRoute,intent:&SourceIntent,
+ transport:&meta_protocol::source_transport_model::SourceTransportActor,now:meta_protocol::command_model::InstantValue,
+ membership:meta_protocol::storage_model::PersistedStoredMembership,limits:super::typed_apply::ApplyLimits,provider:&rustls::crypto::CryptoProvider,
+)->io::Result<Option<(u64,OriginalQueryAdmission)>>{
+ let SourceIntent::FreezeQuery(i)=intent else{return Ok(None)};
+ let mut selected=Selected{view,generation:g,previous:applied.index,raw:BTreeMap::new(),bytes:0,max_records:limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
+ max_bytes:limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),exhausted:false,membership,applied};
+ if selected_source_transport(&mut selected,target,intent,transport,now,provider)?.is_none()||!live_query_issuer(&mut selected,i,target,now)?{return Ok(None)}
+ let Some((rev,admission))=selected.admission_record(&i.query_operation_id)?else{return Ok(None)};
+ if admission.require_live_intent(i,now).is_err(){return Ok(None)}
+ let Some(raw)=selected.get(meta_protocol::group_recovery_floor::group_recovery_floor_key(g).map_err(err)?)?else{return Ok(None)};
+ if !super::recovery_horizon::require_current_read(&raw,applied,target,now,selected.membership.log_id)?||selected.exhausted{return Ok(None)}
+ Ok(Some((rev,admission)))
+}
 /// Same actual source transport, root/registry and original domain
 /// authorization on a strong pinned read. No receipt is disclosed merely
 /// because its operation identifier is known, and no write or actor mint
@@ -262,15 +353,7 @@ pub fn qualify_source_transport(
  let mut selected=Selected{view,generation:g,previous:applied.index,raw:BTreeMap::new(),bytes:0,max_records:limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
   max_bytes:limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),exhausted:false,membership,applied};
  macro_rules! no{()=>{return Ok(false)}}
- let Some((current,_))=selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)?else{no!()};
- if &current!=target||!selected.require_transport(intent,transport,target,applied)?{no!()}
- let Some(raw)=selected.get(state_model::clock_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?)?else{no!()};
- let(rev,floor)=state_model::decode_clock(&raw).map_err(err)?;prior(rev,applied.index)?;
- if now<floor{no!()}
- let Some(policy)=selected.source_policy()?else{no!()};
- let Some(raw)=selected.get(meta_protocol::source_qualification_model::catalog_config_qualification_key(g).map_err(err)?)?else{no!()};
- let(rev,config)=meta_protocol::source_qualification_model::InstallCatalogConfigQualification::decode(&raw).map_err(err)?;prior(rev,applied.index)?;
- if config.verify(&policy,provider).is_err(){no!()}
+ let Some((policy,config))=selected_source_transport(&mut selected,target,intent,transport,now,provider)?else{no!()};
  // These are the identical original current ACL/coordinator+anchor and
  // selected signed source worker facts used by the Apply paths.
  fn owner(execution:&str,id:&str,inc:&str,fence:i64,cert:[u8;32],rev:u64)->source_publication_model::DdlExecutionOwner{
@@ -345,25 +428,13 @@ pub fn qualify_source_transport(
       o.subject.commitment().map_err(err)?!=i.subject_attestation_sha256||o.subject.statement_sha256!=i.statement_sha256(i.owner.execution_id.as_bytes()).map_err(err)?{no!()}
   },
   SourceIntent::Catalog(i)=>{
-   let Some(draft)=i.action.draft()else{no!()};
-   if policy.catalog_config_provider.require_draft(draft).is_err(){no!()}
-   let Some(subject)=selected.subject(&i.query_operation_id)?else{no!()};
-   if i.owner.require_query(&i.query_operation_id).is_err()||subject.principal!=i.actor_principal||subject.tenant!=i.tenant||
-    subject.commitment().map_err(err)?!=i.subject_attestation_sha256||subject.statement_sha256!=i.statement_sha256(&i.query_operation_id).map_err(err)?{no!()}
+   let Some(subject)=exact_catalog_subject(&mut selected,i,&policy)?else{no!()};
    if let CatalogMutation::Ack{actor,start,revision,draft,..}=&i.action{
-     let Some(CatalogCell::ConfigTransfer(t))=selected.catalog(catalog::catalog_config_transfer_key(g,&draft.projection.name).map_err(err)?)?else{no!()};
-     use meta_protocol::source_input_frame::FrameTransferPhase;
-     if t.owner!=i.owner||t.query_operation_id!=i.query_operation_id||t.subject_sha256!=i.subject_attestation_sha256||t.expected_previous_sha256!=i.expected_previous_sha256||&t.draft!=draft||
-      t.provider_policy_sha256!=policy.catalog_config_provider.commitment().map_err(err)?||t.provider_acceptance_sha256!=config.acceptance_sha256(&policy).map_err(err)?||
-      t.start_actor.as_ref()!=Some(actor)||draft.target.require_matches(revision,4*1024*1024).is_err()||
-      !matches!(&t.phase,FrameTransferPhase::Started{start_sha256} if start_sha256==start)&&!matches!(&t.phase,FrameTransferPhase::Acknowledged{start_sha256,revision:old}|FrameTransferPhase::Verified{start_sha256,revision:old} if start_sha256==start&&old==revision){no!()}
-   }else{
-    if selected.ddl_owner(&i.owner,target,now)?.is_none(){no!()}
-    let Some(o)=load_subject(&mut selected,&i.query_operation_id)?else{no!()};
-    if o.current(target,now)?.require(target,&subject).is_err(){no!()}
-    let Some(acl)=load_acl(&mut selected,&i.tenant,&i.actor_principal)?else{no!()};let refs=acl.refs();
-    if acl.view(&refs).require_catalog(&i.actor_principal,&i.tenant,&draft.projection.name,if draft.projection.revision==1{"CREATE_CATALOG"}else{"ALTER_CATALOG"}).is_err(){no!()}
-   }
+    let Some(CatalogCell::ConfigTransfer(t))=selected.catalog(catalog::catalog_config_transfer_key(g,&draft.projection.name).map_err(err)?)?else{no!()};
+    use meta_protocol::source_input_frame::FrameTransferPhase;
+    if !exact_catalog_slot(i,&t,&policy,&config)?||t.start_actor.as_ref()!=Some(actor)||draft.target.require_matches(revision,4*1024*1024).is_err()||
+     !matches!(&t.phase,FrameTransferPhase::Started{start_sha256} if start_sha256==start)&&!matches!(&t.phase,FrameTransferPhase::Acknowledged{start_sha256,revision:old}|FrameTransferPhase::Verified{start_sha256,revision:old} if start_sha256==start&&old==revision){no!()}
+   }else if !live_catalog_authority(&mut selected,i,&subject,target,now)?{no!()}
   },
   SourceIntent::AttestSubject(i)=>{
    let Some(admission)=selected.admission(&i.query_operation_id)?else{no!()};
@@ -377,9 +448,7 @@ pub fn qualify_source_transport(
    if current.require(target,&i.actor.owner,&i.actor.issuer_certificate_sha256,i.actor.enrollment_revision).is_err()||!active_tenant_member(&mut selected,&i.actor.owner.tenant,&i.actor.owner.principal)?{no!()}
   },
   SourceIntent::FreezeQuery(i)=>{
-   let Some((enrollment,enrollment_revision,root))=selected.issuer(i.actor.issuer_certificate_sha256)?else{no!()};
-   let current=CurrentSessionIssuer{root:&root,route:target,enrollment:&enrollment,enrollment_revision,certificate_sha256:i.actor.issuer_certificate_sha256,authenticated_owner:&i.actor.owner,effective_at:now};
-   if current.require(target,&i.actor.owner,&i.actor.issuer_certificate_sha256,i.actor.enrollment_revision).is_err()||!active_tenant_member(&mut selected,&i.actor.owner.tenant,&i.actor.owner.principal)?{no!()}
+   if !live_query_issuer(&mut selected,i,target,now)?{no!()}
   },
   SourceIntent::Qualify(i)=>{
    let Some(SourceCell::Head(h))=selected.source(source_publication_model::source_head_key(g,&i.source).map_err(err)?)?else{no!()};
@@ -946,6 +1015,12 @@ mod physical_authority_tests {
   for scope in [root_scope,registry_scope,target_scope]{
    b.put(Family::State,&root_directory_model::scope_key(1,&scope.stable_scope_id).unwrap(),&scope.encode().unwrap()).unwrap();
    b.put(Family::State,&state_model::route_key(1,&scope.stable_scope_id).unwrap(),&state_model::encode_route(&scope.binding().unwrap(),1,5).unwrap()).unwrap();
+   if scope.stable_scope_id!=ROOT_DIRECTORY_SCOPE{
+    use meta_protocol::scope_recovery_release::{self,ScopeRecoveryQualified};
+    let q=ScopeRecoveryQualified{route:scope.binding().unwrap(),created:id,activated:PersistedLogId{index:4,..id},floor_applied:PersistedLogId{index:3,..id},
+     membership:id,stable_route_sha256:ScopeRecoveryQualified::stable_route_sha256(&scope).unwrap(),proof_sha256:[4;32],retained_through:t(100),authorization_valid_through:t(90)};
+    b.put(Family::State,&scope_recovery_release::scope_recovery_qualified_key(1,&scope.stable_scope_id).unwrap(),&q.encode().unwrap()).unwrap();
+   }
   }
   b.put(Family::State,&root_directory_model::group_key(1,b"group").unwrap(),&group.encode(5).unwrap()).unwrap();
   b.put(Family::State,&root_directory_model::actor_enrollment_key(1,cert).unwrap(),&actor.encode(5).unwrap()).unwrap();

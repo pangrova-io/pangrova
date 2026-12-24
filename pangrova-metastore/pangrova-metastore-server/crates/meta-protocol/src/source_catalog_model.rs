@@ -145,7 +145,26 @@ pub struct CatalogConfigTransfer{
  pub phase:crate::source_input_frame::FrameTransferPhase,pub start_actor:Option<CatalogConfigActor>,
  pub verified_actor:Option<CatalogConfigActor>,
 }
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum CatalogConfigReadPurpose{LiveOriginalDdl,OriginalStartedCustody}
 impl CatalogConfigTransfer{
+ pub fn require_original(&self,intent:&CatalogMutationIntent,policy:Hash,acceptance:Hash)->Result<(),CodecError>{
+  let draft=intent.action.draft().ok_or(CodecError::Kind)?;
+  if self.query_operation_id!=intent.query_operation_id||self.owner!=intent.owner||self.subject_sha256!=intent.subject_attestation_sha256||
+   self.expected_previous_sha256!=intent.expected_previous_sha256||&self.draft!=draft||self.provider_policy_sha256!=policy||
+   self.provider_acceptance_sha256!=acceptance{return Err(CodecError::Inconsistent)}Ok(())
+ }
+ pub fn require_read_purpose(&self,intent:&CatalogMutationIntent,policy:Hash,acceptance:Hash,purpose:CatalogConfigReadPurpose)->Result<(),CodecError>{
+  use crate::source_input_frame::FrameTransferPhase;
+  self.append(&mut Vec::new())?;self.require_original(intent,policy,acceptance)?;
+  match (&intent.action,purpose,&self.phase){
+   (CatalogMutation::Reserve(_),CatalogConfigReadPurpose::LiveOriginalDdl,_)=>Ok(()),
+   (CatalogMutation::Start{..},CatalogConfigReadPurpose::LiveOriginalDdl,FrameTransferPhase::Reserved|FrameTransferPhase::Acknowledged{..}|FrameTransferPhase::Verified{..})=>Ok(()),
+   (CatalogMutation::Start{actor,..},CatalogConfigReadPurpose::LiveOriginalDdl,FrameTransferPhase::Started{..}) if self.start_actor.as_ref()==Some(actor)=>Ok(()),
+   (CatalogMutation::Start{actor,..},CatalogConfigReadPurpose::OriginalStartedCustody,FrameTransferPhase::Started{..}|FrameTransferPhase::Acknowledged{..}|FrameTransferPhase::Verified{..}) if self.start_actor.as_ref()==Some(actor)=>Ok(()),
+   _=>Err(CodecError::Inconsistent),
+  }
+ }
  fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
   opaque(&self.query_operation_id)?;self.owner.require_query(&self.query_operation_id)?;framed(p,&self.query_operation_id)?;self.owner.append(p)?;
   for h in [&self.subject_sha256,&self.provider_policy_sha256,&self.provider_acceptance_sha256]{if *h==[0;32]{return Err(CodecError::Inconsistent)}p.extend(h);}
@@ -185,6 +204,20 @@ impl CatalogConfigTransfer{
   let verified_actor=match r.u8()?{0=>None,1=>Some(CatalogConfigActor::read(r)?),_=>return Err(CodecError::NonCanonical)};
   let v=Self{query_operation_id,owner,subject_sha256,expected_previous_sha256,draft,provider_policy_sha256,provider_acceptance_sha256,phase,start_actor,verified_actor};v.append(&mut Vec::new())?;Ok(v)
  }
+ pub fn canonical_target_bytes(&self)->Result<Vec<u8>,CodecError>{
+  self.append(&mut Vec::new())?;let mut p=Vec::new();self.draft.target.append(&mut p,4*1024*1024)?;Ok(p)
+ }
+ pub fn canonical_acknowledged_ref_bytes(&self)->Result<Option<Vec<u8>>,CodecError>{
+  self.append(&mut Vec::new())?;
+  use crate::source_input_frame::FrameTransferPhase;
+  match &self.phase{
+   FrameTransferPhase::Acknowledged{revision,..}|FrameTransferPhase::Verified{revision,..}=>{
+    let mut p=Vec::new();revision.append(&mut p,4*1024*1024)?;Ok(Some(p))
+   },
+   _=>Ok(None)
+  }
+ }
+ pub fn commitment(&self)->Result<Hash,CodecError>{let mut p=b"PANGROVA-META-ORIGINAL-CATALOG-CONFIG-TRANSFER-V17\0".to_vec();self.append(&mut p)?;Ok(Sha256::digest(p).into())}
  pub fn descriptor(&self)->Result<CatalogDescriptor,CodecError>{
   self.append(&mut Vec::new())?;
   let(crate::source_input_frame::FrameTransferPhase::Verified{revision,start_sha256},Some(actor))=(&self.phase,&self.verified_actor)else{return Err(CodecError::Inconsistent)};
@@ -318,8 +351,7 @@ impl CatalogMutationIntent{
    },
    _=>{
     let t=current.transfer.ok_or(CodecError::Inconsistent)?;
-    if t.query_operation_id!=self.query_operation_id||t.owner!=self.owner||t.subject_sha256!=self.subject_attestation_sha256||t.expected_previous_sha256!=self.expected_previous_sha256||&t.draft!=draft||
-      t.provider_policy_sha256!=provider_policy_sha256||t.provider_acceptance_sha256!=current.provider_acceptance_sha256{return Err(CodecError::Inconsistent)}
+    t.require_original(self,provider_policy_sha256,current.provider_acceptance_sha256)?;
     match &self.action{
      CatalogMutation::Start{actor,..}=>{
       CatalogConfigTransfer{phase:t.phase.start(t.start_digest(actor)?)?,start_actor:Some(actor.clone()),..t.clone()}
@@ -339,8 +371,8 @@ impl CatalogMutationIntent{
     }
    },
   };
-  let mut p=b"PANGROVA-META-ORIGINAL-CATALOG-CONFIG-TRANSFER-V17\0".to_vec();t.append(&mut p)?;
-  Ok(CatalogMutationPlan{phase:t.phase.number(),changes:vec![CatalogCell::ConfigTransfer(t)],delete_transfer:false,descriptor_sha256:None,revision:r,entered_now:matches!(self.action,CatalogMutation::Start{..}),transfer_sha256:Some(Sha256::digest(p).into())})
+  let transfer_sha256=t.commitment()?;
+  Ok(CatalogMutationPlan{phase:t.phase.number(),changes:vec![CatalogCell::ConfigTransfer(t)],delete_transfer:false,descriptor_sha256:None,revision:r,entered_now:matches!(self.action,CatalogMutation::Start{..}),transfer_sha256:Some(transfer_sha256)})
  }
 }
 
