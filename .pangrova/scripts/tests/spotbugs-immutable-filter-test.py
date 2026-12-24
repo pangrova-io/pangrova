@@ -99,6 +99,19 @@ public final class ImmutableFilterBoundary {
                 messageSignature, "MS_EXPOSE_REP", false);
         command(full, "org.pangrova.metastore.api.MetaRoute", "getDescriptor",
                 descriptorSignature, "MS_EXPOSE_REP", false);
+        String strings = "Lcom/google/protobuf/LazyStringArrayList;";
+        String registration = generated + "WorkerRegistration";
+        String stage = generated + "WorkerStagePreparation";
+        candidateField(full, registration, "dataLocality_", strings, "SE_BAD_FIELD", true);
+        candidateField(full, stage, "allowedMimeTypes_", strings, "SE_BAD_FIELD", true);
+        candidateField(full, registration + "$Builder", "dataLocality_", strings, "SE_BAD_FIELD", false);
+        candidateField(full, stage + "$Builder", "allowedMimeTypes_", strings, "SE_BAD_FIELD", false);
+        candidateField(full, registration, "allowedMimeTypes_", strings, "SE_BAD_FIELD", false);
+        candidateField(full, stage, "dataLocality_", strings, "SE_BAD_FIELD", false);
+        candidateField(full, registration, "dataLocality_", "Ljava/util/List;", "SE_BAD_FIELD", false);
+        candidateField(full, stage, "allowedMimeTypes_", strings, "SE_BAD_FIELD_STORE", false);
+        candidateField(full, "org.pangrova.metastore.client.MetaClient", "dataLocality_", strings,
+                "SE_BAD_FIELD", false);
         verifyCandidatePaths(Filter.parseFilter(args[10]));
         verifyCandidatePaths(full);
         for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of(args[4]))) {

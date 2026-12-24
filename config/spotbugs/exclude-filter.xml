@@ -80,6 +80,20 @@
         <Bug pattern="MS_EXPOSE_REP"/>
     </Match>
 
+    <!-- protoc's immutable Meta messages serialize through GeneratedMessage.writeReplace,
+         encoding repeated strings in the protobuf payload, not LazyStringArrayList.
+         MetaGeneratedSerializationTest round-trips both exact repeated fields. -->
+    <Match>
+        <Class name="org.pangrova.protocol.meta.v1.WorkerRegistration"/>
+        <Field name="dataLocality_" type="com.google.protobuf.LazyStringArrayList"/>
+        <Bug pattern="SE_BAD_FIELD"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.protocol.meta.v1.WorkerStagePreparation"/>
+        <Field name="allowedMimeTypes_" type="com.google.protobuf.LazyStringArrayList"/>
+        <Bug pattern="SE_BAD_FIELD"/>
+    </Match>
+
     <!-- protoc exclusively owns the Meta v1 generated package. Its immutable
          message and descriptor singleton getters are not handwritten state access. -->
     <Match>
