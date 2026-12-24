@@ -1,0 +1,567 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
+import io.grpc.stub.ServerCallStreamObserver;
+import io.grpc.stub.StreamObserver;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.GetWorkerRequest;
+import org.pangrova.protocol.meta.v1.GetWorkerResponse;
+import org.pangrova.protocol.meta.v1.ListWorkersRequest;
+import org.pangrova.protocol.meta.v1.ListWorkersResponse;
+import org.pangrova.protocol.meta.v1.RaftLogId;
+import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.RegisterWorker;
+import org.pangrova.protocol.meta.v1.ResolveWorkerOperationRequest;
+import org.pangrova.protocol.meta.v1.ResolveWorkerOperationResponse;
+import org.pangrova.protocol.meta.v1.StartWorkerList;
+import org.pangrova.protocol.meta.v1.WatchWorkersRequest;
+import org.pangrova.protocol.meta.v1.WatchWorkersResponse;
+import org.pangrova.protocol.meta.v1.WorkerFenced;
+import org.pangrova.protocol.meta.v1.WorkerKnownAbsent;
+import org.pangrova.protocol.meta.v1.WorkerLease;
+import org.pangrova.protocol.meta.v1.WorkerLifecycle;
+import org.pangrova.protocol.meta.v1.WorkerListPage;
+import org.pangrova.protocol.meta.v1.WorkerMemberApplied;
+import org.pangrova.protocol.meta.v1.WorkerMemberObservation;
+import org.pangrova.protocol.meta.v1.WorkerMutationReceipt;
+import org.pangrova.protocol.meta.v1.WorkerMutationRequest;
+import org.pangrova.protocol.meta.v1.WorkerMutationResponse;
+import org.pangrova.protocol.meta.v1.WorkerNotAdmitted;
+import org.pangrova.protocol.meta.v1.WorkerPointObservation;
+import org.pangrova.protocol.meta.v1.WorkerProcessFence;
+import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
+import org.pangrova.protocol.meta.v1.WorkerReadCut;
+import org.pangrova.protocol.meta.v1.WorkerReceiptAbsent;
+import org.pangrova.protocol.meta.v1.WorkerRegistration;
+import org.pangrova.protocol.meta.v1.WorkerRegistryServiceGrpc;
+import org.pangrova.protocol.meta.v1.WorkerUnavailable;
+import org.pangrova.protocol.meta.v1.WorkerWatchCursor;
+import org.pangrova.protocol.meta.v1.WorkerWatchEvent;
+import org.pangrova.protocol.meta.v1.WorkerWatchPage;
+import org.pangrova.protocol.meta.v1.WorkerWatchPosition;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
+
+import java.net.InetSocketAddress;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.cert.CertificateFactory;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** Actual local mutual TLS/gRPC transport fixture, not a Rust actor or durable Meta ledger qualification. */
+final class RegistryClientTlsTest {
+    @TempDir Path temporary;
+    private static final ByteString SCOPE = ByteString.copyFromUtf8("system/worker-registry/v1");
+    private static final MetaRoute ROUTE = new MetaRoute(new byte[]{1}, new byte[]{2}, SCOPE.toByteArray(), 1, 1, 1);
+    private static final ReadRoute WIRE_ROUTE = CurrentAnchorReplyCodec.encodeRoute(ROUTE);
+    private static final ByteString DIGEST = ByteString.copyFrom(new byte[32]);
+
+    private static AnchorInstant at(Instant t) {
+        return AnchorInstant.newBuilder().setEpochSecond(t.getEpochSecond()).setNano(t.getNano()).build();
+    }
+    private static AnchorInstant expires() { return at(Instant.now().plusSeconds(4)); }
+    private static RaftLogId log(long index) {
+        return RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(index).build();
+    }
+    private static WorkerProcessIdentity identity(String name, int n) {
+        return WorkerProcessIdentity.newBuilder().setWorkerId(name)
+                .setAdmissionDomainId("00000000-0000-0000-0000-000000000001")
+                .setIncarnationId("00000000-0000-0000-0000-00000000000" + n).build();
+    }
+    private static WorkerRegistration registration(String name, int n) {
+        // Original wire-shape fixture bytes only. The separate actual full
+        // original Native catalogue validates via real Rust authority, not here.
+        return WorkerRegistration.newBuilder().setIdentity(identity(name, n)).setHost("worker.example")
+                .setHttpPort(8090).setTransportPort(8091).setResultPort(0).setCopyTlsPort(0).setProtocolVersion(2)
+                .setCdcIngestSupported(false).setCapabilityInventory(ByteString.copyFrom(new byte[]{8, 2})).build();
+    }
+    private static WorkerProcessFence fence(WorkerRegistration r) {
+        return WorkerProcessFence.newBuilder().setIdentity(r.getIdentity()).setGeneration(1).setFencingToken(1).build();
+    }
+    private static WorkerReadCut cut(AnchorInstant deadline, long index) {
+        Instant now = Instant.now();
+        return WorkerReadCut.newBuilder().setRoute(WIRE_ROUTE).setGeneration(1).setActivationVersion(1)
+                .setApplied(log(index)).setObservedAt(at(now)).setExpiresAt(deadline).build();
+    }
+    private static WorkerWatchPosition position(long sequence, long index) {
+        return WorkerWatchPosition.newBuilder().setSequence(sequence).setProducingLog(log(index)).build();
+    }
+    private static WorkerWatchCursor cursor(long applied, long event, long index) {
+        return WorkerWatchCursor.newBuilder().setRoute(WIRE_ROUTE).setGeneration(1).setActivationVersion(1)
+                .setApplied(log(applied)).setAfter(position(event, index))
+                .setSealedToken(ByteString.copyFromUtf8("fixture-seal-" + applied + "-" + event)).build();
+    }
+    private static WorkerLease lease(WorkerRegistration r, AnchorInstant registered, long revision, long stat,
+                                     WorkerLifecycle lifecycle) {
+        var f = fence(r);
+        return WorkerLease.newBuilder().setFence(f).setRevision(revision).setRegistrationRevision(stat)
+                .setRegistrationRecordSha256(WorkerRegistryIntentCodec.sha256(
+                        WorkerRegistryIntentCodec.staticRecord(f, stat, registered, r)))
+                .setLifecycle(lifecycle).setCommittedExpiresAt(at(Instant.now().plusSeconds(30)
+                        .truncatedTo(ChronoUnit.MICROS))).build();
+    }
+    private static WorkerMutationRequest draft(int id) {
+        return WorkerMutationRequest.newBuilder().setRoute(WIRE_ROUTE)
+                .setOperationId(ByteString.copyFrom(new byte[]{(byte) id})).setAbsoluteDeadline(expires())
+                .setRegister(RegisterWorker.newBuilder().setRegistration(registration("a", 2)).setLeaseMillis(20_000))
+                .build();
+    }
+    private static ResolveWorkerOperationRequest resolve(WorkerMutationRequest request) {
+        return ResolveWorkerOperationRequest.newBuilder().setRoute(WIRE_ROUTE).setOperationId(request.getOperationId())
+                .setIntentSha256(request.getIntentSha256()).setAbsoluteDeadline(expires()).build();
+    }
+    private static ListWorkersRequest listRequest() {
+        return ListWorkersRequest.newBuilder().setRoute(WIRE_ROUTE).setAbsoluteDeadline(expires())
+                .setMaxMembers(1).setMaxResponseBytes(1024 * 1024).setFresh(StartWorkerList.newBuilder()).build();
+    }
+    private static WatchWorkersRequest watchRequest(WorkerWatchCursor cursor) {
+        return WatchWorkersRequest.newBuilder().setRoute(WIRE_ROUTE).setAbsoluteDeadline(expires()).setCursor(cursor)
+                .setMaxEvents(1).setMaxResponseBytes(1024 * 1024).build();
+    }
+
+    private static final class FixtureService extends WorkerRegistryServiceGrpc.WorkerRegistryServiceImplBase {
+        final Map<ByteString, WorkerMutationReceipt> receipts = new ConcurrentHashMap<>();
+        final AtomicInteger mutations = new AtomicInteger();
+        final AtomicInteger lists = new AtomicInteger();
+        final AtomicInteger watches = new AtomicInteger();
+        final CountDownLatch watchEntered = new CountDownLatch(1);
+        final CountDownLatch watchCancelled = new CountDownLatch(1);
+        final AnchorInstant registered = at(Instant.now().minusSeconds(1).truncatedTo(ChronoUnit.MICROS));
+        volatile WorkerReadCut listCut;
+        volatile boolean loseAck;
+        volatile boolean blockRenew;
+        final CountDownLatch renewEntered = new CountDownLatch(1);
+        final CountDownLatch releaseRenew = new CountDownLatch(1);
+        volatile WorkerRegistration memberRegistration;
+        volatile WorkerLease memberLease;
+        volatile boolean ephemeralResolve;
+        volatile boolean wrongListCut;
+        volatile boolean gapWatch;
+        volatile boolean blockWatch;
+        volatile int cutMode;
+        volatile boolean changedStatic;
+        volatile boolean wrongStatic;
+        final AtomicInteger points = new AtomicInteger();
+
+        @Override
+        public void mutateWorker(WorkerMutationRequest request, StreamObserver<WorkerMutationResponse> out) {
+            mutations.incrementAndGet();
+            assertEquals(request.getIntentSha256(), WorkerRegistryIntentCodec.intentDigest(request));
+            var reg = request.hasRegister() ? request.getRegister().getRegistration() : memberRegistration;
+            var next = switch (request.getActionCase()) {
+                case REGISTER -> lease(reg, registered, 1, 1, WorkerLifecycle.WORKER_REGISTERED);
+                case MARK_READY -> memberLease.toBuilder().setRevision(memberLease.getRevision() + 1)
+                        .setLifecycle(WorkerLifecycle.WORKER_READY).build();
+                case RENEW -> memberLease.toBuilder().setRevision(memberLease.getRevision() + 1)
+                        .setCommittedExpiresAt(at(Instant.now().plusSeconds(30).truncatedTo(ChronoUnit.MICROS))).build();
+                case BEGIN_DRAIN -> memberLease.toBuilder().setRevision(memberLease.getRevision() + 1)
+                        .setLifecycle(WorkerLifecycle.WORKER_DRAINING).build();
+                case UNREGISTER -> memberLease.toBuilder().setRevision(memberLease.getRevision() + 1)
+                        .setLifecycle(WorkerLifecycle.WORKER_RETIRED).build();
+                default -> throw new IllegalArgumentException("fixture action outside test");
+            };
+            memberRegistration = reg;
+            memberLease = next;
+            var member = WorkerMemberApplied.newBuilder().setRegisteredAt(registered)
+                    .setRegistrationPayloadSha256(WorkerRegistryIntentCodec.sha256(
+                            WorkerRegistryIntentCodec.registrationPayload(reg)))
+                    .setLease(next);
+            var receipt = WorkerMutationReceipt.newBuilder().setOperationId(request.getOperationId())
+                    .setIntentSha256(request.getIntentSha256()).setAppliedRevision(next.getRevision())
+                    .setAbsoluteDeadline(request.getAbsoluteDeadline()).setMember(member).build();
+            receipts.putIfAbsent(request.getOperationId(), receipt);
+            if (blockRenew && request.hasRenew()) {
+                renewEntered.countDown();
+                try {
+                    if (!releaseRenew.await(3, TimeUnit.SECONDS)) throw new IllegalStateException("fixture timeout");
+                } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(failure);
+                }
+            }
+            if (loseAck) {
+                out.onError(Status.UNAVAILABLE.withDescription("fixture lost response after receipt").asRuntimeException());
+            } else {
+                out.onNext(WorkerMutationResponse.newBuilder().setReceipt(receipt).build());
+                out.onCompleted();
+            }
+        }
+
+        @Override
+        public void resolveWorkerOperation(ResolveWorkerOperationRequest request,
+                                           StreamObserver<ResolveWorkerOperationResponse> out) {
+            var receipt = receipts.get(request.getOperationId());
+            var response = ResolveWorkerOperationResponse.newBuilder();
+            if (receipt != null && ephemeralResolve) {
+                response.setReceipt(receipt.toBuilder().setNotAdmitted(WorkerNotAdmitted.newBuilder()));
+            } else if (receipt != null) {
+                response.setReceipt(receipt);
+            } else if (request.getOperationId().equals(ByteString.copyFrom(new byte[]{9}))) {
+                // Actual archive service not qualified here: uncertainty stays explicit.
+                response.setUnavailable(WorkerUnavailable.newBuilder().setReason(WorkerUnavailable.Reason.UNAVAILABLE));
+            } else {
+                response.setAbsent(WorkerReceiptAbsent.newBuilder().setCut(cut(request.getAbsoluteDeadline(), 10))
+                        .setOperationId(request.getOperationId()).setIntentSha256(request.getIntentSha256()));
+            }
+            out.onNext(response.build());
+            out.onCompleted();
+        }
+
+        private WorkerReadCut observedCut(AnchorInstant deadline, long index) {
+            var selected = cut(deadline, index).toBuilder();
+            Instant now = Instant.now();
+            if (cutMode == 1) selected.setObservedAt(at(now.minusSeconds(2))).setExpiresAt(at(now.minusSeconds(1)));
+            if (cutMode == 2) selected.setObservedAt(at(now.plusSeconds(1)));
+            if (cutMode == 3) selected.setExpiresAt(at(now.plusMillis(750)));
+            return selected.build();
+        }
+
+        @Override
+        public void getWorker(GetWorkerRequest request, StreamObserver<GetWorkerResponse> out) {
+            points.incrementAndGet();
+            var observation = WorkerPointObservation.newBuilder().setCut(
+                    observedCut(request.getAbsoluteDeadline(), changedStatic ? 12 : 10))
+                    .setWorkerId(request.getWorkerId());
+            if (changedStatic && request.hasExpected()) {
+                var r = registration("a", 2).toBuilder().setHost(wrongStatic ? "wrong.example" : "next.example").build();
+                observation.setMember(WorkerMemberObservation.newBuilder().setRegistration(r)
+                        .setRegisteredAt(registered).setLease(lease(r, registered, 12, 11, WorkerLifecycle.WORKER_DRAINING)));
+            } else if (request.hasExpected()) {
+                observation.setFenced(WorkerFenced.newBuilder().setExpected(request.getExpected()));
+            } else {
+                observation.setAbsent(WorkerKnownAbsent.newBuilder());
+            }
+            out.onNext(GetWorkerResponse.newBuilder().setObservation(observation).build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void listWorkers(ListWorkersRequest request, StreamObserver<ListWorkersResponse> out) {
+            lists.incrementAndGet();
+            var page = WorkerListPage.newBuilder();
+            if (request.hasFresh()) {
+                listCut = observedCut(request.getAbsoluteDeadline(), 10);
+                var r = registration("a", 2);
+                page.setCut(listCut).addMembers(WorkerMemberObservation.newBuilder().setRegistration(r)
+                        .setRegisteredAt(registered).setLease(lease(r, registered, 8, 1, WorkerLifecycle.WORKER_READY)))
+                        .setNextPageToken(ByteString.copyFromUtf8("fixture-page-2"));
+            } else {
+                assertEquals(ByteString.copyFromUtf8("fixture-page-2"), request.getPageToken());
+                var r = registration("b", 3);
+                page.setCut(wrongListCut ? listCut.toBuilder().setApplied(log(11)).build() : listCut)
+                        .addMembers(WorkerMemberObservation.newBuilder().setRegistration(r).setRegisteredAt(registered)
+                                .setLease(lease(r, registered, 9, 2, WorkerLifecycle.WORKER_READY)))
+                        .setCompleteWatchCursor(cursor(wrongListCut ? 11 : 10, 2, 9));
+            }
+            out.onNext(ListWorkersResponse.newBuilder().setPage(page).build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void watchWorkers(WatchWorkersRequest request, StreamObserver<WatchWorkersResponse> out) {
+            watches.incrementAndGet();
+            if (blockWatch) {
+                ((ServerCallStreamObserver<WatchWorkersResponse>) out).setOnCancelHandler(watchCancelled::countDown);
+                watchEntered.countDown();
+                return;
+            }
+            var cut = observedCut(request.getAbsoluteDeadline(), 12);
+            var r = registration("a", 2);
+            if (changedStatic) r = r.toBuilder().setHost("next.example").build();
+            var first = WorkerWatchEvent.newBuilder().setPosition(position(gapWatch ? 4 : 3, 11))
+                    .setLease(lease(r, registered, 11, changedStatic ? 11 : 1,
+                            changedStatic ? WorkerLifecycle.WORKER_REGISTERED : WorkerLifecycle.WORKER_READY))
+                    .setRegistrationChanged(changedStatic);
+            out.onNext(WatchWorkersResponse.newBuilder().setPage(WorkerWatchPage.newBuilder().setCut(cut)
+                    .addEvents(first).setNext(cursor(11, gapWatch ? 4 : 3, 11)).setHasMore(true)).build());
+            if (!gapWatch) {
+                var second = WorkerWatchEvent.newBuilder().setPosition(position(4, 12))
+                        .setLease(lease(r, registered, 12, changedStatic ? 11 : 1, WorkerLifecycle.WORKER_DRAINING))
+                        .setRegistrationChanged(false);
+                out.onNext(WatchWorkersResponse.newBuilder().setPage(WorkerWatchPage.newBuilder().setCut(cut)
+                        .addEvents(second).setNext(cursor(12, 4, 12)).setHasMore(false)).build());
+            }
+            out.onCompleted();
+        }
+    }
+
+    private final class Fixture implements AutoCloseable {
+        final TestTlsAuthority authority;
+        final io.grpc.Server server;
+        final MetaClient client;
+        final FixtureService service = new FixtureService();
+
+        Fixture() throws Exception {
+            authority = new TestTlsAuthority(temporary);
+            var serverIdentity = authority.issue("meta", "localhost", false);
+            var clientIdentity = authority.issue("coordinator", "localhost", false);
+            var ssl = GrpcSslContexts.forServer(serverIdentity.certificateChain().toFile(),
+                    serverIdentity.privateKey().toFile()).trustManager(authority.root().toFile())
+                    .clientAuth(ClientAuth.REQUIRE).build();
+            server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+                    .sslContext(ssl).addService(service).build().start();
+            client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), new byte[]{1}, new byte[]{2},
+                    authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
+                    fingerprint(serverIdentity.certificateChain())));
+        }
+        @Override public void close() throws Exception {
+            client.close();
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            authority.close();
+        }
+    }
+
+    @Test void lostResponseResolvesOnlyOriginalExactReceiptAndExplicitAbsentOrUnavailable() throws Exception {
+        try (var f = new Fixture()) {
+            var request = f.client.prepareWorkerMutation(ROUTE, draft(1));
+            f.service.loseAck = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    () -> f.client.mutateWorker(ROUTE, request)).getStatus().getCode());
+            assertEquals(1, f.service.mutations.get()); // no implicit retry after unknown
+            var actual = f.client.resolveWorkerOperation(ROUTE, resolve(request));
+            assertEquals(f.service.receipts.get(request.getOperationId()), actual.getReceipt());
+            assertEquals(request.getAbsoluteDeadline(), actual.getReceipt().getAbsoluteDeadline());
+            var missing = resolve(request).toBuilder().setOperationId(ByteString.copyFrom(new byte[]{8})).build();
+            assertTrue(f.client.resolveWorkerOperation(ROUTE, missing).hasAbsent());
+            var archive = missing.toBuilder().setOperationId(ByteString.copyFrom(new byte[]{9})).build();
+            assertTrue(f.client.resolveWorkerOperation(ROUTE, archive).hasUnavailable());
+            var wrong = resolve(request).toBuilder().setIntentSha256(DIGEST).build();
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> f.client.resolveWorkerOperation(ROUTE, wrong)).getStatus().getCode());
+            f.service.ephemeralResolve = true;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> f.client.resolveWorkerOperation(ROUTE, resolve(request))).getStatus().getCode());
+            assertEquals(1, f.service.mutations.get());
+        }
+    }
+
+    @Test void actualFixedListAndAcknowledgedWatchAcrossOneSelectedTlsChannel() throws Exception {
+        try (var f = new Fixture()) {
+            var point = GetWorkerRequest.newBuilder().setRoute(WIRE_ROUTE).setWorkerId("a")
+                    .setAbsoluteDeadline(expires()).setExpected(fence(registration("a", 2))).build();
+            assertTrue(f.client.getWorker(ROUTE, point).getObservation().hasFenced());
+            WorkerWatchCursor cursor;
+            try (var list = f.client.listWorkers(ROUTE, listRequest(), 4)) {
+                var first = list.nextPage().getPage();
+                assertTrue(first.hasNextPageToken());
+                var second = list.nextPage().getPage();
+                assertEquals(first.getCut(), second.getCut());
+                cursor = second.getCompleteWatchCursor();
+                assertThrows(IllegalStateException.class, list::nextPage);
+            }
+            assertEquals(2, f.service.lists.get());
+            try (var watch = f.client.watchWorkers(ROUTE, watchRequest(cursor))) {
+                var first = watch.nextPage().getPage();
+                assertTrue(first.getHasMore());
+                assertEquals(cursor, watch.lastApplied());
+                assertThrows(IllegalStateException.class, watch::nextPage);
+                watch.acknowledge(first.getNext());
+                var last = watch.nextPage().getPage();
+                assertFalse(last.getHasMore());
+                watch.acknowledge(last.getNext());
+                assertEquals(last.getNext(), watch.lastApplied());
+                assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                        watch::nextPage).getStatus().getCode());
+            }
+            assertEquals(1, f.service.watches.get());
+        }
+    }
+
+    @Test void changedListCutAndWatchGapFailClosedBeforeCursorAdvance() throws Exception {
+        try (var f = new Fixture()) {
+            f.service.wrongListCut = true;
+            try (var list = f.client.listWorkers(ROUTE, listRequest(), 4)) {
+                list.nextPage();
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        list::nextPage).getStatus().getCode());
+            }
+            assertEquals(2, f.service.lists.get());
+            f.service.gapWatch = true;
+            var prior = cursor(10, 2, 9);
+            try (var watch = f.client.watchWorkers(ROUTE, watchRequest(prior))) {
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        watch::nextPage).getStatus().getCode());
+                assertEquals(prior, watch.lastApplied());
+            }
+            assertEquals(1, f.service.watches.get());
+        }
+    }
+
+    @Test void expiredAndFutureCutsNeverPublishAndExpiredWatchCannotAdvance() throws Exception {
+        try (var f = new Fixture()) {
+            var prior = cursor(10, 2, 9);
+            for (int mode : new int[]{1, 2}) {
+                f.service.cutMode = mode;
+                var point = GetWorkerRequest.newBuilder().setRoute(WIRE_ROUTE).setWorkerId("a")
+                        .setAbsoluteDeadline(expires()).build();
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> f.client.getWorker(ROUTE, point)).getStatus().getCode());
+                try (var list = f.client.listWorkers(ROUTE, listRequest(), 4)) {
+                    assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                            list::nextPage).getStatus().getCode());
+                }
+                try (var watch = f.client.watchWorkers(ROUTE, watchRequest(prior))) {
+                    assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                            watch::nextPage).getStatus().getCode());
+                    assertEquals(prior, watch.lastApplied());
+                }
+            }
+            f.service.cutMode = 3;
+            try (var watch = f.client.watchWorkers(ROUTE, watchRequest(prior))) {
+                var first = watch.nextPage().getPage();
+                assertFalse(new CountDownLatch(1).await(850, TimeUnit.MILLISECONDS));
+                assertThrows(RuntimeException.class, () -> watch.acknowledge(first.getNext()));
+                assertEquals(prior, watch.lastApplied());
+            }
+        }
+    }
+
+    @Test void actualDiscoveryUsesCompleteListAndExactStaticReopenOrInvalidates() throws Exception {
+        try (var f = new Fixture(); var discovery = f.client.registryDiscovery(ROUTE, 1, 1024 * 1024, 4,
+                8 * 1024 * 1024, Duration.ofSeconds(3))) {
+            var before = discovery.resync(Instant.now().plusSeconds(4));
+            assertEquals(2, before.members().size());
+            assertEquals("worker.example", before.members().get("a").registration().registration().getHost());
+            f.service.changedStatic = true;
+            var after = discovery.follow(Instant.now().plusSeconds(4));
+            assertEquals(2, after.members().size());
+            assertEquals("next.example", after.members().get("a").registration().registration().getHost());
+            assertEquals(WorkerRegistryWatchProjection.Lifecycle.DRAINING, after.members().get("a").lease().lifecycle());
+            assertEquals(1, f.service.points.get());
+        }
+        try (var f = new Fixture(); var discovery = f.client.registryDiscovery(ROUTE, 1, 1024 * 1024, 4,
+                8 * 1024 * 1024, Duration.ofSeconds(3))) {
+            discovery.resync(Instant.now().plusSeconds(4));
+            f.service.changedStatic = true;
+            f.service.wrongStatic = true;
+            assertThrows(RuntimeException.class, () -> discovery.follow(Instant.now().plusSeconds(4)));
+            assertTrue(discovery.selected().isEmpty());
+        }
+    }
+
+    @Test void closedDiscoveryCannotRepublishFromBlockedWatch() throws Exception {
+        try (var f = new Fixture(); var discovery = f.client.registryDiscovery(ROUTE, 1, 1024 * 1024, 4,
+                8 * 1024 * 1024, Duration.ofSeconds(3))) {
+            discovery.resync(Instant.now().plusSeconds(4));
+            f.service.blockWatch = true;
+            var executor = Executors.newSingleThreadExecutor();
+            try {
+                var result = executor.submit(() -> assertThrows(RuntimeException.class,
+                        () -> discovery.follow(Instant.now().plusSeconds(4))));
+                assertTrue(f.service.watchEntered.await(2, TimeUnit.SECONDS));
+                discovery.close();
+                assertTrue(f.service.watchCancelled.await(2, TimeUnit.SECONDS));
+                assertNotNull(result.get(2, TimeUnit.SECONDS));
+                assertTrue(discovery.selected().isEmpty());
+                assertThrows(IllegalStateException.class, () -> discovery.resync(Instant.now().plusSeconds(4)));
+            } finally {
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    @Test void actualWorkerSessionUsesExactLostReceiptAndTerminalSameFence() throws Exception {
+        try (var f = new Fixture()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            f.service.loseAck = true;
+            assertThrows(RuntimeException.class, () -> session.register(java.util.Optional.empty(),
+                    Instant.now().plusSeconds(4)));
+            assertTrue(session.unresolved());
+            assertFalse(session.admissionOpen());
+            assertThrows(IllegalStateException.class, () -> session.register(java.util.Optional.empty(),
+                    Instant.now().plusSeconds(4)));
+            assertEquals(1, f.service.mutations.get());
+            var saved = f.service.receipts.values().iterator().next();
+            f.service.receipts.clear();
+            assertTrue(session.resolvePending(Instant.now().plusSeconds(4)).isEmpty());
+            assertTrue(session.unresolved());
+            f.service.receipts.put(saved.getOperationId(), saved);
+            var registered = session.resolvePending(Instant.now().plusSeconds(4)).orElseThrow();
+            assertEquals(WorkerLifecycle.WORKER_REGISTERED, registered.getLifecycle());
+            assertFalse(session.admissionOpen());
+            f.service.loseAck = false;
+            var ready = session.markReady(Instant.now().plusSeconds(4));
+            assertEquals(registered.getFence(), ready.getFence());
+            assertTrue(session.admissionOpen());
+            var renewed = session.renew(Instant.now().plusSeconds(4));
+            assertEquals(ready.getRegistrationRecordSha256(), renewed.getRegistrationRecordSha256());
+            assertTrue(session.admissionOpen());
+            session.beginDrain(Instant.now().plusSeconds(4));
+            assertFalse(session.admissionOpen());
+            session.unregister(Instant.now().plusSeconds(4));
+            assertTrue(session.terminal());
+            assertThrows(IllegalStateException.class, () -> session.renew(Instant.now().plusSeconds(4)));
+            assertEquals(5, f.service.mutations.get());
+        }
+    }
+
+    @Test void taskGateNeverWaitsOnActualInFlightHardMembershipRpc() throws Exception {
+        try (var f = new Fixture()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            session.register(java.util.Optional.empty(), Instant.now().plusSeconds(4));
+            session.markReady(Instant.now().plusSeconds(4));
+            assertTrue(session.admissionOpen());
+            f.service.blockRenew = true;
+            var executor = Executors.newFixedThreadPool(2);
+            try {
+                var renewing = executor.submit(() -> session.renew(Instant.now().plusSeconds(4)));
+                assertTrue(f.service.renewEntered.await(2, TimeUnit.SECONDS));
+                var admitted = executor.submit(session::admissionOpen);
+                assertFalse(admitted.get(300, TimeUnit.MILLISECONDS));
+                f.service.releaseRenew.countDown();
+                assertNotNull(renewing.get(2, TimeUnit.SECONDS));
+                assertTrue(session.admissionOpen());
+            } finally {
+                f.service.releaseRenew.countDown();
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    @Test void closingWatchCancelsActualBlockedTlsReadWithoutDeadlock() throws Exception {
+        try (var f = new Fixture()) {
+            f.service.blockWatch = true;
+            try (var watch = f.client.watchWorkers(ROUTE, watchRequest(cursor(10, 2, 9)))) {
+                var executor = Executors.newSingleThreadExecutor();
+                try {
+                    var result = executor.submit(() -> assertThrows(RuntimeException.class, watch::nextPage));
+                    assertTrue(f.service.watchEntered.await(2, TimeUnit.SECONDS));
+                    watch.close();
+                    assertTrue(f.service.watchCancelled.await(2, TimeUnit.SECONDS));
+                    assertNotNull(result.get(2, TimeUnit.SECONDS));
+                    assertEquals(cursor(10, 2, 9), watch.lastApplied());
+                } finally {
+                    executor.shutdownNow();
+                }
+            }
+        }
+    }
+
+    private static String fingerprint(Path cert) throws Exception {
+        try (var input = Files.newInputStream(cert)) {
+            return Sha256Digests.sha256Hex(CertificateFactory.getInstance("X.509").generateCertificate(input).getEncoded());
+        }
+    }
+}

@@ -1,9 +1,6 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
-import com.google.protobuf.InvalidProtocolBufferException;
-import com.google.protobuf.Message;
-import com.google.protobuf.Descriptors.FieldDescriptor;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
@@ -15,8 +12,6 @@ import org.pangrova.protocol.meta.v1.ReadRoute;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
-import java.util.Arrays;
-import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 
@@ -80,37 +75,7 @@ final class CurrentAnchorReplyCodec {
     static final int MAX_WIRE_BYTES = 16_384;
 
     static ReadCurrentExecutionAnchorResponse parseCanonical(byte[] wire) {
-        if (wire.length > MAX_WIRE_BYTES) {
-            throw new IllegalArgumentException("Meta anchor frame too large");
-        }
-        try {
-            var response = ReadCurrentExecutionAnchorResponse.parseFrom(wire);
-            requireKnown(response);
-            if (!Arrays.equals(wire, response.toByteArray())) {
-                throw new IllegalArgumentException("Noncanonical Meta anchor response");
-            }
-            return response;
-        } catch (InvalidProtocolBufferException failure) {
-            throw new IllegalArgumentException("Malformed Meta response", failure);
-        }
-    }
-
-    private static void requireKnown(Message message) {
-        if (!message.getUnknownFields().asMap().isEmpty()) {
-            throw new IllegalArgumentException("Unknown Meta response fields");
-        }
-        for (var entry : message.getAllFields().entrySet()) {
-            if (entry.getKey().getJavaType() != FieldDescriptor.JavaType.MESSAGE) {
-                continue;
-            }
-            if (entry.getKey().isRepeated()) {
-                for (Object value : (List<?>) entry.getValue()) {
-                    requireKnown((Message) value);
-                }
-            } else {
-                requireKnown((Message) entry.getValue());
-            }
-        }
+        return MetaWireCodec.parseCanonical(wire, ReadCurrentExecutionAnchorResponse.parser(), MAX_WIRE_BYTES);
     }
 
     static Optional<ExecutionAnchor> decode(

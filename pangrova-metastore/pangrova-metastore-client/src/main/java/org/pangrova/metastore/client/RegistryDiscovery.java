@@ -1,0 +1,307 @@
+package org.pangrova.metastore.client;
+
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.GetWorkerRequest;
+import org.pangrova.protocol.meta.v1.ListWorkersRequest;
+import org.pangrova.protocol.meta.v1.RaftLogId;
+import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.StartWorkerList;
+import org.pangrova.protocol.meta.v1.WatchWorkersRequest;
+import org.pangrova.protocol.meta.v1.WorkerLease;
+import org.pangrova.protocol.meta.v1.WorkerMemberObservation;
+import org.pangrova.protocol.meta.v1.WorkerProcessFence;
+import org.pangrova.protocol.meta.v1.WorkerReadCut;
+import org.pangrova.protocol.meta.v1.WorkerWatchCursor;
+import org.pangrova.protocol.meta.v1.WorkerWatchPosition;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Cursor;
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Cut;
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Event;
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Fence;
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Lease;
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Lifecycle;
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.LogId;
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Member;
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Position;
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Route;
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Snapshot;
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.StaticIdentity;
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.StaticRecord;
+
+/**
+ * Actual selected Meta Registry discovery into one advisory immutable topology
+ * projection. No Worker mutation, alternate endpoint, cache authority or synthetic
+ * heartbeat. Existing scheduling must still use the exact strong admission path.
+ */
+public final class RegistryDiscovery implements AutoCloseable {
+    private final MetaClient client;
+    private final MetaRoute route;
+    private final WorkerRegistryWatchProjection projection;
+    private final int pageMembers;
+    private final int pageBytes;
+    private final int maxRoster;
+    private final AtomicBoolean busy = new AtomicBoolean();
+    private boolean closed;
+    private AutoCloseable active;
+
+    RegistryDiscovery(MetaClient client, MetaRoute route, int pageMembers, int pageBytes, int maxRoster,
+                      long maxStaticBytes, Duration maxViewLifetime) {
+        this.client = Objects.requireNonNull(client);
+        this.route = Objects.requireNonNull(route);
+        RegistryReplyCodec.requirePageLimits(pageMembers, pageBytes);
+        if (maxRoster <= 0) throw new IllegalArgumentException("invalid Registry roster limit");
+        this.pageMembers = pageMembers;
+        this.pageBytes = pageBytes;
+        this.maxRoster = maxRoster;
+        projection = new WorkerRegistryWatchProjection(maxRoster, maxStaticBytes, maxViewLifetime);
+    }
+
+    /** Unknown and expired views are absent, not an authoritative empty roster. */
+    public synchronized Optional<Snapshot> selected() {
+        return closed ? Optional.empty() : projection.selected(Instant.now());
+    }
+
+    /** Replace the one advisory view only after a complete authentic fixed List. */
+    public Snapshot resync(Instant deadline) {
+        enter();
+        projection.invalidate();
+        try (RegistryListSession session = client.listWorkers(route, ListWorkersRequest.newBuilder()
+                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setAbsoluteDeadline(at(deadline))
+                .setMaxMembers(pageMembers).setMaxResponseBytes(pageBytes)
+                .setFresh(StartWorkerList.newBuilder()).build(),
+                maxRoster)) {
+            attach(session);
+            boolean first = true;
+            while (true) {
+                var response = session.nextPage();
+                if (!response.hasPage()) throw new IllegalStateException("Registry List requires fresh qualified read");
+                var page = response.getPage();
+                Cut cut = cut(page.getCut());
+                List<Member> members = new ArrayList<>(page.getMembersCount());
+                for (var member : page.getMembersList()) members.add(member(member, page.getCut()));
+                Optional<Cursor> after = page.hasCompleteWatchCursor()
+                        ? Optional.of(cursor(page.getCompleteWatchCursor())) : Optional.empty();
+                synchronized (this) {
+                    requireOpen();
+                    if (first) {
+                        projection.beginList(cut, Instant.now());
+                        first = false;
+                    }
+                    if (!projection.listPage(cut, members, page.hasNextPageToken(), after, Instant.now())) {
+                        throw new IllegalStateException("Registry List projection could not accept exact page");
+                    }
+                    if (after.isPresent()) return selected().orElseThrow();
+                }
+            }
+        } catch (RuntimeException failure) {
+            projection.invalidate();
+            throw failure;
+        } finally {
+            leave();
+        }
+    }
+
+    /**
+     * Follow one complete current Watch cut on the same selected service. If a
+     * static change cannot be reopened exactly or any response is unavailable,
+     * invalidate all candidate state; the caller must perform a fresh List.
+     */
+    public Snapshot follow(Instant deadline) {
+        enter();
+        try {
+            Cursor initial = selected().orElseThrow(() -> new IllegalStateException("Registry resync required"))
+                    .cursor();
+            var request = WatchWorkersRequest.newBuilder().setRoute(CurrentAnchorReplyCodec.encodeRoute(route))
+                    .setAbsoluteDeadline(at(deadline)).setCursor(wireCursor(initial))
+                    .setMaxEvents(pageMembers).setMaxResponseBytes(pageBytes).build();
+            try (RegistryWatchSession session = client.watchWorkers(route, request)) {
+                attach(session);
+                Cursor expected = initial;
+                while (true) {
+                    var response = session.nextPage();
+                    if (!response.hasPage()) throw new IllegalStateException("Registry Watch requires resync");
+                    var page = response.getPage();
+                    List<Event> events = new ArrayList<>(page.getEventsCount());
+                    Map<StaticIdentity, StaticRecord> statics = new HashMap<>();
+                    for (var event : page.getEventsList()) {
+                        Lease lease = lease(event.getLease());
+                        events.add(new Event(position(event.getPosition()), lease, event.getRegistrationChanged()));
+                        if (event.getRegistrationChanged()) {
+                            var staticRecord = reopen(event.getLease(), page.getCut(), deadline).registration();
+                            StaticIdentity key = StaticIdentity.of(lease);
+                            if (statics.putIfAbsent(key, staticRecord) != null) {
+                                throw new IllegalStateException("duplicate static record in Watch page");
+                            }
+                        }
+                    }
+                    Cursor next = cursor(page.getNext());
+                    synchronized (this) {
+                        requireOpen();
+                        try {
+                            if (!projection.watchPage(expected, cut(page.getCut()), events, next, page.getHasMore(),
+                                    statics, Instant.now())) {
+                                throw new IllegalStateException("Registry Watch projection resync required");
+                            }
+                            session.acknowledge(page.getNext());
+                            expected = next;
+                            if (!page.getHasMore()) return selected().orElseThrow();
+                        } catch (RuntimeException failure) {
+                            projection.invalidate();
+                            throw failure;
+                        }
+                    }
+                }
+            }
+        } catch (RuntimeException failure) {
+            projection.invalidate();
+            throw failure;
+        } finally {
+            leave();
+        }
+    }
+
+    /** Fresh original point observation for the exact registered process; not a cached authorization. */
+    public org.pangrova.protocol.meta.v1.GetWorkerResponse point(String id, WorkerProcessFence expected,
+                                                                Instant deadline) {
+        synchronized (this) {
+            if (closed) throw new IllegalStateException("Registry discovery closed");
+        }
+        return client.getWorker(route, GetWorkerRequest.newBuilder()
+                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route))
+                .setWorkerId(id).setExpected(expected).setAbsoluteDeadline(at(deadline)).build());
+    }
+
+    private Member reopen(WorkerLease expected, WorkerReadCut minimum, Instant deadline) {
+        var response = client.getWorker(route, GetWorkerRequest.newBuilder()
+                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route))
+                .setWorkerId(expected.getFence().getIdentity().getWorkerId()).setExpected(expected.getFence())
+                .setMinimumApplied(minimum.getApplied()).setAbsoluteDeadline(at(deadline)).build());
+        if (!response.hasObservation() || !response.getObservation().hasMember()) {
+            throw new IllegalStateException("exact Watch static record no longer available");
+        }
+        var member = member(response.getObservation().getMember(), response.getObservation().getCut());
+        if (!member.registration().fence().equals(fence(expected.getFence()))
+                || member.registration().revision() != expected.getRegistrationRevision()
+                || !member.registration().digest().equals(expected.getRegistrationRecordSha256())) {
+            throw new IllegalStateException("Watch static record changed before qualified point read");
+        }
+        return member;
+    }
+
+    private static Member member(WorkerMemberObservation value, WorkerReadCut cut) {
+        RegistryReplyCodec.requireMember(value, cut);
+        var stat = new StaticRecord(value.getLease().getFence(), value.getLease().getRegistrationRevision(),
+                value.getRegisteredAt(), value.getRegistration());
+        return new Member(stat, lease(value.getLease()));
+    }
+
+    private static Fence fence(WorkerProcessFence value) {
+        return new Fence(WorkerRegistryIntentCodec.identity(value.getIdentity()), value.getGeneration(),
+                value.getFencingToken());
+    }
+
+    private static Lease lease(WorkerLease value) {
+        Lifecycle lifecycle = switch (value.getLifecycle()) {
+            case WORKER_REGISTERED -> Lifecycle.REGISTERED;
+            case WORKER_READY -> Lifecycle.READY;
+            case WORKER_DRAINING -> Lifecycle.DRAINING;
+            case WORKER_RETIRED -> Lifecycle.RETIRED;
+            default -> throw new IllegalArgumentException("unknown Worker lifecycle");
+        };
+        return new Lease(fence(value.getFence()), value.getRevision(), value.getRegistrationRevision(),
+                value.getRegistrationRecordSha256(), lifecycle,
+                CurrentAnchorReplyCodec.decodeInstant(value.getCommittedExpiresAt()));
+    }
+
+    private static Cut cut(WorkerReadCut value) {
+        return new Cut(route(value.getRoute()), value.getGeneration(), value.getActivationVersion(),
+                log(value.getApplied()), CurrentAnchorReplyCodec.decodeInstant(value.getObservedAt()),
+                CurrentAnchorReplyCodec.decodeInstant(value.getExpiresAt()));
+    }
+
+    private static Cursor cursor(WorkerWatchCursor value) {
+        return new Cursor(route(value.getRoute()), value.getGeneration(), value.getActivationVersion(),
+                log(value.getApplied()), value.hasAfter() ? Optional.of(position(value.getAfter())) : Optional.empty(),
+                value.getSealedToken());
+    }
+
+    private static WorkerWatchCursor wireCursor(Cursor value) {
+        var cursor = WorkerWatchCursor.newBuilder().setRoute(wireRoute(value.route()))
+                .setGeneration(value.generation()).setActivationVersion(value.activation())
+                .setApplied(wireLog(value.applied())).setSealedToken(value.sealedToken());
+        value.after().ifPresent(pos -> cursor.setAfter(WorkerWatchPosition.newBuilder().setSequence(pos.sequence())
+                .setProducingLog(wireLog(pos.log()))));
+        return cursor.build();
+    }
+
+    private static Route route(ReadRoute value) {
+        return new Route(value.getClusterIncarnation(), value.getGroupId(), value.getScopeId(),
+                value.getOwnerEpoch(), value.getDirectoryRevision(), value.getAuthorityEpoch());
+    }
+    private static ReadRoute wireRoute(Route value) {
+        return ReadRoute.newBuilder().setClusterIncarnation(value.cluster()).setGroupId(value.group())
+                .setScopeId(value.scope()).setOwnerEpoch(value.ownerEpoch())
+                .setDirectoryRevision(value.directoryRevision())
+                .setAuthorityEpoch(value.authorityEpoch()).build();
+    }
+    private static LogId log(RaftLogId value) {
+        return new LogId(value.getTerm(), value.getNodeId(), value.getIndex());
+    }
+    private static RaftLogId wireLog(LogId value) {
+        return RaftLogId.newBuilder().setTerm(value.term()).setNodeId(value.node()).setIndex(value.index()).build();
+    }
+    private static Position position(WorkerWatchPosition value) {
+        return new Position(value.getSequence(), log(value.getProducingLog()));
+    }
+    private static AnchorInstant at(Instant value) {
+        return AnchorInstant.newBuilder().setEpochSecond(value.getEpochSecond()).setNano(value.getNano()).build();
+    }
+
+    private void enter() {
+        synchronized (this) {
+            if (closed || !busy.compareAndSet(false, true)) {
+                throw new IllegalStateException("Registry discovery busy or closed");
+            }
+        }
+    }
+    private void requireOpen() {
+        if (closed) throw new IllegalStateException("Registry discovery closed");
+    }
+
+    private synchronized void attach(AutoCloseable session) {
+        requireOpen();
+        active = session;
+    }
+    private synchronized void leave() {
+        active = null;
+        busy.set(false);
+    }
+
+    @Override
+    public void close() {
+        AutoCloseable cancel;
+        synchronized (this) {
+            closed = true;
+            projection.invalidate();
+            cancel = active;
+        }
+        if (cancel != null) {
+            try {
+                cancel.close();
+            } catch (Exception failure) {
+                throw new IllegalStateException("Registry discovery session close failed", failure);
+            }
+        }
+    }
+}
