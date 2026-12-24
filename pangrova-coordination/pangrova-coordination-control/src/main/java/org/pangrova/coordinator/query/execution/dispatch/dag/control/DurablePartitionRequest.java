@@ -51,6 +51,11 @@ public final class DurablePartitionRequest {
             plan = new TaskRequestFactory.FrozenStagePlan(bytes);
             reads = stage.pageKind().isRelational() ? RetainedExportReadLayout.freeze(stage, bytes) : null;
         }
+
+        /** Exact already-validated persisted stage plan used by the original task request. */
+        public byte[] canonicalPlanBytes() {
+            return bindings.planBytes();
+        }
     }
 
     /** Builds no alternate protocol: all task security, budgets, options and attempt fields use the common factory. */
