@@ -361,7 +361,8 @@ public final class CoordinatorBootstrap {
         if (generatedOutput != null) query.configureGeneratedValuesOutput(generatedOutput);
         var generatedRead = snapshotGeneratedValuesRead();
         if (generatedRead != null) query.configureGeneratedValuesRead(generatedRead.enrollment());
-        if (icebergOssGeneratedSource != null) query.configureIcebergOssGeneratedSource(icebergOssGeneratedSource);
+        var ossGeneratedSource = snapshotIcebergOssGeneratedSource();
+        if (ossGeneratedSource != null) query.configureIcebergOssGeneratedSource(ossGeneratedSource);
         query.start(processStore == null ? null : processStore.identity());
         var witnessRole = snapshotGeneratedInputWitnessRole();
         if (witnessRole != null) query.installGeneratedInputWitness(witnessRole);
@@ -720,7 +721,8 @@ public final class CoordinatorBootstrap {
                     new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
                             : compactionDeployment.paimonMow()).catalogPolicy(), dynamicHashPlacement,
                     lookupMorPlacement);
-            if (blobExtent != null) nativeDatasetControl.installBlobExtent(blobExtent);
+            var extent = snapshotBlobExtent();
+            if (extent != null) nativeDatasetControl.installBlobExtent(extent);
             if (equalityRead != null) {
                 nativeDatasetControl.installIcebergEqualityRead(equalityRead, nativeReadReceiptPorts);
             }
@@ -1397,6 +1399,14 @@ public final class CoordinatorBootstrap {
         }
         return new org.pangrova.protocol.catalog.LanceOssSelectedReadQualification(
                 acceptance.cohorts(), acceptance.acceptanceSha256(), verified.observedArtifacts().inventorySha256());
+    }
+
+    private synchronized IcebergOssGeneratedSourceQualification snapshotIcebergOssGeneratedSource() {
+        return icebergOssGeneratedSource;
+    }
+
+    private synchronized CoordinatorBlobExtentDeployment snapshotBlobExtent() {
+        return blobExtent;
     }
 
     private synchronized CoordinatorGeneratedValuesReadDeployment snapshotGeneratedValuesRead() {
