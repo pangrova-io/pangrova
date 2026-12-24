@@ -935,8 +935,15 @@ fn stable_blob_row_addresses(fragments: &[Fragment], rows: u64)
         if sequence.len() != physical_rows as u64 || physical_rows > count {
             return Err(invalid("Managed Blob stable row assignment differs"));
         }
-        for offset in 0..physical_rows {
-            let id = sequence.get(offset).ok_or_else(|| invalid("Missing managed Blob stable row ID"))?;
+        // Lance 15's RowIdSequence::get starts at its first encoded segment
+        // on every call. Keep exact physical ordinal semantics, but traverse
+        // the actual original codec once, including sparse or reordered ranges.
+        let mut visited = 0;
+        for (offset, id) in sequence.iter().enumerate() {
+            if offset >= physical_rows {
+                return Err(invalid("Managed Blob stable row assignment differs"));
+            }
+            visited += 1;
             let slot = usize::try_from(id).ok().and_then(|id| addresses.get_mut(id))
                 .ok_or_else(|| invalid("Managed Blob stable row ID differs from initial row domain"))?;
             let location = BlobRowAddress { fragment_id: fragment.id,
@@ -944,6 +951,9 @@ fn stable_blob_row_addresses(fragments: &[Fragment], rows: u64)
             if slot.replace(location).is_some() {
                 return Err(invalid("Managed Blob stable row ID differs from initial row domain"));
             }
+        }
+        if visited != physical_rows {
+            return Err(invalid("Missing managed Blob stable row ID"));
         }
     }
     if addresses.iter().any(Option::is_none) {
@@ -1347,6 +1357,39 @@ pub(crate) mod tests {
         Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema))
     }
 
+    /// Explicitly fragmented legal reverse-order SDK row IDs must not restart
+    /// the codec's segment traversal for each successive physical position.
+    #[test]
+    fn original_stable_row_address_scan_accepts_every_fragmented_id_once() {
+        use lance_table::rowids::{write_row_ids, RowIdSequence};
+        fn make(id: u64, stable: Vec<u64>) -> Fragment {
+            let count = stable.len();
+            let mut sequence = RowIdSequence::new();
+            for id in stable {
+                sequence.extend(RowIdSequence::try_from_iter(std::iter::once(id)).unwrap());
+            }
+            assert_eq!(sequence.len(), count as u64);
+            let mut fragment = Fragment::new(id).with_physical_rows(count);
+            fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&sequence).into()));
+            fragment
+        }
+        let count = MAX_ROWS as u64;
+        let ids = (0..count).rev().collect::<Vec<_>>();
+        let fragment = make(17, ids.clone());
+        let addresses = stable_blob_row_addresses(&[fragment.clone()], count).unwrap();
+        for (id, address) in addresses.into_iter().enumerate() {
+            assert_eq!(address, Some(BlobRowAddress { fragment_id: 17,
+                offset: (MAX_ROWS - 1 - id) as u32 }));
+        }
+        let mut duplicate = ids;
+        duplicate[MAX_ROWS - 1] = 1;
+        assert!(stable_blob_row_addresses(&[make(17, duplicate)], count).is_err());
+        let mut out_of_domain = (0..count).rev().collect::<Vec<_>>();
+        out_of_domain[0] = count;
+        assert!(stable_blob_row_addresses(&[make(17, out_of_domain)], count).is_err());
+        assert!(stable_blob_row_addresses(&[fragment], count + 1).is_err());
+    }
+
     /// Real Lance 15 row-ID codec, with legal arbitrary physical sequences.
     /// This does not claim the production SDK writer emits a reordered CREATE.
     fn verify_stable_blob_address_and_v1_order() {
@@ -1402,6 +1445,7 @@ pub(crate) mod tests {
     #[test]
     fn original_blob_append_preserves_exact_parent_members_and_row_facts() {
         verify_stable_blob_address_and_v1_order();
+        original_stable_row_address_scan_accepts_every_fragmented_id_once();
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
             .enable_all().build().unwrap();
         runtime.block_on(async {
