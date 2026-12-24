@@ -547,7 +547,7 @@ class IndexCommitHandlerStatisticsTest {
         }
 
         @Override
-        public Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getIndexSupport() {
+        public Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getScopedIndexSupport(ConnectorSession session) {
             if (snapshots == null) return Optional.empty();
             return Optional.of(new org.pangrova.connector.api.metadata.ConnectorIndexCapabilities() {
                 @Override

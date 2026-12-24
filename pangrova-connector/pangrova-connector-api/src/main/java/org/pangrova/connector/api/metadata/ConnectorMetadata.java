@@ -397,70 +397,6 @@ public interface ConnectorMetadata
         throw new UnsupportedOperationException("dropTag not supported");
     }
 
-    // --- Index support (additive defaults — no migration required) ---
-
-    /**
-     * Returns the file system accessor for this connector's storage layer.
-     * Used by the indexing module to read/write index files.
-     *
-     * @return the file system accessor, or empty if not supported
-     */
-    default java.util.Optional<org.pangrova.connector.api.index.FileSystemAccessor> getFileSystemAccessor() {
-        return java.util.Optional.empty();
-    }
-
-    /**
-     * Returns the native index evaluator for L1 (format-level) index evaluation.
-     *
-     * @return the native index evaluator, or empty if not supported
-     */
-    default java.util.Optional<org.pangrova.connector.api.index.NativeIndexEvaluator> getNativeIndexEvaluator() {
-        return java.util.Optional.empty();
-    }
-
-    /**
-     * Returns native index capabilities declared by this connector.
-     *
-     * @return list of native index capabilities, empty if none
-     */
-    default java.util.List<org.pangrova.connector.api.index.NativeIndexCapability> nativeIndexCapabilities() {
-        return java.util.List.of();
-    }
-
-    /**
-     * Lists current data file paths for the given table.
-     *
-     * <p>Used by the index garbage collector to detect orphaned index
-     * file mappings. Returns all active data files in a single batch
-     * (not per-file HEAD requests).</p>
-     *
-     * @param catalogName catalog name
-     * @param schemaName  schema name
-     * @param tableName   table name
-     * @return list of data file paths; empty if not supported
-     */
-    default java.util.List<String> listDataFiles(String catalogName, String schemaName, String tableName) {
-        return java.util.List.of();
-    }
-
-    /**
-     * Returns the consolidated index support interface for this connector.
-     *
-     * <p>Connectors that support Pangrova's independent indexing layer override
-     * this to return their {@link org.pangrova.connector.api.metadata.ConnectorIndexCapabilities}
-     * implementation, which bundles all index-related capabilities.</p>
-     *
-     * @return the index support, or empty if not supported
-     */
-    default java.util.Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getIndexSupport() {
-        return java.util.Optional.empty();
-    }
-
-    /** Scope independent index operations to the authenticated catalog session. */
-    default java.util.Optional<ConnectorIndexCapabilities> getScopedIndexSupport(ConnectorSession session) {
-        return getIndexSupport();
-    }
-
     /** Non-index snapshot retention is bound to the current connector session. */
     default java.util.Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider> getRetainedSnapshotPinProvider(
             ConnectorSession session) {
@@ -576,35 +512,6 @@ public interface ConnectorMetadata
     default java.util.Optional<org.pangrova.connector.api.index.SnapshotAwareMetadata> getSnapshotAwareMetadata(
             String schemaName, String tableName) {
         return java.util.Optional.empty();
-    }
-
-    /**
-     * Returns column-level statistics for the specified data files.
-     * Used for L0 partition pruning before L1 index evaluation.
-     *
-     * @param catalogName catalog name
-     * @param schemaName  schema name
-     * @param tableName   table name
-     * @param dataFilePaths data file paths to get statistics for
-     * @return statistics per file, empty list if not supported
-     */
-    default java.util.List<org.pangrova.connector.api.index.statistics.DataFileStatistics> getFileStatistics(
-            String catalogName, String schemaName, String tableName,
-            java.util.List<String> dataFilePaths) {
-        return java.util.List.of();
-    }
-
-    /**
-     * Gets statistics for an accepted snapshot. Snapshot-aware connectors must
-     * read that snapshot, not stamp its identity onto statistics from a newer read.
-     * Callers validate returned snapshot evidence before persisting it.
-     * An unversioned implementation cannot prove an accepted snapshot and must
-     * not be used as a fallback.
-     */
-    default java.util.List<org.pangrova.connector.api.index.statistics.DataFileStatistics> getFileStatistics(
-            String catalogName, String schemaName, String tableName, String snapshotId,
-            java.util.List<String> dataFilePaths) {
-        return java.util.List.of();
     }
 
     // --- Column access validation (additive default — no migration required) ---

@@ -407,6 +407,12 @@ final class RuntimeConnectorFixture implements Connector {
         }
 
         @Override
+        public Optional<ConnectorIndexCapabilities> getScopedIndexSupport(ConnectorSession session) {
+            requireOwner();
+            return Optional.of(new ReaderSupport());
+        }
+
+        @Override
         public Optional<FileSystemAccessor> getFileSystemAccessor() {
             requireOwner();
             return Optional.of(new Accessor());

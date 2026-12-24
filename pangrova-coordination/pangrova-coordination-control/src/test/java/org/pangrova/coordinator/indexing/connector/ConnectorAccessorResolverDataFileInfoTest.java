@@ -133,6 +133,15 @@ class ConnectorAccessorResolverDataFileInfoTest {
     }
 
     @Test
+    void oldIndividualCapabilitiesDoNotBecomeScopedAuthority() {
+        assertThatThrownBy(() -> resolver.resolve(CATALOG)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("FileSystemAccessor");
+        assertThat(resolver.resolveNativeIndexEvaluator(CATALOG)).isNull();
+        assertThat(resolver.resolveNativeCapabilities(CATALOG)).isEmpty();
+        assertThat(resolver.resolveSnapshotAwareMetadata(CATALOG, SCHEMA, TABLE)).isNull();
+    }
+
+    @Test
     void versionlessConnectorCannotSupplyAcceptedSnapshotStatistics() {
         var paths = List.of("/data/orders_001.parquet");
         var versionless = new StubConnectorMetadata();
@@ -190,6 +199,32 @@ class ConnectorAccessorResolverDataFileInfoTest {
             return KNOWN_STATS.stream()
                     .filter(s -> dataFilePaths.contains(s.dataFilePath()))
                     .toList();
+        }
+
+        @Override
+        public Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getIndexSupport() {
+            throw new AssertionError("Legacy consolidated index support must not be used");
+        }
+
+        @Override
+        public Optional<org.pangrova.connector.api.index.FileSystemAccessor> getFileSystemAccessor() {
+            throw new AssertionError("Legacy filesystem accessor must not be used");
+        }
+
+        @Override
+        public Optional<org.pangrova.connector.api.index.NativeIndexEvaluator> getNativeIndexEvaluator() {
+            throw new AssertionError("Legacy evaluator must not be used");
+        }
+
+        @Override
+        public List<org.pangrova.connector.api.index.NativeIndexCapability> nativeIndexCapabilities() {
+            throw new AssertionError("Legacy capability must not be used");
+        }
+
+        @Override
+        public Optional<org.pangrova.connector.api.index.SnapshotAwareMetadata> getSnapshotAwareMetadata(
+                String schemaName, String tableName) {
+            throw new AssertionError("Legacy snapshot accessor must not be used");
         }
 
         // ── Required abstract methods with no-op implementations ──
