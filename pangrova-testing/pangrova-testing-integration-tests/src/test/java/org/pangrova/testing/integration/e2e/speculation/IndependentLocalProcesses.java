@@ -1416,16 +1416,27 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     /** Only after actual typed private output observation, preserve every existing independent release role. */
     void restartWithTypedMaterializedAcceptance(Path report) throws Exception {
+        restartWithTypedMaterializedAcceptance(report, "ICEBERG", artifactRoot);
+    }
+
+    /** Synthetic test-only release enrolls a candidate pair, never an external production signature. */
+    void restartWithIndependentTypedS3TargetFixture(Path report, String targetRoot) throws Exception {
+        restartWithTypedMaterializedAcceptance(report, "ICEBERG:S3:S3:INDEPENDENT_TARGET_V2", targetRoot);
+    }
+
+    private void restartWithTypedMaterializedAcceptance(Path report, String cohort, String targetRoot)
+            throws Exception {
         var registration = acceptedWorkers.get(workerId(1)).request();
         var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
         Path root = Files.createDirectory(workspace.resolve("typed-materialized-release"));
         var added = LocalReleaseEvidence.DATASET.signedArguments(root, artifacts,
-                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), "ICEBERG",
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), cohort,
                 Map.of(TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED, report), inventory);
         var roles = new ArrayList<>(coordinatorReleaseArguments);
         roles.addAll(added);
         restartStageCoordinatorKeepingWorkers(() -> {
             coordinatorQualification = null;
+            artifactRoot = targetRoot;
             coordinatorReleaseArguments = List.copyOf(roles);
         });
     }

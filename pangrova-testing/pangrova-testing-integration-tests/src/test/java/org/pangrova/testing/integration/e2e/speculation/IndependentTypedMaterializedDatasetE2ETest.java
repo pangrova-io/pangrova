@@ -44,6 +44,7 @@ import static org.awaitility.Awaitility.await;
 @Tag("native-runtime-owner")
 class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
     private static final String CATALOG = "typed_source";
+    private static final String TARGET = "typed_target";
     private static final String SOURCE = CATALOG + ".default.typed_vectors";
     private static final String PRIVATE = MaterializedDatasetQualificationMain.DATASET + "_typed_";
     private static final String PUBLIC = "typed_materialized_public";
@@ -55,21 +56,27 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
 
     @Test
     void actualPrivateTypedOutputQualifiesAnIndependentFreshPublicVersion() throws Exception {
-        qualifyTyped(null);
+        qualifyTyped(null, false);
+    }
+
+    @Test
+    void actualTypedDatasetUsesIndependentS3DestinationAndOriginalSource() throws Exception {
+        qualifyTyped(null, true);
     }
 
     @Test
     void privateTypedS3OutputReadsOriginalVersionedOssGeneratedInput(@TempDir Path scratch) throws Exception {
         try (var oss = new GeneratedValuesOssObjects(scratch)) {
-            qualifyTyped(oss);
+            qualifyTyped(oss, false);
         }
     }
 
-    private static void qualifyTyped(GeneratedValuesOssObjects oss) throws Exception {
+    private static void qualifyTyped(GeneratedValuesOssObjects oss, boolean independentTarget) throws Exception {
         try (var provider = new SharedAiProvider(); var storage = IndependentStageStorage.retainedMedia()) {
             try (var processes = IndependentLocalProcesses.indexed(provider.prepare())) {
                 try {
                     processes.allowCatalog(CATALOG);
+                    if (independentTarget) processes.allowCatalog(TARGET);
                     if (oss == null) {
                         processes.configureStageStorage(storage);
                         processes.enableOrdinaryWriteReceipts();
@@ -81,6 +88,10 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                         processes.enrollGeneratedValuesOss(oss);
                     }
                     createS3SourceCatalog(processes, storage);
+                    if (independentTarget) {
+                        createS3Catalog(processes, storage, TARGET, storage.managedBucket());
+                        processes.command("CREATE SCHEMA IF NOT EXISTS " + TARGET + ".default", FLIGHT);
+                    }
                     processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", FLIGHT);
                     processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, content VARCHAR, embedding VECTOR("
                             + DIMENSION + ") GENERATED ALWAYS AS (AI_EMBED('" + SharedAiProvider.EMBEDDING_LOGICAL_MODEL
@@ -133,16 +144,32 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                             "fullArrowSha256", full.arrowSha256(), "rangeArrowSha256", range.arrowSha256(),
                             "emptyArrowSha256", observation.emptyArrowSha256(), "rows", full.rows(),
                             "schema", full.schema().toJson()));
-                    processes.restartWithTypedMaterializedAcceptance(report);
+                    String destination = independentTarget ? TARGET : CATALOG;
+                    if (independentTarget) {
+                        // The test signer only enables the candidate, not a production attestation.
+                        // The output bytes and original source proof below determine the actual result.
+                        processes.restartWithIndependentTypedS3TargetFixture(report,
+                                "s3://" + storage.managedBucket() + "/warehouse/dataset-artifacts");
+                        assertThatThrownBy(() -> publish(processes, snapshots, query, 1))
+                                .hasMessageContaining("independently qualified release");
+                    } else {
+                        processes.restartWithTypedMaterializedAcceptance(report);
+                    }
                     assertThat(new IndependentDatasetSnapshotE2ETest.Api(processes).request("GET", privateUrl, null)
                             .statusCode()).isBetween(400, 599);
-                    publish(processes, snapshots, query, 1);
-                    publish(processes, snapshots, query + " WHERE id=999", 2);
-                    verifyPublic(processes, expected, full);
+                    publish(processes, snapshots, query, 1, destination);
+                    publish(processes, snapshots, query + " WHERE id=999", 2, destination);
+                    var publicManifest = verifyPublic(processes, expected, full, destination, generation.snapshot());
+                    if (independentTarget) {
+                        requireExactS3TypedOutputs(processes, storage, publicManifest,
+                                destination, PUBLIC, storage.managedBucket(), true);
+                        assertThat(verifyPublic(processes, expected, full, destination, generation.snapshot()))
+                                .isEqualTo(publicManifest);
+                    }
                     assertThat(provider.requestCount("/v1/embeddings")).isEqualTo(before);
                     retirePrivate(processes);
                     for (int version : List.of(1, 2)) {
-                        processes.query("ALTER TRAINING DATASET " + CATALOG + ".default." + PUBLIC
+                        processes.query("ALTER TRAINING DATASET " + destination + ".default." + PUBLIC
                                 + " RETIRE VERSION " + version, FLIGHT);
                     }
                     assertThat(processes.reports().forwardingFailures()).isEmpty();
@@ -194,11 +221,16 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
 
     private static void createS3SourceCatalog(IndependentLocalProcesses processes, IndependentStageStorage storage)
             throws Exception {
+        createS3Catalog(processes, storage, CATALOG, storage.sourceBucket());
+    }
+
+    private static void createS3Catalog(IndependentLocalProcesses processes, IndependentStageStorage storage,
+            String name, String bucket) throws Exception {
         var credential = storage.credentials().resolveCredentials();
-        processes.command("CREATE CATALOG " + CATALOG + " WITH ('connector'='iceberg','type'='jdbc',"
+        processes.command("CREATE CATALOG " + name + " WITH ('connector'='iceberg','type'='jdbc',"
                 + "'uri'='" + processes.hostJdbcUrl().replace("'", "''") + "','jdbc.user'='pangrova',"
                 + "'jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
-                + "'warehouse'='s3://" + storage.sourceBucket() + "/warehouse',"
+                + "'warehouse'='s3://" + bucket + "/warehouse',"
                 + "'native.storage.s3.endpoint'='" + storage.directEndpoint() + "',"
                 + "'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
                 + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'='"
@@ -256,6 +288,13 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
     /** Independently verify the separate original S3 output receipts, not the OSS input provider. */
     private static void requireExactS3TypedOutputs(IndependentLocalProcesses processes,
             IndependentStageStorage storage, String manifest) throws Exception {
+        requireExactS3TypedOutputs(processes, storage, manifest, CATALOG, PRIVATE + "rows", storage.sourceBucket(),
+                false);
+    }
+
+    private static void requireExactS3TypedOutputs(IndependentLocalProcesses processes,
+            IndependentStageStorage storage, String manifest, String catalog, String dataset, String bucket, boolean replaceLatest)
+            throws Exception {
         long count = 0;
         long outputRows = 0;
         try (var connection = processes.metadataDataSource().getConnection(); var statement = connection.prepareStatement("""
@@ -265,14 +304,14 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                     AND d.manifest_sha256=? AND d.state='PUBLISHED' AND o.object_role='TABULAR_DATA'
                 """)) {
             statement.setString(1, ProcessSecurityAuthority.TENANT);
-            statement.setString(2, CATALOG);
-            statement.setString(3, PRIVATE + "rows");
+            statement.setString(2, catalog);
+            statement.setString(3, dataset);
             statement.setString(4, manifest);
             try (var rows = statement.executeQuery()) {
                 while (rows.next()) {
                     var uri = java.net.URI.create(rows.getString(1));
                     assertThat(uri.getScheme()).isEqualTo("s3");
-                    assertThat(uri.getHost()).isEqualTo(storage.sourceBucket());
+                    assertThat(uri.getHost()).isEqualTo(bucket);
                     assertThat(uri.getPath()).startsWith("/warehouse/dataset-artifacts/");
                     String version = rows.getString(2);
                     assertThat(version).isNotBlank().isNotEqualTo("null");
@@ -283,6 +322,15 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                     assertThat(actual.response().versionId()).isEqualTo(version);
                     assertThat(actual.asByteArray()).hasSize(Math.toIntExact(size));
                     assertThat(Sha256Digests.sha256Hex(actual.asByteArray())).isEqualTo(rows.getString(4));
+                    if (replaceLatest) {
+                        var replaced = storage.objects().putObject(request -> request.bucket(uri.getHost())
+                                .key(uri.getPath().substring(1)),
+                                software.amazon.awssdk.core.sync.RequestBody.fromBytes(new byte[]{1, 2}));
+                        assertThat(replaced.versionId()).isNotBlank().isNotEqualTo(version);
+                        var historical = storage.objects().getObjectAsBytes(request -> request.bucket(uri.getHost())
+                                .key(uri.getPath().substring(1)).versionId(version));
+                        assertThat(historical.asByteArray()).isEqualTo(actual.asByteArray());
+                    }
                     outputRows += rows.getLong(5);
                     count++;
                 }
@@ -292,12 +340,12 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
         assertThat(outputRows).isEqualTo(TEXT.size());
     }
 
-    private static void verifyPublic(IndependentLocalProcesses processes, Map<Long, List<Integer>> expected,
-            Observation full) throws Exception {
+    private static String verifyPublic(IndependentLocalProcesses processes, Map<Long, List<Integer>> expected,
+            Observation full, String destination, String originalSnapshot) throws Exception {
         try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
             var datasets = client.trainingDatasets();
-            var id = new DatasetVersionId(CATALOG, "default", PUBLIC, 1);
-            var emptyId = new DatasetVersionId(CATALOG, "default", PUBLIC, 2);
+            var id = new DatasetVersionId(destination, "default", PUBLIC, 1);
+            var emptyId = new DatasetVersionId(destination, "default", PUBLIC, 2);
             await("fresh ordinary signed typed outputs").atMost(MaterializedDatasetQualificationMain.TIMEOUT)
                     .untilAsserted(() -> {
                         assertThat(datasets.versionStatus(id).state()).isEqualTo(DatasetVersionState.PUBLISHED);
@@ -316,6 +364,9 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
             var freshEmpty = read(datasets.emptyArrowSchemaStream(reopenedEmpty), COLUMNS, expected);
             assertThat(freshEmpty.rows()).isEmpty();
             assertThat(freshEmpty.schema()).isEqualTo(full.schema());
+            assertThat(status.sourceVersions()).containsExactly(new org.pangrova.common.client.dataset.DatasetVersionStatus.SourceVersion(
+                    SOURCE, "ICEBERG", originalSnapshot));
+            return status.manifestSha256();
         }
     }
 
@@ -403,12 +454,17 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
 
     private static void publish(IndependentLocalProcesses processes, Map<String, String> snapshots, String query,
             int version) throws Exception {
+        publish(processes, snapshots, query, version, CATALOG);
+    }
+
+    private static void publish(IndependentLocalProcesses processes, Map<String, String> snapshots, String query,
+            int version, String destination) throws Exception {
         String definition = JsonMapperFactory.shared().writeValueAsString(Map.of("source_snapshots", snapshots,
                 "source_query", query, "schema", SCHEMA, "lineage", snapshots.keySet(),
                 "retention_until_epoch_ms", Instant.now().plus(Duration.ofMinutes(10)).toEpochMilli(),
                 "read_strategy", "MATERIALIZED"));
-        processes.query("CREATE TRAINING DATASET " + CATALOG + ".default." + PUBLIC + " VERSION " + version
+        processes.query("CREATE TRAINING DATASET " + destination + ".default." + PUBLIC + " VERSION " + version
                 + " AS '" + definition.replace("'", "''") + "'", FLIGHT);
-        processes.query("ALTER TRAINING DATASET " + CATALOG + ".default." + PUBLIC + " PUBLISH VERSION " + version, FLIGHT);
+        processes.query("ALTER TRAINING DATASET " + destination + ".default." + PUBLIC + " PUBLISH VERSION " + version, FLIGHT);
     }
 }

@@ -114,6 +114,21 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write(roles=sorted(capture.ANN_ROLES))
         self.assertEqual(status(), "not-run")
 
+    def test_independent_target_typed_role_has_distinct_result(self):
+        feature = "Typed Dataset on independent S3 destination"
+        _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == feature)
+        self.name = capture.PACKAGE + suite
+        self.path = self.root / f"TEST-{self.name}.xml"
+        self.method = method
+        status = lambda: {row["feature"]: row["status"] for row in capture.matrix(self.args)["features"]}
+        self.write(roles=["coordinator", "cli"])
+        self.assertEqual(status()[feature], "unverified-topology")
+        self.write(roles=sorted(capture.ANN_ROLES))
+        self.assertEqual(status()[feature], "observed-local")
+        self.assertEqual(status()["Typed materialized Dataset on S3"], "not-run")
+        self.write(roles=sorted(capture.ANN_ROLES), outcome="failure")
+        self.assertEqual(status()[feature], "failed")
+
     def test_private_typed_oss_input_never_substitutes_for_public_typed_s3(self):
         private = "Private typed S3 Dataset with OSS generated input"
         public = "Typed materialized Dataset on S3"
