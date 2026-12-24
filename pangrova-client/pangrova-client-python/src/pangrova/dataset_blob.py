@@ -51,7 +51,7 @@ def read_dataset_blob_window_flight(
     client: Client, manifest: SnapshotDatasetManifest, column: str, row_id: int, *,
     offset: int, length: int, timeout: float | None = None,
 ) -> DatasetBlobCell:
-    """Return one detached binary window only after original Flight completion and read close.
+    """Return one detached binary window only after Flight completion, read close and physical drain.
 
     Requires the Arrow extra and a separately qualified Blob Flight Worker. No REST fallback or retry is used.
     """
@@ -64,6 +64,12 @@ def read_dataset_blob_window_flight(
         expires = _snapshot_expiry(response, manifest.manifest_sha256, manifest.retention_until, deadline)
         with _open_dataset_query_stream(client, read_id, response.get("resultEndpoint"), expires, deadline) as stream:
             result = _consume_flight_window(stream, manifest.manifest_sha256, offset, length)
+    # DELETE only accepted the original close intent. For direct results the
+    # server may need that close to release the Worker task; prove actual
+    # retirement on the same query before returning bytes or opening a new window.
+    _check_expiry(expires)
+    _remaining_timeout(deadline)
+    stream._require_drained()
     _check_expiry(expires)
     _remaining_timeout(deadline)
     return result
@@ -87,7 +93,8 @@ def iter_dataset_blob_range_flight(
 
     Supply the original source manifest and cell size from trusted release
     evidence. Every bounded request uses the same immutable Dataset and source
-    commitments and must reach its own terminal state before bytes are yielded.
+    commitments and must reach its own terminal, closed and physically drained
+    state before bytes are yielded.
     The client never falls back to REST or the latest object. A later rejection
     stops consumption; already yielded chunks are not a durable application ACK.
     """

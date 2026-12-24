@@ -12,6 +12,7 @@ ROBOT_CASE = ("test_multimodal_training_cases.MultimodalTrainingCaseTest."
 CORE_SUITES = frozenset({
     "test_client.py", "test_flight.py", "test_sql.py",
     "test_dataset_client.py", "test_files.py", "test_stage.py", "test_dataset_locator.py",
+    "test_dataset_blob.py",
     "test_integration_contract.py", "test_integration_checkpoint.py", "test_integration_output.py",
     "test_integration_multipart_output.py", "test_stage_receipt_roster.py", "test_torch_integration.py",
     "test_torch_collective.py",

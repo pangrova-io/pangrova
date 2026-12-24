@@ -1315,7 +1315,9 @@ The Java SDK validates the binary schema before returning a cursor. For one
 detached result after confirmed completion, use
 `client.trainingDatasets().readBlobWindowFlight(status, window, timeout)`.
 The Python SDK's `pangrova.dataset_blob.read_dataset_blob_window_flight`
-returns the same detached window using the optional Arrow dependency.
+returns the same detached window using the optional Arrow dependency, only
+after the originating query's actual physical drain is confirmed within the
+original admission and operation deadline. A close intent is not enough.
 
 ### Ordinary snapshot read
 

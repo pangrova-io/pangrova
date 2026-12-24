@@ -1041,7 +1041,9 @@ deployed storage counters remain separate gates.
 For an authorized single-source Lance Dataset with the retained Blob Flight
 capability, reopen the exact published manifest and use the source manifest
 commitment, original cell length and stable row ID from trusted release
-evidence. Each window obtains and closes its own authorized read.
+evidence. Each window obtains and closes its own authorized read, then confirms
+physical drain on that exact original query before returning bytes or opening
+the next window. An accepted close alone is not evidence of physical drain.
 
 ```python
 from pangrova.dataset_blob import iter_dataset_blob_range_flight

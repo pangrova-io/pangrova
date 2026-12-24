@@ -1227,6 +1227,20 @@ class QueryBatchStream:
             raise
         return batch
 
+    def _require_drained(self) -> QueryStatus:
+        """Observe physical retirement of the same already-consumed query."""
+        terminal = self._terminal
+        if terminal is None:
+            raise ProtocolError("Result has no original terminal receipt")
+        if not terminal.drained:
+            observed = self._query._wait_deadline("DRAINED", self._deadline)
+            _require_success(observed)
+            if observed.disposition != terminal.disposition or observed.endpoint != terminal.endpoint:
+                raise ProtocolError("Original result drain differs from its admitted terminal receipt")
+            self._terminal = observed
+            return observed
+        return terminal
+
     def close(self) -> None:
         if not self._closed:
             self._closed = True

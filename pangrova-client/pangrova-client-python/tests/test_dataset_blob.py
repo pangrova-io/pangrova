@@ -112,7 +112,11 @@ class DatasetBlobTest(unittest.TestCase):
             (204, None) if method == "DELETE" else
             (200, {"readId": "fixture-blob", "manifestSha256": self.manifest, "resultEndpoint": endpoint,
                    "admissionDeadlineEpochMs": snapshot.retention_until_epoch_ms - 1000}))
-        marker = object()
+        class Marker:
+            def _require_drained(marker):
+                self.assertEqual([method for method, _, _, _ in fixture.requests], ["POST", "DELETE"])
+
+        marker = Marker()
         expected = DatasetBlobCell(self.source, 3, b"xy")
 
         @contextmanager
@@ -221,7 +225,8 @@ class DatasetBlobTest(unittest.TestCase):
             pa.field("source_manifest_sha256", pa.binary(), nullable=False),
             pa.field("size_bytes", pa.int64()), pa.field("data", pa.binary()),
         ])
-        for scenario in ("complete", "changed-source", "revoked"):
+        for scenario in ("complete", "changed-source", "revoked", "delayed-drain",
+                         "unknown-drain", "changed-drain", "never-drained"):
             with self.subTest(scenario=scenario):
                 window_tickets = {}
 
@@ -239,6 +244,7 @@ class DatasetBlobTest(unittest.TestCase):
                 fixture = CoordinatorFixture()
                 endpoints = {}
                 closed = []
+                drain_queries = []
 
                 def respond(method, path, body):
                     if method == "POST":
@@ -260,8 +266,26 @@ class DatasetBlobTest(unittest.TestCase):
                         closed.append(path.rsplit("/", 1)[-1])
                         return 204, None
                     read_id = path.split("/")[-2]
-                    return 200, {"query_id": read_id, "state": "FINISHED", "drained": True, "version": 1,
-                                 "result_disposition": "STREAM", "result_endpoint": endpoints[read_id]}
+                    endpoint = endpoints[read_id]
+                    drains = scenario in ("delayed-drain", "unknown-drain", "changed-drain",
+                                         "never-drained") and read_id == "blob-1"
+                    if drains:
+                        if "until=DRAINED" not in path:
+                            return 200, {"query_id": read_id, "state": "FINISHED", "drained": False,
+                                         "version": 1, "result_disposition": "STREAM", "result_endpoint": endpoint}
+                        self.assertEqual(closed, ["blob-1"])
+                        self.assertIn("afterVersion=1", path)
+                        drain_queries.append(read_id)
+                        if scenario == "unknown-drain":
+                            return 404, {"message": "original drain unavailable"}
+                        if scenario == "changed-drain":
+                            endpoint = dict(endpoint, ticket="unrelated-result")
+                        if scenario == "never-drained" or (scenario == "delayed-drain" and len(drain_queries) == 1):
+                            return 200, {"query_id": read_id, "state": "FINISHED", "drained": False,
+                                         "version": 1, "result_disposition": "STREAM", "result_endpoint": endpoint}
+                    return 200, {"query_id": read_id, "state": "FINISHED", "drained": True,
+                                 "version": 2 if drains else 1,
+                                 "result_disposition": "STREAM", "result_endpoint": endpoint}
 
                 fixture.override = respond
                 try:
@@ -269,18 +293,34 @@ class DatasetBlobTest(unittest.TestCase):
                             url, ca_file=str(cert), flight_ca_file=str(cert)) as client:
                         stream = iter_dataset_blob_range_flight(client, snapshot, "payload", 9, start=start,
                                                                stop=start+len(payload), expected_size_bytes=size,
-                                                               source_manifest_sha256=self.source, window_bytes=3)
-                        first = next(stream)
-                        self.assertEqual((first.start, first.stop, first.data), (start, start+3, b"abc"))
-                        self.assertEqual(closed, ["blob-1"])
-                        if scenario == "complete":
-                            self.assertEqual(b"".join(chunk.data for chunk in stream), b"defgh")
-                            self.assertEqual(closed, ["blob-1", "blob-2", "blob-3"])
-                        else:
-                            with self.assertRaisesRegex(PangrovaError, "source changed|revoked"):
+                                                               source_manifest_sha256=self.source, window_bytes=3,
+                                                               timeout=2 if scenario == "never-drained" else 10)
+                        if scenario == "never-drained":
+                            with self.assertRaisesRegex((TimeoutError, PangrovaError), "deadline"):
                                 next(stream)
-                            self.assertEqual(closed, ["blob-1", "blob-2"] if scenario == "changed-source"
-                                             else ["blob-1"])
+                            self.assertEqual(closed, ["blob-1"])
+                            self.assertTrue(drain_queries)
+                            self.assertEqual(len(endpoints), 1)
+                        elif scenario in ("unknown-drain", "changed-drain"):
+                            with self.assertRaisesRegex(PangrovaError, "original drain unavailable|drain differs"):
+                                next(stream)
+                            self.assertEqual(closed, ["blob-1"])
+                            self.assertEqual(drain_queries, ["blob-1"])
+                            self.assertEqual(len(endpoints), 1)
+                        else:
+                            first = next(stream)
+                            self.assertEqual((first.start, first.stop, first.data), (start, start+3, b"abc"))
+                            self.assertEqual(closed, ["blob-1"])
+                            if scenario == "delayed-drain":
+                                self.assertEqual(drain_queries, ["blob-1", "blob-1"])
+                            if scenario in ("complete", "delayed-drain"):
+                                self.assertEqual(b"".join(chunk.data for chunk in stream), b"defgh")
+                                self.assertEqual(closed, ["blob-1", "blob-2", "blob-3"])
+                            else:
+                                with self.assertRaisesRegex(PangrovaError, "source changed|revoked"):
+                                    next(stream)
+                                self.assertEqual(closed, ["blob-1", "blob-2"] if scenario == "changed-source"
+                                                 else ["blob-1"])
                 finally:
                     server.shutdown()
                 self.assertTrue(all(not path.endswith("/blob-window") for _, path, _, _ in fixture.requests))
