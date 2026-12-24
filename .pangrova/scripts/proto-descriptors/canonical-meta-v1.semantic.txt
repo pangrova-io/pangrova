@@ -1,0 +1,208 @@
+# Canonical FileDescriptorSet text format v1
+file {
+  name: "pangrova/protocol/meta/v1/meta_types.proto"
+  package: "pangrova.protocol.meta.v1"
+  message_type {
+    name: "ReadRoute"
+    field { name: "cluster_incarnation" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "clusterIncarnation" }
+    field { name: "group_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "groupId" }
+    field { name: "scope_id" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeId" }
+    field { name: "owner_epoch" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "ownerEpoch" proto3_optional: true }
+    field { name: "directory_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "directoryRevision" proto3_optional: true }
+    field { name: "authority_epoch" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "authorityEpoch" proto3_optional: true }
+    oneof_decl { name: "_owner_epoch" }
+    oneof_decl { name: "_directory_revision" }
+    oneof_decl { name: "_authority_epoch" }
+  }
+  message_type {
+    name: "AnchorInstant"
+    field { name: "epoch_second" number: 1 label: LABEL_OPTIONAL type: TYPE_SINT64 oneof_index: 0 json_name: "epochSecond" proto3_optional: true }
+    field { name: "nano" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "nano" proto3_optional: true }
+    oneof_decl { name: "_epoch_second" }
+    oneof_decl { name: "_nano" }
+  }
+  message_type {
+    name: "RaftLogId"
+    field { name: "term" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "term" proto3_optional: true }
+    field { name: "node_id" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "nodeId" proto3_optional: true }
+    field { name: "index" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "index" proto3_optional: true }
+    oneof_decl { name: "_term" }
+    oneof_decl { name: "_node_id" }
+    oneof_decl { name: "_index" }
+  }
+  message_type {
+    name: "RaftVote"
+    field { name: "term" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "term" proto3_optional: true }
+    field { name: "node_id" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "nodeId" proto3_optional: true }
+    field { name: "committed" number: 3 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 2 json_name: "committed" proto3_optional: true }
+    oneof_decl { name: "_term" }
+    oneof_decl { name: "_node_id" }
+    oneof_decl { name: "_committed" }
+  }
+  options { java_package: "org.pangrova.protocol.meta.v1" java_multiple_files: true }
+  syntax: "proto3"
+}
+file {
+  name: "pangrova/protocol/meta/v1/meta_peer.proto"
+  package: "pangrova.protocol.meta.v1"
+  dependency: "pangrova/protocol/meta/v1/meta_types.proto"
+  message_type {
+    name: "PeerRoute"
+    field { name: "cluster_incarnation" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "clusterIncarnation" }
+    field { name: "group_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "groupId" }
+    field { name: "sender_node_id" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "senderNodeId" proto3_optional: true }
+    field { name: "target_node_id" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "targetNodeId" proto3_optional: true }
+    field { name: "sender_storage_generation" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "senderStorageGeneration" proto3_optional: true }
+    field { name: "target_storage_generation" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "targetStorageGeneration" proto3_optional: true }
+    field { name: "membership_revision" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 4 json_name: "membershipRevision" proto3_optional: true }
+    oneof_decl { name: "_sender_node_id" }
+    oneof_decl { name: "_target_node_id" }
+    oneof_decl { name: "_sender_storage_generation" }
+    oneof_decl { name: "_target_storage_generation" }
+    oneof_decl { name: "_membership_revision" }
+  }
+  message_type {
+    name: "PeerVoteRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerRoute" json_name: "route" }
+    field { name: "vote" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftVote" json_name: "vote" }
+    field { name: "last_log_id" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "lastLogId" }
+    field { name: "leadership_transfer_from" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftVote" json_name: "leadershipTransferFrom" }
+  }
+  message_type {
+    name: "PeerVoteResponse"
+    field { name: "vote" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftVote" json_name: "vote" }
+    field { name: "vote_granted" number: 2 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 0 json_name: "voteGranted" proto3_optional: true }
+    field { name: "last_log_id" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "lastLogId" }
+    oneof_decl { name: "_vote_granted" }
+  }
+  message_type {
+    name: "EncodedEntry"
+    field { name: "index" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "index" proto3_optional: true }
+    field { name: "canonical_entry" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalEntry" }
+    oneof_decl { name: "_index" }
+  }
+  message_type {
+    name: "PeerAppendRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerRoute" json_name: "route" }
+    field { name: "vote" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftVote" json_name: "vote" }
+    field { name: "previous_log_id" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "previousLogId" }
+    field { name: "entries" number: 4 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.EncodedEntry" json_name: "entries" }
+    field { name: "leader_commit" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "leaderCommit" }
+  }
+  message_type {
+    name: "PeerAppendAccepted"
+    field { name: "last_accepted" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "lastAccepted" }
+  }
+  message_type {
+    name: "PeerConflictHint"
+    field { name: "log_ids" number: 1 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "logIds" }
+  }
+  message_type {
+    name: "PeerAppendConflict"
+    field { name: "log_id" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "logId" }
+    field { name: "hint" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerConflictHint" json_name: "hint" }
+  }
+  message_type {
+    name: "PeerAppendResponse"
+    field { name: "accepted" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerAppendAccepted" oneof_index: 0 json_name: "accepted" }
+    field { name: "conflict" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerAppendConflict" oneof_index: 0 json_name: "conflict" }
+    field { name: "higher_vote" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftVote" oneof_index: 0 json_name: "higherVote" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "PeerSnapshotHeader"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerRoute" json_name: "route" }
+    field { name: "vote" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftVote" json_name: "vote" }
+    field { name: "last_log_id" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "lastLogId" }
+    field { name: "canonical_stored_membership" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalStoredMembership" }
+    field { name: "canonical_snapshot_manifest" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalSnapshotManifest" }
+    field { name: "artifact_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "artifactBytes" proto3_optional: true }
+    field { name: "artifact_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "artifactSha256" }
+    oneof_decl { name: "_artifact_bytes" }
+  }
+  message_type {
+    name: "PeerSnapshotChunk"
+    field { name: "offset" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "offset" proto3_optional: true }
+    field { name: "data" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "data" }
+    oneof_decl { name: "_offset" }
+  }
+  message_type {
+    name: "PeerSnapshotFrame"
+    field { name: "header" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerSnapshotHeader" oneof_index: 0 json_name: "header" }
+    field { name: "chunk" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PeerSnapshotChunk" oneof_index: 0 json_name: "chunk" }
+    oneof_decl { name: "value" }
+  }
+  message_type {
+    name: "PeerSnapshotResponse"
+    field { name: "vote" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftVote" json_name: "vote" }
+  }
+  service {
+    name: "MetaPeerService"
+    method { name: "Vote" input_type: ".pangrova.protocol.meta.v1.PeerVoteRequest" output_type: ".pangrova.protocol.meta.v1.PeerVoteResponse" }
+    method { name: "PreVote" input_type: ".pangrova.protocol.meta.v1.PeerVoteRequest" output_type: ".pangrova.protocol.meta.v1.PeerVoteResponse" }
+    method { name: "AppendEntries" input_type: ".pangrova.protocol.meta.v1.PeerAppendRequest" output_type: ".pangrova.protocol.meta.v1.PeerAppendResponse" }
+    method { name: "InstallSnapshot" input_type: ".pangrova.protocol.meta.v1.PeerSnapshotFrame" output_type: ".pangrova.protocol.meta.v1.PeerSnapshotResponse" client_streaming: true }
+  }
+  options { java_package: "org.pangrova.protocol.meta.v1" java_multiple_files: true }
+  syntax: "proto3"
+}
+file {
+  name: "pangrova/protocol/meta/v1/meta_service.proto"
+  package: "pangrova.protocol.meta.v1"
+  dependency: "pangrova/protocol/meta/v1/meta_types.proto"
+  message_type {
+    name: "ReadCurrentExecutionAnchorRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "execution_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "absolute_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "minimum_applied_revision" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "minimumAppliedRevision" proto3_optional: true }
+    oneof_decl { name: "_minimum_applied_revision" }
+  }
+  message_type {
+    name: "CurrentExecutionAnchor"
+    field { name: "execution_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "owner_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ownerId" }
+    field { name: "owner_incarnation" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ownerIncarnation" }
+    field { name: "fencing_token" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "fencingToken" proto3_optional: true }
+    field { name: "acquired_at" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "acquiredAt" }
+    field { name: "expires_at" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+    oneof_decl { name: "_fencing_token" }
+  }
+  message_type { name: "CurrentAnchorAbsent" }
+  message_type {
+    name: "CurrentAnchorObservation"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "applied_revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "appliedRevision" proto3_optional: true }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "live" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentExecutionAnchor" oneof_index: 0 json_name: "live" }
+    field { name: "absent" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorAbsent" oneof_index: 0 json_name: "absent" }
+    field { name: "execution_id" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    oneof_decl { name: "value" }
+    oneof_decl { name: "_applied_revision" }
+  }
+  message_type {
+    name: "CurrentAnchorUnavailable"
+    field { name: "reason" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.CurrentAnchorUnavailable.Reason" json_name: "reason" }
+    enum_type {
+      name: "Reason"
+      value { name: "REASON_UNSPECIFIED" number: 0 }
+      value { name: "NO_QUORUM" number: 1 }
+      value { name: "UNAVAILABLE" number: 2 }
+      value { name: "STALE_ROUTE" number: 3 }
+      value { name: "PERMISSION_DENIED" number: 4 }
+      value { name: "DEADLINE_EXCEEDED" number: 5 }
+    }
+  }
+  message_type {
+    name: "ReadCurrentExecutionAnchorResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  service {
+    name: "ExecutionAnchorReadService"
+    method { name: "ReadCurrentExecutionAnchor" input_type: ".pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorRequest" output_type: ".pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorResponse" }
+  }
+  options { java_package: "org.pangrova.protocol.meta.v1" java_multiple_files: true }
+  syntax: "proto3"
+}

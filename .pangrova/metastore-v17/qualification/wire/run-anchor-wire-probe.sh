@@ -32,15 +32,17 @@ mkdir -p "$OUT"
 [[ -z "$(find "$OUT" -mindepth 1 -maxdepth 1 -print -quit)" ]] || { echo 'Output directory must be empty'; exit 1; }
 OUT="$(cd "$OUT" && pwd)"
 mkdir -p "$OUT"/{java-generated,grpc-java-generated,rust-generated,grpc-rust-generated,classes,original}
-proto="$here/proto/pangrova/protocol/meta/v1/execution_anchor_read.proto"
-"$PROTOC" -I "$here/proto" --java_out="$OUT/java-generated" --descriptor_set_out="$OUT/anchor.descriptor" --include_imports "$proto"
+proto_root="$SOURCE_REPO/pangrova-protocol/src/main/proto"
+proto="$proto_root/pangrova/protocol/meta/v1/meta_service.proto"
+types="$proto_root/pangrova/protocol/meta/v1/meta_types.proto"
+"$PROTOC" -I "$proto_root" --java_out="$OUT/java-generated" --descriptor_set_out="$OUT/anchor.descriptor" --include_imports "$proto" "$types"
 python3 - "$OUT/anchor.descriptor" <<'DESCHECK'
 import hashlib, pathlib, sys
-expected = "d05275c7c28d3ac764cdf51134eb57acfdb6e54e213688ecc464f6ab82ff78f7"
+expected = "932860c344e11c57dbff3d3cd2539acd38cb7fd1c69a4393116b6a3366c2ed94"
 if hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() != expected:
-    raise SystemExit("Isolated descriptor mismatch")
+    raise SystemExit("Canonical Meta anchor descriptor mismatch")
 DESCHECK
-"$PROTOC" -I "$here/proto" --plugin=protoc-gen-grpc-java="$PROTOC_GEN_GRPC_JAVA" --grpc-java_out="$OUT/grpc-java-generated" "$proto"
+"$PROTOC" -I "$proto_root" --plugin=protoc-gen-grpc-java="$PROTOC_GEN_GRPC_JAVA" --grpc-java_out="$OUT/grpc-java-generated" "$proto"
 for path in \
   pangrova-common/src/main/java/org/pangrova/common/api/annotation/Stable.java \
   pangrova-common/src/main/java/org/pangrova/common/validation/Preconditions.java \
@@ -55,9 +57,9 @@ java_sources=()
 mapfile_compat < <(find "$OUT/grpc-java-generated" -name '*.java' | sort)
 "$JAVA_HOME/bin/javac" --release 17 -cp "$OUT/classes:$PROTOBUF_JAVA_JAR:$GRPC_JAVA_CP" -d "$OUT/classes" "${java_sources[@]}"
 "$RUSTC" --edition=2021 "$here/gen.rs" -L "dependency=$RUST_DEPS" --extern "prost_build=$PROST_BUILD_RLIB" -o "$OUT/gen"
-"$OUT/gen" "$proto" "$here/proto" "$OUT/rust-generated"
+"$OUT/gen" "$proto" "$proto_root" "$OUT/rust-generated"
 "$RUSTC" --edition=2021 "$here/gen_grpc.rs" -L "dependency=$RUST_DEPS" --extern "tonic_prost_build=$TONIC_PROST_BUILD_RLIB" -o "$OUT/gen-grpc"
-"$OUT/gen-grpc" "$proto" "$here/proto" "$OUT/grpc-rust-generated"
+"$OUT/gen-grpc" "$proto" "$proto_root" "$OUT/grpc-rust-generated"
 "$RUSTC" --edition=2021 --crate-name anchor_grpc --crate-type lib --emit=metadata -D warnings -L "dependency=$RUST_DEPS" --extern "prost=$PROST_RLIB" --extern "tonic=$TONIC_RLIB" --extern "tonic_prost=$TONIC_PROST_RLIB" "$OUT/grpc-rust-generated/pangrova.protocol.meta.v1.rs" -o "$OUT/anchor-grpc.rmeta"
 cp "$here/anchor_wire_oracle.rs" "$OUT/anchor_wire_oracle.rs"
 "$RUSTC" --edition=2021 "$OUT/anchor_wire_oracle.rs" -D warnings -L "dependency=$RUST_DEPS" --extern "prost=$PROST_RLIB" -o "$OUT/anchor-wire-oracle"

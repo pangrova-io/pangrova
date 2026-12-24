@@ -18,11 +18,14 @@ base=21d5bdfc80b46f3a6c75f0af0f29e894badd2674
 [[ "$("$PROTOC" --version)" == 'libprotoc 36.2' ]]
 [[ "$("$RUSTC" --version)" == 'rustc 1.98.1 '* ]]
 [[ "$("$JAVA_HOME/bin/javac" -version)" == 'javac 17.'* ]]
-anchor="$shared/proto/pangrova/protocol/meta/v1/execution_anchor_read.proto"
-python3 - "$R0_LOCK" "$anchor" "$shared/AnchorWireOracle.java" <<'CHECK'
+proto_root="$SOURCE_REPO/pangrova-protocol/src/main/proto"
+anchor="$proto_root/pangrova/protocol/meta/v1/meta_service.proto"
+types="$proto_root/pangrova/protocol/meta/v1/meta_types.proto"
+python3 - "$R0_LOCK" "$anchor" "$types" "$shared/AnchorWireOracle.java" <<'CHECK'
 import hashlib, pathlib, sys
 expected = ("47b81c7b392c15c10f58b0208d5960c2a5245cece994958d1a2ac3173b2be4b2",
-            "2c6a1d7c7c246e94c9de141457d87883a763e404e878be0f20beba1b492576da",
+            "25f4d331d3231469533bc3ce405f5bf17a943e4861966648ffeca44a5a7adc90",
+            "afbf992d1f11432d40d334fd10b6b38806f6cb15cf8b1582d941f91eebf68d97",
             "aa5f5bd17e6f3c7cd6587fb72f8f1711913d3685fd297d4021ce32a7667c7e3e")
 for path, digest in zip(sys.argv[1:], expected):
     if hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest() != digest:
@@ -34,13 +37,13 @@ OUT="$(cd "$OUT" && pwd)"
 mkdir -p "$OUT"/{java-generated,rust-generated,classes,original,results,tmp}
 export TMPDIR="$OUT/tmp"
 fixture="$here/proto/pangrova/protocol/meta/v1/worker_contract_fixture.proto"
-"$PROTOC" -I "$here/proto" -I "$shared/proto" --java_out="$OUT/java-generated" --descriptor_set_out="$OUT/results/worker.descriptor" --include_imports "$fixture" "$anchor"
+"$PROTOC" -I "$here/proto" -I "$proto_root" --java_out="$OUT/java-generated" --descriptor_set_out="$OUT/results/worker.descriptor" --include_imports "$fixture" "$anchor" "$types"
 # Descriptor includes both file entries because anchor is also requested for Java generation.
 # Compare descriptor of fixture+import only (same official canonical source order as frozen evidence).
-"$PROTOC" -I "$here/proto" -I "$shared/proto" --descriptor_set_out="$OUT/results/worker.descriptor" --include_imports "$fixture"
+"$PROTOC" -I "$here/proto" -I "$proto_root" --descriptor_set_out="$OUT/results/worker.descriptor" --include_imports "$fixture"
 python3 - "$OUT/results/worker.descriptor" <<'CHECK'
 import hashlib, pathlib, sys
-if hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() != "3cd41426a85f7d16eb8ab33a49b24696203942b0f469a731833443d44f0b8cb1":
+if hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() != "e6e0df72ec474ef50971f2c8a3dcd8927b5713856c186cf9d1aab7d6e40da393":
     raise SystemExit("Worker descriptor mismatch")
 CHECK
 while IFS=$'\t' read -r blob path; do
@@ -63,7 +66,7 @@ put("reverse.args",["-cp",str(out/"classes")+":"+cp,"WorkerWireOracle","check",o
 ARGS
 "$JAVA_HOME/bin/javac" @"$OUT/compile.args"
 "$RUSTC" --edition=2021 -D warnings "$here/gen.rs" -L "dependency=$RUST_DEPS" --extern "prost_build=$PROST_BUILD_RLIB" -o "$OUT/gen"
-"$OUT/gen" "$here/proto" "$shared/proto" "$OUT/rust-generated" "$fixture" "$anchor"
+"$OUT/gen" "$here/proto" "$proto_root" "$OUT/rust-generated" "$fixture" "$anchor"
 cp "$here/worker_wire_oracle.rs" "$OUT/worker_wire_oracle.rs"
 "$RUSTC" --edition=2021 -D warnings "$OUT/worker_wire_oracle.rs" -L "dependency=$RUST_DEPS" --extern "prost=$PROST_RLIB" -o "$OUT/worker-wire-oracle"
 "$JAVA_HOME/bin/java" @"$OUT/java.args"

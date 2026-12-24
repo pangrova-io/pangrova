@@ -1,11 +1,13 @@
 # V17 S05 isolated current execution-anchor wire candidate
 
-This is **test-only preparatory evidence**, not the product IDL, a production
-service, a new metadata authority, S05 completion, or a substitute for original
-transaction guards. The eventual product protocol belongs to the existing single
-`pangrova-protocol/src/main/proto/pangrova/protocol/meta/v1/` tree, after the
-S02/S03/S04 gates. Do not keep a competing test-source protocol when the exact
-candidate is promoted; move it and update the existing descriptor gates.
+This remains **qualification evidence**, not a deployed service or proof of
+a current actor/authority. The sole product IDL is now the original root
+`pangrova-protocol/src/main/proto/pangrova/protocol/meta/v1/` namespace:
+`meta_types.proto`, `meta_service.proto` and isolated peer-role
+`meta_peer.proto`. The former local S05 anchor schema is removed; these
+runners generate from the same canonical source. Existing semantic field
+numbers/reciprocal vectors remain exact. Peer service is separate to prevent
+client-role dispatch to Raft operations.
 
 ## Original contract and proposed wire boundaries
 
@@ -57,8 +59,8 @@ unknown fields because it retains them while Prost discards them. The actual
 future bounded gRPC marshaller/codec must perform this check on **raw bytes
 before** the standard generated decoder can merge duplicates or discard
 unknowns. Merely compiling ordinary grpc-java/Tonic service stubs does not
-implement that prerequisite. Future protocol compatibility must be explicitly
-negotiated and tested; this is not a general canonical hash for mutations.
+implement that prerequisite. There is no runtime backward-compatibility decoder; this is not a general
+canonical hash for mutations.
 
 Candidate resource bounds are 16 KiB raw frame, 4096 UTF-8 bytes per text ID,
 and 128 bytes per opaque route ID. These are explicit qualification limits,
@@ -71,8 +73,13 @@ Tonic0.14.11 Rust metadata compile. Independently constructed 54 Java and 54
 Rust vectors each pass their own validator and reciprocal other-language decode
 (no skipped cases); the complete encodings are byte identical (SHA-256 `740dfa5c5c8ee87849ff2094443f962bdfaaf014f067e4e83eb85452cd73b2dd`).
 The golden TSV uses an explicit `-` only for an empty wire byte array; the actual encoded bytes remain unchanged.
-The exact isolated descriptor SHA-256 is
-`d05275c7c28d3ac764cdf51134eb57acfdb6e54e213688ecc464f6ab82ff78f7`. Vectors include
+The historical isolated descriptor SHA-256 was
+`d05275c7c28d3ac764cdf51134eb57acfdb6e54e213688ecc464f6ab82ff78f7`.
+The now-canonical anchor descriptor SHA-256 is
+`932860c344e11c57dbff3d3cd2539acd38cb7fd1c69a4393116b6a3366c2ed94`; the full Meta v1
+repository descriptor is `d0a18fc1455fb635d969ca341f8b97d5ce44992a62b0e5564b1d0f56f49bc4bb`.
+The current canonical replay passed all 54 in each direction and the original
+sealed payload TSV is byte-identical. Vectors include
 high unsigned revision/epoch values, original signed `Long.MAX_VALUE` token,
 sub-microsecond precision and explicit zero, Unicode/non-ASCII identity,
 authoritative absence vs no quorum, wrong owner scope, expired-at-observation,
@@ -90,7 +97,7 @@ creates outputs only in a requested empty `OUT` directory. Set the executable
 and dependency variables listed in `run-anchor-wire-probe.sh`, using the existing
 pinned R0 dependencies and toolchain, and `SOURCE_REPO` to the original Git
 checkout. Then run `bash run-anchor-wire-probe.sh`. It generates both language
-bindings from this single isolated proto, compiles original anchor source from
+types from the single canonical product schema, compiles original anchor source from
 the immutable base, compiles the generated service stubs, executes both
 independent vector generators and checks both reciprocal decodes and the sealed
 `golden-vectors.tsv`. No certificates, private paths, binaries or local cache

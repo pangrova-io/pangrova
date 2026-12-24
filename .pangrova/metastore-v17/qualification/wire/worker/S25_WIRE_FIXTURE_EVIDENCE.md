@@ -1,11 +1,11 @@
 # S25 worker registration, liveness and discovery wire evidence
 
-Isolated **test companion only**, importing the one S05 candidate
-execution_anchor_read.proto unchanged (SHA256
-2c6a1d7c7c246e94c9de141457d87883a763e404e878be0f20beba1b492576da).
-No service, production IDL, new authority, auth policy or activation.
-The imported ReadRoute and AnchorInstant retain original candidate layout.
-This fixture is not permission to implement a competing Registry API.
+Isolated **test companion only**, importing the single canonical product
+`meta_types.proto` from the root Protocol module (SHA256
+afbf992d1f11432d40d334fd10b6b38806f6cb15cf8b1582d941f91eebf68d97).
+The previous local S05 schema has been retired. ReadRoute and AnchorInstant
+retain exact field numbers and reciprocal vectors. No new production Registry
+service, authority, auth policy or activation.
 
 Actual generation: pinned protoc 36.2, JDK17 generated Java, Rust1.98.1
 prost/prost-build 0.14.6. Java construction uses the original
@@ -72,7 +72,7 @@ checks. All 49 validations passed. Large raw vectors and the actual
 synthetic inventory are local evidence only; compact per-vector length
 and SHA256 are in vector-sha256.tsv. Generator uses same exact imported
 schema; no duplicate definition. Generated descriptor SHA256 is
-3cd41426a85f7d16eb8ab33a49b24696203942b0f469a731833443d44f0b8cb1,
+e6e0df72ec474ef50971f2c8a3dcd8927b5713856c186cf9d1aab7d6e40da393,
 verified by the runner. The actual native capability fixture and shared
 AnchorWireOracle are required to reproduce; do not ship fixture as API.
 
@@ -92,3 +92,5 @@ The complete runner was executed from empty OUT against the actual
 committed shared candidate: 49 reciprocal generated vectors matched the
 compact golden hashes. The raw vector TSVs, binary descriptor, generated
 source and compiler outputs are not versioned here.
+
+Current canonical-root replay: all 49 reciprocal vectors matched unchanged sealed hashes.

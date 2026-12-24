@@ -1,0 +1,96 @@
+syntax = "proto3";
+
+package pangrova.protocol.meta.v1;
+option java_package = "org.pangrova.protocol.meta.v1";
+option java_multiple_files = true;
+
+import "pangrova/protocol/meta/v1/meta_types.proto";
+
+// Peer-only listener. Route is a claim matched against authenticated mTLS
+// identity, current committed placement, and process enrollment; never a grant.
+message PeerRoute {
+  bytes cluster_incarnation = 1;
+  bytes group_id = 2;
+  optional uint64 sender_node_id = 3;
+  optional uint64 target_node_id = 4;
+  optional uint64 sender_storage_generation = 5;
+  optional uint64 target_storage_generation = 6;
+  optional uint64 membership_revision = 7;
+}
+
+message PeerVoteRequest {
+  PeerRoute route = 1;
+  RaftVote vote = 2;
+  RaftLogId last_log_id = 3;
+  RaftVote leadership_transfer_from = 4;
+}
+message PeerVoteResponse {
+  RaftVote vote = 1;
+  optional bool vote_granted = 2;
+  RaftLogId last_log_id = 3;
+}
+
+// EncodedEntry is the sole typed canonical persisted Entry envelope, not
+// arbitrary application bytes; decode and verify full index/term/node before
+// passing the exact selected OpenRaft library Entry to the peer API.
+message EncodedEntry {
+  optional uint64 index = 1;
+  bytes canonical_entry = 2;
+}
+message PeerAppendRequest {
+  PeerRoute route = 1;
+  RaftVote vote = 2;
+  RaftLogId previous_log_id = 3;
+  repeated EncodedEntry entries = 4;
+  RaftLogId leader_commit = 5;
+}
+message PeerAppendAccepted {
+  RaftLogId last_accepted = 1;
+}
+message PeerConflictHint {
+  repeated RaftLogId log_ids = 1;
+}
+message PeerAppendConflict {
+  RaftLogId log_id = 1;
+  PeerConflictHint hint = 2;
+}
+message PeerAppendResponse {
+  oneof result {
+    PeerAppendAccepted accepted = 1;
+    PeerAppendConflict conflict = 2;
+    RaftVote higher_vote = 3;
+  }
+}
+
+// Portable artifact identity is not a node-local path or storage generation.
+// The sole canonical SnapshotManifest binds exact scope, full applied log,
+// stored membership, counts, semantic feature mask and artifact digest.
+message PeerSnapshotHeader {
+  PeerRoute route = 1;
+  RaftVote vote = 2;
+  RaftLogId last_log_id = 3;
+  bytes canonical_stored_membership = 4;
+  bytes canonical_snapshot_manifest = 5;
+  optional uint64 artifact_bytes = 6;
+  bytes artifact_sha256 = 7;
+}
+message PeerSnapshotChunk {
+  optional uint64 offset = 1;
+  bytes data = 2;
+}
+message PeerSnapshotFrame {
+  oneof value {
+    PeerSnapshotHeader header = 1;
+    PeerSnapshotChunk chunk = 2;
+  }
+}
+message PeerSnapshotResponse {
+  RaftVote vote = 1;
+}
+
+service MetaPeerService {
+  rpc Vote(PeerVoteRequest) returns (PeerVoteResponse);
+  rpc PreVote(PeerVoteRequest) returns (PeerVoteResponse);
+  rpc AppendEntries(PeerAppendRequest) returns (PeerAppendResponse);
+  rpc InstallSnapshot(stream PeerSnapshotFrame) returns (PeerSnapshotResponse);
+}

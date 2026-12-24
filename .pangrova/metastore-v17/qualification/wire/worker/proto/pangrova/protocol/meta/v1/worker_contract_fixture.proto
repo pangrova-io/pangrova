@@ -2,7 +2,7 @@ syntax = "proto3";
 package pangrova.protocol.meta.v1;
 option java_package = "org.pangrova.protocol.meta.v1";
 option java_multiple_files = true;
-import "pangrova/protocol/meta/v1/execution_anchor_read.proto";
+import "pangrova/protocol/meta/v1/meta_types.proto";
 
 // Test-only companion schema. No service or product activation.
 message FixtureWorkerIdentity {
