@@ -1680,6 +1680,67 @@ pub(crate) mod tests {
         members
     }
 
+    async fn qualification_member_pages(old: &PreparedManagedBlob, next: &PreparedManagedBlob,
+            scope: [u8;32], old_members: &[super::super::member_root::Member],
+            new_members: &[super::super::member_root::Member]) {
+        use super::super::member_page::{Plan, Page, PriorPage, retain};
+        use super::super::member_root::Reference;
+        let old_intent=old_members[0].created_intent;let new_intent=new_members[0].created_intent;
+        let mut plan=Plan::new(scope,old.manifest.version,old_intent,1024*1024).unwrap();
+        let mut root=None;
+        for m in old_members {root=Some(plan.insert(root,m,&[]).unwrap());}
+        let root=root.unwrap();
+        let old_reference=Reference::build(scope,old.manifest.version,old_intent,old_members).unwrap();
+        assert_eq!(root.root_digest(),Some(old_reference.root.tree_digest()));
+        async fn private_pack(prepared:&PreparedManagedBlob,pages:&[Vec<u8>])->ExactObject {
+            let path=prepared.stage.root().clone().join("_pangrova").join("extent-fixture")
+                .join(format!("{}.members",prepared.manifest.version));
+            let bytes=pages.concat();
+            let store=Arc::new(crate::write::physical_stage::BoundedStore::private_metadata(
+                path.clone(),bytes.len() as u64));
+            store.put(&path,bytes.into()).await.unwrap();
+            let stat=observe(store.as_ref(),&path,None).await.unwrap();
+            ExactObject::new(store,stat,64*1024).unwrap()
+        }
+        async fn range(object:&ExactObject,offset:u64,len:u64)->Vec<u8>{
+            object.stream_range(offset..offset+len,64*1024).await.unwrap().try_collect::<Vec<_>>()
+                .await.unwrap().concat()
+        }
+        let bytes=plan.bytes().unwrap();
+        let object=private_pack(old,&bytes).await;
+        let mut fixture_receipt=Sha256::new();
+        fixture_receipt.update(b"pangrova.test-only.original-member-pack-receipt\0");
+        fixture_receipt.update(scope);fixture_receipt.update(old.manifest.version.to_be_bytes());
+        fixture_receipt.update(digest_object(&object).await.unwrap());
+        let receipt=fixture_receipt.finalize().into();
+        let mut offset=0u64;let mut prior=Vec::new();
+        for (i,page) in bytes.iter().enumerate(){
+            let actual=range(&object,offset,page.len() as u64).await;
+            prior.push(PriorPage::reopen(receipt,offset,&actual,scope,old.manifest.version,old_intent,i as u16,
+                Sha256::digest(page).into()).unwrap());
+            offset+=page.len() as u64;
+        }
+        let root=retain(&root,&prior,receipt,scope,old.manifest.version,old_intent).unwrap();
+        let mut plan=Plan::new(scope,next.manifest.version,new_intent,1024*1024).unwrap();
+        let mut root=Some(root);
+        for m in new_members {root=Some(plan.insert(root,m,&prior).unwrap());}
+        let root=root.unwrap();
+        let all=old_members.iter().chain(new_members).cloned().collect::<Vec<_>>();
+        let independent=Reference::build(scope,next.manifest.version,new_intent,&all).unwrap();
+        assert_eq!(root.root_digest(),Some(independent.root.tree_digest()));
+        let bytes=plan.bytes().unwrap();
+        let object=private_pack(next,&bytes).await;
+        let mut offset=0u64;let mut found=0;
+        for (i,page) in bytes.iter().enumerate(){
+            let actual=range(&object,offset,page.len() as u64).await;
+            let reopened=Page::decode(&actual,scope,next.manifest.version,new_intent,i as u16,
+                Sha256::digest(page).into()).unwrap();
+            if reopened.verifies_root(&root){found+=1;}
+            offset+=page.len() as u64;
+        }
+        assert_eq!(found,1);
+    }
+
     /// Exercise the same production uncommitted APPEND preparation against
     /// actual exact local CREATE output, not a synthetic manifest. This
     /// fixture is private SDK evidence; provider/PG ownership is separate.
@@ -1803,6 +1864,7 @@ pub(crate) mod tests {
                 assert!(old_roster.root.verify(old_extent.scope,1,old_intent,old_seal,member,&proof));
             }
             let new_members=qualification_member_roster(&next,Some(&parent),&root).await;
+            qualification_member_pages(&old,&next,old_extent.scope,&retained_members,&new_members).await;
             let new_intent=new_members[0].created_intent;
             let mut append=Append::begin(&old_roster.root,old_seal,2,new_intent).unwrap();
             for member in new_members {

@@ -33,6 +33,9 @@ mod extent_pack;
 #[cfg(all(feature = "official-candidate", test))]
 mod member_root;
 
+#[cfg(all(feature = "official-candidate", test))]
+mod member_page;
+
 #[cfg(feature = "official-candidate")]
 pub(crate) mod stage_lease;
 

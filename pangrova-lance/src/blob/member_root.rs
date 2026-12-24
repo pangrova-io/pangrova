@@ -13,7 +13,7 @@ const MAX_MEMBERS: u64 = 2_097_152; // existing original closure seal count boun
 const MAX_NEW: u64 = 256;
 const MAX_OBJECT: u64 = 64 * 1024 * 1024;
 const MAX_APPEND_BYTES: u64 = 256 * 1024 * 1024;
-type Hash = [u8; 32];
+pub(super) type Hash = [u8; 32];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Member {
@@ -53,12 +53,12 @@ fn path_ok(path: &str) -> bool {
         && (path.starts_with("data/") || path.starts_with("_blobs/"))
 }
 
-fn key(scope: Hash, path: &str) -> Option<Hash> {
+pub(super) fn key(scope: Hash, path: &str) -> Option<Hash> {
     if !path_ok(path) { return None; }
     Some(hash(&[KEY,&scope,&(path.len() as u32).to_be_bytes(),path.as_bytes()]))
 }
 
-fn leaf(scope: Hash, m: &Member) -> Option<Hash> {
+pub(super) fn leaf(scope: Hash, m: &Member) -> Option<Hash> {
     if !matches!((m.role,m.relative_path.starts_with("data/")),(3,true)|(4,false))
         || m.created_version==0 || m.size==0 || m.size>MAX_OBJECT { return None; }
     let k=key(scope,&m.relative_path)?;
@@ -66,17 +66,20 @@ fn leaf(scope: Hash, m: &Member) -> Option<Hash> {
         &m.size.to_be_bytes(),&m.receipt]))
 }
 
-fn branch(depth: usize, left: Hash, right: Hash) -> Hash {
+pub(super) fn branch(depth: usize, left: Hash, right: Hash) -> Hash {
     hash(&[NODE,&(depth as u16).to_be_bytes(),&left,&right])
 }
 
-fn empties() -> [Hash; DEPTH+1] {
-    let mut e=[[0;32];DEPTH+1];e[DEPTH]=hash(&[EMPTY]);
-    for d in (0..DEPTH).rev() { e[d]=branch(d,e[d+1],e[d+1]); }
-    e
+pub(super) fn empties() -> &'static [Hash; DEPTH+1] {
+    static EMPTY_HASHES: std::sync::OnceLock<[Hash; DEPTH+1]> = std::sync::OnceLock::new();
+    EMPTY_HASHES.get_or_init(|| {
+        let mut e=[[0;32];DEPTH+1];e[DEPTH]=hash(&[EMPTY]);
+        for d in (0..DEPTH).rev() { e[d]=branch(d,e[d+1],e[d+1]); }
+        e
+    })
 }
 
-fn bit(key: &Hash, depth: usize) -> bool { key[depth/8] & (0x80 >> (depth%8)) != 0 }
+pub(super) fn bit(key: &Hash, depth: usize) -> bool { key[depth/8] & (0x80 >> (depth%8)) != 0 }
 
 impl Proof {
     fn canonical(&self,e: &[Hash;DEPTH+1]) -> bool {
@@ -117,6 +120,7 @@ fn reconstruct(k: Hash, leaf: Hash, proof: &Proof) -> Option<Hash> {
 }
 
 impl Root {
+    pub(super) fn tree_digest(&self) -> Hash { self.tree }
     pub(super) fn commitment(&self) -> Hash {
         hash(&[ROOT,&self.scope,&self.version.to_be_bytes(),&self.intent,
             &self.count.to_be_bytes(),&self.bytes.to_be_bytes(),&self.tree])
