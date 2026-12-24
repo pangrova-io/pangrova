@@ -33,14 +33,24 @@ class HistoricalRuntimeTest(unittest.TestCase):
 
     def test_compile_only_source_provenance_and_active_pins(self):
         provenance = json.loads((ROOT / '.pangrova/historical-runtime-source.json').read_text())
-        self.assertEqual(provenance['schema'], 1)
+        self.assertEqual(provenance['schema'], 2)
         self.assertEqual(provenance['sourceCommit'], MODULE.SOURCE)
         self.assertNotEqual(provenance['originalSourceCommit'], MODULE.SOURCE)
         self.assertNotEqual(provenance['originalSourceTree'], provenance['sourceTree'])
-        self.assertEqual(provenance['compileOnlyDelta']['path'],
-                         'pangrova-velox/src/lance/LanceDatasetPublication.h')
-        self.assertNotEqual(provenance['compileOnlyDelta']['originalBlob'],
-                            provenance['compileOnlyDelta']['sourceBlob'])
+        chain = provenance['derivations']
+        self.assertEqual(len(chain), 2)
+        parent = provenance['originalSourceCommit']
+        for step, path in zip(chain, (
+                'pangrova-velox/src/lance/LanceDatasetPublication.h',
+                'pangrova-velox/src/lance/NativeRealtimeEventControl.cpp')):
+            self.assertEqual(step['parentCommit'], parent)
+            self.assertNotEqual(step['sourceCommit'], parent)
+            self.assertEqual(step['compileOnlyDelta']['path'], path)
+            self.assertNotEqual(step['compileOnlyDelta']['originalBlob'],
+                                step['compileOnlyDelta']['sourceBlob'])
+            parent = step['sourceCommit']
+        self.assertEqual(parent, MODULE.SOURCE)
+        self.assertEqual(chain[-1]['sourceTree'], provenance['sourceTree'])
         active_pins = {
             '.github/workflows/ci.yml': 7,
             '.pangrova/scripts/compile-historical-oss-fixture.sh': 1,
@@ -58,15 +68,19 @@ class HistoricalRuntimeTest(unittest.TestCase):
                 body = (ROOT / path).read_text()
                 self.assertEqual(body.count(MODULE.SOURCE), expected_count)
                 self.assertNotIn(provenance['originalSourceCommit'], body)
+                self.assertNotIn(chain[0]['sourceCommit'], body)
 
     def test_historical_lock_cannot_relabel_original_source(self):
         self.write()
         lock = json.loads(self.lock.read_text())
         provenance = json.loads((ROOT / '.pangrova/historical-runtime-source.json').read_text())
-        lock['sourceCommit'] = provenance['originalSourceCommit']
-        self.lock.write_text(json.dumps(lock))
-        with self.assertRaises(ValueError):
-            self.resolve()
+        for source in (provenance['originalSourceCommit'],
+                       provenance['derivations'][0]['sourceCommit']):
+            with self.subTest(source=source):
+                lock['sourceCommit'] = source
+                self.lock.write_text(json.dumps(lock))
+                with self.assertRaises(ValueError):
+                    self.resolve()
 
     def test_missing_lock_builds_exact_prior(self):
         self.assertEqual(self.resolve(), {'build': 'true'})

@@ -240,7 +240,7 @@ ROLE_EVENT = re.compile(r"^\d{2}:\d{2}:\d{2}\.\d+ \[[^\r\n]+?\] INFO\s+"
                         r"\.IndependentLocalProcesses -- event=local_process_spawn role=([\w-]+) pid=([1-9]\d*) manifest=[^\r\n]+? "
                         r"manifestSha256=([0-9a-f]{64}) nativeSha256=([0-9a-f]{64})(?:\s|$)", re.MULTILINE)
 ROLES = {"coordinator", "local-worker-1", "local-worker-2", "cli"}
-HISTORICAL_BLOB_SOURCE = "588a7bf7926692ad07ca5c310f5bab46e7c29fb7"
+HISTORICAL_BLOB_SOURCE = "191eb71a6e4e6a9e85d73a989c9982d01d0dec9b"
 HISTORICAL_BLOB_CASES = {
     (PACKAGE + "IndependentLancePartitionDatasetE2ETest", "ordinaryBlobExtentMigrationPreservesExactVersionAndHistoricalRows"),
     (PACKAGE + "IndependentLancePartitionDatasetE2ETest", "expireRetainedBlobThroughJdbcKeepsTheInheritedExternalWindow"),
