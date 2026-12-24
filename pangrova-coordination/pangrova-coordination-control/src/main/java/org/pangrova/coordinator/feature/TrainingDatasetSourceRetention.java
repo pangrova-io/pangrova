@@ -130,7 +130,15 @@ final class TrainingDatasetSourceRetention {
         }
     }
 
-    /** Observes the selected catalog definition without any provider read, durable hold, or task grant. */
+    /** First enrollment captures the current catalog; it cannot reopen an existing hold. */
+    DeclaredPartitionContext capturePartitionContext(QuerySession session, SourceSelector selector, String owner) {
+        var name = selector.name();
+        var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
+        return declarePartitionContext(session, selector, owner, connector, captureDeployment(name, connector),
+                SplitPlanningBudget.standard());
+    }
+
+    /** Reopens the exact registered catalog definition without reading provider bytes or granting a task. */
     DeclaredPartitionContext declarePartitionContext(QuerySession session, SourceSelector selector, String owner,
             String catalogSha256) {
         return declarePartitionContext(session, selector, owner, catalogSha256, SplitPlanningBudget.standard());
@@ -140,7 +148,14 @@ final class TrainingDatasetSourceRetention {
             String owner, String catalogSha256, SplitPlanningBudget budget) {
         var name = selector.name();
         var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
-        var deployment = deployment(name, connector, catalogSha256);
+        return declarePartitionContext(session, selector, owner, connector, deployment(name, connector, catalogSha256),
+                budget);
+    }
+
+    private DeclaredPartitionContext declarePartitionContext(QuerySession session, SourceSelector selector,
+            String owner, ConnectorSession connector, RetainedCatalogDeployment deployment,
+            SplitPlanningBudget budget) {
+        var name = selector.name();
         var metadata = deployment.queryCatalog(connector).metadata();
         var table = metadata.getTableHandle(connector, new SchemaTableName(name.schema(), name.table()));
         if (table == null) throw new IllegalStateException("Retained partition source disappeared");
@@ -360,18 +375,38 @@ final class TrainingDatasetSourceRetention {
         deployment.verifyCurrent();
     }
 
-    SourceContext sourceContext(QuerySession session, SourceSelector selector, boolean qualification) {
-        return sourceContext(session, selector, qualification, false);
+    SourceContext captureSourceContext(QuerySession session, SourceSelector selector, boolean qualification,
+            boolean materializedVector) {
+        requireSourceContextMode(qualification, materializedVector);
+        var name = selector.name();
+        var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
+        var deployment = qualification ? qualificationDeployment(name, connector) : captureDeployment(name, connector);
+        return sourceContext(selector, connector, deployment, qualification, materializedVector);
     }
 
-    SourceContext sourceContext(QuerySession session, SourceSelector selector, boolean qualification,
-            boolean materializedVector) {
-        if (qualification && materializedVector) {
-            throw new IllegalArgumentException("Materialized vectors require serving source contexts");
+    SourceContext restoreSourceContext(QuerySession session, SourceSelector selector, boolean qualification,
+            boolean materializedVector, DatasetSourceHold hold) {
+        requireSourceContextMode(qualification, materializedVector);
+        if (!hold.source().id().equals(selector.name().toString())
+                || !hold.source().snapshot().equals(selector.snapshot())) {
+            throw new IllegalArgumentException("Retained Dataset source differs from its registered selector");
         }
         var name = selector.name();
         var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
-        var deployment = qualification ? qualificationDeployment(name, connector) : deployment(name, connector, null);
+        var deployment = qualification
+                ? qualificationDeployment(name, connector).requireExpected(hold.catalogSha256())
+                : deployment(name, connector, hold.catalogSha256());
+        return sourceContext(selector, connector, deployment, qualification, materializedVector);
+    }
+
+    private static void requireSourceContextMode(boolean qualification, boolean materializedVector) {
+        if (qualification && materializedVector) {
+            throw new IllegalArgumentException("Materialized vectors require serving source contexts");
+        }
+    }
+
+    private SourceContext sourceContext(SourceSelector selector, ConnectorSession connector,
+            RetainedCatalogDeployment deployment, boolean qualification, boolean materializedVector) {
         boolean paimon = ConnectorFormat.PAIMON.connectorId().equals(deployment.descriptor().provider());
         if (paimon && !qualification) requireServingPaimon(deployment);
         Optional<ObservedMetadata> observed = paimon
@@ -419,17 +454,24 @@ final class TrainingDatasetSourceRetention {
         }
     }
 
-    HistoryContext historyContext(QuerySession session, SourceSelector selector,
-            DatasetRealtimeHistorySelector history, String owner) {
-        var context = historyContext(session, selector, owner);
+    HistoryContext restoreHistoryContext(QuerySession session, SourceSelector selector,
+            DatasetRealtimeHistorySelector history, String owner, String catalogSha256) {
+        var name = selector.name();
+        var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
+        var context = historyContext(selector, owner, connector, deployment(name, connector, catalogSha256));
         context.restore(history);
         return context;
     }
 
-    HistoryContext historyContext(QuerySession session, SourceSelector selector, String owner) {
+    HistoryContext captureHistoryContext(QuerySession session, SourceSelector selector, String owner) {
         var name = selector.name();
         var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
-        var deployment = deployment(name, connector, null);
+        return historyContext(selector, owner, connector, captureDeployment(name, connector));
+    }
+
+    private HistoryContext historyContext(SourceSelector selector, String owner, ConnectorSession connector,
+            RetainedCatalogDeployment deployment) {
+        var name = selector.name();
         var metadata = deployment.queryCatalog(connector).metadata();
         var table = metadata.getTableHandle(connector, new SchemaTableName(name.schema(), name.table()));
         if (table == null) throw new IllegalStateException("Retained history source disappeared");
@@ -507,12 +549,12 @@ final class TrainingDatasetSourceRetention {
     }
 
     /** The private source metadata authority is selected by the current tenant-visible format. */
-    RetainedCatalogDeployment qualificationDeployment(QualifiedTableName name, ConnectorSession session) {
+    private RetainedCatalogDeployment qualificationDeployment(QualifiedTableName name, ConnectorSession session) {
         String tenant = session.getProperties().get("tenant_id");
         var descriptor = catalogs.requireRetainedSourceDescriptor(name.catalog(), tenant);
         return ConnectorFormat.PAIMON.connectorId().equals(descriptor.provider())
                 ? RetainedCatalogDeployment.openPaimonMetadata(catalogs, name.catalog(), tenant)
-                : deployment(name, session, null);
+                : captureDeployment(name, session);
     }
 
     ConnectorReadSelection selectOrdinary(QualifiedTableName name, ConnectorSession session) {
@@ -857,11 +899,20 @@ final class TrainingDatasetSourceRetention {
     }
 
     RetainedCatalogDeployment deployment(QualifiedTableName name, ConnectorSession session, String expected) {
+        requireConnectorScope(name, session);
+        return requireDeployment(name, session.getProperties().get("tenant_id"), expected);
+    }
+
+    private RetainedCatalogDeployment captureDeployment(QualifiedTableName name, ConnectorSession session) {
+        requireConnectorScope(name, session);
+        return RetainedCatalogDeployment.open(catalogs, name.catalog(), session.getProperties().get("tenant_id"));
+    }
+
+    private static void requireConnectorScope(QualifiedTableName name, ConnectorSession session) {
         if (!name.catalog().equals(session.getCatalog().orElse(null))
                 || !name.schema().equals(session.getSchema().orElse(null))) {
             throw new IllegalStateException("Training Dataset connector scope differs from its source");
         }
-        return requireDeployment(name, session.getProperties().get("tenant_id"), expected);
     }
 
     RetainedCatalogDeployment requireDeployment(QualifiedTableName name, String tenant, String expected) {

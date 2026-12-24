@@ -486,7 +486,7 @@ public final class TrainingDatasetStatementService {
             }
             var selectedSession = sourceSession(session, requested);
             var pinOwner = SnapshotPinOwner.forTrainingDataset(keyDigest(key)).id();
-            var context = retention.declarePartitionContext(selectedSession, requested.primary(), pinOwner, null);
+            var context = retention.capturePartitionContext(selectedSession, requested.primary(), pinOwner);
             var definition = validator.enrollDeclaredPartition(requested, context.fingerprint());
             var relation = compileDeclaredPartition(definition, selectedSession, context);
             var output = validator.verifyCompiled(definition, relation);
@@ -532,7 +532,7 @@ public final class TrainingDatasetStatementService {
             }
             var selectedSession = sourceSession(session, requested);
             var pinOwner = SnapshotPinOwner.forTrainingDataset(keyDigest(key)).id();
-            var context = retention.historyContext(selectedSession, requested.primary(), pinOwner);
+            var context = retention.captureHistoryContext(selectedSession, requested.primary(), pinOwner);
             // A caller-supplied execution ID must not probe the global journal before source authorization.
             // Compile the exact protected projection first. Enrollment adds only the private receipt selector.
             var relation = compileHistory(requested, selectedSession, context);
@@ -685,7 +685,7 @@ public final class TrainingDatasetStatementService {
         var contexts = definition.sources().stream()
                 .map(selector -> {
                     checkOwner.run();
-                    return retention.sourceContext(sourceSession, selector, mode.metadataQualification(),
+                    return retention.captureSourceContext(sourceSession, selector, mode.metadataQualification(),
                             definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED
                                     && definition.sources().size() > 1);
                 }).toList();
@@ -2347,8 +2347,8 @@ public final class TrainingDatasetStatementService {
             throw invalid("Retained event history requires its original private scalar source");
         }
         var session = sourceSession(caller, definition);
-        var context = retention.historyContext(session, definition.primary(), selected.selector(),
-                version.definition().pinOwner());
+        var context = retention.restoreHistoryContext(session, definition.primary(), selected.selector(),
+                version.definition().pinOwner(), version.definition().sourceCatalogSha256());
         if (!context.hold().equals(members.get(0).hold())) {
             throw invalid("Retained event source differs from its immutable enrollment");
         }
@@ -2476,13 +2476,17 @@ public final class TrainingDatasetStatementService {
         };
         requirePersistedDefinition(candidate, version, definition);
         var selectedSession = sourceSession(session, definition);
+        var enrolled = stored.stream().map(SourceHoldStatus::hold).collect(java.util.stream.Collectors
+                .toUnmodifiableMap(hold -> hold.source().id(), hold -> hold));
         var contexts = definition.sources().stream()
                 .map(selector -> {
                     checkOwner.run();
-                    if (heldOss) return retention.heldContext(selectedSession, selector, stored.get(0).hold());
-                    return retention.sourceContext(selectedSession, selector, mode.metadataQualification(),
+                    var hold = enrolled.get(selector.name().toString());
+                    if (hold == null) throw invalid("Dataset source lacks its original registered hold");
+                    if (heldOss) return retention.heldContext(selectedSession, selector, hold);
+                    return retention.restoreSourceContext(selectedSession, selector, mode.metadataQualification(),
                             definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED
-                                    && definition.sources().size() > 1);
+                                    && definition.sources().size() > 1, hold);
                 }).toList();
         if (version.definition().privateSingletonQualification()) requirePrivateSingleton(contexts);
         if (definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
