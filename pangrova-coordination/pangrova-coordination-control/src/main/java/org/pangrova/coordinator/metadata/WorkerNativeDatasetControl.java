@@ -1161,7 +1161,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             throw new IllegalArgumentException("Original typed manifest exceeds remaining metadata grant");
         }
         return withExtentScalarHold(session, key, snapshot, activity -> {
-            var observation = activity.manifestObservation(OptionalLong.empty(), after, pageSize, 0);
+            var observation = activity.manifestObservation(
+                    OptionalLong.empty(), after, pageSize, 0, scanDeadline(budget));
             var scan = observation.manifest().getScan();
             var partitions = scan.getPartitionsList().stream().map(p ->
                     new org.pangrova.connector.api.metadata.NativeDatasetScanPage.Partition(
@@ -1676,6 +1677,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
 
         private LanceBlobExtentProofResult call(LanceBlobExtentProofRequest request, long charge) {
+            if (request.getDeadlineEpochMs() > owner.deadline()
+                    || request.getDeadlineEpochMs() <= System.currentTimeMillis()) {
+                throw new IllegalArgumentException(
+                        "Original typed extent proof deadline is outside its live owner grant");
+            }
             if (charge <= 0 || charge > remaining) {
                 throw new IllegalArgumentException(
                     "Original typed extent proof exceeds its bounded Query metadata grant");
@@ -1688,7 +1694,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 pendingRpc = true;
                 var response = client.call(endpoint,
                         command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_EXTENT_PROOF, request),
-                        owner.deadline());
+                        request.getDeadlineEpochMs());
                 var result = response.getPayload().unpack(LanceBlobExtentProofResult.class);
                 NativeLanceBlobCodec.requireExtentProofResult(request, result, oss);
                 pendingRpc = false;
@@ -1701,17 +1707,17 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
         private LanceBlobExtentManifestResult manifest(OptionalLong row, OptionalLong after, int pageSize,
                 int maxFragments) {
-            return manifestObservation(row, after, pageSize, maxFragments).manifest();
+            return manifestObservation(row, after, pageSize, maxFragments, owner.deadline()).manifest();
         }
 
         private ExtentManifestObservation manifestObservation(OptionalLong row, OptionalLong after, int pageSize,
-                int maxFragments) {
+                int maxFragments, long planningDeadline) {
             var plan = LanceBlobExtentManifestPlan.newBuilder()
                     .setManifest(NativeLanceBlobCodec.extentManifestReceipt(held))
                     .setPageSize(pageSize).setHasCursor(after.isPresent()).setMaxFragments(maxFragments);
             row.ifPresent(plan::setStableRowId);
             after.ifPresent(plan::setAfterPartitionId);
-            var joined = call(request().setCurrent(
+            var joined = call(request().setDeadlineEpochMs(Math.min(owner.deadline(), planningDeadline)).setCurrent(
                     NativeLanceBlobCodec.extentPackReference(held, catalogBinding(), false))
                     .setManifestPlan(plan).build(), METADATA_GRANT);
             var result = joined.getManifestPlan();
@@ -2089,7 +2095,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 throw new IllegalArgumentException("Original typed manifest exceeds remaining metadata grant");
             }
             var activity = new ExtentReadActivity(session, scope, fresh, selected);
-            var observation = activity.manifestObservation(OptionalLong.empty(), after, pageSize, 0);
+            var observation = activity.manifestObservation(
+                    OptionalLong.empty(), after, pageSize, 0, scanDeadline(budget));
             var scan = observation.manifest().getScan();
             var partitions = scan.getPartitionsList().stream().map(p ->
                     new org.pangrova.connector.api.metadata.NativeDatasetScanPage.Partition(p.getPartitionId(),

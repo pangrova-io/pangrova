@@ -173,6 +173,7 @@ class WorkerNativeExtentScalarReadTest {
                 Optional::empty, Optional::empty, installed::get, worker -> true);
         var commands = java.util.Collections.synchronizedList(new ArrayList<RuntimeCommandType>());
         var serverFailure = new AtomicReference<Throwable>();
+        var manifestDeadlines = java.util.Collections.synchronizedList(new ArrayList<Long>());
         var wireCatalog = CatalogExecutionBindingFactory.from(descriptor);
         var accepted = SourceSnapshotCodec.encodeExtent(source, wireCatalog);
         var partition = ScanPartitionDetail.newBuilder().setPartitionId(0).setPhysicalRows(3).setVisibleRows(3)
@@ -195,6 +196,7 @@ class WorkerNativeExtentScalarReadTest {
                     var result = LanceBlobExtentProofResult.newBuilder().setSdkJoined(true)
                             .setRequestSha256(ProtocolChecksums.sha256(request.toByteArray()).getDigest());
                     if (request.hasManifestPlan()) {
+                        manifestDeadlines.add(request.getDeadlineEpochMs());
                         assertThat(request.getCurrent().hasPack()).isFalse();
                         if (loseReply || (loseBlobReply && request.getManifestPlan().hasStableRowId())) {
                             // Actual HTTP response framing is invalid, not a fabricated successful SDK reply.
@@ -243,7 +245,16 @@ class WorkerNativeExtentScalarReadTest {
                     .isInstanceOf(SecurityException.class);
             assertThat(calls).isEmpty();
             assertThat(commands).isEmpty();
-            var metadataBudget = SplitPlanningBudget.standard();
+            var expired = new SplitPlanningBudget(System.nanoTime() - 1, 100);
+            long expiredBytes = expired.encodedMetadata().remainingBytes();
+            assertThatThrownBy(() -> control.scanOriginalExtentPartitions(
+                    session, key, source, OptionalLong.empty(), 1, expired)).isInstanceOf(RuntimeException.class);
+            assertThat(expired.encodedMetadata().remainingBytes()).isEqualTo(expiredBytes);
+            assertThat(calls).isEmpty();
+            assertThat(commands).isEmpty();
+            long planningDeadline = System.currentTimeMillis() + 5_000;
+            var metadataBudget = new SplitPlanningBudget(
+                    System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5), 100);
             long initialBytes = metadataBudget.encodedMetadata().remainingBytes();
             if (loseReply) {
                 assertThatThrownBy(() -> control.scanOriginalExtentPartitions(
@@ -284,6 +295,12 @@ class WorkerNativeExtentScalarReadTest {
                 }
             }
             assertThat(serverFailure.get()).isNull();
+            // Planning page must carry a shorter monotonic planning-derived bound, not the full query lease.
+            assertThat(manifestDeadlines.get(0)).isLessThanOrEqualTo(planningDeadline + 50);
+            if (loseBlobReply) {
+                // Direct Blob observation keeps the original execution-owner deadline.
+                assertThat(manifestDeadlines.get(1)).isGreaterThan(manifestDeadlines.get(0));
+            }
             assertThat(calls).doesNotContain("unpinRetainedSnapshot");
             var owner = session.getQueryAuthority().orElseThrow();
             assertThatThrownBy(() -> dependencies.cleanupRetainedReads(owner, source.deployment()))
