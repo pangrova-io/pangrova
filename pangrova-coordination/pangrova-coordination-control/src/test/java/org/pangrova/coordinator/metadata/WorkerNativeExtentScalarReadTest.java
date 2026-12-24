@@ -87,20 +87,25 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class WorkerNativeExtentScalarReadTest {
     @Test
     void actualTypedScalarPagePlanProofAndPhysicalDrainUseOneOriginalQueryOwner() throws Exception {
-        exercise(false, false);
+        exercise(false, false, false);
     }
 
     @Test
     void lostTypedScalarStandaloneReplyRetainsOriginalPinWithoutProviderFallback() throws Exception {
-        exercise(true, false);
+        exercise(true, false, false);
     }
 
     @Test
     void lostDirectBlobReplyAfterSuccessfulMetadataScanRetainsSameOriginalPin() throws Exception {
-        exercise(false, true);
+        exercise(false, true, false);
     }
 
-    private static void exercise(boolean loseReply, boolean loseBlobReply) throws Exception {
+    @Test
+    void joinedManifestWithoutActualByteReceiptRetainsFullReservation() throws Exception {
+        exercise(false, false, true);
+    }
+
+    private static void exercise(boolean loseReply, boolean loseBlobReply, boolean omitMetadataBytes) throws Exception {
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
                 Map.of("warehouse", "s3://bucket/db"), "", Set.of("tenant"), "incarnation", 3);
         var key = new SourceTableKey("tenant", new SchemaTableName("db", "media"));
@@ -200,8 +205,8 @@ class WorkerNativeExtentScalarReadTest {
                         var scan = DatasetScanPartitionsResult.newBuilder().setVersion(2).setTotalPartitions(1)
                                 .setAcceptedSnapshot(accepted).setManifestSha256(accepted.getManifestSha256())
                                 .setPhysicalSchemaSha256(accepted.getPhysicalSchemaSha256())
-                                .setRetainedManifest(request.getManifestPlan().getManifest())
-                                .setRetainedMetadataReadBytes(source.manifestSize()).addPartitions(partition);
+                                .setRetainedManifest(request.getManifestPlan().getManifest()).addPartitions(partition);
+                        if (!omitMetadataBytes) scan.setRetainedMetadataReadBytes(source.manifestSize());
                         result.setManifestPlan(LanceBlobExtentManifestResult.newBuilder().setScan(scan)
                                 .setSemanticSchemaSha256(held.semanticSchemaSha256()).setBlobFieldName("payload"));
                     } else {
@@ -238,13 +243,18 @@ class WorkerNativeExtentScalarReadTest {
                     .isInstanceOf(SecurityException.class);
             assertThat(calls).isEmpty();
             assertThat(commands).isEmpty();
+            var metadataBudget = SplitPlanningBudget.standard();
+            long initialBytes = metadataBudget.encodedMetadata().remainingBytes();
             if (loseReply) {
                 assertThatThrownBy(() -> control.scanOriginalExtentPartitions(
-                        session, key, source, OptionalLong.empty(), 1, SplitPlanningBudget.standard()))
+                        session, key, source, OptionalLong.empty(), 1, metadataBudget))
                         .isInstanceOf(RuntimeException.class);
+                assertThat(metadataBudget.encodedMetadata().remainingBytes()).isEqualTo(initialBytes - 8 * 1024 * 1024);
             } else {
                 var page = control.scanOriginalExtentPartitions(session, key, source, OptionalLong.empty(),
-                        1, SplitPlanningBudget.standard());
+                        1, metadataBudget);
+                long consumed = omitMetadataBytes ? 8 * 1024 * 1024 : source.manifestSize();
+                assertThat(metadataBudget.encodedMetadata().remainingBytes()).isEqualTo(initialBytes - consumed);
                 assertThat(page.partitions()).hasSize(1);
                 assertThat(page.partitions().get(0).id()).isZero();
                 if (loseBlobReply) {

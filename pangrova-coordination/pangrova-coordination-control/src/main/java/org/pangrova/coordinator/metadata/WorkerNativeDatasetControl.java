@@ -1161,18 +1161,22 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             throw new IllegalArgumentException("Original typed manifest exceeds remaining metadata grant");
         }
         return withExtentScalarHold(session, key, snapshot, activity -> {
-            var scan = activity.manifest(OptionalLong.empty(), after, pageSize, 0).getScan();
+            var observation = activity.manifestObservation(OptionalLong.empty(), after, pageSize, 0);
+            var scan = observation.manifest().getScan();
             var partitions = scan.getPartitionsList().stream().map(p ->
                     new org.pangrova.connector.api.metadata.NativeDatasetScanPage.Partition(
                             p.getPartitionId(), p.getPhysicalRows(), p.hasVisibleRows()
                                     ? OptionalLong.of(p.getVisibleRows()) : OptionalLong.empty())).toList();
             budget.check(partitions.size());
             activity.current();
-            return new org.pangrova.connector.api.metadata.NativeDatasetScanPage(scan.getVersion(),
+            var page = new org.pangrova.connector.api.metadata.NativeDatasetScanPage(scan.getVersion(),
                     scan.getManifestSha256().getDigest().toByteArray(),
                     scan.getPhysicalSchemaSha256().getDigest().toByteArray(), catalogBinding().toByteArray(),
                     scan.getTotalPartitions(), partitions,
                     scan.getHasMore() ? OptionalLong.of(scan.getNextPartitionId()) : OptionalLong.empty());
+            // Only the exact validated joined response can return unused read credit.
+            budget.encodedMetadata().refund(Math.toIntExact(reserved - observation.consumedBytes()));
+            return page;
         });
     }
 
@@ -1619,6 +1623,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 fencer, anchor, epoch, deadline);
     }
 
+    private record ExtentManifestObservation(LanceBlobExtentManifestResult manifest, long consumedBytes) {}
+
     private final class ExtentReadActivity {
         private static final long METADATA_GRANT = 8L * 1024 * 1024;
         private static final int MAX_MANIFEST_FRAGMENTS = 100_000;
@@ -1695,19 +1701,25 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
         private LanceBlobExtentManifestResult manifest(OptionalLong row, OptionalLong after, int pageSize,
                 int maxFragments) {
+            return manifestObservation(row, after, pageSize, maxFragments).manifest();
+        }
+
+        private ExtentManifestObservation manifestObservation(OptionalLong row, OptionalLong after, int pageSize,
+                int maxFragments) {
             var plan = LanceBlobExtentManifestPlan.newBuilder()
                     .setManifest(NativeLanceBlobCodec.extentManifestReceipt(held))
                     .setPageSize(pageSize).setHasCursor(after.isPresent()).setMaxFragments(maxFragments);
             row.ifPresent(plan::setStableRowId);
             after.ifPresent(plan::setAfterPartitionId);
-            var result = call(request().setCurrent(
+            var joined = call(request().setCurrent(
                     NativeLanceBlobCodec.extentPackReference(held, catalogBinding(), false))
-                    .setManifestPlan(plan).build(), METADATA_GRANT).getManifestPlan();
+                    .setManifestPlan(plan).build(), METADATA_GRANT);
+            var result = joined.getManifestPlan();
             if (!result.getSemanticSchemaSha256().equals(held.semanticSchemaSha256())) {
                 throw new IllegalArgumentException(
                     "Original typed extent semantic manifest differs from independent acceptance");
             }
-            return result;
+            return new ExtentManifestObservation(result, NativeLanceBlobCodec.extentManifestConsumedBytes(joined));
         }
 
         private LanceBlobMemberProof proof(String path) {
@@ -2077,18 +2089,22 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 throw new IllegalArgumentException("Original typed manifest exceeds remaining metadata grant");
             }
             var activity = new ExtentReadActivity(session, scope, fresh, selected);
-            var scan = activity.manifest(OptionalLong.empty(), after, pageSize, 0).getScan();
+            var observation = activity.manifestObservation(OptionalLong.empty(), after, pageSize, 0);
+            var scan = observation.manifest().getScan();
             var partitions = scan.getPartitionsList().stream().map(p ->
                     new org.pangrova.connector.api.metadata.NativeDatasetScanPage.Partition(p.getPartitionId(),
                             p.getPhysicalRows(), p.hasVisibleRows() ? OptionalLong.of(p.getVisibleRows())
                                     : OptionalLong.empty())).toList();
             budget.check(partitions.size());
             activity.current();
-            return new org.pangrova.connector.api.metadata.NativeDatasetScanPage(scan.getVersion(),
+            var page = new org.pangrova.connector.api.metadata.NativeDatasetScanPage(scan.getVersion(),
                     scan.getManifestSha256().getDigest().toByteArray(),
                     scan.getPhysicalSchemaSha256().getDigest().toByteArray(),
                     catalogBinding().toByteArray(), scan.getTotalPartitions(), partitions,
                     scan.getHasMore() ? OptionalLong.of(scan.getNextPartitionId()) : OptionalLong.empty());
+            // Only the exact validated joined response can return unused read credit.
+            budget.encodedMetadata().refund(Math.toIntExact(grant - observation.consumedBytes()));
+            return page;
         }
     }
 
