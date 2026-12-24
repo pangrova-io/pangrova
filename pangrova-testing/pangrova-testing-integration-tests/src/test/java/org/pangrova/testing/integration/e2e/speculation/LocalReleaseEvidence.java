@@ -29,6 +29,7 @@ enum LocalReleaseEvidence {
     NATIVE_INDEX_READ("native-index-read"),
     GENERATED_INPUT_WITNESS("generated-input-witness"),
     GENERATED_VALUES_OUTPUT("generated-values-output"),
+    ICEBERG_OSS_GENERATED_SOURCE("iceberg-oss-generated-source"),
     GENERATED_VALUES_READ("generated-values-read"),
     GENERATED_INPUT_WITNESS_REMOTE("generated-input-witness-remote"),
     NATIVE_INDEX_RETIREMENT("native-index-retirement"),

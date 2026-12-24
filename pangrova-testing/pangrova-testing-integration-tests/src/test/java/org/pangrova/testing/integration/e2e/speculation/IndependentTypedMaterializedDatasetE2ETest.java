@@ -246,7 +246,7 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
         createS3Catalog(processes, storage, CATALOG, storage.sourceBucket());
     }
 
-    private static void createS3Catalog(IndependentLocalProcesses processes, IndependentStageStorage storage,
+    static void createS3Catalog(IndependentLocalProcesses processes, IndependentStageStorage storage,
             String name, String bucket) throws Exception {
         var credential = storage.credentials().resolveCredentials();
         processes.command("CREATE CATALOG " + name + " WITH ('connector'='iceberg','type'='jdbc',"
@@ -355,7 +355,7 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                 false);
     }
 
-    private static void requireExactS3TypedOutputs(IndependentLocalProcesses processes,
+    static void requireExactS3TypedOutputs(IndependentLocalProcesses processes,
             IndependentStageStorage storage, String manifest, String catalog, String dataset, String bucket, boolean replaceLatest)
             throws Exception {
         long count = 0;
@@ -463,7 +463,7 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
         return Map.copyOf(observed);
     }
 
-    private record Observation(String manifest, String arrowSha256, Schema schema, List<Long> rows) {}
+    record Observation(String manifest, String arrowSha256, Schema schema, List<Long> rows) {}
 
     private static Observation consume(IndependentLocalProcesses processes, Path directory, String kind,
             List<String> columns, Map<Long, List<Integer>> expected) throws Exception {
@@ -483,7 +483,7 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
         return new Observation(opened.range().manifestSha256(), observed.arrowSha256(), observed.schema(), observed.rows());
     }
 
-    private static Observation read(byte[] bytes, List<String> columns, Map<Long, List<Integer>> expected) throws Exception {
+    static Observation read(byte[] bytes, List<String> columns, Map<Long, List<Integer>> expected) throws Exception {
         try (var allocator = new RootAllocator(8 * 1024 * 1024);
                 var arrow = new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator)) {
             var schema = arrow.getVectorSchemaRoot().getSchema();
@@ -520,7 +520,7 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
         publish(processes, snapshots, query, version, CATALOG);
     }
 
-    private static void publish(IndependentLocalProcesses processes, Map<String, String> snapshots, String query,
+    static void publish(IndependentLocalProcesses processes, Map<String, String> snapshots, String query,
             int version, String destination) throws Exception {
         String definition = JsonMapperFactory.shared().writeValueAsString(Map.of("source_snapshots", snapshots,
                 "source_query", query, "schema", SCHEMA, "lineage", snapshots.keySet(),

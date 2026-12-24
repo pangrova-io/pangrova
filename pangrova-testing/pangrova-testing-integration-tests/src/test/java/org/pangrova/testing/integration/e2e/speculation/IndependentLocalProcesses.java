@@ -105,6 +105,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private CoordinatorQualification coordinatorQualification;
     private boolean canonicalFrozenStageCoordinator;
     private List<String> stageWorkerReleaseArguments = List.of();
+    private List<String> typedStorageWorkerArguments = List.of();
     private Map<String, Integer> blobExtentWorkerPorts = Map.of();
     private Map<String, LocalCompactionWorker> compactionWorkers = Map.of();
     private Path compactionManifest;
@@ -776,6 +777,38 @@ final class IndependentLocalProcesses implements AutoCloseable {
         enrollSdkCompaction(Map.of(SdkCompactionFixtureManifest.ICEBERG, new SdkCatalog(catalog, report)));
     }
 
+    /** Fixture-only independent source/typed-output roles on the exact original writer process. */
+    void enrollIcebergWritesWithTypedGeneratedOss(String catalog, Path originalWriteReport, Path localArtifactRoot,
+            Path candidateReport) throws Exception {
+        if (!typedStorageWorkerArguments.isEmpty() || originalOssBlobTrustCa == null
+                || !Files.isRegularFile(originalOssBlobTrustCa)) {
+            throw new IllegalStateException("Expected one isolated OSS source/typed storage fixture");
+        }
+        String id = workerId(1);
+        var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(id).request().capabilityInventory())
+                .toByteArray();
+        Path proofRoot = Files.createDirectory(workspace.resolve("typed-generated-oss-source-release"));
+        var generated = LocalReleaseEvidence.ICEBERG_OSS_GENERATED_SOURCE.signedArguments(
+                Files.createDirectory(proofRoot.resolve("generated-source")), artifacts,
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), "ICEBERG:OSS:LOCAL:GENERATED_SOURCE_V1:" + id,
+                Map.of(TrustedReleaseRole.ICEBERG_OSS_GENERATED_SOURCE, candidateReport), inventory);
+        var typed = LocalReleaseEvidence.DATASET.signedArguments(
+                Files.createDirectory(proofRoot.resolve("typed-sink")), artifacts,
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), "ICEBERG:OSS:S3:INDEPENDENT_TARGET_V2:" + id,
+                Map.of(TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED, candidateReport), inventory);
+        var coordinatorArgs = new ArrayList<>(generated);
+        coordinatorArgs.addAll(List.of("--iceberg-oss-generated-source-local-root",
+                localArtifactRoot.toRealPath().toString()));
+        coordinatorArgs.addAll(typed);
+        var workerArgs = new ArrayList<>(coordinatorArgs);
+        workerArgs.addAll(List.of("--iceberg-oss-generated-source-coordinator-artifact",
+                artifacts.roleArtifact("coordinator").toString(),
+                "--dataset-coordinator-artifact", artifacts.roleArtifact("coordinator").toString()));
+        typedStorageWorkerArguments = List.copyOf(workerArgs);
+        enrollSdkCompaction(Map.of(SdkCompactionFixtureManifest.ICEBERG, new SdkCatalog(catalog, originalWriteReport)),
+                false, null, coordinatorArgs);
+    }
+
     void enrollPaimonCompaction(String catalog, Path report) throws Exception {
         enrollSdkCompaction(Map.of(SdkCompactionFixtureManifest.PAIMON, new SdkCatalog(catalog, report)));
     }
@@ -798,6 +831,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     private void enrollSdkCompaction(Map<SdkCompactionFixtureManifest, SdkCatalog> bindings, boolean fixedMow,
             org.pangrova.protocol.catalog.PaimonRetainedPublication.Root lookup) throws Exception {
+        enrollSdkCompaction(bindings, fixedMow, lookup, List.of());
+    }
+
+    private void enrollSdkCompaction(Map<SdkCompactionFixtureManifest, SdkCatalog> bindings, boolean fixedMow,
+            org.pangrova.protocol.catalog.PaimonRetainedPublication.Root lookup, List<String> coordinatorExtra)
+            throws Exception {
         var formats = bindings.keySet().stream().sorted().toList();
         String format = formats.size() == 1 ? formats.get(0).format() : "mixed";
         var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(workerId(1)).request().capabilityInventory());
@@ -858,6 +897,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var manifest = SdkCompactionFixtureManifest.write(root, port, coordinatorIdentity,
                 tls.root(), ProcessSecurityAuthority.TENANT, declarations, peers, fixedMow, lookup);
         enrollOrdinaryWorkers(() -> {
+            coordinatorArgs.addAll(coordinatorExtra);
             coordinatorReleaseArguments = List.copyOf(coordinatorArgs);
             compactionProvider = format + "-static";
             compactionManifest = manifest;
@@ -1544,11 +1584,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var added = LocalReleaseEvidence.DATASET.signedArguments(root, artifacts,
                 LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), "ICEBERG:S3:OSS:INDEPENDENT_TARGET_V2:" + id,
                 Map.of(TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED, report), inventory);
-        var workerArgs = new ArrayList<>(workerReleaseArguments);
-        workerArgs.addAll(added);
+        if (!typedStorageWorkerArguments.isEmpty()) {
+            throw new IllegalStateException("Typed storage fixture already installed");
+        }
+        var workerArgs = new ArrayList<>(added);
         workerArgs.add("--dataset-coordinator-artifact");
         workerArgs.add(artifacts.roleArtifact("coordinator").toString());
-        workerReleaseArguments = List.copyOf(workerArgs);
+        typedStorageWorkerArguments = List.copyOf(workerArgs);
         restartWorker(id);
         var current = acceptedWorkers.get(id).request();
         if (!java.util.Arrays.equals(inventory,
@@ -3001,7 +3043,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "-cp", classpath, mainClass, "--config", config.toString()));
         if ("coordinator".equals(name)) command.addAll(coordinatorReleaseArguments);
         if (name.startsWith(nodeName + "-worker-")) command.addAll(workerReleaseArguments);
-        if (name.equals(workerId(1))) command.addAll(stageWorkerReleaseArguments);
+        if (name.equals(workerId(1))) {
+            command.addAll(stageWorkerReleaseArguments);
+            command.addAll(typedStorageWorkerArguments);
+        }
         var compaction = compactionWorkers.get(name);
         if (compaction != null) command.addAll(compaction.arguments());
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
@@ -3191,7 +3236,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                   cdc:
                     enabled: %s
                 """.formatted(workspace.resolve("admission-" + id), id, advertisedAddress.getHostAddress(),
-                !stageWorkerReleaseArguments.isEmpty() && id.equals(workerId(1)) ? availablePort() : 0,
+                id.equals(workerId(1)) && (!stageWorkerReleaseArguments.isEmpty() || !typedStorageWorkerArguments.isEmpty())
+                        ? availablePort() : 0,
                 reports.workerUrl(), internalSecret, identity.certificateChain(), identity.privateKey(), tls.root(),
                 advertisedAddress.getHostAddress(),
                 artifactRoot == null

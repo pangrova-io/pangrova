@@ -134,6 +134,27 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write()
         self.assertEqual(status(), "observed-local")
 
+    def test_oss_extent_requires_its_own_two_worker_case(self):
+        feature = "Lance managed Blob extent migration and successor on OSS"
+        _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == feature)
+        self.name = capture.PACKAGE + suite
+        self.path = self.root / f"TEST-{self.name}.xml"
+
+        def status():
+            return next(row["status"] for row in capture.matrix(self.args)["features"]
+                        if row["feature"] == feature)
+
+        self.method = "privateOriginalOssAppendActualNativeProducerObserverAndRetainedHistory"
+        self.write()
+        self.assertEqual(status(), "not-run")
+        self.method = method
+        self.write(roles=self.roles[:-1])
+        self.assertEqual(status(), "unverified-topology")
+        self.write(outcome="failure")
+        self.assertEqual(status(), "failed")
+        self.write()
+        self.assertEqual(status(), "observed-local")
+
     def test_ann_evidence_requires_exact_case_and_its_independent_runtime_topology(self):
         rows = [row for row in capture.FEATURES if (row[2], row[3]) in capture.ANN_METHODS]
         self.assertEqual(len(rows), 5)
@@ -198,6 +219,27 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.assertEqual(status()[oss], "unverified-topology")
         self.write(roles=sorted(capture.ANN_ROLES))
         self.assertEqual(status()[oss], "observed-local")
+        self.assertEqual(status()[feature], "not-run")
+
+    def test_managed_oss_generated_source_requires_its_own_linked_case(self):
+        feature = "Typed Dataset from generated Iceberg OSS source to independent S3 destination"
+        _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == feature)
+        self.name = capture.PACKAGE + suite
+        self.path = self.root / f"TEST-{self.name}.xml"
+        self.method = method
+
+        def status():
+            return {row["feature"]: row["status"] for row in capture.matrix(self.args)["features"]}
+
+        self.write(roles=sorted(capture.ANN_ROLES))
+        self.assertEqual(status()[feature], "unverified-topology")
+        self.write(roles=sorted(capture.ROLES))
+        self.assertEqual(status()[feature], "observed-local")
+        self.assertEqual(status()["Typed Dataset on independent OSS destination"], "not-run")
+        self.write(roles=sorted(capture.ROLES), outcome="failure")
+        self.assertEqual(status()[feature], "failed")
+        self.method = "signedCreateAndAppendsRetainOriginalOssGenerations"
+        self.write(roles=sorted(capture.ROLES))
         self.assertEqual(status()[feature], "not-run")
 
     def test_private_typed_oss_input_never_substitutes_for_public_typed_s3(self):

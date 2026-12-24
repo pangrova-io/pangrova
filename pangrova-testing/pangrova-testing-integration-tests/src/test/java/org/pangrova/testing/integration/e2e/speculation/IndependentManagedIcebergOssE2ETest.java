@@ -1,5 +1,15 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
+import org.pangrova.testing.integration.e2e.ai.GeneratedSqlPublicationAssertions;
+import org.pangrova.testing.integration.e2e.ai.SharedAiProvider;
+import org.pangrova.common.client.dataset.DatasetVersionId;
+import org.pangrova.common.enums.DatasetVersionState;
+import org.pangrova.common.client.dataset.DatasetRangeRequest;
+import java.io.ByteArrayOutputStream;
+import java.nio.channels.Channels;
+import java.time.Duration;
+import static org.awaitility.Awaitility.await;
+
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import com.aliyun.sdk.service.oss2.hash.CRC64;
 import com.aliyun.sdk.service.oss2.utils.Md5Utils;
@@ -68,6 +78,207 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
     @Test
     void signedRTreePublicationReadsExactOssLeavesWithoutLosingMixedBoundaryRows(@TempDir Path root) throws Exception {
         run(root, true, true);
+    }
+
+    @Test
+    void actualGeneratedIcebergOssSourcePublishesIndependentS3TypedDataset(@TempDir Path root) throws Exception {
+        try (var provider = new SharedAiProvider(); var storage = IndependentStageStorage.retainedMedia();
+                var ca = new TestTlsAuthority(root);
+                var wire = OssVersionedObjectFixture.nativeOrdinary(TestHttpsEndpoint.serverContext(
+                        ca.root(), ca.issue("managed-iceberg", "localhost", false)), bytes -> {
+                            var crc = new CRC64();
+                            crc.update(bytes, 0, bytes.length);
+                            return crc.getValue();
+                        }, Md5Utils::md5AsBase64);
+                var stores = new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("fixture", "fixture"),
+                        TestHttpsEndpoint.trustContext(ca.root()));
+                var processes = IndependentLocalProcesses.indexed(provider.prepare())) {
+            String source = "lake.default.typed_vectors";
+            String target = "typed_target";
+            String outputRoot = "s3://" + storage.managedBucket() + "/warehouse/dataset-artifacts";
+            var messages = List.of("Red apples", "Blue oceans", "Green forests");
+            var expected = new java.util.TreeMap<Long, List<Integer>>();
+            storage.trustGeneratedFixture(ca.root());
+            processes.configureTypedOssTargetTrust(ca.root());
+            processes.configureStageStorage(storage);
+            processes.configureScalarArtifacts(outputRoot);
+            processes.allowCatalog("lake", "default");
+            processes.allowCatalog(target);
+            processes.allowModel(SharedAiProvider.EMBEDDING_LOGICAL_MODEL);
+            processes.enableOrdinaryWriteReceipts();
+            try {
+                processes.startCoordinatorAndFirstWorker();
+                declareCatalog(processes, wire.endpoint(), false);
+                IndependentTypedMaterializedDatasetE2ETest.createS3Catalog(
+                        processes, storage, target, storage.managedBucket());
+                processes.command("CREATE SCHEMA IF NOT EXISTS " + target + ".default", ResultProtocol.GRPC_TLS);
+                var db = processes.metadataDataSource();
+                var catalog = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake")
+                        .orElseThrow().sourceDeclaration();
+                try (var sdk = new JdbcCatalog(ignored -> new InMemoryFileIO(), null, true)) {
+                    sdk.initialize("lake", catalog.properties());
+                    sdk.createNamespace(Namespace.of("default"));
+                    assertThat(sdk.listTables(Namespace.of("default"))).isEmpty();
+                }
+                var signedWriter = Files.writeString(root.resolve("original-write.txt"),
+                        catalog.deployment() + " empty managed namespace default");
+                var candidateReport = Files.writeString(root.resolve("source-and-typed-candidate.txt"),
+                        "fixture-only prospective role; actual bounded original source and output proof follows");
+                Path local = Files.createDirectory(root.resolve("generated-local")).toRealPath();
+                processes.enrollIcebergWritesWithTypedGeneratedOss("lake", signedWriter, local, candidateReport);
+                var enrolled = processes.stageWorkerRegistration().workerExecutionIdentity();
+                processes.query("CREATE EMBEDDING MODEL \"" + SharedAiProvider.EMBEDDING_LOGICAL_MODEL
+                        + "\" (provider='openai-compatible', endpoint='" + provider.endpoint("/v1/embeddings")
+                        + "', dimension=" + SharedAiProvider.EMBEDDING_DIMENSION + ", authentication='none', "
+                        + "query_prefix='" + SharedAiProvider.QUERY_PREFIX + "', document_prefix='"
+                        + SharedAiProvider.DOCUMENT_PREFIX + "', max_batch_size=8, max_requests_per_second=32)",
+                        ResultProtocol.GRPC_TLS);
+                processes.command("CREATE TABLE " + source + " (id BIGINT, content VARCHAR, embedding VECTOR("
+                        + SharedAiProvider.EMBEDDING_DIMENSION + ") GENERATED ALWAYS AS (AI_EMBED('"
+                        + SharedAiProvider.EMBEDDING_LOGICAL_MODEL + "', content)) EMBEDDING MODE ASYNC)",
+                        ResultProtocol.GRPC_TLS);
+                wire.clearRequests();
+                for (int i = 0; i < messages.size(); i++) {
+                    int rows = i + 1;
+                    processes.command("INSERT INTO " + source + " (id,content) VALUES (" + rows + ",'"
+                            + messages.get(i) + "')", ResultProtocol.GRPC_TLS);
+                    await("exact original OSS generated source map").atMost(Duration.ofMinutes(2)).untilAsserted(() ->
+                            assertThat(GeneratedSqlPublicationAssertions.requireColumnPublished(db, "lake",
+                                    "typed_vectors", "embedding", rows).workerIncarnations())
+                                    .containsExactly(enrolled.incarnationId()));
+                    var bits = new ArrayList<Integer>();
+                    for (float value : provider.directEmbedding(SharedAiProvider.DOCUMENT_PREFIX + messages.get(i))) {
+                        bits.add(Float.floatToRawIntBits(value));
+                    }
+                    expected.put((long) rows, List.copyOf(bits));
+                }
+                var generated = GeneratedSqlPublicationAssertions.requireColumnPublished(db, "lake",
+                        "typed_vectors", "embedding", messages.size());
+                var physicalKey = new SourceTableKey(ProcessSecurityAuthority.TENANT,
+                        new SchemaTableName("default", "typed_vectors"));
+                var head = new JdbcIcebergOriginalWriteReads(db).parent(catalog.deployment(), physicalKey,
+                        OptionalLong.of(Long.parseLong(generated.snapshot())));
+                var selected = members(db, head).entrySet().stream().filter(entry -> entry.getKey().endsWith(".parquet"))
+                        .map(Map.Entry::getValue).toList();
+                assertThat(selected).hasSize(messages.size());
+                var initialRequests = List.copyOf(wire.requests());
+                for (var member : selected) {
+                    assertExactNativeVersion(initialRequests, member.revision());
+                }
+                // The typed read must reopen original versions, not whichever bytes are at current keys.
+                var route = IcebergReservedWritePlan.location(catalog, head.parent().identity().tableRoot());
+                for (var member : selected) {
+                    var original = member.revision();
+                    assertThat(wire.historicalObject("/fixture-bucket/" + original.objectKey(), original.versionId()))
+                            .contains(new OssVersionedObjectFixture.StoredObject(
+                                    Math.toIntExact(original.sizeBytes()), member.sha256()));
+                    var replaced = stores.accessor(route.profile()).put(route,
+                            original.objectKey().substring(route.baseKey().length() + 1),
+                            new ByteArrayInputStream(new byte[]{1, 2, 3}), 3, null);
+                    assertThat(replaced.immutableVersionId()).isNotBlank().isNotEqualTo(original.versionId());
+                }
+                wire.clearRequests();
+                long before = provider.requestCount("/v1/embeddings");
+                var snapshots = Map.of(source, generated.snapshot());
+                String query = "SELECT id,embedding FROM " + source;
+                IndependentTypedMaterializedDatasetE2ETest.publish(processes, snapshots, query, 1, target);
+                IndependentTypedMaterializedDatasetE2ETest.publish(processes, snapshots, query + " WHERE id=999",
+                        2, target);
+                var first = verifyTypedOssSourceOutput(processes, expected, target, generated.snapshot());
+                requireTypedTerminalWorker(db, target, enrolled.incarnationId());
+                var typedReads = List.copyOf(wire.requests());
+                for (var member : selected) {
+                    assertExactNativeVersion(typedReads, member.revision());
+                }
+                assertThat(typedReads).filteredOn(request -> "NATIVE_OSS_PRESIGNED".equals(request.authorization())
+                        && request.path().endsWith(".parquet")).allSatisfy(request ->
+                        assertThat(request.query()).isNotBlank().startsWith("versionId=v"));
+                IndependentTypedMaterializedDatasetE2ETest.requireExactS3TypedOutputs(processes, storage, first,
+                        target, "typed_materialized_public", storage.managedBucket(), true);
+                processes.restartWorker(processes.stageWorkerRegistration().workerId());
+                assertThat(verifyTypedOssSourceOutput(processes, expected, target, generated.snapshot())).isEqualTo(first);
+                assertThat(provider.requestCount("/v1/embeddings")).isEqualTo(before);
+                for (int version : List.of(1, 2)) {
+                    processes.query("ALTER TRAINING DATASET " + target
+                            + ".default.typed_materialized_public RETIRE VERSION " + version, ResultProtocol.GRPC_TLS);
+                }
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Typed generated OSS diagnostics at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void assertExactNativeVersion(List<OssVersionedObjectFixture.Request> requests,
+            org.pangrova.common.file.ExactObjectRevision original) {
+        assertThat(requests).anySatisfy(request -> {
+            assertThat(request.authorization()).isEqualTo("NATIVE_OSS_PRESIGNED");
+            assertThat(request.method()).isEqualTo("GET");
+            assertThat(request.path()).isEqualTo("/fixture-bucket/" + original.objectKey());
+            assertThat(request.query()).isEqualTo("versionId=" + original.versionId());
+        });
+    }
+
+    private static String verifyTypedOssSourceOutput(IndependentLocalProcesses processes,
+            Map<Long, List<Integer>> expected, String target, String snapshot) throws Exception {
+        try (var client = processes.coordinatorClientBuilder().retryPolicy(
+                org.pangrova.common.client.session.RetryPolicy.NONE).build()) {
+            var datasets = client.trainingDatasets();
+            var id = new DatasetVersionId(target, "default", "typed_materialized_public", 1);
+            var emptyId = new DatasetVersionId(target, "default", "typed_materialized_public", 2);
+            await("exact ordinary typed publications").atMost(Duration.ofMinutes(2)).untilAsserted(() -> {
+                assertThat(datasets.versionStatus(id).state()).isEqualTo(DatasetVersionState.PUBLISHED);
+                assertThat(datasets.versionStatus(emptyId).state()).isEqualTo(DatasetVersionState.PUBLISHED);
+            });
+            var status = datasets.versionStatus(id);
+            var output = new ByteArrayOutputStream();
+            var columns = List.of("id", "embedding");
+            assertThat(datasets.exportLogicalRangeArrowIpc(new DatasetRangeRequest(status, 0, expected.size(), columns),
+                    Channels.newChannel(output), Duration.ofSeconds(60))).isEqualTo(expected.size());
+            var full = IndependentTypedMaterializedDatasetE2ETest.read(output.toByteArray(), columns, expected);
+            assertThat(full.rows()).containsExactlyInAnyOrderElementsOf(expected.keySet());
+            var empty = datasets.versionStatus(emptyId);
+            assertThat(empty.rowCount()).isZero();
+            var schema = IndependentTypedMaterializedDatasetE2ETest.read(
+                    datasets.emptyArrowSchemaStream(empty), columns, expected);
+            assertThat(schema.rows()).isEmpty();
+            assertThat(schema.schema()).isEqualTo(full.schema());
+            assertThat(status.sourceVersions()).containsExactly(
+                    new org.pangrova.common.client.dataset.DatasetVersionStatus.SourceVersion(
+                            "lake.default.typed_vectors", "ICEBERG", snapshot));
+            return status.manifestSha256();
+        }
+    }
+
+    private static void requireTypedTerminalWorker(DataSource database, String target, String incarnation)
+            throws Exception {
+        try (var c = database.getConnection(); var statement = c.prepareStatement("""
+                SELECT p.report_bytes, p.report_sha256
+                FROM training_dataset_lifecycle d
+                JOIN artifact_build_pages p USING(tenant_id,job_id)
+                WHERE d.tenant_id=? AND d.catalog_name=? AND d.dataset_name='typed_materialized_public'
+                  AND d.version=1 AND d.state='PUBLISHED' AND p.page_kind='RELATIONAL_PARTITION'
+                  AND p.state='SUCCEEDED'
+                """)) {
+            statement.setString(1, ProcessSecurityAuthority.TENANT);
+            statement.setString(2, target);
+            try (var rows = statement.executeQuery()) {
+                int actual = 0;
+                while (rows.next()) {
+                    byte[] report = rows.getBytes(1);
+                    assertThat(Sha256Digests.sha256Hex(report)).isEqualTo(rows.getString(2));
+                    var parsed = org.pangrova.protocol.v2.TaskReport.parseFrom(report);
+                    assertThat(parsed.getState()).isEqualTo(org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED);
+                    assertThat(parsed.getAttempt().getWorkerExecutionIdentity().getIncarnationId())
+                            .isEqualTo(incarnation);
+                    assertThat(parsed.hasArtifactWork()).isTrue();
+                    actual++;
+                }
+                assertThat(actual).isPositive();
+            }
+        }
     }
 
     private static void run(Path root, boolean scalar) throws Exception {

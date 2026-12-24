@@ -100,6 +100,16 @@ public final class ManagedBlobQualificationMain {
         }
     }
 
+    /** Explicit test-only restart of the same OSS owner at its exact accepted head. */
+    public record ExtentContinuation(String parentFingerprint, int parentVersion) {
+        public ExtentContinuation {
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(parentFingerprint, "fixture parent");
+            if (parentVersion < 1 || parentVersion > 2) {
+                throw new IllegalArgumentException("Fixture continuation requires original version 1 or 2");
+            }
+        }
+    }
+
     public record OssHeldGenerations(InitialOss initial, InitialOss appended, InitialOss referenced) {}
 
     public static final long HELD_OSS_OFFSET = 17;
@@ -139,6 +149,10 @@ public final class ManagedBlobQualificationMain {
                 new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
+        if (Files.isRegularFile(directory.resolve("extent-continuation.json"))) {
+            continueExtentFixture(bootstrap, directory, input, caller);
+            return;
+        }
         // Trusted fixture setup only. The private definition uses the actual connector/Native port,
         // the ordinary table-registration path and durable tenant metadata, not SQL bypass flags.
         createDefinition(bootstrap, caller, input.initialOssOnly());
@@ -283,6 +297,44 @@ public final class ManagedBlobQualificationMain {
 
     private record LocalHeldCustody(com.sun.net.httpserver.HttpsServer server) implements AutoCloseable {
         @Override public void close() { server.stop(0); }
+    }
+
+    private static void continueExtentFixture(CoordinatorBootstrap bootstrap, Path directory, Input input,
+            QuerySession caller) throws Exception {
+        if (!input.initialOssOnly() || input.ossAppend() || input.ossHeldRead() != null || input.stagePublicOss()) {
+            throw new IllegalArgumentException("Extent continuation requires the original private OSS fixture");
+        }
+        var continuation = JsonMapperFactory.shared().readValue(
+                directory.resolve("extent-continuation.json").toFile(), ExtentContinuation.class);
+        try (var db = bootstrap.metadataDataSource().getConnection(); var query = db.prepareStatement("""
+                SELECT p.published_version,p.row_count,p.dataset_uri
+                  FROM managed_source_publications p JOIN managed_source_heads h
+                    ON h.catalog_name=p.catalog_name AND h.catalog_incarnation=p.catalog_incarnation
+                   AND h.tenant_id=p.tenant_id AND h.schema_name=p.schema_name AND h.table_name=p.table_name
+                   AND h.table_id=p.table_id AND h.generation=p.generation AND h.dataset_uri=p.dataset_uri
+                   AND h.schema_sha256=p.schema_sha256 AND h.visible_version=p.published_version
+                   AND h.row_count=p.row_count
+                 WHERE p.fingerprint=? AND p.state='ACCEPTED' AND p.tenant_id=? AND p.catalog_name=?
+                   AND p.schema_name=? AND p.table_name=?
+                """)) {
+            query.setString(1, continuation.parentFingerprint());
+            query.setString(2, input.tenant());
+            query.setString(3, CATALOG);
+            query.setString(4, SCHEMA);
+            query.setString(5, TABLE);
+            try (var row = query.executeQuery()) {
+                if (!row.next() || row.getInt(1) != continuation.parentVersion()
+                        || row.getInt(2) != continuation.parentVersion() || !row.getString(3).startsWith("oss://")
+                        || row.next()) {
+                    throw new IllegalStateException("Continuation has no original exact accepted OSS head");
+                }
+            }
+        }
+        var next = submitWrite(bootstrap, caller, input.tenant(), continuation.parentVersion() + 1, Optional.empty());
+        Path staged = directory.resolve("receipt.staging");
+        JsonMapperFactory.shared().writeValue(staged.toFile(),
+                new InitialOss(next.queryId(), next.commitFingerprint()));
+        Files.move(staged, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
 
     private static WriteCommitReceipt submitWrite(CoordinatorBootstrap bootstrap, QuerySession caller,

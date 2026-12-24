@@ -1409,6 +1409,10 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 "sourceManifestSha256", source, "datasetManifestSha256", dataset));
         var worker = processes.enrollExtentDatasetFixture(evidence.resolve("extent-published-dataset.json"),
                 evidence.resolve("extent-blob-observation.json"), flightReport);
+        // This is the ordinary scalar SELECT, not the specialized Blob procedure or Dataset endpoint.
+        requireKeys(processes, " FOR VERSION AS OF 1", 101L);
+        requireKeys(processes, " FOR VERSION AS OF 2", 101L, 205L);
+        requireKeys(processes, "", 101L, 205L, 303L);
         var id = new org.pangrova.common.client.dataset.DatasetVersionId("spec_catalog", "default", "extent_blob", 1);
         var window = new org.pangrova.common.client.dataset.DatasetBlobWindow("payload", 1, 65529, 47);
         byte[] expected = java.util.Arrays.copyOfRange(media, 65529, 65576);
