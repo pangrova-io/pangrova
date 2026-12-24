@@ -182,6 +182,7 @@ message WorkerMemberApplied {
   WorkerLease lease = 1;
   AnchorInstant registered_at = 2;
   bytes registration_payload_sha256 = 3; // Distinct from the full static record digest.
+  optional string qualified_worker_pool_id = 4; // Current admin-qualified immutable static member fact, never self report.
 }
 message WorkerNotAdmitted {} // No new lease, receipt or occupancy committed.
 message WorkerMutationRejected {
@@ -258,6 +259,7 @@ message WorkerMemberObservation {
   WorkerRegistration registration = 1;
   WorkerLease lease = 2;
   AnchorInstant registered_at = 3;
+  optional string qualified_worker_pool_id = 4;
   optional bool transport_fenced = 5; // Required presence; current root identity, not lease retirement.
 }
 message GetWorkerRequest {
@@ -412,6 +414,7 @@ message RootEnrollActor {
   optional string worker_admission_domain_id = 5;
   repeated bytes allowed_scope_ids = 6;
   optional uint64 registry_authority_epoch = 7;
+  optional string qualified_worker_pool_id = 8; // Worker role only, admin-qualified process identity.
 }
 message RootRevokeActor {
   bytes certificate_sha256 = 1;

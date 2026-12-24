@@ -129,6 +129,16 @@ impl SnapshotOwner {
         view.read(family,key).map_err(ioerr)?.ok_or_else(||err("snapshot generation missing exact referenced record"))
     }
 
+    fn worker_pool_actor(view:&ReadView<'_>,generation:u64,identity:&worker_model::WorkerIdentity)->io::Result<meta_protocol::root_directory_model::RootActorEnrollment>{
+        use meta_protocol::root_directory_model::{self,RootActorEnrollment,RootActorProcess};
+        let process_key=RootActorProcess::worker_identity_key(generation,identity).map_err(ioerr)?;
+        let(_,process)=RootActorProcess::decode(&Self::get(view,Family::State,&process_key)?).map_err(ioerr)?;
+        let actor_key=root_directory_model::actor_enrollment_key(generation,process.certificate_sha256).map_err(ioerr)?;
+        let(_,actor)=RootActorEnrollment::decode(&Self::get(view,Family::State,&actor_key)?).map_err(ioerr)?;
+        if process.key(generation).map_err(ioerr)?!=process_key||RootActorProcess::for_actor(&actor).map_err(ioerr)?!=process{return Err(err("snapshot worker permanent root process mismatch"))}
+        Ok(actor)
+    }
+
     fn recovery_version_closure(&self,view:&ReadView<'_>,g:u64,manifest:&SnapshotManifest,route:&meta_protocol::command_model::MetaScopeRoute,usage:&RecoveryVersionUse)->io::Result<()> {
         use meta_protocol::{root_directory_model::{self,ScopeRoute,RouteState},root_scope_model::{scope_recovery_pending_key,ScopeRecoveryPending},scope_recovery_release::{scope_recovery_qualified_key,ScopeRecoveryQualified},group_recovery_floor::{group_recovery_floor_key,GroupRecoveryFloor}};
         let prior=manifest.last_applied.ok_or_else(||err("recovery version missing full applied boundary"))?;
@@ -160,8 +170,8 @@ impl SnapshotOwner {
             if required.scope_id!=*scope||relative.first()!=Some(&kind){return Err(err("snapshot original route/clock/budget scope mismatch"))}
             if let RelativeValue::ReceiptBudget(budget)=required.value{
                 apply.require_committed_budget(&budget)?;
-                if scope.as_slice()==worker_model::WORKER_REGISTRY_SCOPE&&budget.max_receipt_payload<meta_protocol::worker_model::MIN_WORKER_RECEIPT_PAYLOAD as u32{
-                    return Err(err("committed worker receipt policy cannot admit mandatory outcomes"));
+                if scope.as_slice()==worker_model::WORKER_REGISTRY_SCOPE{
+                    worker_model::require_full_worker_receipt_policy(&budget).map_err(ioerr)?;
                 }
             }
         }
@@ -539,6 +549,10 @@ impl SnapshotOwner {
                             // local capability; exact physical storage bytes.
                             let actual=state_model::decode_operation_receipt(&row.value,budget.max_receipt_payload as usize,budget.max_roster_anchors as usize).map_err(ioerr)?;
                             if &actual!=receipt{return Err(err("receipt differs under committed scope policy"))}
+                            if let state_model::OperationReceipt::Worker(r)=receipt{
+                                let actor=Self::worker_pool_actor(view,generation,&r.identity)?;
+                                r.require_qualified_pool(actor.qualified_worker_pool_id.as_deref()).map_err(|_|err("snapshot Worker receipt differs from immutable root-qualified pool"))?;
+                            }
                             let amount=state_model::operation_receipt_storage_bytes(&rec.scope_id,receipt,budget.max_receipt_payload as usize).map_err(ioerr)?;
                             if u64::try_from(row.key.len().checked_add(row.value.len()).ok_or_else(||err("receipt occupancy overflow"))?).map_err(ioerr)?!=amount{
                                 return Err(err("receipt stored bytes differ from canonical occupancy"))
@@ -556,6 +570,8 @@ impl SnapshotOwner {
                                     let key=worker_model::lease_key(generation,scope,&v.fence.identity).map_err(ioerr)?;
                                     let lease=WorkerLeaseRecord::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
                                     let current=require_member(v.clone(),lease)?;
+                                    let actor=Self::worker_pool_actor(view,generation,&current.fence.identity)?;
+                                    if actor.qualified_worker_pool_id!=current.qualified_worker_pool_id{return Err(err("snapshot worker immutable pool/root process mismatch"))}
                                     workers.registration(scope,&current,amount)?;
                                 }
                                 WorkerRelativeValue::Lease(lease)=>{workers.lease(scope,amount)?;let process_key=meta_protocol::root_directory_model::RootActorProcess::worker_identity_key(generation,&lease.fence.identity).map_err(ioerr)?;let raw_process=view.read(Family::State,&process_key).map_err(ioerr)?.ok_or_else(||err("current worker lease lacks permanent root identity"))?;let(_,process)=meta_protocol::root_directory_model::RootActorProcess::decode(&raw_process).map_err(ioerr)?;let actor_key=meta_protocol::root_directory_model::actor_enrollment_key(generation,process.certificate_sha256).map_err(ioerr)?;let raw_actor=view.read(Family::State,&actor_key).map_err(ioerr)?.ok_or_else(||err("current worker lease lacks exact root enrollment"))?;watch.as_mut().ok_or_else(||err("worker lease lacks exact durable watch journal"))?.current_worker_lease(lease,&raw_actor,&raw_process).map_err(|_|err("worker transport fence/current lease watch closure invalid"))?;},

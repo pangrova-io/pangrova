@@ -125,6 +125,8 @@ final class RegistryReplyCodec {
                         && time(member.getRegisteredAt()).isBefore(time(lease.getCommittedExpiresAt())),
                         "receipt lease and applied revision differ");
                 requireDigest(member.getRegistrationPayloadSha256());
+                WorkerRegistryIntentCodec.qualifiedPool(member.hasQualifiedWorkerPoolId(),
+                        member.getQualifiedWorkerPoolId());
             }
             case NOT_ADMITTED -> { }
             case REJECTED -> require(r.getRejected().getReasonValue() > 0 && r.getRejected().getReasonValue() <= 7,
@@ -173,10 +175,12 @@ final class RegistryReplyCodec {
                     && lease.getLifecycle() == WorkerLifecycle.WORKER_RETIRED, "different retirement receipt");
             default -> throw new IllegalArgumentException("missing original mutation action");
         }
+        var pool = WorkerRegistryIntentCodec.qualifiedPool(receipt.getMember().hasQualifiedWorkerPoolId(),
+                receipt.getMember().getQualifiedWorkerPoolId());
         if (registration != null) {
             var payload = WorkerRegistryIntentCodec.registrationPayload(registration);
             var full = WorkerRegistryIntentCodec.staticRecord(actual, lease.getRegistrationRevision(),
-                    receipt.getMember().getRegisteredAt(), registration);
+                    receipt.getMember().getRegisteredAt(), registration, pool);
             require(WorkerRegistryIntentCodec.sha256(payload).equals(receipt.getMember().getRegistrationPayloadSha256())
                     && WorkerRegistryIntentCodec.sha256(full).equals(lease.getRegistrationRecordSha256()),
                     "receipt static identity does not match original registration");
@@ -318,7 +322,8 @@ final class RegistryReplyCodec {
                 && !time(m.getRegisteredAt()).isAfter(time(cut.getObservedAt()))
                 && time(m.getRegisteredAt()).isBefore(time(l.getCommittedExpiresAt())), "invalid member time or cut");
         var bytes = WorkerRegistryIntentCodec.staticRecord(l.getFence(), l.getRegistrationRevision(),
-                m.getRegisteredAt(), m.getRegistration());
+                m.getRegisteredAt(), m.getRegistration(), WorkerRegistryIntentCodec.qualifiedPool(
+                        m.hasQualifiedWorkerPoolId(), m.getQualifiedWorkerPoolId()));
         require(WorkerRegistryIntentCodec.sha256(bytes).equals(l.getRegistrationRecordSha256()),
                 "exact Worker static record digest differs");
         return bytes;

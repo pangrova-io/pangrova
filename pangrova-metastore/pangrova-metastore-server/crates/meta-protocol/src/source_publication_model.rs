@@ -908,7 +908,7 @@ pub(crate) fn test_transport_actor(intent:&SourceIntent,target:&MetaScopeRoute)-
  let mut registry=target.clone();registry.scope_id=crate::source_transport_model::registry_scope(&role).unwrap().to_vec();
  let mut scopes=match role{Role::Administrator=>vec![ROOT_DIRECTORY_SCOPE.to_vec()],Role::Worker=>vec![registry.scope_id.clone()],Role::Coordinator=>vec![registry.scope_id.clone(),target.scope_id.clone()],_=>vec![target.scope_id.clone()]};scopes.sort();scopes.dedup();
  let worker=role==Role::Worker;
- let actor=RootActorEnrollment{cluster_incarnation:target.cluster_incarnation.clone(),certificate_sha256,role:role.clone(),logical_id:"test-actor".into(),
+ let actor=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:target.cluster_incarnation.clone(),certificate_sha256,role:role.clone(),logical_id:"test-actor".into(),
    process_incarnation:if worker{"10000000-0000-0000-0000-000000000001".into()}else{"test-process".into()},
    worker_admission_domain_id:worker.then(||"10000000-0000-0000-0000-000000000002".into()),root_authority_epoch:root.authority_epoch,
    registry_authority_epoch:registry.authority_epoch,active:true,allowed_scopes:scopes};
@@ -1014,7 +1014,7 @@ mod tests{
             session_id:[20;16],session_revision:0,original_query_admission_sha256:[21;32],authenticated_at:at(1),admitted_at:at(2),expires_at:at(100),statement_sha256:intent.statement_sha256(b"revoke").unwrap()}
     }
     fn issuer_enrollment()->crate::root_directory_model::RootActorEnrollment{
-        crate::root_directory_model::RootActorEnrollment{cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[19;32],
+        crate::root_directory_model::RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[19;32],
             role:crate::root_directory_model::RootActorRole::AuthenticationIssuer,logical_id:"issuer".into(),process_incarnation:"issuer-inc".into(),
             worker_admission_domain_id:None,root_authority_epoch:2,registry_authority_epoch:1,active:true,allowed_scopes:vec![SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec()]}
     }
@@ -1124,7 +1124,7 @@ mod tests{
         let identity=WorkerIdentity{worker_id:"worker".into(),admission_domain_id:"01234567-89ab-cdef-0123-456789abcdef".into(),incarnation_id:"12345678-89ab-cdef-0123-456789abcdef".into()};
         let fence=WorkerFence{identity:identity.clone(),generation:1,token:2};
         let worker=StageWorker{fence:fence.clone(),certificate_sha256:[3;32],enrollment_revision:3,registration_revision:5};
-        let enrollment=RootActorEnrollment{cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[3;32],role:RootActorRole::Worker,logical_id:identity.worker_id.clone(),
+        let enrollment=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[3;32],role:RootActorRole::Worker,logical_id:identity.worker_id.clone(),
          process_incarnation:identity.incarnation_id.clone(),worker_admission_domain_id:Some(identity.admission_domain_id.clone()),root_authority_epoch:2,registry_authority_epoch:2,active:true,allowed_scopes:vec![crate::worker_model::WORKER_REGISTRY_SCOPE.to_vec()]};
         let member=WorkerMember{registration:WorkerRegistration{identity,host:"host".into(),http_port:1,transport_port:2,protocol_version:2,rack_id:None,data_locality:vec![],
          result_port:3,capability_inventory:vec![1,2,3],copy_tls_port:4,shuffle:None,cdc_ingest_supported:false,stage:None},

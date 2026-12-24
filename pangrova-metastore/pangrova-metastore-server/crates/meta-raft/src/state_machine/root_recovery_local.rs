@@ -412,7 +412,7 @@ pub(crate) mod tests{
   }).collect::<Vec<_>>();
   let group=GroupDescriptor{cluster_incarnation:place.cluster_incarnation.clone(),group_id:place.group_id.clone(),replica_nodes:nodes,
    voter_configs:vec![places.iter().map(|p|p.node_id).collect()],membership_log_id:initial,minimum_distinct_voter_domains:1,capability_set:snapshot.supported_features};
-  let enrollment=RootActorEnrollment{cluster_incarnation:place.cluster_incarnation.clone(),certificate_sha256:[7;32],role:RootActorRole::Administrator,logical_id:"root-admin".into(),process_incarnation:"admin-inc".into(),worker_admission_domain_id:None,root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![ROOT_DIRECTORY_SCOPE.to_vec()]};
+  let enrollment=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:place.cluster_incarnation.clone(),certificate_sha256:[7;32],role:RootActorRole::Administrator,logical_id:"root-admin".into(),process_incarnation:"admin-inc".into(),worker_admission_domain_id:None,root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![ROOT_DIRECTORY_SCOPE.to_vec()]};
   let budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:if snapshot.max_records>=4096{64}else{8},max_bytes:if snapshot.max_records>=4096{1024*1024}else{65536},used_count:0,used_bytes:0};
   let directory=DirectoryBudget{max_groups,max_scopes:if snapshot.max_records>=4096{8}else{2},max_transfers:1,max_actors:if snapshot.max_records>=4096{16}else{3},max_bytes:128*1024,groups:0,scopes:0,transfers:0,actors:0,bytes:0,reserved_group_bytes:0};
   let body=RootGenesisBody{operator_signer_sha256:operator_pin,group:group.clone(),admin:enrollment.clone(),directory_budget:directory.clone(),receipt_budget:budget.clone(),max_group_records:snapshot.max_records,max_group_bytes:snapshot.max_stream_bytes,unreleased_max_log_entries:1024,unreleased_max_log_bytes:64*1024*1024,clock:t(2),
@@ -568,7 +568,7 @@ pub(crate) mod tests{
   let extra=(places.len()-1) as u64;
   let i=|base:u64|base+extra;
   use meta_protocol::{root_actor_command::{RootActorIntent,RootActorChange,RootActorCommand},root_recovery_anchor::{RootRecoveryAnchorIntent,RootRecoveryAnchorAction,RootRecoveryAnchorCommand}};
-  let provider=RootActorEnrollment{cluster_incarnation:place.cluster_incarnation.clone(),certificate_sha256:[5;32],role:RootActorRole::BackupProvider,logical_id:"backup-provider".into(),process_incarnation:"provider-inc".into(),worker_admission_domain_id:None,root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![ROOT_DIRECTORY_SCOPE.to_vec()]};
+  let provider=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:place.cluster_incarnation.clone(),certificate_sha256:[5;32],role:RootActorRole::BackupProvider,logical_id:"backup-provider".into(),process_incarnation:"provider-inc".into(),worker_admission_domain_id:None,root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![ROOT_DIRECTORY_SCOPE.to_vec()]};
   let intent=RootActorIntent{operation_id:b"enroll-provider".to_vec(),administrator_certificate:[7;32],administrator_revision:1,absolute_deadline:t(200),change:RootActorChange::Enroll(provider)};
   let cmd=RootActorCommand{route:route.clone(),intent_sha256:intent.digest().unwrap(),intent,observed_at:t(3),activation_version:1,archive_evidence:Some(evidence.clone())};
   assert!(matches!(apply_command(&states,&mut entries,3,TypedCommand::RootActor(cmd)).await,TypedResponse::RootActor(_)));

@@ -489,6 +489,8 @@ file {
     field { name: "lease" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerLease" json_name: "lease" }
     field { name: "registered_at" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "registeredAt" }
     field { name: "registration_payload_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "registrationPayloadSha256" }
+    field { name: "qualified_worker_pool_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "qualifiedWorkerPoolId" proto3_optional: true }
+    oneof_decl { name: "_qualified_worker_pool_id" }
   }
   message_type { name: "WorkerNotAdmitted" }
   message_type {
@@ -574,7 +576,9 @@ file {
     field { name: "registration" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerRegistration" json_name: "registration" }
     field { name: "lease" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerLease" json_name: "lease" }
     field { name: "registered_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "registeredAt" }
-    field { name: "transport_fenced" number: 5 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 0 json_name: "transportFenced" proto3_optional: true }
+    field { name: "qualified_worker_pool_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "qualifiedWorkerPoolId" proto3_optional: true }
+    field { name: "transport_fenced" number: 5 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 1 json_name: "transportFenced" proto3_optional: true }
+    oneof_decl { name: "_qualified_worker_pool_id" }
     oneof_decl { name: "_transport_fenced" }
   }
   message_type {
@@ -719,8 +723,10 @@ file {
     field { name: "worker_admission_domain_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "workerAdmissionDomainId" proto3_optional: true }
     field { name: "allowed_scope_ids" number: 6 label: LABEL_REPEATED type: TYPE_BYTES json_name: "allowedScopeIds" }
     field { name: "registry_authority_epoch" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "registryAuthorityEpoch" proto3_optional: true }
+    field { name: "qualified_worker_pool_id" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 2 json_name: "qualifiedWorkerPoolId" proto3_optional: true }
     oneof_decl { name: "_worker_admission_domain_id" }
     oneof_decl { name: "_registry_authority_epoch" }
+    oneof_decl { name: "_qualified_worker_pool_id" }
   }
   message_type {
     name: "RootRevokeActor"

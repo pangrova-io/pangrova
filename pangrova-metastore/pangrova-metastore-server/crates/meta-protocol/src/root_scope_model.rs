@@ -46,6 +46,7 @@ impl RootScopeSpec{
  pub fn archive(&self,cluster:&[u8],clock:InstantValue)->Result<ArchiveGenesis,CodecError>{ArchiveGenesis::new(cluster.to_vec(),self.policy.scope_id().to_vec(),self.archive_namespace.clone(),clock,self.min_hot_replay_millis,self.min_archive_protection_millis,self.max_object_bytes,self.max_leaf_bytes)}
  fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
   self.policy.encode(p)?;
+  if matches!(&self.policy,RegistryProvisionPolicy::Worker{..}){crate::worker_model::require_full_worker_receipt_policy(&self.receipt_budget)?;}
   if let RegistryProvisionPolicy::SecuritySourcePublication(policy)=&self.policy{
    if policy.frame_provider.provider==self.archive_namespace.provider&&policy.frame_provider.scope_sha256==self.archive_namespace.scope_sha256{
     let a=&policy.frame_provider.key_prefix;let b=&self.archive_namespace.key_prefix;

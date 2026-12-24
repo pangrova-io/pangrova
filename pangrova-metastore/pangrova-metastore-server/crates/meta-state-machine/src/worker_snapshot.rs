@@ -116,7 +116,7 @@ mod tests{
             capability_inventory:b"unit-only-not-production-inventory".to_vec(),copy_tls_port:0,shuffle:None,
             cdc_ingest_supported:false,stage:None};
         let time=|s|InstantValue{epoch_second:s,nano:0};
-        WorkerMember{registration,fence:WorkerFence{identity,generation,token},lifecycle,
+        WorkerMember{qualified_worker_pool_id:None,registration,fence:WorkerFence{identity,generation,token},lifecycle,
             registered_at:time(1),expires_at:time(100),revision:4,registration_revision:3}
     }
     fn budget(members:u64,retired:u64,bytes:u64)->WorkerRegistryBudget{

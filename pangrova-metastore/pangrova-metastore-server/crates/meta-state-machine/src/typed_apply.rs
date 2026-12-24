@@ -77,9 +77,9 @@ pub fn stage(view:&ReadView<'_>,generation:u64,command:&TypedCommand,
     if let TypedCommand::RootGroup(meta_protocol::group_provision_model::RootGroupCommand::Root(c))=command{return super::root_group_apply::stage(view,generation,previous_id,applied,c,batch,snapshot_limits,provider);}
     if let TypedCommand::ScopeRecoveryRelease(c)=command{let raw=view.read(Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY).map_err(ioerr)?.ok_or_else(||err("scope release requires exact applied membership"))?;let membership=meta_protocol::storage_model::PersistedStoredMembership::decode(&raw,snapshot_limits.membership).map_err(ioerr)?;return super::scope_recovery_apply::stage(view,generation,c,applied,previous_id,&membership,batch,snapshot_limits,provider);}
     let TypedCommand::Worker(cmd)=command else{return Err(err("control unexpectedly entered normal planner"))};
-    let root_floor=match super::worker_apply::authorize_worker(view,generation,cmd,applied,previous_id,batch,snapshot_limits.membership)?{Ok(v)=>v,Err(r)=>return Ok(TypedResponse::Worker(r))};
-    if let Some(response)=super::archive_admission_apply::gate_normal(view,generation,previous,revision,command,batch)?{return Ok(response)}
+    let worker_authority=match super::worker_apply::authorize_worker(view,generation,cmd,applied,previous_id,batch,snapshot_limits.membership)?{Ok(v)=>v,Err(r)=>return Ok(TypedResponse::Worker(r))};
+    if let Some(response)=super::archive_admission_apply::gate_normal(view,generation,previous,revision,command,batch)?{if let TypedResponse::Worker(receipt)=&response{receipt.require_qualified_pool(worker_authority.qualified_worker_pool_id.as_deref()).map_err(ioerr)?;}return Ok(response)}
     let before=previous_id.ok_or_else(||err("worker recovery horizon before applied baseline"))?;
     if !super::recovery_horizon::require_current(view,generation,before,&cmd.route,cmd.observed_at,snapshot_limits.membership,batch)?{return Ok(TypedResponse::ArchiveUnavailable{operation_id:cmd.intent.operation_id.clone(),intent_sha256:cmd.intent_sha256,applied_revision:revision})}
-    super::worker_apply::stage_worker(view,generation,cmd,applied,previous_id,batch,super::worker_apply::WorkerApplyLimits{max_receipt_payload:limits.max_receipt_bytes},root_floor).map(TypedResponse::Worker)
+    super::worker_apply::stage_worker(view,generation,cmd,applied,previous_id,batch,super::worker_apply::WorkerApplyLimits{max_receipt_payload:limits.max_receipt_bytes},worker_authority).map(TypedResponse::Worker)
 }

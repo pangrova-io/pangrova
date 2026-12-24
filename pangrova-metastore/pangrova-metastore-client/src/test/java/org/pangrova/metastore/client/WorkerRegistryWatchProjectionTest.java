@@ -54,7 +54,7 @@ final class WorkerRegistryWatchProjectionTest {
                 .setHttpPort(8090).setTransportPort(8091).setResultPort(0).setCopyTlsPort(0).setProtocolVersion(2)
                 .setCdcIngestSupported(false).setCapabilityInventory(ByteString.copyFromUtf8(value)).build();
         return new StaticRecord(wireFence, revision, AnchorInstant.newBuilder().setEpochSecond(1).setNano(0).build(),
-                registration);
+                registration, Optional.empty());
     }
     private static Lease lease(StaticRecord record, long revision, Lifecycle lifecycle) {
         return new Lease(record.fence(), revision, record.revision(), record.digest(), lifecycle, NOW.plusSeconds(30));

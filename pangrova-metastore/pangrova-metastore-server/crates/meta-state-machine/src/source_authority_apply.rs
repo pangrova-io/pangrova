@@ -928,7 +928,7 @@ mod physical_authority_tests {
     voter:true,failure_domain:"zone".into(),peer_endpoint:"node:1".into(),peer_certificate_sha256:[9;32],process_incarnation:b"peer-1".to_vec()}],
     voter_configs:vec![vec![1]],membership_log_id:id,minimum_distinct_voter_domains:1,capability_set:256};
   let membership=PersistedStoredMembership{log_id:Some(id),membership:PersistedMembership{configs:vec![vec![1]],nodes:vec![(1,"node:1".into())]}};
-  let cert=[3;32];let actor=RootActorEnrollment{cluster_incarnation:b"cluster".to_vec(),certificate_sha256:cert,
+  let cert=[3;32];let actor=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:b"cluster".to_vec(),certificate_sha256:cert,
     role:RootActorRole::Coordinator,logical_id:"owner".into(),process_incarnation:"inc".into(),worker_admission_domain_id:None,
     root_authority_epoch:9,registry_authority_epoch:9,active:true,allowed_scopes:vec![registry.scope_id.clone(),target.scope_id.clone()]};
   let process=RootActorProcess::for_actor(&actor).unwrap();
@@ -969,7 +969,7 @@ mod physical_authority_tests {
   assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);assert!(!check(t(3),membership));
   // Same actual selected root group and dedicated provider actor. A
   // Coordinator certificate or missing permanent process cannot authorize.
-  let cfg_cert=[77;32];let cfg_actor=RootActorEnrollment{cluster_incarnation:b"cluster".to_vec(),certificate_sha256:cfg_cert,
+  let cfg_cert=[77;32];let cfg_actor=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:b"cluster".to_vec(),certificate_sha256:cfg_cert,
     role:RootActorRole::CatalogConfigProvider,logical_id:"cfg-provider".into(),process_incarnation:"cfg-inc".into(),worker_admission_domain_id:None,
     root_authority_epoch:9,registry_authority_epoch:9,active:true,allowed_scopes:vec![target.scope_id.clone()]};
   let cfg=RootActorProcess::for_actor(&cfg_actor).unwrap();

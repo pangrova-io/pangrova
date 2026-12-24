@@ -60,17 +60,50 @@ async fn actual_root_revocation_fences_worker_transport_without_retiring_lease()
  use super::super::worker_read::WorkerPoint;
  use sha2::{Digest,Sha256};
  let mut f=Fixture::new(16);let id=worker("revoked-worker",1);let next=worker("revoked-worker",2);
+ f.qualified_pools.insert(id.incarnation_id.clone(),"gpu".into());
+ f.qualified_pools.insert(next.incarnation_id.clone(),"cpu".into());
  let(db,mut sm)=f.create(&[id.clone(),next.clone()],8).await;
  f.apply(&mut sm,1,TypedCommand::Worker(f.initial(id.clone(),1,10))).await;
  let m=f.member(&db,&id);let first=f.worker_receipt(&db,1);
  let WorkerOutcome::Member{registration_revision,registration_record_sha256,..}=first.outcome.clone() else{panic!("missing original membership receipt")};
  let ready=f.command(id.clone(),2,11,WorkerAction::MarkReady{expected:m.fence,registration_revision,registration_record_sha256});
  f.apply(&mut sm,2,TypedCommand::Worker(ready)).await;
- let original=f.member(&db,&id);assert_eq!(original.lifecycle,WorkerLifecycle::Ready);
+ let original=f.member(&db,&id);assert_eq!(original.lifecycle,WorkerLifecycle::Ready);assert_eq!(original.qualified_worker_pool_id.as_deref(),Some("gpu"));
  let raw=f.raw_member(&db,&id);let ready_receipt=f.worker_receipt(&db,2);let before=watermark(&f,&db);
  let g=Fixture::generation(&db);let proof=&f.authorities[&id.incarnation_id];
  let actor_key=root_directory_model::actor_enrollment_key(g,proof.certificate_sha256).unwrap();
  let old_actor=db.read(Family::State,&actor_key).unwrap().unwrap();assert!(RootActorEnrollment::decode(&old_actor).unwrap().1.active);
+ // A checksum-valid replacement of the admin-qualified pool with identical size
+ // cannot close against the same originally registered static/member digest.
+ let original_records=sm.qualification_records().await.unwrap();
+ let mut wrong_pool=original_records.clone();let mut changed=0;
+ for (family,key,value) in &mut wrong_pool {if *family==SnapshotFamily::State&&key.as_slice()==&actor_key[9..]{
+  let(revision,mut actor)=RootActorEnrollment::decode(value).unwrap();
+  actor.qualified_worker_pool_id=Some("cpu".into());
+  *value=actor.encode(revision).unwrap();assert_eq!(value.len(),old_actor.len());changed+=1;
+ }}
+ assert_eq!(changed,1);
+ let membership=sm.applied_state().await.unwrap().1;
+ let selector=db.read(Family::HardState,ACTIVE_GENERATION_KEY).unwrap();
+ let valid=sm.fixture_snapshot(Some(f.log_id(3)),membership.clone(),original_records).await.unwrap();drop(valid);
+ let bad=sm.fixture_snapshot(Some(f.log_id(3)),membership,wrong_pool).await.unwrap();
+ let error=sm.install_snapshot(&bad.meta,bad.snapshot).await.expect_err("substituted pool must not close against immutable registration");
+ assert!(error.to_string().contains("snapshot worker immutable pool/root process mismatch"),"wrong pool failure: {error}");
+ assert_eq!(db.read(Family::HardState,ACTIVE_GENERATION_KEY).unwrap(),selector);
+ assert_eq!(sm.applied_state().await.unwrap().0,Some(f.log_id(2)));
+ let mut wrong_receipt=sm.qualification_records().await.unwrap();let receipt_key=state_model::receipt_key(g,&f.route.scope_id,&[1]).unwrap();let mut changed=0;
+ for (family,key,value) in &mut wrong_receipt {if *family==SnapshotFamily::Auxiliary&&key.as_slice()==&receipt_key[9..]{
+  let mut receipt=WorkerReceipt::decode(value,32768).unwrap();
+  let WorkerOutcome::Member{qualified_worker_pool_id,..}=&mut receipt.outcome else{panic!("exact original pool-bearing receipt required")};
+  *qualified_worker_pool_id=Some("cpu".into());let encoded=receipt.encode(32768).unwrap();assert_eq!(encoded.len(),value.len());*value=encoded;changed+=1;
+ }}
+ assert_eq!(changed,1);
+ let membership=sm.applied_state().await.unwrap().1;
+ let bad=sm.fixture_snapshot(Some(f.log_id(3)),membership,wrong_receipt).await.unwrap();
+ let error=sm.install_snapshot(&bad.meta,bad.snapshot).await.expect_err("substituted hot receipt pool must fail immutable root closure");
+ assert!(error.to_string().contains("snapshot Worker receipt differs from immutable root-qualified pool"),"wrong receipt pool failure: {error}");
+ assert_eq!(db.read(Family::HardState,ACTIVE_GENERATION_KEY).unwrap(),selector);
+ assert_eq!(sm.applied_state().await.unwrap().0,Some(f.log_id(2)));
  let (_,root_route,activation)=state_model::decode_route(&db.read(Family::State,&state_model::route_key(g,ROOT_DIRECTORY_SCOPE).unwrap()).unwrap().unwrap()).unwrap();
  let intent=RootActorIntent{operation_id:b"revoke-worker-original".to_vec(),administrator_certificate:[7;32],administrator_revision:1,
   absolute_deadline:t(1000),change:RootActorChange::Revoke{certificate:proof.certificate_sha256,expected_revision:proof.enrollment_revision}};
@@ -117,7 +150,7 @@ async fn actual_root_revocation_fences_worker_transport_without_retiring_lease()
  assert_eq!(watermark(&f,&db),after);assert_eq!(f.raw_member(&db,&id),raw);
  let replace=f.command(next.clone(),4,14,WorkerAction::Register{mode:RegisterMode::Replace,expected:Some(original.fence.clone()),registration:registration(next.clone()),lease_millis:20000});
  f.apply(&mut sm,6,TypedCommand::Worker(replace)).await;
- let current=f.member(&db,&next);assert_eq!(current.fence.identity,next);assert_eq!(current.lifecycle,WorkerLifecycle::Registered);
+ let current=f.member(&db,&next);assert_eq!(current.fence.identity,next);assert_eq!(current.lifecycle,WorkerLifecycle::Registered);assert_eq!(current.qualified_worker_pool_id.as_deref(),Some("cpu"));
  let view=db.read_view().unwrap();let read=actual_read(&f,&view,6,t(15));let mut clock=||Ok(t(15));
  let WorkerPoint::Member(observed)=read.point(&next.worker_id,Some(&current.fence),&mut clock).unwrap() else{panic!("replacement must be known")};
  assert_eq!(observed.member,current);assert!(!observed.transport_fenced);assert!(!observed.ready_at_revision);

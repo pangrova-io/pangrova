@@ -110,21 +110,23 @@ public final class WorkerRegistryWatchProjection {
         private final Fence fence;
         private final long revision;
         private final WorkerRegistration registration;
+        private final Optional<String> qualifiedWorkerPoolId;
         private final Instant registeredAt;
         private final int canonicalSize;
         private final ByteString digest;
 
         /** Retain the immutable generated registration, not a second copy of its large canonical bytes. */
         StaticRecord(WorkerProcessFence wireFence, long revision, AnchorInstant registeredAt,
-                     WorkerRegistration registration) {
+                     WorkerRegistration registration, Optional<String> qualifiedWorkerPoolId) {
             WorkerRegistryIntentCodec.requireFence(wireFence);
             this.fence = new Fence(WorkerRegistryIntentCodec.identity(wireFence.getIdentity()),
                     wireFence.getGeneration(), wireFence.getFencingToken());
             this.revision = revision;
             this.registration = Objects.requireNonNull(registration);
+            this.qualifiedWorkerPoolId = Objects.requireNonNull(qualifiedWorkerPoolId);
             this.registeredAt = CurrentAnchorReplyCodec.decodeInstant(registeredAt);
             ByteString canonical = WorkerRegistryIntentCodec.staticRecord(
-                    wireFence, revision, registeredAt, registration);
+                    wireFence, revision, registeredAt, registration, qualifiedWorkerPoolId);
             if (canonical.size() > MAX_STATIC_BYTES) {
                 throw new IllegalArgumentException("invalid static record bound");
             }
@@ -135,6 +137,7 @@ public final class WorkerRegistryWatchProjection {
         public Fence fence() { return fence; }
         public long revision() { return revision; }
         public WorkerRegistration registration() { return registration; }
+        public Optional<String> qualifiedWorkerPoolId() { return qualifiedWorkerPoolId; }
         public Instant registeredAt() { return registeredAt; }
         public int canonicalSize() { return canonicalSize; }
         public ByteString digest() { return digest; }

@@ -45,5 +45,5 @@ vectors,manifest=map(Path,sys.argv[1:]);rows=[]
 for line in vectors.read_text().splitlines():
  name,kind,expected,raw=line.split('\t');b=bytes.fromhex(raw);rows.append(f'{name}\t{kind}\t{expected}\t{len(b)}\t{hashlib.sha256(b).hexdigest()}')
 if '\n'.join(rows)+'\n'!=manifest.read_text():raise SystemExit('generated canonical Registry vectors differ')
-print('56 exact generated Registry vector identities; 2 additional strict raw cases; no actor or service qualification.')
+print('66 exact generated Registry vector identities; 2 additional strict raw cases; no actor or service qualification.')
 PY

@@ -425,7 +425,7 @@ mod tests{
  fn worker(id:&str,inc:&str,cert:u8)->(StageWorker,RootActorEnrollment,WorkerMember){
   let identity=WorkerIdentity{worker_id:id.into(),admission_domain_id:"01234567-89ab-cdef-0123-456789abcdef".into(),incarnation_id:inc.into()};
   let fence=WorkerFence{identity:identity.clone(),generation:1,token:2};
-  let enrollment=RootActorEnrollment{cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[cert;32],role:RootActorRole::Worker,logical_id:id.into(),
+  let enrollment=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[cert;32],role:RootActorRole::Worker,logical_id:id.into(),
    process_incarnation:inc.into(),worker_admission_domain_id:Some(identity.admission_domain_id.clone()),root_authority_epoch:2,registry_authority_epoch:2,
    active:true,allowed_scopes:vec![WORKER_REGISTRY_SCOPE.to_vec()]};
   let member=WorkerMember{registration:WorkerRegistration{identity,host:format!("host-{id}"),http_port:1,transport_port:2,protocol_version:2,rack_id:None,

@@ -137,6 +137,7 @@ impl<'view,'db> WorkerReadSession<'view,'db>{
   let raw=self.view.read(Family::State,&key).map_err(storage)?.ok_or(WorkerReadError::Corrupt("worker process lacks root enrollment"))?;
   let(actor_rev,actor)=RootActorEnrollment::decode(&raw).map_err(corrupt)?;self.part_revision(actor_rev)?;
   if actor_rev<index_rev||RootActorProcess::for_actor(&actor).map_err(corrupt)?!=index||actor.role!=RootActorRole::Worker{return Err(WorkerReadError::Corrupt("worker enrollment/process identity mismatch"))}
+  if actor.qualified_worker_pool_id!=member.qualified_worker_pool_id{return Err(WorkerReadError::Corrupt("immutable worker pool differs from exact root enrollment"))}
   Ok(!actor.active||actor.cluster_incarnation!=root_route.cluster_incarnation||actor.root_authority_epoch!=root_route.authority_epoch||actor.registry_authority_epoch!=registry.authority_epoch||actor.allowed_scopes.as_slice()!=[self.revision.route.scope_id.clone()])
  }
  fn complete_member(&self,registration:WorkerRegistrationRecord,lease_raw:&[u8])->Result<WorkerObservation>{

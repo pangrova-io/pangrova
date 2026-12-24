@@ -56,7 +56,7 @@ async fn verify_worker_peer(root:&ActualRaft,registry:&ActualRaft,worker:&Actual
  if deadline.absolute!=request.absolute_deadline{return Err(ReadFailure::Unavailable)}deadline_check(deadline,clock.as_ref(),None)?;
  let caller_before=authorize(root,registry,request.route.clone(),coordinator_certificate,deadline,clock.clone()).await?;
  let before=worker_root(root,&caller_before,&request,deadline,clock.clone()).await?;
- let descriptor=caller_before.cut.target_group.clone();let route=request.route.clone();let expected=before.value.identity.clone();let before_time=before.observed;
+ let descriptor=caller_before.cut.target_group.clone();let route=request.route.clone();let expected=before.value.identity.clone();let expected_pool=before.value.enrollment.qualified_worker_pool_id.clone();let before_time=before.observed;
  let selected=with_verified_view(worker,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
   if observed<before_time{return Ok(Err(ReadFailure::Unavailable))}
   if let Err(e)=exact_membership(selected,&descriptor,cluster,group,applied){return Ok(Err(e))}
@@ -71,6 +71,7 @@ async fn verify_worker_peer(root:&ActualRaft,registry:&ActualRaft,worker:&Actual
   let Some(raw)=view.read(Family::State,&state_model::clock_key(selected.generation,WORKER_REGISTRY_SCOPE).map_err(err)?).map_err(err)?else{return inner.corrupt("worker telemetry missing current clock")};
   let(_,floor)=state_model::decode_clock(&raw).map_err(err)?;
   if current.registered_at>floor{return inner.corrupt("worker telemetry registration beyond committed clock floor")}
+  if current.fence.identity==expected&&current.qualified_worker_pool_id!=expected_pool{return inner.corrupt("immutable worker pool differs from current root enrollment")}
   if current.fence.identity!=expected||lease.lifecycle!=WorkerLifecycle::Ready||lease.expires_at<=observed{return Ok(Err(ReadFailure::PermissionDenied))}
   let inventory_sha256=Sha256::digest(&current.registration.capability_inventory).into();
   Ok(Ok((selected.generation,activation,lease,inventory_sha256)))

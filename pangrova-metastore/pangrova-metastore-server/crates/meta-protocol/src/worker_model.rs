@@ -14,6 +14,18 @@ const MAX_INVENTORY: usize = 3_145_728;
 pub const FEATURE_WORKER_REGISTRY:u64=2;
 /// Legal maximum encoded rejection, including all 128 Unicode worker-id characters.
 pub const MIN_WORKER_RECEIPT_PAYLOAD:usize=774;
+/// Maximum complete successful receipt with the exact legal Worker and qualified pool identity.
+pub const MAX_WORKER_MEMBER_RECEIPT_PAYLOAD:usize=2501;
+/// Exact maximum physical key plus envelope of that same successful receipt.
+pub const MAX_WORKER_MEMBER_RECEIPT_STORAGE:u64=2725;
+/// Fresh Worker scope must be serviceable for every legal complete member receipt.
+pub fn require_full_worker_receipt_policy(budget:&ReceiptBudget)->Result<(),CodecError>{
+    budget.validate()?;
+    if (budget.max_receipt_payload as usize)<MAX_WORKER_MEMBER_RECEIPT_PAYLOAD
+        || budget.max_bytes<MAX_WORKER_MEMBER_RECEIPT_STORAGE{return Err(CodecError::Bounds)}
+    Ok(())
+}
+
 /// One initial system registry owner per cluster. The trusted directory
 /// must bind this scope to exactly one actual group; no arbitrary sharding.
 pub const WORKER_REGISTRY_SCOPE:&[u8]=b"system/worker-registry/v1";
@@ -320,6 +332,7 @@ pub enum WorkerLifecycle { Registered, Ready, Draining, Retired }
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct WorkerMember {
     pub registration: WorkerRegistration,
+    pub qualified_worker_pool_id:Option<String>,
     pub fence: WorkerFence,
     pub lifecycle:WorkerLifecycle,
     pub registered_at: InstantValue,
@@ -332,7 +345,7 @@ pub enum WorkerRejection { StaleRoute, Fenced, Absent, Conflict, Capacity, Quali
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub enum WorkerOutcome {
     NotAdmitted,
-    Member { fence:WorkerFence, lifecycle:WorkerLifecycle, registered_at:InstantValue, expires_at:InstantValue, registration_payload_sha256:[u8;32], registration_revision:u64, registration_record_sha256:[u8;32] },
+    Member { fence:WorkerFence, lifecycle:WorkerLifecycle, registered_at:InstantValue, expires_at:InstantValue, registration_payload_sha256:[u8;32], registration_revision:u64, registration_record_sha256:[u8;32], qualified_worker_pool_id:Option<String> },
     Rejected(WorkerRejection),
 }
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
@@ -361,6 +374,8 @@ pub struct WorkerPlan {
 }
 #[derive(Clone,Copy)]
 pub struct WorkerInput<'a> {
+    // Exact selected root enrollment, never submitted in the Worker intent.
+    pub qualified_worker_pool_id:Option<&'a str>,
     pub route:&'a MetaScopeRoute,
     pub activation_version:u64,
     pub clock_floor:InstantValue,
@@ -385,7 +400,8 @@ fn member_outcome(m:&WorkerMember)->Result<WorkerOutcome,CodecError>{
     let (_,lease)=m.split_records()?;
     Ok(WorkerOutcome::Member{fence:m.fence.clone(),lifecycle:m.lifecycle.clone(),registered_at:m.registered_at,
        expires_at:m.expires_at,registration_payload_sha256:Sha256::digest(bytes).into(),
-       registration_revision:m.registration_revision,registration_record_sha256:lease.registration_record_sha256})
+       registration_revision:m.registration_revision,registration_record_sha256:lease.registration_record_sha256,
+       qualified_worker_pool_id:m.qualified_worker_pool_id.clone()})
 }
 /// One exact worker row and its operation receipt from the same pinned group
 /// view. The caller commits the change, clock and receipt in one original
@@ -394,6 +410,7 @@ fn member_outcome(m:&WorkerMember)->Result<WorkerOutcome,CodecError>{
 pub fn plan_worker_mutation(input:WorkerInput<'_>,cmd:&WorkerCommand,revision:u64)
     ->Result<WorkerPlan,CodecError>{
     cmd.validate()?; input.route.validate()?; input.clock_floor.validate()?;
+    crate::root_directory_model::validate_qualified_worker_pool_id(input.qualified_worker_pool_id)?;
     if input.clock_floor.nano%1000!=0{return Err(CodecError::Bounds)}
     input.worker_budget.validate()?;input.receipt_budget.validate()?;
     let max_receipt_bytes=input.receipt_budget.max_receipt_payload as usize;
@@ -410,6 +427,7 @@ pub fn plan_worker_mutation(input:WorkerInput<'_>,cmd:&WorkerCommand,revision:u6
         if r.operation_id!=cmd.intent.operation_id||r.applied_revision>=revision {return Err(CodecError::Inconsistent)}
         if r.intent_sha256==cmd.intent_sha256 && r.absolute_deadline!=cmd.intent.absolute_deadline{return Err(CodecError::Inconsistent)}
         if r.intent_sha256==cmd.intent_sha256 && r.identity!=cmd.intent.identity{return Err(CodecError::Inconsistent)}
+        if r.intent_sha256==cmd.intent_sha256{r.require_qualified_pool(input.qualified_worker_pool_id)?;}
         return Ok(if r.intent_sha256==cmd.intent_sha256 {WorkerPlan{changed:None,retired:None,registration_changed:false,receipt:r.clone(),persist_receipt:false,new_clock_floor:None,new_receipt_budget:None,new_worker_budget:None}}
             else {reject(WorkerRejection::Conflict,false)});
     }
@@ -430,6 +448,12 @@ pub fn plan_worker_mutation(input:WorkerInput<'_>,cmd:&WorkerCommand,revision:u6
             || m.registered_at>=m.expires_at || m.registered_at.nano%1000!=0||m.expires_at.nano%1000!=0 || m.revision==0 || m.revision>=revision || m.registration_revision==0 || m.registration_revision>m.revision {
             return Err(CodecError::Inconsistent)
         }
+    }
+    if current.is_some_and(|m|m.fence.identity==cmd.intent.identity
+          && m.qualified_worker_pool_id.as_deref()!=input.qualified_worker_pool_id){
+        // An enrolled process is immutable even for static refresh. The root
+        // actor authority requires a new process to change pool qualification.
+        return admit_plan(input,cmd,reject(WorkerRejection::QualificationMismatch,true));
     }
     if let Some(old)=input.displaced_retired_identity {
         if input.worker_budget.used_retired_identities==0||input.worker_budget.used_bytes<retired_storage_bytes(&cmd.intent.scope_id,old)?{return Err(CodecError::Inconsistent)}
@@ -505,7 +529,8 @@ pub fn plan_worker_mutation(input:WorkerInput<'_>,cmd:&WorkerCommand,revision:u6
     let expires_at=if live && current.is_some_and(|m|m.fence==fence) {expires.max(current.unwrap().expires_at)} else {expires};
     let registration_changed=current.is_none_or(|old|old.registration!=registration||old.fence!=fence);
     let registration_revision=if registration_changed {revision}else{current.unwrap().registration_revision};
-    let member=WorkerMember{registration,fence,lifecycle,registered_at:registered,expires_at,revision,registration_revision};
+    let member=WorkerMember{registration,fence,lifecycle,registered_at:registered,expires_at,revision,registration_revision,
+        qualified_worker_pool_id:input.qualified_worker_pool_id.map(str::to_owned)};
     let outcome=member_outcome(&member)?;
     let receipt=WorkerReceipt{identity:cmd.intent.identity.clone(),operation_id:cmd.intent.operation_id.clone(),intent_sha256:cmd.intent_sha256,applied_revision:revision,absolute_deadline:cmd.intent.absolute_deadline,outcome};
     if let Err(CodecError::Bounds)=receipt.canonical_bytes(max_receipt_bytes){return admit_plan(input,cmd,reject(WorkerRejection::Capacity,true))}
@@ -580,6 +605,14 @@ impl WorkerIntent {
     }
 }
 impl WorkerReceipt {
+    pub fn require_qualified_pool(&self,expected:Option<&str>)->Result<(),CodecError>{
+        crate::root_directory_model::validate_qualified_worker_pool_id(expected)?;
+        if let WorkerOutcome::Member{qualified_worker_pool_id,..}=&self.outcome{
+            if qualified_worker_pool_id.as_deref()!=expected{return Err(CodecError::Inconsistent)}
+        }
+        Ok(())
+    }
+
     pub fn canonical_bytes(&self,max_bytes:usize)->Result<Vec<u8>,CodecError>{
         opaque(&self.operation_id)?;
         if self.applied_revision==0{return Err(CodecError::Bounds)}
@@ -592,7 +625,7 @@ impl WorkerReceipt {
                 WorkerRejection::StaleRoute=>return Err(CodecError::Inconsistent),
                 WorkerRejection::Absent=>1,WorkerRejection::Fenced=>2,
                 WorkerRejection::Capacity=>3,WorkerRejection::QualificationMismatch=>4,WorkerRejection::InvalidTransition=>5,WorkerRejection::Conflict=>return Err(CodecError::Inconsistent)})},
-            WorkerOutcome::Member{fence,lifecycle,registered_at,expires_at,registration_payload_sha256,registration_revision,registration_record_sha256}=>{
+            WorkerOutcome::Member{fence,lifecycle,registered_at,expires_at,registration_payload_sha256,registration_revision,registration_record_sha256,qualified_worker_pool_id}=>{
                 if fence.identity!=self.identity{return Err(CodecError::Inconsistent)}
                 out.push(1);fence.append(&mut out)?;out.push(lifecycle.tag());
                 registered_at.validate()?;expires_at.validate()?;
@@ -600,6 +633,8 @@ impl WorkerReceipt {
                 if *registration_revision==0||*registration_revision>self.applied_revision{return Err(CodecError::Inconsistent)}
                 registered_at.append(&mut out);expires_at.append(&mut out);out.extend(registration_payload_sha256);
                 out.extend(registration_revision.to_be_bytes());out.extend(registration_record_sha256);
+                crate::root_directory_model::validate_qualified_worker_pool_id(qualified_worker_pool_id.as_deref())?;
+                opt_text(&mut out,qualified_worker_pool_id)?;
             }
         };
         if out.len()>max_bytes{return Err(CodecError::Bounds)} Ok(out)
@@ -615,7 +650,8 @@ impl WorkerReceipt {
             0=>WorkerOutcome::Rejected(match r.u8()?{1=>WorkerRejection::Absent,2=>WorkerRejection::Fenced,3=>WorkerRejection::Capacity,4=>WorkerRejection::QualificationMismatch,5=>WorkerRejection::InvalidTransition,_=>return Err(CodecError::Kind)}),
             1=>WorkerOutcome::Member{fence:read_fence(&mut r)?,lifecycle:WorkerLifecycle::read(&mut r)?,registered_at:InstantValue::read(&mut r)?,expires_at:InstantValue::read(&mut r)?,
                 registration_payload_sha256:r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,
-                registration_revision:r.u64()?,registration_record_sha256:r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?},
+                registration_revision:r.u64()?,registration_record_sha256:r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,
+                qualified_worker_pool_id:read_optional_text(&mut r)?},
             _=>return Err(CodecError::Kind)
         };
         r.finish()?;let v=Self{identity,operation_id,intent_sha256,applied_revision,absolute_deadline,outcome};
@@ -683,10 +719,89 @@ mod tests {
  fn receipt_budget()->ReceiptBudget{ReceiptBudget{max_roster_anchors:1,max_receipt_payload:8192,max_count:100,max_bytes:1000000,used_count:0,used_bytes:0}}
  fn worker_budget(current:Option<&WorkerMember>,retired:Option<&WorkerRetiredIdentity>)->WorkerRegistryBudget{let mut b=WorkerRegistryBudget{max_lease_millis:60000,max_members:100,max_retired_identities:100,max_bytes:1<<30,used_members:0,used_retired_identities:0,used_bytes:0};if let Some(m)=current{b.used_members=1;b.used_bytes=member_storage_bytes(&route().scope_id,m).unwrap();}if let Some(r)=retired{b.used_retired_identities=1;b.used_bytes+=retired_storage_bytes(&route().scope_id,r).unwrap();}b}
  fn run(c:&WorkerCommand,current:Option<&WorkerMember>,receipt:Option<&WorkerReceipt>,retired:Option<&WorkerRetiredIdentity>,revision:u64)->WorkerPlan{
-  plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(1),current,receipt,prior_retired_identity:retired,displaced_retired_identity:None,receipt_budget:&receipt_budget(),worker_budget:&worker_budget(current,retired)},c,revision).unwrap()
+  plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&route(),activation_version:1,clock_floor:t(1),current,receipt,prior_retired_identity:retired,displaced_retired_identity:None,receipt_budget:&receipt_budget(),worker_budget:&worker_budget(current,retired)},c,revision).unwrap()
  }
  fn rejection(p:WorkerPlan,r:WorkerRejection){assert_eq!(p.receipt.outcome,WorkerOutcome::Rejected(r));assert!(p.changed.is_none());assert!(p.retired.is_none());}
  fn member()->WorkerMember{run(&initial(),None,None,None,1).changed.unwrap()}
+ #[test] fn admin_qualified_pool_is_static_immutable_and_receipt_echo_not_worker_intent(){
+   let c=initial();let route=route();let receipts=receipt_budget();let budget=worker_budget(None,None);
+   let input=WorkerInput{qualified_worker_pool_id:Some("gpu:地"),route:&route,activation_version:1,
+      clock_floor:t(1),current:None,receipt:None,prior_retired_identity:None,displaced_retired_identity:None,
+      receipt_budget:&receipts,worker_budget:&budget};
+   let qualified=plan_worker_mutation(input,&c,1).unwrap();let member=qualified.changed.unwrap();
+   let none=plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,..input},&c,1).unwrap().changed.unwrap();
+   assert_eq!(member.registration,none.registration);assert_ne!(member.split_records().unwrap().1.registration_record_sha256,
+       none.split_records().unwrap().1.registration_record_sha256);
+   let WorkerOutcome::Member{qualified_worker_pool_id,..}=&qualified.receipt.outcome else{panic!("missing exact receipt")};
+   assert_eq!(qualified_worker_pool_id.as_deref(),Some("gpu:地"));
+   let stored=qualified.receipt.canonical_bytes(8192).unwrap();
+   assert_eq!(WorkerReceipt::decode_canonical(&stored,8192).unwrap(),qualified.receipt);
+   let(r,l)=member.split_records().unwrap();assert_eq!(WorkerMember::join_records(WorkerRegistrationRecord::decode(&r.encode().unwrap()).unwrap(),l).unwrap(),member);
+   let next=command(1,2,11,WorkerAction::Renew{expected:member.fence.clone(),lease_millis:10000});let budget=worker_budget(Some(&member),None);
+   let input=WorkerInput{worker_budget:&budget,current:Some(&member),..input};
+   let accepted=plan_worker_mutation(input,&next,2).unwrap();assert_eq!(accepted.changed.unwrap().qualified_worker_pool_id,member.qualified_worker_pool_id);
+   let changed=plan_worker_mutation(WorkerInput{qualified_worker_pool_id:Some("other"),..input},&next,2).unwrap();
+   rejection(changed,WorkerRejection::QualificationMismatch);
+   let replay=plan_worker_mutation(WorkerInput{receipt:Some(&qualified.receipt),..input},&c,2).unwrap();
+   assert_eq!(replay.receipt,qualified.receipt);assert!(replay.changed.is_none());
+   assert!(plan_worker_mutation(WorkerInput{receipt:Some(&qualified.receipt),qualified_worker_pool_id:None,..input},&c,2).is_err());
+   assert!(plan_worker_mutation(WorkerInput{qualified_worker_pool_id:Some(""),..input},&next,2).is_err());
+ }
+
+ #[test] fn maximum_worker_pool_receipt_exact_capacity_boundary(){
+   let mut c=initial();c.intent.identity.worker_id="😀".repeat(128);c.intent.operation_id=vec![1;128];
+   if let WorkerAction::Register{registration,..}=&mut c.intent.action{registration.identity=c.intent.identity.clone();}
+   c.intent_sha256=c.intent.digest().unwrap();let pool="🟢".repeat(255);
+   let route=route();let receipts=receipt_budget();let budget=worker_budget(None,None);
+   let input=WorkerInput{qualified_worker_pool_id:Some(&pool),route:&route,activation_version:1,
+      clock_floor:t(1),current:None,receipt:None,prior_retired_identity:None,displaced_retired_identity:None,
+      receipt_budget:&receipts,worker_budget:&budget};
+   let full=plan_worker_mutation(input,&c,1).unwrap();assert!(full.changed.is_some());
+   let bytes=full.receipt.canonical_bytes(8192).unwrap();assert_eq!(bytes.len(),MAX_WORKER_MEMBER_RECEIPT_PAYLOAD);
+   let stored=state_model::operation_receipt_storage_bytes(&route.scope_id,&state_model::OperationReceipt::Worker(full.receipt.clone()),8192).unwrap();
+   assert_eq!(stored,MAX_WORKER_MEMBER_RECEIPT_STORAGE);
+   println!("MAX_WORKER_MEMBER_RECEIPT_PAYLOAD={} STORAGE={}",bytes.len(),stored);
+   let exact=ReceiptBudget{max_receipt_payload:bytes.len() as u32,..receipts};
+   assert_eq!(plan_worker_mutation(WorkerInput{receipt_budget:&exact,..input},&c,1).unwrap().receipt,full.receipt);
+   let too_small=ReceiptBudget{max_receipt_payload:exact.max_receipt_payload-1,..receipts};
+   assert!(require_full_worker_receipt_policy(&exact).is_ok());assert!(require_full_worker_receipt_policy(&too_small).is_err());
+   rejection(plan_worker_mutation(WorkerInput{receipt_budget:&too_small,..input},&c,1).unwrap(),WorkerRejection::Capacity);
+   let no_room=ReceiptBudget{max_bytes:stored-1,..exact};assert!(require_full_worker_receipt_policy(&no_room).is_err());let denied=plan_worker_mutation(WorkerInput{receipt_budget:&no_room,..input},&c,1).unwrap();
+   assert_eq!(denied.receipt.outcome,WorkerOutcome::NotAdmitted);assert!(!denied.persist_receipt&&denied.changed.is_none());
+   let room=ReceiptBudget{max_bytes:stored,..exact};assert!(require_full_worker_receipt_policy(&room).is_ok());assert!(plan_worker_mutation(WorkerInput{receipt_budget:&room,..input},&c,1).unwrap().changed.is_some());
+ }
+
+ #[test] fn qualified_pool_reciprocal_static_digest_golden(){
+   let identity=WorkerIdentity{worker_id:"a".into(),admission_domain_id:"00000000-0000-0000-0000-000000000001".into(),incarnation_id:"00000000-0000-0000-0000-000000000002".into()};
+   let registration=WorkerRegistration{identity:identity.clone(),host:"worker.example".into(),http_port:8090,transport_port:8091,
+    protocol_version:2,rack_id:None,data_locality:vec![],result_port:0,capability_inventory:vec![8,2],copy_tls_port:0,shuffle:None,cdc_ingest_supported:false,stage:None};
+   let record=WorkerRegistrationRecord{qualified_worker_pool_id:Some("gpu/生产-🟢".into()),
+     fence:WorkerFence{identity,generation:1,token:1},revision:1,registration,registered_at:t(1)};
+   let raw=record.canonical_bytes().unwrap();let digest:[u8;32]=Sha256::digest(raw).into();
+   let hex=digest.iter().map(|b|format!("{b:02x}")).collect::<String>();
+   assert_eq!(hex,"2002a452c11eb746e0ad6ff32cfb27a7740fc1c068a63569f8bc27510b927759");
+   println!("POOL_STATIC_SHA={hex}");
+ }
+
+ #[test] fn new_worker_scope_provision_rejects_unserviceable_complete_receipt_policy(){
+   use crate::{root_scope_model::{RootScopeSpec,RootScopeIntent,RegistryProvisionPolicy},immutable_root_ref::ObjectProvider,receipt_archive_model::transfer::ArchiveNamespace,coordinator_model::CoordinatorRegistryBudget};
+   let min=ReceiptBudget{max_roster_anchors:1,max_receipt_payload:MAX_WORKER_MEMBER_RECEIPT_PAYLOAD as u32,
+      max_count:1,max_bytes:MAX_WORKER_MEMBER_RECEIPT_STORAGE,used_count:0,used_bytes:0};
+   let mut spec=RootScopeSpec{policy:RegistryProvisionPolicy::Worker{budget:worker_budget(None,None),watch_events:8},
+      receipt_budget:min,archive_namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[7;32],
+      key_prefix:"fixture/worker".into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,
+      max_object_bytes:1024*1024,max_leaf_bytes:8192};
+   let digest=|spec:RootScopeSpec|RootScopeIntent{operation_id:b"p".to_vec(),administrator_certificate:[7;32],
+      administrator_revision:1,absolute_deadline:t(1000),spec}.digest();
+   assert!(digest(spec.clone()).is_ok());
+   spec.receipt_budget.max_receipt_payload-=1;assert!(digest(spec.clone()).is_err());
+   spec.receipt_budget=min;spec.receipt_budget.max_bytes-=1;assert!(digest(spec.clone()).is_err());
+   spec.receipt_budget=ReceiptBudget{max_receipt_payload:774,max_bytes:1024,..min};
+   spec.policy=RegistryProvisionPolicy::Coordinator(CoordinatorRegistryBudget{max_lease_ms:60000,max_members:2,
+      max_retired:2,max_credentials:4,max_bytes:65536,members:0,retired:0,credentials:0,bytes:0});
+   assert!(digest(spec).is_ok());
+ }
+
  #[test] fn initial_row_is_registered_not_ready_and_immutable_ack(){
    let p=run(&initial(),None,None,None,1);let m=p.changed.unwrap();
    assert_eq!(m.registration,reg(1));assert_eq!(m.fence.generation,1);assert_eq!(m.fence.token,1);
@@ -740,7 +855,7 @@ mod tests {
    let r=command(1,5,22,WorkerAction::Renew{expected:m.fence.clone(),lease_millis:2000});
    rejection(run(&r,Some(&m),None,Some(&dead),3),WorkerRejection::Fenced);
    let r=command(2,6,22,WorkerAction::Register{mode:RegisterMode::Replace,expected:Some(m.fence.clone()),registration:reg(2),lease_millis:2000});
-   let p=plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(21),current:Some(&m),receipt:None,prior_retired_identity:None,displaced_retired_identity:Some(&dead),receipt_budget:&receipt_budget(),worker_budget:&worker_budget(Some(&m),Some(&dead))},&r,3).unwrap();
+   let p=plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&route(),activation_version:1,clock_floor:t(21),current:Some(&m),receipt:None,prior_retired_identity:None,displaced_retired_identity:Some(&dead),receipt_budget:&receipt_budget(),worker_budget:&worker_budget(Some(&m),Some(&dead))},&r,3).unwrap();
    assert_eq!(p.changed.unwrap().fence.generation,2);assert!(p.retired.is_none());
  }
  #[test] fn exact_refresh_allows_static_updates_preserves_fence_and_immutable_stage(){
@@ -760,9 +875,9 @@ mod tests {
    let p=run(&c,None,None,None,2);assert_eq!(p.new_clock_floor,Some(t(11)));rejection(p,WorkerRejection::Absent);
    let p=run(&c,Some(&m),None,None,2);assert_eq!(p.new_clock_floor,Some(t(11)));rejection(p,WorkerRejection::Capacity);
    let mut foreign=route();foreign.authority_epoch+=1;
-   let p=plan_worker_mutation(WorkerInput{route:&foreign,activation_version:1,clock_floor:t(1),current:Some(&m),receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&receipt_budget(),worker_budget:&worker_budget(Some(&m),None)},&c,2).unwrap();
+   let p=plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&foreign,activation_version:1,clock_floor:t(1),current:Some(&m),receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&receipt_budget(),worker_budget:&worker_budget(Some(&m),None)},&c,2).unwrap();
    assert!(!p.persist_receipt);rejection(p,WorkerRejection::StaleRoute);
-   assert!(plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(12),current:Some(&m),receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&receipt_budget(),worker_budget:&worker_budget(Some(&m),None)},&c,2).is_err());
+   assert!(plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&route(),activation_version:1,clock_floor:t(12),current:Some(&m),receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&receipt_budget(),worker_budget:&worker_budget(Some(&m),None)},&c,2).is_err());
    let mut exhausted=m;exhausted.fence.token=i64::MAX;
    let c=command(2,3,12,WorkerAction::Register{mode:RegisterMode::Replace,expected:Some(exhausted.fence.clone()),registration:reg(2),lease_millis:1000});
    rejection(run(&c,Some(&exhausted),None,None,2),WorkerRejection::Capacity);
@@ -771,7 +886,7 @@ mod tests {
    use crate::root_directory_model::{RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE};
    let mut c=initial();let mut root=c.route.clone();root.scope_id=ROOT_DIRECTORY_SCOPE.to_vec();root.authority_epoch=9;
    let identity=c.intent.identity.clone();
-   let actor=RootActorEnrollment{cluster_incarnation:c.route.cluster_incarnation.clone(),certificate_sha256:[7;32],
+   let actor=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:c.route.cluster_incarnation.clone(),certificate_sha256:[7;32],
       role:RootActorRole::Worker,logical_id:identity.worker_id.clone(),process_incarnation:identity.incarnation_id.clone(),
       worker_admission_domain_id:Some(identity.admission_domain_id.clone()),root_authority_epoch:root.authority_epoch,
       registry_authority_epoch:c.route.authority_epoch,active:true,allowed_scopes:vec![c.route.scope_id.clone()]};
@@ -792,7 +907,7 @@ mod tests {
    assert!(!a.matches_current(&identity,&root,&c.route,5,&actor,6,&process).unwrap());
    let mut foreign_cert=process.clone();foreign_cert.certificate_sha256=[8;32];
    assert!(!a.matches_current(&identity,&root,&c.route,5,&actor,5,&foreign_cert).unwrap());
-   let mut wrong_role=actor.clone();wrong_role.role=RootActorRole::Coordinator;wrong_role.worker_admission_domain_id=None;wrong_role.allowed_scopes=vec![crate::coordinator_model::COORDINATOR_REGISTRY_SCOPE.to_vec()];
+   let mut wrong_role=actor.clone();wrong_role.role=RootActorRole::Coordinator;wrong_role.allowed_scopes=vec![crate::coordinator_model::COORDINATOR_REGISTRY_SCOPE.to_vec()];wrong_role.worker_admission_domain_id=None;
    let wrong_role_process=RootActorProcess::for_actor(&wrong_role).unwrap();
    assert!(!a.matches_current(&identity,&root,&c.route,5,&wrong_role,5,&wrong_role_process).unwrap());
    let mut altered=c.clone();altered.authority.enrollment_sha256[0]^=1;
@@ -807,7 +922,7 @@ mod tests {
    assert_eq!(WorkerReceipt::decode(&receipt.encode(8192).unwrap(),8192).unwrap(),receipt);
    let mut foreign=receipt.clone();foreign.identity=id(2);
    let mut occupied=receipt_budget();occupied.used_count=1;occupied.used_bytes=state_model::operation_receipt_storage_bytes(&c.intent.scope_id,&state_model::OperationReceipt::Worker(foreign.clone()),8192).unwrap();
-   assert!(plan_worker_mutation(WorkerInput{route:&c.route,activation_version:1,clock_floor:t(10),current:None,receipt:Some(&foreign),prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&occupied,worker_budget:&worker_budget(None,None)},&c,2).is_err());
+   assert!(plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&c.route,activation_version:1,clock_floor:t(10),current:None,receipt:Some(&foreign),prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&occupied,worker_budget:&worker_budget(None,None)},&c,2).is_err());
  }
  #[test] fn canonical_payload_strict_trailing_tamper_wrong_scope_and_microtime(){
    let c=initial();let raw=c.encode_payload(1<<20).unwrap();
@@ -828,7 +943,7 @@ mod tests {
    c.intent.operation_id=vec![1;128];
    if let WorkerAction::Register{registration,..}=&mut c.intent.action{registration.identity=c.intent.identity.clone();}
    c.intent_sha256=c.intent.digest().unwrap();
-   let p=plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(1),current:None,receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&ReceiptBudget{max_receipt_payload:MIN_WORKER_RECEIPT_PAYLOAD as u32,..receipt_budget()},worker_budget:&worker_budget(None,None)},&c,1).unwrap();
+   let p=plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&route(),activation_version:1,clock_floor:t(1),current:None,receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&ReceiptBudget{max_receipt_payload:MIN_WORKER_RECEIPT_PAYLOAD as u32,..receipt_budget()},worker_budget:&worker_budget(None,None)},&c,1).unwrap();
    assert_eq!(p.receipt.canonical_bytes(MIN_WORKER_RECEIPT_PAYLOAD).unwrap().len(),MIN_WORKER_RECEIPT_PAYLOAD);
    assert!(p.persist_receipt);rejection(p,WorkerRejection::Capacity);
    let mut b=reg(1);b.capability_inventory=vec![0;MAX_INVENTORY+1];assert!(b.append(&mut Vec::new()).is_err());
@@ -857,28 +972,28 @@ mod tests {
    let c=initial();
    let mut rb=receipt_budget();rb.max_count=1;
    let wb=worker_budget(None,None);
-   let p=plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(1),current:None,receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&rb,worker_budget:&wb},&c,1).unwrap();
+   let p=plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&route(),activation_version:1,clock_floor:t(1),current:None,receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&rb,worker_budget:&wb},&c,1).unwrap();
    let next_rb=p.new_receipt_budget.unwrap();let next_wb=p.new_worker_budget.unwrap();let m=p.changed.unwrap();
    assert_eq!(next_rb.used_count,1);assert!(next_rb.used_bytes>0);
    assert_eq!(next_wb.used_members,1);assert_eq!(next_wb.used_bytes,member_storage_bytes(&route().scope_id,&m).unwrap());
-   let replay=plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(10),current:Some(&m),receipt:Some(&p.receipt),prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&next_rb,worker_budget:&next_wb},&c,2).unwrap();
+   let replay=plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&route(),activation_version:1,clock_floor:t(10),current:Some(&m),receipt:Some(&p.receipt),prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&next_rb,worker_budget:&next_wb},&c,2).unwrap();
    assert_eq!(replay.receipt,p.receipt);assert!(!replay.persist_receipt&&replay.changed.is_none());
    let renew=command(1,2,11,WorkerAction::Renew{expected:m.fence.clone(),lease_millis:20000});
-   let denied=plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(10),current:Some(&m),receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&next_rb,worker_budget:&next_wb},&renew,2).unwrap();
+   let denied=plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&route(),activation_version:1,clock_floor:t(10),current:Some(&m),receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&next_rb,worker_budget:&next_wb},&renew,2).unwrap();
    assert_eq!(denied.receipt.outcome,WorkerOutcome::NotAdmitted);assert!(denied.changed.is_none()&&!denied.persist_receipt&&denied.new_receipt_budget.is_none()&&denied.new_worker_budget.is_none());
    assert_eq!(denied.new_clock_floor,Some(t(11)));
  }
  #[test] fn committed_worker_member_and_tombstone_caps_and_preexisting_exact_tombstone(){
    let c=initial();let mut b=worker_budget(None,None);b.max_bytes=1;
-   let p=plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(1),current:None,receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&receipt_budget(),worker_budget:&b},&c,1).unwrap();
+   let p=plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&route(),activation_version:1,clock_floor:t(1),current:None,receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&receipt_budget(),worker_budget:&b},&c,1).unwrap();
    assert!(p.new_worker_budget.is_none());rejection(p,WorkerRejection::Capacity);
    let mut old=member();old.lifecycle=WorkerLifecycle::Retired;
    let dead=WorkerRetiredIdentity{fence:old.fence.clone(),retired_revision:2};
    let mut b=worker_budget(Some(&old),Some(&dead));b.max_retired_identities=1;
    assert_eq!(WorkerRegistryBudget::decode_canonical(&b.canonical_bytes().unwrap()).unwrap(),b);
    let c=command(2,2,12,WorkerAction::Register{mode:RegisterMode::Replace,expected:Some(old.fence.clone()),registration:reg(2),lease_millis:5000});
-   assert!(plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(1),current:Some(&old),receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&receipt_budget(),worker_budget:&b},&c,3).is_err());
-   let p=plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(1),current:Some(&old),receipt:None,prior_retired_identity:None,displaced_retired_identity:Some(&dead),receipt_budget:&receipt_budget(),worker_budget:&b},&c,3).unwrap();
+   assert!(plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&route(),activation_version:1,clock_floor:t(1),current:Some(&old),receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&receipt_budget(),worker_budget:&b},&c,3).is_err());
+   let p=plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&route(),activation_version:1,clock_floor:t(1),current:Some(&old),receipt:None,prior_retired_identity:None,displaced_retired_identity:Some(&dead),receipt_budget:&receipt_budget(),worker_budget:&b},&c,3).unwrap();
    let next=p.changed.unwrap();assert_eq!(next.fence.generation,2);assert!(p.retired.is_none());
    let updated=p.new_worker_budget.unwrap_or(b);assert_eq!(updated.used_retired_identities,1);assert_eq!(updated.used_members,1);
  }
@@ -888,7 +1003,7 @@ mod tests {
    identity.worker_id="worker\0A".into();assert!(identity.validate().is_err());
    let c=initial();let p=run(&c,None,None,None,1);let m=p.changed.unwrap();
    let mut receipt=p.receipt;receipt.absolute_deadline=t(999);
-   assert!(plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(1),current:Some(&m),receipt:Some(&receipt),prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&receipt_budget(),worker_budget:&worker_budget(Some(&m),None)},&c,2).is_err());
+   assert!(plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&route(),activation_version:1,clock_floor:t(1),current:Some(&m),receipt:Some(&receipt),prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&receipt_budget(),worker_budget:&worker_budget(Some(&m),None)},&c,2).is_err());
  }
 
  #[test] fn exact_typed_worker_envelopes_and_snapshot_relative_keys(){
@@ -973,10 +1088,10 @@ mod tests {
    rejection(run(&expired,Some(&m),None,None,2),WorkerRejection::Fenced);
    let withdraw=command(1,7,11,WorkerAction::Unregister{expected:m.fence.clone()});
    let mut b=worker_budget(Some(&m),None);b.max_bytes=b.used_bytes;
-   let p=plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(1),current:Some(&m),receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&receipt_budget(),worker_budget:&b},&withdraw,2).unwrap();
+   let p=plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&route(),activation_version:1,clock_floor:t(1),current:Some(&m),receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&receipt_budget(),worker_budget:&b},&withdraw,2).unwrap();
    rejection(p,WorkerRejection::Capacity);
    let b=worker_budget(Some(&m),None);let mut rb=receipt_budget();rb.max_count=1;rb.used_count=1;rb.used_bytes=100;
-   let p=plan_worker_mutation(WorkerInput{route:&route(),activation_version:1,clock_floor:t(1),current:Some(&m),receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&rb,worker_budget:&b},&withdraw,2).unwrap();
+   let p=plan_worker_mutation(WorkerInput{qualified_worker_pool_id:None,route:&route(),activation_version:1,clock_floor:t(1),current:Some(&m),receipt:None,prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&rb,worker_budget:&b},&withdraw,2).unwrap();
    assert_eq!(p.receipt.outcome,WorkerOutcome::NotAdmitted);assert!(!p.persist_receipt&&p.changed.is_none()&&p.retired.is_none());
  }
 
@@ -998,6 +1113,7 @@ impl std::fmt::Debug for WorkerRegistration {
 /// Static hard registration record, independently stored once per change.
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct WorkerRegistrationRecord {
+    pub qualified_worker_pool_id:Option<String>,
     pub fence:WorkerFence,
     pub revision:u64,
     pub registration:WorkerRegistration,
@@ -1008,11 +1124,13 @@ impl WorkerRegistrationRecord {
         if self.revision==0||self.registration.identity!=self.fence.identity||self.registered_at.nano%1000!=0{return Err(CodecError::Inconsistent)}
         self.registered_at.validate()?;
         let mut p=Vec::new();self.fence.append(&mut p)?;p.extend(self.revision.to_be_bytes());
-        self.registered_at.append(&mut p);self.registration.append(&mut p)?;Ok(p)
+        self.registered_at.append(&mut p);self.registration.append(&mut p)?;
+        crate::root_directory_model::validate_qualified_worker_pool_id(self.qualified_worker_pool_id.as_deref())?;
+        opt_text(&mut p,&self.qualified_worker_pool_id)?;Ok(p)
     }
     pub fn decode_canonical(bytes:&[u8])->Result<Self,CodecError>{
         if bytes.len()>MAX_METADATA+MAX_INVENTORY+32_768{return Err(CodecError::Bounds)}
-        let mut r=Cursor::new(bytes);let v=Self{fence:read_fence(&mut r)?,revision:r.u64()?,registered_at:InstantValue::read(&mut r)?,registration:read_registration(&mut r)?};
+        let mut r=Cursor::new(bytes);let v=Self{fence:read_fence(&mut r)?,revision:r.u64()?,registered_at:InstantValue::read(&mut r)?,registration:read_registration(&mut r)?,qualified_worker_pool_id:read_optional_text(&mut r)?};
         r.finish()?;if v.canonical_bytes()?.as_slice()!=bytes{return Err(CodecError::NonCanonical)}Ok(v)
     }
 }
@@ -1042,7 +1160,7 @@ impl WorkerLeaseRecord{
 }
 impl WorkerMember {
     pub fn split_records(&self)->Result<(WorkerRegistrationRecord,WorkerLeaseRecord),CodecError>{
-        let registration=WorkerRegistrationRecord{fence:self.fence.clone(),revision:self.registration_revision,registration:self.registration.clone(),registered_at:self.registered_at};
+        let registration=WorkerRegistrationRecord{qualified_worker_pool_id:self.qualified_worker_pool_id.clone(),fence:self.fence.clone(),revision:self.registration_revision,registration:self.registration.clone(),registered_at:self.registered_at};
         let lease=WorkerLeaseRecord{fence:self.fence.clone(),revision:self.revision,registration_revision:self.registration_revision,
             registration_record_sha256:Sha256::digest(registration.canonical_bytes()?).into(),lifecycle:self.lifecycle.clone(),expires_at:self.expires_at};
         lease.canonical_bytes()?;
@@ -1052,7 +1170,7 @@ impl WorkerMember {
         let actual:[u8;32]=Sha256::digest(registration.canonical_bytes()?).into();lease.canonical_bytes()?;
         if registration.fence!=lease.fence||registration.revision!=lease.registration_revision||actual!=lease.registration_record_sha256
             ||registration.registered_at>=lease.expires_at{return Err(CodecError::Inconsistent)}
-        Ok(Self{registration:registration.registration,fence:lease.fence,lifecycle:lease.lifecycle,registered_at:registration.registered_at,
+        Ok(Self{qualified_worker_pool_id:registration.qualified_worker_pool_id,registration:registration.registration,fence:lease.fence,lifecycle:lease.lifecycle,registered_at:registration.registered_at,
             expires_at:lease.expires_at,revision:lease.revision,registration_revision:registration.revision})
     }
 }

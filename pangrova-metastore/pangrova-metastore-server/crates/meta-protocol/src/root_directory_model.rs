@@ -342,7 +342,7 @@ pub enum RootActorRole{Coordinator,Worker,Administrator,AuthenticationIssuer,Bac
 pub struct RootActorEnrollment{
  pub cluster_incarnation:Vec<u8>,pub certificate_sha256:[u8;32],pub role:RootActorRole,
  pub logical_id:String,pub process_incarnation:String,pub worker_admission_domain_id:Option<String>,pub root_authority_epoch:u64,pub registry_authority_epoch:u64,
- pub active:bool,pub allowed_scopes:Vec<Vec<u8>>,
+ pub active:bool,pub allowed_scopes:Vec<Vec<u8>>,pub qualified_worker_pool_id:Option<String>,
 }
 fn canonical_uuid(s:&str)->bool{s.len()==36&&s.bytes().enumerate().all(|(i,b)|if [8,13,18,23].contains(&i){b==b'-'}else{b.is_ascii_digit()||(b'a'..=b'f').contains(&b)})}
 impl RootActorEnrollment{
@@ -356,10 +356,13 @@ impl RootActorEnrollment{
   if self.role==RootActorRole::CatalogConfigProvider&&self.allowed_scopes.as_slice()!=[SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec()]{return Err(CodecError::Inconsistent)}
   if self.role==RootActorRole::Shuffle&&self.allowed_scopes.as_slice()!=[SHUFFLE_CUSTODY_SCOPE.to_vec()]{return Err(CodecError::Inconsistent)}
   if rev==0||self.root_authority_epoch==0||self.registry_authority_epoch==0||self.allowed_scopes.len()>64||self.allowed_scopes.windows(2).any(|w|w[0]>=w[1])||self.active&&self.allowed_scopes.is_empty(){return Err(CodecError::Inconsistent)}
+  validate_qualified_worker_pool_id(self.qualified_worker_pool_id.as_deref())?;
+  if self.role!=RootActorRole::Worker&&self.qualified_worker_pool_id.is_some(){return Err(CodecError::Inconsistent)}
   let mut p=Vec::new();framed(&mut p,&self.cluster_incarnation)?;p.extend(self.certificate_sha256);
   p.push(match self.role{RootActorRole::Coordinator=>1,RootActorRole::Worker=>2,RootActorRole::Administrator=>3,RootActorRole::AuthenticationIssuer=>4,RootActorRole::BackupProvider=>5,RootActorRole::Shuffle=>6,RootActorRole::CatalogConfigProvider=>7});
   framed(&mut p,self.logical_id.as_bytes())?;framed(&mut p,self.process_incarnation.as_bytes())?;match &self.worker_admission_domain_id{None=>p.push(0),Some(id)=>{p.push(1);framed(&mut p,id.as_bytes())?}}put_u64(&mut p,self.root_authority_epoch);put_u64(&mut p,self.registry_authority_epoch);p.push(u8::from(self.active));p.push(self.allowed_scopes.len() as u8);
   for scope in &self.allowed_scopes{exact_id(scope)?;framed(&mut p,scope)?;}
+  match &self.qualified_worker_pool_id{None=>p.push(0),Some(pool)=>{p.push(1);framed(&mut p,pool.as_bytes())?;}}
   encode(Kind::RootActorEnrollment,rev,FEATURE_ROOT_DIRECTORY,&p,16384)
  }
  pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{
@@ -367,8 +370,8 @@ impl RootActorEnrollment{
   let mut c=Cursor::new(p);let cluster_incarnation=read_id(&mut c)?;let certificate_sha256=c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?;
   let role=match c.u8()?{1=>RootActorRole::Coordinator,2=>RootActorRole::Worker,3=>RootActorRole::Administrator,4=>RootActorRole::AuthenticationIssuer,5=>RootActorRole::BackupProvider,6=>RootActorRole::Shuffle,7=>RootActorRole::CatalogConfigProvider,_=>return Err(CodecError::NonCanonical)};
   let logical_id=read_text(&mut c)?;let process_incarnation=read_text(&mut c)?;let worker_admission_domain_id=if read_flag(&mut c)?{Some(read_text(&mut c)?)}else{None};let root_authority_epoch=c.u64()?;let registry_authority_epoch=c.u64()?;let active=read_flag(&mut c)?;
-  let count=c.u8()?;if count>64{return Err(CodecError::Bounds)}let mut allowed_scopes=Vec::with_capacity(count as usize);for _ in 0..count{allowed_scopes.push(read_id(&mut c)?)}c.finish()?;
-  let v=Self{cluster_incarnation,certificate_sha256,role,logical_id,process_incarnation,worker_admission_domain_id,root_authority_epoch,registry_authority_epoch,active,allowed_scopes};
+  let count=c.u8()?;if count>64{return Err(CodecError::Bounds)}let mut allowed_scopes=Vec::with_capacity(count as usize);for _ in 0..count{allowed_scopes.push(read_id(&mut c)?)}let qualified_worker_pool_id=if read_flag(&mut c)?{Some(String::from_utf8(read_frame(&mut c,1020)?).map_err(|_|CodecError::Utf8)?)}else{None};c.finish()?;
+  let v=Self{cluster_incarnation,certificate_sha256,role,logical_id,process_incarnation,worker_admission_domain_id,root_authority_epoch,registry_authority_epoch,active,allowed_scopes,qualified_worker_pool_id};
   if v.encode(rev)?!=bytes{return Err(CodecError::NonCanonical)}Ok((rev,v))
  }
  pub fn permits_coordinator_read(&self,root:&MetaScopeRoute,registry:&MetaScopeRoute,target:&MetaScopeRoute,cert:[u8;32])->bool{
@@ -438,7 +441,7 @@ mod tests{
  use super::*;
  #[test]fn root_actor_enrollment_exact_current_scope_role_and_process(){
   let r=route().binding().unwrap();let mut root=r.clone();root.scope_id=ROOT_DIRECTORY_SCOPE.to_vec();let mut registry=r.clone();registry.scope_id=crate::coordinator_model::COORDINATOR_REGISTRY_SCOPE.to_vec();
-  let actor=RootActorEnrollment{cluster_incarnation:r.cluster_incarnation.clone(),certificate_sha256:[2;32],role:RootActorRole::Coordinator,logical_id:"coordinator".into(),process_incarnation:"instance".into(),worker_admission_domain_id:None,root_authority_epoch:root.authority_epoch,registry_authority_epoch:registry.authority_epoch,active:true,allowed_scopes:vec![registry.scope_id.clone(),r.scope_id.clone()]};
+  let actor=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:r.cluster_incarnation.clone(),certificate_sha256:[2;32],role:RootActorRole::Coordinator,logical_id:"coordinator".into(),process_incarnation:"instance".into(),worker_admission_domain_id:None,root_authority_epoch:root.authority_epoch,registry_authority_epoch:registry.authority_epoch,active:true,allowed_scopes:vec![registry.scope_id.clone(),r.scope_id.clone()]};
   let bytes=actor.encode(3).unwrap();assert_eq!(RootActorEnrollment::decode(&bytes).unwrap(),(3,actor.clone()));assert!(actor.permits_coordinator_read(&root,&registry,&r,[2;32]));assert!(!actor.permits_coordinator_read(&root,&registry,&r,[3;32]));
   let mut stale=r.clone();stale.scope_id=b"other".to_vec();assert!(!actor.permits_coordinator_read(&root,&registry,&stale,[2;32]));
   let mut revoked=actor.clone();revoked.active=false;assert!(!revoked.permits_coordinator_read(&root,&registry,&r,[2;32]));
@@ -539,12 +542,12 @@ mod scoped_role_process_tests{
  #[test]fn exact_shuffle_and_catalog_provider_process_no_scope_wildcard(){
   let mut identities=std::collections::BTreeSet::new();
   for (role,scope) in [(RootActorRole::Administrator,ROOT_DIRECTORY_SCOPE),(RootActorRole::AuthenticationIssuer,SECURITY_SOURCE_PUBLICATION_SCOPE)]{
-   let mut actor=RootActorEnrollment{cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[13;32],role,logical_id:"authority".into(),process_incarnation:"process".into(),worker_admission_domain_id:None,root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![scope.to_vec()]};
+   let mut actor=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[13;32],role,logical_id:"authority".into(),process_incarnation:"process".into(),worker_admission_domain_id:None,root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![scope.to_vec()]};
    assert!(actor.encode(1).is_ok());actor.allowed_scopes.push(b"wildcard".to_vec());actor.allowed_scopes.sort();assert!(actor.encode(1).is_err());
   }
 
   for (role,scope) in [(RootActorRole::Shuffle,SHUFFLE_CUSTODY_SCOPE),(RootActorRole::CatalogConfigProvider,SECURITY_SOURCE_PUBLICATION_SCOPE)]{
-   let original=RootActorEnrollment{cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[13;32],role,
+   let original=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[13;32],role,
     logical_id:"same-id".into(),process_incarnation:"same-process".into(),worker_admission_domain_id:None,
     root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![scope.to_vec()]};
    let raw=original.encode(7).unwrap();assert_eq!(RootActorEnrollment::decode(&raw).unwrap(),(7,original.clone()));
@@ -561,9 +564,39 @@ mod scoped_role_process_tests{
 #[test]fn worker_process_identity_lookup_has_no_certificate_input(){
  use crate::worker_model::{WorkerIdentity,WORKER_REGISTRY_SCOPE};
  let id=WorkerIdentity{worker_id:"worker".into(),incarnation_id:"00000000-0000-0000-0000-000000000001".into(),admission_domain_id:"00000000-0000-0000-0000-000000000002".into()};
- let actor=RootActorEnrollment{cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[1;32],role:RootActorRole::Worker,logical_id:id.worker_id.clone(),process_incarnation:id.incarnation_id.clone(),worker_admission_domain_id:Some(id.admission_domain_id.clone()),root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![WORKER_REGISTRY_SCOPE.to_vec()]};
+ let actor=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[1;32],role:RootActorRole::Worker,logical_id:id.worker_id.clone(),process_incarnation:id.incarnation_id.clone(),worker_admission_domain_id:Some(id.admission_domain_id.clone()),root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![WORKER_REGISTRY_SCOPE.to_vec()]};
  let index=RootActorProcess::for_actor(&actor).unwrap();
  assert_eq!(RootActorProcess::worker_identity_key(2,&id).unwrap(),index.key(2).unwrap());
  let mut other=id.clone();other.incarnation_id=other.admission_domain_id.clone();assert_ne!(RootActorProcess::worker_identity_key(2,&other).unwrap(),index.key(2).unwrap());
  other.incarnation_id="invalid".into();assert!(RootActorProcess::worker_identity_key(2,&other).is_err());
+}
+
+/// Canonical immutable admin-qualified Worker pool identity. Preserve original
+/// VARCHAR(255) Unicode scalar bound; compare bytes exactly, never normalize.
+pub fn validate_qualified_worker_pool_id(value:Option<&str>)->Result<(),CodecError>{
+ if let Some(value)=value{
+  if value.is_empty()||value.chars().count()>255||value.len()>1020||value.contains('\0')||value.chars().all(char::is_whitespace){return Err(CodecError::Bounds)}
+ }
+ Ok(())
+}
+#[cfg(test)]
+#[test]fn qualified_worker_pool_exact_unicode_bound(){
+ assert!(validate_qualified_worker_pool_id(None).is_ok());
+ assert!(validate_qualified_worker_pool_id(Some("pool/生产-🟢")).is_ok());
+ assert!(validate_qualified_worker_pool_id(Some(&"🟢".repeat(255))).is_ok());
+ assert!(validate_qualified_worker_pool_id(Some(&"🟢".repeat(256))).is_err());
+ for invalid in [""," ","\u{85}\u{a0}\u{3000}","x\0y"]{assert!(validate_qualified_worker_pool_id(Some(invalid)).is_err());}
+}
+
+#[cfg(test)]
+#[test]fn root_worker_pool_is_immutable_role_identity_not_process_key(){
+ use crate::worker_model::{WorkerIdentity,WORKER_REGISTRY_SCOPE};
+ let id=WorkerIdentity{worker_id:"worker".into(),incarnation_id:"00000000-0000-0000-0000-000000000001".into(),admission_domain_id:"00000000-0000-0000-0000-000000000002".into()};
+ let mut actor=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:b"cluster".to_vec(),certificate_sha256:[1;32],role:RootActorRole::Worker,logical_id:id.worker_id.clone(),process_incarnation:id.incarnation_id.clone(),worker_admission_domain_id:Some(id.admission_domain_id.clone()),root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![WORKER_REGISTRY_SCOPE.to_vec()]};
+ let no_pool=actor.encode(1).unwrap();let original=RootActorProcess::for_actor(&actor).unwrap();
+ actor.qualified_worker_pool_id=Some("pool/生产".into());let pooled=actor.encode(1).unwrap();
+ assert_ne!(no_pool,pooled);assert_eq!(RootActorEnrollment::decode(&pooled).unwrap(),(1,actor.clone()));
+ assert_eq!(RootActorProcess::for_actor(&actor).unwrap(),original);
+ for pool in ["\u{001c}".to_owned(),"🟢".repeat(255)]{actor.qualified_worker_pool_id=Some(pool);assert_eq!(RootActorEnrollment::decode(&actor.encode(1).unwrap()).unwrap(),(1,actor.clone()));}
+ actor.role=RootActorRole::Administrator;actor.worker_admission_domain_id=None;actor.allowed_scopes=vec![ROOT_DIRECTORY_SCOPE.to_vec()];assert!(actor.encode(1).is_err());
 }

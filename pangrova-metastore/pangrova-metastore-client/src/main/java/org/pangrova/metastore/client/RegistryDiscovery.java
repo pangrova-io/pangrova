@@ -203,7 +203,8 @@ public final class RegistryDiscovery implements AutoCloseable {
     private static Member member(WorkerMemberObservation value, WorkerReadCut cut) {
         RegistryReplyCodec.requireMember(value, cut);
         var stat = new StaticRecord(value.getLease().getFence(), value.getLease().getRegistrationRevision(),
-                value.getRegisteredAt(), value.getRegistration());
+                value.getRegisteredAt(), value.getRegistration(), WorkerRegistryIntentCodec.qualifiedPool(
+                        value.hasQualifiedWorkerPoolId(), value.getQualifiedWorkerPoolId()));
         return new Member(stat, lease(value.getLease()), value.getTransportFenced());
     }
 

@@ -24,6 +24,7 @@ struct Fixture{
  entry:EntryLimits,apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits,
  route:MetaScopeRoute,max_receipts:u64,offset:u64,activation:u64,
  authorities:std::collections::BTreeMap<String,WorkerAdmissionAuthority>,
+ qualified_pools:std::collections::BTreeMap<String,String>,
  archive:Option<meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence>,
 }
 fn worker(name:&str,n:u8)->WorkerIdentity{
@@ -68,7 +69,7 @@ impl Fixture{
   let encoded_entry=entry.max_encoded_entry_bytes().unwrap();
   let batch=BatchLimits::new(512,4096,encoded_entry,64*1024*1024).unwrap();
   assert!(batch.covers(1,8,encoded_entry,encoded_entry.checked_add(8).unwrap()));
-  Self{root,dir,placement,route,max_receipts,batch,entry,offset:0,activation:0,authorities:Default::default(),archive:None,
+  Self{root,dir,placement,route,max_receipts,batch,entry,offset:0,activation:0,authorities:Default::default(),qualified_pools:Default::default(),archive:None,
    apply:ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:16,scan_bytes:8*1024*1024},
    snapshot:SnapshotLimits{membership,supported_features,max_manifest_bytes:8192,max_records:4096,max_stream_bytes:64*1024*1024,max_key_bytes:2039,max_value_bytes:5*1024*1024},
    runtime:SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:16,artifact_bytes:256*1024*1024,
@@ -95,7 +96,7 @@ impl Fixture{
   assert_eq!(route,self.route);self.activation=activation;self.archive=Some(selected_archive(&db,&self.route.scope_id));
   for (n,identity) in identities.iter().enumerate(){
    let certificate=[40+u8::try_from(n).unwrap();32];
-   let enrolled=RootActorEnrollment{cluster_incarnation:self.placement.cluster_incarnation.clone(),certificate_sha256:certificate,
+   let enrolled=RootActorEnrollment{qualified_worker_pool_id:self.qualified_pools.get(&identity.incarnation_id).cloned(),cluster_incarnation:self.placement.cluster_incarnation.clone(),certificate_sha256:certificate,
     role:RootActorRole::Worker,logical_id:identity.worker_id.clone(),process_incarnation:identity.incarnation_id.clone(),
     worker_admission_domain_id:Some(identity.admission_domain_id.clone()),root_authority_epoch:root.route.authority_epoch,
     registry_authority_epoch:self.route.authority_epoch,active:true,allowed_scopes:vec![self.route.scope_id.clone()]};

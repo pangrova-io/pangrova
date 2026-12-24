@@ -214,8 +214,25 @@ final class WorkerRegistryIntentCodec {
 
     static ByteString registrationPayload(WorkerRegistration r) { return encode(out -> writeRegistration(out, r)); }
 
+    /** Exact root-admin pool ID. Unicode White_Space rejection matches the sole Rust owner. */
+    private static final int MAX_QUALIFIED_POOL_CODE_POINTS = 255;
+
+    static java.util.Optional<String> qualifiedPool(boolean present, String value) {
+        if (!present) return java.util.Optional.empty();
+        utf(value);
+        require(value.codePointCount(0, value.length()) <= MAX_QUALIFIED_POOL_CODE_POINTS && value.indexOf(0) < 0
+                        && !value.codePoints().allMatch(WorkerRegistryIntentCodec::poolWhitespace),
+                "invalid exact qualified Worker pool");
+        return java.util.Optional.of(value);
+    }
+
+    private static boolean poolWhitespace(int cp) {
+        return ("\t\n\013\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+                + "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000").indexOf(cp) >= 0;
+    }
+
     static ByteString staticRecord(WorkerProcessFence fence, long revision, AnchorInstant registeredAt,
-                                   WorkerRegistration registration) {
+                                   WorkerRegistration registration, java.util.Optional<String> qualifiedPool) {
         require(revision != 0 && fence.getIdentity().equals(registration.getIdentity())
                 && registeredAt.getNano() % 1000 == 0, "invalid exact static record");
         return encode(out -> {
@@ -223,6 +240,10 @@ final class WorkerRegistryIntentCodec {
             out.writeLong(revision);
             writeInstant(out, registeredAt);
             writeRegistration(out, registration);
+            out.writeBoolean(qualifiedPool.isPresent());
+            if (qualifiedPool.isPresent()) {
+                longText(out, qualifiedPool(true, qualifiedPool.orElseThrow()).orElseThrow());
+            }
         });
     }
 

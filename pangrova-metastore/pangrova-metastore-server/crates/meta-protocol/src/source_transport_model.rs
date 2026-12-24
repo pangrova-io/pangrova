@@ -54,7 +54,7 @@ mod tests{
  fn route(scope:&[u8],epoch:u64)->MetaScopeRoute{MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"initial".to_vec(),scope_id:scope.to_vec(),owner_epoch:1,directory_revision:4,authority_epoch:epoch}}
  #[test]fn exact_current_source_role_certificate_process_route_and_epoch(){
   let root=route(ROOT_DIRECTORY_SCOPE,3);let source=route(SECURITY_SOURCE_PUBLICATION_SCOPE,5);
-  let actor=RootActorEnrollment{cluster_incarnation:root.cluster_incarnation.clone(),certificate_sha256:[1;32],role:RootActorRole::AuthenticationIssuer,logical_id:"issuer".into(),process_incarnation:"original-process".into(),worker_admission_domain_id:None,root_authority_epoch:3,registry_authority_epoch:5,active:true,allowed_scopes:vec![SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec()]};
+  let actor=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:root.cluster_incarnation.clone(),certificate_sha256:[1;32],role:RootActorRole::AuthenticationIssuer,logical_id:"issuer".into(),process_incarnation:"original-process".into(),worker_admission_domain_id:None,root_authority_epoch:3,registry_authority_epoch:5,active:true,allowed_scopes:vec![SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec()]};
   let raw=actor.encode(8).unwrap();let process=RootActorProcess::for_actor(&actor).unwrap().encode(8).unwrap();let prior=PersistedLogId{term:2,node_id:1,index:10};
   let proof=SourceTransportActor::from_selected(&actor.role,root.clone(),source.clone(),&source,actor.certificate_sha256,&raw,&process,prior).unwrap();
   let mut body=Vec::new();proof.append(&mut body).unwrap();let mut c=Cursor::new(&body);assert_eq!(SourceTransportActor::read(&mut c).unwrap(),proof);c.finish().unwrap();

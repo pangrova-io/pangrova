@@ -95,7 +95,7 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  let advancing=Arc::new(AdvancingClock::default());let clock:Arc<dyn TrustedReadClock>=advancing.clone();let now=clock.now().unwrap();
  let descriptor=GroupDescriptor{cluster_incarnation:b"actual-signed-root".to_vec(),group_id:b"root".to_vec(),replica_nodes:nodes,
   voter_configs:vec![vec![0,1,2]],membership_log_id:PersistedLogId{term:0,node_id:0,index:0},minimum_distinct_voter_domains:3,capability_set:201};
- let key=operator_key(dir);let body=RootGenesisBody{operator_signer_sha256:Sha256::digest(key).into(),group:descriptor.clone(),admin:RootActorEnrollment{cluster_incarnation:descriptor.cluster_incarnation.clone(),certificate_sha256:admin_cert,
+ let key=operator_key(dir);let body=RootGenesisBody{operator_signer_sha256:Sha256::digest(key).into(),group:descriptor.clone(),admin:RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:descriptor.cluster_incarnation.clone(),certificate_sha256:admin_cert,
   role:RootActorRole::Administrator,logical_id:"admin".into(),process_incarnation:"admin-inc".into(),worker_admission_domain_id:None,
   root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![ROOT_DIRECTORY_SCOPE.to_vec()]},
   directory_budget:DirectoryBudget{max_groups:1,max_scopes:1,max_transfers:1,max_actors:3,max_bytes:128*1024,groups:0,scopes:0,transfers:0,actors:0,bytes:0,reserved_group_bytes:0},

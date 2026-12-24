@@ -32,6 +32,7 @@ public final class WorkerMembershipSession {
     private final long leaseMillis;
     private WorkerMutationRequest pending;
     private WorkerLease current;
+    private Optional<String> admittedPool = Optional.empty();
     private MetaCallDeadline leaseDeadline;
     private boolean terminal;
     // Task admission never waits on the membership RPC monitor.
@@ -151,9 +152,14 @@ public final class WorkerMembershipSession {
             throw new IllegalStateException("Worker membership operation not admitted: " + receipt.getOutcomeCase());
         }
         var next = receipt.getMember().getLease();
+        var nextPool = WorkerRegistryIntentCodec.qualifiedPool(receipt.getMember().hasQualifiedWorkerPoolId(),
+                receipt.getMember().getQualifiedWorkerPoolId());
         if (!next.getFence().getIdentity().equals(registration.getIdentity())
                 || current != null && (!next.getFence().equals(current.getFence())
-                || Long.compareUnsigned(next.getRevision(), current.getRevision()) <= 0)) {
+                || Long.compareUnsigned(next.getRevision(), current.getRevision()) <= 0
+                || !nextPool.equals(admittedPool)
+                || next.getRegistrationRevision() != current.getRegistrationRevision()
+                || !next.getRegistrationRecordSha256().equals(current.getRegistrationRecordSha256()))) {
             terminal = true;
             throw new IllegalStateException("Worker receipt has foreign or nonprogressing process fence");
         }
@@ -166,6 +172,7 @@ public final class WorkerMembershipSession {
             }
         }
         current = next;
+        admittedPool = nextPool;
         pending = null;
         terminal = current.getLifecycle() == WorkerLifecycle.WORKER_RETIRED;
         if (!terminal && current.getLifecycle() == WorkerLifecycle.WORKER_READY) {

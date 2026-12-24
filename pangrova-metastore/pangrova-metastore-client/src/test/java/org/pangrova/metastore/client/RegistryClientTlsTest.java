@@ -115,10 +115,14 @@ final class RegistryClientTlsTest {
     }
     private static WorkerLease lease(WorkerRegistration r, AnchorInstant registered, long revision, long stat,
                                      WorkerLifecycle lifecycle) {
+        return lease(r, registered, revision, stat, lifecycle, java.util.Optional.empty());
+    }
+    private static WorkerLease lease(WorkerRegistration r, AnchorInstant registered, long revision, long stat,
+                                     WorkerLifecycle lifecycle, java.util.Optional<String> pool) {
         var f = fence(r);
         return WorkerLease.newBuilder().setFence(f).setRevision(revision).setRegistrationRevision(stat)
                 .setRegistrationRecordSha256(WorkerRegistryIntentCodec.sha256(
-                        WorkerRegistryIntentCodec.staticRecord(f, stat, registered, r)))
+                        WorkerRegistryIntentCodec.staticRecord(f, stat, registered, r, pool)))
                 .setLifecycle(lifecycle).setCommittedExpiresAt(at(Instant.now().plusSeconds(30)
                         .truncatedTo(ChronoUnit.MICROS))).build();
     }
@@ -153,6 +157,8 @@ final class RegistryClientTlsTest {
         final AnchorInstant registered = at(Instant.now().minusSeconds(1).truncatedTo(ChronoUnit.MICROS));
         volatile WorkerReadCut listCut;
         volatile boolean loseAck;
+        volatile String qualifiedPool;
+        volatile String wrongPoolEcho;
         volatile boolean blockRenew;
         final CountDownLatch renewEntered = new CountDownLatch(1);
         final CountDownLatch releaseRenew = new CountDownLatch(1);
@@ -200,7 +206,8 @@ final class RegistryClientTlsTest {
             assertEquals(request.getIntentSha256(), WorkerRegistryIntentCodec.intentDigest(request));
             var reg = request.hasRegister() ? request.getRegister().getRegistration() : memberRegistration;
             var next = switch (request.getActionCase()) {
-                case REGISTER -> lease(reg, registered, 1, 1, WorkerLifecycle.WORKER_REGISTERED);
+                case REGISTER -> lease(reg, registered, 1, 1, WorkerLifecycle.WORKER_REGISTERED,
+                        java.util.Optional.ofNullable(qualifiedPool));
                 case MARK_READY -> memberLease.toBuilder().setRevision(memberLease.getRevision() + 1)
                         .setLifecycle(WorkerLifecycle.WORKER_READY).build();
                 case RENEW -> memberLease.toBuilder().setRevision(memberLease.getRevision() + 1)
@@ -217,6 +224,9 @@ final class RegistryClientTlsTest {
                     .setRegistrationPayloadSha256(WorkerRegistryIntentCodec.sha256(
                             WorkerRegistryIntentCodec.registrationPayload(reg)))
                     .setLease(next);
+            if (qualifiedPool != null) {
+                member.setQualifiedWorkerPoolId(wrongPoolEcho == null ? qualifiedPool : wrongPoolEcho);
+            }
             var receipt = WorkerMutationReceipt.newBuilder().setOperationId(request.getOperationId())
                     .setIntentSha256(request.getIntentSha256()).setAppliedRevision(next.getRevision())
                     .setAbsoluteDeadline(request.getAbsoluteDeadline()).setMember(member).build();
@@ -364,6 +374,45 @@ final class RegistryClientTlsTest {
             client.close();
             server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
             authority.close();
+        }
+    }
+
+    @Test void reciprocalCanonicalPoolStaticDigestMatchesActualRustEncoder() {
+        var reg = registration("a", 2);
+        var bytes = WorkerRegistryIntentCodec.staticRecord(fence(reg), 1, at(Instant.ofEpochSecond(1)), reg,
+                java.util.Optional.of("gpu/生产-🟢"));
+        assertEquals("2002a452c11eb746e0ad6ff32cfb27a7740fc1c068a63569f8bc27510b927759",
+                java.util.HexFormat.of().formatHex(WorkerRegistryIntentCodec.sha256(bytes).toByteArray()));
+    }
+
+    @Test void originalAdminPoolEchoBindsStaticDigestAndCannotChangeOnRenew() throws Exception {
+        try (var f = new Fixture()) {
+            f.service.qualifiedPool = "gpu/生产-🟢";
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            var registeredLease = session.register(java.util.Optional.empty(), Instant.now().plusSeconds(4));
+            assertEquals(WorkerRegistryIntentCodec.sha256(WorkerRegistryIntentCodec.staticRecord(
+                    registeredLease.getFence(), registeredLease.getRegistrationRevision(), f.service.registered,
+                    registration("a", 2), java.util.Optional.of(f.service.qualifiedPool))),
+                    registeredLease.getRegistrationRecordSha256());
+            session.markReady(Instant.now().plusSeconds(4));
+            assertTrue(session.admissionOpen());
+            f.service.wrongPoolEcho = "other";
+            assertThrows(IllegalStateException.class, () -> session.renew(Instant.now().plusSeconds(4)));
+            assertFalse(session.admissionOpen());
+        }
+        try (var f = new Fixture()) {
+            f.service.qualifiedPool = "original";
+            f.service.wrongPoolEcho = "foreign";
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
+                    session.register(java.util.Optional.empty(), Instant.now().plusSeconds(4))).getStatus().getCode());
+            assertFalse(session.admissionOpen());
+        }
+        assertTrue(WorkerRegistryIntentCodec.qualifiedPool(true, "🟢".repeat(255)).isPresent());
+        assertTrue(WorkerRegistryIntentCodec.qualifiedPool(true, "\u001c").isPresent());
+        for (String invalid : java.util.List.of("", "\u0085\u00a0\u3000", "🟢".repeat(256), "x\0y", "\ud800", "\udc00")) {
+            assertThrows(IllegalArgumentException.class, () ->
+                    WorkerRegistryIntentCodec.qualifiedPool(true, invalid));
         }
     }
 

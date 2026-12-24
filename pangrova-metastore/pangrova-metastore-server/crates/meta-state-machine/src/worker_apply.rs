@@ -12,7 +12,7 @@ use meta_protocol::{
  capability_inventory::OriginalInventoryValidator,
  worker_model::{self,WorkerCommand,WorkerInput,WorkerLeaseRecord,WorkerMember,WorkerOutcome,
     WorkerReceipt,WorkerRegistrationRecord,WorkerRegistryBudget,WorkerRetiredIdentity,
-    MAX_WORKER_STATIC_PAYLOAD,MAX_WORKER_SMALL_PAYLOAD,MIN_WORKER_RECEIPT_PAYLOAD,WorkerRejection,WorkerAction},
+    MAX_WORKER_STATIC_PAYLOAD,MAX_WORKER_SMALL_PAYLOAD,MAX_WORKER_MEMBER_RECEIPT_PAYLOAD,WorkerRejection,WorkerAction},
 };
 
 fn err(s:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
@@ -37,7 +37,7 @@ fn required(view:&ReadView<'_>,batch:&mut AtomicBatch,family:Family,key:&[u8])->
 pub struct WorkerApplyLimits { pub max_receipt_payload:usize }
 impl WorkerApplyLimits{
  pub fn require_physical(self,limits:BatchLimits,membership_payload:usize)->io::Result<()>{
-  if self.max_receipt_payload<MIN_WORKER_RECEIPT_PAYLOAD{return Err(err("worker committed receipt capacity not serviceable"))}
+  if self.max_receipt_payload<MAX_WORKER_MEMBER_RECEIPT_PAYLOAD{return Err(err("worker committed receipt capacity not serviceable"))}
   let key=worker_model::max_worker_key_bytes().max(state_model::max_state_key_bytes());
   let static_size=max_encoded_envelope_bytes(MAX_WORKER_STATIC_PAYLOAD).map_err(ioerr)?;
   let small=max_encoded_envelope_bytes(MAX_WORKER_SMALL_PAYLOAD.max(self.max_receipt_payload).max(membership_payload).max(16_384)).map_err(ioerr)?;
@@ -53,7 +53,8 @@ impl WorkerApplyLimits{
   if !limits.covers(entries,key,value,bytes){return Err(err("physical group batch cannot serve worker committed policy"))}Ok(())
  }
  fn require_budget(self,budget:&ReceiptBudget)->io::Result<()>{
-  if (budget.max_receipt_payload as usize)<MIN_WORKER_RECEIPT_PAYLOAD||usize::try_from(budget.max_receipt_payload).map_err(ioerr)?>self.max_receipt_payload {
+  worker_model::require_full_worker_receipt_policy(budget).map_err(ioerr)?;
+  if usize::try_from(budget.max_receipt_payload).map_err(ioerr)?>self.max_receipt_payload {
    return Err(err("local physical capacity cannot serve committed worker receipt policy"))
   }Ok(())
  }
@@ -77,9 +78,11 @@ fn denied(command:&WorkerCommand,revision:u64,reason:WorkerRejection)->WorkerRec
 /// same selected generation, original root role, permanent process, directory
 /// and membership; it neither grants a role nor writes Worker state. Returned
 /// root floor is used only for genuinely new effects after receipt resolution.
+pub(crate) struct AuthorizedWorker{pub root_floor:InstantValue,pub qualified_worker_pool_id:Option<String>}
+
 pub(crate) fn authorize_worker(view:&ReadView<'_>,g:u64,command:&WorkerCommand,
  applied:PersistedLogId,previous:Option<PersistedLogId>,batch:&mut AtomicBatch,
- membership_limits:MembershipLimits)->io::Result<Result<InstantValue,WorkerReceipt>>{
+ membership_limits:MembershipLimits)->io::Result<Result<AuthorizedWorker,WorkerReceipt>>{
  command.validate().map_err(ioerr)?;
  let deny=|reason|Ok(Err(denied(command,applied.index,reason)));
  let Some(before)=previous else{return deny(WorkerRejection::StaleRoute)};
@@ -151,14 +154,14 @@ pub(crate) fn authorize_worker(view:&ReadView<'_>,g:u64,command:&WorkerCommand,
  let clock_key=state_model::clock_key(g,ROOT_DIRECTORY_SCOPE).map_err(ioerr)?;
  let clock_raw=required(view,batch,Family::State,&clock_key)?;
  let(cr,root_floor)=state_model::decode_clock(&clock_raw).map_err(ioerr)?;prior(cr,prev)?;
- Ok(Ok(root_floor))
+ Ok(Ok(AuthorizedWorker{root_floor,qualified_worker_pool_id:actor.qualified_worker_pool_id}))
 }
 
 /// No view read, state change or clock floor update is performed after stale
 /// route. An existing operation receipt is read by the same shared operation
 /// key and exact typed decoder; there is no second ledger or fallback.
 pub(crate) fn stage_worker(view:&ReadView<'_>,generation:u64,command:&WorkerCommand,
- applied:PersistedLogId,previous_id:Option<PersistedLogId>,batch:&mut AtomicBatch,limits:WorkerApplyLimits,root_floor:InstantValue)->io::Result<WorkerReceipt>{
+ applied:PersistedLogId,previous_id:Option<PersistedLogId>,batch:&mut AtomicBatch,limits:WorkerApplyLimits,authority:AuthorizedWorker)->io::Result<WorkerReceipt>{
  let revision=applied.index;let previous=previous_id.map(|p|p.index);
  command.validate().map_err(ioerr)?;
  let scope=&command.intent.scope_id;
@@ -203,14 +206,14 @@ pub(crate) fn stage_worker(view:&ReadView<'_>,generation:u64,command:&WorkerComm
 
  // Replay is immutable by receipt, must not touch current member or tombstones.
  if worker_receipt.is_some(){
-  let plan=worker_model::plan_worker_mutation(WorkerInput{route:&route,activation_version:activation,clock_floor,current:None,
+  let plan=worker_model::plan_worker_mutation(WorkerInput{qualified_worker_pool_id:authority.qualified_worker_pool_id.as_deref(),route:&route,activation_version:activation,clock_floor,current:None,
    receipt:worker_receipt.as_ref(),prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&receipt_budget,worker_budget:&worker_budget},command,revision).map_err(ioerr)?;
   if plan.changed.is_some()||plan.retired.is_some()||plan.persist_receipt||plan.new_worker_budget.is_some()||
     plan.new_receipt_budget.is_some()||plan.new_clock_floor.is_some(){return Err(err("worker replay proposed a durable mutation"))}
   return Ok(plan.receipt)
  }
 
- if command.observed_at<clock_floor||command.observed_at<root_floor{return Ok(denied(command,revision,WorkerRejection::Fenced))}
+ if command.observed_at<clock_floor||command.observed_at<authority.root_floor{return Ok(denied(command,revision,WorkerRejection::Fenced))}
  let identity=&command.intent.identity;
  let registration_key=worker_model::registration_key(generation,scope,identity).map_err(ioerr)?;
  let lease_key=worker_model::lease_key(generation,scope,identity).map_err(ioerr)?;
@@ -239,7 +242,7 @@ pub(crate) fn stage_worker(view:&ReadView<'_>,generation:u64,command:&WorkerComm
   Some((k,raw,tombstone))
  }else{None};
  let plan=worker_model::plan_worker_mutation(WorkerInput{
-  route:&route,activation_version:activation,clock_floor,current:current.as_ref(),receipt:None,
+  qualified_worker_pool_id:authority.qualified_worker_pool_id.as_deref(),route:&route,activation_version:activation,clock_floor,current:current.as_ref(),receipt:None,
   prior_retired_identity:incoming_tombstone.as_ref(),displaced_retired_identity:displaced.as_ref().and_then(|(_,_,t)|t.as_ref()),
   receipt_budget:&receipt_budget,worker_budget:&worker_budget},command,revision).map_err(ioerr)?;
  if let Some(next)=&plan.changed{
