@@ -169,8 +169,8 @@ Native Daft residual predicates retain the original authorized predicate
 columns in each scan input, even when the final projection omits them. Daft's
 pinned native Python scan evaluator applies those predicates before final
 projection; this is not Pangrova SQL predicate pushdown. Low-level tasks yield
-native residual inputs, not completed filtered results. Unknown predicate
-columns, partition filters, limit/aggregate and zero-column requests fail
+native residual inputs, not completed filtered results. A positive native LIMIT preserves the original bounded source roster; Daft applies each local scan prefix after residual filtering and retains its separate global limit. Zero opens no source, and a read prefix never acknowledges application work. Unknown predicate
+columns, partition filters, invalid limits, aggregation and zero-column requests fail
 rather than silently discarding a required operation. Unsupported Arrow schema
 conversion fails rather than silently coercing types.
 

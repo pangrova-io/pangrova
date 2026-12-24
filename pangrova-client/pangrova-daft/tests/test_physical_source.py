@@ -109,7 +109,12 @@ class DaftPhysicalTest(unittest.TestCase):
         with patch("pangrova.integrations._reader.open_physical_shard_pages", pages):
             actual = source.read().where(daft.col("value") > 0).select("sample").to_pydict()
             self.assertEqual(actual, {"sample": [20]})
-        self.assertEqual(events, ["open", "close"])
+            prefix = source.read().where(daft.col("value") >= 0).select("sample").limit(1).to_pydict()
+            self.assertEqual(prefix, {"sample": [20]})
+            before = len(events)
+            self.assertEqual(source.read().select("sample").limit(0).to_pydict(), {"sample": []})
+            self.assertEqual(len(events), before)
+        self.assertEqual(events, ["open", "close"] * 2)
         self.assertEqual(a.start.confirmed_position, -1)
 
     def test_incomplete_member_cannot_silently_complete(self):

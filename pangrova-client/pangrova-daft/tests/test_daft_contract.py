@@ -108,8 +108,10 @@ class DaftContractTests(unittest.TestCase):
         self.assertEqual(len({task._shard.shard_id for task in result}), 3)
         self.assertEqual(pickle.loads(pickle.dumps(result[0]))._shard, result[0]._shard)
         self.assertEqual(asyncio.run(tasks(DatasetSource(selection(0), factory, schema), Pushdowns.empty())), [])
-        with self.assertRaises(NotImplementedError):
-            asyncio.run(tasks(source, Pushdowns(limit=1)))
+        self.assertEqual(len(asyncio.run(tasks(source, Pushdowns(limit=1)))), 3)
+        self.assertEqual(asyncio.run(tasks(source, Pushdowns(limit=0))), [])
+        with self.assertRaises(ValueError):
+            asyncio.run(tasks(source, Pushdowns(limit=-1)))
         with self.assertRaisesRegex(ValueError, "Projection must be a nonempty subset of the authorized selection"):
             asyncio.run(tasks(source, Pushdowns(columns=[])))
 
@@ -202,6 +204,8 @@ class DaftContractTests(unittest.TestCase):
                 self.assertEqual(source.read().where(daft.col("b").is_null()).select("a").to_pydict(), {"a": [2]})
                 self.assertEqual(source.read().where(predicate & (daft.col("a") > 3)).select("a").to_pydict(), {"a": [4]})
                 self.assertEqual(source.read().where(daft.col("b") < 0).select("a").to_pydict(), {"a": []})
+                self.assertEqual(source.read().where(predicate).select("a").limit(1).to_pydict(), {"a": [3]})
+                self.assertEqual(source.read().select("a").limit(0).to_pydict(), {"a": []})
 
 
 if __name__ == "__main__":

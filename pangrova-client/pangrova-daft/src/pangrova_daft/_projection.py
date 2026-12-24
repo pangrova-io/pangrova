@@ -20,11 +20,15 @@ def projected_columns(original, requested):
 
 
 def require_supported_pushdowns(pushdowns):
-    # Partition pruning, global limits and aggregation have a different
-    # execution contract. Never silently consume them as regular row reads.
+    # Native Daft keeps a global limit above its local ScanTask limit
+    # because PyDataSourceWrapper.can_absorb_limit is false. We preserve
+    # the original source roster; only native execution applies the prefix.
     if any(getattr(pushdowns, key) is not None for key in
-           ("partition_filters", "limit", "aggregation")):
-        raise NotImplementedError("Dataset partition/limit/aggregate pushdown not qualified")
+           ("partition_filters", "aggregation")):
+        raise NotImplementedError("Dataset partition/aggregate pushdown not qualified")
+    if pushdowns.limit is not None and (type(pushdowns.limit) is not int
+            or not 0 <= pushdowns.limit < (1 << 63)):
+        raise ValueError("Native Dataset limit must be a nonnegative bounded integer")
     if pushdowns.filters is not None and not callable(getattr(pushdowns, "filter_required_column_names", None)):
         raise NotImplementedError("Native Dataset residual predicate unavailable")
 

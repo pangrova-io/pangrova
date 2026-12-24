@@ -138,15 +138,47 @@ class DaftTlsSourceTest(unittest.TestCase):
                 actual = source.read().where(expression).select("id").to_pydict()
                 self.assertEqual(set(actual), {"id"})
                 self.assertEqual(sorted(actual["id"]), expected)
+            # Global LIMIT must remain global across two independent shards.
+            # A local limit in each ScanTask is not an ordinal range rewrite.
+            actual = source.read().where(daft.col("quality").is_null() | (daft.col("quality") >= -100)).select("id").limit(4).to_pydict()["id"]
+            self.assertEqual(len(actual), 4)
+            self.assertEqual(len(set(actual)), 4)
+            self.assertTrue(set(actual).issubset(ids))
+            actual = source.read().where(daft.col("quality") >= 0).select("id").limit(2).to_pydict()["id"]
+            self.assertEqual(len(actual), 2)
+            self.assertEqual(len(set(actual)), 2)
+            self.assertTrue(set(actual).issubset({ids[1], ids[2], ids[5]}))
+            actual = (source.read().where(daft.col("quality") >= 0)
+                      .sort("id", desc=True).select("id").limit(2).to_pydict()["id"])
+            self.assertEqual(actual, [ids[5], ids[2]])
             before = rest.opened
+            self.assertEqual(source.read().where(daft.col("quality") >= 0).select("id").limit(0).to_pydict(), {"id": []})
+            self.assertEqual(rest.opened, before)
             with self.assertRaises(Exception):
                 source.read().where(daft.col("secret") == 1).select("id").to_pydict()
             self.assertEqual(rest.opened, before)
         opens = [event for event in rest.events if event[0] == "POST" and event[1].endswith("/open-range")]
         self.assertGreater(len(opens), 0)
         self.assertTrue(all(event[2]["columns"] == ["id", "quality"] for event in opens))
+        # Reopen the original unordered snapshot contract without fabricating
+        # ordinals or changing the immutable projected schema.
+        from pangrova.dataset_client import get_snapshot_dataset_manifest
+        rest.manifest.update(readStrategy="SNAPSHOT", readCapability="SNAPSHOT_SQL",
+                             orderVersion=None, epoch=None, splitRowCounts=None, generation=None, jobId=None)
+        with rest.client("framework-token") as client:
+            snapshot = get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
+        snapshot_selection = InputSelection(snapshot, "SNAPSHOT", ("id", "quality"), selection.budget)
+        snapshot_source = DatasetSource(snapshot_selection, WorkerClientFactory(__name__, "_fixture_connect"), schema)
+        with patch(__name__ + "._fixture_connect", side_effect=lambda: rest.client("framework-token")):
+            actual = snapshot_source.read().where(daft.col("quality") >= 0).select("id").limit(1).to_pydict()["id"]
+            self.assertEqual(len(actual), 1)
+            self.assertIn(actual[0], {ids[1], ids[2]})
+            before = rest.opened
+            self.assertEqual(snapshot_source.read().select("id").limit(0).to_pydict(), {"id": []})
+            self.assertEqual(rest.opened, before)
         closes = sum(event[0] == "DELETE" and event[1].startswith("/v1/training-datasets/reads/") for event in rest.events)
         self.assertEqual(closes, rest.opened)
+        self.assertTrue(any(event[:2] == ("DELETE", "/v1/training-datasets/reads/fixture-snapshot") for event in rest.events))
 
     def test_original_variable_tensor_schema_preserved_or_explicitly_unqualified(self):
         from ecosystem_typed_fixture import configure_variable_snapshot

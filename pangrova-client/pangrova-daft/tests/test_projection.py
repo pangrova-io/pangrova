@@ -30,10 +30,18 @@ class ProjectionContract(unittest.TestCase):
         neutral = dict(filters=None, partition_filters=None, limit=None, aggregation=None)
         mod.require_supported_pushdowns(SimpleNamespace(**neutral))
         for field, value in (("filters", object()), ("partition_filters", object()),
-                             ("limit", 0), ("aggregation", object())):
+                             ("aggregation", object())):
             with self.subTest(field=field):
                 with self.assertRaises(NotImplementedError):
                     mod.require_supported_pushdowns(SimpleNamespace(**(neutral | {field: value})))
+
+    def test_native_limit_validation_preserves_source_projection(self):
+        neutral = dict(filters=None, partition_filters=None, limit=None, aggregation=None, columns=["a"])
+        for limit in (0, 1, (1 << 63)-1):
+            self.assertEqual(mod.native_scan_columns(("a", "b"), SimpleNamespace(**(neutral | {"limit": limit}))), ("a",))
+        for limit in (True, -1, 2**63, 1.5, "1"):
+            with self.assertRaises(ValueError):
+                mod.native_scan_columns(("a", "b"), SimpleNamespace(**(neutral | {"limit": limit})))
 
     def test_residual_native_scan_keeps_only_authorized_predicate_fields(self):
         neutral = dict(filters=None, partition_filters=None, limit=None, aggregation=None, columns=["a"])

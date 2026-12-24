@@ -121,6 +121,11 @@ class DatasetSource(DataSource):
         output = pa.schema([self._arrow_schema.field(n) for n in columns],
                            metadata=self._arrow_schema.metadata)
         _schema(output)
+        # Zero is exactly empty, and does not need a factory/read grant.
+        # For positive native limits retain the complete original bounded
+        # input contract: residual filters may need rows beyond the prefix.
+        if pushdowns.limit == 0:
+            return
         selection = self._selection
         input_schema = self._arrow_schema
         if selection.mode == "MATERIALIZED" and columns != selection.projection:
