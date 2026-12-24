@@ -1,5 +1,7 @@
 """Original authenticated multipart upload through the same app and Stage owners."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -14,10 +16,13 @@ from pangrova.dataset import DatasetReadError
 from pangrova.files import FileClient, FileSpace, MultipartPartNotAdmitted
 from pangrova.integrations import (
     ApplicationCheckpoint, FileOutputIntent, FileOutputOutcomeUncertain, LocalCheckpointStore,
-    MultipartFileOutputAttempt, StageOutputIntent, VerifiedStageArtifact,
+    MultipartFileOutputAttempt, StageOutputIntent, VerifiedStageArtifact, MultipartFileOutputAuthority,
+    require_multipart_attempt_transition, submit_multipart_file_output_with_authority,
+    submit_file_output_with_authority, submit_stage_output_with_authority,
 )
 from pangrova.stage import StageClient, StageSource
 from ecosystem_file_driver_fixture import file_roster_stage_driver_fixture
+from test_integration_output import ExternalSingleFileAuthorityFixture
 
 
 class MultipartStageOutputTest(unittest.TestCase):
@@ -77,7 +82,7 @@ class MultipartStageOutputTest(unittest.TestCase):
                     forged = replace(saved, receipt=replace(saved.receipt, upload_id="another-upload",
                                                            part_attempted=2))
                     with self.assertRaisesRegex(DatasetReadError, "original exact session"):
-                        store._replace_multipart_file_attempt(self.previous, saved, forged)
+                        store.replace_multipart_file_attempt(self.previous, saved, forged)
                     self.assertEqual(store.pending_multipart_file_output(self.previous), saved)
                     reopened = LocalCheckpointStore(store.database)
                     with self.assertRaises(ValueError):
@@ -217,14 +222,14 @@ class MultipartStageOutputTest(unittest.TestCase):
             with self.fixture(directory) as (endpoint, origin, cert, state, local):
                 with Client(endpoint, token="test-only-driver", ca_file=cert) as client:
                     files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
-                    original = store._replace_multipart_file_attempt
+                    original = store.replace_multipart_file_attempt
 
                     def persist(previous, before, after):
                         if after.acknowledged is not None:
                             raise sqlite3.OperationalError("fixture actual completion ACK persistence failure")
                         return original(previous, before, after)
 
-                    with patch.object(store, "_replace_multipart_file_attempt", side_effect=persist):
+                    with patch.object(store, "replace_multipart_file_attempt", side_effect=persist):
                         with self.assertRaises(FileOutputOutcomeUncertain):
                             self.submit(store, files, stage, self.payload)
                     self.assertEqual(local[self.intent.location.path].read_bytes(), self.payload)
@@ -237,3 +242,243 @@ class MultipartStageOutputTest(unittest.TestCase):
                     self.assertEqual((state["multipart_begin"], state["multipart_complete"], state["head"],
                                       state["stage"]), (1, 1, 0, 0))
                     self.assertEqual(store.read(self.previous), self.previous)
+
+
+
+class ExternalMultipartAuthorityFixture(ExternalSingleFileAuthorityFixture):
+    """Test-only application-owned v4 CAS in the same original owner row."""
+    def pending_multipart_file_output(self, previous):
+        with closing(sqlite3.connect(self.path)) as con:
+            pending = self._owned(con, previous)
+        if pending is None:
+            return None
+        value = json.loads(pending)
+        if value.get("version") == 1:
+            StageOutputIntent.from_wire(value)
+            return None
+        return MultipartFileOutputAttempt.from_wire(value)
+
+    def reserve_multipart_file_output(self, previous, intent, *, allow_first):
+        fresh = MultipartFileOutputAttempt(intent)
+        self._current_candidate(previous, intent)
+        with closing(sqlite3.connect(self.path)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            pending = self._owned(con, previous)
+            if pending is not None:
+                value = json.loads(pending)
+                if value.get("version") != 4:
+                    raise DatasetReadError("Use exact original Stage attempt; no new multipart entered")
+                saved = MultipartFileOutputAttempt.from_wire(value)
+                if saved.intent != intent or self._wire(saved) != pending:
+                    raise DatasetReadError("Changed original durable multipart FILE attempt")
+                if saved.uncertain:
+                    raise FileOutputOutcomeUncertain(saved)
+                return saved, False
+            if not allow_first:
+                raise DatasetReadError("Read-only multipart recovery requires a durable positive completion ACK")
+            self._replace(con, previous, pending, fresh)
+        return fresh, True
+
+    def replace_multipart_file_attempt(self, previous, before, after):
+        require_multipart_attempt_transition(before, after)
+        with closing(sqlite3.connect(self.path)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            pending = self._owned(con, previous)
+            self._current_candidate(previous, after.intent)
+            if pending != self._wire(before):
+                raise DatasetReadError("Exact original multipart FILE owner fenced")
+            self._replace(con, previous, pending, after)
+        return after
+
+
+class ExternalMultipartAuthorityTest(unittest.TestCase):
+    def setUp(self):
+        fixture = MultipartStageOutputTest()
+        fixture.setUp()
+        self.previous, self.candidate = fixture.previous, fixture.candidate
+        self.intent, self.payload, self.stage_intent = fixture.intent, fixture.payload, fixture.stage_intent
+        self.fixture = fixture.fixture
+
+    def submit(self, authority, files, stage, payload):
+        return submit_multipart_file_output_with_authority(
+            authority, self.previous, files, stage, self.intent, payload, window_bytes=7)
+
+    def test_actual_explicit_not_admitted_resumes_original_external_session_then_same_app_cas(self):
+        with TemporaryDirectory() as parent:
+            directory = Path(parent)
+            owner = ExternalMultipartAuthorityFixture(directory / "external.sqlite")
+            self.assertIsInstance(owner, MultipartFileOutputAuthority)
+            owner.enroll(self.previous)
+            with self.fixture(directory) as (endpoint, origin, cert, state, local):
+                with Client(endpoint, token="test-only-driver", ca_file=cert) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    state["refuse_part"] = 2
+                    with self.assertRaises(MultipartPartNotAdmitted):
+                        self.submit(owner, files, stage, self.payload)
+                    saved = owner.pending_multipart_file_output(self.previous)
+                    self.assertFalse(saved.uncertain)
+                    self.assertEqual(saved.receipt.accepted_bytes, 3)
+                    self.assertEqual(state["multipart_parts"], [(1, self.payload[:3])])
+                    changed = replace(saved, receipt=replace(saved.receipt, upload_id="another-upload", part_attempted=2))
+                    with self.assertRaisesRegex(DatasetReadError, "original exact session"):
+                        owner.replace_multipart_file_attempt(self.previous, saved, changed)
+                    reopened = ExternalMultipartAuthorityFixture(owner.path)
+                    self.assertEqual(reopened.pending_multipart_file_output(self.previous), saved)
+                    actual, status = self.submit(reopened, files, stage, self.payload)
+                    self.assertEqual((actual, status.state), (self.stage_intent, "PUBLISHED"))
+                    self.assertEqual(local[self.intent.location.path].read_bytes(), self.payload)
+                    self.assertEqual(b"".join(data for _, data in state["multipart_parts"]), self.payload)
+                    self.assertEqual((state["multipart_begin"], state["multipart_complete"], state["stage"], state["put"]),
+                                     (1, 1, 1, 0))
+                    self.assertEqual(reopened.confirm_stage_output(self.previous, stage, actual), self.candidate)
+
+    def test_lost_begin_part_or_complete_never_reuses_original_provider_or_switches_put(self):
+        for lost, value in (("lost_begin", True), ("lost_part", 2), ("lost_complete", True)):
+            with self.subTest(lost=lost), TemporaryDirectory() as parent:
+                directory = Path(parent)
+                owner = ExternalMultipartAuthorityFixture(directory / "external.sqlite")
+                owner.enroll(self.previous)
+                with self.fixture(directory) as (endpoint, origin, cert, state, _):
+                    with Client(endpoint, token="test-only-driver", ca_file=cert) as client:
+                        files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                        state[lost] = value
+                        with self.assertRaises(FileOutputOutcomeUncertain):
+                            self.submit(owner, files, stage, self.payload)
+                        saved = owner.pending_multipart_file_output(self.previous)
+                        self.assertTrue(saved.uncertain)
+                        self.assertIsNone(saved.acknowledged)
+                        before = (state["multipart_begin"], tuple(state["multipart_parts"]),
+                                  state["multipart_complete"], state["put"], state["head"], state["stage"])
+                        reopened = ExternalMultipartAuthorityFixture(owner.path)
+                        for payload in (self.payload, None):
+                            with self.assertRaises(FileOutputOutcomeUncertain):
+                                self.submit(reopened, files, stage, payload)
+                        with self.assertRaises(DatasetReadError):
+                            submit_file_output_with_authority(reopened, self.previous, files, stage, self.intent, self.payload)
+                        with self.assertRaises(DatasetReadError):
+                            submit_stage_output_with_authority(reopened, self.previous, stage, self.stage_intent)
+                        successor = reopened.handoff(self.previous, "replacement")
+                        with self.assertRaisesRegex(DatasetReadError, "Drain"):
+                            submit_multipart_file_output_with_authority(reopened, successor, files, stage,
+                                                                        self.intent, self.payload)
+                        self.assertEqual((state["multipart_begin"], tuple(state["multipart_parts"]),
+                                          state["multipart_complete"], state["put"], state["head"], state["stage"]), before)
+                        self.assertEqual(before[-3:], (0, 0, 0))
+
+    def test_known_complete_ack_readback_restart_no_payload_then_stage_get_only(self):
+        with TemporaryDirectory() as parent:
+            directory = Path(parent)
+            owner = ExternalMultipartAuthorityFixture(directory / "external.sqlite")
+            owner.enroll(self.previous)
+            with self.fixture(directory) as (endpoint, origin, cert, state, _):
+                with Client(endpoint, token="test-only-driver", ca_file=cert, max_retries=0) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    state["bad_get"] = True
+                    with self.assertRaisesRegex(DatasetReadError, "bytes differ"):
+                        self.submit(owner, files, stage, self.payload)
+                    saved = owner.pending_multipart_file_output(self.previous)
+                    self.assertIsNotNone(saved.acknowledged)
+                    self.assertFalse(saved.uncertain)
+                    before = (state["multipart_begin"], tuple(state["multipart_parts"]), state["multipart_complete"])
+                    state["bad_get"] = False
+                    state["stage_lost"] = True
+                    reopened = ExternalMultipartAuthorityFixture(owner.path)
+                    with self.assertRaises(RequestError):
+                        self.submit(reopened, files, stage, None)
+                    self.assertEqual(reopened.pending_stage_output(self.previous), self.stage_intent)
+                    state["stage_lost"] = False
+                    successor = reopened.handoff(self.previous, "replacement")
+                    with self.assertRaisesRegex(DatasetReadError, "fenced"):
+                        submit_stage_output_with_authority(owner, self.previous, stage, self.stage_intent)
+                    self.assertEqual(submit_stage_output_with_authority(
+                        reopened, successor, stage, self.stage_intent).state, "PUBLISHED")
+                    self.assertEqual(reopened.confirm_stage_output(successor, stage, self.stage_intent).cursor,
+                                     self.candidate.cursor)
+                    self.assertEqual((state["multipart_begin"], tuple(state["multipart_parts"]),
+                                      state["multipart_complete"]), before)
+                    self.assertEqual((state["stage"], state["put"]), (1, 0))
+
+    def test_actual_concurrent_external_begin_is_entered_only_once(self):
+        with TemporaryDirectory() as parent:
+            directory = Path(parent)
+            owner = ExternalMultipartAuthorityFixture(directory / "external.sqlite")
+            owner.enroll(self.previous)
+            with self.fixture(directory) as (endpoint, origin, cert, state, _):
+                entered, release = Event(), Event()
+
+                def await_second():
+                    entered.set()
+                    if not release.wait(10):
+                        raise AssertionError("Second application connection did not contend")
+                state["before_begin_ack"] = await_second
+
+                def perform():
+                    reopened = ExternalMultipartAuthorityFixture(owner.path)
+                    with Client(endpoint, token="test-only-driver", ca_file=cert) as client:
+                        files = FileClient(client, worker_origins=[origin], ca_file=cert)
+                        return self.submit(reopened, files, StageClient(client), self.payload)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(perform)
+                    try:
+                        self.assertTrue(entered.wait(10))
+                        later = pool.submit(perform)
+                        with self.assertRaises(FileOutputOutcomeUncertain):
+                            later.result(timeout=10)
+                        self.assertEqual(state["multipart_begin"], 1)
+                    finally:
+                        release.set()
+                    actual, status = first.result(timeout=20)
+                    self.assertEqual((actual, status.state), (self.stage_intent, "PUBLISHED"))
+                    self.assertEqual((state["multipart_begin"], state["multipart_complete"], state["stage"]), (1, 1, 1))
+
+    def test_actual_completed_object_without_external_ack_remains_unknown(self):
+        class AckSaveFailed(ExternalMultipartAuthorityFixture):
+            def replace_multipart_file_attempt(self, previous, before, after):
+                if after.acknowledged is not None:
+                    raise IOError("External completion ACK persistence unavailable")
+                return super().replace_multipart_file_attempt(previous, before, after)
+        with TemporaryDirectory() as parent:
+            directory = Path(parent)
+            owner = AckSaveFailed(directory / "external.sqlite")
+            owner.enroll(self.previous)
+            with self.fixture(directory) as (endpoint, origin, cert, state, local):
+                with Client(endpoint, token="test-only-driver", ca_file=cert) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    with self.assertRaises(FileOutputOutcomeUncertain):
+                        self.submit(owner, files, stage, self.payload)
+                    self.assertEqual(local[self.intent.location.path].read_bytes(), self.payload)
+                    saved = owner.pending_multipart_file_output(self.previous)
+                    self.assertTrue(saved.uncertain)
+                    self.assertTrue(saved.receipt.completion_attempted)
+                    self.assertIsNone(saved.acknowledged)
+                    reopened = ExternalMultipartAuthorityFixture(owner.path)
+                    with self.assertRaises(FileOutputOutcomeUncertain):
+                        self.submit(reopened, files, stage, None)
+                    self.assertEqual((state["multipart_begin"], state["multipart_complete"], state["head"],
+                                      state["stage"], state["put"]), (1, 1, 0, 0, 0))
+
+    def test_external_wrong_callback_result_never_dispatches_entered_part(self):
+        class WrongReceipt(ExternalMultipartAuthorityFixture):
+            def replace_multipart_file_attempt(self, previous, before, after):
+                saved = super().replace_multipart_file_attempt(previous, before, after)
+                if after.receipt and after.receipt.part_attempted is not None:
+                    return before
+                return saved
+        with TemporaryDirectory() as parent:
+            directory = Path(parent)
+            owner = WrongReceipt(directory / "external.sqlite")
+            owner.enroll(self.previous)
+            with self.fixture(directory) as (endpoint, origin, cert, state, _):
+                with Client(endpoint, token="test-only-driver", ca_file=cert) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    with self.assertRaisesRegex(DatasetReadError, "did not save the exact multipart"):
+                        self.submit(owner, files, stage, self.payload)
+                    saved = owner.pending_multipart_file_output(self.previous)
+                    self.assertTrue(saved.uncertain)
+                    self.assertEqual(saved.receipt.part_attempted, 1)
+                    self.assertEqual(state["multipart_parts"], [])
+                    reopened = ExternalMultipartAuthorityFixture(owner.path)
+                    with self.assertRaises(FileOutputOutcomeUncertain):
+                        self.submit(reopened, files, stage, self.payload)
+                    self.assertEqual((state["multipart_begin"], state["multipart_complete"], state["head"],
+                                      state["stage"], state["put"]), (1, 0, 0, 0, 0))
