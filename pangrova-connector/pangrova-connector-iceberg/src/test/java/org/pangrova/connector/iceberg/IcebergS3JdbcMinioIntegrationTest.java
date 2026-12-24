@@ -141,7 +141,9 @@ class IcebergS3JdbcMinioIntegrationTest extends ContainerTestBase {
                     .withFileSizeInBytes(appender.length()).withRecordCount(1)
                     .withMetrics(appender.metrics()).build()).commit();
 
-            var accessor = metadata.getFileSystemAccessor().orElseThrow();
+            var accessor = metadata
+                    .getScopedIndexSupport(IcebergIndexTestSessions.scoped("iceberg", "data"))
+                    .orElseThrow().getFileSystemAccessor().orElseThrow();
             String index = warehouse + "/index/fixture";
             try (var output = accessor.openOutputStream(index)) {
                 output.write("index-bytes".getBytes(StandardCharsets.UTF_8));
@@ -180,7 +182,8 @@ class IcebergS3JdbcMinioIntegrationTest extends ContainerTestBase {
             assertThat(table.currentSnapshot()).isNotNull();
             var selection = metadata.bindRead(SESSION, metadata.getPhysicalTableHandle(SESSION,
                     new SchemaTableName("data", "events")));
-            var support = metadata.getIndexSupport().orElseThrow();
+            var support = metadata
+                    .getScopedIndexSupport(IcebergIndexTestSessions.scoped("iceberg", "data")).orElseThrow();
             var files = support.selectedScalarFiles(selection).orElseThrow();
             assertThat(files).hasSize(1).allSatisfy(file -> assertThat(file.path()).isEqualTo(parquetPath));
             try (var reader = support.getColumnValueReader(selection, files).orElseThrow();
@@ -188,7 +191,9 @@ class IcebergS3JdbcMinioIntegrationTest extends ContainerTestBase {
                 assertThat(rows.next()).containsExactly(17L);
                 assertThat(rows.hasNext()).isFalse();
             }
-            try (var input = metadata.getFileSystemAccessor().orElseThrow()
+            try (var input = metadata
+                    .getScopedIndexSupport(IcebergIndexTestSessions.scoped("iceberg", "data"))
+                    .orElseThrow().getFileSystemAccessor().orElseThrow()
                     .openInputStream(warehouse + "/index/fixture")) {
                 assertThat(input.readAllBytes()).isEqualTo("index-bytes".getBytes(StandardCharsets.UTF_8));
             }

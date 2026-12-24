@@ -1882,6 +1882,7 @@ artifacts:
         - pangrova-indexing-api
         - pangrova-indexing-codec
         - pangrova-indexing-strategies-builtin
+        - pangrova-metadata-api
         - pangrova-metadata-catalog
         - pangrova-metastore-indexing-api
         - pangrova-metastore-indexing-postgresql

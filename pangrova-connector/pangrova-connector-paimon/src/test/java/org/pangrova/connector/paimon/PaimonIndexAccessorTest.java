@@ -167,7 +167,9 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         createTable(false, true, Map.of("file.format", "parquet", "metadata.stats-mode", "full"));
         writeRows(new StoredRow(11L, "north", "2026-12-04", "first"));
         var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
-        var snapshots = metadata.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
+        var snapshots = metadata
+                .getScopedIndexSupport(INDEX_SESSION)
+                .orElseThrow().getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
         String first = Long.toString(snapshotId());
         var firstFile = snapshots.listFilesAtSnapshot(first).get(0).path();
 
@@ -205,7 +207,9 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         createTable(false, true, Map.of("file.format", "parquet", "metadata.stats-mode", "full"));
         writeRows(new StoredRow(11L, "north", "2026-12-04", "first"));
         var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
-        var snapshots = metadata.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
+        var snapshots = metadata
+                .getScopedIndexSupport(INDEX_SESSION)
+                .orElseThrow().getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
         long oldSnapshot = snapshotId();
         String exact = Long.toString(oldSnapshot);
         var file = snapshots.listFilesAtSnapshot(exact).get(0).path();

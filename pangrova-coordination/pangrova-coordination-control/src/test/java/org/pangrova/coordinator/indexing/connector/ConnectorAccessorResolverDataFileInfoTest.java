@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.connector;
 
+import org.pangrova.coordinator.query.statement.StatementTestSessions;
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
@@ -58,7 +59,7 @@ class ConnectorAccessorResolverDataFileInfoTest {
 
         processResolver = new ConnectorAccessorResolver(registry);
         resolver = processResolver.forSession(
-                org.pangrova.coordinator.query.statement.StatementTestSessions.connector(CATALOG, SCHEMA));
+                StatementTestSessions.connector(CATALOG, SCHEMA));
     }
 
     @Test
@@ -133,7 +134,10 @@ class ConnectorAccessorResolverDataFileInfoTest {
     }
 
     @Test
-    void oldIndividualCapabilitiesDoNotBecomeScopedAuthority() {
+    void oldIndividualCapabilitiesAreNotAnAvailableAuthority() {
+        assertThat(java.util.Arrays.stream(ConnectorMetadata.class.getMethods()).map(java.lang.reflect.Method::getName))
+                .doesNotContain("getIndexSupport", "getFileSystemAccessor", "getNativeIndexEvaluator",
+                        "nativeIndexCapabilities", "getSnapshotAwareMetadata", "listDataFiles");
         assertThatThrownBy(() -> resolver.resolve(CATALOG)).isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("FileSystemAccessor");
         assertThat(resolver.resolveNativeIndexEvaluator(CATALOG)).isNull();
@@ -199,32 +203,6 @@ class ConnectorAccessorResolverDataFileInfoTest {
             return KNOWN_STATS.stream()
                     .filter(s -> dataFilePaths.contains(s.dataFilePath()))
                     .toList();
-        }
-
-        @Override
-        public Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getIndexSupport() {
-            throw new AssertionError("Legacy consolidated index support must not be used");
-        }
-
-        @Override
-        public Optional<org.pangrova.connector.api.index.FileSystemAccessor> getFileSystemAccessor() {
-            throw new AssertionError("Legacy filesystem accessor must not be used");
-        }
-
-        @Override
-        public Optional<org.pangrova.connector.api.index.NativeIndexEvaluator> getNativeIndexEvaluator() {
-            throw new AssertionError("Legacy evaluator must not be used");
-        }
-
-        @Override
-        public List<org.pangrova.connector.api.index.NativeIndexCapability> nativeIndexCapabilities() {
-            throw new AssertionError("Legacy capability must not be used");
-        }
-
-        @Override
-        public Optional<org.pangrova.connector.api.index.SnapshotAwareMetadata> getSnapshotAwareMetadata(
-                String schemaName, String tableName) {
-            throw new AssertionError("Legacy snapshot accessor must not be used");
         }
 
         // ── Required abstract methods with no-op implementations ──

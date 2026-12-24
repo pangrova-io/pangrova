@@ -73,7 +73,7 @@ class IcebergSelectedColumnValueReaderTest {
             var metadata = new IcebergMetadata(catalog, "cat");
             var source = metadata.bindRead(null, metadata.getPhysicalTableHandle(null,
                     new SchemaTableName("db", "orders_archive")));
-            var support = metadata.getIndexSupport().orElseThrow();
+            var support = metadata.getScopedIndexSupport(IcebergIndexTestSessions.scoped("cat", "db")).orElseThrow();
             assertThat(support.selectedScalarFiles(source)).hasValue(List.of(facts(file)));
             try (var reader = support.getColumnValueReader(source, List.of(facts(file))).orElseThrow();
                     var rows = reader.readColumns(path, List.of("id"))) {
@@ -113,7 +113,7 @@ class IcebergSelectedColumnValueReaderTest {
             var metadata = new IcebergMetadata(catalog, "cat");
             var source = metadata.bindRead(null, metadata.getPhysicalTableHandle(null,
                     new SchemaTableName("db", "items")));
-            var support = metadata.getIndexSupport().orElseThrow();
+            var support = metadata.getScopedIndexSupport(IcebergIndexTestSessions.scoped("cat", "db")).orElseThrow();
             assertThat(support.selectedScalarFiles(source)).hasValue(List.of(facts(file)));
             try (var reader = support.getColumnValueReader(source, List.of(facts(file))).orElseThrow()) {
                 try (var rows = reader.readColumns(path, List.of("category", "detail.rank", "id"))) {
@@ -157,7 +157,7 @@ class IcebergSelectedColumnValueReaderTest {
             var current = metadata.getPhysicalTableHandle(null, name);
             var historical = metadata.bindRead(null, current.withTimeTravelSnapshot(oldSnapshot));
             var latest = metadata.bindRead(null, current);
-            var support = metadata.getIndexSupport().orElseThrow();
+            var support = metadata.getScopedIndexSupport(IcebergIndexTestSessions.scoped("cat", "db")).orElseThrow();
             assertThat(historical.schemaIdentity()).isPresent();
             try (var selected = support.getColumnValueReader(historical, List.of(facts(oldFile))).orElseThrow();
                  var captured = support.getColumnValueReader(oldSelection, List.of(facts(oldFile))).orElseThrow();
@@ -227,7 +227,9 @@ class IcebergSelectedColumnValueReaderTest {
             var metadata = new IcebergMetadata(catalog, "cat");
             var selected = metadata.bindRead(null, metadata.getPhysicalTableHandle(null,
                     new SchemaTableName("db", "cursor_rows")));
-            assertThat(metadata.getIndexSupport().orElseThrow().selectedScalarFiles(selected))
+            assertThat(metadata
+                    .getScopedIndexSupport(IcebergIndexTestSessions.scoped("cat", "db"))
+                    .orElseThrow().selectedScalarFiles(selected))
                     .hasValue(List.of(facts(file)));
             var io = new TrackingFileIO(table.io());
             try (var reader = new IcebergSnapshotColumnValueReader(io, table.schema(), Map.of(path, facts(file)))) {

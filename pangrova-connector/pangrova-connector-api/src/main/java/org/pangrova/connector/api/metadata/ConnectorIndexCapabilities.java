@@ -18,7 +18,7 @@ import java.util.Optional;
  *
  * <p>Connectors that support Pangrova's independent indexing layer implement
  * this interface and return it from
- * {@link ConnectorMetadata#getIndexSupport}.</p>
+ * {@link ConnectorIndexMetadata#getScopedIndexSupport}.</p>
  *
  * <p>All methods have safe defaults so connectors can implement only what
  * they support.</p>

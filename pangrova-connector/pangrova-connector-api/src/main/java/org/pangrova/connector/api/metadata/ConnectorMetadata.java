@@ -498,22 +498,6 @@ public interface ConnectorMetadata
     }
 
 
-    /**
-     * Returns snapshot-aware metadata for snapshot-diff based incremental indexing
-     * for the specified table.
-     *
-     * <p>Connectors that maintain snapshot history (Iceberg, Paimon) override this
-     * to enable efficient incremental builds via file-level diffs between snapshots.</p>
-     *
-     * @param schemaName schema name
-     * @param tableName  table name
-     * @return the snapshot-aware metadata, or empty if not supported
-     */
-    default java.util.Optional<org.pangrova.connector.api.index.SnapshotAwareMetadata> getSnapshotAwareMetadata(
-            String schemaName, String tableName) {
-        return java.util.Optional.empty();
-    }
-
     // --- Column access validation (additive default — no migration required) ---
 
     /**

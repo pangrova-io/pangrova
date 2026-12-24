@@ -79,7 +79,14 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
         this.reads = reads;
     }
 
+    private void requireSchema(String schema) {
+        if (session == null || !session.getSchema().equals(Optional.of(schema))) {
+            throw new SecurityException("Iceberg index access differs from its authenticated schema");
+        }
+    }
+
     private boolean ordinary(IcebergTableHandle handle) {
+        requireSchema(handle.schemaName());
         return !handle.capabilities().equals(IcebergTableHandle.RETAINED_READ_CAPABILITIES)
                 && !reads.hasReceiptBackedPublication(new SchemaTableName(handle.schemaName(), handle.tableName()));
     }
@@ -91,6 +98,7 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
                 || !handle.properties().containsKey(IcebergAcceptedReads.MEMBERSHIP_PROPERTY)) {
             return Optional.empty();
         }
+        requireSchema(handle.schemaName());
         var name = new SchemaTableName(handle.schemaName(), handle.tableName());
         return Optional.of(new IcebergRetainedIndexSnapshot(reads, session, name));
     }
@@ -229,6 +237,7 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
     @Override
     public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(
             String schemaName, String tableName) {
+        requireSchema(schemaName);
         var name = new SchemaTableName(schemaName, tableName);
         if (reads.hasReceiptBackedPublication(name)) {
             return session == null ? Optional.empty()
@@ -253,6 +262,10 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
 
     @Override
     public List<String> listDataFiles(String catalogName, String schemaName, String tableName) {
+        requireSchema(schemaName);
+        if (!session.getCatalog().equals(Optional.of(catalogName))) {
+            throw new SecurityException("Iceberg index access differs from its authenticated catalog");
+        }
         var name = new SchemaTableName(schemaName, tableName);
         reads.requireOrdinaryTable(name);
         try {

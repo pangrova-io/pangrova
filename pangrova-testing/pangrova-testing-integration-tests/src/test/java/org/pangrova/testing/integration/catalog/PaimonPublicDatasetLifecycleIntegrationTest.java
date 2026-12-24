@@ -275,7 +275,7 @@ class PaimonPublicDatasetLifecycleIntegrationTest {
             var identity = metadata.getTableIdentity(session, selector).orElseThrow();
             var bound = read.binder().bind(session, selector, ignored -> {});
             metadata.validateReadBinding(session, bound);
-            var pins = metadata.getIndexSupport().orElseThrow().getSnapshotPinProvider().orElseThrow();
+            var pins = metadata.getScopedIndexSupport(session).orElseThrow().getSnapshotPinProvider().orElseThrow();
             var key = new Key(new TrainingDatasetId("tenant", "lake", "ml", "mixed_public"), 1);
             var firstOwner = SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex(key.toString()));
             var first = new DatasetSourceHold(new Source("ice.db.labels", Long.toString(snapshot), "ICEBERG",

@@ -336,7 +336,9 @@ class PaimonExpireSnapshotsTest {
                 .containsExactlyInAnyOrder(
                         new SnapshotPinReference(oldToken, firstOwner),
                         new SnapshotPinReference(currentToken, replacementOwner));
-        var snapshots = reopened.getSnapshotAwareMetadata("db", "test_expire").orElseThrow();
+        var snapshots = reopened
+                .getScopedIndexSupport(INDEX_SESSION)
+                .orElseThrow().getSnapshotAwareMetadata("db", "test_expire").orElseThrow();
         assertThat(snapshots.currentSnapshotId()).contains(currentToken);
         assertThat(snapshots.listFilesAtSnapshot(oldToken)).isNotEmpty();
 

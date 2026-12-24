@@ -280,9 +280,8 @@ final class IcebergServingReadFixture {
                     assertThat(identity.orElseThrow().formatTableUuid()).isEqualTo(first.plan().tableUuid().toString()));
             metadata.validateReadBinding(session, bound);
             assertThat(bound.handle().capabilities()).isEqualTo(IcebergTableHandle.RETAINED_READ_CAPABILITIES);
-            var indexing = metadata.getIndexSupport().orElseThrow();
-            assertThat(indexing.selectedScalarFiles(bound)).isEmpty();
-            assertThat(indexing.getSnapshotAwareMetadata("db", "docs")).isEmpty();
+            assertThatThrownBy(() -> metadata.getScopedIndexSupport(null))
+                    .isInstanceOf(SecurityException.class);
             var materializations = connector.getMaterializationSourceProvider().orElseThrow();
             assertThat(materializations.capabilities(new SourceRef("iceberg", "lake", "db", "docs"))
                     .snapshotPin()).isFalse();
@@ -440,7 +439,7 @@ final class IcebergServingReadFixture {
         var handle = metadata.getTableHandle(session, name);
         assertThat(handle.capabilities()).isEqualTo(IcebergTableHandle.CAPABILITIES);
         String snapshot = Long.toString(table.currentSnapshot().snapshotId());
-        var index = metadata.getIndexSupport().orElseThrow();
+        var index = metadata.getScopedIndexSupport(session).orElseThrow();
         assertThat(index.getSnapshotAwareMetadata(name.schema(), name.table()).orElseThrow()
                 .currentSnapshotFiles().orElseThrow().files()).hasSize(1);
         var pin = index.getSnapshotPinProvider().orElseThrow();

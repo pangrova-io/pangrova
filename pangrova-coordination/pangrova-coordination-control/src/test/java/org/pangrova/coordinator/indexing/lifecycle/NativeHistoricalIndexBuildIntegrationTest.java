@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.coordinator.query.statement.StatementTestSessions;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -140,7 +141,8 @@ class NativeHistoricalIndexBuildIntegrationTest {
                 });
                 // The rejection must not release the old accepted owner's independent read pin.
                 var pins = new org.pangrova.connector.iceberg.IcebergMetadata(catalog, "cat")
-                        .getIndexSupport().orElseThrow().getSnapshotPinProvider().orElseThrow();
+                                .getScopedIndexSupport(StatementTestSessions.connector("cat", "db"))
+                                .orElseThrow().getSnapshotPinProvider().orElseThrow();
                 pins.validateSnapshotPin("cat", "db", "items", snapshot, owner);
             } finally {
                 registry.shutdown();

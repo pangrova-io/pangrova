@@ -77,10 +77,6 @@ final class NativeIndexCoverageReadMetadata implements ConnectorMetadata {
         });
     }
 
-    @Override
-    public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(String schema, String table) {
-        return Optional.of(snapshots);
-    }
 
     @Override
     public List<String> listSchemaNames(ConnectorSession session) {

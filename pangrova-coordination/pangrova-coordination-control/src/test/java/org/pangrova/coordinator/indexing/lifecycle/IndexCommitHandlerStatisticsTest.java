@@ -562,10 +562,6 @@ class IndexCommitHandlerStatisticsTest {
             });
         }
 
-        @Override
-        public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(String schema, String table) {
-            return Optional.ofNullable(snapshots);
-        }
 
         @Override
         public List<DataFileStatistics> getFileStatistics(

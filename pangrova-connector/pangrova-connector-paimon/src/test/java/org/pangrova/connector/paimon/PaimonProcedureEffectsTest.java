@@ -349,7 +349,9 @@ class PaimonProcedureEffectsTest {
         var pins = metadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow().getSnapshotPinProvider().orElseThrow();
         pins.pinSnapshot("procedure_effects", "db", "effects", oldToken, first);
         pins.pinSnapshot("procedure_effects", "db", "effects", oldToken, second);
-        var snapshots = metadata.getSnapshotAwareMetadata("db", "effects").orElseThrow();
+        var snapshots = metadata
+                .getScopedIndexSupport(INDEX_SESSION)
+                .orElseThrow().getSnapshotAwareMetadata("db", "effects").orElseThrow();
         var oldPaths = snapshots.listFilesAtSnapshot(oldToken).stream().map(SnapshotDataFile::path).toList();
         assertThat(oldPaths).isNotEmpty();
         assertThat(rows()).isEqualTo(Map.of(1L, "before", 2L, "retained"));
@@ -362,7 +364,9 @@ class PaimonProcedureEffectsTest {
         assertThat(freshTable().latestSnapshot().orElseThrow().commitKind().name()).isEqualTo("COMPACT");
         String currentToken = Long.toString(snapshotId());
         assertThat(currentToken).isNotEqualTo(preCompaction);
-        var currentPaths = metadata.getSnapshotAwareMetadata("db", "effects").orElseThrow()
+        var currentPaths = metadata
+                .getScopedIndexSupport(INDEX_SESSION)
+                .orElseThrow().getSnapshotAwareMetadata("db", "effects").orElseThrow()
                 .listFilesAtSnapshot(currentToken).stream().map(SnapshotDataFile::path).toList();
         var replacedPaths = oldPaths.stream().filter(path -> !currentPaths.contains(path)).toList();
         assertThat(replacedPaths).isNotEmpty();
@@ -374,8 +378,12 @@ class PaimonProcedureEffectsTest {
         options.set("warehouse", warehouse.toUri().toString());
         try (var reopened = CatalogFactory.createCatalog(CatalogContext.create(options))) {
             var reopenedMetadata = new PaimonMetadata(reopened, "procedure_effects", new PaimonSplitRegistry());
-            var reopenedPins = reopenedMetadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow().getSnapshotPinProvider().orElseThrow();
-            var reopenedSnapshots = reopenedMetadata.getSnapshotAwareMetadata("db", "effects").orElseThrow();
+            var reopenedPins = reopenedMetadata
+                    .getScopedIndexSupport(INDEX_SESSION)
+                    .orElseThrow().getSnapshotPinProvider().orElseThrow();
+            var reopenedSnapshots = reopenedMetadata
+                    .getScopedIndexSupport(INDEX_SESSION)
+                    .orElseThrow().getSnapshotAwareMetadata("db", "effects").orElseThrow();
             var reopenedTable = (FileStoreTable) reopened.getTable(TABLE_ID);
             reopenedPins.validateSnapshotPin("procedure_effects", "db", "effects", oldToken, first);
             reopenedPins.validateSnapshotPin("procedure_effects", "db", "effects", oldToken, second);
