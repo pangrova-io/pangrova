@@ -4,6 +4,8 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
 import org.pangrova.protocol.v2.LanceBlobAppendBase;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
 import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
@@ -60,6 +62,18 @@ public final class LanceBlobExtentProfile {
         }
     }
 
+    /** A staged successor uses the exact stable identity of its accepted original parent. */
+    static void requireSuccessorRoot(LanceBlobExtentRoot root, AcceptedSourceSnapshot parent, String intent) {
+        if (root.getFormatVersion() != 1 || !root.getUnknownFields().asMap().isEmpty()
+                || root.getVersion() != Math.addExact(parent.version(), 1)
+                || !validExtentBounds(root) || !validExtentDigests(root)
+                || !MessageDigest.isEqual(root.getSourceScopeSha256().toByteArray(), sourceScope(parent))
+                || !MessageDigest.isEqual(root.getPublicationIntentSha256().toByteArray(),
+                        HexFormat.of().parseHex(intent))) {
+            throw new IllegalArgumentException("Invalid staged Blob extent successor");
+        }
+    }
+
     private static boolean validExtentBounds(LanceBlobExtentRoot root) {
         return root.getRows() > 0 && root.getRows() <= MAX_STRUCTURAL_ROWS
                 && root.getDataObjects() > 0 && root.getDataObjects() <= MAX_DATA_OBJECTS
@@ -101,13 +115,48 @@ public final class LanceBlobExtentProfile {
     static void requireLegacyAppend(LanceBlobAppendBase value) {
         requireLegacySnapshot(value.getSnapshot());
         requireLegacyReceipts(value.getReceipts());
-        if (value.getClosureProfileValue() != 0 || value.hasExtentRoot() || value.hasExtentPack()) {
+        if (value.getClosureProfileValue() != 0 || value.hasExtentRoot() || value.hasExtentPack()
+                || value.getLegacyOriginsCount() != 0) {
             throw unsupported();
         }
     }
 
+    /** Exact bounded first migration uses the original complete legacy proof, not a downgraded P2 parent. */
+    static LanceBlobAppendParent requireMigrationParent(LanceBlobAppendBase base, CatalogExecutionBinding catalog,
+            String datasetUri, String scope) {
+        var legacy = LanceBlobAppendParent.decode(base.toBuilder().clearLegacyOrigins().build(), catalog, datasetUri,
+                scope);
+        var origins = base.getLegacyOriginsList();
+        var receipts = base.getReceipts().getObjectsList();
+        if (origins.isEmpty() || origins.size() != receipts.size()) throw unsupported();
+        for (int ordinal = 0; ordinal < origins.size(); ordinal++) {
+            var origin = origins.get(ordinal);
+            var path = receipts.get(ordinal).getRelativePath();
+            boolean validRole = origin.getRole() == 3 && path.startsWith("data/")
+                    || origin.getRole() == 4 && path.startsWith("_blobs/");
+            if (!origin.getUnknownFields().asMap().isEmpty() || !origin.getRelativePath().equals(path)
+                    || !validRole || origin.getCreatedVersion() <= 0
+                    || origin.getCreatedVersion() > legacy.snapshot().version()
+                    || origin.getCreatedIntentSha256().size() != 32
+                    || (origin.getCreatedVersion() == legacy.snapshot().version()
+                            && !MessageDigest.isEqual(origin.getCreatedIntentSha256().toByteArray(),
+                                    HexFormat.of().parseHex(legacy.snapshot().membershipId())))) {
+                throw new IllegalArgumentException("Original legacy conversion member provenance differs");
+            }
+        }
+        return legacy;
+    }
+
+    static LanceBlobAppendParent requireMigrationInput(LanceBlobStageInputRequest input,
+            CatalogExecutionBinding catalog, String datasetUri, String scope) {
+        if (input.getClosureProfileValue() != 2 || !input.hasAppendBase() || !input.hasAllocation()
+                || input.getAllocation().hasRetainedMedia() || input.getAllocation().hasRetainedFile()
+                || input.getMetadataBytes() < MAX_PACK_BYTES) throw unsupported();
+        return requireMigrationParent(input.getAppendBase(), catalog, datasetUri, scope);
+    }
+
     static void requireLegacyStage(LanceBlobStageControlRequest value) {
-        if (value.getClosureProfileValue() != 0
+        if (value.getClosureProfileValue() != 0 || value.hasExtentFinalize()
                 || (value.hasInput() && value.getInput().getClosureProfileValue() != 0)) {
             throw unsupported();
         }
@@ -127,6 +176,9 @@ public final class LanceBlobExtentProfile {
 
     static void requireLegacyInventory(LanceBlobStageInventory value) {
         if (value.getClosureProfileValue() != 0 || value.hasProducerExtentRoot()
+                || !value.getProducerExtentRowRootSha256().isEmpty()
+                || !value.getOriginalInitialInventorySha256().isEmpty()
+                || !value.getVerifiedPrefixReceiptsSha256().isEmpty()
                 || value.getMembersList().stream().anyMatch(member ->
                         member.getRole() == LanceBlobStageInventory.Member.Role.EXTENT_PACK)) {
             throw unsupported();

@@ -3,6 +3,10 @@
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
+use prost::Message;
+use crate::canonical::pangrova::protocol::v2::{LanceBlobExtentFinalizeInput,LanceBlobStageInventory,
+    lance_blob_stage_inventory::Member as WireMember};
+use super::extent_stage::{FirstExtent,LegacyExtentPrior,inventory_digest,verified_prefix_digest};
 use tokio::runtime::Runtime;
 
 use crate::blob::managed_write::{ManagedBlobMember, PreparedManagedBlob};
@@ -18,6 +22,7 @@ pub(crate) enum MemberRole {
     Data = 3,
     Media = 4,
     SegmentManifest = 5,
+    ExtentPack = 6,
 }
 
 pub(crate) struct Member {
@@ -32,10 +37,22 @@ pub(crate) struct LanceCBlobStage {
     pub(crate) total_bytes: u64,
     pub(crate) inventory: [u8; 32],
     retiring: bool,
+    extent: Option<ExtentState>,
+}
+struct ExtentState {
+    draft: FirstExtent,
+    initial: LanceBlobStageInventory,
+    final_request: Option<Vec<u8>>,
+    final_inventory: Option<Vec<u8>>,
+    pack: Option<Vec<u8>>,
 }
 
 impl LanceCBlobStage {
     pub(crate) fn new(runtime: Arc<Runtime>, prepared: PreparedManagedBlob) -> Result<Self, String> {
+        Self::new_common(runtime,prepared,false)
+    }
+
+    fn new_common(runtime:Arc<Runtime>,prepared:PreparedManagedBlob,extent:bool)->Result<Self,String>{
         let intent = prepared.manifest.tag.as_deref().ok_or("Managed Blob stage has no original intent")?;
         let mut members: Vec<_> = prepared.members.iter().map(|fact| {
             let role = if fact.relative_path.starts_with("data/") {
@@ -63,7 +80,7 @@ impl LanceCBlobStage {
                 sha256: prepared.transaction_sha256,
             },
         });
-        if let Some(segment_manifest) = prepared.segment_manifest.as_ref() {
+        if let Some(segment_manifest) = prepared.segment_manifest.as_ref().filter(|_|!extent) {
             members.push(Member {
                 role: MemberRole::SegmentManifest,
                 fact: ManagedBlobMember {
@@ -95,7 +112,86 @@ impl LanceCBlobStage {
             digest.update(fact.sha256);
             total_bytes = total_bytes.checked_add(fact.bytes).ok_or("Managed Blob total overflow")?;
         }
-        Ok(Self { runtime, prepared, members, total_bytes, inventory: digest.finalize().into(), retiring: false })
+        Ok(Self { runtime, prepared, members, total_bytes, inventory: digest.finalize().into(), retiring: false, extent: None })
+    }
+
+    /// Original stage owner, explicit first P2 conversion. Freeze the same
+    /// actual SDK members except the private old segment sidecar; its full
+    /// historical proof was independently checked by the original SDK observer.
+    pub(crate) fn new_extent(runtime:Arc<Runtime>,prepared:PreparedManagedBlob,prior:LegacyExtentPrior,
+            intent:[u8;32],transaction:[u8;16],timestamp:u64,metadata_budget:u64)->Result<Self,String>{
+        let mut draft=FirstExtent::new(prior,&prepared,intent)?;
+        let mut stage=Self::new_common(runtime,prepared,true)?;
+        let initial=LanceBlobStageInventory{
+            publication_intent_sha256:intent.to_vec(),transaction_uuid:transaction.to_vec(),
+            timestamp_nanos:timestamp,inventory_sha256:stage.inventory.to_vec(),
+            physical_schema_sha256:stage.prepared.physical_schema_sha256.to_vec(),
+            semantic_schema_sha256:stage.prepared.semantic_schema_sha256.to_vec(),
+            version:stage.prepared.manifest.version,rows:stage.prepared.manifest.next_row_id,
+            total_bytes:stage.total_bytes,blob_field_ids:stage.prepared.blob_field_ids().to_vec(),
+            members:stage.members.iter().map(|m|WireMember{role:m.role as i32,
+                relative_path:m.fact.relative_path.clone(),size_bytes:m.fact.bytes,sha256:m.fact.sha256.to_vec()})
+                .collect(),
+            closure_profile:2,producer_extent_row_root_sha256:draft.row_root().to_vec(),
+            ..Default::default()};
+        if initial.encoded_len()>300*1024-4096{return Err("Original extent initial inventory exceeds reserved headroom".into())}
+        draft.preflight(&initial,metadata_budget)?;
+        stage.extent=Some(ExtentState{draft,initial,final_request:None,final_inventory:None,pack:None});
+        Ok(stage)
+    }
+
+    pub(crate) fn extent_inventory(&self,terminal:bool)->Result<Vec<u8>,String>{
+        if self.retiring{return Err("Original extent stage is retiring".into())}
+        let state=self.extent.as_ref().ok_or("Original stage is not extent profile")?;
+        if terminal{state.final_inventory.clone().ok_or_else(||"Original extent finalization is absent".into())}
+        else{Ok(state.initial.encode_to_vec())}
+    }
+
+    pub(crate) fn observe_extent(&self,request:&[u8])->Result<Option<Vec<u8>>,String>{
+        if self.retiring{return Err("Original extent stage is retiring".into())}
+        let state=self.extent.as_ref().ok_or("Original stage is not extent profile")?;
+        match state.final_request.as_ref(){
+            None=>Ok(None),
+            Some(previous) if previous==request=>Ok(state.final_inventory.clone()),
+            Some(_)=>Err("Original extent observation differs from the finalized receipt cohort".into()),
+        }
+    }
+
+    /// Exact repeated finalization returns only the original same in-process
+    /// result. Changed receipt versions never generate another pack.
+    pub(crate) fn finalize_extent(&mut self,request:&[u8])->Result<Vec<u8>,String>{
+        if self.retiring || request.is_empty() || request.len()>1024*1024{
+            return Err("Original extent finalization is not live or bounded".into());
+        }
+        let state=self.extent.as_mut().ok_or("Original stage is not extent profile")?;
+        if let Some(previous)=state.final_request.as_ref(){
+            if previous!=request{return Err("Original extent finalization receipt cohort changed".into())}
+            return state.final_inventory.clone().ok_or_else(||"Original extent finalization is unconfirmed".into());
+        }
+        let verified=LanceBlobExtentFinalizeInput::decode(request).map_err(|e|e.to_string())?;
+        if verified.encode_to_vec()!=request{return Err("Original extent receipt request is not canonical".into())}
+        state.final_request=Some(request.to_vec());
+        let (pack,root)=state.draft.final_pack(&state.initial,&verified)?;
+        let sha:[u8;32]=root.pack_sha256.as_slice().try_into().map_err(|_|"Invalid original extent pack digest")?;
+        let relative_path=format!("_pangrova/blob-extents/{}/{}.bin",
+            crate::write::write_identity::hex_digest(&state.initial.publication_intent_sha256),
+            crate::write::write_identity::hex_digest(&sha));
+        let fact=ManagedBlobMember{relative_path:relative_path.clone(),bytes:pack.len() as u64,sha256:sha};
+        let mut final_inventory=state.initial.clone();
+        final_inventory.members.push(WireMember{role:MemberRole::ExtentPack as i32,relative_path,
+            size_bytes:fact.bytes,sha256:sha.to_vec()});
+        final_inventory.total_bytes=final_inventory.total_bytes.checked_add(fact.bytes)
+            .ok_or("Original extent inventory byte overflow")?;
+        final_inventory.producer_extent_root=Some(root);
+        final_inventory.original_initial_inventory_sha256=verified.initial_inventory_sha256.clone();
+        final_inventory.verified_prefix_receipts_sha256=verified_prefix_digest(&verified)?.to_vec();
+        final_inventory.inventory_sha256=inventory_digest(&final_inventory.members,true)?.to_vec();
+        let raw=final_inventory.encode_to_vec();
+        if raw.len()>300*1024{return Err("Original extent final inventory exceeds its bound".into())}
+        self.members.push(Member{role:MemberRole::ExtentPack,fact});
+        self.total_bytes=final_inventory.total_bytes;
+        state.pack=Some(pack);state.final_inventory=Some(raw.clone());
+        Ok(raw)
     }
 
     pub(crate) fn field_id(&self, ordinal: usize) -> Result<i32, String> {
@@ -125,6 +221,8 @@ impl LanceCBlobStage {
             MemberRole::Transaction => Some(&self.prepared.transaction_bytes),
             MemberRole::SegmentManifest => Some(&self.prepared.segment_manifest.as_ref()
                 .ok_or("Missing original segment manifest member")?.bytes),
+            MemberRole::ExtentPack => Some(self.extent.as_ref().and_then(|state|state.pack.as_ref())
+                .ok_or("Missing original finalized extent pack")?),
             MemberRole::Data | MemberRole::Media => None,
         };
         if let Some(direct) = direct {

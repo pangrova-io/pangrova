@@ -330,7 +330,16 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStage(
           std::chrono::system_clock::now().time_since_epoch()).count();
     };
     const auto type = command.command_type();
-    if (!pangrova::lance::closure_profile::legacy(request) || request.execution_id().empty() || request.invocation_id().size() != 32 ||
+    const bool extent = request.closure_profile() == proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK;
+    const bool prepare = type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE;
+    const bool finalize = type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_FINALIZE_EXTENT ||
+        type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT;
+    const bool profileValid = extent
+        ? request.has_extent_finalize() == finalize &&
+            (!prepare || pangrova::lance::closure_profile::firstExtentMigration(request.input())) &&
+            request.GetReflection()->GetUnknownFields(request).empty()
+        : !finalize && pangrova::lance::closure_profile::legacy(request);
+    if (!profileValid || request.execution_id().empty() || request.invocation_id().size() != 32 ||
         request.request_sha256().size() != 32 || request.publication_intent_sha256().size() != 32 ||
         request.dataset_uri().empty() || request.exact_revision_scope_sha256().size() != 32 ||
         request.security().tenant_id().empty() || request.control_epoch() == 0 ||
@@ -341,7 +350,8 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStage(
     auto& owner = lance::LanceBlobStageOwner::instance();
     const lance::LanceBlobStageInvocation invocation{request.execution_id(), request.invocation_id(),
         request.request_sha256(), request.security().tenant_id(), request.catalog().SerializeAsString(),
-        request.dataset_uri(), request.exact_revision_scope_sha256()};
+        request.dataset_uri(), request.exact_revision_scope_sha256(),
+        static_cast<uint32_t>(request.closure_profile())};
     proto::LanceBlobStageControlResult result;
     result.set_invocation_id(request.invocation_id());
     result.set_request_sha256(request.request_sha256());
@@ -381,6 +391,11 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStage(
       case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE:
         inventory = owner.observe(invocation);
         break;
+      case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_FINALIZE_EXTENT:
+      case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT:
+        inventory = owner.finalizeExtent(invocation, request.extent_finalize(),
+            type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT);
+        break;
       case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE:
         result.set_state(owner.retire(invocation)
             ? proto::LanceBlobStageControlResult::RETIRED : proto::LanceBlobStageControlResult::ABSENT);
@@ -404,12 +419,17 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStageMember(
     const proto::RuntimeCommand& command, velox::VeloxMemoryGovernor* governor) {
   try {
     const auto request = unpack<proto::LanceBlobStageMemberRequest>(command);
-    if (!pangrova::lance::closure_profile::legacy(request.stage()) ||
-        request.member().role() == proto::LanceBlobStageInventory::Member::EXTENT_PACK) {
-      throw std::invalid_argument("Extent-pack member requires a qualified original stage");
-    }
     const auto& stage = request.stage();
     const auto& member = request.member();
+    const bool extent = stage.closure_profile() == proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK;
+    if ((extent && (!request.GetReflection()->GetUnknownFields(request).empty() ||
+                    !member.GetReflection()->GetUnknownFields(member).empty() ||
+                    !stage.GetReflection()->GetUnknownFields(stage).empty())) ||
+        (!extent && !pangrova::lance::closure_profile::legacy(stage)) ||
+        (extent ? member.role() == proto::LanceBlobStageInventory::Member::SEGMENT_MANIFEST
+                : member.role() == proto::LanceBlobStageInventory::Member::EXTENT_PACK)) {
+      throw std::invalid_argument("Extent-pack member requires a qualified original stage");
+    }
     const auto type = command.command_type();
     const auto deadline = stage.deadline_epoch_ms();
     const auto requireCurrent = [deadline] {
@@ -421,14 +441,15 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStageMember(
     if (stage.execution_id().empty() || stage.invocation_id().size() != 32 || stage.request_sha256().size() != 32 ||
         stage.publication_intent_sha256().size() != 32 || stage.exact_revision_scope_sha256().size() != 32 ||
         stage.security().tenant_id().empty() || stage.control_epoch() == 0 || !stage.has_execution_owner() ||
-        stage.has_input() || !stage.retirement_response_sha256().empty() || request.ordinal() >= 259 ||
+        stage.has_input() || stage.has_extent_finalize() || !stage.retirement_response_sha256().empty() || request.ordinal() >= 259 ||
         request.inventory_sha256().size() != 32 || member.sha256().size() != 32 || member.size_bytes() == 0 ||
-        member.size_bytes() > lance::detail::kMaxSinglePut || member.role() < 1 || member.role() > 5 ||
+        member.size_bytes() > lance::detail::kMaxSinglePut || member.role() < 1 || member.role() > (extent ? 6 : 5) ||
         request.has_acknowledged_revision() != (type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY)) {
       throw std::invalid_argument("Original Blob member requires its authentic sealed ordinal and scope");
     }
     lance::detail::requireMemberPath(member.relative_path());
-    if (member.role() == proto::LanceBlobStageInventory::Member::SEGMENT_MANIFEST) {
+    if (member.role() == proto::LanceBlobStageInventory::Member::SEGMENT_MANIFEST ||
+        member.role() == proto::LanceBlobStageInventory::Member::EXTENT_PACK) {
       const auto hex = [](std::string_view bytes) {
         std::string result;
         result.reserve(bytes.size() * 2);
@@ -439,10 +460,12 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStageMember(
         }
         return result;
       };
-      if (member.size_bytes() > 1024 ||
-          member.relative_path() != "_pangrova/blob-segments/" + hex(stage.publication_intent_sha256())
+      const auto maximum = extent ? 1024 * 1024 : 1024;
+      const auto prefix = extent ? "_pangrova/blob-extents/" : "_pangrova/blob-segments/";
+      if (member.size_bytes() > static_cast<uint64_t>(maximum) ||
+          member.relative_path() != prefix + hex(stage.publication_intent_sha256())
               + "/" + hex(member.sha256()) + ".bin") {
-        throw std::invalid_argument("Original Blob segment manifest differs from its sealed identity");
+        throw std::invalid_argument("Original Blob metadata member differs from its sealed identity");
       }
     }
     const auto& root = stage.dataset_uri();
@@ -479,7 +502,8 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStageMember(
     std::copy_n(stage.publication_intent_sha256().begin(), intent.intent.size(), intent.intent.begin());
     std::copy_n(request.inventory_sha256().begin(), intent.inventory.size(), intent.inventory.begin());
     const lance::LanceBlobStageInvocation invocation{stage.execution_id(), stage.invocation_id(),
-        stage.request_sha256(), stage.security().tenant_id(), catalogBytes, root, stage.exact_revision_scope_sha256()};
+        stage.request_sha256(), stage.security().tenant_id(), catalogBytes, root, stage.exact_revision_scope_sha256(),
+        static_cast<uint32_t>(stage.closure_profile())};
     proto::LanceBlobStageMemberResult result;
     result.set_invocation_id(stage.invocation_id());
     result.set_request_sha256(stage.request_sha256());
@@ -540,7 +564,8 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStageMember(
 proto::RuntimeCommandResponse NativeDatasetControl::observeBlobCandidate(const proto::RuntimeCommand& command) {
   try {
     const auto request = unpack<proto::LanceBlobCandidateObserveRequest>(command);
-    if (!pangrova::lance::closure_profile::legacy(request)) {
+    if (!pangrova::lance::closure_profile::legacy(request) &&
+        !pangrova::lance::closure_profile::firstExtentObserver(request)) {
       throw std::invalid_argument("Extent-pack candidate requires a qualified original observer");
     }
     const auto& stage = request.stage();

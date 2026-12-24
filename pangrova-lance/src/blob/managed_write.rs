@@ -271,6 +271,8 @@ pub(crate) struct PreparedManagedBlob {
     blob_field_ids: Vec<i32>,
     segment_roots: BTreeMap<i32, (u32, [u8; 32])>,
     tree_proofs: BTreeMap<i32, super::segment_tree_seal::TreeProof>,
+    // Only the explicitly requested bounded first extent conversion retains actual row facts.
+    extent_rows: Option<FieldMedia<i32>>,
     pub(crate) segment_manifest: Option<PreparedBlobSegmentManifest>,
     pub(crate) transaction_relative_path: String,
     pub(crate) transaction_bytes: Vec<u8>,
@@ -290,6 +292,13 @@ impl PreparedManagedBlob {
     pub(crate) fn tree_root(&self, field: i32) -> Result<(u32, [u8; 32])> {
         self.tree_proofs.get(&field).map(|proof| (proof.peak_count(), proof.digest()))
             .ok_or_else(|| invalid("Missing original managed Blob tree root"))
+    }
+
+    /// Actual independently re-opened stable row facts for the bounded first conversion.
+    pub(crate) fn extent_rows(&self, field: i32) -> Result<Vec<Option<(u64, [u8; 32])>>> {
+        self.extent_rows.as_ref().and_then(|rows| rows.get(&field))
+            .map(|rows| rows.iter().map(|fact| fact.as_ref().map(|v| (v.size, v.digest))).collect())
+            .ok_or_else(|| invalid("Original Blob extent conversion row facts are absent"))
     }
 
     /// Stable field IDs in the immutable SDK manifest schema order.
@@ -584,7 +593,7 @@ async fn prepare_managed_blob_create_fields(
     intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128,
 ) -> Result<PreparedManagedBlob> {
     prepare_managed_blob_fields(parent, input, input_budget, stage_budget, metadata_budget,
-        intent_id, transaction_id, timestamp_nanos, None, None).await
+        intent_id, transaction_id, timestamp_nanos, None, None, false).await
 }
 
 pub(crate) async fn prepare_managed_blob_append(
@@ -596,7 +605,7 @@ pub(crate) async fn prepare_managed_blob_append(
         return Err(invalid("Managed Blob APPEND requires the original singleton field"));
     }
     prepare_managed_blob_fields(spill, input, input_budget, stage_budget, metadata_budget,
-        intent_id, transaction_id, timestamp_nanos, Some(parent), None).await
+        intent_id, transaction_id, timestamp_nanos, Some(parent), None, false).await
 }
 
 /// The resolved cell and its cumulative bounded read grant are already
@@ -620,14 +629,29 @@ pub(crate) async fn prepare_managed_blob_append_resolved(
         return Err(invalid("Retained Blob APPEND requires one exact bounded source cell"));
     }
     prepare_managed_blob_fields(spill, input, input_budget, stage_budget, metadata_budget,
-        intent_id, transaction_id, timestamp_nanos, Some(parent), Some(media)).await
+        intent_id, transaction_id, timestamp_nanos, Some(parent), Some(media), false).await
+}
+
+/// First conversion deliberately reuses the whole original bounded APPEND and
+/// its independent V1/V2/V3 inherited payload verification. It does not enable
+/// the larger incremental profile or make external retained media a new route.
+pub(crate) async fn prepare_managed_blob_extent_migration(
+    spill: &FsPath, input: Box<dyn RecordBatchReader + Send>,
+    input_budget: usize, stage_budget: u64, metadata_budget: u64,
+    intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128, parent: &ManagedBlobParent,
+) -> Result<PreparedManagedBlob> {
+    if managed_schema_fields(&input.schema())?.len() != 1 || metadata_budget < 1024 * 1024 {
+        return Err(invalid("Blob extent conversion requires original singleton and reserved pack budget"));
+    }
+    prepare_managed_blob_fields(spill, input, input_budget, stage_budget, metadata_budget,
+        intent_id, transaction_id, timestamp_nanos, Some(parent), None, true).await
 }
 
 async fn prepare_managed_blob_fields(
     parent: &FsPath, input: Box<dyn RecordBatchReader + Send>,
     input_budget: usize, stage_budget: u64, metadata_budget: u64,
     intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128, base: Option<&ManagedBlobParent>,
-    media: Option<RetainedBlobAppendInput>,
+    media: Option<RetainedBlobAppendInput>, capture_extent: bool,
 ) -> Result<PreparedManagedBlob> {
     if transaction_id.is_nil() || timestamp_nanos == 0 || intent_id.len() != 64
         || !intent_id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -873,8 +897,8 @@ async fn prepare_managed_blob_fields(
         manifest_sha256, transaction_sha256, physical_schema_sha256, semantic_schema_sha256,
         blob_field_ids: blob_field_ids.clone(), metadata_budget,
     };
-    let actual = observe_managed_blob_candidate_with_parent(logical_root, manifest_object,
-        transaction_object, receipts, &original, base).await?;
+    let actual = observe_managed_blob_candidate_profile(logical_root, manifest_object,
+        transaction_object, receipts, &original, base, capture_extent).await?;
     if actual.first_row != preceding_rows || expected.iter().any(|(field, facts)| actual.media.get(field)
             .is_none_or(|observed| observed.as_slice() != facts.as_slice())) {
         return Err(invalid("Managed Blob actual payload or null/empty semantics differ from original input"));
@@ -945,7 +969,7 @@ async fn prepare_managed_blob_fields(
     Ok(PreparedManagedBlob {
         manifest: reopened, manifest_bytes, manifest_sha256, physical_schema_sha256, semantic_schema_sha256,
         blob_field_ids, segment_roots: actual.segment_roots,
-        tree_proofs: actual.tree_proofs,
+        tree_proofs: actual.tree_proofs, extent_rows: actual.extent_rows,
         segment_manifest,
         transaction_relative_path, transaction_bytes,
         transaction_sha256, members, objects, stage,
@@ -997,6 +1021,7 @@ pub(crate) struct ObservedManagedBlobCandidate {
     segment_roots: BTreeMap<i32, (u32, [u8; 32])>,
     segment_manifests: BTreeMap<i32, Vec<u8>>,
     tree_proofs: BTreeMap<i32, super::segment_tree_seal::TreeProof>,
+    extent_rows: Option<FieldMedia<i32>>,
     // Independently observed original parent proof and bounded partial
     // tail, which the original input-side accumulator must independently feed.
     inherited_tree: Option<(i32, super::segment_tree_seal::TreeProof, MediaRows)>,
@@ -1008,6 +1033,12 @@ pub(crate) struct ObservedManagedBlobCandidate {
 }
 
 impl ObservedManagedBlobCandidate {
+    pub(crate) fn extent_rows(&self, field: i32) -> Result<Vec<Option<(u64, [u8;32])>>> {
+        self.extent_rows.as_ref().and_then(|rows| rows.get(&field))
+            .map(|rows| rows.iter().map(|fact| fact.as_ref().map(|v| (v.size, v.digest))).collect())
+            .ok_or_else(|| invalid("Original independently observed extent row facts are absent"))
+    }
+
     /// Independently prove the actual appended stable row matches its original selected range.
     pub(crate) fn require_retained_append(&self, field_id: i32, row: u64,
             size: u64, digest: [u8; 32]) -> Result<()> {
@@ -1076,6 +1107,20 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
     receipts: HashMap<(Option<u32>, Path), ExactObject>, original: &ManagedBlobCandidateExpectation<'_>,
     parent: Option<&ManagedBlobParent>,
 ) -> Result<ObservedManagedBlobCandidate> {
+    observe_managed_blob_candidate_profile(root, manifest_object, transaction_object, receipts, original,
+        parent, false).await
+}
+
+/// The same actual independent SDK observer, optionally retaining bounded full
+/// row facts only for the first extent conversion.
+pub(crate) async fn observe_managed_blob_candidate_profile(
+    root: &Path, manifest_object: ExactObject, transaction_object: ExactObject,
+    receipts: HashMap<(Option<u32>, Path), ExactObject>, original: &ManagedBlobCandidateExpectation<'_>,
+    parent: Option<&ManagedBlobParent>, capture_extent: bool,
+) -> Result<ObservedManagedBlobCandidate> {
+    if capture_extent && (parent.is_none() || original.blob_field_ids.len() != 1) {
+        return Err(invalid("Blob extent conversion must retain its original singleton parent"));
+    }
     let metadata_budget = original.metadata_budget;
     let read_version = parent.map(|prior| prior.manifest.version).unwrap_or(0);
     let preceding_rows = parent.map(|prior| prior.manifest.next_row_id).unwrap_or(0);
@@ -1226,6 +1271,9 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
     let mut media = original.blob_field_ids.iter().map(|&field| {
         (field, Vec::with_capacity(suffix_rows))
     }).collect::<FieldMedia<i32>>();
+    let mut extent_rows = capture_extent.then(|| original.blob_field_ids.iter().map(|&field| {
+        (field, Vec::with_capacity(original.rows as usize))
+    }).collect::<FieldMedia<i32>>());
     let mut seals = original.blob_field_ids.iter().map(|&field| {
         (field, start_rows_sha256(original.rows))
     }).collect::<BTreeMap<_, _>>();
@@ -1286,6 +1334,10 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
                 while let Some(bytes) = cursor.next().await? { digest.update(bytes); }
                 Some(MediaFact { size: blob.size(), digest: digest.finalize().into() })
             } else { None };
+            if let Some(extents) = extent_rows.as_mut() {
+                extents.get_mut(&field).ok_or_else(|| invalid("Missing original extent field"))?
+                    .push(fact.clone());
+            }
             update_rows_sha256(seals.get_mut(&field)
                 .ok_or_else(|| invalid("Missing observed managed Blob field seal"))?, &fact);
             let segment_fact = fact.as_ref().map(|value| (value.size, &value.digest));
@@ -1362,7 +1414,7 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
         }
     }
     Ok(ObservedManagedBlobCandidate { manifest: actual, seals, segment_roots, segment_manifests,
-        tree_proofs,
+        tree_proofs, extent_rows,
         inherited_tree,
         first_row: preceding_rows, media })
 }

@@ -33,18 +33,32 @@ public final class LanceBlobStageMemberCodec {
     /** Validate the original ordinal and recover its immutable scoped destination. */
     public static ExactObjectRevision.Target requireRequest(RuntimeCommandType type,
             LanceBlobStageMemberRequest value) {
-        LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
-                value.getStage());
+        boolean extent = value.getStage().getClosureProfileValue() == 2;
+        if (extent) {
+            LanceBlobStageControlCodec.requireExtentMemberStage(value.getStage());
+        } else {
+            LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
+                    value.getStage());
+        }
         var member = value.getMember();
-        if (!isMemberCommand(type) || value.getOrdinal() < 0 || value.getOrdinal() >= MAX_MEMBERS
+        if ((extent && (!value.getUnknownFields().asMap().isEmpty() || !member.getUnknownFields().asMap().isEmpty()))
+                || !isMemberCommand(type) || value.getOrdinal() < 0 || value.getOrdinal() >= MAX_MEMBERS
                 || !value.hasMember() || member.getRole() == LanceBlobStageInventory.Member.Role.UNSPECIFIED
                 || member.getRole() == LanceBlobStageInventory.Member.Role.UNRECOGNIZED
-                || member.getRole() == LanceBlobStageInventory.Member.Role.EXTENT_PACK
+                || (!extent && member.getRole() == LanceBlobStageInventory.Member.Role.EXTENT_PACK)
+                || (extent && member.getRole() == LanceBlobStageInventory.Member.Role.SEGMENT_MANIFEST)
                 || member.getSha256().size() != 32 || value.getInventorySha256().size() != 32
                 || member.getSizeBytes() <= 0 || member.getSizeBytes() > MAX_MEMBER_BYTES
                 || value.hasAcknowledgedRevision()
                     != (type == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY)) {
             throw new IllegalArgumentException("Original Blob member requires its bounded sealed ordinal");
+        }
+        if (extent && member.getRole() == LanceBlobStageInventory.Member.Role.EXTENT_PACK
+                && (member.getSizeBytes() > 1024 * 1024
+                        || !member.getRelativePath().equals("_pangrova/blob-extents/" + HexFormat.of().formatHex(
+                                value.getStage().getPublicationIntentSha256().toByteArray()) + "/"
+                                + HexFormat.of().formatHex(member.getSha256().toByteArray()) + ".bin"))) {
+            throw new IllegalArgumentException("Original extent pack path and bound differ from its sealed identity");
         }
         var target = target(value);
         if (value.hasAcknowledgedRevision()) {
@@ -57,16 +71,22 @@ public final class LanceBlobStageMemberCodec {
     }
 
     private static ExactObjectRevision.Target target(LanceBlobStageMemberRequest value) {
-        String root = value.getStage().getDatasetUri();
+        return target(value.getStage().getDatasetUri(),
+                HexFormat.of().formatHex(value.getStage().getExactRevisionScopeSha256().toByteArray()),
+                value.getMember());
+    }
+
+    /** Original bounded target mapping for an already retained exact stage member. */
+    public static ExactObjectRevision.Target target(String root, String scope,
+            LanceBlobStageInventory.Member member) {
         String scheme = URI.create(root).getScheme();
         // The stage owner, not this wire codec, admits the private original provider.
         if (!"s3".equals(scheme) && !"oss".equals(scheme)) {
             throw new IllegalArgumentException("Unqualified managed Blob member provider");
         }
-        String location = StorageObjectScope.object(scheme, root, root + "/" + value.getMember().getRelativePath());
+        String location = StorageObjectScope.object(scheme, root, root + "/" + member.getRelativePath());
         return new ExactObjectRevision.Target(StorageType.valueOf(scheme.toUpperCase(Locale.ROOT)),
-                HexFormat.of().formatHex(value.getStage().getExactRevisionScopeSha256().toByteArray()),
-                URI.create(location).getRawPath().substring(1), value.getMember().getSizeBytes());
+                scope, URI.create(location).getRawPath().substring(1), member.getSizeBytes());
     }
 
     /** A successful result carries only its original exact immutable revision and content digest. */

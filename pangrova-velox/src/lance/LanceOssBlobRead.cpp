@@ -335,7 +335,8 @@ std::string runQualifiedOssBlobAppendCandidate(const protocol::v2::LanceBlobCand
   (void)request; (void)canonicalRequest; (void)localStorage;
   throw std::invalid_argument("Original OSS Blob APPEND observer requires the linked V4 read owner");
 #else
-  if (!pangrova::lance::closure_profile::legacy(request)) {
+  if (!pangrova::lance::closure_profile::legacy(request) &&
+      !pangrova::lance::closure_profile::firstExtentObserver(request)) {
     throw std::invalid_argument("Extent-pack candidate requires its qualified original OSS observer");
   }
   const auto& stage = request.stage();
@@ -379,6 +380,7 @@ std::string runQualifiedOssBlobAppendCandidate(const protocol::v2::LanceBlobCand
   std::vector<const pb::LanceReadObjectReceipt*> candidate{&selection.manifest(), &selection.transaction()};
   for (const auto& member : selection.data_and_media()) candidate.push_back(&member);
   if (selection.has_segment_manifest()) candidate.push_back(&selection.segment_manifest());
+  if (selection.has_extent_pack()) candidate.push_back(&selection.extent_pack());
   const auto factory = [session, root, encryption, calls](const pb::LanceReadObjectReceipt& receipt) {
     const auto& revision = receipt.revision();
     auto reader = session->openVersion(root + "/" + receipt.relative_path(), revision.version_id(),
@@ -391,7 +393,8 @@ std::string runQualifiedOssBlobAppendCandidate(const protocol::v2::LanceBlobCand
         parent, storage, stage.security().tenant_id(), lease, stage.deadline_epoch_ms(), Lease::Deadline::max(), factory);
     LanceOriginalReadOwners candidateOwners(LanceOriginalReadOwners::OssBlobCandidateTag{}, stage.catalog(), original,
         stage.exact_revision_scope_sha256(), candidate, storage, stage.security().tenant_id(), lease,
-        stage.deadline_epoch_ms(), Lease::Deadline::max(), factory);
+        stage.deadline_epoch_ms(), Lease::Deadline::max(), factory,
+        pangrova::lance::closure_profile::firstExtentObserver(request));
     auto parentSlots = parentOwners.slots();
     auto candidateSlots = candidateOwners.slots();
     const auto observe = selection.has_retained_media()

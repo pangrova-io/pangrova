@@ -386,6 +386,7 @@ final class NativeLanceStageControl implements AutoCloseable {
                 || !original.getPublicationIntentSha256().equals(request.getPublicationIntentSha256())
                 || !original.getDatasetUri().equals(request.getDatasetUri())
                 || !original.getExactRevisionScopeSha256().equals(request.getExactRevisionScopeSha256())
+                || original.getClosureProfileValue() != request.getClosureProfileValue()
                 || !original.getCatalog().equals(request.getCatalog())
                 || !original.getSecurity().equals(request.getSecurity())) {
             throw new IllegalArgumentException("Blob stage command differs from its original local owner");

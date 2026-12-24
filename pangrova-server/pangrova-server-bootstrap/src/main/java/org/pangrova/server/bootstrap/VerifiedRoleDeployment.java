@@ -194,6 +194,20 @@ public final class VerifiedRoleDeployment {
         return verify(key, manifest, coordinator, runningWorker, Set.of(role)).get(role);
     }
 
+    /** Verify the independently signed original Blob extent role against the same release artifact owner. */
+    public static VerifiedRole verifiedBlobExtent(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK;
+        if (!Files.isRegularFile(manifest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Missing original Blob extent qualification");
+        }
+        try (var input = Files.newInputStream(manifest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            var bytes = input.readNBytes(MAX_BYTES + 1);
+            if (bytes.length == 0 || bytes.length > MAX_BYTES) throw new IOException("Invalid role deployment size");
+            return verify(trustedKey(key), bytes, coordinator, Optional.empty(), Set.of(role)).get(role);
+        }
+    }
+
     /** Re-read the currently deployed independent measurement authority; absence or replacement is not cached. */
     public static VerifiedRole verifiedGeneratedAnnModel(Path key, Path manifest, Path coordinator)
             throws IOException, GeneralSecurityException {

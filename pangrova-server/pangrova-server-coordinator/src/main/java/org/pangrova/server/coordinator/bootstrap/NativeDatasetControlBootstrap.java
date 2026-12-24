@@ -54,6 +54,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final java.util.Map<StorageType, ExternalLanceRegistry.ReleaseAuthority> externalRegistrations =
             new java.util.EnumMap<>(StorageType.class);
     private WorkerNativeDatasetControl.OriginalOssBlobReader originalOssBlobReader;
+    private CoordinatorBlobExtentDeployment blobExtent;
     private EnrolledWorker retainedBlobEnrollment;
     private ScalarEnrollment scalarEnrollment;
     private org.pangrova.protocol.catalog.LanceOssSelectedReadQualification originalOssSelectedRead;
@@ -106,7 +107,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 () -> requireStarted(requireStarted(queries.get()).writeCommitJournal()),
                 () -> WriteCommitComponentFactory.createFencer(requireStarted(coordination.get())),
                 () -> requireStarted(coordination.get()).getCurrentEpoch(), this::currentGeneratedSourceQualification,
-                this::currentScalarIndexQualification);
+                this::currentScalarIndexQualification, this::currentBlobExtentQualification, readyForPrivateControl);
     }
 
     synchronized Optional<NativeDatasetControlPlane> forCatalog(CatalogDescriptor catalog) {
@@ -124,6 +125,18 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         control.installQualifiedOssOverwrite(this::currentOriginalOssOverwrite);
         control.installQualifiedOssStableMutation(this::currentOriginalOssStableMutation);
         return Optional.of(control);
+    }
+
+    synchronized void installBlobExtent(CoordinatorBlobExtentDeployment installed) {
+        if (closed || blobExtent != null) {
+            throw new IllegalStateException("Original Blob extent release already installed");
+        }
+        blobExtent = java.util.Objects.requireNonNull(installed);
+    }
+
+    private synchronized Optional<org.pangrova.coordinator.metadata.LanceBlobExtentQualification>
+            currentBlobExtentQualification() {
+        return Optional.ofNullable(blobExtent).map(CoordinatorBlobExtentDeployment::current);
     }
 
     /** Separate trusted generated-source role. No ordinary startup proof or other role installs it. */

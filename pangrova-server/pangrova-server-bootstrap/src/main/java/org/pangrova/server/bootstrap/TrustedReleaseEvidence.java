@@ -91,7 +91,7 @@ public final class TrustedReleaseEvidence {
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
                         OSS_RETAINED_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT,
                         DATASET_PUBLIC_LANCE_OSS_BLOB_READ, DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT,
-                        LANCE_GENERATED_SOURCE,
+                        LANCE_GENERATED_SOURCE, LANCE_BLOB_EXTENT_PACK,
                         LANCE_EXTERNAL_REGISTRATION,
                         LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION, FILE_FROZEN_STAGE_READ,
                         FILE_RETAINED_STAGE_QUERY_READ, FILE_STAGE_DISPLACED_RETIREMENT,
@@ -162,6 +162,10 @@ public final class TrustedReleaseEvidence {
                     .anyMatch(cohort -> !cohort.matches("NATIVE_INDEX:EXACT_RETIREMENT_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException(
                         "Native index retirement requires independent exact storage evidence");
+            }
+            if (role == TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK && cohorts.stream().anyMatch(
+                    cohort -> !cohort.matches("LANCE:(S3|OSS):BLOB_EXTENT_ABI49_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Original Blob extent requires its exact ABI49 source cohort");
             }
             if (role == TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("LANCE:OSS:SELECTED_PARTITION_V1:[0-9a-f]{64}"))) {

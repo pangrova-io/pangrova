@@ -69,6 +69,8 @@ import org.pangrova.protocol.catalog.RealtimeMergeAuthority;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
+import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal;
+import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.catalog.LanceInitialOssBlobDefinition;
 import org.pangrova.protocol.catalog.SourceMutationOutput;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -5157,6 +5159,195 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override public int originalClosureEnrollment(SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation,
+                c -> JdbcSourceExactClosures.originalClosureEnrollment(c, reservation));
+    }
+
+    @Override public void enrollOriginalExtentConversion(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected expected) {
+        blobStageTransaction(reservation, c -> {
+            originalExtentInput(c, reservation, expected);
+            JdbcSourceExactClosures.enrollExtent(c, deployment, reservation);
+            return null;
+        });
+    }
+
+    @Override public LanceBlobStageAuthority.ExtentInput originalExtentBlobInputRequest(
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected) {
+        return blobStageTransaction(reservation, c -> originalExtentInput(c, reservation, expected));
+    }
+
+    @Override public LanceBlobStageAuthority.StageGrant issueExtentBlobStage(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected grant, String endpoint, byte[] requestSha256) {
+        ExecutionAnchor owner = currentOwner.apply(reservation.executionId());
+        return preparationTransaction(reservation, owner, c -> {
+            requireScopedReservation(c, reservation);
+            var original = originalExtentInput(c, reservation, grant);
+            if (!java.security.MessageDigest.isEqual(requestSha256, original.request().sha256())) {
+                throw new IllegalArgumentException("Extent stage differs from the original elected input");
+            }
+            return JdbcLanceBlobStages.issueExtent(c, deployment, reservation, owner, grant, endpoint, requestSha256);
+        });
+    }
+
+    @Override public Optional<LanceBlobStageAuthority.StageGrant> reopenExtentBlobStage(
+            SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.reopenExtentStage(c, reservation));
+    }
+
+    private LanceBlobStageAuthority.ExtentInput originalExtentInput(Connection c,
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected) throws SQLException {
+        if (!"PREPARING".equals(requireReservation(c, reservation, false))) {
+            throw new IllegalStateException("Extent stage requires its original PREPARING reservation");
+        }
+        requireBase(head(c, reservation.base().key(), true), reservation.base());
+        var intent = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId());
+        var original = JdbcLanceOriginalInputs.reopenExtent(c, intent, reservation, expected);
+        if (!original.request().datasetUri().equals(reservation.base().datasetUri())) {
+            throw new IllegalArgumentException("Extent stage differs from original source allocation");
+        }
+        return original;
+    }
+
+    private record OriginalExtentStage(LanceBlobStageAuthority.StageGrant grant,
+            LanceBlobStageAuthority.ExtentInput input) {}
+
+    private OriginalExtentStage originalExtentStage(Connection c, SourcePublicationReservation reservation)
+            throws SQLException {
+        var grant = JdbcLanceBlobStages.reopenExtentStage(c, reservation).orElseThrow();
+        String state = requireReservation(c, reservation, false);
+        var original = "PREPARED".equals(state)
+                ? JdbcLanceOriginalInputs.reopenExtent(c, JdbcWriteCommitJournal.lockIntent(c,
+                        reservation.executionId()),
+                        reservation, grant.expected())
+                : originalExtentInput(c, reservation, grant.expected());
+        requireBase(head(c, reservation.base().key(), true), reservation.base());
+        if (!java.security.MessageDigest.isEqual(grant.invocation().requestSha256(), original.request().sha256())) {
+            throw new IllegalStateException("Retained extent stage differs from the original elected input");
+        }
+        return new OriginalExtentStage(grant, original);
+    }
+
+    private static void requireExtentRows(SourcePublicationReservation reservation,
+            OriginalExtentStage original, LanceBlobStageInventory wire) {
+        if (wire.getRows() != Math.addExact(reservation.base().rows(), original.input().request().rows())) {
+            throw new IllegalArgumentException("Extent stage rows differ from the original elected input");
+        }
+    }
+
+    @Override public LanceBlobExtentStageSeal.Initial observeExtentBlobInitial(
+            SourcePublicationReservation reservation, SourcePrepareInvocation invocation, byte[] raw) {
+        return blobStageTransaction(reservation, c -> {
+            var stage = originalExtentStage(c, reservation);
+            var initial = JdbcLanceBlobStages.observeExtentInitial(c, reservation, invocation,
+                    stage.input().prior(), raw);
+            requireExtentRows(reservation, stage, initial.inventory());
+            return initial;
+        });
+    }
+
+    @Override public Optional<LanceBlobStageInventory> reopenExtentBlobInventory(SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> {
+            var stage = originalExtentStage(c, reservation);
+            var wire = JdbcLanceBlobStages.reopenExtentInventory(c, reservation);
+            if (wire.isPresent()) {
+                var inventory = wire.orElseThrow();
+                requireExtentRows(reservation, stage, inventory);
+                if (inventory.hasProducerExtentRoot()) {
+                    JdbcLanceBlobStages.verifiedExtentPrefix(c, reservation, stage.grant().invocation(),
+                            stage.input().prior());
+                } else {
+                    LanceBlobExtentStageSeal.initial(reservation, stage.grant().expected(), stage.input().prior(),
+                            inventory.toByteArray());
+                }
+            }
+            return wire;
+        });
+    }
+
+    @Override public LanceBlobStageAuthority.ExtentPrefix verifiedExtentBlobPrefix(
+            SourcePublicationReservation reservation, SourcePrepareInvocation invocation) {
+        return blobStageTransaction(reservation, c -> {
+            var stage = originalExtentStage(c, reservation);
+            var prefix = JdbcLanceBlobStages.verifiedExtentPrefix(c, reservation, invocation, stage.input().prior());
+            requireExtentRows(reservation, stage, prefix.initial().inventory());
+            return new LanceBlobStageAuthority.ExtentPrefix(prefix.initial(), prefix.verified(), prefix.terminal());
+        });
+    }
+
+    @Override public LanceBlobStageInventory finalizeExtentBlobStage(SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] raw) {
+        return blobStageTransaction(reservation, c -> {
+            var stage = originalExtentStage(c, reservation);
+            var terminal = JdbcLanceBlobStages.finalizeExtent(c, reservation, invocation, stage.input().prior(), raw);
+            requireExtentRows(reservation, stage, terminal);
+            return terminal;
+        });
+    }
+
+    @Override public byte[] retireExtentBlobStage(SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] originalRetirement) {
+        return blobStageTransaction(reservation, c -> {
+            var stage = originalExtentStage(c, reservation);
+            return JdbcLanceBlobStages.retireExtent(c, reservation, invocation, stage.input().prior(),
+                    originalRetirement);
+        });
+    }
+
+    @Override public Optional<byte[]> reopenExtentBlobRetirement(SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> {
+            originalExtentStage(c, reservation);
+            return JdbcLanceBlobStages.retirement(c, reservation);
+        });
+    }
+
+    @Override public org.pangrova.protocol.catalog.LanceBlobCandidateCodec.OriginalSelection
+            originalExtentCandidateSelection(SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.extentSelection(c, reservation,
+                originalExtentStage(c, reservation).input()));
+    }
+
+    @Override public LanceBlobStageAuthority.ObserverGrant issueExtentBlobCandidateObserver(
+            SourcePublicationReservation reservation,
+            org.pangrova.protocol.catalog.LanceBlobCandidateCodec.OriginalObserverCall original,
+            String workerEndpoint) {
+        var expected = currentOwner.apply(reservation.executionId());
+        return preparationTransaction(reservation, expected, c -> {
+            requireScopedReservation(c, reservation);
+            var stage = originalExtentStage(c, reservation);
+            var intent = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId());
+            if (!original.ownedBy(expected.ownerId(), expected.ownerIncarnation(), expected.fencingToken(),
+                    intent.tenantId(), intent.principal(), deployment)) {
+                throw new IllegalArgumentException("Extent observer requires its current original owner");
+            }
+            return JdbcLanceBlobStages.issueExtentObserver(c, reservation, expected, original, workerEndpoint,
+                    stage.input());
+        });
+    }
+
+    @Override public Optional<LanceBlobStageAuthority.ObserverGrant> reopenExtentBlobCandidateObserver(
+            SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> {
+            originalExtentStage(c, reservation);
+            return JdbcLanceBlobStages.observer(c, reservation);
+        });
+    }
+
+    @Override public org.pangrova.protocol.v2.LanceBlobCandidateObserveResult observeExtentBlobCandidate(
+            SourcePublicationReservation reservation, SourcePrepareInvocation invocation,
+            org.pangrova.protocol.catalog.LanceBlobCandidateCodec.OriginalObserverCall original, byte[] response) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.observeExtentCandidate(c, reservation,
+                invocation, original, response, originalExtentStage(c, reservation).input()));
+    }
+
+    @Override public Optional<org.pangrova.protocol.v2.LanceBlobCandidateObserveResult> reopenExtentBlobCandidate(
+            SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.reopenExtentStage(c, reservation).isEmpty()
+                ? Optional.empty() : JdbcLanceBlobStages.extentCandidate(c, reservation,
+                        originalExtentStage(c, reservation).input()));
+    }
+
     @Override public LanceBlobStageAuthority.StageGrant issueBlobStage(SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected grant, String workerEndpoint, byte[] requestSha256) {
         ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
@@ -5182,7 +5373,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public Optional<LanceBlobStageAuthority.StageGrant> reopenBlobStage(
             SourcePublicationReservation reservation) {
-        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.reopen(c, reservation));
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.reopenLegacyStage(c, reservation));
     }
 
     @Override public LanceBlobStageEvidence observeBlobStage(SourcePublicationReservation reservation,
@@ -5304,6 +5495,31 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.candidate(c, reservation));
     }
 
+    @Override public PreparedSourcePublication prepareExtentBlobPublication(SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, connection -> {
+            String state = requireReservation(connection, reservation, false);
+            if (!("PREPARING".equals(state) || "PREPARED".equals(state))) {
+                throw new IllegalStateException("Extent publication requires its original unpublished candidate");
+            }
+            requireBase(head(connection, reservation.base().key(), true), reservation.base());
+            var intent = JdbcWriteCommitJournal.lockIntent(connection, reservation.executionId());
+            if (intent.state() != WriteCommitState.PENDING || intent.publication() != null) {
+                throw new IllegalStateException("Extent publication requires its original pending write");
+            }
+            var stage = JdbcLanceBlobStages.reopenExtentStage(connection, reservation).orElseThrow();
+            var input = JdbcLanceOriginalInputs.reopenExtent(connection, intent, reservation, stage.expected());
+            if (!java.security.MessageDigest.isEqual(stage.invocation().requestSha256(), input.request().sha256())) {
+                throw new IllegalStateException("Extent publication differs from original elected producer");
+            }
+            var prepared = JdbcLanceBlobPublication.prepareExtent(connection, deployment, reservation, stage, input);
+            requireCandidateReference(reservation, prepared);
+            if (prepared.rows() != Math.addExact(reservation.base().rows(), input.request().rows())) {
+                throw new IllegalStateException("Extent publication differs from original elected row count");
+            }
+            return prepared;
+        });
+    }
+
     @Override public PreparedSourcePublication prepareBlobPublication(SourcePublicationReservation reservation) {
         return blobStageTransaction(reservation, connection -> {
             String state = requireReservation(connection, reservation, false);
@@ -5414,6 +5630,64 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return transaction(connection -> {
             requireExactClosureRead(connection, reference);
             return JdbcSourceExactClosures.selectAcceptedMembers(connection, reference, selected);
+        });
+    }
+
+    @Override public ExtentReadSnapshot pinOriginalExtent(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity) {
+        return originalExtentRead(scope, identity, RetainedSourceSnapshotOperation.PIN, (c, held, parent) ->
+                new ExtentReadSnapshot(held, parent.closure()));
+    }
+
+    @Override public ExtentSelectedMembers selectOriginalExtent(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity,
+            List<org.pangrova.protocol.v2.LanceBlobMemberProof> proofs) {
+        var selection = List.copyOf(proofs);
+        if (selection.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
+            throw new IllegalArgumentException("Original extent selection exceeds the bounded receipt cohort");
+        }
+        return originalExtentRead(scope, identity, RetainedSourceSnapshotOperation.VALIDATE, (c, held, parent) ->
+                new ExtentSelectedMembers(new ExtentReadSnapshot(held, parent.closure()), selection,
+                        JdbcLanceBlobExtentSelectedMembers.lookup(c, held.reference(), parent, selection)));
+    }
+
+    @FunctionalInterface
+    private interface OriginalExtentRead<T> {
+        T read(Connection connection, SourceSnapshot held, JdbcLanceBlobExtentParents.ExtentParent parent)
+                throws SQLException;
+    }
+
+    private <T> T originalExtentRead(org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
+            SourceRetentionIdentity identity, RetainedSourceSnapshotOperation operation, OriginalExtentRead<T> read) {
+        var key = initialOssDefinitionKey(scope);
+        var expected = currentOwner.apply(scope.executionId());
+        if (expected == null || !expected.executionId().equals(scope.executionId())) {
+            throw new SecurityException("Original extent read differs from its current Query owner");
+        }
+        var pin = SnapshotPinOwner.forBlobRead(scope.executionId());
+        return transaction(connection -> {
+            requireExecutionOwner(connection, expected);
+            guard.requireCatalog(connection, key.tenant());
+            var hold = new JdbcRetainedSourceSnapshotAuthority.Hold(key, pin, operation);
+            var access = new JdbcRetainedSourceSnapshotAuthority.ReadAccess(
+                    (c, selected) -> head(c, selected, false), this::mapSnapshot, (c, selected) -> {
+                        if (selected.reference().datasetUri().startsWith("oss://")) {
+                            requireOriginalOssBlobRoute(c, selected.reference());
+                        } else {
+                            requireSnapshotScope(c, selected);
+                        }
+                    });
+            var visible = head(connection, key, false);
+            if (visible == null) throw new IllegalStateException("Original extent source is no longer visible");
+            var held = visible.datasetUri().startsWith("oss://")
+                    ? JdbcRetainedSourceSnapshotAuthority.byHistoricalOriginalOssBlob(
+                            connection, deployment, hold, identity, access)
+                    : JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment, hold, identity, access);
+            // Same transaction. A failed typed proof rolls back a newly inserted original pin.
+            var parent = JdbcLanceBlobExtentParents.accepted(connection, held.reference());
+            var result = read.read(connection, held, parent);
+            requireExecutionOwner(connection, expected);
+            return result;
         });
     }
 

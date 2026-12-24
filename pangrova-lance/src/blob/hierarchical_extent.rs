@@ -1,5 +1,5 @@
-//! Test-only candidate for an explicitly different cumulative extent profile.
-//! Neither these bytes nor synthetic receipt identities are production authority.
+//! Bounded explicit cumulative extent structural profile.
+//! These bytes do not grant production authority; actual provider links require original accepted receipts.
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 

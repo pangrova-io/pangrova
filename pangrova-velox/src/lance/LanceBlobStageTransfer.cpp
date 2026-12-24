@@ -192,7 +192,11 @@ protocol::v2::LanceOriginalArrowInputFragment retainedBlobInputFragment(
 
 LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options,
     const LanceCStorage* parentStorage, std::string_view parentProof, uint64_t deadlineEpochMs,
-    std::string_view retainedMediaProof, std::span<LanceCJoinedReadOwner> joinedParent) {
+    std::string_view retainedMediaProof, std::span<LanceCJoinedReadOwner> joinedParent, bool extentMigration) {
+  extentMigration_ = extentMigration;
+  if (extentMigration_ && (parentProof.empty() || !retainedMediaProof.empty())) {
+    throw std::invalid_argument("Original extent conversion requires a complete legacy parent");
+  }
   std::copy_n(options.intent_sha256, intent_.size(), intent_.begin());
   std::copy_n(options.transaction_uuid, transaction_.size(), transaction_.begin());
   timestampNanos_ = options.timestamp_nanos;
@@ -203,7 +207,11 @@ LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const La
     if (parentStorage || parentProof.empty() || deadlineEpochMs == 0) {
       throw std::invalid_argument("Original OSS Blob APPEND requires only its exact joined parent");
     }
-    if (retainedMediaProof.empty()) {
+    if (extentMigration_) {
+      stage_.reset(lance_ffi_blob_stage_append_extent_migration_from_joined(&input, &options,
+          reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(),
+          joinedParent.data(), joinedParent.size(), deadlineEpochMs, &info_));
+    } else if (retainedMediaProof.empty()) {
       stage_.reset(lance_ffi_blob_stage_append_from_joined(&input, &options,
           reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(),
           joinedParent.data(), joinedParent.size(), deadlineEpochMs, &info_));
@@ -220,7 +228,10 @@ LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const La
     if (!parentStorage || deadlineEpochMs == 0) {
       throw std::invalid_argument("Managed Blob APPEND requires its original retained parent lease");
     }
-    if (retainedMediaProof.empty()) {
+    if (extentMigration_) {
+      stage_.reset(lance_ffi_blob_stage_append_extent_migration(&input, &options, parentStorage,
+          reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(), deadlineEpochMs, &info_));
+    } else if (retainedMediaProof.empty()) {
       stage_.reset(lance_ffi_blob_stage_append(&input, &options, parentStorage,
           reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(), deadlineEpochMs, &info_));
     } else {
@@ -248,7 +259,7 @@ LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const La
   if (!detail::validMemberCount(info_.member_count)) {
     throw std::runtime_error("Invalid original managed Blob stage member count");
   }
-  members_.reserve(info_.member_count);
+  members_.reserve(info_.member_count + (extentMigration_ ? 1 : 0));
   for (uint32_t ordinal = 0; ordinal < info_.member_count; ++ordinal) {
     LanceCBlobStageMember value{};
     if (lance_ffi_blob_stage_member(stage_.get(), ordinal, &value) != 0) {
@@ -262,6 +273,7 @@ LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const La
         {std::string(reinterpret_cast<const char*>(value.sha256), sizeof(value.sha256)), value.size}});
   }
   detail::requireTransferableInventory(members_, info_.total_bytes);
+  uploads_.reserve(members_.capacity());
   uploads_.resize(members_.size());
 }
 
@@ -273,7 +285,8 @@ LanceBlobInputSchema LanceBlobStageTransfer::requireElectedInput(
   constexpr uint64_t kMaxObject = 64ULL * 1024 * 1024 - kWindow;
   constexpr uint64_t kMaxMetadata = 8ULL * 1024 * 1024;
   const auto& allocation = request.allocation();
-  if (!pangrova::lance::closure_profile::legacy(request) || !pool || request.ByteSizeLong() > kMaxWire || request.publication_intent_sha256().size() != 32 ||
+  if ((!pangrova::lance::closure_profile::legacy(request) &&
+       !pangrova::lance::closure_profile::firstExtentMigration(request)) || !pool || request.ByteSizeLong() > kMaxWire || request.publication_intent_sha256().size() != 32 ||
       request.transaction_uuid().size() != 16 || request.transaction_uuid() == std::string(16, '\0') ||
       request.timestamp_nanos() == 0 || request.stage_bytes() == 0 ||
       request.stage_bytes() > blob_input::kMaxInputBytes || request.metadata_bytes() < kWindow ||
@@ -481,18 +494,22 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
     totalRows += parent.rows();
     if (oss) {
       const auto bytes = parent.SerializeAsString();
-      withQualifiedOssBlobAppendParent(parent, catalog, tenant, datasetUri, ownerSha256, deadlineEpochMs,
+      auto admittedParent = parent;
+      if (closure_profile::firstExtentMigration(request)) admittedParent.clear_legacy_origins();
+      withQualifiedOssBlobAppendParent(admittedParent, catalog, tenant, datasetUri, ownerSha256, deadlineEpochMs,
           storage, [&](std::span<LanceCJoinedReadOwner> joined) {
             stage = std::make_unique<LanceBlobStageTransfer>(stream, options, nullptr, bytes,
                 deadlineEpochMs, request.allocation().has_retained_media()
-                    ? request.allocation().retained_media().SerializeAsString() : std::string{}, joined);
+                    ? request.allocation().retained_media().SerializeAsString() : std::string{}, joined,
+                closure_profile::firstExtentMigration(request));
           });
     } else {
       LanceStorageContext retainedStorage(storage);
       stage = std::make_unique<LanceBlobStageTransfer>(stream, options,
           retainedStorage.get(), parent.SerializeAsString(), deadlineEpochMs,
           request.allocation().has_retained_media() ? request.allocation().retained_media().SerializeAsString()
-                                                    : std::string{});
+                                                    : std::string{}, std::span<LanceCJoinedReadOwner>{},
+          closure_profile::firstExtentMigration(request));
     }
   } else {
     stage = std::make_unique<LanceBlobStageTransfer>(stream, options);
@@ -505,6 +522,17 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
 
 std::string LanceBlobStageTransfer::describeSealedInventory() const {
   if (!stage_) throw std::logic_error("Original managed Blob stage is retired");
+  if (extentMigration_) {
+    struct Returned {
+      LanceCBuffer value{};
+      ~Returned() { lance_ffi_buffer_free(value); }
+    } raw;
+    if (lance_ffi_blob_stage_extent_inventory(stage_.get(), &raw.value) != 0 ||
+        !raw.value.data || raw.value.len == 0) {
+      throw sdkFailure("Getting original extent initial inventory");
+    }
+    return std::string(reinterpret_cast<const char*>(raw.value.data), raw.value.len);
+  }
   using Inventory = protocol::v2::LanceBlobStageInventory;
   Inventory result;
   result.set_publication_intent_sha256(intent_.data(), intent_.size());
@@ -553,6 +581,102 @@ SealedBlobMember LanceBlobStageTransfer::member(uint32_t ordinal) const {
   return members_.at(ordinal);
 }
 
+std::optional<std::string> LanceBlobStageTransfer::finalizeExtent(
+    const protocol::v2::LanceBlobExtentFinalizeInput& input, const std::string& root,
+    const std::string& scope, bool observe) {
+  using namespace protocol::v2;
+  if (!stage_ || !extentMigration_ || scope.size() != 32 ||
+      input.verified_prefix_size() != static_cast<int>(info_.member_count) ||
+      input.ByteSizeLong() > 1024 * 1024) {
+    throw std::invalid_argument("Original extent requires its same live frozen prefix");
+  }
+  const auto initial = describeSealedInventory();
+  resource::FileContentDigest prefixHash;
+  prefixHash.append(initial);
+  if (input.initial_inventory_sha256() != prefixHash.finish().sha256) {
+    throw std::invalid_argument("Original extent prefix digest differs");
+  }
+  for (uint32_t ordinal = 0; ordinal < info_.member_count; ++ordinal) {
+    const auto& verified = input.verified_prefix(ordinal);
+    const auto& revision = verified.revision();
+    const auto& fact = members_.at(ordinal);
+    const auto& local = uploads_.at(ordinal);
+    const auto provider = root.starts_with("oss://") ? ExactObjectRevisionRef::PROVIDER_OSS
+        : ExactObjectRevisionRef::PROVIDER_S3;
+    const auto uri = root + "/" + fact.relativePath;
+    const auto [bucket,key] = resource::requireExactObjectLocation(provider, uri, false);
+    (void)bucket;
+    if (!local.original || !local.receipt || !verified.has_revision() ||
+        !resource::validExactObjectRevisionEnvelope(revision) ||
+        verified.relative_path() != fact.relativePath || revision.provider() != provider ||
+        revision.scope_sha256() != scope || revision.object_key() != key ||
+        revision.version_id() != local.receipt->version() || revision.size_bytes() != fact.content.size ||
+        local.receipt->uri() != uri || local.receipt->size() != fact.content.size ||
+        local.receipt->sha256() != fact.content.sha256 ||
+        verified.content_sha256().algorithm() != Checksum::ALGORITHM_SHA256 ||
+        verified.content_sha256().digest() != fact.content.sha256 ||
+        !verified.GetReflection()->GetUnknownFields(verified).empty()) {
+      throw std::invalid_argument("Extent finalization differs from its actual original provider acknowledgement");
+    }
+  }
+  const auto request = input.SerializeAsString();
+  struct Returned {
+    LanceCBuffer value{};
+    ~Returned() { lance_ffi_buffer_free(value); }
+  } response;
+  const auto* data = reinterpret_cast<const uint8_t*>(request.data());
+  const auto status = observe
+      ? lance_ffi_blob_stage_observe_extent(stage_.get(),data,request.size(),&response.value)
+      : lance_ffi_blob_stage_finalize_extent(stage_.get(),data,request.size(),&response.value);
+  if (observe && status == 1) return std::nullopt;
+  if (status != 0 || !response.value.data || response.value.len == 0) {
+    throw sdkFailure("Finalizing original extent stage");
+  }
+  std::string raw(reinterpret_cast<const char*>(response.value.data), response.value.len);
+  if (extentFinalInventory_) {
+    if (*extentFinalInventory_ != raw) throw std::runtime_error("Original extent replay changed its final inventory");
+    return raw;
+  }
+  LanceBlobStageInventory final;
+  if (!final.ParseFromString(raw) || final.SerializeAsString() != raw ||
+      final.closure_profile() != LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK ||
+      !final.has_producer_extent_root() || final.members_size() != static_cast<int>(info_.member_count + 1) ||
+      final.original_initial_inventory_sha256() != input.initial_inventory_sha256() ||
+      final.inventory_sha256().size() != 32 || final.members(final.members_size()-1).role() !=
+          LanceBlobStageInventory::Member::EXTENT_PACK) {
+    throw std::runtime_error("Original extent final inventory is not the one terminal pack");
+  }
+  for (uint32_t i=0;i<info_.member_count;++i) {
+    const auto& actual=final.members(i);const auto& previous=members_.at(i);
+    if (actual.relative_path()!=previous.relativePath || actual.role()!=static_cast<int>(previous.role) ||
+        actual.size_bytes()!=previous.content.size || actual.sha256()!=previous.content.sha256) {
+      throw std::runtime_error("Original extent changed a frozen prefix ordinal");
+    }
+  }
+  const auto& pack=final.members(final.members_size()-1);
+  LanceCBlobStageMember actual{};
+  if (lance_ffi_blob_stage_member(stage_.get(),info_.member_count,&actual)!=0 ||
+      !actual.path || actual.path_len!=pack.relative_path().size() ||
+      std::string_view(reinterpret_cast<const char*>(actual.path),actual.path_len)!=pack.relative_path() ||
+      actual.role!=static_cast<uint32_t>(pack.role()) || actual.size!=pack.size_bytes() ||
+      std::string_view(reinterpret_cast<const char*>(actual.sha256),sizeof(actual.sha256))!=pack.sha256()) {
+    throw sdkFailure("Original terminal extent member differs from its local SDK bytes");
+  }
+  auto digest=final.inventory_sha256();
+  SealedBlobMember terminal{actual.role,pack.relative_path(),{pack.sha256(),pack.size_bytes()}};
+  std::string frozen=raw;
+  members_.push_back(std::move(terminal));uploads_.emplace_back();
+  extentFinalDigest_=std::move(digest);extentFinalInventory_=std::move(frozen);
+  return raw;
+}
+
+void LanceBlobStageTransfer::requireCompleteExtent() const {
+  if (extentMigration_ && (!extentFinalInventory_ || uploads_.size()!=info_.member_count+1 ||
+                          !uploads_.back().receipt)) {
+    throw std::invalid_argument("Original extent cannot retire without the actual terminal provider acknowledgement");
+  }
+}
+
 void LanceBlobStageTransfer::transfer(OriginalBlobMember& original, resource::ScopedArtifactStorage& storage,
     facebook::velox::memory::MemoryPool& pool, resource::TaskObjectReadBudget& budget, std::span<char> scratch) {
   original.requireCurrent();
@@ -576,8 +700,12 @@ void LanceBlobStageTransfer::transfer(OriginalBlobMember& original, resource::Sc
 
 void LanceBlobStageTransfer::requireMemberIntent(const BlobMemberIntent& intent) const {
   const auto value = member(intent.ordinal);
-  if (intent.intent != intent_ ||
-      !std::equal(intent.inventory.begin(), intent.inventory.end(), info_.inventory_sha256) ||
+  const bool digestMatches = intent.ordinal < info_.member_count
+      ? std::equal(intent.inventory.begin(), intent.inventory.end(), info_.inventory_sha256)
+      : extentMigration_ && extentFinalInventory_ && extentFinalDigest_.size()==32 &&
+          std::equal(intent.inventory.begin(), intent.inventory.end(), extentFinalDigest_.begin(),
+                     [](uint8_t a,char b){return a==static_cast<uint8_t>(b);});
+  if (intent.intent != intent_ || !digestMatches ||
       value.role != intent.role || value.relativePath != intent.relativePath ||
       value.content != intent.content) {
     throw std::invalid_argument("Original reservation does not describe this sealed SDK member");

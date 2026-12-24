@@ -1,7 +1,9 @@
-//! Test-only compressed sparse member nodes and bounded immutable pages.
+//! Bounded compressed sparse member nodes and immutable pages.
+//! Structural profile evidence only; not an admitted provider read.
 //! Original receipt/range authority is supplied by the accepted pack owner.
 use super::member_root::{self as proof, Hash, Member};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 const MAGIC: &[u8] = b"pangrova.lance.managed-blob.member-page.candidate.v1\0";
 const DEPTH: u16 = 256;
@@ -9,6 +11,7 @@ const MAX_PAGES: usize = 64;
 const MAX_NODES: usize = 32;
 const MAX_PAGE: usize = 64 * 1024;
 const MAX_PACK: usize = 1024 * 1024;
+const MAX_PRIOR_PAGES: usize = 128;
 
 fn digest(bytes:&[u8])->Hash { Sha256::digest(bytes).into() }
 fn masked(mut key:Hash,depth:u16)->Hash {
@@ -33,10 +36,18 @@ enum Location {
     Local { page:u16,slot:u16 },
     Prior { receipt:Hash,version:u64,offset:u64,bytes:u32,page_sha:Hash,page:u16,slot:u16 },
 }
+/// Original prior immutable node reference. The caller must resolve and authenticate
+/// this exact old receipt/range and prove reachability from its accepted prior root.
+#[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub(super) struct MemberPriorRef {
+    pub scope:Hash,pub receipt:Hash,pub version:u64,pub offset:u64,pub bytes:u32,
+    pub page_sha:Hash,pub page:u16,pub slot:u16,pub prefix:Hash,pub depth:u16,
+    pub tree:Hash,pub content:Hash,
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub(super) struct Link { prefix:Hash,depth:u16,tree:Hash,content:Hash,location:Location }
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum Node { Leaf(Member), Branch { depth:u16,left:Link,right:Link } }
+enum Node { Leaf(Member), LegacyLeaf(Member), Branch { depth:u16,left:Link,right:Link } }
 
 struct Cursor<'a>{bytes:&'a[u8],at:usize}
 impl<'a> Cursor<'a> {
@@ -82,11 +93,30 @@ impl Link {
         let link=Self{prefix,depth,tree,content,location};link.canonical().then_some(link)
     }
     pub(super) fn root_digest(&self)->Option<Hash>{lift(self.prefix,self.depth,self.tree,0)}
+    pub(super) fn local_root_bytes(&self) -> Option<Vec<u8>> {
+        if !matches!(self.location, Location::Local{..}) { return None; }
+        let mut out=Vec::new();self.encode(&mut out)?;Some(out)
+    }
+    pub(super) fn decode_local_root(bytes: &[u8]) -> Option<Self> {
+        let mut c=Cursor{bytes,at:0};let link=Self::decode(&mut c)?;
+        (c.end() && matches!(link.location,Location::Local{..}) && link.local_root_bytes()?==bytes).then_some(link)
+    }
+    fn prior_reference(&self,scope:Hash)->Option<MemberPriorRef>{
+        match self.location {
+            Location::Prior{receipt,version,offset,bytes,page_sha,page,slot}=>Some(MemberPriorRef{
+                scope,receipt,version,offset,bytes,page_sha,page,slot,prefix:self.prefix,depth:self.depth,
+                tree:self.tree,content:self.content}),
+            _=>None,
+        }
+    }
+    pub(super) fn local_page(&self) -> Option<u16> {
+        match self.location { Location::Local{page,..} => Some(page), _=>None }
+    }
 }
 impl Node {
     fn semantic(&self,scope:Hash)->Option<(Hash,u16,Hash)> {
         match self {
-            Self::Leaf(m)=>Some((proof::key(scope,&m.relative_path)?,DEPTH,proof::leaf(scope,m)?)),
+            Self::Leaf(m)|Self::LegacyLeaf(m)=>Some((proof::key(scope,&m.relative_path)?,DEPTH,proof::leaf(scope,m)?)),
             Self::Branch{depth,left,right}=>{
                 if *depth>=DEPTH || left.depth<=*depth || right.depth<=*depth
                     || common(left.prefix,right.prefix,*depth+1)!=*depth
@@ -101,8 +131,8 @@ impl Node {
     fn encode(&self,scope:Hash)->Option<Vec<u8>> {
         self.semantic(scope)?;let mut out=Vec::new();
         match self {
-            Self::Leaf(m)=>{
-                out.push(1);out.extend_from_slice(&(m.relative_path.len() as u16).to_be_bytes());
+            Self::Leaf(m)|Self::LegacyLeaf(m)=>{
+                out.push(if matches!(self,Self::LegacyLeaf(_)){3}else{1});out.extend_from_slice(&(m.relative_path.len() as u16).to_be_bytes());
                 out.extend_from_slice(m.relative_path.as_bytes());out.push(m.role);
                 out.extend_from_slice(&m.created_version.to_be_bytes());out.extend_from_slice(&m.created_intent);
                 out.extend_from_slice(&m.size.to_be_bytes());out.extend_from_slice(&m.receipt);
@@ -115,9 +145,10 @@ impl Node {
     fn decode(scope:Hash,bytes:&[u8])->Option<Self> {
         let mut c=Cursor{bytes,at:0};
         let n=match c.u8()? {
-            1=>{let len=c.u16()? as usize;let relative_path=std::str::from_utf8(c.take(len)?).ok()?.to_string();
-                Self::Leaf(Member{relative_path,role:c.u8()?,created_version:c.u64()?,created_intent:c.hash()?,
-                    size:c.u64()?,receipt:c.hash()?})}
+            kind @ (1|3)=>{let len=c.u16()? as usize;let relative_path=std::str::from_utf8(c.take(len)?).ok()?.to_string();
+                let member=Member{relative_path,role:c.u8()?,created_version:c.u64()?,created_intent:c.hash()?,
+                    size:c.u64()?,receipt:c.hash()?};
+                if kind==3 {Self::LegacyLeaf(member)}else{Self::Leaf(member)}}
             2=>Self::Branch{depth:c.u16()?,left:Link::decode(&mut c)?,right:Link::decode(&mut c)?},
             _=>return None,
         };
@@ -136,6 +167,7 @@ impl Page {
         for (slot,node) in self.nodes.iter().enumerate() {
             match node {
                 Node::Leaf(m) if m.created_version!=self.version || m.created_intent!=self.intent=>return None,
+                Node::LegacyLeaf(m) if m.created_version>=self.version=>return None,
                 Node::Branch{left,right,..}=>for link in [left,right] {
                     match &link.location {
                         Location::Local{page,slot:other} if *page>self.index || (*page==self.index && *other as usize>=slot)=>return None,
@@ -166,6 +198,7 @@ impl Page {
         Some(Link{prefix,depth,tree,content:digest(&node.encode(self.scope)?),
             location:Location::Local{page:self.index,slot}})
     }
+    pub(super) fn has_legacy_import(&self)->bool { self.nodes.iter().any(|n|matches!(n,Node::LegacyLeaf(_))) }
     pub(super) fn verifies_root(&self,link:&Link)->bool {
         match &link.location { Location::Local{page,slot}=>*page==self.index && self.matches(*slot,link),
             _=>false }
@@ -183,9 +216,16 @@ pub(super) struct PriorPage { receipt:Hash,offset:u64,bytes:u32,page_sha:Hash,pa
 impl PriorPage {
     pub(super) fn reopen(receipt:Hash,offset:u64,bytes:&[u8],scope:Hash,version:u64,intent:Hash,index:u16,
             expected:Hash)->Option<Self> {
-        offset.checked_add(bytes.len() as u64)?;
+        if offset.checked_add(bytes.len() as u64)? > MAX_PACK as u64 {return None}
         Some(Self{receipt,offset,bytes:bytes.len().try_into().ok()?,page_sha:expected,
             page:Page::decode(bytes,scope,version,intent,index,expected)?})
+    }
+    pub(super) fn verifies_prior(&self,expected:&MemberPriorRef)->bool {
+        if self.page.scope!=expected.scope||self.receipt!=expected.receipt||self.page.version!=expected.version
+            ||self.offset!=expected.offset||self.bytes!=expected.bytes||self.page_sha!=expected.page_sha
+            ||self.page.index!=expected.page{return false}
+        self.page.link(expected.slot).is_some_and(|actual|actual.prefix==expected.prefix
+            &&actual.depth==expected.depth&&actual.tree==expected.tree&&actual.content==expected.content)
     }
     fn prior_link(&self,link:&Link,slot:u16)->Option<Link> {
         if !self.page.matches(slot,link){return None}
@@ -202,12 +242,98 @@ pub(super) fn retain(root:&Link,pages:&[PriorPage],receipt:Hash,scope:Hash,versi
     prior.prior_link(root,slot)
 }
 
+/// Verify every bounded root-reachable local child against its actual typed page/slot.
+/// Only a distinct original accepted verifier may attest a prior reference.
+pub(super) fn verify_local_graph(scope:Hash,version:u64,intent:Hash,pages:&[Page],root:&Link,
+        mut verify_prior:impl FnMut(&MemberPriorRef)->bool)->Option<()> {
+    if pages.is_empty()||pages.len()>MAX_PAGES{return None}
+    for (i,page) in pages.iter().enumerate(){
+        if page.scope!=scope||page.version!=version||page.intent!=intent||page.index as usize!=i{
+            return None
+        }
+        page.encode()?;
+    }
+    if !matches!(root.location,Location::Local{..}){return None}
+    let mut local=BTreeSet::new();let mut previous=BTreeSet::new();
+    fn visit(link:&Link,scope:Hash,version:u64,pages:&[Page],local:&mut BTreeSet<(u16,u16)>,
+            previous:&mut BTreeSet<(Hash,u64,u16,u16)>,verify_prior:&mut impl FnMut(&MemberPriorRef)->bool)->Option<()> {
+        match link.location {
+            Location::Local{page,slot}=>{
+                let p=pages.get(page as usize)?;
+                if !p.matches(slot,link)||!local.insert((page,slot)){return None}
+                if let Node::Branch{left,right,..}=p.nodes.get(slot as usize)? {
+                    visit(left,scope,version,pages,local,previous,verify_prior)?;
+                    visit(right,scope,version,pages,local,previous,verify_prior)?;
+                }
+            }
+            Location::Prior{receipt,version:old_version,page,slot,..}=>{
+                let exact=link.prior_reference(scope)?;
+                if old_version>=version||!previous.insert((receipt,old_version,page,slot))
+                    ||!verify_prior(&exact){return None}
+            }
+        }
+        Some(())
+    }
+    visit(root,scope,version,pages,&mut local,&mut previous,&mut verify_prior)?;
+    (local.len()==pages.iter().map(|p|p.nodes.len()).sum::<usize>()).then_some(())
+}
+
 #[derive(Clone)]
 pub(super) struct Plan { scope:Hash,version:u64,intent:Hash,pages:Vec<Page>,limit:usize,encoded_bytes:usize,
     new_members:u16,new_bytes:u64,last_root:Option<Link> }
 impl Plan {
     pub(super) fn new(scope:Hash,version:u64,intent:Hash,limit:usize)->Option<Self> {
         (version>0 && limit>0 && limit<=MAX_PACK).then_some(Self{scope,version,intent,pages:Vec::new(),limit,encoded_bytes:0,new_members:0,new_bytes:0,last_root:None})
+    }
+    /// Only the first bounded, independently verified legacy conversion may import
+    /// historical creator identities. The original caller supplies the exact retained
+    /// complete roster; later additions must use the new original intent/version.
+    pub(super) fn from_verified_legacy(scope:Hash,version:u64,intent:Hash,limit:usize,
+            old:&[Member])->Option<(Self,Link)> {
+        if version<2 || old.is_empty() || old.len()>256 || old.windows(2)
+            .any(|w|w[0].relative_path>=w[1].relative_path){return None}
+        let mut bytes=0_u64;
+        let mut plan=Self::new(scope,version,intent,limit)?;
+        let mut root=None;
+        for m in old {
+            if m.created_version>=version || proof::leaf(scope,m).is_none(){return None}
+            bytes=bytes.checked_add(m.size)?;
+            if bytes>256*1024*1024{return None}
+            root=Some(match root {
+                None=>plan.push(Node::LegacyLeaf(m.clone()))?,
+                Some(link)=>plan.insert_inner(link,m,&[],true)?,
+            });
+        }
+        let root=root?;plan.last_root=Some(root.clone());
+        Some((plan,root))
+    }
+    /// Deterministic compacted final pack: remove intermediate COW nodes that
+    /// are no longer reachable, remap exact local slots/content, and preserve
+    /// independent sparse semantic root. Prior links are not copied or guessed.
+    pub(super) fn finalize(&self,root:&Link)->Option<(Vec<Vec<u8>>,Link)> {
+        if self.last_root.as_ref()!=Some(root){return None}
+        let mut out=Self::new(self.scope,self.version,self.intent,self.limit)?;
+        let mut visited=BTreeSet::new();
+        fn copy(old:&Plan,out:&mut Plan,link:&Link,visited:&mut BTreeSet<(u16,u16)>)->Option<Link>{
+            match link.location {
+                Location::Prior{version,..}=>{
+                    if version>=old.version{return None}Some(link.clone())
+                }
+                Location::Local{page,slot}=>{
+                    let p=old.pages.get(page as usize)?;
+                    if !p.matches(slot,link)||!visited.insert((page,slot)){return None}
+                    let node=match p.nodes.get(slot as usize)?.clone(){
+                        Node::Branch{depth,left,right}=>Node::Branch{depth,
+                            left:copy(old,out,&left,visited)?,right:copy(old,out,&right,visited)?},
+                        node=>node,
+                    };
+                    out.push(node)
+                }
+            }
+        }
+        let compact=copy(self,&mut out,root,&mut visited)?;
+        if !matches!(compact.location,Location::Local{..})||compact.root_digest()!=root.root_digest(){return None}
+        Some((out.bytes()?,compact))
     }
     pub(super) fn bytes(&self)->Option<Vec<Vec<u8>>> {
         let pages=self.pages.iter().map(Page::encode).collect::<Option<Vec<_>>>()?;
@@ -235,6 +361,20 @@ impl Plan {
         last.link((last.nodes.len()-1) as u16)
     }
 
+    fn unique_prior_pages(&self,old:&[PriorPage])->bool {
+        if old.len()>MAX_PRIOR_PAGES{return false}
+        for (i,p) in old.iter().enumerate() {
+            if p.page.scope!=self.scope || p.page.version>=self.version ||
+                old[..i].iter().any(|q|q.receipt==p.receipt &&
+                    (q.page.version!=p.page.version || q.page.intent!=p.page.intent ||
+                     q.page.index==p.page.index ||
+                     (q.offset<p.offset+u64::from(p.bytes) && p.offset<q.offset+u64::from(q.bytes)))) {
+                return false
+            }
+        }
+        true
+    }
+
     fn load(&self,link:&Link,old:&[PriorPage])->Option<Node> {
         match &link.location {
             Location::Local{page,slot}=>{
@@ -260,29 +400,29 @@ impl Plan {
             }
         }
     }
-    fn insert_inner(&mut self,root:Link,member:&Member,old:&[PriorPage])->Option<Link> {
+    fn insert_inner(&mut self,root:Link,member:&Member,old:&[PriorPage],legacy:bool)->Option<Link> {
         let k=proof::key(self.scope,&member.relative_path)?;
         let node=self.load(&root,old)?;let split=common(root.prefix,k,root.depth);
         if split<root.depth {
-            let new=self.push(Node::Leaf(member.clone()))?;
+            let new=self.push(if legacy {Node::LegacyLeaf(member.clone())}else{Node::Leaf(member.clone())})?;
             let (left,right)=if proof::bit(&k,split as usize){(root,new)}else{(new,root)};
             return self.push(Node::Branch{depth:split,left,right})
         }
         let Node::Branch{depth,mut left,mut right}=node else{return None};
-        if proof::bit(&k,depth as usize){right=self.insert_inner(right,member,old)?}
-        else{left=self.insert_inner(left,member,old)?}
+        if proof::bit(&k,depth as usize){right=self.insert_inner(right,member,old,legacy)?}
+        else{left=self.insert_inner(left,member,old,legacy)?}
         self.push(Node::Branch{depth,left,right})
     }
     pub(super) fn insert(&mut self,root:Option<Link>,member:&Member,old:&[PriorPage])->Option<Link> {
         let new_bytes=self.new_bytes.checked_add(member.size)?;
         if member.created_version!=self.version || member.created_intent!=self.intent
-            || (self.new_members>0 && root!=self.last_root) || self.new_members>=256 || new_bytes>256*1024*1024 {
+            || !self.unique_prior_pages(old) || (self.last_root.is_some() && root!=self.last_root) || self.new_members>=256 || new_bytes>256*1024*1024 {
             return None
         }
         // Preflight bounded private bytes; nothing is published on failure.
         let mut trial=self.clone();
         let result=match root{None=>trial.push(Node::Leaf(member.clone()))?,
-            Some(root)=>trial.insert_inner(root,member,old)?};
+            Some(root)=>trial.insert_inner(root,member,old,false)?};
         trial.new_members+=1;trial.new_bytes=new_bytes;trial.last_root=Some(result.clone());
         *self=trial;Some(result)
     }
@@ -329,17 +469,26 @@ fn multiple_pages_and_two_prior_pack_versions_reopen_without_roster_recopy() {
     let mut old=Plan::new(scope,1,v1,MAX_PACK).unwrap();let mut root=None;
     for m in &members {root=Some(old.insert(root,m,&[]).unwrap());}
     let root=root.unwrap();assert_eq!(root.root_digest(),Some(Reference::build(scope,1,v1,&members).unwrap().root.tree_digest()));
-    let bytes=old.bytes().unwrap();assert!(bytes.len()>1);
+    let (bytes,root)=old.finalize(&root).unwrap();assert!(bytes.len()>1);
+    let pages=bytes.iter().enumerate().map(|(i,p)|Page::decode(p,scope,1,v1,i as u16,digest(p)).unwrap()).collect::<Vec<_>>();
+    assert!(verify_local_graph(scope,1,v1,&pages,&root,|_|false).is_some());
     let r1=digest(b"original prior receipt1");let mut offset=0u64;let mut prior=Vec::new();
     for (i,page) in bytes.iter().enumerate(){
         prior.push(PriorPage::reopen(r1,offset,page,scope,1,v1,i as u16,digest(page)).unwrap());offset+=page.len() as u64;
     }
     let root=retain(&root,&prior,r1,scope,1,v1).unwrap();
+    let mut duplicated=prior.clone();duplicated.push(prior[0].clone());
     let m=make("data/new-a".into(),2,v2);let mut next=Plan::new(scope,2,v2,MAX_PACK).unwrap();
+    assert!(next.insert(Some(root.clone()),&m,&duplicated).is_none());
+    assert!(next.bytes().unwrap().is_empty());
     let root=next.insert(Some(root),&m,&prior).unwrap();members.push(m);
     assert_eq!(root.root_digest(),Some(Reference::build(scope,2,v2,&members).unwrap().root.tree_digest()));
+    let (new_bytes,root)=next.finalize(&root).unwrap();
+    let pages=new_bytes.iter().enumerate().map(|(i,p)|Page::decode(p,scope,2,v2,i as u16,digest(p)).unwrap()).collect::<Vec<_>>();
+    assert!(verify_local_graph(scope,2,v2,&pages,&root,|_|false).is_none());
+    assert!(verify_local_graph(scope,2,v2,&pages,&root,|r|prior.iter().filter(|p|p.verifies_prior(r)).count()==1).is_some());
     let r2=digest(b"original prior receipt2");let mut offset=0u64;
-    for (i,page) in next.bytes().unwrap().iter().enumerate(){
+    for (i,page) in new_bytes.iter().enumerate(){
         prior.push(PriorPage::reopen(r2,offset,page,scope,2,v2,i as u16,digest(page)).unwrap());offset+=page.len() as u64;
     }
     let root=retain(&root,&prior,r2,scope,2,v2).unwrap();
@@ -347,7 +496,14 @@ fn multiple_pages_and_two_prior_pack_versions_reopen_without_roster_recopy() {
     let root=third.insert(Some(root),&m,&prior).unwrap();members.push(m);
     assert_eq!(root.root_digest(),Some(Reference::build(scope,3,v3,&members).unwrap().root.tree_digest()));
     // New immutable bytes contain only the new path, not 49 inherited leaves.
-    assert!(third.bytes().unwrap().iter().map(Vec::len).sum::<usize>()<bytes.iter().map(Vec::len).sum());
+    let (third_bytes,root)=third.finalize(&root).unwrap();
+    let pages=third_bytes.iter().enumerate().map(|(i,p)|Page::decode(p,scope,3,v3,i as u16,digest(p)).unwrap()).collect::<Vec<_>>();
+    assert!(verify_local_graph(scope,3,v3,&pages,&root,|r|prior.iter().filter(|p|p.verifies_prior(r)).count()==1).is_some());
+    assert!(verify_local_graph(scope,3,v3,&pages,&root,|r|{
+        let mut altered=r.clone();altered.content[0]^=1;
+        prior.iter().any(|p|p.verifies_prior(&altered))
+    }).is_none());
+    assert!(third_bytes.iter().map(Vec::len).sum::<usize>()<bytes.iter().map(Vec::len).sum());
 }
 
 #[test]
@@ -377,4 +533,63 @@ fn wrong_same_version_intent_cannot_enter_page_plan() {
     let foreign=Member{relative_path:"data/b".into(),created_intent:digest(b"foreign intent"),..a};
     assert!(plan.insert(Some(root),&foreign,&[]).is_none());
     assert_eq!(plan.bytes().unwrap(),before);
+}
+
+#[test]
+fn explicit_legacy_conversion_preserves_original_creator_and_current_intent() {
+    use proof::Reference;
+    let scope=digest(b"scope");let old_intent=digest(b"old intent");let current=digest(b"current");
+    let a=Member{relative_path:"data/part=1.lance".into(),role:3,created_version:1,created_intent:old_intent,
+        size:40,receipt:digest(b"old exact receipt")};
+    let b=Member{relative_path:"data/part=2.lance".into(),role:3,created_version:2,created_intent:digest(b"second intent"),
+        size:45,receipt:digest(b"second exact receipt")};
+    let new=Member{relative_path:"data/part=3.lance".into(),role:3,created_version:3,created_intent:current,
+        size:50,receipt:digest(b"new exact receipt")};
+    let old=[a.clone(),b.clone()];
+    let (mut plan,root)=Plan::from_verified_legacy(scope,3,current,MAX_PACK,&old).unwrap();
+    assert_eq!(root.root_digest(),Some(Reference::build(scope,3,current,&old).unwrap().root.tree_digest()));
+    let before=plan.bytes().unwrap();
+    assert!(plan.insert(None,&new,&[]).is_none());
+    assert!(plan.insert(Some(root.clone()),&a,&[]).is_none());
+    assert_eq!(plan.bytes().unwrap(),before);
+    let root=plan.insert(Some(root),&new,&[]).unwrap();
+    assert_eq!(root.root_digest(),Some(Reference::build(scope,3,current,&[a.clone(),b.clone(),new]).unwrap().root.tree_digest()));
+    assert!(Plan::from_verified_legacy(scope,3,current,MAX_PACK,&[b.clone(),a.clone()]).is_none());
+    assert!(Plan::from_verified_legacy(scope,3,current,MAX_PACK,&[a.clone(),a]).is_none());
+    let page=plan.bytes().unwrap().remove(0);
+    assert!(Page::decode(&page,scope,3,current,0,digest(&page)).is_some());
+}
+
+#[test]
+fn compacted_graph_requires_exact_actual_local_edges_and_no_dead_nodes() {
+    let scope=digest(b"graph scope");let intent=digest(b"graph intent");
+    let make=|i:u16|Member{relative_path:format!("data/part={i:04}.lance"),role:3,created_version:2,
+        created_intent:intent,size:100,receipt:digest(&i.to_be_bytes())};
+    let mut plan=Plan::new(scope,2,intent,MAX_PACK).unwrap();let mut root=None;
+    for i in 0..24 {root=Some(plan.insert(root,&make(i),&[]).unwrap());}
+    let root=root.unwrap();
+    // Original mutable COW planning retains dead intermediate nodes; only
+    // compacted immutable encoding is admissible in the combined pack.
+    assert!(verify_local_graph(scope,2,intent,&plan.pages,&root,|_|false).is_none());
+    let (bytes,root)=plan.finalize(&root).unwrap();assert!(bytes.len()>1);
+    let pages=bytes.iter().enumerate().map(|(i,p)|Page::decode(p,scope,2,intent,i as u16,digest(p)).unwrap())
+        .collect::<Vec<_>>();
+    assert!(verify_local_graph(scope,2,intent,&pages,&root,|_|false).is_some());
+    assert!(verify_local_graph(scope,2,intent,&pages[1..],&root,|_|false).is_none());
+    let Location::Local{page,slot}=root.location else{panic!("expected local root")};
+    let mut invalid=pages.clone();
+    if let Node::Branch{left,..}=&mut invalid[page as usize].nodes[slot as usize] {
+        // This is an earlier, canonically encodable, but wrong actual target.
+        left.location=Location::Local{page:0,slot:0};
+        left.content[0]^=1;
+    }else{panic!("expected root branch")}
+    let wrong=invalid[page as usize].link(slot).unwrap();
+    assert!(invalid[page as usize].encode().is_some());
+    assert!(invalid[page as usize].verifies_root(&wrong));
+    assert!(verify_local_graph(scope,2,intent,&invalid,&wrong,|_|false).is_none());
+    let mut invalid=pages.clone();
+    if let Node::Branch{left,..}=&mut invalid[page as usize].nodes[slot as usize] {
+        left.location=Location::Local{page,slot};
+    }
+    assert!(invalid[page as usize].encode().is_none()); // local self/cycle
 }

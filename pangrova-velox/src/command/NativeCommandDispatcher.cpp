@@ -1141,6 +1141,8 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
       break;
     case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE:
     case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE:
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_FINALIZE_EXTENT:
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT:
     case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE:
       resp = NativeDatasetControl::controlBlobStage(cmd, globalVeloxMemoryGovernor());
       break;

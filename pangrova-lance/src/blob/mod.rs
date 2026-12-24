@@ -24,20 +24,26 @@ mod segment_manifest;
 #[cfg(feature = "official-candidate")]
 mod segment_tree_seal;
 
-#[cfg(all(feature = "official-candidate", test))]
+#[cfg(feature = "official-candidate")]
 mod hierarchical_extent;
 
 #[cfg(all(feature = "official-candidate", test))]
 mod extent_pack;
 
-#[cfg(all(feature = "official-candidate", test))]
+#[cfg(feature = "official-candidate")]
 mod member_root;
 
-#[cfg(all(feature = "official-candidate", test))]
+#[cfg(feature = "official-candidate")]
 mod member_page;
+
+#[cfg(feature = "official-candidate")]
+mod extent_directory;
 
 #[cfg(feature = "official-candidate")]
 pub(crate) mod stage_lease;
 
 #[cfg(feature = "official-candidate")]
 pub(crate) mod retained_source;
+
+#[cfg(feature = "official-candidate")]
+pub(crate) mod extent_stage;

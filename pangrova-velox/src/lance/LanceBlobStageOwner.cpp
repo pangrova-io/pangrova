@@ -35,7 +35,8 @@ std::string LanceBlobStageOwner::prepare(const LanceBlobStageInvocation& origina
   if (original.executionId.empty() || !invocationNonce(original.invocationId) ||
       original.requestSha256 != hash.finish().sha256 || original.tenant.empty() || original.tenant != tenant ||
       original.catalogIdentity != catalog.SerializeAsString() || original.datasetUri.empty() ||
-      original.storageScopeSha256.size() != 32) {
+      original.storageScopeSha256.size() != 32 ||
+      original.closureProfile != static_cast<uint32_t>(request.closure_profile())) {
     throw std::invalid_argument("Managed Blob stage differs from its original V269 invocation");
   }
   for (const auto& winner : request.winners()) {
@@ -87,7 +88,20 @@ void LanceBlobStageOwner::withStage(const LanceBlobStageInvocation& original,
   slot_.withStage(original, operation);
 }
 
+std::optional<std::string> LanceBlobStageOwner::finalizeExtent(const LanceBlobStageInvocation& original,
+    const protocol::v2::LanceBlobExtentFinalizeInput& input, bool observe) {
+  if (!slot_.observe(original)) return std::nullopt;
+  std::optional<std::string> result;
+  slot_.withStage(original,[&](auto& stage){
+    result=stage.finalizeExtent(input,original.datasetUri,original.storageScopeSha256,observe);
+  });
+  return result;
+}
+
 bool LanceBlobStageOwner::retire(const LanceBlobStageInvocation& original) {
+  if (original.closureProfile == 2 && slot_.observe(original)) {
+    slot_.withStage(original,[](auto& stage){stage.requireCompleteExtent();});
+  }
   return slot_.retire(original);
 }
 

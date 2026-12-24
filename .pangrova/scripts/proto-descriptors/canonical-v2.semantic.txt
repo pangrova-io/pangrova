@@ -6158,6 +6158,13 @@ file {
     field { name: "root_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "rootSha256" }
   }
   message_type {
+    name: "LanceBlobLegacyMemberOrigin"
+    field { name: "relative_path" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "relativePath" }
+    field { name: "role" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "role" }
+    field { name: "created_version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "createdVersion" }
+    field { name: "created_intent_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "createdIntentSha256" }
+  }
+  message_type {
     name: "LanceBlobAppendBase"
     field { name: "snapshot" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "snapshot" }
     field { name: "receipts" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "receipts" }
@@ -6171,6 +6178,7 @@ file {
     field { name: "closure_profile" number: 10 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceSourceClosureProfile" json_name: "closureProfile" }
     field { name: "extent_root" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobExtentRoot" json_name: "extentRoot" }
     field { name: "extent_pack" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "extentPack" }
+    field { name: "legacy_origins" number: 13 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobLegacyMemberOrigin" json_name: "legacyOrigins" }
     oneof_decl { name: "_blob_field_id" }
   }
   message_type {
@@ -6203,6 +6211,12 @@ file {
     field { name: "dataset_uri" number: 12 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "datasetUri" }
     field { name: "exact_revision_scope_sha256" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "exactRevisionScopeSha256" }
     field { name: "closure_profile" number: 14 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceSourceClosureProfile" json_name: "closureProfile" }
+    field { name: "extent_finalize" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobExtentFinalizeInput" json_name: "extentFinalize" }
+  }
+  message_type {
+    name: "LanceBlobExtentFinalizeInput"
+    field { name: "initial_inventory_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "initialInventorySha256" }
+    field { name: "verified_prefix" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "verifiedPrefix" }
   }
   message_type {
     name: "LanceBlobStageControlResult"
@@ -6310,6 +6324,9 @@ file {
     field { name: "producer_tree_seal" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobRowTreeSeal" json_name: "producerTreeSeal" }
     field { name: "closure_profile" number: 15 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceSourceClosureProfile" json_name: "closureProfile" }
     field { name: "producer_extent_root" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobExtentRoot" json_name: "producerExtentRoot" }
+    field { name: "producer_extent_row_root_sha256" number: 17 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "producerExtentRowRootSha256" }
+    field { name: "original_initial_inventory_sha256" number: 18 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalInitialInventorySha256" }
+    field { name: "verified_prefix_receipts_sha256" number: 19 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "verifiedPrefixReceiptsSha256" }
     nested_type {
       name: "Member"
       field { name: "role" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceBlobStageInventory.Member.Role" json_name: "role" }
@@ -6539,6 +6556,8 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL" number: 56 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE" number: 57 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_REALTIME_MERGE" number: 58 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_FINALIZE_EXTENT" number: 59 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT" number: 60 }
     reserved_range { start: 2 end: 2 }
     reserved_name: "RUNTIME_COMMAND_TYPE_UPDATE_RESOURCE_GRANT"
   }

@@ -154,6 +154,10 @@ public final class LanceBlobCandidateCodec {
         LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
                 stage);
         var selection = request.getSelection();
+        if (selection.getClosureProfileValue() == 2) {
+            requireExtentRequest(request);
+            return;
+        }
         LanceBlobExtentProfile.requireLegacyCandidate(selection);
         if (!request.hasSelection() || !selection.hasInventory() || !selection.hasManifest()
                 || !selection.hasTransaction() || selection.getRetirementResponseSha256().size() != 32
@@ -232,6 +236,140 @@ public final class LanceBlobCandidateCodec {
             NativeDatasetReadReceiptCodec.digest(media.getRangeSha256());
         }
         requireMembers(request);
+    }
+
+    /** First conversion remains a complete independently reopened original legacy APPEND. */
+    private static void requireExtentRequest(LanceBlobCandidateObserveRequest request) {
+        var stage = request.getStage();
+        var selection = request.getSelection();
+        var inventory = LanceBlobExtentStageSeal.storedInventory(selection.getInventory().toByteArray());
+        if (stage.getClosureProfileValue() != 2 || !selection.hasAppendBase() || !selection.hasManifest()
+                || !selection.hasTransaction() || !selection.hasExtentPack() || selection.hasSegmentManifest()
+                || selection.hasRetainedMedia() || selection.hasRetainedFile()
+                || !selection.getUnknownFields().asMap().isEmpty()
+                || !inventory.hasProducerExtentRoot() || inventory.getBlobFieldIdsCount() != 1
+                || inventory.getRows() <= 0 || inventory.getRows() > MAX_ROWS
+                || selection.getRetirementResponseSha256().size() != 32
+                || selection.getMetadataBudgetBytes() < 64 * 1024
+                || selection.getMetadataBudgetBytes() > MAX_METADATA_BYTES
+                || inventory.getMembersCount() != selection.getDataAndMediaCount() + 3
+                || selection.getDataAndMediaCount() == 0 || selection.getDataAndMediaCount() > MAX_DATA_MEMBERS
+                || !inventory.getPublicationIntentSha256().equals(stage.getPublicationIntentSha256())) {
+            throw new IllegalArgumentException("Invalid bounded original extent candidate");
+        }
+        var prior = LanceBlobExtentProfile.requireMigrationParent(selection.getAppendBase(), stage.getCatalog(),
+                stage.getDatasetUri(), HexFormat.of().formatHex(stage.getExactRevisionScopeSha256().toByteArray()));
+        var root = inventory.getProducerExtentRoot();
+        LanceBlobExtentProfile.requireSuccessorRoot(root, prior.snapshot(),
+                HexFormat.of().formatHex(stage.getPublicationIntentSha256().toByteArray()));
+        if (!prior.snapshot().tenant().equals(stage.getSecurity().getTenantId())
+                || root.getRows() != inventory.getRows() || root.getRows() <= prior.rows()
+                || root.getBlobFieldId() != inventory.getBlobFieldIds(0)
+                || root.getVersion() != inventory.getVersion()
+                || !root.getParentPackSha256().isEmpty()
+                || !root.getRowRootSha256().equals(inventory.getProducerExtentRowRootSha256())
+                || root.getDataObjects() != prior.members().size() + selection.getDataAndMediaCount()) {
+            throw new IllegalArgumentException("Extent candidate differs from its exact legacy parent");
+        }
+        requireExtentMembers(request, prior);
+    }
+
+    private static void requireExtentMembers(LanceBlobCandidateObserveRequest request, LanceBlobAppendParent prior) {
+        var selection = request.getSelection();
+        var inventory = selection.getInventory();
+        var data = selection.getDataAndMediaList().iterator();
+        var prefix = org.pangrova.protocol.v2.LanceBlobExtentFinalizeInput.newBuilder()
+                .setInitialInventorySha256(inventory.getOriginalInitialInventorySha256());
+        long metadata = 0;
+        long bytes = 0;
+        int manifests = 0;
+        int transactions = 0;
+        ByteString previous = ByteString.EMPTY;
+        int terminal = inventory.getMembersCount() - 1;
+        for (int ordinal = 0; ordinal < inventory.getMembersCount(); ordinal++) {
+            var member = inventory.getMembers(ordinal);
+            if (ordinal < terminal
+                    && ByteString.unsignedLexicographicalComparator().compare(
+                            previous, member.getRelativePathBytes()) >= 0) {
+                throw new IllegalArgumentException("Extent candidate changed original prefix order");
+            }
+            previous = member.getRelativePathBytes();
+            LanceReadObjectReceipt receipt;
+            switch (member.getRole()) {
+                case MANIFEST -> {
+                    receipt = selection.getManifest();
+                    manifests++;
+                }
+                case TRANSACTION -> {
+                    receipt = selection.getTransaction();
+                    transactions++;
+                }
+                case DATA, MEDIA -> {
+                    if (!data.hasNext()) throw new IllegalArgumentException("Missing extent candidate receipt");
+                    receipt = data.next();
+                    bytes = Math.addExact(bytes, member.getSizeBytes());
+                    if (prior.members().stream().anyMatch(old -> old.uri().equals(
+                            request.getStage().getDatasetUri() + "/" + member.getRelativePath()))) {
+                        throw new IllegalArgumentException("Extent candidate replaces original retained member");
+                    }
+                }
+                case EXTENT_PACK -> {
+                    receipt = selection.getExtentPack();
+                    var root = inventory.getProducerExtentRoot();
+                    if (ordinal != terminal || member.getSizeBytes() != root.getPackBytes()
+                            || !member.getSha256().equals(root.getPackSha256())) {
+                        throw new IllegalArgumentException("Extent pack differs from its terminal descriptor");
+                    }
+                }
+                default -> throw new IllegalArgumentException("Unsupported extent candidate member");
+            }
+            requireReceipt(request, ordinal, receipt);
+            if (ordinal < terminal) prefix.addVerifiedPrefix(receipt);
+            if (member.getRole() != LanceBlobStageInventory.Member.Role.DATA
+                    && member.getRole() != LanceBlobStageInventory.Member.Role.MEDIA) {
+                metadata = Math.addExact(metadata, member.getSizeBytes());
+            }
+        }
+        if (data.hasNext() || manifests != 1 || transactions != 1
+                || bytes <= 0 || bytes > MAX_STAGE_BYTES || metadata > selection.getMetadataBudgetBytes()
+                || Math.addExact(metadata, bytes) != inventory.getTotalBytes()
+                || Math.addExact(prior.memberBytes(), bytes) != inventory.getProducerExtentRoot().getDataBytes()
+                || !LanceBlobExtentStageSeal.receiptDigest(prefix.build()).equals(
+                        inventory.getVerifiedPrefixReceiptsSha256())) {
+            throw new IllegalArgumentException("Incomplete original extent candidate receipt cohort");
+        }
+    }
+
+    /** Construct the typed selection only from the exact original verified ordinal receipts. */
+    public static OriginalSelection extentSelection(String datasetUri, LanceBlobStageInventory inventory,
+            org.pangrova.protocol.v2.LanceBlobAppendBase parent, long metadataBudget, byte[] retirement,
+            java.util.List<CatalogObjectMembership.ExactReceipt> receipts) {
+        if (receipts.size() != inventory.getMembersCount()) {
+            throw new IllegalArgumentException("Original extent candidate receipt count differs");
+        }
+        var builder = LanceBlobCandidateSelection.newBuilder().setClosureProfileValue(2).setInventory(inventory)
+                .setAppendBase(parent).setMetadataBudgetBytes(metadataBudget)
+                .setRetirementResponseSha256(ProtocolChecksums.sha256(retirement).getDigest());
+        for (int ordinal = 0; ordinal < receipts.size(); ordinal++) {
+            var receipt = NativeDatasetReadReceiptCodec.encodeObject(datasetUri, receipts.get(ordinal));
+            switch (inventory.getMembers(ordinal).getRole()) {
+                case MANIFEST -> builder.setManifest(receipt);
+                case TRANSACTION -> builder.setTransaction(receipt);
+                case DATA, MEDIA -> builder.addDataAndMedia(receipt);
+                case EXTENT_PACK -> builder.setExtentPack(receipt);
+                default -> throw new IllegalArgumentException("Unsupported original extent candidate member");
+            }
+        }
+        return extentSelection(builder.build());
+    }
+
+    /** Rehydrate a typed, already retired original selection; the full request is checked on issuance. */
+    public static OriginalSelection extentSelection(LanceBlobCandidateSelection selection) {
+        if (selection.getClosureProfileValue() != 2 || !selection.hasInventory()
+                || !selection.getInventory().hasProducerExtentRoot()) {
+            throw new IllegalArgumentException("Missing original extent selection");
+        }
+        return new OriginalSelection(selection);
     }
 
     private static void requireInventory(LanceBlobStageInventory inventory, ByteString intent,
@@ -425,8 +563,11 @@ public final class LanceBlobCandidateCodec {
 
     private static LanceBlobCandidateObserveResult requireObservation(LanceBlobCandidateSelection selection,
             LanceBlobCandidateObserveResult result) {
-        LanceBlobExtentProfile.requireLegacyCandidate(selection);
-        LanceBlobExtentProfile.requireLegacyObservation(result);
+        boolean extent = selection.getClosureProfileValue() == 2;
+        if (!extent) {
+            LanceBlobExtentProfile.requireLegacyCandidate(selection);
+            LanceBlobExtentProfile.requireLegacyObservation(result);
+        }
         var inventory = selection.getInventory();
         if (!result.getSdkJoined()
                 || !result.getSelectionSha256().equals(ProtocolChecksums.sha256(selection.toByteArray()).getDigest())
@@ -436,6 +577,19 @@ public final class LanceBlobCandidateCodec {
                 || result.getRows() != inventory.getRows()) {
             throw new IllegalArgumentException(
                     "SDK candidate observation differs from its original retained selection");
+        }
+        if (extent) {
+            if (result.getClosureProfileValue() != 2 || !result.getUnknownFields().asMap().isEmpty()
+                    || result.getFieldRowsCount() != 1 || !result.getFieldRows(0).hasFieldId()
+                    || result.getFieldRows(0).getFieldId() != inventory.getBlobFieldIds(0)
+                    || !result.getFieldRows(0).hasExtentRoot()
+                    || !result.getFieldRows(0).getExtentRoot().equals(inventory.getProducerExtentRoot())
+                    || !result.getFieldRows(0).getRowsSha256().isEmpty()
+                    || result.getFieldRows(0).hasSegmentSeal() || result.getFieldRows(0).hasTreeSeal()
+                    || !result.getFieldRows(0).getUnknownFields().asMap().isEmpty()) {
+                throw new IllegalArgumentException("Independent extent observation differs from exact producer root");
+            }
+            return result;
         }
         requireOriginalFieldRows(inventory, result);
         if (selection.hasAppendBase() && selection.getAppendBase().hasFieldSegmentSeal()

@@ -167,6 +167,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         private final LongSupplier controlEpoch;
         private final Supplier<Optional<LanceGeneratedSourceQualification>> generatedSourceQualification;
         private final Supplier<Optional<ScalarIndexWorkerQualification>> scalarIndexQualification;
+        private final Supplier<Optional<LanceBlobExtentQualification>> blobExtentQualification;
+        private final java.util.function.Predicate<WorkerInfo> blobExtentReady;
         private final OriginalRetainedMediaHolds originalMediaHolds = new OriginalRetainedMediaHolds();
 
         /** One shared process owner for controls obtained from separate catalog ports. */
@@ -187,12 +189,25 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 Supplier<WriteCommitFencer> fencer, LongSupplier controlEpoch,
                 Supplier<Optional<LanceGeneratedSourceQualification>> generatedSourceQualification,
                 Supplier<Optional<ScalarIndexWorkerQualification>> scalarIndexQualification) {
+            this(workers, journal, fencer, controlEpoch, generatedSourceQualification, scalarIndexQualification,
+                    Optional::empty, worker -> true);
+        }
+
+        /** Include the optional signed extent role and the actual registered private Worker readiness owner. */
+        public Dependencies(Supplier<List<WorkerInfo>> workers, Supplier<WriteCommitJournal> journal,
+                Supplier<WriteCommitFencer> fencer, LongSupplier controlEpoch,
+                Supplier<Optional<LanceGeneratedSourceQualification>> generatedSourceQualification,
+                Supplier<Optional<ScalarIndexWorkerQualification>> scalarIndexQualification,
+                Supplier<Optional<LanceBlobExtentQualification>> blobExtentQualification,
+                java.util.function.Predicate<WorkerInfo> blobExtentReady) {
             this.workers = Objects.requireNonNull(workers);
             this.journal = Objects.requireNonNull(journal);
             this.fencer = Objects.requireNonNull(fencer);
             this.controlEpoch = Objects.requireNonNull(controlEpoch);
             this.generatedSourceQualification = Objects.requireNonNull(generatedSourceQualification);
             this.scalarIndexQualification = Objects.requireNonNull(scalarIndexQualification);
+            this.blobExtentQualification = Objects.requireNonNull(blobExtentQualification);
+            this.blobExtentReady = Objects.requireNonNull(blobExtentReady);
         }
 
         private ScalarIndexWorkerQualification requireScalarIndexQualification() {
@@ -774,6 +789,26 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             default -> throw new IllegalArgumentException("Published ordinary input schema profile is unsupported");
         }
         return inputSchema(session, columns, List.of(), profile);
+    }
+
+    /** Metadata-only admission check; the connector's exact current source owner already selected the base. */
+    public boolean supportsOriginalBlobExtentAppend(ConnectorSession session, AcceptedSourceSnapshot source) {
+        var owner = session.getQueryAuthority().orElseThrow();
+        var binding = catalogBinding();
+        if (owner.isClosed() || !source.tenant().equals(security(session).getTenantId())
+                || !source.deployment().catalog().equals(binding.getCatalogName())
+                || !source.deployment().incarnation().equals(binding.getCatalogIncarnationId())
+                || source.deployment().revision() != binding.getCatalogRevision()) {
+            throw new SecurityException("Original Blob extent append differs from the current query source");
+        }
+        try (var operation = owner.enterOperation()) {
+            var qualified = Objects.requireNonNull(dependencies.blobExtentQualification.get())
+                    .filter(value -> value.matches(source));
+            if (qualified.isEmpty()) return false;
+            qualified.orElseThrow().eligible(
+                    dependencies.workers().get().stream().filter(dependencies.blobExtentReady).toList());
+            return true;
+        }
     }
 
     @Override
@@ -2903,13 +2938,106 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var grant = new LanceBlobStageEvidence.Expected(java.util.UUID.randomUUID(), now,
                 stageBytes, LanceBlobCandidateCodec.MAX_METADATA_BYTES);
         var dispatch = blobStageDispatch(session, reservation);
-        var publication = dispatch.dispatcher().completePublication(reservation, grant, dispatch.execution(),
-                this::blobStageEndpoint, this::independentObservationTarget, dispatch.current());
+        // Existing profile one remains its original attempt, even if a release was installed later.
+        var stages = (org.pangrova.protocol.catalog.LanceBlobStageAuthority) sourceCatalog;
+        int enrollment = stages.originalClosureEnrollment(reservation);
+        var qualified = Objects.requireNonNull(dependencies.blobExtentQualification.get())
+                .filter(value -> reservation.baseSnapshot().isPresent()
+                        && value.matches(reservation.baseSnapshot().orElseThrow()));
+        if (enrollment == 2 && qualified.isEmpty()) {
+            throw new IllegalStateException("Original Blob extent requires its current signed source qualification");
+        }
+        Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> publication;
+        if (enrollment != 1 && qualified.isPresent()) {
+            publication = prepareQualifiedExtent(reservation, grant, dispatch, stages, enrollment,
+                    qualified.orElseThrow());
+        } else {
+            publication = dispatch.dispatcher().completePublication(reservation, grant, dispatch.execution(),
+                    this::blobStageEndpoint, this::independentObservationTarget, dispatch.current());
+        }
         // Only the existing catalog CAS can establish a committed source. Public
         // managed Blob CREATE admission remains independently gated.
         return publication.isPresent()
                 ? new NativeWritePreparation(NativeWritePreparationOutcome.PREPARED, publication)
                 : new NativeWritePreparation(NativeWritePreparationOutcome.UNKNOWN, Optional.empty());
+    }
+
+    private Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> prepareQualifiedExtent(
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected proposed,
+            BlobStageDispatch dispatch, org.pangrova.protocol.catalog.LanceBlobStageAuthority stages, int enrollment,
+            LanceBlobExtentQualification role) {
+        Supplier<List<WorkerInfo>> eligible = () -> role.eligible(
+                dependencies.workers().get().stream().filter(dependencies.blobExtentReady).toList());
+        var existing = stages.reopenExtentBlobStage(reservation);
+        boolean retired = existing.isPresent() && stages.reopenExtentBlobRetirement(reservation).isPresent();
+        var producer = retired ? Optional.<WorkerInfo>empty() : Optional.of(existing
+                .map(issued -> originalExtentProducer(reservation, issued, eligible.get()))
+                .orElseGet(() -> {
+                    var input = stages.originalExtentBlobInputRequest(reservation, proposed).request().wireRequest();
+                    var workers = eligible.get();
+                    var endpoint = selectBlobStageProducer(workers, input.getInputObjectBytes());
+                    return workers.stream().filter(worker -> workerEndpoint(worker).equals(endpoint)).findFirst()
+                            .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+                }));
+        var grant = existing.map(org.pangrova.protocol.catalog.LanceBlobStageAuthority.StageGrant::expected)
+                .orElseGet(() -> new LanceBlobStageEvidence.Expected(
+                        LanceBlobExtentQualification.transaction(reservation, proposed.timestampNanos(),
+                                producer.orElseThrow().workerExecutionIdentity()),
+                        proposed.timestampNanos(), proposed.stageBytes(), proposed.metadataBytes()));
+        var selectedObserver =
+                new java.util.concurrent.atomic.AtomicReference<LanceBlobStageDispatcher.ObserverTarget>();
+        Runnable current = () -> {
+            dispatch.current().run();
+            if (Objects.requireNonNull(dependencies.blobExtentQualification.get()).filter(role::equals).isEmpty()) {
+                throw new IllegalStateException("Original Blob extent qualification changed during dispatch");
+            }
+            var workers = eligible.get();
+            if (producer.isPresent() && workers.stream().noneMatch(worker ->
+                    worker.workerId().equals(producer.orElseThrow().workerId())
+                            && worker.workerExecutionIdentity().equals(producer.orElseThrow().workerExecutionIdentity())
+                            && workerEndpoint(worker).equals(workerEndpoint(producer.orElseThrow())))) {
+                throw new NativeDatasetWorkerUnavailableException();
+            }
+            var observer = selectedObserver.get();
+            if (observer != null && workers.stream().noneMatch(worker ->
+                    workerEndpoint(worker).equals(observer.endpoint())
+                    && worker.workerExecutionIdentity().toProto().equals(observer.identity()))) {
+                throw new NativeDatasetWorkerUnavailableException();
+            }
+        };
+        current.run();
+        if (enrollment == 0) stages.enrollOriginalExtentConversion(reservation, grant);
+        return dispatch.dispatcher().completeExtentPublication(reservation, grant, dispatch.execution(),
+                bytes -> {
+                    var chosen = producer.orElseThrow();
+                    if (chosen.capabilityInventory().getImmutableArtifactCacheCapacityBytes() < bytes) {
+                        throw new NativeDatasetWorkerUnavailableException();
+                    }
+                    return workerEndpoint(chosen);
+                }, endpoint -> {
+                    var worker = originalExtentObserver(reservation, grant, eligible.get(), endpoint);
+                    var target = new LanceBlobStageDispatcher.ObserverTarget(workerEndpoint(worker),
+                            worker.workerExecutionIdentity().toProto());
+                    selectedObserver.set(target);
+                    return target;
+                }, current);
+    }
+
+    static WorkerInfo originalExtentProducer(SourcePublicationReservation reservation,
+            org.pangrova.protocol.catalog.LanceBlobStageAuthority.StageGrant stage, List<WorkerInfo> eligible) {
+        return eligible.stream().filter(worker ->
+                workerEndpoint(worker).toString().equals(stage.invocation().workerEndpoint())
+                && LanceBlobExtentQualification.transaction(reservation, stage.expected().timestampNanos(),
+                        worker.workerExecutionIdentity()).equals(stage.expected().transaction())).findFirst()
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+    }
+
+    static WorkerInfo originalExtentObserver(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected grant, List<WorkerInfo> workers, URI producerEndpoint) {
+        var independent = workers.stream().filter(worker -> !LanceBlobExtentQualification.transaction(
+                reservation, grant.timestampNanos(), worker.workerExecutionIdentity())
+                .equals(grant.transaction())).toList();
+        return selectIndependentObserverWorker(independent, producerEndpoint);
     }
 
     /** Private mutation request construction. A caller must durably issue the exact request

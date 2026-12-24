@@ -110,6 +110,8 @@ public final class PangrovaCoordinatorMain {
                     .ifPresent(bootstrap::configureNativeIndexOutput);
             CoordinatorGeneratedAnnModelDeployment.load(args, coordinatorArtifact)
                     .ifPresent(bootstrap::configureGeneratedAnnModel);
+            CoordinatorBlobExtentDeployment.load(args, coordinatorArtifact)
+                    .ifPresent(bootstrap::configureBlobExtent);
             CoordinatorGeneratedValuesReadDeployment.load(args, coordinatorArtifact)
                     .ifPresent(bootstrap::configureGeneratedValuesRead);
             CoordinatorNativeIndexReadDeployment.load(args,

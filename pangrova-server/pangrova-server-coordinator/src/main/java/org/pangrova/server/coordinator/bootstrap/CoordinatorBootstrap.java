@@ -148,6 +148,7 @@ public final class CoordinatorBootstrap {
     private CoordinatorNativeIndexRetirementDeployment nativeIndexRetirement;
     private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
     private volatile CoordinatorGeneratedAnnModelDeployment generatedAnnModel;
+    private CoordinatorBlobExtentDeployment blobExtent;
     private volatile CoordinatorNativeIndexReadDeployment generatedAnnIndexReader;
     private CoordinatorGeneratedValuesReadDeployment generatedValuesRead;
     private CoordinatorGeneratedValuesOutputDeployment generatedValuesOutput;
@@ -715,6 +716,7 @@ public final class CoordinatorBootstrap {
                     new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
                             : compactionDeployment.paimonMow()).catalogPolicy(), dynamicHashPlacement,
                     lookupMorPlacement);
+            if (blobExtent != null) nativeDatasetControl.installBlobExtent(blobExtent);
             if (equalityRead != null) {
                 nativeDatasetControl.installIcebergEqualityRead(equalityRead, nativeReadReceiptPorts);
             }
@@ -1452,6 +1454,13 @@ public final class CoordinatorBootstrap {
         if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(input.modelArtifactSha256(), measured)) {
             throw new IllegalStateException("Generated ANN query model changed after original publication");
         }
+    }
+
+    synchronized void configureBlobExtent(CoordinatorBlobExtentDeployment installed) {
+        if (blobExtent != null || !lifecycle.canConfigureStartup()) {
+            throw new IllegalStateException("Original Blob extent release must be installed before startup");
+        }
+        blobExtent = java.util.Objects.requireNonNull(installed);
     }
 
     synchronized void configureGeneratedAnnModel(CoordinatorGeneratedAnnModelDeployment installed) {

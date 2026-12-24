@@ -26,6 +26,8 @@ class LanceBlobStageOwner final {
   std::optional<std::string> observe(const LanceBlobStageInvocation& original) const;
   void withStage(const LanceBlobStageInvocation& original,
       const std::function<void(LanceBlobStageTransfer&)>& operation);
+  std::optional<std::string> finalizeExtent(const LanceBlobStageInvocation& original,
+      const protocol::v2::LanceBlobExtentFinalizeInput& input, bool observe);
   bool retire(const LanceBlobStageInvocation& original);
 
  private:

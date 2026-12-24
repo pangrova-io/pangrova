@@ -172,13 +172,17 @@ class LanceOriginalReadOwners final {
       std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
       const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
       std::shared_ptr<Lease> originalLease, uint64_t originalDeadlineEpochMs, Lease::Deadline until,
-      Factory originalFactory) {
+      Factory originalFactory, bool extent = false) {
     using namespace protocol::v2;
     const auto segmentCount = static_cast<size_t>(std::count_if(members.begin(), members.end(), [](auto* receipt) {
       return receipt && receipt->relative_path().starts_with("_pangrova/blob-segments/");
     }));
+    const auto packCount = static_cast<size_t>(std::count_if(members.begin(), members.end(), [](auto* receipt) {
+      return receipt && receipt->relative_path().starts_with("_pangrova/blob-extents/");
+    }));
     if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.size() < 3
-        || segmentCount > 1 || members.size() - segmentCount > 258
+        || (extent ? packCount != 1 || segmentCount != 0 : packCount != 0 || segmentCount > 1)
+        || members.size() - segmentCount - packCount > 258
         || scope.size() != 32 || original.role != QualifiedLanceOssBlobWrite::CANDIDATE_OBSERVER || original.input
         || !storage.has_qualified_lance_oss_blob_write() || storage.has_ordinary_oss_write_policy()
         || storage.has_qualified_lance_oss_blob_read() || storage.tenant_id() != originalTenant

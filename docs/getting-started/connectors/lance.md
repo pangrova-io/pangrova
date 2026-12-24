@@ -481,6 +481,23 @@ staged input and output must each meet their corresponding object and byte
 budgets. Overwrite, row mutations and schema changes are unavailable for
 this profile.
 
+An independently signed, source-scoped extent-pack release is an explicit
+opt-in to the original managed append owner. The Coordinator accepts
+`--lance-blob-extent-trust-key` and `--lance-blob-extent-release` only together;
+the original trusted release verifier requires the exact ABI49 packaged
+artifacts and canonical registered Worker inventory, and a single
+`LANCE:S3:BLOB_EXTENT_ABI49_V1:<source-scope-sha256>` or corresponding OSS
+cohort. A previously enrolled legacy attempt is not upgraded. The original
+producer's transaction binds the actual Worker incarnation; the independent
+observer must be another currently qualified process. The producer first
+freezes and independently verifies the original prefix receipts, then seals
+one exact versioned extent pack; the retired observer independently reopens
+the actual pack and the original legacy parent before the existing source
+publication owner can prepare it. No release is installed by default; a
+signed declaration alone is not evidence of the required linked Native,
+provider, and read-path acceptance. Do not enable this candidate from
+component-only test reports. The existing public legacy limits remain exact.
+
 The independent candidate observer also records an additive V2 stable-row
 segment commitment in its existing bounded field receipt (distinct from
 Lance's Blob v2 encoding). Each segment covers exactly 256 stable-ID facts,

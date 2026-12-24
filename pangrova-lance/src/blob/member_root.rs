@@ -1,4 +1,4 @@
-//! Test-only canonical append-only exact-member proof. The production receipt
+//! Canonical append-only exact-member structural proof. The production receipt
 //! digest must be the existing scope-verified LanceReadObjectReceipt commitment,
 //! not a newly issued authority or a content-only object identity.
 use sha2::{Digest, Sha256};
@@ -48,7 +48,7 @@ fn hash(parts: &[&[u8]]) -> Hash {
 
 fn path_ok(path: &str) -> bool {
     !path.is_empty() && path.len() <= 1024
-        && path.bytes().all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
+        && path.bytes().all(|c| c.is_ascii_alphanumeric() || b"/._-=".contains(&c))
         && path.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
         && (path.starts_with("data/") || path.starts_with("_blobs/"))
 }
@@ -119,6 +119,11 @@ fn reconstruct(k: Hash, leaf: Hash, proof: &Proof) -> Option<Hash> {
     Some(node)
 }
 
+pub(super) fn commitment_for(scope: Hash, version: u64, intent: Hash, count: u64, bytes: u64, tree: Hash) -> Option<Hash> {
+    if version == 0 || count == 0 || count > MAX_MEMBERS || bytes == 0 { return None; }
+    Some(hash(&[ROOT, &scope, &version.to_be_bytes(), &intent, &count.to_be_bytes(), &bytes.to_be_bytes(), &tree]))
+}
+
 impl Root {
     pub(super) fn tree_digest(&self) -> Hash { self.tree }
     pub(super) fn commitment(&self) -> Hash {
@@ -173,10 +178,12 @@ impl Append {
 
 /// Independent bounded reference implementation for qualification only; the
 /// streaming production COW pack must not reconstruct all historical members.
+#[cfg(test)]
 pub(super) struct Reference {
     pub root: Root,
     entries: Vec<(Hash,Hash)>,
 }
+#[cfg(test)]
 fn reference_subtree(entries: &[(Hash,Hash)], depth: usize, e: &[Hash;DEPTH+1]) -> Hash {
     if entries.is_empty() { return e[depth]; }
     if depth==DEPTH { assert_eq!(entries.len(),1);return entries[0].1; }
@@ -184,6 +191,7 @@ fn reference_subtree(entries: &[(Hash,Hash)], depth: usize, e: &[Hash;DEPTH+1]) 
     branch(depth,reference_subtree(&entries[..split],depth+1,e),
         reference_subtree(&entries[split..],depth+1,e))
 }
+#[cfg(test)]
 impl Reference {
     pub(super) fn build(scope: Hash, version: u64, intent: Hash, members: &[Member]) -> Option<Self> {
         // Only exact original bounded stage/legacy fixture input is retained here.
@@ -241,6 +249,7 @@ fn exact_presence_absence_and_append_no_replacement() {
     assert!(!old.root.verify(scope,1,v2,seal,&a,&pa));
     assert!(old.prove("data/../data/a.lance").is_none());
     assert!(old.prove("data//a").is_none());
+    assert!(old.prove("data/part=1.lance").is_some());
     let mut next=Append::begin(&old.root,seal,2,v2).unwrap();
     assert!(next.add(&Member{created_version:2,created_intent:v2,..a.clone()},&pa).is_none());
     assert!(next.add(&b,&pb).is_some());

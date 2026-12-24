@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import com.google.protobuf.ByteString;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -10,6 +11,16 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal;
+import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
+import org.pangrova.protocol.v2.LanceBlobObserverInvocation;
+import org.pangrova.protocol.v2.LanceBlobExtentRoot;
+import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.v2.LanceBlobStageInventory.Member;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -22,6 +33,7 @@ import org.pangrova.testing.testkit.postgres.SharedPostgres;
 import javax.sql.DataSource;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -85,6 +97,201 @@ class JdbcLanceBlobExtentClosureMigrationTest {
         verifyExtentChain(source, legacy, false);
     }
 
+    @Test
+    void legacyMigrationPreservesOriginalCreatingVersions() throws Exception {
+        verifyLegacyOrigins(MigratedPostgres.create());
+    }
+
+    static void verifyLegacyOrigins(DataSource source) throws Exception {
+        JdbcSourceJoinedPreparationIntegrationTest.exerciseOriginalOssAppend(false, source);
+        try (var c = source.getConnection()) {
+            String latest = text(c, "SELECT fingerprint FROM managed_source_publications "
+                    + "WHERE state='ACCEPTED' AND published_version=2");
+            String first = text(c, "SELECT fingerprint FROM managed_source_publications "
+                    + "WHERE state='ACCEPTED' AND published_version=1");
+            var ref = acceptedReference(c, latest);
+            var reservation = legacyReservation(c, ref, "9".repeat(64), "extent-migrate-current");
+            var previous = legacyReservation(c, acceptedReference(c, first), "8".repeat(64), "extent-migrate-stale");
+            c.setAutoCommit(false);
+            var probe = probe(c);
+            var proof = JdbcLanceBlobExtentParents.originalLegacyOrigins(probe.connection(), reservation);
+            assertThat(proof.members()).hasSize(4);
+            assertThat(proof.members().stream().map(JdbcLanceBlobExtentParents.LegacyMemberOrigin::version))
+                    .containsExactlyInAnyOrder(1L, 1L, 2L, 2L);
+            assertThat(proof.members().stream().map(JdbcLanceBlobExtentParents.LegacyMemberOrigin::membershipId))
+                    .containsExactlyInAnyOrder(first, first, latest, latest);
+            assertThat(proof.prior().objects()).isEqualTo(4);
+            assertThat(proof.prior().packSha256()).isEmpty();
+            assertThat(probe.statements()).hasSize(4);
+            assertThatThrownBy(() -> JdbcLanceBlobExtentParents.originalLegacyOrigins(c, previous))
+                    .isInstanceOf(IllegalStateException.class);
+            c.rollback();
+        }
+    }
+
+    @Test
+    void typedExtentHeaderUsesOriginalAcceptedRootAndBoundedReceipt() throws Exception {
+        verifyTypedHeader(MigratedPostgres.create());
+    }
+
+    static void verifyTypedHeader(DataSource source) throws Exception {
+        var legacy = JdbcSourceJoinedPreparationIntegrationTest.createAcceptedLegacyBlobFixture(source, false);
+        try (var c = source.getConnection()) {
+            var ref = acceptedReference(c, legacy);
+            var next = reserve(c, legacy, "f".repeat(64), "typed-extent", 4096);
+            var reservation = legacyReservation(c, ref, next.id(), next.execution());
+            c.setAutoCommit(false);
+            var prior = JdbcLanceBlobExtentParents.originalLegacyOrigins(c, reservation).prior();
+            c.commit();
+            c.setAutoCommit(true);
+            enroll(c, next, 2);
+            var root = prepareTyped(c, next, reservation, prior);
+            var typedRef = acceptedReference(c, next.id());
+            var subsequent = legacyReservation(c, typedRef, "7".repeat(64), "typed-next");
+            c.setAutoCommit(false);
+            var observed = probe(c);
+            var accepted = JdbcLanceBlobExtentParents.accepted(observed.connection(), typedRef);
+            assertThat(accepted.prior().objects()).isEqualTo(root.getDataObjects());
+            assertThat(accepted.prior().bytes()).isEqualTo(root.getDataBytes());
+            assertThat(accepted.prior().packSha256()).isEqualTo(root.getPackSha256());
+            assertThat(observed.statements()).hasSize(2).noneMatch(sql -> sql.contains("closure_members"));
+            assertThat(JdbcLanceBlobExtentParents.original(c, subsequent)).isEqualTo(accepted);
+            assertThatThrownBy(() -> JdbcLanceBlobExtentParents.accepted(c, ref))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> JdbcLanceBlobExtentParents.original(c, reservation))
+                    .isInstanceOf(IllegalStateException.class);
+            c.rollback();
+        }
+    }
+
+    private static LanceBlobExtentRoot prepareTyped(Connection c, ExtentCandidate candidate,
+            SourcePublicationReservation reservation, LanceBlobExtentStageSeal.PriorExtent prior) throws SQLException {
+        return prepareTyped(c, candidate, reservation, prior, ByteString.copyFrom(DIGEST));
+    }
+
+    static LanceBlobExtentRoot prepareTyped(Connection c, ExtentCandidate candidate,
+            SourcePublicationReservation reservation, LanceBlobExtentStageSeal.PriorExtent prior,
+            ByteString memberRoot) throws SQLException {
+        return prepareTyped(c, candidate, reservation, prior, memberRoot, PACK_SHA);
+    }
+
+    static LanceBlobExtentRoot prepareTyped(Connection c, ExtentCandidate candidate,
+            SourcePublicationReservation reservation, LanceBlobExtentStageSeal.PriorExtent prior,
+            ByteString memberRoot, String packSha) throws SQLException {
+        issue(c, candidate, candidate.producer(), "https://producer.invalid");
+        execute(c, """
+                INSERT INTO managed_lance_blob_stages(fingerprint,invocation_id,transaction_uuid,timestamp_nanos,
+                    stage_bytes,metadata_bytes) VALUES(?,?,?,1,65536,2097152)
+                """, candidate.id(), candidate.producer(), candidate.txn());
+        var grant = new LanceBlobStageEvidence.Expected(candidate.txn(), 1, 65536, 2097152);
+        var slots = List.of(new Slot("MANIFEST", candidate.manifest(), 3, hex(1)),
+                new Slot("TRANSACTION", "_transactions/" + prior.version() + "-" + candidate.txn() + ".txn", 2, hex(2)),
+                new Slot("DATA", "data/" + candidate.id() + ".lance", ADDED_BYTES, hex(3)));
+        var builder = LanceBlobStageInventory.newBuilder().setClosureProfileValue(2)
+                .setPublicationIntentSha256(ByteString.fromHex(candidate.id()))
+                .setTransactionUuid(ByteString.copyFrom(ByteBuffer.allocate(16)
+                        .putLong(candidate.txn().getMostSignificantBits()).putLong(candidate.txn().getLeastSignificantBits()).array()))
+                .setTimestampNanos(1).setVersion(prior.version() + 1).setRows(candidate.rows())
+                .addBlobFieldIds(prior.field()).setPhysicalSchemaSha256(ByteString.copyFrom(reservation.base().schemaSha256()))
+                .setSemanticSchemaSha256(prior.semanticSchema()).setProducerExtentRowRootSha256(ByteString.copyFrom(DIGEST))
+                .setTotalBytes(5 + ADDED_BYTES);
+        slots.forEach(slot -> builder.addMembers(typedSlot(slot)));
+        var initial = builder.setInventorySha256(typedInventoryDigest(builder.getMembersList(), false)).build();
+        var initialProof = LanceBlobExtentStageSeal.initial(reservation, grant, prior, initial.toByteArray());
+        execute(c, "UPDATE managed_lance_blob_stages SET inventory_bytes=?,member_count=3 WHERE fingerprint=?",
+                initial.toByteArray(), candidate.id());
+        for (int i = 0; i < slots.size(); i++) insertSlot(c, candidate, i, slots.get(i));
+        for (int i = 0; i < slots.size(); i++) verifySlot(c, candidate, i, slots.get(i));
+        var receipts = new ArrayList<CatalogObjectMembership.ExactReceipt>();
+        String uri = reservation.base().datasetUri();
+        String prefix = uri.substring(uri.indexOf('/', uri.indexOf("://") + 3) + 1);
+        for (int i = 0; i < slots.size(); i++) {
+            var slot = slots.get(i);
+            receipts.add(new CatalogObjectMembership.ExactReceipt(uri + "/" + slot.path(),
+                    new ExactObjectRevision(uri.startsWith("oss://") ? StorageType.OSS : StorageType.S3,
+                            reservation.exactRevisionScopeSha256(),
+                            prefix + "/" + slot.path(), candidate.execution() + "-version-" + i, slot.bytes()), slot.sha256()));
+        }
+        var root = LanceBlobExtentRoot.newBuilder().setFormatVersion(1).setVersion(prior.version() + 1)
+                .setRows(candidate.rows()).setSourceScopeSha256(prior.stableScope())
+                .setPublicationIntentSha256(ByteString.fromHex(candidate.id())).setBlobFieldId(prior.field())
+                .setDataObjects(prior.objects() + 1).setDataBytes(prior.bytes() + ADDED_BYTES)
+                .setRowRootSha256(ByteString.copyFrom(DIGEST)).setMemberRootSha256(memberRoot)
+                .setPackIndexSha256(ByteString.copyFrom(DIGEST)).setPackIndexBytes(20).setPackBytes(100)
+                .setPackSha256(ByteString.fromHex(packSha)).setParentPackSha256(prior.packSha256()).build();
+        var pack = new Slot("EXTENT_PACK", "_pangrova/blob-extents/" + candidate.id() + "/" + packSha + ".bin",
+                100, packSha);
+        var finalBuilder = initial.toBuilder().addMembers(typedSlot(pack)).setProducerExtentRoot(root)
+                .setOriginalInitialInventorySha256(initialProof.rawSha256())
+                .setVerifiedPrefixReceiptsSha256(LanceBlobExtentStageSeal.receiptDigest(
+                        LanceBlobExtentStageSeal.request(reservation, initialProof, receipts)))
+                .setTotalBytes(initial.getTotalBytes() + pack.bytes());
+        var terminal = finalBuilder.setInventorySha256(typedInventoryDigest(finalBuilder.getMembersList(), true)).build();
+        assertThat(LanceBlobExtentStageSeal.finalInventory(reservation, grant, initialProof, prior,
+                receipts, terminal.toByteArray())).isEqualTo(terminal);
+        c.setAutoCommit(false);
+        execute(c, "UPDATE managed_lance_blob_stages SET inventory_bytes=?,member_count=4 WHERE fingerprint=?",
+                terminal.toByteArray(), candidate.id());
+        insertSlot(c, candidate, 3, pack);
+        c.commit();
+        c.setAutoCommit(true);
+        verifySlot(c, candidate, 3, pack);
+        retireStage(c, candidate);
+        drain(c, candidate.producer(), RETIREMENT);
+        issue(c, candidate, candidate.observer(), "https://observer.invalid");
+        execute(c, "UPDATE managed_lance_blob_stages SET candidate_observer_invocation_id=? WHERE fingerprint=?",
+                candidate.observer(), candidate.id());
+        var observation = LanceBlobCandidateObserveResult.newBuilder().setClosureProfileValue(2)
+                .setSelectionSha256(ByteString.copyFrom(DIGEST)).setInventorySha256(terminal.getInventorySha256())
+                .setPhysicalSchemaSha256(terminal.getPhysicalSchemaSha256()).setSemanticSchemaSha256(prior.semanticSchema())
+                .setRows(candidate.rows()).setSdkJoined(true)
+                .addFieldRows(LanceBlobCandidateObserveResult.FieldRows.newBuilder()
+                        .setFieldId(prior.field()).setExtentRoot(root))
+                .setOriginalObserver(LanceBlobObserverInvocation.newBuilder().setInvocationId(candidate.observer())
+                        .setRequestSha256(ByteString.copyFrom(DIGEST))
+                        .setTargetWorker(WorkerExecutionIdentity.newBuilder().setAdmissionDomainId("fixture-domain")
+                                .setIncarnationId("fixture-incarnation"))).build().toByteArray();
+        drain(c, candidate.observer(), observation);
+        execute(c, """
+                UPDATE managed_lance_blob_stages SET candidate_observation_bytes=?,candidate_selection_sha256=?,
+                    candidate_observer_endpoint='https://observer.invalid' WHERE fingerprint=?
+                """, observation, DIGEST, candidate.id());
+        execute(c, """
+                UPDATE managed_source_publications SET state='PREPARED',manifest_sha256=decode(?,'hex'),
+                    manifest_size=3,naming_scheme='V2',row_count=?,payload=?,object_count=4,registered_count=4,
+                    objects_sha256=?,exact_objects_sha256=? WHERE fingerprint=?
+                """, hex(1), candidate.rows(), new byte[]{1}, DIGEST, DIGEST, candidate.id());
+        execute(c, """
+                INSERT INTO managed_source_exact_closure_receipts(fingerprint,relative_path,provider,scope_sha256,
+                    object_key,version_id,size_bytes,content_sha256)
+                SELECT fingerprint,relative_path,provider,scope_sha256,object_key,version_id,bytes,sha256
+                FROM managed_lance_blob_stage_members WHERE fingerprint=? AND role<>'TRANSACTION'
+                """, candidate.id());
+        seal(c, candidate, root.getDataObjects(), root.getDataBytes(), packSha, observation);
+        acceptPrepared(c, candidate);
+        return root;
+    }
+
+    private static Member typedSlot(Slot slot) {
+        return Member.newBuilder().setRole(Member.Role.valueOf(slot.role())).setRelativePath(slot.path())
+                .setSizeBytes(slot.bytes()).setSha256(ByteString.fromHex(slot.sha256())).build();
+    }
+
+    private static ByteString typedInventoryDigest(List<Member> members, boolean terminal) {
+        var hash = Sha256Digests.sha256();
+        hash.update((terminal ? "pangrova.lance.managed-blob.members.v2\0"
+                : "pangrova.lance.managed-blob.members.v1\0").getBytes(StandardCharsets.UTF_8));
+        hash.update(ByteBuffer.allocate(4).putInt(members.size()).array());
+        for (var member : members) {
+            var path = member.getRelativePathBytes();
+            hash.update(ByteBuffer.allocate(8).putInt(member.getRoleValue()).putInt(path.size()).array());
+            hash.update(path.asReadOnlyByteBuffer());
+            hash.update(ByteBuffer.allocate(8).putLong(member.getSizeBytes()).array());
+            hash.update(member.getSha256().asReadOnlyByteBuffer());
+        }
+        return ByteString.copyFrom(hash.digest());
+    }
+
     private static void assertLegacySeal(DataSource source, String legacy, long count, String digest)
             throws SQLException {
         try (var c = source.getConnection()) {
@@ -122,6 +329,15 @@ class JdbcLanceBlobExtentClosureMigrationTest {
             rejectInexactSeals(c, first, previous);
             accept(c, first, previous);
             verifyNewerClosureRejectsAllLegacyReaders(c, first.id());
+            var opaqueReference = acceptedReference(c, first.id());
+            c.setAutoCommit(false);
+            try {
+                assertThatThrownBy(() -> JdbcLanceBlobExtentParents.accepted(c, opaqueReference))
+                        .isInstanceOf(IllegalStateException.class);
+            } finally {
+                c.rollback();
+                c.setAutoCommit(true);
+            }
             assertThat(number(c, "SELECT row_count FROM managed_source_publications WHERE fingerprint=?", first.id()))
                     .isGreaterThan(4096);
             var stale = reserve(c, legacy, "d".repeat(64), "extent-stale", 1);
@@ -166,10 +382,10 @@ class JdbcLanceBlobExtentClosureMigrationTest {
         }
     }
 
-    private record HeaderProbe(Connection connection, List<String> statements) {}
+    record HeaderProbe(Connection connection, List<String> statements) {}
 
     /** Record actual statements issued to the real PostgreSQL connection, never a fake result. */
-    private static HeaderProbe probe(Connection actual) {
+    static HeaderProbe probe(Connection actual) {
         var statements = new ArrayList<String>();
         var connection = (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
                 new Class<?>[]{Connection.class}, (proxy, method, arguments) -> {
@@ -284,7 +500,7 @@ class JdbcLanceBlobExtentClosureMigrationTest {
         observed.statements().clear();
     }
 
-    private static AcceptedSourceSnapshot acceptedReference(Connection c, String fingerprint) throws SQLException {
+    static AcceptedSourceSnapshot acceptedReference(Connection c, String fingerprint) throws SQLException {
         try (var q = c.prepareStatement("SELECT * FROM managed_source_publications WHERE fingerprint=?")) {
             q.setString(1, fingerprint);
             try (var row = q.executeQuery()) {
@@ -300,7 +516,7 @@ class JdbcLanceBlobExtentClosureMigrationTest {
         }
     }
 
-    private static SourcePublicationReservation legacyReservation(Connection c, AcceptedSourceSnapshot parent,
+    static SourcePublicationReservation legacyReservation(Connection c, AcceptedSourceSnapshot parent,
             String fingerprint, String execution) throws SQLException {
         try (var q = c.prepareStatement("""
                 SELECT p.*,h.revision FROM managed_source_publications p JOIN managed_source_heads h
@@ -349,7 +565,7 @@ class JdbcLanceBlobExtentClosureMigrationTest {
 
     private record ExtentMetrics(long count, long bytes, long rows) { }
 
-    private record ExtentCandidate(String id, String parent, String execution, String manifest, long rows,
+    record ExtentCandidate(String id, String parent, String execution, String manifest, long rows,
             UUID txn, String producer, String observer) { }
 
     private static ExtentMetrics legacyMetrics(Connection c, String fingerprint) throws SQLException {
@@ -379,7 +595,7 @@ class JdbcLanceBlobExtentClosureMigrationTest {
         }
     }
 
-    private static ExtentCandidate reserve(Connection c, String parent, String id, String execution, long addedRows)
+    static ExtentCandidate reserve(Connection c, String parent, String id, String execution, long addedRows)
             throws SQLException {
         return reserve(c, parent, id, execution, addedRows, false);
     }
@@ -412,7 +628,7 @@ class JdbcLanceBlobExtentClosureMigrationTest {
                 Sha256Digests.sha256Hex((execution + "-observer").getBytes(StandardCharsets.UTF_8)).substring(0, 32));
     }
 
-    private static void enroll(Connection c, ExtentCandidate candidate, int protocol) throws SQLException {
+    static void enroll(Connection c, ExtentCandidate candidate, int protocol) throws SQLException {
         execute(c, """
                 INSERT INTO managed_source_exact_closure_intents(fingerprint,scope_sha256,base_membership,protocol)
                 SELECT fingerprint,exact_revision_scope_sha256,inherited_membership,? FROM managed_source_publications
@@ -607,6 +823,10 @@ class JdbcLanceBlobExtentClosureMigrationTest {
 
     private static void accept(Connection c, ExtentCandidate candidate, ExtentMetrics parent) throws SQLException {
         seal(c, candidate, parent.count() + 1, parent.bytes() + ADDED_BYTES, PACK_SHA, OBSERVATION);
+        acceptPrepared(c, candidate);
+    }
+
+    private static void acceptPrepared(Connection c, ExtentCandidate candidate) throws SQLException {
         c.setAutoCommit(false);
         try {
             execute(c, "UPDATE managed_source_publications SET state='ACCEPTED' WHERE fingerprint=?", candidate.id());

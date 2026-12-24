@@ -10,6 +10,12 @@ import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.protocol.catalog.LanceOriginalInputCohort.RetainedMedia;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
+import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
+import org.pangrova.protocol.catalog.LanceBlobAppendParent;
+import org.pangrova.protocol.v2.LanceBlobLegacyMemberOrigin;
+import org.pangrova.protocol.v2.LanceSourceClosureProfile;
+import com.google.protobuf.ByteString;
+import java.util.HexFormat;
 import org.pangrova.protocol.catalog.LanceOriginalInputCohort;
 import org.pangrova.protocol.catalog.LanceOriginalInputCohort.InputRequest;
 
@@ -46,6 +52,47 @@ final class JdbcLanceOriginalInputs {
         }
         retainedMedia(c, intent, reservation, RetainedSourceSnapshotOperation.VALIDATE);
         return elected.request();
+    }
+
+    /** First conversion extends the same independently elected bounded legacy cohort, never a different write owner. */
+    static LanceBlobStageAuthority.ExtentInput reopenExtent(Connection c, WriteCommitEntry intent,
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant) throws SQLException {
+        if (reservation.base().version() <= 0
+                || LanceOriginalInputCohort.retainedMedia(intent.writeOutputBinding()).isPresent()
+                || LanceOriginalInputCohort.retainedFile(intent.writeOutputBinding(),
+                        intent.queryId(), intent.tenantId()).isPresent()) {
+            throw new IllegalArgumentException("Extent first conversion requires its original eager APPEND input");
+        }
+        var original = reopen(c, intent, reservation, grant);
+        var parent = original.appendParent().orElseThrow();
+        var origins = JdbcLanceBlobExtentParents.originalLegacyOrigins(c, reservation);
+        var retained = origins.members().stream().map(JdbcLanceBlobExtentParents.LegacyMemberOrigin::receipt).toList();
+        var prior = origins.prior();
+        if (!origins.closure().publication().equals(SourceRetentionIdentity.from(parent.snapshot()))
+                || !parent.members().equals(retained) || parent.rows() != prior.rows()
+                || parent.wire().getBlobFieldId() != prior.field()
+                || !parent.wire().getSemanticSchemaSha256().equals(prior.semanticSchema())
+                || parent.memberBytes() != prior.bytes()
+                || Math.addExact(parent.rows(), original.rows()) > LanceBlobAppendParent.MAX_ROWS
+                || !prior.packSha256().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Original extent origins differ from the bounded accepted legacy parent");
+        }
+        var input = original.wireRequest().toBuilder()
+                .setClosureProfile(LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK);
+        var wireParent = parent.wire().toBuilder();
+        for (int ordinal = 0; ordinal < origins.members().size(); ordinal++) {
+            var origin = origins.members().get(ordinal);
+            wireParent.addLegacyOrigins(LanceBlobLegacyMemberOrigin.newBuilder()
+                    .setRelativePath(parent.wire().getReceipts().getObjects(ordinal).getRelativePath())
+                    .setRole(origin.role().getNumber()).setCreatedVersion(origin.version())
+                    .setCreatedIntentSha256(ByteString.copyFrom(HexFormat.of().parseHex(origin.membershipId()))));
+        }
+        var request = input.setAppendBase(wireParent).build();
+        if (request.getSerializedSize() > 16 * 1024 * 1024) {
+            throw new IllegalArgumentException("Original extent conversion input exceeds its existing request bound");
+        }
+        return new LanceBlobStageAuthority.ExtentInput(new InputRequest(request, original.datasetUri()), prior);
     }
 
     // The normal preparation transaction already enforces current deferred

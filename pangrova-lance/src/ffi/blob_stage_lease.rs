@@ -9,12 +9,13 @@ use prost::Message;
 
 use crate::{
     blob::stage_lease::{LanceCBlobStage, TRANSFER_WINDOW},
+    blob::extent_stage::LegacyExtentPrior,
     canonical::pangrova::protocol::v2::{LanceBlobAppendBase, OriginalArrowRetainedMediaInput},
     blob::managed_write::{prepare_managed_blob_append, prepare_managed_blob_append_resolved, prepare_managed_blob_create,
-        managed_blob_input_schema, PreparedManagedBlob},
+        managed_blob_input_schema, PreparedManagedBlob, prepare_managed_blob_extent_migration},
     ffi::blob::{reopen_blob_append_parent, reopen_oss_blob_append_parent, resolve_retained_append_input, resolve_oss_retained_append_input},
     blob::retained_source::joined_source,
-    ffi::storage::LanceCStorage,
+    ffi::storage::{LanceCStorage,LanceCBuffer,into_c_buffer},
     storage::joined_owner::{JoinedReadTask, native_owner::LanceCJoinedReadOwner},
     table::managed_reference::remaining_commit_time,
     ffi::reader::{ffi, runtime},
@@ -114,7 +115,7 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_append(
     storage: *const LanceCStorage, base: *const u8, base_len: usize, deadline: u64,
     info: *mut LanceCBlobStageInfo,
 ) -> *mut LanceCBlobStage {
-    unsafe { blob_stage_append(stream, options, storage, base, base_len, ptr::null(), 0, false, deadline, info) }
+    unsafe { blob_stage_append(stream, options, storage, base, base_len, ptr::null(), 0, false, false, deadline, info) }
 }
 
 /// Additive original retained-media owner. The prior APPEND ABI continues
@@ -126,13 +127,23 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_append_retained(
     storage: *const LanceCStorage, base: *const u8, base_len: usize,
     media: *const u8, media_len: usize, deadline: u64, info: *mut LanceCBlobStageInfo,
 ) -> *mut LanceCBlobStage {
-    unsafe { blob_stage_append(stream, options, storage, base, base_len, media, media_len, true, deadline, info) }
+    unsafe { blob_stage_append(stream, options, storage, base, base_len, media, media_len, true, false, deadline, info) }
+}
+
+/// The same original S3 APPEND and provider readers, explicitly electing the
+/// bounded first legacy conversion only. No new provider or catalog owner.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_append_extent_migration(
+    stream:*mut FFI_ArrowArrayStream,options:*const LanceCBlobStageOptions,
+    storage:*const LanceCStorage,base:*const u8,base_len:usize,deadline:u64,info:*mut LanceCBlobStageInfo,
+)->*mut LanceCBlobStage{
+    unsafe{blob_stage_append(stream,options,storage,base,base_len,ptr::null(),0,false,true,deadline,info)}
 }
 
 unsafe fn blob_stage_append(
     stream: *mut FFI_ArrowArrayStream, options: *const LanceCBlobStageOptions,
     storage: *const LanceCStorage, base: *const u8, base_len: usize,
-    media: *const u8, media_len: usize, require_media: bool, deadline: u64, info: *mut LanceCBlobStageInfo,
+    media: *const u8, media_len: usize, require_media: bool, extent: bool, deadline: u64, info: *mut LanceCBlobStageInfo,
 ) -> *mut LanceCBlobStage {
     ffi(ptr::null_mut(), || {
         if stream.is_null() { return Err("Missing managed Blob Arrow stream".into()); }
@@ -143,8 +154,12 @@ unsafe fn blob_stage_append(
             return Err("Missing bounded exact original Blob APPEND parent".into());
         }
         remaining_commit_time(deadline)?;
-        let base = LanceBlobAppendBase::decode(unsafe { slice::from_raw_parts(base, base_len) })
-            .map_err(|error| error.to_string())?;
+        let raw_base=unsafe{slice::from_raw_parts(base,base_len)};
+        let mut base = LanceBlobAppendBase::decode(raw_base).map_err(|error| error.to_string())?;
+        let extent_prior=if extent{
+            if require_media||base.encode_to_vec()!=raw_base{return Err("Original extent conversion parent is not canonical".into())}
+            let prior=LegacyExtentPrior::from_base(&base)?;base.legacy_origins.clear();Some(prior)
+        }else{None};
         let media = if media.is_null() && media_len == 0 { None } else {
             if media.is_null() || media_len == 0 || media_len > 16 * 1024 * 1024 {
                 return Err("Missing bounded original retained media selection".into());
@@ -180,6 +195,10 @@ unsafe fn blob_stage_append(
                     prepare_managed_blob_append_resolved(Path::new(&directory), Box::new(input),
                         input_bytes, options.stage_bytes, options.metadata_bytes, &intent, transaction,
                         timestamp, &parent, selected).await.map_err(|error| error.to_string())
+                } else if extent {
+                    prepare_managed_blob_extent_migration(Path::new(&directory),Box::new(input),input_bytes,
+                        options.stage_bytes,options.metadata_bytes,&intent,transaction,timestamp,&parent)
+                        .await.map_err(|e|e.to_string())
                 } else {
                     prepare_managed_blob_append(Path::new(&directory), Box::new(input), input_bytes,
                         options.stage_bytes, options.metadata_bytes, &intent, transaction,
@@ -190,7 +209,10 @@ unsafe fn blob_stage_append(
             remaining_commit_time(deadline)?;
             result
         })?;
-        stage_result(runtime, prepared, info)
+        if let Some(prior)=extent_prior {
+            stage_result_value(LanceCBlobStage::new_extent(runtime,prepared,prior,options.intent_sha256,
+                options.transaction_uuid,options.timestamp_nanos,options.metadata_bytes)?,info)
+        }else{stage_result(runtime,prepared,info)}
     })
 }
 
@@ -203,7 +225,7 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_append_from_joined(
     base: *const u8, base_len: usize, owners: *mut LanceCJoinedReadOwner,
     count: usize, deadline: u64, info: *mut LanceCBlobStageInfo,
 ) -> *mut LanceCBlobStage {
-    unsafe { blob_stage_append_joined(stream, options, base, base_len, ptr::null(), 0, false,
+    unsafe { blob_stage_append_joined(stream, options, base, base_len, ptr::null(), 0, false, false,
         owners, count, deadline, info) }
 }
 
@@ -213,13 +235,23 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_append_retained_from_joined(
     base: *const u8, base_len: usize, media: *const u8, media_len: usize,
     owners: *mut LanceCJoinedReadOwner, count: usize, deadline: u64, info: *mut LanceCBlobStageInfo,
 ) -> *mut LanceCBlobStage {
-    unsafe { blob_stage_append_joined(stream, options, base, base_len, media, media_len, true,
+    unsafe { blob_stage_append_joined(stream, options, base, base_len, media, media_len, true, false,
         owners, count, deadline, info) }
+}
+
+/// The same original finite joined OSS APPEND reader, first legacy conversion.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_append_extent_migration_from_joined(
+    stream:*mut FFI_ArrowArrayStream,options:*const LanceCBlobStageOptions,
+    base:*const u8,base_len:usize,owners:*mut LanceCJoinedReadOwner,count:usize,
+    deadline:u64,info:*mut LanceCBlobStageInfo,
+)->*mut LanceCBlobStage{
+    unsafe{blob_stage_append_joined(stream,options,base,base_len,ptr::null(),0,false,true,owners,count,deadline,info)}
 }
 
 unsafe fn blob_stage_append_joined(
     stream: *mut FFI_ArrowArrayStream, options: *const LanceCBlobStageOptions,
-    base: *const u8, base_len: usize, media: *const u8, media_len: usize, require_media: bool,
+    base: *const u8, base_len: usize, media: *const u8, media_len: usize, require_media: bool, extent: bool,
     owners: *mut LanceCJoinedReadOwner, count: usize, deadline: u64, info: *mut LanceCBlobStageInfo,
 ) -> *mut LanceCBlobStage {
     ffi(ptr::null_mut(), || {
@@ -232,8 +264,12 @@ unsafe fn blob_stage_append_joined(
         }
         remaining_commit_time(deadline)?;
         let base_bytes = unsafe { slice::from_raw_parts(base, base_len) };
-        let base = LanceBlobAppendBase::decode(base_bytes).map_err(|error| error.to_string())?;
+        let mut base = LanceBlobAppendBase::decode(base_bytes).map_err(|error| error.to_string())?;
         if base.encode_to_vec() != base_bytes { return Err("Original OSS Blob parent is not canonical".into()); }
+        let extent_prior=if extent{
+            if require_media{return Err("Original extent conversion does not elect retained media".into())}
+            let prior=LegacyExtentPrior::from_base(&base)?;base.legacy_origins.clear();Some(prior)
+        }else{None};
         let media = if media.is_null() && media_len == 0 { None } else {
             if media.is_null() || media_len == 0 || media_len > 16 * 1024 * 1024 {
                 return Err("Missing bounded original retained media selection".into());
@@ -262,6 +298,10 @@ unsafe fn blob_stage_append_joined(
                     prepare_managed_blob_append_resolved(Path::new(&directory), Box::new(input), input_bytes,
                         options.stage_bytes, options.metadata_bytes, &intent, transaction, timestamp, &parent, selected)
                         .await.map_err(|error| error.to_string())
+                } else if extent {
+                    prepare_managed_blob_extent_migration(Path::new(&directory),Box::new(input),input_bytes,
+                        options.stage_bytes,options.metadata_bytes,&intent,transaction,timestamp,&parent)
+                        .await.map_err(|e|e.to_string())
                 } else {
                     prepare_managed_blob_append(Path::new(&directory), Box::new(input), input_bytes,
                         options.stage_bytes, options.metadata_bytes, &intent, transaction, timestamp, &parent)
@@ -272,14 +312,20 @@ unsafe fn blob_stage_append_joined(
             remaining_commit_time(deadline)?;
             result
         })?;
-        stage_result(runtime, prepared, info)
+        if let Some(prior)=extent_prior {
+            stage_result_value(LanceCBlobStage::new_extent(runtime,prepared,prior,options.intent_sha256,
+                options.transaction_uuid,options.timestamp_nanos,options.metadata_bytes)?,info)
+        }else{stage_result(runtime,prepared,info)}
     })
 }
 
 fn stage_result(runtime: Arc<tokio::runtime::Runtime>, prepared: PreparedManagedBlob,
         info: *mut LanceCBlobStageInfo) -> Result<*mut LanceCBlobStage, String> {
     prepared.qualified_blob_field_id()?;
-    let stage = LanceCBlobStage::new(runtime, prepared)?;
+    stage_result_value(LanceCBlobStage::new(runtime, prepared)?,info)
+}
+
+fn stage_result_value(stage:LanceCBlobStage,info:*mut LanceCBlobStageInfo)->Result<*mut LanceCBlobStage,String>{
     let result = LanceCBlobStageInfo {
         inventory_sha256: stage.inventory, physical_schema_sha256: stage.prepared.physical_schema_sha256,
         semantic_schema_sha256: stage.prepared.semantic_schema_sha256,
@@ -290,6 +336,52 @@ fn stage_result(runtime: Arc<tokio::runtime::Runtime>, prepared: PreparedManaged
     };
     unsafe { info.write(result); }
     Ok(Box::into_raw(Box::new(stage)))
+}
+
+/// Exact canonical initial inventory from the original local P2 stage.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_extent_inventory(
+    stage:*const LanceCBlobStage,out:*mut LanceCBuffer,
+)->i32{
+    ffi(-1,||{
+        let stage=unsafe{stage.as_ref()}.ok_or("Missing original extent stage")?;
+        if out.is_null(){return Err("Missing original extent inventory output".into())}
+        let raw=stage.extent_inventory(false)?;
+        unsafe{out.write(into_c_buffer(raw))};Ok(0)
+    })
+}
+
+/// One local extent pack using only the exact original verified prefix receipts.
+/// No provider operation is performed here. Caller retains the original stage.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_finalize_extent(
+    stage:*mut LanceCBlobStage,request:*const u8,len:usize,out:*mut LanceCBuffer,
+)->i32{
+    ffi(-1,||{
+        let stage=unsafe{stage.as_mut()}.ok_or("Missing original extent stage")?;
+        if request.is_null()||len==0||len>1024*1024||out.is_null(){
+            return Err("Missing bounded original extent finalization input".into())
+        }
+        let raw=stage.finalize_extent(unsafe{slice::from_raw_parts(request,len)})?;
+        unsafe{out.write(into_c_buffer(raw))};Ok(0)
+    })
+}
+
+/// Observe the exact cached local result only; 1 is absence, never a retry grant.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_observe_extent(
+    stage:*const LanceCBlobStage,request:*const u8,len:usize,out:*mut LanceCBuffer,
+)->i32{
+    ffi(-1,||{
+        let stage=unsafe{stage.as_ref()}.ok_or("Missing original extent stage")?;
+        if request.is_null()||len==0||len>1024*1024||out.is_null(){
+            return Err("Missing bounded original extent observation input".into())
+        }
+        match stage.observe_extent(unsafe{slice::from_raw_parts(request,len)})?{
+            Some(raw)=>{unsafe{out.write(into_c_buffer(raw))};Ok(0)},
+            None=>Ok(1),
+        }
+    })
 }
 
 #[no_mangle]

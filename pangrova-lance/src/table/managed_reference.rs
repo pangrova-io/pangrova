@@ -58,6 +58,39 @@ pub(crate) fn ordinary_provider(uri: &str)
     Ok(provider)
 }
 
+/// The original stable source identity for the distinct extent profile. A
+/// provider receipt scope and a source identity are deliberately not interchangeable.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn blob_extent_scope(reference: &AcceptedSourceSnapshotRef) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    ordinary_provider(&reference.dataset_uri)?;
+    let catalog = reference.catalog.as_ref().ok_or("Missing original extent catalog")?;
+    if reference.accepted_origin_catalog_revision == 0
+        || reference.accepted_origin_catalog_revision != catalog.catalog_revision
+        || reference.exact_revision_scope_sha256.len() != 32 || reference.table_generation == 0
+        || reference.catalog.as_ref().is_none_or(|c| c.catalog_name.is_empty() || c.catalog_incarnation_id.is_empty())
+        || reference.tenant_id.is_empty() || reference.table_id.is_empty() {
+        return Err("Extent source differs from its current original exact deployment".into());
+    }
+    let schema = reference.physical_schema_sha256.as_ref().ok_or("Missing original extent schema")?;
+    if schema.algorithm != Algorithm::Sha256 as i32 || schema.digest.len() != 32 {
+        return Err("Invalid original extent schema identity".into());
+    }
+    let mut proof = Sha256::new();
+    proof.update(b"pangrova.lance.managed-blob.stable-source.v1\0");
+    fn framed(proof: &mut Sha256, value: &str) -> Result<(), String> {
+        let len = u32::try_from(value.len()).map_err(|_| "Original extent source identity is too long")?;
+        proof.update(len.to_be_bytes()); proof.update(value.as_bytes()); Ok(())
+    }
+    framed(&mut proof, &catalog.catalog_name)?; framed(&mut proof, &catalog.catalog_incarnation_id)?;
+    proof.update(reference.accepted_origin_catalog_revision.to_be_bytes());
+    framed(&mut proof, &reference.tenant_id)?; framed(&mut proof, &reference.table_id)?;
+    proof.update(reference.table_generation.to_be_bytes());
+    framed(&mut proof, &reference.dataset_uri)?;
+    proof.update(&schema.digest); proof.update(&reference.exact_revision_scope_sha256);
+    Ok(proof.finalize().into())
+}
+
 // Ordinary replacement is a schema-preserving transaction over its own
 // versioned remote provider. Callers still bind prior version and custody.
 #[cfg(feature = "official-candidate")]
@@ -414,7 +447,10 @@ mod extent_profile_tests {
         proof.update(source.table_generation.to_be_bytes());text(&mut proof,&source.dataset_uri);
         proof.update(&source.physical_schema_sha256.as_ref().unwrap().digest);
         proof.update(&source.exact_revision_scope_sha256);
-        let digest=proof.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let expected: [u8;32] = proof.finalize().into();
+        #[cfg(feature = "official-candidate")]
+        assert_eq!(blob_extent_scope(&source).unwrap(), expected);
+        let digest=expected.iter().map(|b|format!("{b:02x}")).collect::<String>();
         assert_eq!(digest,"3826240f978a0b1ae0eb426101f1940c0d44c7e141a1b0629d554980eb042910");
     }
 }

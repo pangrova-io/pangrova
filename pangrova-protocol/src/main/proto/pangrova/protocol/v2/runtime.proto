@@ -144,6 +144,9 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL = 56;
   RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE = 57;
   RUNTIME_COMMAND_TYPE_LANCE_REALTIME_MERGE = 58;
+  // Finalize the same live original P2 stage after every original prefix receipt is VERIFIED.
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_FINALIZE_EXTENT = 59;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT = 60;
 }
 
 // Read-only format observation of an already selected immutable external manifest.
@@ -1058,6 +1061,14 @@ message LanceBlobRowTreeSeal {
   bytes root_sha256 = 3;
 }
 
+// One existing legacy normalized membership row and its actual original accepted creator.
+message LanceBlobLegacyMemberOrigin {
+  string relative_path = 1;
+  uint32 role = 2; // DATA=3 or MEDIA=4.
+  uint64 created_version = 3;
+  bytes created_intent_sha256 = 4;
+}
+
 message LanceBlobAppendBase {
   AcceptedSourceSnapshotRef snapshot = 1;
   LancePartitionReadReceipts receipts = 2;
@@ -1071,6 +1082,8 @@ message LanceBlobAppendBase {
   LanceSourceClosureProfile closure_profile = 10;
   LanceBlobExtentRoot extent_root = 11;
   LanceReadObjectReceipt extent_pack = 12;
+  // Full bounded first legacy conversion only; never emitted by a flat reader.
+  repeated LanceBlobLegacyMemberOrigin legacy_origins = 13;
 }
 
 // Original elected input set reopened from the write and task journals.
@@ -1107,7 +1120,15 @@ message LanceBlobStageControlRequest {
   string dataset_uri = 12;
   bytes exact_revision_scope_sha256 = 13;
   LanceSourceClosureProfile closure_profile = 14;
+  LanceBlobExtentFinalizeInput extent_finalize = 15;
 }
+
+// Only actual verified original prefix receipts, never a predicted provider version.
+message LanceBlobExtentFinalizeInput {
+  bytes initial_inventory_sha256 = 1;
+  repeated LanceReadObjectReceipt verified_prefix = 2;
+}
+
 message LanceBlobStageControlResult {
   enum State {
     UNSPECIFIED = 0;
@@ -1238,6 +1259,11 @@ message LanceBlobStageInventory {
   LanceBlobRowTreeSeal producer_tree_seal = 14; // Optional corroboration under the existing row grant.
   LanceSourceClosureProfile closure_profile = 15;
   LanceBlobExtentRoot producer_extent_root = 16;
+  // P2 initial proof freezes the row root independent of provider versions.
+  bytes producer_extent_row_root_sha256 = 17;
+  // P2 final only: the original canonical raw inventory and verified receipts are bound.
+  bytes original_initial_inventory_sha256 = 18;
+  bytes verified_prefix_receipts_sha256 = 19;
 }
 
 message PrepareRealtimeEventInitializationRequest {

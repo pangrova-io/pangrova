@@ -29,7 +29,7 @@ when the installed reader lacks the required coverage profile.
 | Component | Pinned version | Evidence |
 |---|---:|---|
 | Rust Lance SDK | 15.0.0 | `pangrova-lance/Cargo.toml` (official registry cohort) |
-| Lance C ABI | 47 | `pangrova-lance/include/lance_c_ffi.h` |
+| Lance C ABI | 49 | `pangrova-lance/include/lance_c_ffi.h` |
 | Arrow Rust crates | 59.3.3 | `pangrova-lance/Cargo.toml` |
 | Object Store Rust crate | 0.14.2 | `pangrova-lance/Cargo.toml` |
 | Java Lance SDK used by Paimon's independent Lance reader | 0.39 | Paimon connector dependency; not the managed writer |
@@ -37,9 +37,13 @@ when the installed reader lacks the required coverage profile.
 ### Production SDK and retired paths
 
 The production Lance C FFI archive is built from the official Lance 15 cohort and
-declares C ABI 48. ABI 48 adds bounded managed Blob V3 tree-root corroboration
-to the existing V1/V2 evidence; no historical payload verification, original
-metadata receipt, or 4096-row grant is replaced or widened. Ordinary, Iceberg and Paimon exact readers use only
+declares C ABI 49. ABI 48 added bounded managed Blob V3 tree-root corroboration
+to the existing V1/V2 evidence. ABI 49 adds an explicit extent-pack stage and
+independent observer without changing the original C structs or legacy
+semantics. The original first conversion still independently reopens the
+complete bounded legacy parent; no 4,096-row grant is silently widened.
+The source requires a matching ABI49 Native build and canonical protocol;
+mixed ABI48/49 processes do not silently join. Ordinary, Iceberg and Paimon exact readers use only
 the filesystem ABI. The filesystem transport owns the shared canonical binding
 decoder and can open an S3 session without a Lance registry. The Lance ABI
 retains its own managed member reader, including the internal selected-partition cursor and original
