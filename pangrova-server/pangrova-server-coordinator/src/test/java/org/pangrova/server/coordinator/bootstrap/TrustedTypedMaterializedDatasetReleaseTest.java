@@ -23,6 +23,38 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Tests signature and exact installed artifact binding using explicitly synthetic positive evidence. */
 class TrustedTypedMaterializedDatasetReleaseTest {
     @Test
+    void independentlySignedPhysicalTypedShuffleTokenCannotBeSubstituted(@TempDir Path root) throws Exception {
+        var release = new TrustedReleaseEvidence.Release("f".repeat(40), "typed-shuffle-fixture",
+                "linux-x86_64", "49", "1");
+        var coordinator = Files.writeString(root.resolve("coordinator"), "fixture coordinator");
+        var worker = Files.writeString(root.resolve("worker"), "fixture worker");
+        var library = Files.writeString(root.resolve("native"), "fixture native");
+        var inventory = Files.writeString(root.resolve("inventory"), "fixture inventory");
+        var artifacts = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(worker),
+                digest(library), digest(inventory));
+        var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var key = Files.write(root.resolve("key.der"), keys.getPublic().getEncoded());
+        var report = Files.writeString(root.resolve("report"), "fixture only: physical typed Shuffle");
+        var role = TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED;
+        var accepted = new TrustedReleaseEvidence.Acceptance(role, release, artifacts,
+                "shuffle", digest(report), Set.of(TrustedReleaseEvidence.PHYSICAL_TYPED_SHUFFLE_COHORT));
+        var sign = Signature.getInstance("Ed25519");
+        sign.initSign(keys.getPrivate());
+        sign.update(accepted.canonicalPayload());
+        var path = Files.write(root.resolve("release.json"), JsonMapperFactory.create().writeValueAsBytes(Map.of(
+                "version", 1, "release", release, "workerArtifact", worker.toString(),
+                "nativeLibrary", library.toString(), "registeredWorkerInventory", inventory.toString(),
+                "proofs", List.of(Map.of("acceptance", accepted,
+                        "signature", Base64.getEncoder().encodeToString(sign.sign()), "report", report.toString())))));
+        var deployment = DatasetReleaseDeployment.verify(key, path, coordinator);
+        assertThat(deployment.typedMaterialized()).isPresent();
+        assertThat(deployment.policy(Optional.empty())).isPresent();
+        assertThat(deployment.publicMaterialized()).isEmpty();
+        assertThatThrownBy(() -> new TrustedReleaseEvidence.Acceptance(role, release, artifacts,
+                "shuffle", digest(report), Set.of("ICEBERG:LANCE"))).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void independentlySignedTypedMaterializedRoleLoadsWithoutBorrowingScalarOrSnapshotProof(@TempDir Path root)
             throws Exception {
         var release = new TrustedReleaseEvidence.Release("f".repeat(40), "typed-fixture",

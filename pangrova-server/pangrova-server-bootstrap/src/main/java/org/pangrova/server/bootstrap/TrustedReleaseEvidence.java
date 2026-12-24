@@ -68,6 +68,8 @@ public final class TrustedReleaseEvidence {
         }
     }
 
+    public static final String PHYSICAL_TYPED_SHUFFLE_COHORT = "ICEBERG:LANCE:S3:S3:PHYSICAL_TYPED_SHUFFLE_V1";
+
     /**
      * Positive acceptance statement by the external independent authority, for one role only.
      * The owner attests the named evidence was a real successful, same-release qualification,
@@ -232,7 +234,8 @@ public final class TrustedReleaseEvidence {
                 throw new IllegalArgumentException("Expected independent canonical S3 singleton cohorts");
             }
             if (role == TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED && cohorts.stream()
-                    .anyMatch(cohort -> !cohort.matches("(?:ICEBERG|PAIMON|LANCE)(?::S3:S3:INDEPENDENT_TARGET_V2"
+                    .anyMatch(cohort -> !PHYSICAL_TYPED_SHUFFLE_COHORT.equals(cohort)
+                            && !cohort.matches("(?:ICEBERG|PAIMON|LANCE)(?::S3:S3:INDEPENDENT_TARGET_V2"
                             + "|:S3:OSS:INDEPENDENT_TARGET_V2:[A-Za-z0-9._-]{1,128})?"
                             + "|ICEBERG:OSS:S3:INDEPENDENT_TARGET_V2:[A-Za-z0-9._-]{1,128}"))) {
                 throw new IllegalArgumentException(

@@ -373,7 +373,9 @@ final class DurableTabularExportPlanner {
         var physicalSchema = storageScope == null ? null : trainingOutputSchema(compiled);
         var logicalTypes = physicalSchema == null ? List.<org.pangrova.protocol.v2.ResultColumnLogicalType>of()
                 : typedOutputColumns(compiled, physicalSchema,
-                        singleton && (generatedRelational.isPresent() || ossSource));
+                        singleton && (generatedRelational.isPresent() || ossSource),
+                        members.size() == 2 && materializedVector && !privateMaterialized
+                                && typedInventory.isPresent());
         if (logicalTypes.isEmpty() != typedInventory.isEmpty()) {
             throw validation("Typed Dataset requires its independently accepted Native inventory");
         }
@@ -596,10 +598,20 @@ final class DurableTabularExportPlanner {
     /** Exact original singleton typed compiler output, generated overlay or qualified stored physical source. */
     static List<org.pangrova.protocol.v2.ResultColumnLogicalType> typedOutputColumns(AuthorizedRelation compiled,
             NamedStruct physical, boolean qualifiedGeneratedSingleton) {
+        return typedOutputColumns(compiled, physical, qualifiedGeneratedSingleton, false);
+    }
+
+    static List<org.pangrova.protocol.v2.ResultColumnLogicalType> typedOutputColumns(AuthorizedRelation compiled,
+            NamedStruct physical, boolean qualifiedGeneratedSingleton, boolean qualifiedPhysicalShuffle) {
         boolean declared = compiled.outputTypeNames().stream().anyMatch(TrainingDatasetVectorProjection::declared);
         var stages = compiled.stageGraph().stages();
         var terminal = stages.stream().filter(stage -> "OUTPUT".equals(stage.taskType())).findFirst().orElseThrow();
         if (terminal.resultColumnTypes().isEmpty() && !declared) return List.of();
+        if (qualifiedPhysicalShuffle) {
+            var columns = RetainedTypedShuffleContract.require(compiled);
+            org.pangrova.protocol.type.TabularVectorSchemaContract.commitment(physical, columns);
+            return columns;
+        }
         if (!qualifiedGeneratedSingleton || stages.size() != 1 || compiled.sources().size() != 1
                 || !compiled.stageGraph().transfers().isEmpty()
                 || !terminal.outputNames().equals(compiled.outputNames())) {

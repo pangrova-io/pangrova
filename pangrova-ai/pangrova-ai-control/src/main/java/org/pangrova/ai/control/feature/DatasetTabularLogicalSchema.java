@@ -37,7 +37,8 @@ public final class DatasetTabularLogicalSchema {
                 return List.of();
             }
             NamedStruct physical = NamedStruct.parseFrom(Base64.getDecoder().decode(definition.outputSchemaBase64()));
-            if (snapshots.size() != 1 || !declared.isObject() || declared.size() != definition.columns().size()
+            if ((snapshots.size() != 1 && (snapshots.size() != 2 || !definition.publicMaterializedVector(2)))
+                    || !declared.isObject() || declared.size() != definition.columns().size()
                     || !SubstraitRelationLayout.topLevelNames(physical).equals(definition.columns())
                     || !Sha256Digests.matchesSha256(physical.toByteArray(), definition.outputSchemaSha256())) {
                 throw invalid();

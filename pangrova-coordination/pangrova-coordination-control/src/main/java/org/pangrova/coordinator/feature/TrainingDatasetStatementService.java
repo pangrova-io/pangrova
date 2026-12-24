@@ -638,7 +638,7 @@ public final class TrainingDatasetStatementService {
                             invalid("Private typed qualification requires its observed process inventory")));
             case PUBLIC -> validator.validatePublic(statement.definitionJson(),
                     servingPolicy.publicMaterializedEnabled(), servingPolicy.typedMaterializedEnabled(),
-                    servingPolicy.typedIcebergOssSourceEnabled());
+                    servingPolicy.typedIcebergOssSourceEnabled(), servingPolicy.typedShuffleEnabled());
             case QUALIFICATION -> validator.validate(statement.definitionJson());
         };
         if (mode == DatasetCreationMode.PUBLIC) {
@@ -712,7 +712,8 @@ public final class TrainingDatasetStatementService {
                 && contexts.get(0).deployment().descriptor().properties().getOrDefault("warehouse", "")
                         .startsWith("oss://");
         if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
-            requireTypedCompilation(compiled, contexts.size(), physicalTypedOss);
+            requireTypedCompilation(compiled, contexts.size(), physicalTypedOss,
+                    mode == DatasetCreationMode.PUBLIC && servingPolicy.typedShuffleEnabled());
         }
         requireMultiMediaPermissions(definition, compiled);
         if (!TrainingDatasetDefinitionValidator.externalMediaAssociation(definition).isEmpty()) {
@@ -2471,7 +2472,7 @@ public final class TrainingDatasetStatementService {
                     : validator.validatePublic(candidate.definitionJson(),
                     version.definition().publicMaterializedVector(stored.size())
                             && servingPolicy.publicMaterializedEnabled(), servingPolicy.typedMaterializedEnabled(),
-                    servingPolicy.typedIcebergOssSourceEnabled());
+                    servingPolicy.typedIcebergOssSourceEnabled(), servingPolicy.typedShuffleEnabled());
         };
         requirePersistedDefinition(candidate, version, definition);
         var selectedSession = sourceSession(session, definition);
@@ -2510,7 +2511,8 @@ public final class TrainingDatasetStatementService {
         if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
             boolean physicalTyped = DatasetTypedMaterializedQualification.independentTarget(candidate)
                     .filter(DatasetTypedMaterializedQualification.IndependentTarget::ossSource).isPresent();
-            requireTypedCompilation(compiled, contexts.size(), physicalTyped);
+            requireTypedCompilation(compiled, contexts.size(), physicalTyped,
+                    mode == DatasetCreationMode.PUBLIC && servingPolicy.typedShuffleEnabled());
             requireTypedDefinitionInventory(candidate.definitionJson(), sources(stored),
                         version.definition().key());
         }
@@ -2839,16 +2841,22 @@ public final class TrainingDatasetStatementService {
     private Optional<String> retainedExportInventory(GenerationJob job, boolean compute) {
         boolean typed = typedJob(job);
         if (typed) {
-            if (compute) return Optional.empty();
+            if (compute && job.dependencySet().tabularInputs().orElseThrow().snapshots().size() == 1) {
+                return Optional.empty();
+            }
             var version = requireExportVersion(job);
+            var typedSources = sources(lifecycle.sourceHolds(version.definition().key()));
+            if (compute && (!version.definition().publicMaterializedVector(typedSources.size())
+                    || typedSources.size() != 2 || !servingPolicy.typedShuffleEnabled())) {
+                return Optional.empty();
+            }
             var storage = storageAuthority.requireCurrent(version);
             if (storage.getExactRevisionScopeSha256().size() != 32 || (!storage.getRequireS3Version()
                     && independentTarget(version).filter(
                             DatasetTypedMaterializedQualification.IndependentTarget::oss).isEmpty())) {
                 return Optional.empty();
             }
-            return Optional.of(requireTypedVersionInventory(version, sources(lifecycle.sourceHolds(
-                    version.definition().key()))));
+            return Optional.of(requireTypedVersionInventory(version, typedSources));
         }
         if (!(compute ? servingPolicy.computeExportEnabled() : servingPolicy.terminalExportEnabled())
                 || !job.artifactId().startsWith("training-dataset/")) {
@@ -3613,7 +3621,13 @@ public final class TrainingDatasetStatementService {
         return job.dependencySet().tabularInputs().flatMap(inputs -> inputs.logicalTypesSha256()).isPresent();
     }
 
-    private static void requireTypedCompilation(AuthorizedRelation compiled, int sourceCount, boolean physicalTyped) {
+    private static void requireTypedCompilation(AuthorizedRelation compiled, int sourceCount, boolean physicalTyped,
+            boolean qualifiedShuffle) {
+        if (sourceCount == 2 && qualifiedShuffle) {
+            DurableTabularExportPlanner.typedOutputColumns(compiled,
+                    DurableTabularExportPlanner.trainingOutputSchema(compiled), false, true);
+            return;
+        }
         if (sourceCount != 1 || (!physicalTyped
                 && !FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph()))) {
             throw invalid("Typed Dataset requires its original singleton generated input");
@@ -3678,8 +3692,9 @@ public final class TrainingDatasetStatementService {
     }
 
     private String requireTypedMaterializedSources(List<Source> sources) {
-        if (sources.size() != 1 || !"s3".equals(java.net.URI.create(sources.get(0).location()).getScheme())) {
-            throw invalid("Typed materialized Dataset requires its independently qualified exact S3 source");
+        if (sources.isEmpty() || sources.size() > 2 || sources.stream().anyMatch(source ->
+                !"s3".equals(java.net.URI.create(source.location()).getScheme()))) {
+            throw invalid("Typed materialized Dataset requires its independently qualified exact S3 sources");
         }
         return servingPolicy.typedMaterializedInventory(sources.stream().map(SourceVersion::from).toList())
                 .orElseThrow(() -> invalid("Typed materialized Dataset requires its independently qualified release"));

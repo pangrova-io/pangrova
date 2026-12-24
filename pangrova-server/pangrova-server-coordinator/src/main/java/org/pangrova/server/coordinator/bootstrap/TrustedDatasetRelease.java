@@ -306,8 +306,10 @@ public record TrustedDatasetRelease(
                         expected != TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED
                         || (!cohort.endsWith(suffix) && !cohort.contains(ossDelimiter)
                                 && !cohort.startsWith(ossSourcePrefix)))
-                        .map(TrustedDatasetRelease::sourceCohort).collect(Collectors.toUnmodifiableSet()),
-                independent, ossTargets, ossSources);
+                        .map(cohort -> TrustedReleaseEvidence.PHYSICAL_TYPED_SHUFFLE_COHORT.equals(cohort)
+                                && expected == TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED
+                                ? Set.of(ConnectorFormat.ICEBERG, ConnectorFormat.LANCE) : sourceCohort(cohort))
+                        .collect(Collectors.toUnmodifiableSet()), independent, ossTargets, ossSources);
     }
 
     // A cohort is one exact sorted set of existing canonical format names, joined by colons.

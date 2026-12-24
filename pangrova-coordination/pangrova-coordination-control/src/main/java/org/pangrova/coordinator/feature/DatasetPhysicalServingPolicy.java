@@ -17,6 +17,9 @@ import java.util.Set;
  */
 @Internal
 public final class DatasetPhysicalServingPolicy {
+    private static final Set<ConnectorFormat> TYPED_SHUFFLE_FORMATS = Set.of(
+            ConnectorFormat.ICEBERG, ConnectorFormat.LANCE);
+
     /** Original release evidence and exact immutable Native inventory accepted by that release. */
     public record Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
             String nativeInventorySha256, Set<Set<ConnectorFormat>> sourceCohorts,
@@ -127,7 +130,8 @@ public final class DatasetPhysicalServingPolicy {
         }
         this.typedMaterializedRelease = typedMaterializedRelease;
         typedMaterializedRelease.ifPresent(typed -> {
-            if (typed.sourceCohorts().stream().anyMatch(cohort -> cohort.size() != 1)
+            if (typed.sourceCohorts().stream().anyMatch(cohort -> cohort.size() != 1
+                    && !cohort.equals(TYPED_SHUFFLE_FORMATS))
                     || List.of(release, singletonRelease, terminalExportRelease, computeExportRelease,
                             publicMaterializedRelease, singletonTerminalExportRelease, publicS3BlobReadRelease).stream()
                             .anyMatch(other -> differentArtifact(other, typed.coordinatorArtifactSha256())
@@ -277,7 +281,7 @@ public final class DatasetPhysicalServingPolicy {
                 Optional.of(proof), typedMaterializedRelease, observedTypedCandidate);
     }
 
-    /** Only independent full-chain typed export/read acceptance may open singleton VECTOR materialization. */
+    /** Only independent full-chain typed export/read acceptance may open an exact VECTOR cohort. */
     public DatasetPhysicalServingPolicy withQualifiedTypedMaterialized(String runningArtifact, Qualification proof) {
         if (typedMaterializedRelease.isPresent()
                 || !Sha256Digests.equalSha256(runningArtifact, proof.coordinatorArtifactSha256())) {
@@ -313,7 +317,27 @@ public final class DatasetPhysicalServingPolicy {
     boolean typedMaterializedEnabled() { return typedMaterializedRelease.isPresent(); }
 
     Optional<String> typedMaterializedInventory(List<TrainingDatasetStatementService.SourceVersion> sources) {
-        return sources.size() == 1 ? exportInventory(sources, typedMaterializedRelease) : Optional.empty();
+        if (sources.size() == 1) return exportInventory(sources, typedMaterializedRelease);
+        if (!typedShuffleEnabled() || sources.size() != 2 || sources.stream().map(
+                TrainingDatasetStatementService.SourceVersion::sourceId).distinct().count() != 2) {
+            return Optional.empty();
+        }
+        try {
+            var formats = sources.stream().map(source -> ConnectorFormat.fromFormatName(source.format()))
+                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
+            if (!formats.equals(TYPED_SHUFFLE_FORMATS)) return Optional.empty();
+        } catch (IllegalArgumentException unsupported) {
+            return Optional.empty();
+        }
+        return exportInventory(sources, typedMaterializedRelease).filter(inventory ->
+                publicMaterializedInventory(sources).filter(inventory::equals).isPresent()
+                && terminalExportInventory(sources).filter(inventory::equals).isPresent()
+                && computeExportInventory(sources).filter(inventory::equals).isPresent());
+    }
+
+    boolean typedShuffleEnabled() {
+        return publicMaterializedEnabled() && typedMaterializedRelease.filter(qualification ->
+                qualification.sourceCohorts().contains(TYPED_SHUFFLE_FORMATS)).isPresent();
     }
 
     Optional<String> typedIndependentS3Inventory(List<TrainingDatasetStatementService.SourceVersion> sources) {

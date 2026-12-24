@@ -436,7 +436,7 @@ final class FeatureExportStageGraph {
         }
     }
 
-    private static List<AuthorizedStageGraph.SerializedStage> topologicalStages(AuthorizedStageGraph graph) {
+    static List<AuthorizedStageGraph.SerializedStage> topologicalStages(AuthorizedStageGraph graph) {
         var stages = graph.stages().stream().collect(java.util.stream.Collectors.toMap(
                 AuthorizedStageGraph.SerializedStage::stageId, java.util.function.Function.identity()));
         var inDegree = new java.util.HashMap<Integer, Integer>();

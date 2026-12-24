@@ -35,7 +35,14 @@ final class TrainingDatasetVectorProjection {
                 || !declaration.equals(relation.outputTypeNames().get(ordinal))) {
             throw invalid();
         }
-        var logical = stages.get(0).resultColumnTypes().stream()
+        requireLogicalColumn(declaration, relation, schema, ordinal, stages.get(0).resultColumnTypes());
+    }
+
+    static void requireLogicalColumn(String declaration, AuthorizedRelation relation, NamedStruct schema, int ordinal,
+            java.util.List<org.pangrova.protocol.v2.ResultColumnLogicalType> columns) {
+        verifyDeclaration(declaration);
+        if (!declaration.equals(relation.outputTypeNames().get(ordinal))) throw invalid();
+        var logical = columns.stream()
                 .filter(column -> column.getColumnIndex() == ordinal).findFirst().orElseThrow(
                         TrainingDatasetVectorProjection::invalid).getLogicalType();
         VectorLogicalType.requireStorageDimension(logical);

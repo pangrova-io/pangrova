@@ -301,8 +301,14 @@ final class TrainingDatasetDefinitionValidator {
 
     Definition validatePublic(String raw, boolean materializedQualified, boolean typedQualified,
             boolean physicalTypedQualified) {
+        return validatePublic(raw, materializedQualified, typedQualified, physicalTypedQualified, false);
+    }
+
+    Definition validatePublic(String raw, boolean materializedQualified, boolean typedQualified,
+            boolean physicalTypedQualified, boolean typedShuffleQualified) {
         return validate(raw, materializedQualified, typedQualified
-                && (generatedExportConfigured || physicalTypedQualified));
+                && (generatedExportConfigured || physicalTypedQualified),
+                materializedQualified && typedShuffleQualified);
     }
 
     /** New CREATE admission only; the historical definition reader retains its original canonical extent. */
@@ -329,6 +335,11 @@ final class TrainingDatasetDefinitionValidator {
     }
 
     private Definition validate(String raw, boolean materializedQualification, boolean typedQualified) {
+        return validate(raw, materializedQualification, typedQualified, false);
+    }
+
+    private Definition validate(String raw, boolean materializedQualification, boolean typedQualified,
+            boolean typedShuffleQualified) {
         if (raw == null || raw.isBlank() || raw.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) {
             throw invalid("Training Dataset definition must be non-empty and at most 1 MiB");
         }
@@ -427,8 +438,8 @@ final class TrainingDatasetDefinitionValidator {
             }
             String query = text(root, "source_query");
             requireSchema(root.path("schema"), strategy == TrainingDatasetReadStrategy.SNAPSHOT
-                    && selected.size() == 1, typedQualified && strategy == TrainingDatasetReadStrategy.MATERIALIZED
-                    && selected.size() == 1);
+                    && selected.size() == 1, strategy == TrainingDatasetReadStrategy.MATERIALIZED
+                    && ((typedQualified && selected.size() == 1) || (typedShuffleQualified && selected.size() == 2)));
             if (tensors || variableTensors) {
                 if (strategy != TrainingDatasetReadStrategy.SNAPSHOT) {
                     throw invalid("Tensor columns require the original SNAPSHOT Dataset contract");
@@ -677,6 +688,11 @@ final class TrainingDatasetDefinitionValidator {
     private static void requireOutputSchema(Definition definition, AuthorizedRelation relation,
             io.substrait.proto.NamedStruct outputSchema) throws java.io.IOException {
         JsonNode declared = CanonicalJsonMapper.readTree(definition.schemaJson());
+        var typedShuffle = definition.sources().size() == 2
+                && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED
+                && hasVectorDeclaration(definition.schemaJson())
+                ? RetainedTypedShuffleContract.require(relation) : List
+                        .<org.pangrova.protocol.v2.ResultColumnLogicalType>of();
         for (var tensor : TrainingDatasetTensorLayout.read(STRICT.readTree(definition.canonicalJson()))) {
             int ordinal = relation.outputNames().indexOf(tensor.column());
             if (ordinal < 0 || !outputSchema.getStruct().getTypes(ordinal).hasBinary()) {
@@ -705,7 +721,12 @@ final class TrainingDatasetDefinitionValidator {
                     && definition.sources().size() == 1) {
                 requireManagedBlobRow(outputSchema, i);
             } else if (TrainingDatasetVectorProjection.declared(declaration)) {
-                TrainingDatasetVectorProjection.requireCompiled(declaration, relation, outputSchema, i);
+                if (typedShuffle.isEmpty()) {
+                    TrainingDatasetVectorProjection.requireCompiled(declaration, relation, outputSchema, i);
+                } else {
+                    TrainingDatasetVectorProjection.requireLogicalColumn(declaration, relation, outputSchema,
+                            i, typedShuffle);
+                }
             } else if (TrainingDatasetNestedProjection.declared(declaration)) {
                 if (!TrainingDatasetNestedProjection.matches(declaration, relation.outputTypeNames().get(i),
                         outputSchema, i)) {
