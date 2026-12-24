@@ -79,6 +79,12 @@ class TorchCPUState:
         torch.set_rng_state(torch.tensor(list(self.torch_rng), dtype=torch.uint8))
 
 
+def _require_local_training():
+    if ((torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1)
+            or int(os.environ.get("WORLD_SIZE", "1")) > 1):
+        raise ValueError("Local reference cannot commit a distributed training step")
+
+
 class LocalTorchCheckpoint:
     """Single-process reference: same SQLite transaction as the B1 cursor CAS.
 
@@ -90,24 +96,28 @@ class LocalTorchCheckpoint:
         if not isinstance(store, LocalCheckpointStore) or type(max_bytes) is not int or max_bytes <= 0:
             raise ValueError("A local application store and positive state budget are required")
         self.store, self.max_bytes = store, max_bytes
-        if ((torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1)
-                or int(os.environ.get("WORLD_SIZE", "1")) > 1):
-            raise ValueError("Local reference cannot commit a distributed training step")
+        _require_local_training()
         with closing(sqlite3.connect(store.database)) as con, con:
             con.execute("""CREATE TABLE IF NOT EXISTS application_torch_cpu_state (
                         output_key TEXT PRIMARY KEY NOT NULL, state BLOB NOT NULL, rng BLOB NOT NULL)""")
 
     def acknowledge(self, previous: ApplicationCheckpoint, cursor, payload: TorchCPUState):
+        _require_local_training()
         candidate = payload.candidate(previous, cursor)
         payload.verify(candidate, max_bytes=self.max_bytes)
 
         def write(con, key):
+            # A process may have joined a group after constructing this
+            # adapter, or while waiting for the original transaction.
+            _require_local_training()
             con.execute("INSERT INTO application_torch_cpu_state VALUES (?, ?, ?)",
                         (key, payload.model_optimizer, payload.torch_rng))
+            _require_local_training()
 
         return self.store.acknowledge(previous, candidate, write)
 
     def read(self, key: ApplicationCheckpoint):
+        _require_local_training()
         checkpoint = self.store.read(key)
         if checkpoint.output_key is None:
             raise DatasetReadError("No application-confirmed training state")
@@ -118,4 +128,5 @@ class LocalTorchCheckpoint:
             raise DatasetReadError("Confirmed training state is absent")
         payload = TorchCPUState(*row)
         payload.verify(checkpoint, max_bytes=self.max_bytes)
+        _require_local_training()
         return checkpoint, payload

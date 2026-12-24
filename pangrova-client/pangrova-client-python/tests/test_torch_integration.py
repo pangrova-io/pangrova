@@ -65,6 +65,75 @@ class TorchConversionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             convert_arrow_batch(batch, manifest, ("media",), output_max_bytes=1024)
 
+    def test_checkpoint_rechecks_local_world_on_write_read_and_transaction(self):
+        from contextlib import closing
+        from tempfile import TemporaryDirectory
+        import sqlite3
+        from pangrova.dataset import DatasetSourceVersion, MaterializedDatasetManifest
+        from pangrova.integrations._checkpoint import ApplicationCheckpoint, LocalCheckpointStore
+        from pangrova.integrations.torch_checkpoint import LocalTorchCheckpoint, TorchCPUState
+
+        manifest = MaterializedDatasetManifest(
+            catalog="lake", schema="ml", name="training", version=7,
+            manifest_sha256="a" * 64, schema_sha256="b" * 64, columns=("id",),
+            retention_until_epoch_ms=2000000000000,
+            source_versions=(DatasetSourceVersion("lake.ml.table", "ICEBERG", "7"),),
+            order_version="v1", row_count=2)
+        selection = InputSelection(manifest, "MATERIALIZED", ("id",), ReadBudget(100, 4096, 10, 2, 10), 0, 2)
+        initial = ApplicationCheckpoint.begin(selection.shard(0, 1), "local", epoch=7)
+        first = initial.cursor.advance(0, 1)
+        with patch.dict(os.environ, {"WORLD_SIZE": "1"}), TemporaryDirectory() as directory:
+            model = torch.nn.Linear(1, 1)
+            optimizer = torch.optim.SGD(model.parameters(), lr=0.2)
+            payload = TorchCPUState.capture(model, optimizer, max_bytes=65536)
+            store = LocalCheckpointStore(Path(directory) / "app.sqlite")
+            local = LocalTorchCheckpoint(store, max_bytes=65536)
+            store.enroll(initial)
+
+            def count():
+                with closing(sqlite3.connect(store.database)) as con:
+                    return con.execute("SELECT count(*) FROM application_torch_cpu_state").fetchone()[0]
+
+            with patch.dict(os.environ, {"WORLD_SIZE": "2"}):
+                with self.assertRaisesRegex(ValueError, "distributed training"):
+                    local.acknowledge(initial, first, payload)
+            self.assertEqual(store.read(initial), initial)
+            self.assertEqual(count(), 0)
+
+            original_acknowledge = store.acknowledge
+
+            def world_changes_before_callback(previous, candidate, write):
+                with patch.dict(os.environ, {"WORLD_SIZE": "2"}):
+                    return original_acknowledge(previous, candidate, write)
+
+            with patch.object(store, "acknowledge", side_effect=world_changes_before_callback):
+                with self.assertRaisesRegex(ValueError, "distributed training"):
+                    local.acknowledge(initial, first, payload)
+            self.assertEqual(store.read(initial), initial)
+            self.assertEqual(count(), 0)
+
+            committed = local.acknowledge(initial, first, payload)
+            self.assertEqual(count(), 1)
+            self.assertEqual(local.read(committed), (committed, payload))
+            with patch.dict(os.environ, {"WORLD_SIZE": "2"}):
+                with self.assertRaisesRegex(ValueError, "distributed training"):
+                    local.read(committed)
+
+            original_read = store.read
+
+            def world_changes_during_read(previous):
+                result = original_read(previous)
+                os.environ["WORLD_SIZE"] = "2"
+                return result
+
+            with patch.object(store, "read", side_effect=world_changes_during_read):
+                with self.assertRaisesRegex(ValueError, "distributed training"):
+                    local.read(committed)
+            os.environ["WORLD_SIZE"] = "1"
+            self.assertEqual(local.read(committed), (committed, payload))
+            self.assertEqual(store.read(committed), committed)
+            self.assertEqual(count(), 1)
+
     def test_vector_shape_mask_and_exact_dense_example(self):
         from types import SimpleNamespace
         tags = {b"ARROW:extension:name": b"pangrova.vector", b"ARROW:extension:metadata": b"2"}
