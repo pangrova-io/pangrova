@@ -287,8 +287,7 @@ public class CatalogRegistry implements CatalogReadAccess {
     private CatalogDescriptor requireTenantDescriptor(String name, String tenant) {
         CatalogDescriptor descriptor = store.getCatalogDescriptor(name)
                 .orElseThrow(() -> new CatalogNotFoundException("Catalog '" + name + "' not found"));
-        if (!descriptor.allowedTenants().isEmpty()
-                && (tenant == null || !descriptor.allowedTenants().contains(tenant))) {
+        if (!isTenantVisible(descriptor, tenant)) {
             throw new CatalogAccessDeniedException("Catalog '" + name + "' not found");
         }
         return descriptor;
@@ -598,6 +597,21 @@ public class CatalogRegistry implements CatalogReadAccess {
                 .filter(descriptor -> descriptor.deploymentUse() == CatalogDeploymentUse.SERVING)
                 .map(CatalogDescriptor::name)
                 .toList();
+    }
+
+    /** Enumerates the current durable serving descriptors admitted to this tenant, without opening handles. */
+    public List<String> listVisibleCatalogNames(String tenant) {
+        return store.listAllCatalogDescriptors().stream()
+                .filter(descriptor -> descriptor.deploymentUse() == CatalogDeploymentUse.SERVING)
+                .filter(descriptor -> isTenantVisible(descriptor, tenant))
+                .map(CatalogDescriptor::name)
+                .sorted()
+                .toList();
+    }
+
+    private static boolean isTenantVisible(CatalogDescriptor descriptor, String tenant) {
+        return descriptor.allowedTenants().isEmpty()
+                || tenant != null && descriptor.allowedTenants().contains(tenant);
     }
 
     /** Resolves the deployment authority and rejects a stale local connector handle. */

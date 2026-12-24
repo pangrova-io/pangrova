@@ -112,15 +112,7 @@ class JdbcShuffleCleanupIntentStoreIntegrationTest {
             var registration = executor.submit(() -> {
                 try (Connection connection = dataSource.getConnection()) {
                     connection.setAutoCommit(false);
-                    try (PreparedStatement lock = connection.prepareStatement(
-                            "SELECT pg_backend_pid() FROM public.execution_anchor "
-                                    + "WHERE execution_id = ? FOR SHARE")) {
-                        lock.setString(1, queryId);
-                        try (ResultSet rows = lock.executeQuery()) {
-                            assertThat(rows.next()).isTrue();
-                            blockerPid.set(rows.getInt(1));
-                        }
-                    }
+                    blockerPid.set(lockForRegistration(connection, queryId));
                     registrationLocked.countDown();
                     assertThat(finishRegistration.await(5, TimeUnit.SECONDS)).isTrue();
                     seedScope(connection, queryId, scopeOwner);
@@ -169,7 +161,8 @@ class JdbcShuffleCleanupIntentStoreIntegrationTest {
         long before = cleanupStatements();
 
         assertThat(store.completeWithoutScope(grant(queryId))).isTrue();
-        assertThat(cleanupStatements() - before).isEqualTo(2);
+        // Two explicit backend-clock validations surround the potentially blocking mutation.
+        assertThat(cleanupStatements() - before).isEqualTo(4);
         var converged = convergenceTime(queryId);
         assertThat(converged).isNotNull();
         assertThat(store.completeWithoutScope(grant(queryId))).isTrue();
@@ -239,6 +232,97 @@ class JdbcShuffleCleanupIntentStoreIntegrationTest {
         assertThat(hasIntent(queryId)).isFalse();
     }
 
+    @Test
+    void expiredSuccessorWaitingForAnchorCannotCreateCleanupIntent() throws Exception {
+        String queryId = "recovery-expired-anchor-" + UUID.randomUUID();
+        seedAnchor(queryId);
+        setDrainState(queryId, 2);
+        expireWhileBlocked(queryId, "SELECT execution_id FROM public.execution_anchor WHERE execution_id=? FOR UPDATE",
+                () -> {
+                    assertThatThrownBy(() -> store.prepareProvenRecovery(grant(queryId)))
+                            .isInstanceOf(SecurityException.class);
+                });
+        assertThat(hasIntent(queryId)).isFalse();
+    }
+
+    @Test
+    void expiredSuccessorWaitingForIntentCannotRecordConvergence() throws Exception {
+        String queryId = "recovery-expired-intent-" + UUID.randomUUID();
+        seedAnchor(queryId);
+        store.markPending(grant(queryId));
+        setDrainState(queryId, 2);
+        assertThat(convergenceTime(queryId)).isNull();
+        expireWhileBlocked(queryId, "SELECT query_id FROM shuffle.shuffle_cleanup_intent WHERE query_id=? FOR UPDATE",
+                () -> {
+                    assertThatThrownBy(() -> store.prepareProvenRecovery(grant(queryId)))
+                            .isInstanceOf(SecurityException.class);
+                });
+        assertThat(convergenceTime(queryId)).isNull();
+    }
+
+    @Test
+    void expiredFreshOwnerWaitingForIntentCannotRecordConvergence() throws Exception {
+        String queryId = "fresh-expired-intent-" + UUID.randomUUID();
+        seedAnchor(queryId);
+        store.markPending(grant(queryId));
+        assertThat(convergenceTime(queryId)).isNull();
+        expireWhileBlocked(queryId, "SELECT query_id FROM shuffle.shuffle_cleanup_intent WHERE query_id=? FOR UPDATE",
+                () -> assertThat(store.completeWithoutScope(grant(queryId))).isTrue());
+        assertThat(convergenceTime(queryId)).isNull();
+    }
+
+    private static void expireWhileBlocked(String queryId, String lockSql, Runnable call) throws Exception {
+        var executor = Executors.newSingleThreadExecutor();
+        try (var blocker = dataSource.getConnection(); var observer = dataSource.getConnection()) {
+            Instant expiry;
+            try (var update = observer.prepareStatement("""
+                    UPDATE public.execution_anchor SET expires_at=clock_timestamp()+interval '5 seconds'
+                    WHERE execution_id=? RETURNING expires_at
+                    """)) {
+                update.setString(1, queryId);
+                try (var rows = update.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    expiry = rows.getTimestamp(1).toInstant();
+                }
+            }
+            blocker.setAutoCommit(false);
+            int blockerPid;
+            try (var statement = blocker.createStatement(); var rows = statement.executeQuery("SELECT pg_backend_pid()")) {
+                assertThat(rows.next()).isTrue();
+                blockerPid = rows.getInt(1);
+            }
+            try (var lock = blocker.prepareStatement(lockSql)) {
+                lock.setString(1, queryId);
+                try (var rows = lock.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                }
+            }
+            var future = executor.submit(call);
+            await().atMost(Duration.ofSeconds(3)).until(() -> {
+                try (var statement = observer.prepareStatement("""
+                        SELECT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE ?=ANY(pg_blocking_pids(a.pid))),
+                            clock_timestamp() < ?
+                        """)) {
+                    statement.setInt(1, blockerPid);
+                    statement.setTimestamp(2, java.sql.Timestamp.from(expiry));
+                    try (var rows = statement.executeQuery()) {
+                        return rows.next() && rows.getBoolean(1) && rows.getBoolean(2);
+                    }
+                }
+            });
+            try (var statement = observer.prepareStatement("""
+                    SELECT pg_sleep(GREATEST(0,extract(epoch FROM (?::timestamptz-clock_timestamp())))+0.2)
+                    """)) {
+                statement.setTimestamp(1, java.sql.Timestamp.from(expiry));
+                statement.executeQuery().close();
+            }
+            blocker.commit();
+            future.get(10, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
     private static OffsetDateTime convergenceTime(String queryId) throws Exception {
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(
                 "SELECT converged_at FROM shuffle.shuffle_cleanup_intent WHERE query_id = ?")) {
@@ -286,6 +370,17 @@ class JdbcShuffleCleanupIntentStoreIntegrationTest {
             statement.setString(3, OWNER.ownerIncarnation());
             statement.setLong(4, OWNER.fencingToken());
             statement.executeUpdate();
+        }
+    }
+
+    private static int lockForRegistration(Connection connection, String queryId) throws Exception {
+        try (PreparedStatement lock = connection.prepareStatement(
+                "SELECT pg_backend_pid() FROM public.execution_anchor WHERE execution_id = ? FOR SHARE")) {
+            lock.setString(1, queryId);
+            try (ResultSet rows = lock.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                return rows.getInt(1);
+            }
         }
     }
 

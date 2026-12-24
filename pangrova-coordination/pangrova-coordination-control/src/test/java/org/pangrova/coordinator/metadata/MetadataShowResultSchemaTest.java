@@ -94,6 +94,43 @@ class MetadataShowResultSchemaTest {
         }
     }
 
+    @Test
+    void showCatalogsUsesCurrentDurableTenantVisibilityInsteadOfLocalHandles() throws Exception {
+        var store = new MetadataBootstrapTest.InMemoryCatalogDeployments();
+        var registry = new CatalogRegistry(memoryTableStores(), store, null, null, null);
+        try (var results = new ResultHarness()) {
+            registry.register(internal("system", Set.of()));
+            registry.register(internal("own_warm", Set.of("tenant-a")));
+            registry.register(internal("foreign_warm", Set.of("tenant-b")));
+            var prior = internal("revoked_warm", Set.of("tenant-a"));
+            registry.register(prior);
+            store.saveCatalogDescriptor(new CatalogDescriptor(prior.name(), prior.type(), prior.provider(),
+                    prior.state(), prior.properties(), prior.comment(), Set.of("tenant-b"),
+                    prior.incarnationId(), prior.revision() + 1));
+            store.saveCatalogDescriptor(internal("own_cold", Set.of("tenant-a")));
+            store.saveCatalogDescriptor(internal("foreign_cold", Set.of("tenant-b")));
+            store.saveCatalogDescriptor(new CatalogDescriptor("private_metadata", CatalogType.CONNECTOR,
+                    "paimon", CatalogState.ACTIVE, Map.of(), "", Set.of("tenant-a"),
+                    UUID.randomUUID().toString(), 1,
+                    org.pangrova.metadata.api.enums.CatalogDeploymentUse.PRIVATE_RETAINED_METADATA));
+            assertThat(registry.listCatalogNames()).contains("foreign_warm", "revoked_warm")
+                    .doesNotContain("own_cold");
+            var showCatalogs = new ShowCatalogsTask(new ShowDescribeExecutor(registry));
+            assertThat(results.execute(new ShowCatalogsStatement(), showCatalogs, List.of("catalog_name")))
+                    .containsExactlyInAnyOrder(List.of("system"), List.of("own_warm"), List.of("own_cold"));
+            // Enumeration must not open a connector handle or change the internal maintenance view.
+            assertThat(registry.listCatalogNames()).doesNotContain("own_cold", "private_metadata")
+                    .contains("foreign_warm", "revoked_warm");
+        } finally {
+            registry.shutdown();
+        }
+    }
+
+    private static CatalogDescriptor internal(String name, Set<String> allowedTenants) {
+        return new CatalogDescriptor(name, CatalogType.INTERNAL, "internal", CatalogState.ACTIVE, Map.of(), "",
+                allowedTenants);
+    }
+
     static QuerySession session(String id) {
         return new QuerySession(id, Map.of("catalog", "test_cat", "schema", "default"),
                 new UserIdentity("metadata-reader", Set.of(), Map.of(), Instant.EPOCH), "tenant-a",
