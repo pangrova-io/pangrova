@@ -8,6 +8,7 @@
     <properties><module.name>org.pangrova.metastore.client</module.name></properties>
     <dependencies>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-common</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-coordination-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-execution-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-protocol</artifactId></dependency>

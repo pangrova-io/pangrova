@@ -2429,6 +2429,7 @@ artifacts:
       - org.pangrova.metastore.client
     pomDependencies:
       pangrova-common: compile
+      pangrova-coordination-api: compile
       pangrova-execution-api: compile
       pangrova-metastore-api: compile
       pangrova-protocol: compile
@@ -2436,11 +2437,13 @@ artifacts:
     imports:
       main:
         - pangrova-common
+        - pangrova-coordination-api
         - pangrova-execution-api
         - pangrova-metastore-api
         - pangrova-protocol
       test:
         - pangrova-common
+        - pangrova-coordination-api
         - pangrova-metastore-api
         - pangrova-protocol
         - pangrova-testing-kit
