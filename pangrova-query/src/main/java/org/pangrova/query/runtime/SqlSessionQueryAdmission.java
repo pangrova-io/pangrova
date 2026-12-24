@@ -13,6 +13,7 @@ import org.pangrova.query.api.session.SqlSessionRevisionReader;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort;
 
 import java.util.Objects;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
 import java.util.Optional;
 
 /** Selects one authorized session revision before normal durable query acceptance; never owns dispatch. */
@@ -29,13 +30,15 @@ final class SqlSessionQueryAdmission {
         return store != null;
     }
 
-    Result admit(QuerySession query, QueryAcceptanceRequest rawRequest, SqlSessionState.Selection selection) {
+    Result admit(QuerySession query, QueryAcceptanceRequest rawRequest, SqlSessionState.Selection selection,
+            Optional<ForegroundAuthenticationProof> foregroundProof) {
         if (!enabled()) throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         var request = scopedAcceptance(rawRequest, query.tenantId(), selection);
         var existing = retainedAcceptance(request);
         if (existing.isPresent()) return new Result(query, request, existing);
         try {
-            var admitted = query.withSqlSessionAdmission(SqlSessionAdmission.freeze(store, query, selection));
+            var admitted = query.withSqlSessionAdmission(SqlSessionAdmission.freeze(store, query, selection,
+                    foregroundProof, rawRequest.requestFingerprint(), request.requestFingerprint()));
             return new Result(admitted, request, Optional.empty());
         } catch (SqlSessionException unavailable) {
             // Another matching acceptance may have committed before a later SET advanced the head.

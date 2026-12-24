@@ -39,6 +39,7 @@ import org.pangrova.common.client.query.SqlSessionIdempotencyKeys;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
 import org.pangrova.server.coordinator.http.endpoint.QueryPeerRouting.Observation;
 import org.pangrova.server.coordinator.http.enums.QueryPeerOperation;
 
@@ -114,12 +115,24 @@ public final class QueryResource {
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var submission = sqlSession == null
                 ? queryManager.submitAuthenticatedQueryAsync(queryId, request.query(), session, acceptance)
-                : queryManager.submitSessionQueryAsync(queryId, request.query(), session, acceptance, sqlSession);
+                : queryManager.submitSessionQueryAsync(queryId, request.query(), session, acceptance, sqlSession,
+                        foregroundProof(requestContext, queryId, acceptance, sqlSession));
         submission.thenApply(QueryResponseMapper::submission)
                 .whenComplete((result, failure) -> {
                     if (failure == null) response.resume(Response.ok(result).build());
                     else response.resume(unwrap(failure));
                 });
+    }
+
+    private static Optional<ForegroundAuthenticationProof> foregroundProof(ContainerRequestContext context,
+            String queryId, QueryAcceptanceRequest acceptance, SqlSessionState.Selection selection) {
+        Object proof = context.getProperty(AuthenticationFilter.FOREGROUND_PROOF_PROPERTY);
+        if (!(proof instanceof ForegroundAuthenticationProof issued)) {
+            return Optional.empty();
+        }
+        issued.bindRequest(new ForegroundAuthenticationProof.ForegroundQueryRequest(queryId, acceptance.principal(),
+                selection.sessionId(), selection.revision(), acceptance.requestFingerprint()));
+        return Optional.of(issued);
     }
 
     private static Throwable unwrap(Throwable failure) {

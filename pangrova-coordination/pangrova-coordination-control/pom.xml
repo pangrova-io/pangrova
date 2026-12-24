@@ -71,6 +71,8 @@
 
   <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-secret-env</artifactId><scope>test</scope></dependency>
 
+  <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-auth-builtin</artifactId><scope>test</scope></dependency>
+
   <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-auth-oauth2</artifactId><scope>test</scope></dependency>
 
   <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-jdbc-api</artifactId></dependency>

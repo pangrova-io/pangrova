@@ -3,6 +3,7 @@ package org.pangrova.security.authentication;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -18,6 +19,8 @@ import org.slf4j.LoggerFactory;
 import org.pangrova.security.api.authentication.AuthenticationRequest;
 import org.pangrova.security.api.authentication.AuthenticationResult;
 import org.pangrova.security.api.authentication.Authenticator;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
+import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.enums.AuthenticatorHealthStatus;
 
 /**
@@ -158,17 +161,90 @@ public class AuthenticationManager implements AutoCloseable {
      * @throws NullPointerException if request is null
      */
     public AuthenticationResult authenticate(AuthenticationRequest request) {
+        return authenticateForeground(request).result();
+    }
+
+    public record ForegroundResult(AuthenticationResult result, Optional<ForegroundAuthenticationProof> proof) {
+        public ForegroundResult {
+            Objects.requireNonNull(result, "authentication result");
+            Objects.requireNonNull(proof, "foreground proof");
+        }
+    }
+
+    private static final class IssuedForegroundProof implements ForegroundAuthenticationProof {
+        private final AuthenticationManager issuer;
+        private final UserIdentity identity;
+        private ForegroundQueryRequest request;
+        private ForegroundQueryAdmission admission;
+
+        private IssuedForegroundProof(AuthenticationManager issuer, UserIdentity identity) {
+            this.issuer = issuer;
+            this.identity = identity;
+        }
+
+        @Override
+        public UserIdentity identity() {
+            return identity;
+        }
+
+        @Override
+        public synchronized void bindRequest(ForegroundQueryRequest binding) {
+            if (issuer.closed.get() || request != null || !identity.principal().equals(binding.principal())) {
+                throw new SecurityException("Foreground request cannot be bound");
+            }
+            request = binding;
+        }
+
+        @Override
+        public synchronized void bindAdmission(ForegroundQueryAdmission binding) {
+            if (issuer.closed.get() || admission != null || !binding.request().equals(request)) {
+                throw new SecurityException("Foreground admission cannot be bound");
+            }
+            admission = binding;
+        }
+
+        private synchronized boolean matches(ForegroundQueryAdmission expected) {
+            return admission != null && admission.equals(expected);
+        }
+
+        @Override
+        public String toString() {
+            return "IssuedForegroundProof";
+        }
+    }
+
+    /** Only the first matching actual authenticator can establish the original proof. */
+    public ForegroundResult authenticateForeground(AuthenticationRequest request) {
         Objects.requireNonNull(request, "request must not be null");
         if (closed.get()) {
-            return AuthenticationResult.failure("Authentication manager is closed");
+            return new ForegroundResult(AuthenticationResult.failure("Authentication manager is closed"),
+                    Optional.empty());
         }
         for (Authenticator auth : authenticators) {
             if (!auth.supports(request)) {
                 continue;
             }
-            return safeAuthenticate(auth, request);
+            AuthenticationResult result = safeAuthenticate(auth, request);
+            UserIdentity identity = result.userIdentity();
+            var proof = result.success() && !auth.bypassesAuthentication() && !closed.get()
+                    && identity != null && identity.principal() != null && !identity.principal().isBlank()
+                    && identity.authenticatedAt() != null
+                    ? Optional.<ForegroundAuthenticationProof>of(new IssuedForegroundProof(this, identity))
+                    : Optional.<ForegroundAuthenticationProof>empty();
+            return new ForegroundResult(result, proof);
         }
-        return AuthenticationResult.failure("No authenticator supports this request");
+        return new ForegroundResult(AuthenticationResult.failure("No authenticator supports this request"),
+                Optional.empty());
+    }
+
+    /** Reject public identity records, forged proof implementations and proofs from another issuer. */
+    public UserIdentity requireIssuedForegroundProof(ForegroundAuthenticationProof proof,
+            ForegroundAuthenticationProof.ForegroundQueryAdmission expected) {
+        if (closed.get() || !(proof instanceof IssuedForegroundProof issued) || issued.issuer != this
+                || !issued.matches(expected)) {
+            throw new SecurityException("Original foreground authentication proof is unavailable");
+        }
+        return issued.identity();
     }
 
     private AuthenticationResult safeAuthenticate(Authenticator auth, AuthenticationRequest request) {

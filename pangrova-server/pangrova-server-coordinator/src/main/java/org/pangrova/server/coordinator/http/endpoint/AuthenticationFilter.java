@@ -37,6 +37,7 @@ public final class AuthenticationFilter implements ContainerRequestFilter {
     private static final Logger LOG = LoggerFactory.getLogger(AuthenticationFilter.class);
 
     /** Request property key for the authenticated UserIdentity. */
+    static final String FOREGROUND_PROOF_PROPERTY = "pangrova.internal.foregroundProof";
     public static final String USER_IDENTITY_PROPERTY = "pangrova.userIdentity";
     static final String INTERNAL_IDENTITY_PROPERTY = "pangrova.internalServiceIdentity";
 
@@ -117,7 +118,8 @@ public final class AuthenticationFilter implements ContainerRequestFilter {
             return;
         }
 
-        AuthenticationResult result = authenticate(requestContext);
+        var foreground = authenticate(requestContext);
+        AuthenticationResult result = foreground.result();
         if (!result.success()) {
             bruteForceGuard.recordFailedAttempt(clientIp);
             rejectUnauthenticated(requestContext, result.errorMessage());
@@ -126,6 +128,7 @@ public final class AuthenticationFilter implements ContainerRequestFilter {
 
         bruteForceGuard.recordSuccess(clientIp);
         requestContext.setProperty(USER_IDENTITY_PROPERTY, result.userIdentity());
+        foreground.proof().ifPresent(proof -> requestContext.setProperty(FOREGROUND_PROOF_PROPERTY, proof));
     }
 
     private boolean isQueryPeerRpc(ContainerRequestContext request) {
@@ -172,9 +175,9 @@ public final class AuthenticationFilter implements ContainerRequestFilter {
                 token.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
-    private AuthenticationResult authenticate(ContainerRequestContext ctx) {
+    private AuthenticationManager.ForegroundResult authenticate(ContainerRequestContext ctx) {
         AuthenticationRequest authRequest = extractCredentials(ctx);
-        return authenticationManager.authenticate(authRequest);
+        return authenticationManager.authenticateForeground(authRequest);
     }
 
     private static AuthenticationRequest extractCredentials(ContainerRequestContext ctx) {

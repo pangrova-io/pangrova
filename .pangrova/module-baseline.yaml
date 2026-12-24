@@ -1015,6 +1015,7 @@ artifacts:
       pangrova-scheduler-policy: compile
       pangrova-security-access: compile
       pangrova-security-api: compile
+      pangrova-security-auth-builtin: test
       pangrova-security-auth-oauth2: test
       pangrova-security-codec: compile
       pangrova-security-policy-builtin: test
@@ -1155,6 +1156,8 @@ artifacts:
         - pangrova-scheduler-policy
         - pangrova-security-access
         - pangrova-security-api
+        - pangrova-security-auth-builtin
+        - pangrova-security-auth-oauth2
         - pangrova-security-codec
         - pangrova-security-policy-builtin
         - pangrova-security-secret-env
