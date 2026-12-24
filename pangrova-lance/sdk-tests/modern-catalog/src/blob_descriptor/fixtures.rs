@@ -290,7 +290,7 @@ fn actual_sdk_blob_descriptors_resolve_exact_owned_payloads_and_stable_rows_use_
                                     }
                                     assert_eq!(bytes, number(&expected["size"]));
                                     assert_eq!(
-                                        format!("{:x}", digest.finalize()),
+                                        crate::write::write_identity::hex_digest(&digest.finalize()),
                                         expected["sha256"].as_str().unwrap()
                                     );
                                     // A row capability can only come from its

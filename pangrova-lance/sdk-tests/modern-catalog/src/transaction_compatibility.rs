@@ -42,7 +42,7 @@ fn official_stable_decoder_reads_original_ordinary_sdk_sidecars() {
             let bytes = std::fs::read(file).unwrap();
             assert_eq!(bytes.len() as u64, entry["size"].as_u64().unwrap());
             assert_eq!(
-                format!("{:x}", Sha256::digest(&bytes)),
+                crate::write::write_identity::hex_digest(&Sha256::digest(&bytes)),
                 entry["sha256"].as_str().unwrap()
             );
             let wire = pb::Transaction::decode(bytes.as_slice()).unwrap();

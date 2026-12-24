@@ -1044,7 +1044,7 @@ mod tests {
             };
             let mut digest = Sha256::new();
             proof(&object, &mut digest).unwrap();
-            assert_eq!(format!("{:x}", digest.finalize()), expected);
+            assert_eq!(crate::write::write_identity::hex_digest(&digest.finalize()), expected);
         }
     }
 
@@ -1178,7 +1178,7 @@ mod tests {
                 base: Option<&wire::AcceptedSourceSnapshotRef>, groups: &[&[i64]]) -> wire::PreparedSourcePublication {
             let execution_id = format!("query-{label}");
             let allocation = format!("allocation-{label}");
-            let fingerprint = format!("{:x}", Sha256::digest(label.as_bytes()));
+            let fingerprint = crate::write::write_identity::hex_digest(&Sha256::digest(label.as_bytes()));
             let binding = wire::LanceWriteBinding {
                 dataset_uri: self.uri.clone(),
                 operation: operation as i32,
@@ -1932,7 +1932,7 @@ mod tests {
             }
             assert_eq!(session.select_delete_rows(Some(("id", 3))).await.unwrap(), (5, vec![]));
             assert!(session.select_delete_rows(Some(("not_a_column", 10))).await.is_err());
-            let intent = format!("{:x}", Sha256::digest(b"delete-three"));
+            let intent = crate::write::write_identity::hex_digest(&Sha256::digest(b"delete-three"));
             let frozen = session.prepare_row_delete(&selected, &intent, uuid::Uuid::new_v4(),
                     original.timestamp_nanos + 1).await.unwrap()
                 .freeze_in_memory(BUDGET as u64).await.unwrap();

@@ -506,7 +506,7 @@ fn event_id(provider: &str, incarnation: &str, topic: &str, partition: i32,
     let mut digest = partition_digest(b"pangrova.realtime-event.v1", provider, incarnation, topic, partition);
     digest.update(offset.to_be_bytes());
     digest.update(ordinal.to_be_bytes());
-    format!("{:x}", digest.finalize())
+    crate::write::write_identity::hex_digest(&digest.finalize())
 }
 
 pub(crate) fn event_positions(batch: &RecordBatch, memory_bytes: usize, shard: Uuid) -> Result<BTreeMap<&str, usize>> {
@@ -853,8 +853,8 @@ mod tests {
                 Arc::new(BinaryArray::from(vec![None, Some(original.as_slice())])),
                 Arc::new(BinaryArray::from(vec![Some(original.as_slice()), Some(updated.as_slice())])),
                 Arc::new(StringArray::from(vec!["orders", "orders"])),
-                Arc::new(StringArray::from(vec![format!("{:x}", Sha256::digest(b"schema")); 2])),
-                Arc::new(StringArray::from(vec![format!("{:x}", Sha256::digest(b"record")); 2])),
+                Arc::new(StringArray::from(vec![crate::write::write_identity::hex_digest(&Sha256::digest(b"schema")); 2])),
+                Arc::new(StringArray::from(vec![crate::write::write_identity::hex_digest(&Sha256::digest(b"record")); 2])),
             ]).unwrap();
             let shard = source_shard("fixture", "fixture-physical-source", "orders", 0);
             assert_eq!(shard.to_string(), "967294a1-93b9-801f-81ae-1dbb76d29447");
@@ -885,7 +885,7 @@ mod tests {
             fields[schema.index_of(EVENT_KEY).unwrap()] = Arc::new(StringArray::from(vec![later_key.clone()]));
             fields[schema.index_of("offset").unwrap()] = Arc::new(Int64Array::from(vec![11]));
             fields[schema.index_of("source_record_sha256").unwrap()] = Arc::new(StringArray::from(vec![
-                format!("{:x}", Sha256::digest(b"record-11"))]));
+                crate::write::write_identity::hex_digest(&Sha256::digest(b"record-11"))]));
             let later_event = RecordBatch::try_new(schema.clone(), fields).unwrap();
             let later = publish_events(&reopened, &root, shard, later_event.clone(),
                 OriginalFragmentExtent { rows: 1, first_offset: 11, last_offset_exclusive: 12 },
@@ -990,7 +990,7 @@ mod tests {
         let offsets = (start..end).collect::<Vec<_>>();
         let ids = offsets.iter().map(|offset| event_id("fixture", "fixture-group-source", "orders", partition,
             *offset, 0)).collect::<Vec<_>>();
-        let digests = offsets.iter().map(|offset| format!("{:x}", Sha256::digest(offset.to_be_bytes())))
+        let digests = offsets.iter().map(|offset| crate::write::write_identity::hex_digest(&Sha256::digest(offset.to_be_bytes())))
             .collect::<Vec<_>>();
         let image = typed_image(100);
         RecordBatch::try_new(schema.clone(), vec![
@@ -1005,7 +1005,7 @@ mod tests {
             Arc::new(BinaryArray::from(vec![None::<&[u8]>; rows])),
             Arc::new(BinaryArray::from(vec![Some(image.as_slice()); rows])),
             Arc::new(StringArray::from(vec!["orders"; rows])),
-            Arc::new(StringArray::from(vec![format!("{:x}", Sha256::digest(b"schema")); rows])),
+            Arc::new(StringArray::from(vec![crate::write::write_identity::hex_digest(&Sha256::digest(b"schema")); rows])),
             Arc::new(StringArray::from(digests)),
         ]).unwrap()
     }
@@ -1057,7 +1057,7 @@ mod tests {
             later_fields[schema.index_of(EVENT_KEY).unwrap()] = Arc::new(StringArray::from(vec![later_key]));
             later_fields[schema.index_of("offset").unwrap()] = Arc::new(Int64Array::from(vec![end]));
             later_fields[schema.index_of("source_record_sha256").unwrap()] = Arc::new(StringArray::from(vec![
-                format!("{:x}", Sha256::digest(end.to_be_bytes()))]));
+                crate::write::write_identity::hex_digest(&Sha256::digest(end.to_be_bytes()))]));
             let later_event = RecordBatch::try_new(schema, later_fields).unwrap();
             let later = publish_events(&dataset, &root, shard, later_event,
                 OriginalFragmentExtent { rows: 1, first_offset: end, last_offset_exclusive: end + 1 },
