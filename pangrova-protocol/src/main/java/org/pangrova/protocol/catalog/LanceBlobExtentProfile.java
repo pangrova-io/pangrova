@@ -147,12 +147,43 @@ public final class LanceBlobExtentProfile {
         return legacy;
     }
 
-    static LanceBlobAppendParent requireMigrationInput(LanceBlobStageInputRequest input,
+    /** One original parent shape for the first migration or later bounded typed successor. */
+    record ExtentAppendParent(AcceptedSourceSnapshot snapshot, LanceBlobExtentStageSeal.PriorExtent prior,
+            java.util.Optional<LanceBlobAppendParent> legacy) {
+        boolean permitsDelta(long rows) {
+            long limit = legacy.isPresent() ? LanceBlobAppendParent.MAX_ROWS : MAX_STRUCTURAL_ROWS;
+            return rows > 0 && rows <= LanceBlobAppendParent.MAX_ROWS && rows <= limit - prior.rows();
+        }
+
+        /** Only the bounded legacy parent carries a full roster; typed overlap needs Native directory proof. */
+        boolean replacesLegacyMember(String uri) {
+            return legacy.map(parent -> parent.members().stream().anyMatch(member -> member.uri().equals(uri)))
+                    .orElse(false);
+        }
+    }
+
+    static ExtentAppendParent requireExtentParent(LanceBlobAppendBase base, CatalogExecutionBinding catalog,
+            String datasetUri, String scope) {
+        if (base.getClosureProfileValue() == 2) {
+            var parent = LanceBlobExtentSuccessorParent.decode(base, catalog, datasetUri, scope);
+            return new ExtentAppendParent(parent.snapshot(), parent.prior(), java.util.Optional.empty());
+        }
+        if (base.getClosureProfileValue() != 0) throw unsupported();
+        var parent = requireMigrationParent(base, catalog, datasetUri, scope);
+        var snapshot = parent.snapshot();
+        var prior = new LanceBlobExtentStageSeal.PriorExtent(snapshot.membershipId(),
+                com.google.protobuf.ByteString.copyFrom(sourceScope(snapshot)), snapshot.version(), parent.rows(),
+                parent.wire().getBlobFieldId(), parent.wire().getSemanticSchemaSha256(), parent.members().size(),
+                parent.memberBytes(), com.google.protobuf.ByteString.EMPTY);
+        return new ExtentAppendParent(snapshot, prior, java.util.Optional.of(parent));
+    }
+
+    static ExtentAppendParent requireExtentInput(LanceBlobStageInputRequest input,
             CatalogExecutionBinding catalog, String datasetUri, String scope) {
         if (input.getClosureProfileValue() != 2 || !input.hasAppendBase() || !input.hasAllocation()
                 || input.getAllocation().hasRetainedMedia() || input.getAllocation().hasRetainedFile()
                 || input.getMetadataBytes() < MAX_PACK_BYTES) throw unsupported();
-        return requireMigrationParent(input.getAppendBase(), catalog, datasetUri, scope);
+        return requireExtentParent(input.getAppendBase(), catalog, datasetUri, scope);
     }
 
     static void requireLegacyStage(LanceBlobStageControlRequest value) {

@@ -16,6 +16,7 @@ import org.pangrova.protocol.v2.RuntimeCommandType;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Optional;
+import java.util.UUID;
 
 /** Bounded original retired candidate observation. It creates no accepted snapshot or write grant. */
 public final class LanceBlobCandidateCodec {
@@ -238,7 +239,7 @@ public final class LanceBlobCandidateCodec {
         requireMembers(request);
     }
 
-    /** First conversion remains a complete independently reopened original legacy APPEND. */
+    /** Independently reopen the exact original legacy or typed APPEND parent without profile fallback. */
     private static void requireExtentRequest(LanceBlobCandidateObserveRequest request) {
         var stage = request.getStage();
         var selection = request.getSelection();
@@ -248,33 +249,39 @@ public final class LanceBlobCandidateCodec {
                 || selection.hasRetainedMedia() || selection.hasRetainedFile()
                 || !selection.getUnknownFields().asMap().isEmpty()
                 || !inventory.hasProducerExtentRoot() || inventory.getBlobFieldIdsCount() != 1
-                || inventory.getRows() <= 0 || inventory.getRows() > MAX_ROWS
+                || inventory.getRows() <= 0
                 || selection.getRetirementResponseSha256().size() != 32
                 || selection.getMetadataBudgetBytes() < 64 * 1024
                 || selection.getMetadataBudgetBytes() > MAX_METADATA_BYTES
                 || inventory.getMembersCount() != selection.getDataAndMediaCount() + 3
                 || selection.getDataAndMediaCount() == 0 || selection.getDataAndMediaCount() > MAX_DATA_MEMBERS
+                || inventory.getTransactionUuid().size() != 16 || inventory.getTimestampNanos() <= 0
                 || !inventory.getPublicationIntentSha256().equals(stage.getPublicationIntentSha256())) {
             throw new IllegalArgumentException("Invalid bounded original extent candidate");
         }
-        var prior = LanceBlobExtentProfile.requireMigrationParent(selection.getAppendBase(), stage.getCatalog(),
+        var parent = LanceBlobExtentProfile.requireExtentParent(selection.getAppendBase(), stage.getCatalog(),
                 stage.getDatasetUri(), HexFormat.of().formatHex(stage.getExactRevisionScopeSha256().toByteArray()));
+        var prior = parent.prior();
         var root = inventory.getProducerExtentRoot();
-        LanceBlobExtentProfile.requireSuccessorRoot(root, prior.snapshot(),
+        LanceBlobExtentProfile.requireSuccessorRoot(root, parent.snapshot(),
                 HexFormat.of().formatHex(stage.getPublicationIntentSha256().toByteArray()));
-        if (!prior.snapshot().tenant().equals(stage.getSecurity().getTenantId())
-                || root.getRows() != inventory.getRows() || root.getRows() <= prior.rows()
-                || root.getBlobFieldId() != inventory.getBlobFieldIds(0)
+        if (!parent.snapshot().tenant().equals(stage.getSecurity().getTenantId())
+                || root.getRows() != inventory.getRows() || !parent.permitsDelta(root.getRows() - prior.rows())
+                || root.getBlobFieldId() != inventory.getBlobFieldIds(0) || root.getBlobFieldId() != prior.field()
                 || root.getVersion() != inventory.getVersion()
-                || !root.getParentPackSha256().isEmpty()
+                || !root.getParentPackSha256().equals(prior.packSha256())
                 || !root.getRowRootSha256().equals(inventory.getProducerExtentRowRootSha256())
-                || root.getDataObjects() != prior.members().size() + selection.getDataAndMediaCount()) {
-            throw new IllegalArgumentException("Extent candidate differs from its exact legacy parent");
+                || !inventory.getSemanticSchemaSha256().equals(prior.semanticSchema())
+                || !inventory.getPhysicalSchemaSha256().equals(ByteString.copyFrom(parent.snapshot().schemaSha256()))
+                || root.getDataObjects() != Math.addExact(prior.objects(), selection.getDataAndMediaCount())) {
+            throw new IllegalArgumentException("Extent candidate differs from its exact original APPEND parent");
         }
-        requireExtentMembers(request, prior);
+        LanceBlobExtentStageSeal.exactInitialPrefix(inventory);
+        requireExtentMembers(request, parent);
     }
 
-    private static void requireExtentMembers(LanceBlobCandidateObserveRequest request, LanceBlobAppendParent prior) {
+    private static void requireExtentMembers(LanceBlobCandidateObserveRequest request,
+            LanceBlobExtentProfile.ExtentAppendParent parent) {
         var selection = request.getSelection();
         var inventory = selection.getInventory();
         var data = selection.getDataAndMediaList().iterator();
@@ -286,6 +293,11 @@ public final class LanceBlobCandidateCodec {
         int transactions = 0;
         ByteString previous = ByteString.EMPTY;
         int terminal = inventory.getMembersCount() - 1;
+        var transaction = inventory.getTransactionUuid().asReadOnlyByteBuffer();
+        String manifestPath = "_pangrova/prepared/" + HexFormat.of().formatHex(
+                request.getStage().getPublicationIntentSha256().toByteArray()) + ".manifest";
+        String transactionPath = "_transactions/" + parent.prior().version() + "-"
+                + new UUID(transaction.getLong(), transaction.getLong()) + ".txn";
         for (int ordinal = 0; ordinal < inventory.getMembersCount(); ordinal++) {
             var member = inventory.getMembers(ordinal);
             if (ordinal < terminal
@@ -298,18 +310,27 @@ public final class LanceBlobCandidateCodec {
             switch (member.getRole()) {
                 case MANIFEST -> {
                     receipt = selection.getManifest();
+                    if (!member.getRelativePath().equals(manifestPath)) {
+                        throw new IllegalArgumentException("Extent candidate manifest differs from original intent");
+                    }
                     manifests++;
                 }
                 case TRANSACTION -> {
                     receipt = selection.getTransaction();
+                    if (!member.getRelativePath().equals(transactionPath)) {
+                        throw new IllegalArgumentException("Extent candidate transaction differs from original parent");
+                    }
                     transactions++;
                 }
                 case DATA, MEDIA -> {
-                    if (!data.hasNext()) throw new IllegalArgumentException("Missing extent candidate receipt");
+                    if (!data.hasNext() || !member.getRelativePath().startsWith(
+                            member.getRole() == LanceBlobStageInventory.Member.Role.DATA ? "data/" : "_blobs/")) {
+                        throw new IllegalArgumentException("Missing or invalid extent candidate receipt");
+                    }
                     receipt = data.next();
                     bytes = Math.addExact(bytes, member.getSizeBytes());
-                    if (prior.members().stream().anyMatch(old -> old.uri().equals(
-                            request.getStage().getDatasetUri() + "/" + member.getRelativePath()))) {
+                    if (parent.replacesLegacyMember(
+                            request.getStage().getDatasetUri() + "/" + member.getRelativePath())) {
                         throw new IllegalArgumentException("Extent candidate replaces original retained member");
                     }
                 }
@@ -333,7 +354,7 @@ public final class LanceBlobCandidateCodec {
         if (data.hasNext() || manifests != 1 || transactions != 1
                 || bytes <= 0 || bytes > MAX_STAGE_BYTES || metadata > selection.getMetadataBudgetBytes()
                 || Math.addExact(metadata, bytes) != inventory.getTotalBytes()
-                || Math.addExact(prior.memberBytes(), bytes) != inventory.getProducerExtentRoot().getDataBytes()
+                || Math.addExact(parent.prior().bytes(), bytes) != inventory.getProducerExtentRoot().getDataBytes()
                 || !LanceBlobExtentStageSeal.receiptDigest(prefix.build()).equals(
                         inventory.getVerifiedPrefixReceiptsSha256())) {
             throw new IllegalArgumentException("Incomplete original extent candidate receipt cohort");

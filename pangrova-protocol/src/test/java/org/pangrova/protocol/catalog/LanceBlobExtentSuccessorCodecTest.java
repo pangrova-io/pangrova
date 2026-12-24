@@ -1,0 +1,249 @@
+package org.pangrova.protocol.catalog;
+
+import com.google.protobuf.ByteString;
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
+import org.pangrova.protocol.v2.LanceBlobExtentFinalizeInput;
+import org.pangrova.protocol.v2.LanceBlobExtentRoot;
+import org.pangrova.protocol.v2.LanceBlobLegacyMemberOrigin;
+import org.pangrova.protocol.v2.LanceBlobStageControlRequest;
+import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
+import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.v2.LanceBlobStageInventory.Member;
+import org.pangrova.protocol.v2.OriginalArrowInputAllocation;
+import org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput;
+import org.pangrova.protocol.v2.RuntimeCommandType;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
+
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** Real generated Java wire and exact receipt framing only; no signed release or provider access. */
+class LanceBlobExtentSuccessorCodecTest {
+    private static final String PREVIOUS = Sha256Digests.sha256Hex("accepted parent");
+    private static final String NEXT = Sha256Digests.sha256Hex("next intent");
+    private static final String SCOPE = Sha256Digests.sha256Hex("provider scope");
+    private static final UUID TX = UUID.fromString("10203040-5060-7080-90a0-b0c0d0e0f003");
+    private static final LanceBlobStageEvidence.Expected GRANT =
+            new LanceBlobStageEvidence.Expected(TX, 1234567, 65536, 2 * 1024 * 1024);
+    private static final ByteString TX_BYTES = ByteString.fromHex("102030405060708090a0b0c0d0e0f003");
+    private static final ByteString SCHEMA = digest("schema");
+    private static final ByteString SEMANTIC = digest("semantic");
+
+    @Test
+    void originalTypedStageAndIndependentObserverCarryExactParentAboveLegacyLimit() {
+        for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
+            var fixture = fixture(provider, 8193);
+            var stage = prepare(fixture, fixture.input());
+            LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
+                    stage);
+            assertThat(stage.getInput().getAppendBase().getReceipts().getObjectsCount()).isZero();
+            assertThat(stage.getInput().getAppendBase().getExtentRoot().getRows()).isEqualTo(8193);
+            var request = candidate(fixture);
+            var target = WorkerExecutionIdentity.newBuilder()
+                    .setAdmissionDomainId("00000000-0000-0000-0000-000000000005")
+                    .setIncarnationId("00000000-0000-0000-0000-000000000006").build();
+            var original = LanceBlobCandidateCodec.observerCall(request, target);
+            var invocation = new SourcePrepareInvocation("execution", NEXT, "a".repeat(32), 0, "",
+                    "https://observer.invalid", original.sha256());
+            LanceBlobCandidateCodec.requireRequest(original.issue(invocation));
+            assertThat(request.getSelection().getInventory().getRows()).isEqualTo(8195);
+            assertThat(request.getSelection().getInventory().getProducerExtentRoot().getParentPackSha256())
+                    .isEqualTo(fixture.parent().prior().packSha256());
+            assertThat(request.getSelection().getDataAndMediaCount()).isOne();
+            assertThat(request.getSelection().getAppendBase().getLegacyOriginsCount()).isZero();
+        }
+    }
+
+    @Test
+    void rejectsMixedParentSpecialInputExcessDeltaAndExhaustedCumulativeLimit() {
+        var fixture = fixture(StorageType.S3, 8193);
+        var input = fixture.input();
+        var parent = input.getAppendBase();
+        for (var bad : List.of(
+                input.toBuilder().setRows(4097).build(),
+                input.toBuilder().setAppendBase(parent.toBuilder().setRows(8192)).build(),
+                input.toBuilder().setAppendBase(parent.toBuilder().setClosureProfileValue(0)).build(),
+                input.toBuilder().setAppendBase(parent.toBuilder().addLegacyOrigins(
+                        LanceBlobLegacyMemberOrigin.getDefaultInstance())).build(),
+                input.toBuilder().setAppendBase(parent.toBuilder().setReceipts(
+                        parent.getReceipts().toBuilder().setClosureProfileValue(0))).build(),
+                input.toBuilder().setAllocation(input.getAllocation().toBuilder()
+                        .setRetainedMedia(OriginalArrowRetainedMediaInput.getDefaultInstance())).build())) {
+            assertThatThrownBy(() -> LanceBlobStageControlCodec.requireRequest(
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE, prepare(fixture, bad)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
+                prepare(fixture, input.toBuilder().setRows(4096).build()));
+        var full = fixture(StorageType.OSS, 1L << 32);
+        assertThatThrownBy(() -> LanceBlobStageControlCodec.requireRequest(
+                RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
+                prepare(full, full.input().toBuilder().setRows(1).build())))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void independentObserverRejectsWrongParentPackTotalsSchemaAndOriginalPrefix() {
+        var fixture = fixture(StorageType.OSS, 8193);
+        var request = candidate(fixture);
+        var selection = request.getSelection();
+        var inventory = selection.getInventory();
+        var root = inventory.getProducerExtentRoot();
+        for (var changed : List.of(
+                inventory.toBuilder().setProducerExtentRoot(root.toBuilder().clearParentPackSha256()).build(),
+                inventory.toBuilder().setProducerExtentRoot(root.toBuilder()
+                        .setParentPackSha256(digest("wrong parent pack"))).build(),
+                inventory.toBuilder().setProducerExtentRoot(root.toBuilder().setDataObjects(14)).build(),
+                inventory.toBuilder().setProducerExtentRoot(root.toBuilder().setDataBytes(2011)).build(),
+                inventory.toBuilder().setProducerExtentRoot(root.toBuilder().setBlobFieldId(1)).build(),
+                inventory.toBuilder().setSemanticSchemaSha256(digest("wrong semantics")).build(),
+                inventory.toBuilder().setPhysicalSchemaSha256(digest("wrong schema")).build(),
+                inventory.toBuilder().setRows(12290).setProducerExtentRoot(root.toBuilder().setRows(12290)).build())) {
+            assertThatThrownBy(() -> LanceBlobCandidateCodec.requireRequest(request.toBuilder()
+                    .setSelection(selection.toBuilder().setInventory(changed)).build()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        // Even a self-consistent receipt digest cannot replace the original raw prefix hash.
+        var fake = digest("invented original prefix");
+        var receipts = LanceBlobExtentFinalizeInput.newBuilder().setInitialInventorySha256(fake)
+                .addVerifiedPrefix(selection.getManifest()).addVerifiedPrefix(selection.getTransaction())
+                .addAllVerifiedPrefix(selection.getDataAndMediaList()).build();
+        var changed = inventory.toBuilder().setOriginalInitialInventorySha256(fake)
+                .setVerifiedPrefixReceiptsSha256(LanceBlobExtentStageSeal.receiptDigest(receipts)).build();
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireRequest(request.toBuilder()
+                .setSelection(selection.toBuilder().setInventory(changed)).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private record Fixture(StorageType provider, CatalogExecutionBinding catalog,
+            SourcePublicationReservation reservation, LanceBlobExtentSuccessorParent parent,
+            LanceBlobStageInputRequest input) {}
+
+    private static Fixture fixture(StorageType provider, long rows) {
+        String uri = provider.name().toLowerCase(java.util.Locale.ROOT) + "://bucket/db/t";
+        var deployment = new SourceCatalogDeployment("lake", "incarnation", 3);
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName(deployment.catalog())
+                .setCatalogIncarnationId(deployment.incarnation()).setCatalogRevision(deployment.revision())
+                .setConnectorProvider("lance").setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[]{1})).build();
+        var source = new AcceptedSourceSnapshot(deployment, "tenant", "table", 9, uri, 3,
+                "_pangrova/prepared/" + PREVIOUS + ".manifest", digest("parent manifest").toByteArray(),
+                SCHEMA.toByteArray(), 64, "V2", PREVIOUS, 3, SCOPE);
+        var root = LanceBlobExtentRoot.newBuilder().setFormatVersion(1).setVersion(3).setRows(rows)
+                .setSourceScopeSha256(ByteString.copyFrom(LanceBlobExtentProfile.sourceScope(source)))
+                .setPublicationIntentSha256(ByteString.fromHex(PREVIOUS)).setBlobFieldId(0)
+                .setDataObjects(12).setDataBytes(2000).setRowRootSha256(digest("old rows"))
+                .setMemberRootSha256(digest("old members")).setPackIndexSha256(digest("old index"))
+                .setPackIndexBytes(530).setPackBytes(4096).setPackSha256(digest("old pack"))
+                .setParentPackSha256(digest("earlier pack")).build();
+        var manifest = exact(provider, uri, source.manifestRelativePath(), 64, digest("parent manifest"), 0);
+        var pack = exact(provider, uri, "_pangrova/blob-extents/" + PREVIOUS + "/"
+                + Sha256Digests.sha256Hex("old pack") + ".bin", 4096, root.getPackSha256(), 1);
+        var parent = LanceBlobExtentSuccessorParent.original(source,
+                AcceptedSourceClosure.extentPack(source, manifest, root, pack), SEMANTIC, catalog);
+        var table = new SourceTableState(new SourceTableKey("tenant", new SchemaTableName("db", "media")),
+                "table", uri, 9, 3, 3, rows, SCHEMA.toByteArray(), new byte[]{1});
+        var reservation = new SourcePublicationReservation(table, "execution", NEXT,
+                "_pangrova/prepared/" + NEXT + ".manifest", Optional.of(source), SCOPE,
+                SourcePublicationReservation.WINNER_CHECKSUM_V3);
+        var input = LanceBlobStageInputRequest.newBuilder().setClosureProfileValue(2)
+                .setPublicationIntentSha256(ByteString.fromHex(NEXT)).setTransactionUuid(TX_BYTES)
+                .setTimestampNanos(GRANT.timestampNanos()).setStageBytes(GRANT.stageBytes())
+                .setMetadataBytes(GRANT.metadataBytes()).setRows(2).setInputObjectBytes(16)
+                .setAppendBase(parent.wire()).setAllocation(OriginalArrowInputAllocation.newBuilder()
+                        .setMaximumRows(4096)).build();
+        return new Fixture(provider, catalog, reservation, parent, input);
+    }
+
+    private static LanceBlobStageControlRequest prepare(Fixture f, LanceBlobStageInputRequest input) {
+        return LanceBlobStageControlRequest.newBuilder().setClosureProfileValue(2).setCatalog(f.catalog())
+                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("fixture"))
+                .setExecutionId("execution").setControlEpoch(1).setDeadlineEpochMs(9999999999999L)
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
+                        .setOwnerIncarnation("incarnation").setFencingToken(1))
+                .setInvocationId("b".repeat(32)).setRequestSha256(ProtocolChecksums.sha256(input.toByteArray()).getDigest())
+                .setPublicationIntentSha256(ByteString.fromHex(NEXT)).setExactRevisionScopeSha256(ByteString.fromHex(SCOPE))
+                .setDatasetUri(f.reservation().base().datasetUri()).setInput(input).build();
+    }
+
+    private static LanceBlobCandidateObserveRequest candidate(Fixture f) {
+        var reservation = f.reservation();
+        var prior = f.parent().prior();
+        var prefix = LanceBlobStageInventory.newBuilder().setClosureProfileValue(2)
+                .setPublicationIntentSha256(ByteString.fromHex(NEXT)).setTransactionUuid(TX_BYTES)
+                .setTimestampNanos(GRANT.timestampNanos()).setVersion(4).setRows(prior.rows() + 2).addBlobFieldIds(0)
+                .setPhysicalSchemaSha256(SCHEMA).setSemanticSchemaSha256(SEMANTIC)
+                .setProducerExtentRowRootSha256(digest("new rows")).setTotalBytes(20)
+                .addMembers(member(Member.Role.MANIFEST, reservation.manifestRelativePath(), 4))
+                .addMembers(member(Member.Role.TRANSACTION, "_transactions/3-" + TX + ".txn", 6))
+                .addMembers(member(Member.Role.DATA, "data/" + NEXT + ".lance", 10));
+        var initial = prefix.setInventorySha256(LanceBlobExtentStageSeal.memberDigest(prefix.getMembersList(), false)).build();
+        var proof = LanceBlobExtentStageSeal.initial(reservation, GRANT, prior, initial.toByteArray());
+        var receipts = new ArrayList<ExactReceipt>();
+        for (int i = 0; i < initial.getMembersCount(); i++) {
+            var member = initial.getMembers(i);
+            receipts.add(exact(f.provider(), reservation.base().datasetUri(), member.getRelativePath(),
+                    member.getSizeBytes(), member.getSha256(), i));
+        }
+        var root = LanceBlobExtentRoot.newBuilder().setFormatVersion(1).setVersion(4).setRows(prior.rows() + 2)
+                .setSourceScopeSha256(prior.stableScope()).setPublicationIntentSha256(ByteString.fromHex(NEXT))
+                .setBlobFieldId(0).setDataObjects(13).setDataBytes(2010).setRowRootSha256(digest("new rows"))
+                .setMemberRootSha256(digest("new members")).setPackIndexSha256(digest("new index"))
+                .setPackIndexBytes(530).setPackBytes(4096).setPackSha256(digest("new pack"))
+                .setParentPackSha256(prior.packSha256());
+        var pack = Member.newBuilder().setRole(Member.Role.EXTENT_PACK).setSizeBytes(root.getPackBytes())
+                .setSha256(root.getPackSha256()).setRelativePath("_pangrova/blob-extents/" + NEXT + "/"
+                        + Sha256Digests.sha256Hex("new pack") + ".bin").build();
+        var finalBuilder = initial.toBuilder().addMembers(pack).setProducerExtentRoot(root)
+                .setOriginalInitialInventorySha256(proof.rawSha256())
+                .setVerifiedPrefixReceiptsSha256(LanceBlobExtentStageSeal.receiptDigest(
+                        LanceBlobExtentStageSeal.request(reservation, proof, receipts)))
+                .setTotalBytes(initial.getTotalBytes() + pack.getSizeBytes());
+        var terminal = finalBuilder.setInventorySha256(
+                LanceBlobExtentStageSeal.memberDigest(finalBuilder.getMembersList(), true)).build();
+        assertThat(LanceBlobExtentStageSeal.finalInventory(reservation, GRANT, proof, prior,
+                receipts, terminal.toByteArray())).isEqualTo(terminal);
+        receipts.add(exact(f.provider(), reservation.base().datasetUri(), pack.getRelativePath(),
+                pack.getSizeBytes(), pack.getSha256(), 3));
+        var selection = LanceBlobCandidateCodec.extentSelection(reservation.base().datasetUri(), terminal,
+                f.parent().wire(), GRANT.metadataBytes(), new byte[]{1}, receipts);
+        return LanceBlobCandidateObserveRequest.newBuilder().setStage(prepare(f, f.input()).toBuilder().clearInput())
+                .setSelection(selection.wireSelection()).build();
+    }
+
+    private static Member member(Member.Role role, String path, long size) {
+        return Member.newBuilder().setRole(role).setRelativePath(path).setSizeBytes(size).setSha256(digest(path)).build();
+    }
+
+    private static ExactReceipt exact(StorageType provider, String root, String path, long size, ByteString sha, int version) {
+        String uri = root + "/" + path;
+        return new ExactReceipt(uri, new ExactObjectRevision(provider, SCOPE,
+                URI.create(uri).getRawPath().substring(1), "fixture-version-" + version, size),
+                java.util.HexFormat.of().formatHex(sha.toByteArray()));
+    }
+
+    private static ByteString digest(String value) {
+        return ByteString.fromHex(Sha256Digests.sha256Hex(value));
+    }
+}

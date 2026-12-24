@@ -223,7 +223,11 @@ public final class LanceBlobExtentStageSeal {
     /** Recover the exact original initial phase from a persisted terminal envelope, without another provider call. */
     public static Initial recoverInitial(SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected expected, PriorExtent prior, byte[] finalRaw) {
-        var value = parse(finalRaw);
+        return initial(reservation, expected, prior, exactInitialPrefix(parse(finalRaw)).toByteArray());
+    }
+
+    /** Reconstruct the exact original raw prefix for both durable recovery and independent observer framing. */
+    static LanceBlobStageInventory exactInitialPrefix(LanceBlobStageInventory value) {
         if (value.getClosureProfileValue() != PROFILE || !value.hasProducerExtentRoot()
                 || value.getOriginalInitialInventorySha256().size() != 32
                 || value.getVerifiedPrefixReceiptsSha256().size() != 32
@@ -238,8 +242,8 @@ public final class LanceBlobExtentStageSeal {
                 .clearOriginalInitialInventorySha256().clearVerifiedPrefixReceiptsSha256()
                 .setTotalBytes(Math.subtractExact(value.getTotalBytes(), pack.getSizeBytes()));
         prefix.setInventorySha256(memberDigest(prefix.getMembersList(), false));
-        var result = initial(reservation, expected, prior, prefix.build().toByteArray());
-        if (!result.rawSha256().equals(value.getOriginalInitialInventorySha256())) throw invalid();
+        var result = prefix.build();
+        if (!digest(result.toByteArray()).equals(value.getOriginalInitialInventorySha256())) throw invalid();
         return result;
     }
 

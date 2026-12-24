@@ -102,13 +102,13 @@ public final class LanceBlobStageControlCodec {
         }
         if (prepare) {
             var input = stage.getInput();
-            var parent = LanceBlobExtentProfile.requireMigrationInput(input, stage.getCatalog(), stage.getDatasetUri(),
+            var parent = LanceBlobExtentProfile.requireExtentInput(input, stage.getCatalog(), stage.getDatasetUri(),
                     HexFormat.of().formatHex(stage.getExactRevisionScopeSha256().toByteArray()));
             if (!stage.getPublicationIntentSha256().equals(input.getPublicationIntentSha256())
                     || !stage.getRequestSha256().equals(ProtocolChecksums.sha256(input.toByteArray()).getDigest())
                     || !parent.snapshot().tenant().equals(stage.getSecurity().getTenantId())
-                    || input.getRows() <= 0 || input.getRows() > LanceBlobAppendParent.MAX_ROWS - parent.rows()) {
-                throw new IllegalArgumentException("Extent conversion differs from the original bounded legacy APPEND");
+                    || !parent.permitsDelta(input.getRows())) {
+                throw new IllegalArgumentException("Extent stage differs from the original bounded APPEND parent");
             }
         }
     }
