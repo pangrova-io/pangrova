@@ -1,6 +1,8 @@
 package org.pangrova.filesystem.oss.client;
 
+import java.time.Duration;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -18,6 +20,8 @@ import org.pangrova.filesystem.api.profile.StorageProfile;
 /** Provider-local SDK setup. Both FILE and object owners close their own client. */
 public final class OssSdkClients {
     private static final ThreadLocal<Consumer<Runnable>> OPENING_READ_ABORT = new ThreadLocal<>();
+    private static final ThreadLocal<RetentionDeadline> RETENTION_DEADLINE = new ThreadLocal<>();
+    private static final Duration MAX_CONTROL_BUDGET = Duration.ofMillis(Integer.MAX_VALUE);
     private static final Set<String> KEYS = Set.of("access-key-id", "secret-access-key", "session-token");
 
     private OssSdkClients() {}
@@ -63,6 +67,41 @@ public final class OssSdkClients {
         var binder = OPENING_READ_ABORT.get();
         if (binder != null) binder.accept(abort);
     }
+
+    /** One absolute monotonic budget for the original synchronous exact retention HEAD and GET.
+     * The transport observes the same deadline, cancels its actual in-flight control request
+     * and never converts this into a streaming read or a provider mutation.
+     */
+    public static <T> T withImmutableRetentionDeadline(Duration budget, Supplier<T> operation) {
+        Objects.requireNonNull(operation, "original exact retention operation");
+        if (budget == null || budget.isZero() || budget.isNegative()
+                || budget.compareTo(MAX_CONTROL_BUDGET) > 0) {
+            throw new IllegalArgumentException("Exact OSS retention requires a positive bounded budget");
+        }
+        if (RETENTION_DEADLINE.get() != null) throw new IllegalStateException("Nested OSS retention deadline");
+        RETENTION_DEADLINE.set(new RetentionDeadline(System.nanoTime(), budget.toNanos()));
+        try {
+            remainingRetentionNanos();
+            T result = operation.get();
+            remainingRetentionNanos();
+            return result;
+        } finally {
+            RETENTION_DEADLINE.remove();
+        }
+    }
+
+    static OptionalLong remainingRetentionNanos() {
+        var deadline = RETENTION_DEADLINE.get();
+        if (deadline == null) return OptionalLong.empty();
+        long remaining = deadline.budgetNanos() - (System.nanoTime() - deadline.openedAt());
+        if (remaining <= 0) {
+            throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
+                    "Exact OSS retention deadline expired");
+        }
+        return OptionalLong.of(remaining);
+    }
+
+    private record RetentionDeadline(long openedAt, long budgetNanos) {}
 
     /** Resolves only the explicit credentials from this profile; never falls back to the environment. */
     public static CredentialsProvider explicitCredentials(StorageProfile profile) {

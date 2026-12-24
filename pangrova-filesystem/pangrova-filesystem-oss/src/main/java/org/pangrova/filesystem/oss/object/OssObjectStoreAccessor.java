@@ -3,6 +3,7 @@ package org.pangrova.filesystem.oss.object;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -54,6 +55,7 @@ import org.pangrova.filesystem.api.object.ReservedMultipartUpload;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.object.enums.ExactDeleteFailure;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.oss.client.OssSdkClients;
 import org.pangrova.filesystem.oss.client.OssStorageSettings;
 import org.pangrova.filesystem.oss.client.exception.OversizedControlResponse;
 import org.pangrova.filesystem.oss.object.exception.InitialRevisionAbsence;
@@ -156,6 +158,17 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public Instant requireImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
             Instant through) {
+        return exactRetention(location, receipt, through);
+    }
+
+    @Override
+    public Instant requireImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
+            Instant through, Duration maxIo) {
+        Objects.requireNonNull(through, "Original immutable retention horizon");
+        return OssSdkClients.withImmutableRetentionDeadline(maxIo, () -> exactRetention(location, receipt, through));
+    }
+
+    private Instant exactRetention(ObjectLocation location, ExactObjectRevision receipt, Instant through) {
         Objects.requireNonNull(through, "Original immutable retention horizon");
         statRevision(location, receipt);
         String path = location.requireRevisionPath(storageType(), receipt);

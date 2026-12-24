@@ -5,9 +5,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.util.Locale;
+import java.util.OptionalLong;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLContext;
 
 import com.aliyun.sdk.service.oss2.transport.AbortableInputStream;
@@ -29,6 +33,7 @@ import org.apache.hc.core5.http.ClassicHttpResponse;
 import org.apache.hc.core5.http.io.entity.InputStreamEntity;
 import org.apache.hc.core5.io.CloseMode;
 import org.apache.hc.core5.util.Timeout;
+import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.concurrency.NotThreadSafe;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.filesystem.oss.client.exception.OversizedControlResponse;
@@ -44,6 +49,7 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
             "x-oss-hash-crc64ecma");
     private final CloseableHttpClient client;
     private final RequestConfig requestConfig;
+    private final ScheduledExecutorService retentionDeadlines;
 
     OssHttpTransport(OssStorageSettings settings, SSLContext tlsContext) {
         var connections = PoolingHttpClientConnectionManagerBuilder.create()
@@ -63,12 +69,14 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
         requestConfig = RequestConfig.custom().setConnectionRequestTimeout(Timeout.ofMilliseconds(POOL_WAIT_MILLIS))
                 .setResponseTimeout(Timeout.ofMilliseconds(settings.readTimeout().toMillis()))
                 .setRedirectsEnabled(false).setAuthenticationEnabled(false).setContentCompressionEnabled(false).build();
+        retentionDeadlines = ManagedExecutorFactory.newSingleThreadScheduledExecutor("oss-retention-deadline");
     }
 
     @Override
     public ResponseMessage send(RequestMessage request, RequestContext context) {
         HttpUriRequestBase outgoing = new HttpUriRequestBase(request.method(), request.uri());
-        outgoing.setConfig(requestConfig);
+        var remaining = OssSdkClients.remainingRetentionNanos();
+        outgoing.setConfig(retentionControlConfig(outgoing, request.uri(), context, remaining));
         request.headers().forEach((name, value) -> {
             if (!"Content-Length".equalsIgnoreCase(name)) outgoing.addHeader(name, value);
         });
@@ -77,7 +85,9 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
             outgoing.setEntity(new InputStreamEntity(request.body().toStream(), length == null ? -1 : length, null));
         }
         bindOpeningReadAbort(outgoing, context);
+        var cancel = scheduleRetentionCancellation(outgoing, remaining.isPresent());
         try {
+            checkpointRetention(cancel);
             ClassicHttpResponse response = client.executeOpen(null, outgoing, HttpClientContext.create());
             try {
                 Map<String, String> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
@@ -105,6 +115,7 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
                         data = BinaryData.fromBytes(bytes);
                     }
                 }
+                checkpointRetention(cancel);
                 return ResponseMessage.newBuilder().request(request).statusCode(response.getCode())
                         .headers(headers).body(data).build();
             } catch (IOException | RuntimeException | Error failure) {
@@ -117,7 +128,49 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
             }
         } catch (IOException failure) {
             throw new RequestException("OSS HTTP request failed", failure);
+        } finally {
+            cancelDeadline(cancel);
         }
+    }
+
+    private RequestConfig retentionControlConfig(HttpUriRequestBase outgoing, java.net.URI uri,
+            RequestContext context, OptionalLong remaining) {
+        if (remaining.isEmpty()) return requestConfig;
+        // Only the exact version-qualified HEAD and retention control response
+        // may use this budget. A streamed body has its original independent
+        // cancellation lifecycle, and no provider mutation is admitted here.
+        String query = uri.getRawQuery();
+        boolean exactVersion = query != null && java.util.Arrays.stream(query.split("&"))
+                .anyMatch(parameter -> parameter.startsWith("versionId="));
+        boolean retention = query != null && java.util.Arrays.stream(query.split("&"))
+                .anyMatch(parameter -> "retention".equals(parameter) || parameter.startsWith("retention="));
+        if (!exactVersion || !("HEAD".equals(outgoing.getMethod())
+                || ("GET".equals(outgoing.getMethod()) && retention))
+                || RequestContext.HttpCompletionOption.ResponseHeadersRead.equals(
+                        context.get(RequestContext.Key.HTTP_COMPLETION_OPTION))) {
+            throw new IllegalStateException("Not an exact OSS retention control request");
+        }
+        long millis = Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining.orElseThrow()));
+        return RequestConfig.copy(requestConfig)
+                .setConnectionRequestTimeout(Timeout.ofMilliseconds(Math.min(millis,
+                        requestConfig.getConnectionRequestTimeout().toMilliseconds())))
+                .setResponseTimeout(Timeout.ofMilliseconds(Math.min(millis,
+                        requestConfig.getResponseTimeout().toMilliseconds())))
+                .setHardCancellationEnabled(true).build();
+    }
+
+    private ScheduledFuture<?> scheduleRetentionCancellation(HttpUriRequestBase outgoing, boolean bounded) {
+        if (!bounded) return null;
+        long remaining = OssSdkClients.remainingRetentionNanos().orElseThrow();
+        return retentionDeadlines.schedule(outgoing::cancel, remaining, TimeUnit.NANOSECONDS);
+    }
+
+    private static void checkpointRetention(ScheduledFuture<?> deadline) {
+        if (deadline != null) OssSdkClients.remainingRetentionNanos();
+    }
+
+    private static void cancelDeadline(ScheduledFuture<?> deadline) {
+        if (deadline != null) deadline.cancel(false);
     }
 
     private static void bindOpeningReadAbort(HttpUriRequestBase outgoing, RequestContext context) {
@@ -143,7 +196,13 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
     }
 
     @Override public String name() { return "Pangrova OSS synchronous HTTP"; }
-    @Override public void close() { client.close(CloseMode.IMMEDIATE); }
+    @Override public void close() {
+        try {
+            client.close(CloseMode.IMMEDIATE);
+        } finally {
+            retentionDeadlines.shutdownNow();
+        }
+    }
 
     @NotThreadSafe
     private static final class ResponseBody extends FilterInputStream {
