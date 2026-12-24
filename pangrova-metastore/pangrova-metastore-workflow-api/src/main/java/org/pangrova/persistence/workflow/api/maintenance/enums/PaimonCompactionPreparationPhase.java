@@ -1,4 +1,4 @@
-package org.pangrova.protocol.catalog.enums;
+package org.pangrova.persistence.workflow.api.maintenance.enums;
 
 /** Durable preparation observed when recovering a Paimon compaction run. */
 public enum PaimonCompactionPreparationPhase {

@@ -2395,6 +2395,7 @@ artifacts:
         - pangrova-metastore-query-postgresql
         - pangrova-metastore-security-postgresql
         - pangrova-metastore-table-postgresql
+        - pangrova-metastore-workflow-api
         - pangrova-protocol
         - pangrova-query
         - pangrova-security-api
@@ -3288,6 +3289,7 @@ artifacts:
       - org.pangrova.persistence.workflow.api.exception
       - org.pangrova.persistence.workflow.api.file
       - org.pangrova.persistence.workflow.api.maintenance
+      - org.pangrova.persistence.workflow.api.maintenance.enums
       - org.pangrova.persistence.workflow.api.projection
       - org.pangrova.persistence.workflow.api.security
     pomDependencies:
@@ -3315,6 +3317,7 @@ artifacts:
       - org.pangrova.persistence.workflow.api.exception
       - org.pangrova.persistence.workflow.api.file
       - org.pangrova.persistence.workflow.api.maintenance
+      - org.pangrova.persistence.workflow.api.maintenance.enums
       - org.pangrova.persistence.workflow.api.projection
       - org.pangrova.persistence.workflow.api.security
     providers:

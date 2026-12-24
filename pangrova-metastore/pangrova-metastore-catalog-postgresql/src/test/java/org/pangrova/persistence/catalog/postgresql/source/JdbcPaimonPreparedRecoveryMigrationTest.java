@@ -2,7 +2,8 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.pangrova.protocol.catalog.enums.PaimonCompactionPreparationPhase;
+import org.pangrova.persistence.workflow.api.maintenance.PaimonCompactionRecoveryRetirement;
+import org.pangrova.persistence.workflow.api.maintenance.enums.PaimonCompactionPreparationPhase;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
@@ -37,7 +38,7 @@ class JdbcPaimonPreparedRecoveryMigrationTest extends ContainerTestBase {
         assertThat(anchors.yield(original)).isTrue();
         var claim = anchors.claimExpired("successor", "successor-incarnation", duration, 256).stream()
                 .filter(grant -> grant.executionId().equals(runId.toString())).findFirst().orElseThrow();
-        var recovery = new JdbcPaimonCompactionRecoveryRetirement(db);
+        PaimonCompactionRecoveryRetirement recovery = new JdbcPaimonCompactionRecoveryRetirement(db);
         assertThat(recovery.ownsOriginal(runId)).isFalse();
         assertThat(recovery.observePreparation(runId)).isEqualTo(PaimonCompactionPreparationPhase.PENDING);
         assertThat(recovery.confirm(claim)).isFalse();
