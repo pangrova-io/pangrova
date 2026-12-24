@@ -31,6 +31,8 @@ import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDataset
 
 /** Bounded checks of the original immutable derivation recipe, under the target's existing lifecycle owner. */
 final class JdbcDatasetDerivedMediaAuthority {
+    private static final int MAX_DATA_ANCESTORS = 16;
+
     private JdbcDatasetDerivedMediaAuthority() {}
 
     private record Original(Key key, Version version, DatasetMediaPageDeclaration.Header header,
@@ -215,17 +217,71 @@ final class JdbcDatasetDerivedMediaAuthority {
                 || JdbcDatasetMediaApprovalChain.hasDerivation(connection, roster.input().key())) {
             throw unavailable();
         }
-        var current = find(connection, target, roster);
-        if (current == null || !current.complete() || current.revision() != revision(connection)
-                || !DatasetDerivedMediaAuthority.DerivedMediaReadIdentity.of(current).equals(expected)) {
-            throw unavailable();
-        }
-        requireComplete(connection, roster, current);
-        if (!JdbcDatasetMediaApprovalChain.available(connection, target,
-                version.readManifestSha256().orElseThrow(), now)) {
-            throw unavailable();
-        }
+        var current = requireCurrentDataChain(connection, target, version, roster, expected, now);
         requireOrdinaryPagedDelivery(connection, target, version, roster, current);
+        return current;
+    }
+
+    /**
+     * Metadata-only prequalification of the existing recursive data chain. The original target/activity
+     * and canonical ancestor locks must already be held. This does not admit recursive public delivery.
+     * Every derived data ancestor must carry its own complete current Stage witness for this same
+     * authenticated subject and global authorization revision; the audit predecessor is not byte lineage.
+     */
+    static DatasetDerivedMediaAuthority requireCurrentDataChain(Connection connection, Key target, Version version,
+            DatasetDerivedMediaAuthority.DerivedMediaReadIdentity expected, Instant now) throws SQLException {
+        return requireCurrentDataChain(connection, target, version, roster(connection, target, version, now),
+                expected, now);
+    }
+
+    private static DatasetDerivedMediaAuthority requireCurrentDataChain(Connection connection, Key target,
+            Version version, Roster first, DatasetDerivedMediaAuthority.DerivedMediaReadIdentity expected,
+            Instant now) throws SQLException {
+        if (version.state() != TrainingDatasetState.PUBLISHED || expected == null
+                || version.pinState() != TrainingDatasetPinState.PINNED || version.definition().publicSnapshotVector()
+                || expected.revision() != revision(connection)) {
+            throw unavailable();
+        }
+        var seen = new java.util.HashSet<Key>();
+        var node = target;
+        var nodeVersion = version;
+        var nodeRoster = first;
+        DatasetDerivedMediaAuthority root = null;
+        for (int depth = 0; depth < MAX_DATA_ANCESTORS; depth++) {
+            if (!seen.add(node)) throw unavailable();
+            var current = requireCurrentDataNode(connection, node, nodeVersion, nodeRoster, expected, now);
+            if (depth == 0) {
+                if (!DatasetDerivedMediaAuthority.DerivedMediaReadIdentity.of(current).equals(expected)) {
+                    throw unavailable();
+                }
+                root = current;
+            }
+            var input = nodeRoster.input();
+            if (!JdbcDatasetMediaApprovalChain.hasDerivation(connection, input.key())) {
+                if (expected.revision() != revision(connection)) throw unavailable();
+                return java.util.Objects.requireNonNull(root);
+            }
+            node = input.key();
+            nodeVersion = input.version();
+            nodeRoster = roster(connection, node, nodeVersion, now);
+        }
+        throw unavailable();
+    }
+
+    private static DatasetDerivedMediaAuthority requireCurrentDataNode(Connection connection, Key node,
+            Version nodeVersion, Roster nodeRoster, DatasetDerivedMediaAuthority.DerivedMediaReadIdentity expected,
+            Instant now) throws SQLException {
+        if (nodeRoster.input().header() == null || !nodeRoster.required()) throw unavailable();
+        var current = find(connection, node, nodeRoster);
+        if (current == null || !current.complete() || current.revision() != expected.revision()
+                || !current.subjectSha256().equals(expected.subjectSha256())) {
+            throw unavailable();
+        }
+        requireComplete(connection, nodeRoster, current);
+        if (!JdbcDatasetMediaApprovalChain.available(connection, node,
+                nodeVersion.readManifestSha256().orElseThrow(), now)) {
+            throw unavailable();
+        }
         return current;
     }
 

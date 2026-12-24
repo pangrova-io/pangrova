@@ -1784,6 +1784,7 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         }
         assertThat(store.externalMediaApprovalChainAvailable(secondKey, second.publication().manifestSha256(),
                 second.now())).isTrue();
+        verifyPrivateRecursiveDataChain(db, store, first, second, secondSourceWitness);
         var withdraw = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), stream, approve.eventId(),
                 DatasetExternalMediaAnnotation.Action.WITHDRAW, annotationTarget, approve.annotationSha256());
         store.appendExternalMediaAnnotation(baseKey, withdraw, "reviewer", base.now());
@@ -1791,6 +1792,45 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 .isFalse();
         assertThat(store.externalMediaApprovalChainAvailable(secondKey, second.publication().manifestSha256(), second.now()))
                 .isFalse();
+    }
+
+    private static void verifyPrivateRecursiveDataChain(DataSource db, JdbcTrainingDatasetLifecycleStore store,
+            QualityInput first, QualityInput second, DatasetDerivedMediaAuthority secondSourceWitness) throws SQLException {
+        var expectedSecond = DatasetDerivedMediaAuthority.DerivedMediaReadIdentity.of(secondSourceWitness);
+        requirePrivateRecursiveWitness(db, second.key(), expectedSecond, second.now());
+        // The target generation alone cannot lend an earlier derived input its Stage authority.
+        var differentAncestor = store.beginDerivedMediaAuthority(first.key(), first.intent(), "f".repeat(64), first.now());
+        assertThat(differentAncestor.complete()).isFalse();
+        assertThatThrownBy(() -> requirePrivateRecursiveWitness(db, second.key(), expectedSecond, second.now()))
+                .hasMessageContaining("current paged source authorities");
+        var restored = completeDerivedWitness(store, first, store.beginDerivedMediaAuthority(
+                first.key(), first.intent(), "d".repeat(64), first.now()));
+        assertThat(restored.complete()).isTrue();
+        requirePrivateRecursiveWitness(db, second.key(), expectedSecond, second.now());
+        // Private qualification is never a substitute for public recursive delivery.
+        try (var connection = db.getConnection()) {
+            connection.setAutoCommit(false);
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var live = JdbcTrainingDatasetLifecycleStore.requireShared(connection, second.key());
+            JdbcDatasetMediaApprovalChain.lockRows(connection, second.key());
+            assertThatThrownBy(() -> JdbcDatasetDerivedMediaAuthority.requireReadBinding(
+                    connection, second.key(), live, expectedSecond, second.now()))
+                    .hasMessageContaining("current paged source authorities");
+            connection.rollback();
+        }
+    }
+
+    private static void requirePrivateRecursiveWitness(DataSource db, Key target,
+            DatasetDerivedMediaAuthority.DerivedMediaReadIdentity expected, Instant now) throws SQLException {
+        try (var connection = db.getConnection()) {
+            connection.setAutoCommit(false);
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = JdbcTrainingDatasetLifecycleStore.requireShared(connection, target);
+            JdbcDatasetMediaApprovalChain.lockRows(connection, target);
+            assertThat(JdbcDatasetDerivedMediaAuthority.requireCurrentDataChain(connection, target, version,
+                    expected, now)).isNotNull();
+            connection.rollback();
+        }
     }
 
     /** Exercises the existing internal metadata witness only; public derived delivery stays denied. */
