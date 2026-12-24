@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 _path = Path(__file__).resolve().parents[1] / "acceptance/storage_acceleration_mount_preflight.py"
 _spec = importlib.util.spec_from_file_location("mount_preflight", _path)
@@ -70,6 +71,50 @@ class StorageAccelerationMountPreflightTest(unittest.TestCase):
             # Local directory never qualifies as an actual provider mount.
             with self.assertRaises(ValueError):
                 preflight.observe(str(root), "juicefs-ce")
+
+    def test_fixed_non_aligned_range_and_partial_reads(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / preflight.FIXTURE_NAME
+            fixture.write_bytes(preflight.FIXTURE_BYTES)
+            fixture.chmod(0o600)
+            fd = preflight._open_mount(str(root))
+            try:
+                mount_id = preflight._fd_mount_id(fd)
+                actual_pread = os.pread
+                with patch.object(preflight.os, "pread", wraps=actual_pread) as observed:
+                    first = preflight.read_fixture(fd, mount_id, "exact-range")
+                    second = preflight.read_fixture(fd, mount_id, "exact-range")
+                    self.assertEqual(first[1], second[1])
+                    self.assertEqual([(call.args[1], call.args[2]) for call in observed.call_args_list],
+                                     [(1031, 251), (1031, 251)])
+                positions = []
+                def partial(read_fd, size, offset):
+                    positions.append(offset)
+                    return actual_pread(read_fd, min(257, size), offset)
+                with patch.object(preflight.os, "pread", side_effect=partial):
+                    preflight.read_fixture(fd, mount_id, "exact-range")
+                self.assertEqual(positions, [251, 508, 765, 1022, 1279])
+                with patch.object(preflight.os, "pread", return_value=b""):
+                    with self.assertRaisesRegex(ValueError, "truncated"):
+                        preflight.read_fixture(fd, mount_id, "exact-range")
+                with patch.object(preflight.os, "pread", wraps=actual_pread) as observed:
+                    with self.assertRaises(ValueError):
+                        preflight.read_fixture(fd, mount_id + 1, "exact-range")
+                    observed.assert_not_called()
+                    with self.assertRaisesRegex(ValueError, "Unsupported"):
+                        preflight.read_fixture(fd, mount_id, "any-file")
+                    observed.assert_not_called()
+                changed = bytearray(preflight.FIXTURE_BYTES)
+                changed[300] ^= 1
+                fixture.write_bytes(changed)
+                with self.assertRaises(ValueError):
+                    preflight.read_fixture(fd, mount_id, "exact-range")
+                fixture.write_bytes(preflight.FIXTURE_BYTES[:-1])
+                with self.assertRaises(ValueError):
+                    preflight.read_fixture(fd, mount_id, "exact-range")
+            finally:
+                os.close(fd)
 
     def test_mount_ancestor_symlink_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -215,6 +215,18 @@ timeout --kill-after=2s 20s python3 \
 # Use --provider alluxio for a dedicated Alluxio reference mount.
 ```
 
+The unchanged default reads the whole known fixture twice. Append
+`--probe exact-range` only to this same approved command to issue two
+fixed non-aligned positional reads, offset 251 and length 1,031 bytes.
+Short reads must advance within that exact window; truncation, unexpected
+bytes, changed file identity or mount mismatch fails. The report separates
+the declared fixture SHA-256 from the independently checked window digest,
+position, length and two observed times. Reading this window neither
+verifies the rest of the fixture nor proves original provider immutable
+versions, a cache hit, production throughput, cross-tenant permission,
+failure recovery, or production activation. No new paths, write access or
+mount setup are admitted.
+
 The probe deliberately demands an exact kernel read-only mount; a provider
 application's internal read-only flag alone is insufficient. Older or
 differently configured implementations may report a generic/writable FUSE

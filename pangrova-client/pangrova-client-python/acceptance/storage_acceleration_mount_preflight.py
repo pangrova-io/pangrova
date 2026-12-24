@@ -16,6 +16,8 @@ import time
 FIXTURE_NAME = "pangrova-acceleration-preflight-v1.bin"
 FIXTURE_BYTES = bytes(range(256)) * 16
 FIXTURE_SHA256 = hashlib.sha256(FIXTURE_BYTES).hexdigest()
+_RANGE_OFFSET = 251
+_RANGE_LENGTH = 1031
 _FILESYSTEMS = {
     "juicefs-ce": {"fuse.juicefs"},
     "alluxio": {"fuse.alluxio", "fuse.alluxio-fuse"},
@@ -92,8 +94,10 @@ def _open_mount(mount):
         raise
 
 
-def read_fixture(root_fd, mount_id):
-    """Read at most the fixed fixture length + one; refuse wrong identities/bytes."""
+def read_fixture(root_fd, mount_id, probe="whole"):
+    """Read the fixed synthetic whole fixture or its one bounded non-aligned window."""
+    if probe not in ("whole", "exact-range"):
+        raise ValueError("Unsupported synthetic read probe")
     start = time.monotonic_ns()
     fd = os.open(FIXTURE_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
     try:
@@ -105,21 +109,30 @@ def read_fixture(root_fd, mount_id):
         if _fd_mount_id(fd) != mount_id:
             raise ValueError("Synthetic fixture is on another mount")
         result = bytearray()
-        while len(result) <= len(FIXTURE_BYTES):
-            part = os.read(fd, len(FIXTURE_BYTES) + 1 - len(result))
-            if not part:
-                break
-            result.extend(part)
+        if probe == "exact-range":
+            expected = FIXTURE_BYTES[_RANGE_OFFSET:_RANGE_OFFSET + _RANGE_LENGTH]
+            while len(result) < len(expected):
+                part = os.pread(fd, len(expected) - len(result), _RANGE_OFFSET + len(result))
+                if not part:
+                    raise ValueError("Synthetic fixture range is truncated")
+                result.extend(part)
+        else:
+            expected = FIXTURE_BYTES
+            while len(result) <= len(expected):
+                part = os.read(fd, len(expected) + 1 - len(result))
+                if not part:
+                    break
+                result.extend(part)
         after = os.fstat(fd)
         fields = ("st_dev", "st_ino", "st_size", "st_nlink", "st_mtime_ns", "st_ctime_ns")
-        if any(getattr(before, f) != getattr(after, f) for f in fields) or result != FIXTURE_BYTES:
+        if any(getattr(before, f) != getattr(after, f) for f in fields) or result != expected:
             raise ValueError("Synthetic fixture changed or differs from independently known bytes")
         return time.monotonic_ns() - start, (after.st_dev, after.st_ino)
     finally:
         os.close(fd)
 
 
-def observe(mount, provider):
+def observe(mount, provider, probe="whole"):
     if os.geteuid() == 0:
         raise ValueError("Run only as the dedicated non-root qualification UID")
     mount_id, fs_type = mount_record(kernel_mountinfo(), mount, provider)
@@ -127,14 +140,18 @@ def observe(mount, provider):
     try:
         if _fd_mount_id(fd) != mount_id:
             raise ValueError("Opened directory differs from its kernel mount identity")
-        before = read_fixture(fd, mount_id)
-        after = read_fixture(fd, mount_id)
+        before = read_fixture(fd, mount_id, probe)
+        after = read_fixture(fd, mount_id, probe)
         if before[1] != after[1] or mount_record(kernel_mountinfo(), mount, provider) != (mount_id, fs_type):
             raise ValueError("Mount or fixture identity changed between reads")
         return {
             "status": "observed-synthetic-mount-read-only",
             "provider": provider, "filesystem_type": fs_type,
-            "fixture_sha256": FIXTURE_SHA256, "fixture_bytes_per_read": len(FIXTURE_BYTES),
+            "fixture_sha256": FIXTURE_SHA256,
+            "fixture_bytes_per_read": _RANGE_LENGTH if probe == "exact-range" else len(FIXTURE_BYTES),
+            "probe": probe, "window_offset": _RANGE_OFFSET if probe == "exact-range" else 0,
+            "window_sha256": hashlib.sha256(FIXTURE_BYTES[_RANGE_OFFSET:_RANGE_OFFSET + _RANGE_LENGTH]).hexdigest()
+            if probe == "exact-range" else FIXTURE_SHA256,
             "initial_ns": before[0], "repeated_ns": after[0],
             "production_qualified": False,
             "not_proved": ["provider immutable version or authorized range receipt",
@@ -152,8 +169,10 @@ def main():
     parser.add_argument("--mount", required=True, type=Path)
     parser.add_argument("--confirm-synthetic-read-only", action="store_true", required=True,
                         help="Operator permits two reads of only the fixed synthetic fixture")
+    parser.add_argument("--probe", choices=("whole", "exact-range"), default="whole",
+                        help="Two reads of the fixed whole fixture or its fixed non-aligned range")
     args = parser.parse_args()
-    print(json.dumps(observe(str(args.mount), args.provider), sort_keys=True))
+    print(json.dumps(observe(str(args.mount), args.provider, args.probe), sort_keys=True))
 
 
 if __name__ == "__main__":
