@@ -44,6 +44,9 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
  * secret boundary.</p>
  */
 public final class FileSpaceAccessService {
+    // Matches the bounded original inline external-media cohort; paged
+    // publication checks only one smaller committed page at a time.
+    private static final int MAX_RETENTION_STAGE_COHORT = 256;
 
     private final FileSpaceLookup spaces;
     private final CurrentStorageProfile profiles;
@@ -212,7 +215,23 @@ public final class FileSpaceAccessService {
 
     /** Rechecks current exact Stage/profile and tenant rights without minting another grant. */
     public void requireCurrentRetentionStage(UserIdentity user, String datasetTenant, StageHeadScope expected) {
-        context.authority().read(() -> authorizedStage(user, Objects.requireNonNull(datasetTenant), expected));
+        requireCurrentRetentionStages(user, datasetTenant, List.of(expected));
+    }
+
+    /** Checks the complete bounded Stage cohort under one original shared authorization gate.
+     * No provider or Worker I/O, no transfer tickets, no new authorization owner.
+     */
+    public void requireCurrentRetentionStages(UserIdentity user, String datasetTenant, List<StageHeadScope> expected) {
+        Objects.requireNonNull(datasetTenant);
+        var scopes = List.copyOf(expected);
+        if (scopes.isEmpty() || scopes.size() > MAX_RETENTION_STAGE_COHORT) {
+            throw new IllegalArgumentException("Exact nonempty bounded Stage retention cohort required");
+        }
+        var distinct = scopes.stream().distinct().toList();
+        context.authority().read(() -> {
+            for (var scope : distinct) authorizedStage(user, datasetTenant, scope);
+            return null;
+        });
     }
 
     private AuthorizedStage authorizedStage(UserIdentity user, String datasetTenant, StageHeadScope expected) {
