@@ -175,6 +175,119 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
     }
 
     @Test
+    void expiryWhilePublicationWaitsRollsBackTheWholeMutation() throws Exception {
+        verifyPostLockFence(MigratedPostgres.create());
+    }
+
+    static void verifyPostLockFence(DataSource dataSource) throws Exception {
+        var fixture = committedPublication(dataSource);
+        var command = fixture.command();
+        var repository = fixture.repository();
+        var caller = Executors.newScheduledThreadPool(2);
+        try (var blocker = dataSource.getConnection()) {
+            blocker.setAutoCommit(false);
+            int blockerPid = lockPublicationRegistry(blocker, command.object().tenant());
+            shortenFixtureAnchor(dataSource, command.fence().executionAnchor());
+            var pending = caller.submit(() -> catchThrowable(() -> repository.publish(command, fixture.audit())));
+            try {
+                awaitFenceCondition(caller, () -> publicationWaiting(dataSource, blockerPid), 4);
+                assertThat(anchorExpired(dataSource, command.fence().executionAnchor())).isFalse();
+                awaitFenceCondition(caller, () -> anchorExpired(dataSource, command.fence().executionAnchor()), 10);
+                assertThat(anchorExpired(dataSource, command.fence().executionAnchor())).isTrue();
+                assertThat(pending.isDone()).isFalse();
+            } finally {
+                blocker.commit();
+            }
+            assertThat(pending.get(10, TimeUnit.SECONDS)).isInstanceOfSatisfying(MaterializationException.class,
+                    failure -> assertThat(failure.getErrorCode())
+                            .isEqualTo(PangrovaErrorCode.MATERIALIZATION_FENCE_REJECTED));
+            assertThat(repository.findObject(command.object())).contains(fixture.header());
+            assertThat(repository.findGeneration(command.generation().id())).hasValueSatisfying(generation ->
+                    assertThat(generation.state()).isEqualTo(GenerationState.COMMITTED));
+            assertThat(repository.findAttemptCommand(command.object().tenant(), command.attempt().commandId())
+                    .orElseThrow().publication()).isEmpty();
+        } finally {
+            caller.shutdownNow();
+            assertThat(caller.awaitTermination(15, TimeUnit.SECONDS)).isTrue();
+        }
+        // A new legitimate recovery owner can adopt the unchanged committed candidate.
+        long nextEpoch = CONTROL_EPOCH + 1;
+        var authority = seedCoordinatorAuthority(dataSource, nextEpoch, "coordinator-2", "incarnation-2", 12);
+        var recoveryFence = new ExecutionFence(authority.anchor(), nextEpoch, Instant.now().plusSeconds(60));
+        var recovery = new PublishCommand(command.object(), command.generation(), command.attempt(),
+                command.evidence(), recoveryFence);
+        var audit = publicationAudit(recovery, fixture.audit().occurredAt());
+        assertThat(repository.publish(recovery, audit).newlyPublished()).isTrue();
+        assertThat(repository.publish(command, fixture.audit()).newlyPublished()).isFalse();
+        assertOriginalPublication(fixture);
+    }
+
+    private static int lockPublicationRegistry(Connection blocker, TenantId tenant) throws SQLException {
+        int blockerPid;
+        try (var statement = blocker.createStatement(); var rows = statement.executeQuery("SELECT pg_backend_pid()")) {
+            assertThat(rows.next()).isTrue();
+            blockerPid = rows.getInt(1);
+        }
+        try (var statement = blocker.prepareStatement(
+                "SELECT epoch FROM materialization.registry_epochs WHERE tenant_id=? FOR UPDATE")) {
+            statement.setString(1, tenant.value());
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+            }
+        }
+        return blockerPid;
+    }
+
+    private static void shortenFixtureAnchor(DataSource dataSource, String anchor) throws SQLException {
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(
+                "UPDATE execution_anchor SET expires_at=clock_timestamp()+interval '5 seconds' WHERE execution_id=?")) {
+            statement.setString(1, anchor);
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+        }
+    }
+
+    private static void awaitFenceCondition(ScheduledExecutorService executor,
+            java.util.concurrent.Callable<Boolean> condition, long timeoutSeconds) throws Exception {
+        var ready = new CompletableFuture<Void>();
+        var poll = executor.scheduleWithFixedDelay(() -> {
+            try {
+                if (condition.call()) ready.complete(null);
+            } catch (Exception failure) {
+                ready.completeExceptionally(failure);
+            }
+        }, 0, 20, TimeUnit.MILLISECONDS);
+        try {
+            ready.get(timeoutSeconds, TimeUnit.SECONDS);
+        } finally {
+            poll.cancel(false);
+        }
+    }
+
+    private static boolean publicationWaiting(DataSource dataSource, int blockerPid) throws SQLException {
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
+                SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+                    AND ?=ANY(pg_blocking_pids(pid)) AND query LIKE 'SELECT epoch FROM materialization.registry_epochs%')
+                """)) {
+            statement.setInt(1, blockerPid);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                return rows.getBoolean(1);
+            }
+        }
+    }
+
+    private static boolean anchorExpired(DataSource dataSource, String anchor) throws SQLException {
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(
+                "SELECT expires_at<=clock_timestamp() FROM execution_anchor WHERE execution_id=?")) {
+            statement.setString(1, anchor);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                return rows.getBoolean(1);
+            }
+        }
+    }
+
+    @Test
     void acknowledgesTheExactPublicationWhenPostgresLosesTheCommitReply() throws Exception {
         verifyLostPublicationReply((PGSimpleDataSource) MigratedPostgres.create());
     }
