@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use meta_protocol::command_model::{TypedCommand,TypedResponse};
-use crate::state_machine::{ReadFailure,TrustedReadClock,read_deadline::ReadDeadline,source_authority_read::{self,SourceAuthorityOriginal,SourceAuthorityPrepared,SourceAuthorityStatus,SourceSelectedObservation,CurrentSourceActorObservation}};
+use crate::state_machine::{ReadFailure,TrustedReadClock,read_deadline::ReadDeadline,source_authority_read::{self,SourceAuthorityOriginal,SourceAuthorityPrepared,SourceAuthorityStatus,SourceSelectedObservation,CurrentSourceActorObservation,SelectedSqlSessionObservation,OriginalSqlSessionRead}};
 use super::RunningGroup;
 impl RunningGroup{
  pub async fn mutate_source_authority(&self,original:SourceAuthorityOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<TypedResponse,ReadFailure>{
@@ -15,4 +15,5 @@ impl RunningGroup{
  pub async fn read_catalog_config_transfer(&self,original:SourceAuthorityOriginal,purpose:meta_protocol::source_catalog_model::CatalogConfigReadPurpose,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceSelectedObservation<meta_protocol::source_catalog_model::CatalogConfigTransfer>,ReadFailure>{source_authority_read::read_catalog_config_transfer(&self.raft,original,purpose,certificate,deadline,clock).await}
  pub async fn read_source_query_admission(&self,original:SourceAuthorityOriginal,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceSelectedObservation<meta_protocol::source_sql_session_model::OriginalQueryAdmission>,ReadFailure>{source_authority_read::read_source_query_admission(&self.raft,original,certificate,deadline,clock).await}
  pub async fn read_current_source_actor(&self,route:meta_protocol::command_model::MetaScopeRoute,role:meta_protocol::root_directory_model::RootActorRole,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CurrentSourceActorObservation,ReadFailure>{source_authority_read::read_current_source_actor(&self.raft,route,role,certificate,deadline,clock).await}
+ pub async fn read_source_sql_session(&self,route:meta_protocol::command_model::MetaScopeRoute,intent:OriginalSqlSessionRead,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SelectedSqlSessionObservation,ReadFailure>{source_authority_read::read_source_sql_session(&self.raft,route,intent,certificate,deadline,clock).await}
 }

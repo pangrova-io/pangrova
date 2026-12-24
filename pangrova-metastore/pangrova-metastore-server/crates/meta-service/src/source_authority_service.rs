@@ -17,6 +17,10 @@ fn decode(w:wire::SourceAuthorityMutationRequest)->Result<SourceAuthorityOrigina
  let operation_id=w.operation_id;if meta_protocol::state_model::receipt_key(1,&route.scope_id,&operation_id).is_err(){return Err(invalid("invalid original source operation identity"))}
  Ok(SourceAuthorityOriginal{route,operation_id,absolute_deadline:time(required(w.absolute_deadline,"original source deadline")?)?,intent_sha256:digest(w.intent_sha256)?,intent})
 }
+fn wire_properties(v:meta_protocol::source_sql_session_model::SqlProperties)->Vec<wire::SourceSqlProperty>{
+ use wire::source_sql_property::Value;
+ v.0.into_iter().map(|p|wire::SourceSqlProperty{value:Some(match p{SqlProperty::Catalog(v)=>Value::Catalog(v),SqlProperty::Schema(v)=>Value::Schema(v),SqlProperty::Timezone(v)=>Value::Timezone(v),SqlProperty::Locale(v)=>Value::Locale(v)})}).collect()
+}
 fn receipt(r:SourceAuthorityReceipt)->Result<wire::SourceAuthorityMutationReceipt,ReadFailure>{
  use wire::source_authority_mutation_receipt::Outcome as O;
  let outcome=match r.outcome{
@@ -24,8 +28,7 @@ fn receipt(r:SourceAuthorityReceipt)->Result<wire::SourceAuthorityMutationReceip
  SourceOutcome::RevokedInsert{removed_count,authorization_revision,recorded_at}=>O::RevokedInsert(wire::SourceRevokedInsertOutcome{removed_count:Some(removed_count),authorization_revision:Some(authorization_revision),recorded_at:Some(wire_time(recorded_at))}),
  SourceOutcome::SubjectAttested{attestation_sha256}=>O::SubjectAttested(wire::SourceSubjectAttestedOutcome{attestation_sha256:attestation_sha256.to_vec()}),
  SourceOutcome::SqlSession{session_id,revision,expires_at,properties,closed}=>{
-  use wire::source_sql_property::Value;
-  let properties=properties.0.into_iter().map(|p|wire::SourceSqlProperty{value:Some(match p{SqlProperty::Catalog(v)=>Value::Catalog(v),SqlProperty::Schema(v)=>Value::Schema(v),SqlProperty::Timezone(v)=>Value::Timezone(v),SqlProperty::Locale(v)=>Value::Locale(v)})}).collect();
+  let properties=wire_properties(properties);
   O::SqlSession(wire::SourceSqlSessionOutcome{session_id:session_id.to_vec(),revision:Some(revision),expires_at:Some(wire_time(expires_at)),properties,closed:Some(closed)})
  },
  SourceOutcome::QueryFrozen{admission_sha256,admitted_at,expires_at}=>O::QueryFrozen(wire::SourceQueryFrozenOutcome{admission_sha256:admission_sha256.to_vec(),admitted_at:Some(wire_time(admitted_at)),expires_at:Some(wire_time(expires_at))}),
@@ -114,6 +117,32 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
    Ok(R::Observation(wire::CurrentSourceActorObservation{route:Some(wire_route(v.route)),root_route:Some(wire_route(v.actor.root_route)),registry_route:Some(wire_route(v.actor.registry_route)),applied:Some(wire::RaftLogId{term:Some(v.applied.term),node_id:Some(v.applied.node_id),index:Some(v.applied.index)}),observed_at:Some(wire_time(v.observed)),expires_at:Some(wire_time(v.expires_at)),role:role_wire,certificate_sha256:v.actor.certificate_sha256.to_vec(),enrollment_revision:Some(v.actor.enrollment_revision),enrollment_sha256:v.actor.enrollment_sha256.to_vec(),permanent_process_sha256:v.actor.permanent_process_sha256.to_vec()}))
   }.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadCurrentSourceActorResponse{result:Some(result)}))
  }
+
+ async fn read_source_sql_session(&self,request:Request<wire::ReadSourceSqlSessionRequest>)->Result<Response<wire::ReadSourceSqlSessionResponse>,Status>{
+  use wire::{read_source_sql_session_request::Purpose as P,source_sql_session_observation::Purpose as O,read_source_sql_session_response::Result as R};
+  use meta_protocol::source_sql_session_model::{SqlOwner,SqlSessionReadIntent,SqlSessionReadPurpose,SqlSessionOpenReadIntent,SqlProperties};
+  use meta_raft::state_machine::{OriginalSqlSessionRead,SelectedSqlSessionObservation};
+  let certificate=certificate(&request)?;let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("source authority admission"))?;let w=request.into_inner();
+  let absolute=time(required(w.absolute_deadline,"source SQL session deadline")?)?;let target=route(required(w.route,"exact source route")?)?;
+  let owner=SqlOwner{tenant:w.tenant,principal:w.principal};
+  let(intent,echo)=match required(w.purpose,"exact source SQL session read purpose")?{
+   P::ActiveHead(v)=>{let i=SqlSessionReadIntent{owner,session_id:w.session_id.try_into().map_err(|_|invalid("exact original session UUID"))?,purpose:SqlSessionReadPurpose::ActiveHead};i.validate().map_err(|_|invalid("exact original SQL session read identity"))?;(OriginalSqlSessionRead::Known(i),O::ActiveHead(v))},
+   P::AssignmentReceipt(v)=>{let i=SqlSessionReadIntent{owner,session_id:w.session_id.try_into().map_err(|_|invalid("exact original session UUID"))?,purpose:SqlSessionReadPurpose::AssignmentReceipt{operation_id:v.original_operation_id.clone()}};i.validate().map_err(|_|invalid("exact original SQL assignment identity"))?;(OriginalSqlSessionRead::Known(i),O::AssignmentReceipt(v))},
+   P::OpenReceipt(v)=>{
+    use wire::source_sql_property::Value;
+    if !w.session_id.is_empty(){return Err(invalid("OPEN receipt has no caller-issued session UUID"))}
+    let entries=v.original_properties.iter().map(|p|Ok(match required(p.value.clone(),"exact original SQL property")?{Value::Catalog(x)=>SqlProperty::Catalog(x),Value::Schema(x)=>SqlProperty::Schema(x),Value::Timezone(x)=>SqlProperty::Timezone(x),Value::Locale(x)=>SqlProperty::Locale(x)})).collect::<Result<Vec<_>,Status>>()?;
+    let i=SqlSessionOpenReadIntent{owner,key_sha256:digest(v.original_key_sha256.clone())?,lifetime_ms:required(v.original_lifetime_ms,"original lifetime")?,properties:SqlProperties(entries)};
+    i.validate().map_err(|_|invalid("exact original SQL OPEN receipt identity"))?;(OriginalSqlSessionRead::Open(i),O::OpenReceipt(v))
+   },
+  };
+  let result=async{let d=self.deadline(absolute)?;match self.root.read_source_sql_session(target,intent,certificate,d,self.clock.clone()).await?{
+   SelectedSqlSessionObservation::Rejected(reason)=>Ok(R::Rejected(wire::SourceSqlSessionRejected{reason:reason as i32})),
+   SelectedSqlSessionObservation::Observed{selected:v,expires_at}=>{let a=v.value;
+    Ok(R::Observation(wire::SourceSqlSessionObservation{route:Some(wire_route(v.route)),applied:Some(wire::RaftLogId{term:Some(v.applied.term),node_id:Some(v.applied.node_id),index:Some(v.applied.index)}),observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(expires_at)),tenant:a.owner.tenant,principal:a.owner.principal,session_id:a.session_id.to_vec(),revision:Some(a.revision),properties:wire_properties(a.properties),expires_at:Some(wire_time(a.expires_at)),row_revision:Some(a.row_revision),purpose:Some(echo)}))
+   }
+  }}.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadSourceSqlSessionResponse{result:Some(result)}))
+ }
 }
 
 
@@ -124,6 +153,7 @@ use std::{convert::Infallible,task::{Context,Poll}};
 use tonic::{body::Body as TonicBody,codegen::{Body,BoxFuture,Service,StdError,http},server::NamedService};
 use wire::source_authority_service_server::{SourceAuthorityService as SourceRpc,SourceAuthorityServiceServer};
 const SELF_ACTOR_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadCurrentSourceActor";
+const SQL_SESSION_READ_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSourceSqlSession";
 const ORDINARY_BYTES:usize=16*1024;
 pub struct SourceAuthorityTransport<T:SourceRpc>{ordinary:SourceAuthorityServiceServer<T>,source:SourceAuthorityServiceServer<T>}
 impl<T:SourceRpc> Clone for SourceAuthorityTransport<T>{fn clone(&self)->Self{Self{ordinary:self.ordinary.clone(),source:self.source.clone()}}}
@@ -135,7 +165,7 @@ impl<T:SourceRpc> NamedService for SourceAuthorityTransport<T>{const NAME:&'stat
 impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> where B:Body+Send+'static,B::Error:Into<StdError>+Send+'static{
  type Response=http::Response<TonicBody>;type Error=Infallible;type Future=BoxFuture<Self::Response,Self::Error>;
  fn poll_ready(&mut self,_:&mut Context<'_>)->Poll<Result<(),Self::Error>>{Poll::Ready(Ok(()))}
- fn call(&mut self,req:http::Request<B>)->Self::Future{if req.uri().path()==SELF_ACTOR_PATH{self.ordinary.call(req)}else{self.source.call(req)}}
+ fn call(&mut self,req:http::Request<B>)->Self::Future{if matches!(req.uri().path(),SELF_ACTOR_PATH|SQL_SESSION_READ_PATH){self.ordinary.call(req)}else{self.source.call(req)}}
 }
 #[cfg(test)]mod transport_tests{
  use super::*;use std::sync::atomic::{AtomicUsize,Ordering};use tokio::{net::TcpListener,sync::oneshot};
@@ -145,6 +175,7 @@ impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> wh
   async fn resolve_source_authority(&self,_:Request<wire::ResolveSourceAuthorityRequest>)->Result<Response<wire::ResolveSourceAuthorityResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
   async fn read_catalog_config_transfer(&self,_:Request<wire::ReadCatalogConfigTransferRequest>)->Result<Response<wire::ReadCatalogConfigTransferResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
   async fn read_source_query_admission(&self,_:Request<wire::ReadSourceQueryAdmissionRequest>)->Result<Response<wire::ReadSourceQueryAdmissionResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
+  async fn read_source_sql_session(&self,_:Request<wire::ReadSourceSqlSessionRequest>)->Result<Response<wire::ReadSourceSqlSessionResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::ReadSourceSqlSessionResponse{result:None}))}
   async fn read_current_source_actor(&self,_:Request<wire::ReadCurrentSourceActorRequest>)->Result<Response<wire::ReadCurrentSourceActorResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::ReadCurrentSourceActorResponse{result:None}))}
  }
  #[tokio::test]async fn source_self_actor_ordinary_limit_precedes_generated_handler(){
@@ -154,6 +185,8 @@ impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> wh
   let large=wire::ReadCurrentSourceActorRequest{route:Some(wire::ReadRoute{scope_id:vec![1;ORDINARY_BYTES+1],..Default::default()}),..Default::default()};
   let status=client.read_current_source_actor(large).await.unwrap_err();assert!(matches!(status.code(),tonic::Code::OutOfRange|tonic::Code::ResourceExhausted));assert_eq!(entered.load(Ordering::SeqCst),0);
   client.read_current_source_actor(wire::ReadCurrentSourceActorRequest::default()).await.unwrap();assert_eq!(entered.load(Ordering::SeqCst),1);
+  let oversized=wire::ReadSourceSqlSessionRequest{tenant:"a".repeat(ORDINARY_BYTES+1),..Default::default()};let status=client.read_source_sql_session(oversized).await.unwrap_err();assert!(matches!(status.code(),tonic::Code::OutOfRange|tonic::Code::ResourceExhausted));assert_eq!(entered.load(Ordering::SeqCst),1);
+  client.read_source_sql_session(wire::ReadSourceSqlSessionRequest::default()).await.unwrap();assert_eq!(entered.load(Ordering::SeqCst),2);
   drop(client);let _=stop.send(());task.await.unwrap().unwrap();
  }
 }

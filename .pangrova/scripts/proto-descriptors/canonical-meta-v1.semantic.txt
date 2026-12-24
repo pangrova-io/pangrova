@@ -2453,6 +2453,61 @@ file {
     field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
     oneof_decl { name: "result" }
   }
+  message_type { name: "SourceSqlSessionActiveHead" }
+  message_type {
+    name: "SourceSqlSessionAssignmentReceipt"
+    field { name: "original_operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalOperationId" }
+  }
+  message_type {
+    name: "SourceSqlSessionOpenReceipt"
+    field { name: "original_key_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalKeySha256" }
+    field { name: "original_lifetime_ms" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "originalLifetimeMs" proto3_optional: true }
+    field { name: "original_properties" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlProperty" json_name: "originalProperties" }
+    oneof_decl { name: "_original_lifetime_ms" }
+  }
+  message_type {
+    name: "SourceSqlSessionRejected"
+    field { name: "reason" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionRejection" json_name: "reason" }
+  }
+  message_type {
+    name: "ReadSourceSqlSessionRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "tenant" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
+    field { name: "principal" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "principal" }
+    field { name: "session_id" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sessionId" }
+    field { name: "absolute_deadline" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "active_head" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionActiveHead" oneof_index: 0 json_name: "activeHead" }
+    field { name: "assignment_receipt" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionAssignmentReceipt" oneof_index: 0 json_name: "assignmentReceipt" }
+    field { name: "open_receipt" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionOpenReceipt" oneof_index: 0 json_name: "openReceipt" }
+    oneof_decl { name: "purpose" }
+  }
+  message_type {
+    name: "SourceSqlSessionObservation"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "observation_expires_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
+    field { name: "tenant" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
+    field { name: "principal" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "principal" }
+    field { name: "session_id" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sessionId" }
+    field { name: "revision" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "revision" proto3_optional: true }
+    field { name: "properties" number: 9 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlProperty" json_name: "properties" }
+    field { name: "expires_at" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+    field { name: "row_revision" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "rowRevision" proto3_optional: true }
+    field { name: "active_head" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionActiveHead" oneof_index: 0 json_name: "activeHead" }
+    field { name: "assignment_receipt" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionAssignmentReceipt" oneof_index: 0 json_name: "assignmentReceipt" }
+    field { name: "open_receipt" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionOpenReceipt" oneof_index: 0 json_name: "openReceipt" }
+    oneof_decl { name: "purpose" }
+    oneof_decl { name: "_revision" }
+    oneof_decl { name: "_row_revision" }
+  }
+  message_type {
+    name: "ReadSourceSqlSessionResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
+    field { name: "rejected" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionRejected" oneof_index: 0 json_name: "rejected" }
+    oneof_decl { name: "result" }
+  }
   enum_type {
     name: "WorkerLifecycle"
     value { name: "WORKER_LIFECYCLE_UNSPECIFIED" number: 0 }
@@ -2528,6 +2583,16 @@ file {
     value { name: "CATALOG_CONFIG_TRANSFER_READ_PURPOSE_LIVE_ORIGINAL_DDL" number: 1 }
     value { name: "CATALOG_CONFIG_TRANSFER_READ_PURPOSE_ORIGINAL_STARTED_CUSTODY" number: 2 }
   }
+  enum_type {
+    name: "SourceSqlSessionRejection"
+    value { name: "SOURCE_SQL_SESSION_REJECTION_UNSPECIFIED" number: 0 }
+    value { name: "SOURCE_SQL_SESSION_REJECTION_REVISION_CONFLICT" number: 1 }
+    value { name: "SOURCE_SQL_SESSION_REJECTION_MUTATION_CONFLICT" number: 2 }
+    value { name: "SOURCE_SQL_SESSION_REJECTION_REVISION_LIMIT" number: 3 }
+    value { name: "SOURCE_SQL_SESSION_REJECTION_OPEN_CONFLICT" number: 4 }
+    value { name: "SOURCE_SQL_SESSION_REJECTION_ACTIVE_QUOTA" number: 5 }
+    value { name: "SOURCE_SQL_SESSION_REJECTION_RECEIPT_EXPIRED" number: 6 }
+  }
   service {
     name: "ExecutionOwnerService"
     method { name: "ReadCurrentExecutionAnchor" input_type: ".pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorRequest" output_type: ".pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorResponse" }
@@ -2601,6 +2666,7 @@ file {
     method { name: "ReadCatalogConfigTransfer" input_type: ".pangrova.protocol.meta.v1.ReadCatalogConfigTransferRequest" output_type: ".pangrova.protocol.meta.v1.ReadCatalogConfigTransferResponse" }
     method { name: "ReadSourceQueryAdmission" input_type: ".pangrova.protocol.meta.v1.ReadSourceQueryAdmissionRequest" output_type: ".pangrova.protocol.meta.v1.ReadSourceQueryAdmissionResponse" }
     method { name: "ReadCurrentSourceActor" input_type: ".pangrova.protocol.meta.v1.ReadCurrentSourceActorRequest" output_type: ".pangrova.protocol.meta.v1.ReadCurrentSourceActorResponse" }
+    method { name: "ReadSourceSqlSession" input_type: ".pangrova.protocol.meta.v1.ReadSourceSqlSessionRequest" output_type: ".pangrova.protocol.meta.v1.ReadSourceSqlSessionResponse" }
   }
   options { java_package: "org.pangrova.protocol.meta.v1" java_multiple_files: true }
   syntax: "proto3"

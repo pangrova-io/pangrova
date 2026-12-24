@@ -62,6 +62,108 @@ impl SqlProperties{
     }
     pub fn commitment(&self)->Result<Hash,CodecError>{let mut p=b"original-sql-session-properties-v17\0".to_vec();self.append(&mut p)?;Ok(digest(&p))}
 }
+/// Exact original user-visible selected SQL conditions. Generic denied,
+/// unavailable, unknown/corrupt and capacity unrelated to sessions stay
+/// separate; never infer one of these from an opaque transport failure.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum SqlSessionRejection{
+ RevisionConflict=1,MutationConflict=2,RevisionLimit=3,OpenConflict=4,ActiveQuota=5,ReceiptExpired=6,
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum SelectedSqlSessionRead{Observed(SqlSessionReadObservation),Rejected(SqlSessionRejection),Unavailable}
+/// Original keyed OPEN identity is independent of the server-random candidate
+/// UUID and is the same physical shared receipt key used by mutation.
+pub fn open_receipt_operation_id(owner:&SqlOwner,key:Hash)->Result<Vec<u8>,CodecError>{
+ require_hash(&key)?;let mut p=b"PANGROVA-META-SQL-SESSION-OP-V17\0".to_vec();owner.append(&mut p)?;
+ p.push(1);p.extend(key);Ok(digest(&p).to_vec())
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct SqlSessionOpenReadIntent{pub owner:SqlOwner,pub key_sha256:Hash,pub lifetime_ms:u64,pub properties:SqlProperties}
+impl SqlSessionOpenReadIntent{
+ pub fn validate(&self)->Result<(),CodecError>{
+  self.owner.append(&mut Vec::new())?;require_hash(&self.key_sha256)?;
+  if self.lifetime_ms<1000||self.lifetime_ms>MAX_LIFETIME_MS{return Err(CodecError::Bounds)}
+  self.properties.append(&mut Vec::new())
+ }
+}
+/// The same original assignment identity used by mutation and exact recovery lookup.
+pub fn assignment_receipt_operation_id(owner:&SqlOwner,session:[u8;16],operation:&[u8])->Result<Vec<u8>,CodecError>{
+ if session==[0;16]{return Err(CodecError::Bounds)}
+ opaque(operation)?;
+ let mut p=b"PANGROVA-META-SQL-SESSION-OP-V17\0".to_vec();owner.append(&mut p)?;
+ p.push(2);p.extend(session);framed(&mut p,operation)?;Ok(digest(&p).to_vec())
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum SqlSessionReadPurpose{ActiveHead,AssignmentReceipt{operation_id:Vec<u8>}}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct SqlSessionReadIntent{pub owner:SqlOwner,pub session_id:[u8;16],pub purpose:SqlSessionReadPurpose}
+impl SqlSessionReadIntent{
+ pub fn validate(&self)->Result<(),CodecError>{
+  if self.session_id==[0;16]{return Err(CodecError::Bounds)}
+  self.owner.append(&mut Vec::new())?;
+  if let SqlSessionReadPurpose::AssignmentReceipt{operation_id}=&self.purpose{opaque(operation_id)?;}
+  Ok(())
+ }
+}
+/// Positive selected row only. No local absence, historical revision scan, or new permission.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct SqlSessionReadObservation{
+ pub owner:SqlOwner,pub session_id:[u8;16],pub revision:u64,pub properties:SqlProperties,
+ pub expires_at:InstantValue,pub row_revision:u64,pub valid_through:InstantValue,
+}
+impl SqlSessionReadObservation{
+ pub fn from_active(intent:&SqlSessionReadIntent,head:&SqlSessionHead,revision:&SqlSessionRevision,
+   head_revision:u64,row_revision:u64,now:InstantValue)->Result<Self,CodecError>{
+  intent.validate()?;
+  if intent.purpose!=SqlSessionReadPurpose::ActiveHead||head_revision!=row_revision||
+    revision.session_id!=head.session_id||revision.revision!=head.current_revision{return Err(CodecError::Inconsistent)}
+  head.require_active(&intent.owner,intent.session_id,revision.revision,now)?;
+  Self::selected(intent,head,revision,row_revision)
+ }
+ pub fn from_assignment(intent:&SqlSessionReadIntent,head:&SqlSessionHead,revision:&SqlSessionRevision,
+   row_revision:u64,receipt:&crate::source_publication_model::SourceAuthorityReceipt,now:InstantValue)->Result<SelectedSqlSessionRead,CodecError>{
+  use crate::source_publication_model::SourceOutcome;
+  intent.validate()?;now.validate()?;
+  let SqlSessionReadPurpose::AssignmentReceipt{operation_id}=&intent.purpose else{return Err(CodecError::Kind)};
+  if now<head.opened_at||row_revision!=receipt.applied_revision||
+    receipt.operation_id!=assignment_receipt_operation_id(&intent.owner,intent.session_id,operation_id)?||
+    revision.revision==0||revision.assigned_operation.as_ref()!=Some(operation_id){return Err(CodecError::Inconsistent)}
+  let SourceOutcome::SqlSession{session_id,revision:assigned,expires_at,properties,closed:false}=&receipt.outcome else{return Err(CodecError::Kind)};
+  if *session_id!=intent.session_id||*assigned!=revision.revision||*expires_at!=head.expires_at||
+    properties!=&revision.properties{return Err(CodecError::Inconsistent)}
+  let original=Self::selected(intent,head,revision,row_revision)?;
+  if now>=original.valid_through{return Ok(SelectedSqlSessionRead::Rejected(SqlSessionRejection::ReceiptExpired))}
+  Ok(SelectedSqlSessionRead::Observed(original))
+ }
+ pub fn from_open(intent:&SqlSessionOpenReadIntent,index:&SqlOpenIndex,head:&SqlSessionHead,
+   revision:&SqlSessionRevision,row_revision:u64,receipt:&crate::source_publication_model::SourceAuthorityReceipt,
+   now:InstantValue)->Result<SelectedSqlSessionRead,CodecError>{
+  use crate::source_publication_model::SourceOutcome;
+  intent.validate()?;now.validate()?;head.append(&mut Vec::new())?;revision.append(&mut Vec::new())?;
+  if index.owner!=intent.owner||index.key_sha256!=intent.key_sha256||index.session_id!=head.session_id||
+    head.owner!=intent.owner||head.open_key_sha256!=intent.key_sha256||revision.session_id!=head.session_id||
+    revision.revision!=0||revision.assigned_operation.is_some()||row_revision==0||row_revision!=receipt.applied_revision||
+    receipt.operation_id!=open_receipt_operation_id(&intent.owner,intent.key_sha256)?||now<head.opened_at{return Err(CodecError::Inconsistent)}
+  let SourceOutcome::SqlSession{session_id,revision:0,expires_at,properties,closed:false}=&receipt.outcome else{return Err(CodecError::Kind)};
+  if *session_id!=head.session_id||*expires_at!=head.expires_at||properties!=&revision.properties{return Err(CodecError::Inconsistent)}
+  let horizon=head.replay_until()?;
+  if now>=horizon{return Ok(SelectedSqlSessionRead::Rejected(SqlSessionRejection::ReceiptExpired))}
+  if intent.lifetime_ms!=head.lifetime_ms||intent.properties!=revision.properties{
+   return Ok(SelectedSqlSessionRead::Rejected(SqlSessionRejection::OpenConflict))
+  }
+  Ok(SelectedSqlSessionRead::Observed(Self{owner:intent.owner.clone(),session_id:head.session_id,revision:0,
+   properties:revision.properties.clone(),expires_at:head.expires_at,row_revision,valid_through:horizon}))
+ }
+ fn selected(intent:&SqlSessionReadIntent,head:&SqlSessionHead,revision:&SqlSessionRevision,row_revision:u64)->Result<Self,CodecError>{
+  head.append(&mut Vec::new())?;revision.append(&mut Vec::new())?;
+  if row_revision==0||head.owner!=intent.owner||head.session_id!=intent.session_id||
+    revision.session_id!=head.session_id||revision.revision>head.current_revision{return Err(CodecError::Inconsistent)}
+  let valid_through=match intent.purpose{SqlSessionReadPurpose::ActiveHead=>head.expires_at,
+    SqlSessionReadPurpose::AssignmentReceipt{..}=>head.replay_until()?};
+  Ok(Self{owner:intent.owner.clone(),session_id:intent.session_id,revision:revision.revision,
+    properties:revision.properties.clone(),expires_at:head.expires_at,row_revision,valid_through})
+ }
+}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct SqlSessionHead{
     pub owner:SqlOwner,pub session_id:[u8;16],pub current_revision:u64,pub opened_at:InstantValue,pub expires_at:InstantValue,
@@ -312,12 +414,12 @@ impl SqlSessionIntent{
   }
  }
  pub fn shared_operation_id(&self)->Result<Vec<u8>,CodecError>{
-  let mut p=b"PANGROVA-META-SQL-SESSION-OP-V17\0".to_vec();self.actor.owner.append(&mut p)?;
   match &self.mutation{
-   SqlSessionMutation::Open{open_key_sha256,..}=>{p.push(1);p.extend(open_key_sha256);}
-   SqlSessionMutation::Set{session_id,assignment_operation_id,..}=>{p.push(2);p.extend(session_id);opaque(assignment_operation_id)?;framed(&mut p,assignment_operation_id)?;}
-   SqlSessionMutation::Close{session_id}=>{p.push(3);p.extend(session_id);}
-  }Ok(digest(&p).to_vec())
+   SqlSessionMutation::Open{open_key_sha256,..}=>open_receipt_operation_id(&self.actor.owner,*open_key_sha256),
+   SqlSessionMutation::Set{session_id,assignment_operation_id,..}=>assignment_receipt_operation_id(&self.actor.owner,*session_id,assignment_operation_id),
+   SqlSessionMutation::Close{session_id}=>{let mut p=b"PANGROVA-META-SQL-SESSION-OP-V17\0".to_vec();
+    self.actor.owner.append(&mut p)?;p.push(3);p.extend(session_id);Ok(digest(&p).to_vec())}
+  }
  }
  pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
   let actor=SessionActor::read(r)?;let mutation=match r.u8()?{
@@ -340,4 +442,68 @@ impl FreezeQueryIntent{
  pub fn shared_operation_id(&self)->Result<Vec<u8>,CodecError>{opaque(&self.query_operation_id)?;let mut p=b"PANGROVA-META-SQL-QUERY-FREEZE-V17\0".to_vec();framed(&mut p,&self.query_operation_id)?;Ok(digest(&p).to_vec())}
  pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{actor:SessionActor::read(r)?,query_operation_id:read_frame(r,128)?,session_id:id(r)?,expected_revision:r.u64()?,
   raw_request_fingerprint:hash(r)?,effective_properties:SqlProperties::read(r)?};v.append(&mut Vec::new())?;Ok(v)}
+}
+
+#[cfg(test)]
+mod selected_session_read_tests{
+ use super::*;
+ use crate::source_publication_model::{SourceAuthorityReceipt,SourceOutcome};
+ fn when(epoch_second:i64)->InstantValue{InstantValue{epoch_second,nano:0}}
+ fn owner()->SqlOwner{SqlOwner{tenant:"tenant".into(),principal:"reader".into()}}
+ fn head()->SqlSessionHead{SqlSessionHead{owner:owner(),session_id:[1;16],current_revision:1,
+  opened_at:when(10),expires_at:when(110),closed_at:None,open_key_sha256:[2;32],lifetime_ms:100_000}}
+ fn revision()->SqlSessionRevision{SqlSessionRevision{session_id:[1;16],revision:1,
+  properties:SqlProperties(vec![SqlProperty::Catalog("lake".into())]),assigned_operation:Some(b"query".to_vec())}}
+ fn active()->SqlSessionReadIntent{SqlSessionReadIntent{owner:owner(),session_id:[1;16],purpose:SqlSessionReadPurpose::ActiveHead}}
+ fn assignment()->SqlSessionReadIntent{SqlSessionReadIntent{purpose:SqlSessionReadPurpose::AssignmentReceipt{operation_id:b"query".to_vec()},..active()}}
+ fn receipt()->SourceAuthorityReceipt{SourceAuthorityReceipt{
+  operation_id:assignment_receipt_operation_id(&owner(),[1;16],b"query").unwrap(),intent_sha256:[5;32],
+  applied_revision:20,absolute_deadline:when(60),outcome:SourceOutcome::SqlSession{
+   session_id:[1;16],revision:1,expires_at:when(110),properties:revision().properties,closed:false}}}
+ #[test]
+ fn exact_active_head_requires_current_open_revision_and_owner(){
+  let h=head();let r=revision();let i=active();
+  let got=SqlSessionReadObservation::from_active(&i,&h,&r,20,20,when(50)).unwrap();
+  assert_eq!(got.properties,r.properties);assert_eq!(got.revision,1);assert_eq!(got.valid_through,h.expires_at);
+  assert!(SqlSessionReadObservation::from_active(&i,&h,&r,21,20,when(50)).is_err());
+  let mut wrong=i.clone();wrong.owner.principal="other".into();
+  assert!(SqlSessionReadObservation::from_active(&wrong,&h,&r,20,20,when(50)).is_err());
+  assert!(SqlSessionReadObservation::from_active(&i,&h,&r,20,20,when(110)).is_err());
+  let mut closed=h.clone();closed.closed_at=Some(when(51));
+  assert!(SqlSessionReadObservation::from_active(&i,&closed,&r,20,20,when(52)).is_err());
+ }
+ #[test]
+ fn original_assignment_survives_later_revision_close_and_expiry_only_with_exact_receipt(){
+  let mut h=head();h.current_revision=2;h.closed_at=Some(when(60));let r=revision();let i=assignment();let receipt=receipt();
+  let wire=receipt.encode(4096).unwrap();let selected=SourceAuthorityReceipt::decode(&wire,4096).unwrap();
+  let SelectedSqlSessionRead::Observed(got)=SqlSessionReadObservation::from_assignment(&i,&h,&r,20,&selected,when(120)).unwrap() else{panic!()};
+  assert_eq!(got.revision,1);assert_eq!(got.properties,r.properties);assert_eq!(got.expires_at,when(110));assert_eq!(got.valid_through,h.replay_until().unwrap());
+  assert!(SqlSessionReadObservation::from_assignment(&i,&h,&r,21,&selected,when(120)).is_err());
+  let mut wrong=i.clone();wrong.purpose=SqlSessionReadPurpose::AssignmentReceipt{operation_id:b"other-query".to_vec()};
+  assert!(SqlSessionReadObservation::from_assignment(&wrong,&h,&r,20,&selected,when(120)).is_err());
+  let mut wrong=r.clone();wrong.properties=SqlProperties(vec![SqlProperty::Catalog("other".into())]);
+  assert!(SqlSessionReadObservation::from_assignment(&i,&h,&wrong,20,&selected,when(120)).is_err());
+  assert_eq!(SqlSessionReadObservation::from_assignment(&i,&h,&r,20,&selected,h.replay_until().unwrap()).unwrap(),
+   SelectedSqlSessionRead::Rejected(SqlSessionRejection::ReceiptExpired));
+ }
+ #[test]
+ fn keyed_open_receipt_original_properties_and_lifetime_exact_without_transport_deadline(){
+  let mut h=head();h.current_revision=2;h.closed_at=Some(when(60));
+  let r=SqlSessionRevision{session_id:h.session_id,revision:0,properties:SqlProperties(vec![SqlProperty::Catalog("lake".into())]),assigned_operation:None};
+  let index=SqlOpenIndex{owner:h.owner.clone(),key_sha256:h.open_key_sha256,session_id:h.session_id};
+  let request=SqlSessionOpenReadIntent{owner:h.owner.clone(),key_sha256:h.open_key_sha256,lifetime_ms:h.lifetime_ms,properties:r.properties.clone()};
+  let receipt=SourceAuthorityReceipt{operation_id:open_receipt_operation_id(&h.owner,h.open_key_sha256).unwrap(),
+   intent_sha256:[9;32],applied_revision:3,absolute_deadline:when(30),outcome:SourceOutcome::SqlSession{session_id:h.session_id,revision:0,
+    expires_at:h.expires_at,properties:r.properties.clone(),closed:false}};
+  let SelectedSqlSessionRead::Observed(original)=SqlSessionReadObservation::from_open(&request,&index,&h,&r,3,&receipt,when(120)).unwrap()else{panic!()};
+  assert_eq!(original.revision,0);assert_eq!(original.session_id,h.session_id);assert_eq!(original.valid_through,h.replay_until().unwrap());
+  let mut changed=request.clone();changed.lifetime_ms+=1;
+  assert_eq!(SqlSessionReadObservation::from_open(&changed,&index,&h,&r,3,&receipt,when(120)).unwrap(),SelectedSqlSessionRead::Rejected(SqlSessionRejection::OpenConflict));
+  assert_eq!(SqlSessionReadObservation::from_open(&changed,&index,&h,&r,3,&receipt,h.replay_until().unwrap()).unwrap(),SelectedSqlSessionRead::Rejected(SqlSessionRejection::ReceiptExpired));
+  let mut foreign=request.clone();foreign.owner.principal="other".into();
+  assert!(SqlSessionReadObservation::from_open(&foreign,&index,&h,&r,3,&receipt,when(120)).is_err());
+  let mut changed=receipt.clone();changed.operation_id=b"other".to_vec();
+  assert!(SqlSessionReadObservation::from_open(&request,&index,&h,&r,3,&changed,when(120)).is_err());
+ }
+
 }

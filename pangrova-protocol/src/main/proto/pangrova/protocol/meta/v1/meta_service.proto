@@ -1710,6 +1710,7 @@ service SourceAuthorityService {
   rpc ReadCatalogConfigTransfer(ReadCatalogConfigTransferRequest) returns (ReadCatalogConfigTransferResponse);
   rpc ReadSourceQueryAdmission(ReadSourceQueryAdmissionRequest) returns (ReadSourceQueryAdmissionResponse);
   rpc ReadCurrentSourceActor(ReadCurrentSourceActorRequest) returns (ReadCurrentSourceActorResponse);
+  rpc ReadSourceSqlSession(ReadSourceSqlSessionRequest) returns (ReadSourceSqlSessionResponse);
 }
 message SourceAcceptOperationIntent { bytes canonical_original_body = 1; }
 message SourceRevokeOperationIntent { bytes canonical_original_body = 1; }
@@ -1960,5 +1961,62 @@ message ReadCurrentSourceActorResponse {
   oneof result {
     CurrentSourceActorObservation observation = 1;
     SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+
+// Same exact existing SQL session head or original assignment receipt; no new grant.
+message SourceSqlSessionActiveHead {}
+message SourceSqlSessionAssignmentReceipt { bytes original_operation_id = 1; }
+message SourceSqlSessionOpenReceipt {
+  bytes original_key_sha256 = 1;
+  optional uint64 original_lifetime_ms = 2;
+  repeated SourceSqlProperty original_properties = 3;
+}
+enum SourceSqlSessionRejection {
+  SOURCE_SQL_SESSION_REJECTION_UNSPECIFIED = 0;
+  SOURCE_SQL_SESSION_REJECTION_REVISION_CONFLICT = 1;
+  SOURCE_SQL_SESSION_REJECTION_MUTATION_CONFLICT = 2;
+  SOURCE_SQL_SESSION_REJECTION_REVISION_LIMIT = 3;
+  SOURCE_SQL_SESSION_REJECTION_OPEN_CONFLICT = 4;
+  SOURCE_SQL_SESSION_REJECTION_ACTIVE_QUOTA = 5;
+  SOURCE_SQL_SESSION_REJECTION_RECEIPT_EXPIRED = 6;
+}
+message SourceSqlSessionRejected { SourceSqlSessionRejection reason = 1; }
+message ReadSourceSqlSessionRequest {
+  ReadRoute route = 1;
+  string tenant = 2;
+  string principal = 3;
+  bytes session_id = 4; // Empty only for OpenReceipt (server originally issued session ID).
+  AnchorInstant absolute_deadline = 5;
+  oneof purpose {
+    SourceSqlSessionActiveHead active_head = 6;
+    SourceSqlSessionAssignmentReceipt assignment_receipt = 7;
+    SourceSqlSessionOpenReceipt open_receipt = 8;
+  }
+}
+message SourceSqlSessionObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  string tenant = 5;
+  string principal = 6;
+  bytes session_id = 7;
+  optional uint64 revision = 8;
+  repeated SourceSqlProperty properties = 9;
+  AnchorInstant expires_at = 10;
+  optional uint64 row_revision = 11;
+  oneof purpose {
+    SourceSqlSessionActiveHead active_head = 12;
+    SourceSqlSessionAssignmentReceipt assignment_receipt = 13;
+    SourceSqlSessionOpenReceipt open_receipt = 14;
+  }
+}
+message ReadSourceSqlSessionResponse {
+  oneof result {
+    SourceSqlSessionObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+    SourceSqlSessionRejected rejected = 3;
   }
 }

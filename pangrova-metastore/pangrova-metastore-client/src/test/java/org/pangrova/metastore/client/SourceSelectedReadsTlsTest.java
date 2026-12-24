@@ -42,6 +42,14 @@ import org.pangrova.protocol.meta.v1.ReadCatalogConfigTransferRequest;
 import org.pangrova.protocol.meta.v1.ReadCatalogConfigTransferResponse;
 import org.pangrova.protocol.meta.v1.ReadSourceQueryAdmissionRequest;
 import org.pangrova.protocol.meta.v1.ReadSourceQueryAdmissionResponse;
+import org.pangrova.protocol.meta.v1.ReadSourceSqlSessionRequest;
+import org.pangrova.protocol.meta.v1.ReadSourceSqlSessionResponse;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionObservation;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionAssignmentReceipt;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionRejected;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionRejection;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
+import org.pangrova.protocol.meta.v1.SourceSqlProperty;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
@@ -207,6 +215,103 @@ final class SourceSelectedReadsTlsTest {
         }
     }
 
+    @Test
+    void exactCurrentSessionAndRetainedOriginalAssignmentHaveDistinctPurpose() throws Exception {
+        try (var f = new Fixture()) {
+            var issuer = f.client.sourceIssuerAuthority(ROUTE);
+            Instant deadline = Instant.now().plusSeconds(30);
+            var live = workflow(deadline);
+            var actor = issuer.currentIssuerActor(deadline, live);
+            var head = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedSessionRead.class,
+                    issuer.readActiveHead(ISSUER.owner(), SESSION, actor, deadline, live));
+            head.requireActiveHead(live);
+            assertEquals(2, head.revision());
+            assertEquals(SESSION, head.session());
+            assertTrue(Instant.now().isBefore(head.expiresAt()));
+            var prior = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedSessionRead.class,
+                    issuer.readAssignmentReceipt(ISSUER.owner(), SESSION, "original-query", actor, deadline, live));
+            prior.requireAssignmentReceipt(live);
+            assertThrows(StatusRuntimeException.class, () -> prior.requireActiveHead(live));
+            assertThrows(StatusRuntimeException.class, () -> head.requireAssignmentReceipt(live));
+            assertEquals(1, prior.revision());
+            assertTrue(Instant.now().isAfter(prior.expiresAt()));
+            assertThrows(StatusRuntimeException.class, () -> prior.requireAssignmentReceipt(workflow(deadline)));
+        }
+    }
+
+    @Test
+    void malformedSessionReadAndForeignIssuePurposeNeverBecomePositive() throws Exception {
+        try (var f = new Fixture()) {
+            var issuer = f.client.sourceIssuerAuthority(ROUTE);
+            for (int mode = 16; mode <= 23; mode++) {
+                f.service.mode = mode;
+                Instant deadline = Instant.now().plusSeconds(30);
+                var live = workflow(deadline);
+                var actor = issuer.currentIssuerActor(deadline, live);
+                assertThrows(StatusRuntimeException.class, () -> issuer.readAssignmentReceipt(
+                        ISSUER.owner(), SESSION, "original-query", actor, deadline, live));
+            }
+        }
+    }
+
+    @Test
+    void selectedReadCutCannotOutliveOriginalHeadOrReplayHorizon() throws Exception {
+        try (var f = new Fixture()) {
+            var issuer = f.client.sourceIssuerAuthority(ROUTE);
+            Instant deadline = Instant.now().plusSeconds(30);
+            var live = workflow(deadline);
+            var actor = issuer.currentIssuerActor(deadline, live);
+            f.service.mode = 24;
+            assertThrows(StatusRuntimeException.class, () -> issuer.readActiveHead(
+                    ISSUER.owner(), SESSION, actor, deadline, live));
+            f.service.mode = 25;
+            assertThrows(StatusRuntimeException.class, () -> issuer.readAssignmentReceipt(
+                    ISSUER.owner(), SESSION, "original-query", actor, deadline, live));
+            f.service.mode = 26;
+            var head = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedSessionRead.class,
+                    issuer.readActiveHead(ISSUER.owner(), SESSION, actor, deadline, live));
+            head.requireActiveHead(live);
+            f.service.mode = 27;
+            var receipt = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedSessionRead.class,
+                    issuer.readAssignmentReceipt(ISSUER.owner(), SESSION, "original-query", actor, deadline, live));
+            receipt.requireAssignmentReceipt(live);
+        }
+    }
+
+    @Test
+    void keyedOpenExactOriginalServerReceiptAndExplicitKnownConditions() throws Exception {
+        try (var f = new Fixture()) {
+            var issuer = f.client.sourceIssuerAuthority(ROUTE);
+            Instant deadline = Instant.now().plusSeconds(30);
+            var live = workflow(deadline);
+            var actor = issuer.currentIssuerActor(deadline, live);
+            var props = List.of(new Property(PropertyName.CATALOG, "lake"));
+            var opened = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedSessionRead.class,
+                    issuer.readOpenReceipt(ISSUER.owner(), "04".repeat(32), 1000, props, actor, deadline, live));
+            opened.requireOpenReceipt(live);
+            assertEquals(SESSION, opened.session());
+            assertEquals(0, opened.revision());
+            assertThrows(StatusRuntimeException.class, () -> opened.requireAssignmentReceipt(live));
+            assertThrows(StatusRuntimeException.class, () -> opened.requireActiveHead(live));
+            f.service.mode = 28;
+            var conflict = assertInstanceOf(SourceIssuerAuthorityClient.SessionConditionRejected.class,
+                    issuer.readOpenReceipt(ISSUER.owner(), "04".repeat(32), 1000, props, actor, deadline, live));
+            assertEquals(SourceSqlSessionRejection.SOURCE_SQL_SESSION_REJECTION_OPEN_CONFLICT, conflict.reason());
+            f.service.mode = 29;
+            var expired = assertInstanceOf(SourceIssuerAuthorityClient.SessionConditionRejected.class,
+                    issuer.readOpenReceipt(ISSUER.owner(), "04".repeat(32), 1000, props, actor, deadline, live));
+            assertEquals(SourceSqlSessionRejection.SOURCE_SQL_SESSION_REJECTION_RECEIPT_EXPIRED, expired.reason());
+            f.service.mode = 30;
+            assertInstanceOf(SourceIssuerAuthorityClient.Rejected.class,
+                    issuer.readOpenReceipt(ISSUER.owner(), "04".repeat(32), 1000, props, actor, deadline, live));
+            for (int mode = 31; mode <= 33; mode++) {
+                f.service.mode = mode;
+                assertThrows(StatusRuntimeException.class, () -> issuer.readOpenReceipt(
+                        ISSUER.owner(), "04".repeat(32), 1000, props, actor, deadline, live));
+            }
+        }
+    }
+
     private static final class FixtureService extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
         volatile int mode;
         String selfCertificate;
@@ -232,6 +337,51 @@ final class SourceSelectedReadsTlsTest {
         final Instant admitted = Instant.now().minusSeconds(1);
         final Instant expires = admitted.plusSeconds(60);
         final String admission = SourceIssuerIntentCodec.admissionCommitment(QUERY, admitted, expires);
+
+        @Override
+        public void readSourceSqlSession(ReadSourceSqlSessionRequest request,
+                StreamObserver<ReadSourceSqlSessionResponse> out) {
+            if (request.hasOpenReceipt() && mode >= 28 && mode <= 30) {
+                var response = ReadSourceSqlSessionResponse.newBuilder();
+                if (mode == 30) {
+                    response.setUnavailable(SourceAuthorityUnavailable.newBuilder()
+                            .setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE));
+                } else {
+                    response.setRejected(SourceSqlSessionRejected.newBuilder().setReason(mode == 28
+                            ? SourceSqlSessionRejection.SOURCE_SQL_SESSION_REJECTION_OPEN_CONFLICT
+                            : SourceSqlSessionRejection.SOURCE_SQL_SESSION_REJECTION_RECEIPT_EXPIRED));
+                }
+                out.onNext(response.build());
+                out.onCompleted();
+                return;
+            }
+            Instant now = Instant.now().minusMillis(10);
+            var builder = SourceSqlSessionObservation.newBuilder().setRoute(request.getRoute()).setApplied(log())
+                    .setObservedAt(at(now)).setObservationExpiresAt(at(mode == 22 ? now : now.plusSeconds(4)))
+                    .setTenant(mode == 16 ? "foreign" : request.getTenant()).setPrincipal(request.getPrincipal())
+                    .setSessionId(mode == 17 ? ByteString.copyFrom(new byte[16]) : request.getSessionId())
+                    .setRevision(mode == 18 ? 0 : request.hasActiveHead() ? 2 : 1).setRowRevision(mode == 19 ? 9 : 7)
+                    .setExpiresAt(at(request.hasActiveHead() ? now.plusSeconds(60) : now.minusSeconds(1)))
+                    .addProperties(SourceSqlProperty.newBuilder().setCatalog("lake"));
+            if (mode == 20) builder.addProperties(SourceSqlProperty.newBuilder().setCatalog("duplicate"));
+            if (mode == 23) builder.setPrincipal("foreign");
+            if (mode == 24 || mode == 26) builder.setExpiresAt(at(now.plusSeconds(2)));
+            if (mode == 25 || mode == 27) builder.setExpiresAt(at(now.minus(Duration.ofDays(7)).plusSeconds(2)));
+            if (mode == 26 || mode == 27) builder.setObservationExpiresAt(at(now.plusSeconds(2)));
+            if (request.hasActiveHead()) builder.setActiveHead(request.getActiveHead());
+            else if (request.hasOpenReceipt()) {
+                if (!request.getSessionId().isEmpty()) throw new IllegalArgumentException("caller Open UUID");
+                builder.setSessionId(ByteString.copyFrom(ByteBuffer.allocate(16).putLong(SESSION.getMostSignificantBits())
+                        .putLong(SESSION.getLeastSignificantBits()).array())).setRevision(mode == 32 ? 1 : 0);
+                builder.setOpenReceipt(mode == 31 ? request.getOpenReceipt().toBuilder().setOriginalLifetimeMs(2000).build()
+                        : request.getOpenReceipt());
+                if (mode == 33) builder.clearProperties().addProperties(SourceSqlProperty.newBuilder().setCatalog("wrong"));
+            } else builder.setAssignmentReceipt(mode == 21
+                    ? SourceSqlSessionAssignmentReceipt.newBuilder().setOriginalOperationId(ByteString.copyFromUtf8("other-query")).build()
+                    : request.getAssignmentReceipt());
+            out.onNext(ReadSourceSqlSessionResponse.newBuilder().setObservation(builder).build());
+            out.onCompleted();
+        }
 
         @Override
         public void readCatalogConfigTransfer(ReadCatalogConfigTransferRequest request,

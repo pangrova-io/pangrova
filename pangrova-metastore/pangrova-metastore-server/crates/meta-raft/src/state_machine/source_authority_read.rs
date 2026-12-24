@@ -131,3 +131,33 @@ pub(crate) async fn read_current_source_actor(root:&ActualRaft,route:MetaScopeRo
   Ok(Ok(CurrentSourceActorObservation{route,applied,observed,expires_at,role,actor}))
  }).await?;Ok(cut.value)
 }
+
+
+#[derive(Clone,Debug)]pub enum OriginalSqlSessionRead {
+ Known(meta_protocol::source_sql_session_model::SqlSessionReadIntent),
+ Open(meta_protocol::source_sql_session_model::SqlSessionOpenReadIntent),
+}
+#[derive(Clone,Debug)]pub enum SelectedSqlSessionObservation{
+ Observed{selected:SourceSelectedObservation<meta_protocol::source_sql_session_model::SqlSessionReadObservation>,expires_at:InstantValue},
+ Rejected(meta_protocol::source_sql_session_model::SqlSessionRejection),
+}
+pub(crate) async fn read_source_sql_session(root:&ActualRaft,route:MetaScopeRoute,intent:OriginalSqlSessionRead,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SelectedSqlSessionObservation,ReadFailure>{
+ use meta_protocol::source_sql_session_model::SelectedSqlSessionRead;
+ let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+  let(route,_,actor)=match select_actor(inner,view,selected,cluster,group,applied,observed,&route,&RootActorRole::AuthenticationIssuer,certificate,None)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+  let membership=crate::codec::stored_from_library(&selected.applied.1);
+  let result=match &intent{
+   OriginalSqlSessionRead::Known(i)=>meta_state_machine::read_source_sql_session(view,selected.generation,applied,&route,i,&actor,observed,membership,inner.apply_limits,inner.crypto_provider()?)?,
+   OriginalSqlSessionRead::Open(i)=>meta_state_machine::read_source_sql_open_receipt(view,selected.generation,applied,&route,i,&actor,observed,membership,inner.apply_limits,inner.crypto_provider()?)?,
+  };
+  match result{
+   SelectedSqlSessionRead::Observed(value)=>{
+    let expires_at=deadline.absolute.min(state_model::plus_millis(deadline.start_wall,5000).map_err(err)?).min(value.valid_through);
+    if expires_at<=observed{return Ok(Err(ReadFailure::DeadlineExceeded))}
+    Ok(Ok(SelectedSqlSessionObservation::Observed{selected:SourceSelectedObservation{route,applied,observed,revision:value.row_revision,value},expires_at}))
+   },
+   SelectedSqlSessionRead::Rejected(reason)=>Ok(Ok(SelectedSqlSessionObservation::Rejected(reason))),
+   SelectedSqlSessionRead::Unavailable=>Ok(Err(ReadFailure::PermissionDenied)),
+  }
+ }).await?;Ok(cut.value)
+}

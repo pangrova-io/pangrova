@@ -80,9 +80,8 @@ public final class SourceIssuerIntentCodec {
             long lifetimeMillis) implements SessionAction {
         public OpenSession {
             requireSession(session);
-            digestBytes(openKeySha256);
             properties = List.copyOf(properties);
-            if (lifetimeMillis < 1000 || lifetimeMillis > MAX_LIFETIME_MS) throw invalid();
+            requireOpenRequest(openKeySha256, lifetimeMillis, properties);
         }
 
         @Override public int tag() { return 1; }
@@ -135,6 +134,24 @@ public final class SourceIssuerIntentCodec {
 
     public record EncodedIssuerIntent(int discriminator, ByteString operationId, ByteString canonicalOriginalBody,
             ByteString intentSha256, Instant originalDeadline) {}
+
+    static void requireOpenRequest(String key, long lifetime, List<Property> properties) {
+        digestBytes(key);
+        if (lifetime < 1000 || lifetime > MAX_LIFETIME_MS) throw invalid();
+        propertiesCommitment(properties);
+    }
+
+    static ByteString sessionId(UUID session) {
+        return ByteString.copyFrom(encode(out -> writeUuid(out, session)));
+    }
+
+    static ByteString assignmentOperationId(String operation) {
+        return ByteString.copyFrom(encode(out -> out.write(utf8(operation, MAX_ID_BYTES))));
+    }
+
+    static void requireOwner(Owner owner) {
+        encode(out -> writeOwner(out, owner));
+    }
 
     /** Same original keyed open/assignment/close identity; an Open retry may have another candidate UUID. */
     public static EncodedIssuerIntent session(Issuer actor, SessionAction action, Instant deadline) {

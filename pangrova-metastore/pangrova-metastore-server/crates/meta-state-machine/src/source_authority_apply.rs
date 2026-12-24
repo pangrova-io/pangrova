@@ -51,9 +51,10 @@ impl Selected<'_, '_>{
   let Some(raw)=self.get(key.clone())?else{return Ok(None)};
   let(rev,v)=CatalogCell::decode(&raw).map_err(err)?;prior(rev,self.previous)?;if v.key(self.generation).map_err(err)?!=key{return Err(err("selected catalog key/body mismatch"))}Ok(Some((rev,v)))
  }
- fn session(&mut self,key:Vec<u8>)->io::Result<Option<SqlSessionCell>>{
+ fn session(&mut self,key:Vec<u8>)->io::Result<Option<SqlSessionCell>>{Ok(self.session_record(key)?.map(|(_,cell)|cell))}
+ fn session_record(&mut self,key:Vec<u8>)->io::Result<Option<(u64,SqlSessionCell)>>{
   let Some(raw)=self.get(key.clone())?else{return Ok(None)};
-  let(rev,v)=SqlSessionCell::decode(&raw).map_err(err)?;prior(rev,self.previous)?;if v.key(self.generation).map_err(err)?!=key{return Err(err("selected original SQL session key/body mismatch"))}Ok(Some(v))
+  let(rev,v)=SqlSessionCell::decode(&raw).map_err(err)?;prior(rev,self.previous)?;if v.key(self.generation).map_err(err)?!=key{return Err(err("selected original SQL session key/body mismatch"))}Ok(Some((rev,v)))
  }
  fn active_route(&mut self,scope:&[u8])->io::Result<Option<(MetaScopeRoute,u64)>>{
   let Some(raw)=self.get(state_model::route_key(self.generation,scope).map_err(err)?)?else{return Ok(None)};
@@ -93,15 +94,19 @@ impl Selected<'_, '_>{
  }
  fn require_transport(&mut self,intent:&SourceIntent,proof:&meta_protocol::source_transport_model::SourceTransportActor,target:&MetaScopeRoute,prior_id:meta_protocol::storage_model::PersistedLogId)->io::Result<bool>{
   let(role,cert,expected_rev)=intent.transport_subject();
+  self.require_transport_subject(&role,cert,expected_rev,proof,target,prior_id)
+ }
+ fn require_transport_subject(&mut self,role:&RootActorRole,cert:[u8;32],expected_rev:Option<u64>,proof:&meta_protocol::source_transport_model::SourceTransportActor,
+  target:&MetaScopeRoute,prior_id:meta_protocol::storage_model::PersistedLogId)->io::Result<bool>{
   if proof.certificate_sha256!=cert||expected_rev.is_some_and(|r|r!=proof.enrollment_revision){return Ok(false)}
   let Some((root,_))=self.active_route(ROOT_DIRECTORY_SCOPE)?else{return Ok(false)};
-  let scope=meta_protocol::source_transport_model::registry_scope(&role).map_err(err)?;
+  let scope=meta_protocol::source_transport_model::registry_scope(role).map_err(err)?;
   let Some((registry,_))=self.active_route(scope)?else{return Ok(false)};
   let Some(raw)=self.get(root_directory_model::actor_enrollment_key(self.generation,cert).map_err(err)?)?else{return Ok(false)};
   let(rev,actor)=RootActorEnrollment::decode(&raw).map_err(err)?;prior(rev,self.previous)?;
   let expected=RootActorProcess::for_actor(&actor).map_err(err)?;
   let Some(process)=self.get(expected.key(self.generation).map_err(err)?)?else{return Ok(false)};
-  Ok(proof.require_selected(&role,&root,&registry,target,&raw,&process,prior_id).is_ok())
+  Ok(proof.require_selected(role,&root,&registry,target,&raw,&process,prior_id).is_ok())
  }
  fn ddl_owner(&mut self,expected:&source_publication_model::DdlExecutionOwner,target:&MetaScopeRoute,clock:meta_protocol::command_model::InstantValue)->io::Result<Option<OwnedDdl>>{
   if !self.coordinator_owner(expected.coordinator_certificate_sha256,expected.coordinator_enrollment_revision,&expected.owner_id,&expected.owner_incarnation,target,clock)?{return Ok(None)}
@@ -261,9 +266,15 @@ type ConfigQualification=meta_protocol::source_qualification_model::InstallCatal
 fn selected_source_transport(selected:&mut Selected<'_,'_>,target:&MetaScopeRoute,intent:&SourceIntent,
  transport:&meta_protocol::source_transport_model::SourceTransportActor,now:meta_protocol::command_model::InstantValue,
  provider:&rustls::crypto::CryptoProvider)->io::Result<Option<(SourceScopePolicy,ConfigQualification)>>{
- let g=selected.generation;let applied=selected.applied;
+ let applied=selected.applied;
+ if !selected.require_transport(intent,transport,target,applied)?{return Ok(None)}
+ selected_source_policy(selected,target,now,provider)
+}
+fn selected_source_policy(selected:&mut Selected<'_,'_>,target:&MetaScopeRoute,now:meta_protocol::command_model::InstantValue,
+ provider:&rustls::crypto::CryptoProvider)->io::Result<Option<(SourceScopePolicy,ConfigQualification)>>{
+ let g=selected.generation;
  let Some((current,_))=selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)?else{return Ok(None)};
- if &current!=target||!selected.require_transport(intent,transport,target,applied)?{return Ok(None)}
+ if &current!=target{return Ok(None)}
  let Some(raw)=selected.get(state_model::clock_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?)?else{return Ok(None)};
  let(rev,floor)=state_model::decode_clock(&raw).map_err(err)?;prior(rev,selected.previous)?;
  if now<floor{return Ok(None)}
@@ -340,6 +351,84 @@ pub fn read_source_query_admission(
  let Some(raw)=selected.get(meta_protocol::group_recovery_floor::group_recovery_floor_key(g).map_err(err)?)?else{return Ok(None)};
  if !super::recovery_horizon::require_current_read(&raw,applied,target,now,selected.membership.log_id)?||selected.exhausted{return Ok(None)}
  Ok(Some((rev,admission)))
+}
+fn selected_session_reader(selected:&mut Selected<'_,'_>,target:&MetaScopeRoute,owner:&sql::SqlOwner,
+ transport:&meta_protocol::source_transport_model::SourceTransportActor,now:meta_protocol::command_model::InstantValue,
+ provider:&rustls::crypto::CryptoProvider)->io::Result<bool>{
+ let g=selected.generation;let applied=selected.applied;let cert=transport.certificate_sha256;
+ if !selected.require_transport_subject(&RootActorRole::AuthenticationIssuer,cert,Some(transport.enrollment_revision),transport,target,applied)?||
+    selected_source_policy(selected,target,now,provider)?.is_none(){return Ok(false)}
+ let Some((enrollment,enrollment_revision,root))=selected.issuer(cert)?else{return Ok(false)};
+ let issuer=CurrentSessionIssuer{root:&root,route:target,enrollment:&enrollment,enrollment_revision,certificate_sha256:cert,authenticated_owner:owner,effective_at:now};
+ if issuer.require(target,owner,&cert,transport.enrollment_revision).is_err()||
+    !active_tenant_member(selected,&owner.tenant,&owner.principal)?{return Ok(false)}
+ let Some(raw)=selected.get(meta_protocol::group_recovery_floor::group_recovery_floor_key(g).map_err(err)?)?else{return Ok(false)};
+ Ok(super::recovery_horizon::require_current_read(&raw,applied,target,now,selected.membership.log_id)?&&!selected.exhausted)
+}
+fn original_sql_receipt(selected:&mut Selected<'_,'_>,operation:&[u8])->io::Result<Option<SourceAuthorityReceipt>>{
+ let g=selected.generation;let Some(raw)=selected.get(state_model::receipt_budget_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?)?else{return Ok(None)};
+ let(rev,budget)=ReceiptBudget::decode(&raw).map_err(err)?;prior(rev,selected.previous)?;
+ let key=state_model::receipt_key(g,SECURITY_SOURCE_PUBLICATION_SCOPE,operation).map_err(err)?;
+ // Retirement of Source domain receipts is not yet qualified; missing hot
+ // receipt is unavailable, never a historical absence or permission to reissue.
+ let Some(raw)=selected.get_family(Family::Auxiliary,key)?else{return Ok(None)};
+ let OperationReceipt::SourceAuthority(receipt)=state_model::decode_operation_receipt(&raw,budget.max_receipt_payload as usize,budget.max_roster_anchors as usize).map_err(err)?else{return Err(err("foreign original SQL receipt kind"))};
+ prior(receipt.applied_revision,selected.previous)?;
+ if receipt.operation_id!=operation{return Err(err("original SQL receipt key/body mismatch"))}
+ Ok(Some(receipt))
+}
+/// Original current head or exact accepted SET receipt, same private
+/// current role4 ingress and selected tenant/root/authority. Unknown is never absence.
+pub fn read_source_sql_session(
+ view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,target:&MetaScopeRoute,intent:&sql::SqlSessionReadIntent,
+ transport:&meta_protocol::source_transport_model::SourceTransportActor,now:meta_protocol::command_model::InstantValue,
+ membership:meta_protocol::storage_model::PersistedStoredMembership,limits:super::typed_apply::ApplyLimits,provider:&rustls::crypto::CryptoProvider,
+)->io::Result<sql::SelectedSqlSessionRead>{
+ use sql::SelectedSqlSessionRead::{Observed,Unavailable};
+ if intent.validate().is_err(){return Ok(Unavailable)}
+ let mut selected=Selected{view,generation:g,previous:applied.index,raw:BTreeMap::new(),bytes:0,max_records:limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
+ max_bytes:limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),exhausted:false,membership,applied};
+ if !selected_session_reader(&mut selected,target,&intent.owner,transport,now,provider)?{return Ok(Unavailable)}
+ let Some((head_rev,SqlSessionCell::Head(head)))=selected.session_record(sql::sql_head_key(g,intent.session_id).map_err(err)?)?else{return Ok(Unavailable)};
+ if head.owner!=intent.owner{return Ok(Unavailable)}
+ let observation=match &intent.purpose{
+  sql::SqlSessionReadPurpose::ActiveHead=>{
+   let Some((row_rev,SqlSessionCell::Revision(revision)))=selected.session_record(sql::sql_revision_key(g,intent.session_id,head.current_revision).map_err(err)?)?else{return Ok(Unavailable)};
+   match sql::SqlSessionReadObservation::from_active(intent,&head,&revision,head_rev,row_rev,now){
+    Ok(v)=>Observed(v),Err(_)=>Unavailable,
+   }
+  }
+  sql::SqlSessionReadPurpose::AssignmentReceipt{operation_id}=>{
+   let operation=sql::assignment_receipt_operation_id(&intent.owner,intent.session_id,operation_id).map_err(err)?;
+   let Some(receipt)=original_sql_receipt(&mut selected,&operation)?else{return Ok(Unavailable)};
+   let SourceOutcome::SqlSession{revision:assigned,..}=&receipt.outcome else{return Err(err("original assignment receipt outcome mismatch"))};
+   let Some((row_rev,SqlSessionCell::Revision(revision)))=selected.session_record(sql::sql_revision_key(g,intent.session_id,*assigned).map_err(err)?)?else{return Ok(Unavailable)};
+   sql::SqlSessionReadObservation::from_assignment(intent,&head,&revision,row_rev,&receipt,now).map_err(err)?
+  }
+ };
+ if selected.exhausted{return Ok(Unavailable)}
+ Ok(observation)
+}
+/// Original keyed OPEN lookup. The caller supplies no candidate session UUID
+/// or prior transport deadline. Only an exact original committed receipt
+/// after selected private current issuer/tenant can return the original revision zero.
+pub fn read_source_sql_open_receipt(
+ view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,target:&MetaScopeRoute,intent:&sql::SqlSessionOpenReadIntent,
+ transport:&meta_protocol::source_transport_model::SourceTransportActor,now:meta_protocol::command_model::InstantValue,
+ membership:meta_protocol::storage_model::PersistedStoredMembership,limits:super::typed_apply::ApplyLimits,provider:&rustls::crypto::CryptoProvider,
+)->io::Result<sql::SelectedSqlSessionRead>{
+ use sql::SelectedSqlSessionRead::Unavailable;
+ if intent.validate().is_err(){return Ok(Unavailable)}
+ let mut selected=Selected{view,generation:g,previous:applied.index,raw:BTreeMap::new(),bytes:0,max_records:limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
+ max_bytes:limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),exhausted:false,membership,applied};
+ if !selected_session_reader(&mut selected,target,&intent.owner,transport,now,provider)?{return Ok(Unavailable)}
+ let Some(SqlSessionCell::OpenIndex(index))=selected.session(sql::sql_open_index_key(g,&intent.owner,&intent.key_sha256).map_err(err)?)?else{return Ok(Unavailable)};
+ let Some(SqlSessionCell::Head(head))=selected.session(sql::sql_head_key(g,index.session_id).map_err(err)?)?else{return Ok(Unavailable)};
+ let Some((row_rev,SqlSessionCell::Revision(revision)))=selected.session_record(sql::sql_revision_key(g,index.session_id,0).map_err(err)?)?else{return Ok(Unavailable)};
+ let operation=sql::open_receipt_operation_id(&intent.owner,intent.key_sha256).map_err(err)?;
+ let Some(receipt)=original_sql_receipt(&mut selected,&operation)?else{return Ok(Unavailable)};
+ let result=sql::SqlSessionReadObservation::from_open(intent,&index,&head,&revision,row_rev,&receipt,now).map_err(err)?;
+ if selected.exhausted{return Ok(Unavailable)}Ok(result)
 }
 /// Same actual source transport, root/registry and original domain
 /// authorization on a strong pinned read. No receipt is disclosed merely

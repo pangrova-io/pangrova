@@ -20,6 +20,14 @@ import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
 import org.pangrova.protocol.meta.v1.ReadSourceQueryAdmissionRequest;
 import org.pangrova.protocol.meta.v1.ReadSourceQueryAdmissionResponse;
+import org.pangrova.protocol.meta.v1.ReadSourceSqlSessionRequest;
+import org.pangrova.protocol.meta.v1.ReadSourceSqlSessionResponse;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionActiveHead;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionAssignmentReceipt;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionObservation;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionOpenReceipt;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionRejection;
+import org.pangrova.protocol.meta.v1.SourceSqlProperty;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
@@ -30,6 +38,7 @@ import org.pangrova.protocol.meta.v1.SourceSessionOperationIntent;
 import org.pangrova.protocol.meta.v1.SourceSubjectOperationIntent;
 
 import java.nio.ByteBuffer;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
@@ -53,6 +62,9 @@ public final class SourceIssuerAuthorityClient {
     private static final MethodDescriptor<ReadSourceQueryAdmissionRequest, ReadSourceQueryAdmissionResponse> READ =
             MetaWireCodec.strict(SourceAuthorityServiceGrpc.getReadSourceQueryAdmissionMethod(),
                     ReadSourceQueryAdmissionResponse.parser(), MAX_FRAME);
+    private static final MethodDescriptor<ReadSourceSqlSessionRequest, ReadSourceSqlSessionResponse> SESSION_READ =
+            MetaWireCodec.strict(SourceAuthorityServiceGrpc.getReadSourceSqlSessionMethod(),
+                    ReadSourceSqlSessionResponse.parser(), MAX_FRAME);
     private final Channel channel;
     private final ReadRoute route;
 
@@ -82,12 +94,17 @@ public final class SourceIssuerAuthorityClient {
 
     public sealed interface SessionResult permits SessionCommitted, Rejected {}
 
+    public sealed interface SessionReadResult permits VerifiedSessionRead, Rejected, SessionConditionRejected {}
+
+    /** Exact positive owner-qualified original SQL condition, not an inferred transport reason. */
+    public record SessionConditionRejected(SourceSqlSessionRejection reason) implements SessionReadResult {}
+
     public sealed interface AdmissionResult permits VerifiedAdmission, HistoricalAdmission, Rejected {}
 
     public sealed interface SubjectResult permits SubjectCommitted, Rejected {}
 
     public record Rejected(SourceAuthorityUnavailable.Reason reason)
-            implements SessionResult, AdmissionResult, SubjectResult {}
+            implements SessionResult, AdmissionResult, SubjectResult, SessionReadResult {}
 
     public record SessionCommitted(UUID session, long revision, Instant expiresAt, List<Property> properties,
             boolean closed, SourceAuthorityMutationReceipt receipt) implements SessionResult {
@@ -131,14 +148,7 @@ public final class SourceIssuerAuthorityClient {
         if (!value.hasRevision() || value.getRevision() < 0 || value.getRevision() > MAX_SESSION_REVISION
                 || !value.hasExpiresAt() || !value.hasClosed()) throw invalid("Malformed original session outcome");
         UUID session = uuid(value.getSessionId());
-        var properties = value.getPropertiesList().stream().map(p -> switch (p.getValueCase()) {
-            case CATALOG -> new Property(PropertyName.CATALOG, p.getCatalog());
-            case SCHEMA -> new Property(PropertyName.SCHEMA, p.getSchema());
-            case TIMEZONE -> new Property(PropertyName.TIMEZONE, p.getTimezone());
-            case LOCALE -> new Property(PropertyName.LOCALE, p.getLocale());
-            default -> throw invalid("Unknown original session property");
-        }).toList();
-        SourceIssuerIntentCodec.propertiesCommitment(properties);
+        var properties = properties(value.getPropertiesList());
         if (action instanceof SourceIssuerIntentCodec.OpenSession open) {
             if (value.getRevision() != 0 || value.getClosed() || !properties.equals(open.properties())) {
                 throw invalid("Wrong original session open outcome");
@@ -153,6 +163,206 @@ public final class SourceIssuerAuthorityClient {
         }
         return new SessionCommitted(session, value.getRevision(),
                 CurrentAnchorReplyCodec.decodeInstant(value.getExpiresAt()), properties, value.getClosed(), receipt);
+    }
+
+    /** Exact selected session value; neither current head nor old receipt admits a query by itself. */
+    public static final class VerifiedSessionRead implements SessionReadResult {
+        private final SourceIssuerIntentCodec.Owner owner;
+        private final UUID session;
+        private final long revision;
+        private final List<Property> properties;
+        private final Instant expiresAt;
+        private final MetaCallDeadline workflow;
+        private final ReadSourceSqlSessionRequest.PurposeCase purpose;
+        private final SourceAuthorityActorClient.ActorProofExpiry cutExpiry;
+
+        private VerifiedSessionRead(SourceIssuerIntentCodec.Owner owner, UUID session, long revision,
+                List<Property> properties, Instant expiresAt, MetaCallDeadline workflow,
+                ReadSourceSqlSessionRequest.PurposeCase purpose,
+                SourceAuthorityActorClient.ActorProofExpiry cutExpiry) {
+            this.owner = owner;
+            this.session = session;
+            this.revision = revision;
+            this.properties = List.copyOf(properties);
+            this.expiresAt = expiresAt;
+            this.workflow = workflow;
+            this.purpose = purpose;
+            this.cutExpiry = cutExpiry;
+        }
+
+        public SourceIssuerIntentCodec.Owner owner() { return owner; }
+        public UUID session() { return session; }
+        public long revision() { return revision; }
+        public List<Property> properties() { return properties; }
+        public Instant expiresAt() { return expiresAt; }
+
+        /** Consume only the original live head observation. */
+        public void requireActiveHead(MetaCallDeadline expected) {
+            if (purpose != ReadSourceSqlSessionRequest.PurposeCase.ACTIVE_HEAD) {
+                throw invalid("Historical receipt is not an active session head");
+            }
+            requireLive(expected);
+        }
+
+        /** Consume only the original retained assignment observation. */
+        public void requireAssignmentReceipt(MetaCallDeadline expected) {
+            if (purpose != ReadSourceSqlSessionRequest.PurposeCase.ASSIGNMENT_RECEIPT) {
+                throw invalid("Selected read is not an original assignment receipt");
+            }
+            requireLive(expected);
+        }
+
+        /** Consume only the exact original keyed OPEN receipt. */
+        public void requireOpenReceipt(MetaCallDeadline expected) {
+            if (purpose != ReadSourceSqlSessionRequest.PurposeCase.OPEN_RECEIPT) {
+                throw invalid("Selected read is not an original keyed OPEN receipt");
+            }
+            requireLive(expected);
+        }
+
+        private void requireLive(MetaCallDeadline expected) {
+            if (workflow != expected || !cutExpiry.live(Instant.now(), System.nanoTime())) {
+                throw invalid("Expired original selected SQL session observation");
+            }
+            workflow.requireLive();
+        }
+    }
+
+    /** Reads one exact currently active original head, not a generic owner-only repository. */
+    public SessionReadResult readActiveHead(SourceIssuerIntentCodec.Owner owner, UUID session,
+            SourceAuthorityActorClient.VerifiedCurrentActor actor, Instant deadline, MetaCallDeadline workflow) {
+        return readSession(owner, session, actor, deadline, workflow,
+                ReadSourceSqlSessionRequest.newBuilder()
+                        .setActiveHead(SourceSqlSessionActiveHead.getDefaultInstance()));
+    }
+
+    /** Reads one exact accepted SET receipt in its original replay horizon; no new assignment authority. */
+    public SessionReadResult readAssignmentReceipt(SourceIssuerIntentCodec.Owner owner, UUID session,
+            String operation, SourceAuthorityActorClient.VerifiedCurrentActor actor, Instant deadline,
+            MetaCallDeadline workflow) {
+        return readSession(owner, session, actor, deadline, workflow, ReadSourceSqlSessionRequest.newBuilder()
+                .setAssignmentReceipt(SourceSqlSessionAssignmentReceipt.newBuilder()
+                        .setOriginalOperationId(SourceIssuerIntentCodec.assignmentOperationId(operation))));
+    }
+
+    /** Exact original keyed OPEN receipt, with server-issued session identity and no candidate UUID. */
+    public SessionReadResult readOpenReceipt(SourceIssuerIntentCodec.Owner owner, String originalKeySha256,
+            long lifetimeMillis, List<Property> originalProperties,
+            SourceAuthorityActorClient.VerifiedCurrentActor actor, Instant deadline, MetaCallDeadline workflow) {
+        SourceIssuerIntentCodec.requireOpenRequest(originalKeySha256, lifetimeMillis, originalProperties);
+        return readSession(owner, null, actor, deadline, workflow, ReadSourceSqlSessionRequest.newBuilder()
+                .setOpenReceipt(SourceSqlSessionOpenReceipt.newBuilder()
+                        .setOriginalKeySha256(ByteString.copyFrom(
+                                SourceCatalogIntentCodec.digestBytes(originalKeySha256)))
+                        .setOriginalLifetimeMs(lifetimeMillis)
+                        .addAllOriginalProperties(wireProperties(originalProperties))));
+    }
+
+    private SessionReadResult readSession(SourceIssuerIntentCodec.Owner owner, UUID session,
+            SourceAuthorityActorClient.VerifiedCurrentActor actor, Instant deadline, MetaCallDeadline workflow,
+            ReadSourceSqlSessionRequest.Builder builder) {
+        requireIssuerActor(owner, actor, workflow);
+        SourceIssuerIntentCodec.requireOwner(owner);
+        workflow.limit(deadline);
+        builder.setRoute(route).setTenant(owner.tenant()).setPrincipal(owner.principal())
+                .setAbsoluteDeadline(instant(deadline));
+        if (!builder.hasOpenReceipt()) builder.setSessionId(SourceIssuerIntentCodec.sessionId(session));
+        var original = builder.build();
+        long started = System.nanoTime();
+        var response = ClientCalls.blockingUnaryCall(channel, SESSION_READ,
+                CallOptions.DEFAULT.withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS), original);
+        workflow.requireLive();
+        if (response.hasUnavailable()) return rejected(response.getUnavailable());
+        if (response.hasRejected()) return selectedCondition(original, response.getRejected().getReason());
+        if (!response.hasObservation()) throw invalid("Absent selected original SQL session observation");
+        try {
+            return requireSelectedSession(original, response.getObservation(), owner, session,
+                    deadline, workflow, started);
+        } catch (IllegalArgumentException malformed) {
+            throw invalid("Malformed original selected SQL session response");
+        }
+    }
+
+    private VerifiedSessionRead requireSelectedSession(ReadSourceSqlSessionRequest original,
+            SourceSqlSessionObservation value, SourceIssuerIntentCodec.Owner owner, UUID session, Instant deadline,
+            MetaCallDeadline workflow, long started) {
+        Instant observed = SourceAuthorityChecks.requireCut(route, value.getRoute(), value.getApplied(),
+                value.hasRowRevision(), value.getRowRevision(), value.getObservedAt(), deadline);
+        boolean head = original.hasActiveHead();
+        boolean opened = original.hasOpenReceipt();
+        UUID selectedSession = uuid(value.getSessionId());
+        if (!value.getTenant().equals(owner.tenant()) || !value.getPrincipal().equals(owner.principal())
+                || !opened && !selectedSession.equals(session) || !value.hasRevision()
+                || value.getRevision() < 0 || value.getRevision() > MAX_SESSION_REVISION || !value.hasExpiresAt()
+                || !value.hasObservationExpiresAt() || !samePurpose(original, value)) {
+            throw invalid("Changed original SQL session read");
+        }
+        var selectedProperties = properties(value.getPropertiesList());
+        if (opened && (value.getRevision() != 0
+                || !selectedProperties.equals(properties(original.getOpenReceipt().getOriginalPropertiesList())))) {
+            throw invalid("Changed original keyed OPEN receipt");
+        }
+        Instant expires = CurrentAnchorReplyCodec.decodeInstant(value.getExpiresAt());
+        Instant cutExpires = CurrentAnchorReplyCodec.decodeInstant(value.getObservationExpiresAt());
+        Instant horizon = head ? expires : expires.plus(Duration.ofDays(7));
+        if (!observed.isBefore(cutExpires) || cutExpires.isAfter(deadline)
+                || cutExpires.isAfter(observed.plusSeconds(5)) || cutExpires.isAfter(horizon)) {
+            throw invalid("Invalid selected SQL session observation lifetime");
+        }
+        var expiry = SourceAuthorityActorClient.ActorProofExpiry.from(started, observed, cutExpires,
+                Instant.now(), workflow.remainingNanos());
+        var selected = new VerifiedSessionRead(owner, selectedSession, value.getRevision(),
+                selectedProperties, expires, workflow, original.getPurposeCase(), expiry);
+        selected.requireLive(workflow);
+        return selected;
+    }
+
+    private static boolean samePurpose(ReadSourceSqlSessionRequest original, SourceSqlSessionObservation value) {
+        return switch (original.getPurposeCase()) {
+            case ACTIVE_HEAD -> value.hasActiveHead();
+            case ASSIGNMENT_RECEIPT -> value.hasAssignmentReceipt() && value.getRevision() > 0
+                    && value.getAssignmentReceipt().equals(original.getAssignmentReceipt());
+            case OPEN_RECEIPT -> value.hasOpenReceipt() && value.getOpenReceipt().equals(original.getOpenReceipt());
+            default -> false;
+        };
+    }
+
+    private static SessionConditionRejected selectedCondition(ReadSourceSqlSessionRequest original,
+            SourceSqlSessionRejection reason) {
+        if (reason == SourceSqlSessionRejection.SOURCE_SQL_SESSION_REJECTION_RECEIPT_EXPIRED
+                && (original.hasAssignmentReceipt() || original.hasOpenReceipt())
+                || reason == SourceSqlSessionRejection.SOURCE_SQL_SESSION_REJECTION_OPEN_CONFLICT
+                && original.hasOpenReceipt()) {
+            return new SessionConditionRejected(reason);
+        }
+        throw invalid("Unexpected original selected SQL session rejection");
+    }
+
+    private static List<SourceSqlProperty> wireProperties(List<Property> properties) {
+        SourceIssuerIntentCodec.propertiesCommitment(properties);
+        return properties.stream().map(property -> {
+            var builder = SourceSqlProperty.newBuilder();
+            switch (property.name()) {
+                case CATALOG -> builder.setCatalog(property.value());
+                case SCHEMA -> builder.setSchema(property.value());
+                case TIMEZONE -> builder.setTimezone(property.value());
+                case LOCALE -> builder.setLocale(property.value());
+                default -> throw invalid("Unknown original SQL property");
+            }
+            return builder.build();
+        }).toList();
+    }
+
+    private static List<Property> properties(List<org.pangrova.protocol.meta.v1.SourceSqlProperty> values) {
+        var properties = values.stream().map(p -> switch (p.getValueCase()) {
+            case CATALOG -> new Property(PropertyName.CATALOG, p.getCatalog());
+            case SCHEMA -> new Property(PropertyName.SCHEMA, p.getSchema());
+            case TIMEZONE -> new Property(PropertyName.TIMEZONE, p.getTimezone());
+            case LOCALE -> new Property(PropertyName.LOCALE, p.getLocale());
+            default -> throw invalid("Unknown original session property");
+        }).toList();
+        SourceIssuerIntentCodec.propertiesCommitment(properties);
+        return properties;
     }
 
     /** Freeze original current session admission using the exact server-committed admitted time and expiry. */
