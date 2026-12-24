@@ -12,9 +12,9 @@ import unittest
 from pangrova import Client, ConnectionError, ProtocolError, RequestError
 from pangrova.dataset import DatasetReadError
 from pangrova.files import FileClient, FileLocation, FileSpace
-from pangrova.integrations import (ApplicationCheckpoint, LocalCheckpointStore, FileOutputAttempt,
-                                   FileOutputIntent, FileOutputOutcomeUncertain, SingleFileOutputAuthority,
-                                   submit_file_output_with_authority, submit_stage_output_with_authority,
+from pangrova.integrations import (ApplicationCheckpoint, LocalCheckpointStore,
+                                   FileOutputIntent, FileOutputOutcomeUncertain, FileOutputRosterIntent,
+                                   submit_stage_output_with_authority,
                                    FileOutputRosterAttempt, FileRosterOutputAuthority, submit_file_roster_with_authority)
 from pangrova.integrations._output import (StageOutputIntent, VerifiedStageArtifact, require_published_stage_output,
                                           submit_or_observe_stage_output, verify_acknowledged_stage_artifact)
@@ -24,6 +24,14 @@ from test_files import FileFixture
 import test_integration_contract
 from stage_output_fixture import ExternalStageAuthorityFixture, lost_post_stage, receipt_fixture_intent
 from ecosystem_file_driver_fixture import single_put_stage_driver_fixture
+
+
+def submit_one_roster(owner, previous, files, stage, intent, payload, **options):
+    roster = FileOutputRosterIntent((intent,))
+    supplied = None if payload is None else {intent.location.path: payload}
+    if isinstance(owner, LocalCheckpointStore):
+        return owner.submit_file_outputs(previous, files, stage, roster, supplied, **options)
+    return submit_file_roster_with_authority(owner, previous, files, stage, roster, supplied, **options)
 
 
 class StageOutputTest(unittest.TestCase):
@@ -311,7 +319,8 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
     def test_actual_positive_single_put_and_original_stage_receipt_same_application_owner(self):
         initial, intent, expected = self.build()
         self.assertEqual(FileOutputIntent.from_wire(intent.wire()), intent)
-        self.assertEqual(FileOutputAttempt.from_wire(FileOutputAttempt(intent).wire()), FileOutputAttempt(intent))
+        attempt = FileOutputRosterAttempt(FileOutputRosterIntent((intent,)), entered=True)
+        self.assertEqual(FileOutputRosterAttempt.from_wire(attempt.wire()), attempt)
         with TemporaryDirectory() as directory:
             directory = Path(directory)
             db = directory / "app.db"
@@ -325,32 +334,32 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
             store = LocalCheckpointStore(db)
             with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, local):
                 state["before_put"] = lambda: self.assertEqual(
-                    LocalCheckpointStore(db).pending_file_output(initial), FileOutputAttempt(intent))
+                    LocalCheckpointStore(db).pending_file_roster_output(initial), FileOutputRosterAttempt(FileOutputRosterIntent((intent,)), entered=True))
                 with Client(endpoint, token="fixture-token", ca_file=cert) as client:
                     files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
                     with self.assertRaisesRegex(ValueError, "frozen application attempt"):
-                        store.submit_file_output(initial, files, stage, intent, self.payload + b"x")
-                    with self.assertRaisesRegex(DatasetReadError, "exact durable positive ACK"):
-                        store.submit_file_output(initial, files, stage, intent, None)
-                    self.assertIsNone(store.pending_file_output(initial))
+                        submit_one_roster(store, initial, files, stage, intent, self.payload + b"x")
+                    with self.assertRaisesRegex(DatasetReadError, "Every unentered FILE"):
+                        submit_one_roster(store, initial, files, stage, intent, None)
+                    self.assertIsNone(store.pending_file_roster_output(initial))
                     with Client(endpoint, token="other-fixture-token", ca_file=cert) as other:
                         with self.assertRaisesRegex(ValueError, "one original authenticated client"):
-                            store.submit_file_output(initial, files, StageClient(other), intent, self.payload)
-                    self.assertIsNone(store.pending_file_output(initial))
+                            submit_one_roster(store, initial, files, StageClient(other), intent, self.payload)
+                    self.assertIsNone(store.pending_file_roster_output(initial))
                     self.assertEqual(state["grants"], {})
-                    actual, status = store.submit_file_output(initial, files, stage, intent, self.payload,
+                    actual, status = submit_one_roster(store, initial, files, stage, intent, self.payload,
                                                                window_bytes=5)
                     self.assertEqual(actual, expected)
                     self.assertEqual(status.state, "PUBLISHED")
                     self.assertEqual(local.read_bytes(), self.payload)
                     self.assertEqual(store.pending_stage_output(initial), expected)
-                    self.assertIsNone(store.pending_file_output(initial))
+                    self.assertIsNone(store.pending_file_roster_output(initial))
                     self.assertEqual(store.read(initial), initial)
                     self.assertEqual(state["put"], 1)
                     self.assertEqual(state["stage"], 1)
                     self.assertGreater(state["get"], 1)
-                    with self.assertRaisesRegex(DatasetReadError, "no FILE write"):
-                        store.submit_file_output(initial, files, stage, intent, self.payload)
+                    with self.assertRaisesRegex(DatasetReadError, "no (new )?FILE write"):
+                        submit_one_roster(store, initial, files, stage, intent, self.payload)
                     with sqlite3.connect(db) as con:
                         con.execute("CREATE TABLE app_outputs (key TEXT, manifest TEXT)")
                     confirmed = store.confirm_stage_output(initial, stage, actual,
@@ -364,6 +373,125 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                 self.assertEqual(con.execute("SELECT * FROM app_outputs").fetchall(),
                                  [(intent.candidate.output_key, "b"*64)])
 
+    @staticmethod
+    def historical_v2(db, intent, ack):
+        value = {"version": 2, "kind": "single_put_stage_output", "intent": intent.wire(),
+                 "acknowledged": ack.to_dict() if ack is not None else None}
+        raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        with sqlite3.connect(db) as con:
+            con.execute("UPDATE pangrova_application_checkpoint SET pending_stage_output=?", (raw,))
+        return raw
+
+    def test_explicit_v2_known_actual_ack_migration_single_canonical_driver(self):
+        initial, intent, expected = self.build()
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            db = directory / "app.db"
+            store = LocalCheckpointStore(db)
+            store.enroll(initial)
+            with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, _):
+                with Client(endpoint, token="fixture-token", ca_file=cert, max_retries=0) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    # Model actual previous binary: one durable entered V2 then actual old PUT ACK.
+                    self.historical_v2(db, intent, None)
+                    ack = files.put_file(intent.location, io.BytesIO(self.payload), size=intent.size)
+                    raw = self.historical_v2(db, intent, ack)
+                    with self.assertRaisesRegex(DatasetReadError, "explicit migrate_file_output_v2"):
+                        store.pending_file_roster_output(initial)
+                    with self.assertRaisesRegex(DatasetReadError, "explicit migrate_file_output_v2"):
+                        submit_one_roster(store, initial, files, stage, intent, self.payload)
+                    with sqlite3.connect(db) as con:
+                        self.assertEqual(con.execute("SELECT pending_stage_output FROM pangrova_application_checkpoint")
+                                         .fetchone()[0], raw)
+                        con.execute("""CREATE TRIGGER interrupt_conversion BEFORE UPDATE ON
+                                       pangrova_application_checkpoint BEGIN SELECT RAISE(IGNORE); END""")
+                    with self.assertRaises(DatasetReadError):
+                        store.migrate_file_output_v2(initial)
+                    with sqlite3.connect(db) as con:
+                        self.assertEqual(con.execute("SELECT pending_stage_output FROM pangrova_application_checkpoint")
+                                         .fetchone()[0], raw)
+                        con.execute("DROP TRIGGER interrupt_conversion")
+                    migrated = LocalCheckpointStore(db).migrate_file_output_v2(initial)
+                    self.assertEqual(migrated, FileOutputRosterAttempt(FileOutputRosterIntent((intent,)), (ack,)))
+                    self.assertEqual(LocalCheckpointStore(db).pending_file_roster_output(initial), migrated)
+                    self.assertEqual((state["put"], state["head"], state["get"], state["stage"]), (1, 0, 0, 0))
+                    with self.assertRaises(DatasetReadError):
+                        store.migrate_file_output_v2(initial)
+                    actual, status = submit_one_roster(store, initial, files, stage, intent, None)
+                    self.assertEqual((actual, status.state), (expected, "PUBLISHED"))
+                    self.assertEqual((state["put"], state["stage"]), (1, 1))
+                    self.assertEqual(store.pending_stage_output(initial), expected)
+
+    def test_v2_unknown_remains_entered_and_stale_or_malformed_cannot_migrate(self):
+        initial, intent, expected = self.build()
+        for mode in ("unknown", "lost_ack", "takeover", "invalid", "wrong_ack"):
+            with self.subTest(mode=mode), TemporaryDirectory() as directory:
+                directory = Path(directory)
+                db = directory / "app.db"
+                store = LocalCheckpointStore(db)
+                store.enroll(initial)
+                raw = self.historical_v2(db, intent, None)
+                with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, _):
+                    with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                        files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                        if mode == "takeover":
+                            replacement = store.handoff(initial, "replacement")
+                            with self.assertRaises(DatasetReadError):
+                                store.migrate_file_output_v2(initial)
+                            with self.assertRaisesRegex(DatasetReadError, "Drain the previous FILE owner"):
+                                store.migrate_file_output_v2(replacement)
+                        elif mode == "invalid":
+                            with sqlite3.connect(db) as con:
+                                con.execute("UPDATE pangrova_application_checkpoint SET pending_stage_output=?",
+                                            (" " + raw,))
+                            with self.assertRaisesRegex(DatasetReadError, "exact saved evidence"):
+                                store.migrate_file_output_v2(initial)
+                        elif mode == "wrong_ack":
+                            ack = files.put_file(intent.location, io.BytesIO(self.payload), size=intent.size)
+                            bad = self.historical_v2(db, intent, replace(ack, size=ack.size + 1))
+                            with self.assertRaisesRegex(ValueError, "differs from the frozen output"):
+                                store.migrate_file_output_v2(initial)
+                            with sqlite3.connect(db) as con:
+                                self.assertEqual(con.execute("SELECT pending_stage_output FROM pangrova_application_checkpoint")
+                                                 .fetchone()[0], bad)
+                        else:
+                            if mode == "lost_ack":
+                                # Actual old provider write entered with no durable ACK.
+                                state["lost_ack"] = True
+                                with self.assertRaises(ConnectionError):
+                                    files.put_file(intent.location, io.BytesIO(self.payload), size=intent.size)
+                                state["lost_ack"] = False
+                            migrated = store.migrate_file_output_v2(initial)
+                            self.assertTrue(migrated.entered)
+                            self.assertFalse(migrated.complete)
+                            for payload in (None, self.payload):
+                                with self.assertRaises(FileOutputOutcomeUncertain):
+                                    submit_one_roster(LocalCheckpointStore(db), initial, files, stage, intent, payload)
+                        puts = 1 if mode in ("lost_ack", "wrong_ack") else 0
+                        self.assertEqual((state["put"], state["head"], state["get"], state["stage"]), (puts, 0, 0, 0))
+                        self.assertEqual(len(state["grants"]), puts)
+
+    def test_removed_v2_external_authority_cannot_enter_provider_or_stage(self):
+        initial, intent, expected = self.build()
+
+        class ObsoleteOwner(ExternalStageAuthorityFixture):
+            def reserve_file_output(self, *args, **kwargs):
+                raise AssertionError("Retired V2 authority must never be called")
+
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            owner = ObsoleteOwner(directory / "external.db")
+            owner.enroll(initial)
+            self.assertNotIsInstance(owner, FileRosterOutputAuthority)
+            with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, _):
+                with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    with self.assertRaisesRegex(TypeError, "FILE roster output authority"):
+                        submit_file_roster_with_authority(owner, initial, files, stage,
+                            FileOutputRosterIntent((intent,)), {intent.location.path: self.payload})
+                    self.assertEqual((state["put"], state["head"], state["get"], state["stage"]), (0, 0, 0, 0))
+                    self.assertEqual(state["grants"], {})
+
     def test_actual_lost_put_ack_remains_unknown_and_never_reuses_path(self):
         initial, intent, expected = self.build()
         with TemporaryDirectory() as directory:
@@ -376,31 +504,31 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                 with Client(endpoint, token="fixture-token", ca_file=cert) as client:
                     files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
                     with self.assertRaises(FileOutputOutcomeUncertain):
-                        store.submit_file_output(initial, files, stage, intent, self.payload)
+                        submit_one_roster(store, initial, files, stage, intent, self.payload)
                     self.assertEqual(local.read_bytes(), self.payload)
-                    self.assertEqual(store.pending_file_output(initial), FileOutputAttempt(intent))
+                    self.assertEqual(store.pending_file_roster_output(initial), FileOutputRosterAttempt(FileOutputRosterIntent((intent,)), entered=True))
                     self.assertEqual(state["put"], 1)
                     self.assertEqual(state["head"], 0)
                     self.assertEqual(state["get"], 0)
                     self.assertEqual(state["stage"], 0)
                     state["lost_ack"] = False
                     with self.assertRaises(FileOutputOutcomeUncertain):
-                        store.submit_file_output(initial, files, stage, intent, None)
+                        submit_one_roster(store, initial, files, stage, intent, None)
                     with self.assertRaises(FileOutputOutcomeUncertain):
-                        store.submit_file_output(initial, files, stage, intent, self.payload)
+                        submit_one_roster(store, initial, files, stage, intent, self.payload)
                     with self.assertRaisesRegex(DatasetReadError, "Changed original durable FILE"):
-                        store.submit_file_output(initial, files, stage, replace(intent, transform_sha256="f"*64),
+                        submit_one_roster(store, initial, files, stage, replace(intent, transform_sha256="f"*64),
                                                  self.payload)
                     changed_path = replace(intent.location, path="other-output/" + intent.location.path.rsplit("/", 1)[1])
                     with self.assertRaisesRegex(DatasetReadError, "Changed original durable FILE"):
-                        store.submit_file_output(initial, files, stage, replace(intent, location=changed_path),
+                        submit_one_roster(store, initial, files, stage, replace(intent, location=changed_path),
                                                  self.payload)
                     with self.assertRaises(DatasetReadError):
                         store.submit_stage_output(initial, stage, expected)
                     replacement = store.handoff(initial, "replacement")
-                    self.assertEqual(store.pending_file_output(replacement), FileOutputAttempt(intent))
+                    self.assertEqual(store.pending_file_roster_output(replacement), FileOutputRosterAttempt(FileOutputRosterIntent((intent,)), entered=True))
                     with self.assertRaises(FileOutputOutcomeUncertain):
-                        store.submit_file_output(replacement, files, stage, intent, self.payload)
+                        submit_one_roster(store, replacement, files, stage, intent, self.payload)
                     self.assertEqual(store.read(initial), replacement)
                     self.assertEqual(state["put"], 1)
                     self.assertEqual(state["stage"], 0)
@@ -418,32 +546,32 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                 with Client(endpoint, token="fixture-token", ca_file=cert) as client:
                     files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
                     with self.assertRaisesRegex(DatasetReadError, "metadata differs"):
-                        store.submit_file_output(initial, files, stage, intent, self.payload)
-                    saved = LocalCheckpointStore(db).pending_file_output(initial)
-                    self.assertEqual(saved.acknowledged.version, "actual-single-put-v1")
-                    self.assertEqual(saved.acknowledged.location, intent.location)
+                        submit_one_roster(store, initial, files, stage, intent, self.payload)
+                    saved = LocalCheckpointStore(db).pending_file_roster_output(initial)
+                    self.assertEqual(saved.acknowledged[0].version, "actual-single-put-v1")
+                    self.assertEqual(saved.acknowledged[0].location, intent.location)
                     self.assertEqual(store.read(initial), initial)
                     self.assertEqual(state["put"], 1)
                     self.assertEqual(state["stage"], 0)
                     state["bad_head"] = False
                     state["deny_read"] = True
                     with self.assertRaises(RequestError):
-                        store.submit_file_output(initial, files, stage, intent, self.payload)
+                        submit_one_roster(store, initial, files, stage, intent, self.payload)
                     self.assertEqual(state["put"], 1)
                     self.assertEqual(state["stage"], 0)
                     state["deny_read"] = False
                     state["bad_get"] = True
                     with self.assertRaisesRegex(DatasetReadError, "bytes differ"):
-                        store.submit_file_output(initial, files, stage, intent, self.payload)
+                        submit_one_roster(store, initial, files, stage, intent, self.payload)
                     self.assertEqual(state["put"], 1)
                     self.assertEqual(state["stage"], 0)
                     state["bad_get"] = False
                     # Restart: restore only the durable original intent and
                     # ACK, create a fresh authenticated client, no payload.
                     reopened = LocalCheckpointStore(db)
-                    frozen = reopened.pending_file_output(initial).intent
+                    frozen = reopened.pending_file_roster_output(initial).intent.outputs[0]
                     with Client(endpoint, token="fixture-token", ca_file=cert) as replacement_client:
-                        actual, status = reopened.submit_file_output(
+                        actual, status = submit_one_roster(reopened,
                             initial, FileClient(replacement_client, worker_origins=[origin], ca_file=cert),
                             StageClient(replacement_client), frozen, None)
                     self.assertEqual(actual, expected)
@@ -464,8 +592,9 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                     with Client(endpoint, token="fixture-token", ca_file=cert, max_retries=0) as client:
                         files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
                         if mode == "before_put_crash":
-                            _, first = store.reserve_file_output(initial, intent)
-                            self.assertTrue(first)
+                            _, first = store.claim_file_roster_next(
+                                initial, FileOutputRosterIntent((intent,)), frozenset({intent.location.path}))
+                            self.assertEqual(first, intent)
                         elif mode == "denied_write":
                             state["deny_write"] = True
                         elif mode == "stage_unknown":
@@ -474,33 +603,33 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                             state["bad_get"] = True
                         if mode in ("before_put_crash", "denied_write"):
                             with self.assertRaises(FileOutputOutcomeUncertain):
-                                store.submit_file_output(initial, files, stage, intent, self.payload)
-                            self.assertEqual(store.pending_file_output(initial), FileOutputAttempt(intent))
+                                submit_one_roster(store, initial, files, stage, intent, self.payload)
+                            self.assertEqual(store.pending_file_roster_output(initial), FileOutputRosterAttempt(FileOutputRosterIntent((intent,)), entered=True))
                             state["deny_write"] = False
                             with self.assertRaises(FileOutputOutcomeUncertain):
-                                store.submit_file_output(initial, files, stage, intent, None)
+                                submit_one_roster(store, initial, files, stage, intent, None)
                             self.assertEqual(state["put"], 0)
                             self.assertEqual(state["stage"], 0)
                         elif mode == "stage_unknown":
                             with self.assertRaises(RequestError):
-                                store.submit_file_output(initial, files, stage, intent, self.payload)
+                                submit_one_roster(store, initial, files, stage, intent, self.payload)
                             self.assertEqual(store.pending_stage_output(initial), expected)
                             self.assertEqual(state["put"], 1)
                             self.assertEqual(state["stage"], 1)
-                            with self.assertRaisesRegex(DatasetReadError, "no FILE write"):
-                                store.submit_file_output(initial, files, stage, intent, self.payload)
+                            with self.assertRaisesRegex(DatasetReadError, "no (new )?FILE write"):
+                                submit_one_roster(store, initial, files, stage, intent, self.payload)
                             self.assertEqual(store.submit_stage_output(initial, stage, expected).state, "PUBLISHED")
                             self.assertEqual(state["stage_get"], 1)
                             self.assertEqual(state["put"], 1)
                             self.assertEqual(state["stage"], 1)
                         else:
                             with self.assertRaisesRegex(DatasetReadError, "bytes differ"):
-                                store.submit_file_output(initial, files, stage, intent, self.payload)
+                                submit_one_roster(store, initial, files, stage, intent, self.payload)
                             replacement = store.handoff(initial, "replacement")
-                            self.assertEqual(store.pending_file_output(replacement).acknowledged.version, "actual-single-put-v1")
+                            self.assertEqual(store.pending_file_roster_output(replacement).acknowledged[0].version, "actual-single-put-v1")
                             state["bad_get"] = False
                             with self.assertRaisesRegex(DatasetReadError, "Drain the previous FILE owner"):
-                                store.submit_file_output(replacement, files, stage, intent, None)
+                                submit_one_roster(store, replacement, files, stage, intent, None)
                             self.assertEqual(state["put"], 1)
                             self.assertEqual(state["stage"], 0)
 
@@ -532,7 +661,7 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
 
                     def perform():
                         with Client(endpoint, token="fixture-token", ca_file=cert) as client:
-                            return LocalCheckpointStore(db).submit_file_output(
+                            return submit_one_roster(LocalCheckpointStore(db),
                                 initial, FileClient(client, worker_origins=[origin], ca_file=cert),
                                 StageClient(client), intent, self.payload)
 
@@ -540,7 +669,7 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                         one = pool.submit(perform)
                         try:
                             self.assertTrue(ready.wait(10))
-                            self.assertEqual(store.pending_file_output(initial), FileOutputAttempt(intent))
+                            self.assertEqual(store.pending_file_roster_output(initial), FileOutputRosterAttempt(FileOutputRosterIntent((intent,)), entered=True))
                             with self.assertRaises(FileOutputOutcomeUncertain):
                                 pool.submit(perform).result(timeout=5)
                         finally:
@@ -550,7 +679,7 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                                 one.result(timeout=10)
                             with sqlite3.connect(db) as con:
                                 con.execute("DROP TRIGGER bad_ack")
-                            self.assertEqual(store.pending_file_output(initial), FileOutputAttempt(intent))
+                            self.assertEqual(store.pending_file_roster_output(initial), FileOutputRosterAttempt(FileOutputRosterIntent((intent,)), entered=True))
                             with self.assertRaises(FileOutputOutcomeUncertain):
                                 perform()
                             self.assertEqual(state["stage"], 0)
@@ -559,94 +688,6 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                             self.assertEqual(store.pending_stage_output(initial), expected)
                             self.assertEqual(state["stage"], 1)
                     self.assertEqual(state["put"], 1)
-
-
-class ExternalSingleFileAuthorityFixture(ExternalStageAuthorityFixture):
-    """Test-only external application CAS, not the SDK LocalCheckpointStore.
-
-    Uses the same application row and durable v1/v2 evidence. Production
-    applications own the original authority and choose their own storage.
-    """
-    def _replace(self, con, previous, before, after):
-        changed = con.execute("UPDATE original_application SET pending=? "
-                              "WHERE checkpoint=? AND pending IS ?",
-                              (self._wire(after), previous.wire(), before)).rowcount
-        if changed != 1:
-            raise DatasetReadError("External application exact FILE CAS fenced")
-
-    @staticmethod
-    def _current_candidate(previous, intent):
-        original = intent.candidate
-        candidate = previous.next(original.cursor, model_state_sha256=original.model_state_sha256,
-                                  random_state_sha256=original.random_state_sha256)
-        if candidate != original:
-            raise DatasetReadError("Drain the previous FILE owner; replacement may not start publication")
-        return candidate
-
-    def pending_file_output(self, previous):
-        with closing(sqlite3.connect(self.path)) as con:
-            pending = self._owned(con, previous)
-        if pending is None:
-            return None
-        value = json.loads(pending)
-        if value.get("version") == 1:
-            StageOutputIntent.from_wire(value)
-            return None
-        return FileOutputAttempt.from_wire(value)
-
-    def reserve_file_output(self, previous, intent, *, allow_first=True):
-        with closing(sqlite3.connect(self.path)) as con, con:
-            con.execute("BEGIN IMMEDIATE")
-            pending = self._owned(con, previous)
-            if pending is not None:
-                value = json.loads(pending)
-                if value.get("version") != 2:
-                    raise DatasetReadError("Use exact original Stage attempt")
-                saved = FileOutputAttempt.from_wire(value)
-                if saved.intent != intent or self._wire(saved) != pending:
-                    raise DatasetReadError("Changed original FILE attempt")
-                if saved.acknowledged is None:
-                    raise FileOutputOutcomeUncertain(saved)
-                self._current_candidate(previous, intent)
-                return saved, False
-            self._current_candidate(previous, intent)
-            if not allow_first:
-                raise DatasetReadError("Read-only FILE recovery requires an exact durable positive ACK")
-            fresh = FileOutputAttempt(intent)
-            self._replace(con, previous, pending, fresh)
-        return fresh, True
-
-    def record_file_output_ack(self, previous, unacknowledged, ack):
-        saved = FileOutputAttempt(unacknowledged.intent, ack)
-        with closing(sqlite3.connect(self.path)) as con, con:
-            con.execute("BEGIN IMMEDIATE")
-            pending = self._owned(con, previous)
-            self._current_candidate(previous, saved.intent)
-            if unacknowledged.acknowledged is not None or pending != self._wire(unacknowledged):
-                raise DatasetReadError("Exact original first FILE attempt required")
-            self._replace(con, previous, pending, saved)
-        return saved
-
-    def transition_file_output_to_stage(self, previous, saved, stage_intent):
-        intent, ack = saved.intent, saved.acknowledged
-        if ack is None:
-            raise DatasetReadError("An actual durable FILE ACK is required")
-        location = intent.location
-        space = FileSpace(location.kind, location.catalog, location.schema, location.space)
-        exact = StageOutputIntent(intent.candidate, intent.transform_sha256, intent.stage_id,
-                                  intent.destination_table_id, (VerifiedStageArtifact(
-                                      space, StageSource(location.path, ack.version, intent.size),
-                                      intent.content_sha256, "application/octet-stream"),))
-        if stage_intent != exact:
-            raise DatasetReadError("External application Stage differs from the actual verified FILE receipt")
-        with closing(sqlite3.connect(self.path)) as con, con:
-            con.execute("BEGIN IMMEDIATE")
-            pending = self._owned(con, previous)
-            self._current_candidate(previous, intent)
-            if pending != self._wire(saved):
-                raise DatasetReadError("Exact original durable FILE ACK required")
-            self._replace(con, previous, pending, stage_intent)
-        return True
 
 
 class ExternalSingleFileAuthorityTest(unittest.TestCase):
@@ -659,15 +700,15 @@ class ExternalSingleFileAuthorityTest(unittest.TestCase):
         initial, intent, expected = self.build()
         with TemporaryDirectory() as directory:
             directory = Path(directory)
-            owner = ExternalSingleFileAuthorityFixture(directory / "external.db")
-            self.assertIsInstance(owner, SingleFileOutputAuthority)
+            owner = ExternalFileRosterAuthorityFixture(directory / "external.db")
+            self.assertIsInstance(owner, FileRosterOutputAuthority)
             owner.enroll(initial)
             with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, local):
                 state["before_put"] = lambda: self.assertEqual(
-                    ExternalSingleFileAuthorityFixture(owner.path).pending_file_output(initial), FileOutputAttempt(intent))
+                    ExternalFileRosterAuthorityFixture(owner.path).pending_file_roster_output(initial), FileOutputRosterAttempt(FileOutputRosterIntent((intent,)), entered=True))
                 with Client(endpoint, token="fixture-token", ca_file=cert) as client:
                     files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
-                    actual, status = submit_file_output_with_authority(owner, initial, files, stage, intent, self.payload,
+                    actual, status = submit_one_roster(owner, initial, files, stage, intent, self.payload,
                                                                        window_bytes=5)
                     self.assertEqual(actual, expected)
                     self.assertEqual(status.state, "PUBLISHED")
@@ -681,26 +722,26 @@ class ExternalSingleFileAuthorityTest(unittest.TestCase):
         initial, intent, expected = self.build()
         with TemporaryDirectory() as directory:
             directory = Path(directory)
-            owner = ExternalSingleFileAuthorityFixture(directory / "external.db")
+            owner = ExternalFileRosterAuthorityFixture(directory / "external.db")
             owner.enroll(initial)
             with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, _):
                 state["bad_head"] = True
                 with Client(endpoint, token="fixture-token", ca_file=cert) as client:
                     files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
                     with self.assertRaisesRegex(DatasetReadError, "metadata differs"):
-                        submit_file_output_with_authority(owner, initial, files, stage, intent, self.payload)
-                    ack = owner.pending_file_output(initial).acknowledged
-                    self.assertEqual(ack.version, "actual-single-put-v1")
-                reopened = ExternalSingleFileAuthorityFixture(owner.path)
-                self.assertEqual(reopened.pending_file_output(initial).acknowledged, ack)
+                        submit_one_roster(owner, initial, files, stage, intent, self.payload)
+                    ack = owner.pending_file_roster_output(initial).acknowledged
+                    self.assertEqual(ack[0].version, "actual-single-put-v1")
+                reopened = ExternalFileRosterAuthorityFixture(owner.path)
+                self.assertEqual(reopened.pending_file_roster_output(initial).acknowledged, ack)
                 state["bad_head"] = False
                 state["bad_get"] = True
                 with Client(endpoint, token="fixture-token", ca_file=cert) as client:
                     files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
                     with self.assertRaisesRegex(DatasetReadError, "bytes differ"):
-                        submit_file_output_with_authority(reopened, initial, files, stage, intent, None)
+                        submit_one_roster(reopened, initial, files, stage, intent, None)
                     state["bad_get"] = False
-                    actual, status = submit_file_output_with_authority(reopened, initial, files, stage, intent, None)
+                    actual, status = submit_one_roster(reopened, initial, files, stage, intent, None)
                     self.assertEqual((actual, status.state), (expected, "PUBLISHED"))
                     self.assertEqual(state["put"], 1)
                     self.assertEqual(state["stage"], 1)
@@ -708,14 +749,14 @@ class ExternalSingleFileAuthorityTest(unittest.TestCase):
     def test_lost_actual_put_ack_or_save_failure_never_repeats_or_guesses(self):
         initial, intent, expected = self.build()
 
-        class SaveFailed(ExternalSingleFileAuthorityFixture):
-            def record_file_output_ack(self, previous, unacknowledged, ack):
+        class SaveFailed(ExternalFileRosterAuthorityFixture):
+            def record_file_roster_ack(self, previous, unacknowledged, ack):
                 raise IOError("Application durable acknowledgement unavailable")
 
         for loss in ("network", "application"):
             with self.subTest(loss=loss), TemporaryDirectory() as directory:
                 directory = Path(directory)
-                owner = (SaveFailed if loss == "application" else ExternalSingleFileAuthorityFixture)(
+                owner = (SaveFailed if loss == "application" else ExternalFileRosterAuthorityFixture)(
                     directory / "external.db")
                 owner.enroll(initial)
                 with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, local):
@@ -723,36 +764,37 @@ class ExternalSingleFileAuthorityTest(unittest.TestCase):
                     with Client(endpoint, token="fixture-token", ca_file=cert, max_retries=0) as client:
                         files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
                         with self.assertRaises(FileOutputOutcomeUncertain):
-                            submit_file_output_with_authority(owner, initial, files, stage, intent, self.payload)
+                            submit_one_roster(owner, initial, files, stage, intent, self.payload)
                         self.assertEqual(local.read_bytes(), self.payload)
-                        self.assertEqual(owner.pending_file_output(initial), FileOutputAttempt(intent))
+                        self.assertEqual(owner.pending_file_roster_output(initial), FileOutputRosterAttempt(FileOutputRosterIntent((intent,)), entered=True))
                         state["lost_ack"] = False
-                        reopened = ExternalSingleFileAuthorityFixture(owner.path)
+                        reopened = ExternalFileRosterAuthorityFixture(owner.path)
                         for supplied in (self.payload, None):
                             with self.assertRaises(FileOutputOutcomeUncertain):
-                                submit_file_output_with_authority(reopened, initial, files, stage, intent, supplied)
+                                submit_one_roster(reopened, initial, files, stage, intent, supplied)
                         self.assertEqual((state["put"], state["head"], state["get"], state["stage"]), (1, 0, 0, 0))
 
     def test_entered_before_dispatch_never_retries_or_accepts_changed_owner_result(self):
         initial, intent, expected = self.build()
 
-        class ChangedPending(ExternalSingleFileAuthorityFixture):
-            def pending_file_output(self, previous):
+        class ChangedPending(ExternalFileRosterAuthorityFixture):
+            def pending_file_roster_output(self, previous):
                 return None
 
         for mode in ("entered", "changed"):
             with self.subTest(mode=mode), TemporaryDirectory() as directory:
                 directory = Path(directory)
-                owner = (ChangedPending if mode == "changed" else ExternalSingleFileAuthorityFixture)(
+                owner = (ChangedPending if mode == "changed" else ExternalFileRosterAuthorityFixture)(
                     directory / "external.db")
                 owner.enroll(initial)
                 if mode == "entered":
-                    self.assertTrue(owner.reserve_file_output(initial, intent)[1])
+                    self.assertEqual(owner.claim_file_roster_next(
+                        initial, FileOutputRosterIntent((intent,)), frozenset({intent.location.path}))[1], intent)
                 with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, _):
                     with Client(endpoint, token="fixture-token", ca_file=cert) as client:
                         files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
                         with self.assertRaises(DatasetReadError):
-                            submit_file_output_with_authority(owner, initial, files, stage, intent, self.payload)
+                            submit_one_roster(owner, initial, files, stage, intent, self.payload)
                         self.assertEqual((state["put"], state["head"], state["get"], state["stage"]), (0, 0, 0, 0))
                         self.assertEqual(state["grants"], {})
 
@@ -760,17 +802,17 @@ class ExternalSingleFileAuthorityTest(unittest.TestCase):
         initial, intent, expected = self.build()
         with TemporaryDirectory() as directory:
             directory = Path(directory)
-            owner = ExternalSingleFileAuthorityFixture(directory / "external.db")
+            owner = ExternalFileRosterAuthorityFixture(directory / "external.db")
             owner.enroll(initial)
             with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, _):
                 state["stage_lost"] = True
                 with Client(endpoint, token="fixture-token", ca_file=cert, max_retries=0) as client:
                     files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
                     with self.assertRaises(RequestError):
-                        submit_file_output_with_authority(owner, initial, files, stage, intent, self.payload)
+                        submit_one_roster(owner, initial, files, stage, intent, self.payload)
                     self.assertEqual(owner.pending_stage_output(initial), expected)
                     state["stage_lost"] = False
-                    replacement = ExternalSingleFileAuthorityFixture(owner.path)
+                    replacement = ExternalFileRosterAuthorityFixture(owner.path)
                     successor = replacement.handoff(initial, "replacement")
                     with self.assertRaisesRegex(DatasetReadError, "fenced"):
                         submit_stage_output_with_authority(owner, initial, stage, expected)
@@ -784,19 +826,19 @@ class ExternalSingleFileAuthorityTest(unittest.TestCase):
         initial, intent, expected = self.build()
         with TemporaryDirectory() as directory:
             directory = Path(directory)
-            owner = ExternalSingleFileAuthorityFixture(directory / "external.db")
+            owner = ExternalFileRosterAuthorityFixture(directory / "external.db")
             owner.enroll(initial)
             with single_put_stage_driver_fixture(directory, intent, expected) as (endpoint, origin, cert, state, _):
                 with Client(endpoint, token="fixture-token", ca_file=cert) as client:
                     files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
                     with self.assertRaisesRegex(ValueError, "frozen application attempt"):
-                        submit_file_output_with_authority(owner, initial, files, stage, intent, self.payload + b"x")
-                    with self.assertRaisesRegex(DatasetReadError, "exact durable positive ACK"):
-                        submit_file_output_with_authority(owner, initial, files, stage, intent, None)
+                        submit_one_roster(owner, initial, files, stage, intent, self.payload + b"x")
+                    with self.assertRaisesRegex(DatasetReadError, "Every unentered FILE"):
+                        submit_one_roster(owner, initial, files, stage, intent, None)
                     with Client(endpoint, token="other-fixture-token", ca_file=cert) as other:
                         with self.assertRaisesRegex(ValueError, "one original authenticated client"):
-                            submit_file_output_with_authority(owner, initial, files, StageClient(other), intent, self.payload)
-                    self.assertIsNone(owner.pending_file_output(initial))
+                            submit_one_roster(owner, initial, files, StageClient(other), intent, self.payload)
+                    self.assertIsNone(owner.pending_file_roster_output(initial))
                     self.assertEqual(state["grants"], {})
                     self.assertEqual((state["put"], state["head"], state["get"], state["stage"]), (0, 0, 0, 0))
 
@@ -994,8 +1036,24 @@ class BoundedFileRosterDriverTest(unittest.TestCase):
 
 
 
-class ExternalFileRosterAuthorityFixture(ExternalSingleFileAuthorityFixture):
-    """Test-owned v3 roster in the *same* original external application row."""
+class ExternalFileRosterAuthorityFixture(ExternalStageAuthorityFixture):
+    """Test-owned canonical v3 roster in the same original external application row."""
+    def _replace(self, con, previous, before, after):
+        changed = con.execute("UPDATE original_application SET pending=? "
+                              "WHERE checkpoint=? AND pending IS ?",
+                              (self._wire(after), previous.wire(), before)).rowcount
+        if changed != 1:
+            raise DatasetReadError("External application exact FILE CAS fenced")
+
+    @staticmethod
+    def _current_candidate(previous, intent):
+        original = intent.candidate
+        candidate = previous.next(original.cursor, model_state_sha256=original.model_state_sha256,
+                                  random_state_sha256=original.random_state_sha256)
+        if candidate != original:
+            raise DatasetReadError("Drain the previous FILE owner; replacement may not start publication")
+        return candidate
+
     def pending_file_roster_output(self, previous):
         with closing(sqlite3.connect(self.path)) as con:
             pending = self._owned(con, previous)

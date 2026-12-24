@@ -5,7 +5,7 @@ import sqlite3
 
 from pangrova import Client
 from pangrova.files import FileClient, FileSpace
-from pangrova.integrations import FileOutputIntent, LocalCheckpointStore, StageOutputIntent, VerifiedStageArtifact
+from pangrova.integrations import FileOutputIntent, FileOutputRosterIntent, LocalCheckpointStore, StageOutputIntent, VerifiedStageArtifact
 from pangrova.stage import StageClient, StageSource
 
 
@@ -292,7 +292,8 @@ def submit_exact_bounded_framework_payload(previous, candidate, payload, expecte
             endpoint, origin, cert, state, local):
         with Client(endpoint, token="test-only-driver", ca_file=cert) as client:
             files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
-            actual, status = store.submit_file_output(previous, files, stage, intent, payload)
+            actual, status = store.submit_file_outputs(previous, files, stage, FileOutputRosterIntent((intent,)),
+                                                        {intent.location.path: payload})
             if (actual != expected or status.state != "PUBLISHED"
                     or local.read_bytes() != expected_payload or store.read(previous) != previous):
                 raise AssertionError("Exact original driver output/Stage receipt differs")

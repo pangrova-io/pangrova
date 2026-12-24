@@ -182,47 +182,21 @@ class FileOutputIntent:
         return restored
 
 
-@dataclass(frozen=True, slots=True)
-class FileOutputAttempt:
-    """The original one-row attempt: unknown PUT or a saved actual positive ACK."""
-    intent: FileOutputIntent
-    acknowledged: FileVersion | None = None
-
-    def __post_init__(self):
-        if not isinstance(self.intent, FileOutputIntent):
-            raise ValueError("Exact original FILE output attempt required")
-        ack = self.acknowledged
-        if ack is not None and (not isinstance(ack, FileVersion) or ack.location != self.intent.location
-                                or ack.size != self.intent.size
-                                or ack.content_type not in (None, "application/octet-stream")):
-            raise ValueError("Original FILE receipt differs from the frozen output attempt")
-
-    def wire(self):
-        return {"version": 2, "kind": "single_put_stage_output", "intent": self.intent.wire(),
-                "acknowledged": self.acknowledged.to_dict() if self.acknowledged is not None else None}
-
-    @classmethod
-    def from_wire(cls, value):
-        if (type(value) is not dict or set(value) != {"version", "kind", "intent", "acknowledged"}
-                or type(value["version"]) is not int or value["version"] != 2
-                or value["kind"] != "single_put_stage_output"):
-            raise ValueError("Invalid saved single-PUT attempt")
-        restored = cls(FileOutputIntent.from_wire(value["intent"]),
-                       FileVersion.from_dict(value["acknowledged"]) if value["acknowledged"] is not None else None)
-        if restored.wire() != value:
-            raise ValueError("Saved FILE attempt is not exact canonical evidence")
-        return restored
+def _require_file_ack(intent: FileOutputIntent, ack: FileVersion):
+    if (not isinstance(ack, FileVersion) or ack.location != intent.location
+            or ack.size != intent.size or ack.content_type not in (None, "application/octet-stream")):
+        raise ValueError("Original FILE receipt differs from the frozen output attempt")
 
 
 @dataclass(frozen=True, slots=True)
 class FileOutputRosterIntent:
-    """A single application progress with a bounded, exact multi-FILE roster."""
+    """A single application progress with a bounded, exact FILE roster."""
     outputs: tuple[FileOutputIntent, ...]
 
     def __post_init__(self):
-        if (type(self.outputs) is not tuple or not 2 <= len(self.outputs) <= 64
+        if (type(self.outputs) is not tuple or not 1 <= len(self.outputs) <= 64
                 or any(not isinstance(item, FileOutputIntent) for item in self.outputs)):
-            raise ValueError("A bounded roster of two to 64 exact FILE intents is required")
+            raise ValueError("A bounded roster of one to 64 exact FILE intents is required")
         ordered = tuple(sorted(self.outputs, key=lambda item: item.location.path.encode("utf-16-be")))
         first = ordered[0]
         space = FileSpace(first.location.kind, first.location.catalog, first.location.schema, first.location.space)
@@ -245,7 +219,7 @@ class FileOutputRosterIntent:
     @classmethod
     def from_wire(cls, value):
         if (type(value) is not dict or set(value) != {"outputs"} or type(value["outputs"]) is not list
-                or not 2 <= len(value["outputs"]) <= 64):
+                or not 1 <= len(value["outputs"]) <= 64):
             raise ValueError("Invalid saved FILE output roster")
         restored = cls(tuple(FileOutputIntent.from_wire(item) for item in value["outputs"]))
         if restored.wire() != value:
@@ -266,9 +240,7 @@ class FileOutputRosterAttempt:
                 or (self.entered and self.complete)):
             raise ValueError("Invalid bounded exact FILE attempt prefix")
         for original, ack in zip(self.intent.outputs, self.acknowledged):
-            if not isinstance(ack, FileVersion):
-                raise ValueError("A saved prefix requires actual positive FILE acknowledgements")
-            FileOutputAttempt(original, ack)
+            _require_file_ack(original, ack)
 
     @property
     def complete(self):
@@ -291,6 +263,24 @@ class FileOutputRosterAttempt:
         if restored.wire() != value:
             raise ValueError("Saved FILE roster attempt is not exact canonical evidence")
         return restored
+
+
+def _decode_file_attempt_v2(value) -> FileOutputRosterAttempt:
+    """Read exact historical V2 evidence solely for explicit owner-fenced migration.
+
+    No ACK represented an entered original PUT, even if a process crashed
+    before sending it. Never convert it to an unentered V3 member.
+    """
+    if (type(value) is not dict or set(value) != {"version", "kind", "intent", "acknowledged"}
+            or type(value["version"]) is not int or value["version"] != 2
+            or value["kind"] != "single_put_stage_output"):
+        raise ValueError("Invalid historical single-PUT attempt")
+    intent = FileOutputIntent.from_wire(value["intent"])
+    ack = FileVersion.from_dict(value["acknowledged"]) if value["acknowledged"] is not None else None
+    if ack is not None and ack.to_dict() != value["acknowledged"]:
+        raise ValueError("Historical FILE ACK differs from exact canonical evidence")
+    return FileOutputRosterAttempt(FileOutputRosterIntent((intent,)),
+                                   () if ack is None else (ack,), entered=ack is None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,7 +338,7 @@ class MultipartFileOutputAttempt:
 class FileOutputOutcomeUncertain(DatasetReadError):
     """No positive FILE ACK was durably saved. Never repeat the original write automatically."""
 
-    def __init__(self, attempt: FileOutputAttempt | FileOutputRosterAttempt | MultipartFileOutputAttempt):
+    def __init__(self, attempt: FileOutputRosterAttempt | MultipartFileOutputAttempt):
         operation = "multipart" if isinstance(attempt, MultipartFileOutputAttempt) else "PUT"
         super().__init__(f"Original FILE {operation} outcome is UNKNOWN; no automatic retry, path reuse or clearing")
         self.attempt = attempt

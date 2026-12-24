@@ -348,53 +348,33 @@ write. It requires a caller-owned dedicated Stage output namespace and
 the same original authenticated Client for `FileClient` and `StageClient`.
 
 ```python
-from pangrova.integrations import FileOutputIntent
+from pangrova.integrations import FileOutputIntent, FileOutputRosterIntent
 
-# candidate is the exact application-confirmed draft, payload is immutable bytes.
+# candidate is the exact application-confirmed draft; payload is immutable bytes.
 intent = FileOutputIntent.for_payload(
     candidate, transform_sha256, stage_id, destination_table_id,
     authorized_stage_space, "dedicated-application-output", payload,
 )
-stage_intent, status = store.submit_file_output(previous, files, stage, intent, payload)
+roster = FileOutputRosterIntent((intent,))
+stage_intent, status = store.submit_file_outputs(
+    previous, files, stage, roster, {intent.location.path: payload},
+)
 # Confirm only after exact original terminal Stage receipt reconciliation.
 ```
 
-This local reference accepts one nonempty octet-stream payload up to 64 MiB.
-Its filename is bound to the exact application output key and content SHA-256.
-It saves an immutable original attempt in the existing checkpoint row before
-the first authorized PUT. An actual ACK is saved before the original HEAD
-and conditional full-byte verification. Only an already saved positive
-ACK can be reverified through the original read route. The current owner
-can restore its exact intent from `pending_file_output(previous)` and
-pass `payload=None` to the same method after restart; no payload is rebuilt
-and no additional PUT is permitted. A verified attempt
-transitions atomically to the unchanged Stage v1 pending receipt contract;
-an ambiguous Stage result thereafter uses its existing authorized GET-only
-recovery. The existing Stage confirmation callback still owns application
-progress. If no positive FILE ACK was saved, `FileOutputOutcomeUncertain`
-means never repeat the PUT, reuse that path or clear the attempt by guessing
-from HEAD. Drain old processes before handoff; a replacement must not
-launch an unresolved FILE write or first Stage publication. Old binaries
-must not be used concurrently with this tagged pending state. The original
-single PUT is **not** a conditional create: the dedicated exclusive output
-namespace is the caller's responsibility. This is not an automatic
-multipart/framework-worker payload writer, distributed exactly-once or
-provider authorship proof.
+Single and multiple bounded FILE outputs use one application-owned roster
+state machine. Each filename is bound to the exact application output key
+and content SHA-256; each immutable member is marked entered in the
+original checkpoint before its only PUT. A saved actual ACK can be read
+and verified, but an entered member without a saved ACK remains UNKNOWN.
+Drain old processes before handoff; a replacement must not launch an
+unresolved FILE write or first Stage publication. The original PUT is
+**not** a conditional create: the dedicated exclusive output namespace
+is the caller's responsibility. This is not a distributed exactly-once or
+provider authorship proof. For already verified Stage outputs the original
+Ray/Daft driver uses the shared `StageOutputAuthority` without handing the
+authority to framework Workers.
 
-The same single-FILE driver also accepts the application's own durable
-checkpoint/attempt implementation through `SingleFileOutputAuthority` and
-`submit_file_output_with_authority(authority, previous, files, stage, intent, payload)`.
-Implement `reserve_file_output`, `pending_file_output`,
-`record_file_output_ack` and `transition_file_output_to_stage` on the one
-original application owner: exact checkpoint/owner comparison, immutable
-intent before first PUT, actual saved positive ACK, and atomic replacement
-by the exact verified Stage intent before its first POST. For already
-verified Stage outputs, the same `StageOutputAuthority` contract is
-`reserve_stage_output` plus `pending_stage_output`; the original Ray/Daft
-driver uses this shared dispatch helper without handing the authority to
-framework Workers. The application must supply its own transactions,
-durability and current owner fence. A replacement may only observe an exact
-saved attempt; unknown FILE must never be repeated or guessed from HEAD.
 Confirm a Stage output using `StageOutputConfirmationAuthority` and
 `confirm_stage_output_with_authority(authority, previous, stage, intent)`.
 The shared helper checks the exact pending intent and every original
@@ -408,15 +388,16 @@ resubmission. `LocalCheckpointStore.confirm_stage_output` uses this same
 helper with its existing transaction-bound callback. No adapter creates an
 additional Pangrova service, production state store or provider authority.
 
-For a bounded multi-file output, construct `FileOutputRosterIntent(tuple(file_intents))`
-from 2–64 distinct exact `FileOutputIntent` objects (64 MiB total, one
+For a bounded FILE output, construct `FileOutputRosterIntent(tuple(file_intents))`
+from 1–64 distinct exact `FileOutputIntent` objects (64 MiB total, one
 current candidate, transform, Stage and destination). Pass a path-to-immutable-bytes
 mapping to `LocalCheckpointStore.submit_file_outputs(previous, files, stage, roster, payloads)`.
 The same checkpoint CAS stores the frozen roster and its exact acknowledged
 prefix; each next member is durably marked entered before its sole PUT.
 If a member's ACK is not saved, the full roster is UNKNOWN; neither that
 PUT nor later members can be retried or dispatched. The current owner can
-resume a saved acknowledged prefix using only original unentered payloads,
+resume the exact attempt returned by `pending_file_roster_output(previous)`
+using only original unentered payloads,
 or pass `None` once all ACKs are saved. All originals are conditionally
 reopened and digest-checked before a single existing Stage v1 submission.
 Once transitioned to v1, recover only with `pending_stage_output` and
@@ -430,7 +411,16 @@ Only available relative paths, not payload bytes, enter the claim CAS;
 actual bytes stay with the authenticated driver. The Local reference uses
 the same driver. The bounded driver does not provide framework-worker
 writing, distributed CAS, exactly-once or provider authorship. No second
-server authority is introduced.
+server authority is introduced. Applications upgrading from the retired
+single-PUT V2 authority must implement the canonical roster interface;
+there is no second V2 dispatch API. Stop old application writers before
+migration. An existing exact V2 attempt in the current checkpoint schema
+can be converted explicitly under its original unchanged owner with
+`LocalCheckpointStore.migrate_file_output_v2(previous)`. This performs
+one local CAS and no provider request: a missing ACK becomes a permanently
+entered member; an actual saved ACK becomes the complete singleton roster.
+Then use only the ordinary roster resume or Stage GET-only route. No
+old checkpoint table schema upgrade is performed.
 
 The same bounded driver can explicitly use the original FILE multipart owner
 with `submit_multipart_file_output(previous, files, stage, intent, payload)`

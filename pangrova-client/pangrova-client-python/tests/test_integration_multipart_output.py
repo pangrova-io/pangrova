@@ -18,11 +18,11 @@ from pangrova.integrations import (
     ApplicationCheckpoint, FileOutputIntent, FileOutputOutcomeUncertain, LocalCheckpointStore,
     MultipartFileOutputAttempt, StageOutputIntent, VerifiedStageArtifact, MultipartFileOutputAuthority,
     require_multipart_attempt_transition, submit_multipart_file_output_with_authority,
-    submit_file_output_with_authority, submit_stage_output_with_authority,
+    FileOutputRosterIntent, submit_file_roster_with_authority, submit_stage_output_with_authority,
 )
 from pangrova.stage import StageClient, StageSource
 from ecosystem_file_driver_fixture import file_roster_stage_driver_fixture
-from test_integration_output import ExternalSingleFileAuthorityFixture
+from test_integration_output import ExternalFileRosterAuthorityFixture
 
 
 class MultipartStageOutputTest(unittest.TestCase):
@@ -129,7 +129,8 @@ class MultipartStageOutputTest(unittest.TestCase):
                             with self.assertRaises(FileOutputOutcomeUncertain):
                                 self.submit(reopened, files, stage, payload)
                         with self.assertRaises(DatasetReadError):
-                            reopened.submit_file_output(self.previous, files, stage, self.intent, self.payload)
+                            reopened.submit_file_outputs(self.previous, files, stage, FileOutputRosterIntent((self.intent,)),
+                                                         {self.intent.location.path: self.payload})
                         with self.assertRaises(DatasetReadError):
                             reopened.submit_stage_output(self.previous, stage, self.stage_intent)
                         self.assertEqual(reopened.read(self.previous), self.previous)
@@ -245,7 +246,7 @@ class MultipartStageOutputTest(unittest.TestCase):
 
 
 
-class ExternalMultipartAuthorityFixture(ExternalSingleFileAuthorityFixture):
+class ExternalMultipartAuthorityFixture(ExternalFileRosterAuthorityFixture):
     """Test-only application-owned v4 CAS in the same original owner row."""
     def pending_multipart_file_output(self, previous):
         with closing(sqlite3.connect(self.path)) as con:
@@ -289,6 +290,27 @@ class ExternalMultipartAuthorityFixture(ExternalSingleFileAuthorityFixture):
                 raise DatasetReadError("Exact original multipart FILE owner fenced")
             self._replace(con, previous, pending, after)
         return after
+
+    def transition_file_output_to_stage(self, previous, saved, stage_intent):
+        if not isinstance(saved, MultipartFileOutputAttempt) or saved.acknowledged is None:
+            raise DatasetReadError("An actual durable multipart completion ACK is required")
+        original, ack = saved.intent, saved.acknowledged
+        location = original.location
+        space = FileSpace(location.kind, location.catalog, location.schema, location.space)
+        exact = StageOutputIntent(original.candidate, original.transform_sha256, original.stage_id,
+                                  original.destination_table_id, (VerifiedStageArtifact(
+                                      space, StageSource(location.path, ack.version, original.size),
+                                      original.content_sha256, "application/octet-stream"),))
+        if exact != stage_intent:
+            raise DatasetReadError("External application Stage differs from exact multipart ACK")
+        with closing(sqlite3.connect(self.path)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            pending = self._owned(con, previous)
+            self._current_candidate(previous, original)
+            if pending != self._wire(saved):
+                raise DatasetReadError("Exact original multipart FILE owner fenced")
+            self._replace(con, previous, pending, exact)
+        return True
 
 
 class ExternalMultipartAuthorityTest(unittest.TestCase):
@@ -354,7 +376,8 @@ class ExternalMultipartAuthorityTest(unittest.TestCase):
                             with self.assertRaises(FileOutputOutcomeUncertain):
                                 self.submit(reopened, files, stage, payload)
                         with self.assertRaises(DatasetReadError):
-                            submit_file_output_with_authority(reopened, self.previous, files, stage, self.intent, self.payload)
+                            submit_file_roster_with_authority(reopened, self.previous, files, stage,
+                                FileOutputRosterIntent((self.intent,)), {self.intent.location.path: self.payload})
                         with self.assertRaises(DatasetReadError):
                             submit_stage_output_with_authority(reopened, self.previous, stage, self.stage_intent)
                         successor = reopened.handoff(self.previous, "replacement")
