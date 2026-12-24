@@ -33,7 +33,7 @@ final class CoordinatorMetaSourceQualification {
     record FramePolicy(StorageType provider, String scopeSha256, String keyPrefix, int purposeMask) {
         FramePolicy {
             if ((provider != StorageType.S3 && provider != StorageType.OSS)
-                    || !Sha256Digests.isSha256Hex(scopeSha256) || scopeSha256.equals("0".repeat(64))
+                    || !Sha256Digests.isSha256Hex(scopeSha256) || scopeSha256.matches("0{64}")
                     || keyPrefix == null || keyPrefix.isEmpty() || keyPrefix.length() > MAX_FRAME_PREFIX_LENGTH
                     || !keyPrefix.matches("[A-Za-z0-9/_.=-]+")
                     || java.util.Arrays.stream(keyPrefix.split("/", -1))

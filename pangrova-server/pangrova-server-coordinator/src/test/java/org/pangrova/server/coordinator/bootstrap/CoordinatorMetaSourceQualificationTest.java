@@ -34,6 +34,8 @@ class CoordinatorMetaSourceQualificationTest {
         var policy = new CoordinatorMetaSourceQualification.FramePolicy(StorageType.S3,
                 "22".repeat(32), "private/source-frames", 15);
         assertThat(policy.commitment()).isEqualTo("aca4b029511deff89373501b43f8bfa65ff9bb28d944f68e145f10cbe47333d9");
+        assertThatThrownBy(() -> new CoordinatorMetaSourceQualification.FramePolicy(StorageType.S3,
+                "0".repeat(64), "private/source-frames", 15)).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
