@@ -207,6 +207,43 @@ class DaftContractTests(unittest.TestCase):
                 self.assertEqual(source.read().where(predicate).select("a").limit(1).to_pydict(), {"a": [3]})
                 self.assertEqual(source.read().select("a").limit(0).to_pydict(), {"a": []})
 
+    def test_native_aggregate_stays_above_authorized_input(self):
+        import daft
+        schema = pa.schema([("a", pa.int64()), ("b", pa.int64())])
+        factory = WorkerClientFactory("my_worker", "factory")
+        budget = ReadBudget(10, 4096, 4, 2, 10)
+        versions = (DatasetSourceVersion("c.s.src", "ICEBERG", "1"),)
+        ordered = MaterializedDatasetManifest("c", "s", "d", 1, "a"*64, "b"*64, "order-v1",
+            ("a", "b"), 4, 9999999999999, versions)
+        snapshot = SnapshotDatasetManifest("c", "s", "snp", 1, "c"*64, "d"*64, ("a", "b"),
+            9999999999999, versions)
+        selections = (InputSelection(ordered, "MATERIALIZED", ("a", "b"), budget, 0, 4),
+                      InputSelection(snapshot, "SNAPSHOT", ("a", "b"), budget))
+        projections = []
+
+        @contextmanager
+        def reader(factory, shard):
+            fields = shard.selection.projection
+            projections.append(fields)
+            values = {"a": [1, 2, 3, 4], "b": [50, None, 20, 10]}
+            batch = pa.RecordBatch.from_arrays(
+                [pa.array(values[name], type=pa.int64()) for name in fields], names=fields)
+            yield iter([(0, 4, batch)])
+
+        for selection in selections:
+            source = DatasetSource(selection, factory, schema)
+            narrow = ("a",) if selection.mode == "MATERIALIZED" else ("a", "b")
+            with patch("pangrova_daft.source.open_shard_batches", reader):
+                projections.clear()
+                self.assertEqual(source.read().count_rows(), 4)
+                self.assertEqual(projections, [narrow])
+                projections.clear()
+                self.assertEqual(source.read().agg(daft.col("a").count()).to_pydict(), {"a": [4]})
+                self.assertEqual(projections, [narrow])
+                projections.clear()
+                self.assertEqual(source.read().where(daft.col("b") < 30).count_rows(), 2)
+                self.assertEqual(projections, [("a", "b")])
+
 
 if __name__ == "__main__":
     unittest.main()
