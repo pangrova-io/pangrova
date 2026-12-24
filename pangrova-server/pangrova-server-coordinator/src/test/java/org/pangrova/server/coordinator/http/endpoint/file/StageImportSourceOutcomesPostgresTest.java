@@ -57,7 +57,10 @@ import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.mapping.PangrovaTypeConverter;
 
 import javax.sql.DataSource;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.sql.Connection;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -67,6 +70,7 @@ import java.util.OptionalInt;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -235,6 +239,80 @@ class StageImportSourceOutcomesPostgresTest {
             assertThat(count.get()).isOne();
         }
         assertThat(anchors.yield(resumed)).isTrue();
+    }
+
+    @Test
+    void oneSourceDiscoveryDoesNotDecodeItsEntirePreviousRosterAcrossOwners() throws Exception {
+        oneSourceDiscoveryDoesNotDecodeItsEntirePreviousRosterAcrossOwners(MigratedPostgres.create());
+    }
+
+    void oneSourceDiscoveryDoesNotDecodeItsEntirePreviousRosterAcrossOwners(DataSource db) throws Exception {
+        var rosterReads = new AtomicInteger();
+        var paths = new java.util.ArrayList<String>();
+        paths.add("a source.png");
+        java.util.stream.IntStream.range(0, 32).mapToObj(index ->
+                "page-%02d.png".formatted(index)).forEach(paths::add);
+        paths.add("\uE000.png");
+        paths.add("\uD83D\uDE00.png");
+        var fixture = new Fixture(trackFullDiscoveryReads(db, rosterReads), paths);
+        var anchors = new JdbcExecutionAnchorStore(db);
+        var expected = fixture.submission.relativePaths();
+        var observed = new java.util.ArrayList<String>();
+        var first = acquireDiscovery(anchors, fixture.submission, "first-discovery");
+        rosterReads.set(0);
+        advanceOriginalDiscovery(fixture, anchors, first, observed, 16);
+        assertThat(anchors.yield(first)).isTrue();
+        var second = acquireDiscovery(anchors, fixture.submission, "second-discovery");
+        advanceOriginalDiscovery(fixture, anchors, second, observed, expected.size() - 1 - 16);
+        assertThat(observed).containsExactlyElementsOf(expected.subList(1, expected.size()));
+        // No positive source JSON roster is loaded in these one-source polling/checkpoint transactions.
+        assertThat(rosterReads).hasValue(0);
+        try (var service = fixture.service(discoveryOwnership(anchors, second),
+                (request, path, actor) -> { throw new AssertionError("Already discovered source was read twice"); })) {
+            assertThat(service.pollOnce()).isOne();
+        }
+        assertThat(rosterReads).hasValue(2);
+        var manifest = fixture.jobs.find(fixture.submission.importId(), TENANT, ALICE.principal())
+                .orElseThrow().manifest().orElseThrow();
+        assertThat(manifest.sources()).extracting(StageImportManifest.Source::relativePath)
+                .containsExactlyElementsOf(expected);
+        assertThat(manifest.requireSource(fixture.source.sha256())).isEqualTo(fixture.source);
+        assertThat(anchors.yield(second)).isTrue();
+    }
+
+    private static void advanceOriginalDiscovery(Fixture fixture, JdbcExecutionAnchorStore anchors,
+            ExecutionAnchor owner, List<String> observed, int count) {
+        try (var service = fixture.service(discoveryOwnership(anchors, owner), (request, path, actor) -> {
+            observed.add(path);
+            return new FileStat(path, 8, Instant.EPOCH, "current", "image/png", "version-v1", null, "version-v1");
+        })) {
+            for (int index = 0; index < count; index++) assertThat(service.pollOnce()).isOne();
+        }
+    }
+
+    private static DataSource trackFullDiscoveryReads(DataSource db, AtomicInteger reads) {
+        return (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(),
+                new Class<?>[]{DataSource.class}, (proxy, method, arguments) -> {
+                    var result = invokePort(db, method, arguments);
+                    if (!(result instanceof Connection connection)) return result;
+                    return Proxy.newProxyInstance(Connection.class.getClassLoader(),
+                            new Class<?>[]{Connection.class}, (source, operation, args) -> {
+                                if ("prepareStatement".equals(operation.getName()) && args[0] instanceof String sql
+                                        && sql.replaceAll("\\s+", " ").contains(
+                                                "SELECT relative_path,source_json::text FROM stage_import_job_discovery")) {
+                                    reads.incrementAndGet();
+                                }
+                                return invokePort(connection, operation, args);
+                            });
+                });
+    }
+
+    private static Object invokePort(Object target, Method method, Object[] arguments) throws Throwable {
+        try {
+            return method.invoke(target, arguments);
+        } catch (InvocationTargetException failure) {
+            throw failure.getCause();
+        }
     }
 
     private static ExecutionAnchor acquireDiscovery(JdbcExecutionAnchorStore anchors,
@@ -432,6 +510,10 @@ class StageImportSourceOutcomesPostgresTest {
         private final StageImportCurrentAuthority authority;
 
         Fixture(DataSource db) {
+            this(db, List.of("a source.png", "b.pdf"));
+        }
+
+        Fixture(DataSource db, List<String> sourcePaths) {
             this.db = db;
             tenants = new JdbcTenantStore(db);
             tenants.createTenant(new Tenant(TENANT, "isolated Stage metadata fixture", TenantStatus.ACTIVE,
@@ -452,7 +534,7 @@ class StageImportSourceOutcomesPostgresTest {
             submission = new StageImportJobStore.Submission(UUID.randomUUID(), TENANT, ALICE.principal(),
                     stage.id(), stage.updatedAt(), profile.profile().name(), UUID.fromString(profile.incarnationId()),
                     profile.revision(), destination, BACKEND, StagePublicationMode.GOVERNED_CONTENT,
-                        StageSourceSelection.discoverCurrent(List.of("a source.png", "b.pdf")));
+                        StageSourceSelection.discoverCurrent(sourcePaths));
             jobs = new JdbcStageImportJobStore(db, fence);
             jobs.submit(submission, ALICE);
             var anchors = new JdbcExecutionAnchorStore(db);

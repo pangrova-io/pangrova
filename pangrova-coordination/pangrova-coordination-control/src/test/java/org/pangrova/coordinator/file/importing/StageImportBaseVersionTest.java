@@ -28,7 +28,7 @@ class StageImportBaseVersionTest {
     @Test
     void firstChildBindingUsesCurrentBaseAfterCopyAndNeverRebasesAnAdmittedChild() {
         var user = new UserIdentity("alice", Set.of(), Map.of("tenant_id", "tenant"), Instant.EPOCH);
-        var target = new StageImportJobStore.Destination("table-id",
+        var target = new StageImportJobStore.Destination("00000000-0000-0000-0000-000000000001",
                 new StageImportRows.Target("catalog", "schema", "table", "file"),
                 "physical", "catalog-incarnation", 1, 3);
         var submission = new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", "alice", UUID.randomUUID(),
@@ -51,6 +51,7 @@ class StageImportBaseVersionTest {
         var jobs = port(StageImportJobStore.class, (proxy, method, args) -> switch (method.getName()) {
             case "runnable" -> List.of(submission.importId());
             case "owned" -> job;
+            case "poll" -> job;
             case "allowChildSubmission" -> true;
             case "find" -> Optional.ofNullable(failedJob.get());
             default -> throw new AssertionError(method.getName());

@@ -41,6 +41,28 @@ public interface StageImportJobStore {
     }
     /** Read exact job under a current parent anchor. */
     Job owned(UUID importId, ExecutionAnchor anchor);
+    /** One fenced polling view. Unsealed jobs do not need the previous positive discovery receipts. */
+    PollState poll(UUID importId, ExecutionAnchor anchor);
+
+    sealed interface PollState permits DiscoveryStep, Job {}
+
+    /** One original discovery decision; a missing path means the complete roster still needs sealing. */
+    record DiscoveryStep(Submission submission, Optional<String> nextPath, boolean cancelRequested)
+            implements PollState {
+        public DiscoveryStep {
+            Objects.requireNonNull(submission);
+            Objects.requireNonNull(nextPath);
+            nextPath.ifPresent(submission.selection()::requireSource);
+            if (cancelRequested && nextPath.isPresent()) {
+                throw new IllegalArgumentException("Cancelled Stage discovery cannot select new work");
+            }
+        }
+    }
+
+    /** Record the exact HEAD checkpoint without projecting the entire previous discovery roster. */
+    void checkpointDiscovery(UUID importId, StageImportManifest.Source source, ExecutionAnchor anchor,
+            Runnable reauthorize);
+
     /** Persist a single exact HEAD result without replacing an earlier checkpoint. */
     Job discover(UUID importId, StageImportManifest.Source source, ExecutionAnchor anchor);
     /** Enrollment-time authorization evaluated inside the PostgreSQL checkpoint fence. */
@@ -266,7 +288,7 @@ public interface StageImportJobStore {
 
     record Job(Submission submission, List<StageImportManifest.Source> discovered,
                Optional<StageImportManifest> manifest, boolean cancelRequested, boolean childSubmissionStarted,
-               Optional<StageImportTerminal> terminal, Failure failure) {
+               Optional<StageImportTerminal> terminal, Failure failure) implements PollState {
         public Job(Submission submission, List<StageImportManifest.Source> discovered,
                 Optional<StageImportManifest> manifest, boolean cancelRequested, boolean childSubmissionStarted,
                 Optional<StageImportTerminal> terminal) {

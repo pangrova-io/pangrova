@@ -16,6 +16,7 @@ import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
+import javax.sql.DataSource;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -63,6 +64,53 @@ class StageImportPublicJobPostgresTest {
                 .isInstanceOf(AccessDeniedException.class);
         assertThat(store.owned(id, second).manifest()).contains(sealed);
         assertThat(store.owned(id, second).terminal()).isEmpty();
+    }
+
+    @Test
+    void boundedDiscoveryPreservesOutOfOrderHistoryAndExactFence() throws Exception {
+        boundedDiscoveryPreservesOutOfOrderHistoryAndExactFence(MigratedPostgres.create());
+    }
+
+    void boundedDiscoveryPreservesOutOfOrderHistoryAndExactFence(DataSource db) {
+        var anchors = new JdbcExecutionAnchorStore(db);
+        var store = new JdbcStageImportJobStore(db, new JdbcExecutionTransactionFence());
+        var selection = StageSourceSelection.expectedExact(List.of(
+                new StageSourceSelection.Source("z.png", "v-z", 3L),
+                new StageSourceSelection.Source("a.png", "v-a", 1L),
+                new StageSourceSelection.Source("b.png", "v-b", 2L)));
+        var submission = submission(selection.relativePaths()).withSelection(selection);
+        UUID id = submission.importId();
+        store.submit(submission, USER);
+        var first = anchors.tryAcquire(submission.executionId(), "first", "incarnation", Duration.ofMinutes(2))
+                .orElseThrow();
+        var history = new StageImportManifest.Source("z.png", "v-z", "tag-z", 3);
+        store.discover(id, history, first);
+        var a = new StageImportManifest.Source("a.png", "v-a", "tag-a", 1);
+        var b = new StageImportManifest.Source("b.png", "v-b", "tag-b", 2);
+        var step = (StageImportJobStore.DiscoveryStep) store.poll(id, first);
+        assertThat(step.nextPath()).contains("a.png");
+        var checks = new java.util.concurrent.atomic.AtomicInteger();
+        store.checkpointDiscovery(id, a, first, checks::incrementAndGet);
+        store.checkpointDiscovery(id, a, first, checks::incrementAndGet);
+        assertThat(checks).hasValue(2);
+        assertThatThrownBy(() -> store.checkpointDiscovery(id,
+                new StageImportManifest.Source("b.png", "foreign-version", "", 2), first, () -> {}))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThat(anchors.yield(first)).isTrue();
+        var second = anchors.tryAcquire(submission.executionId(), "second", "incarnation", Duration.ofMinutes(2))
+                .orElseThrow();
+        assertThatThrownBy(() -> store.checkpointDiscovery(id, b, first, () -> {}))
+                .isInstanceOf(RuntimeException.class);
+        assertThat(((StageImportJobStore.DiscoveryStep) store.poll(id, second)).nextPath()).contains("b.png");
+        store.checkpointDiscovery(id, b, second, () -> {});
+        assertThat(((StageImportJobStore.DiscoveryStep) store.poll(id, second)).nextPath()).isEmpty();
+        var sealed = store.sealDiscovery(id, second).manifest().orElseThrow();
+        assertThat(sealed.sources()).containsExactly(a, b, history);
+        assertThat(((StageImportJobStore.Job) store.poll(id, second)).manifest()).contains(sealed);
+        store.checkpointDiscovery(id, b, second, () -> {});
+        store.cancel(id, "tenant", USER);
+        assertThatThrownBy(() -> store.checkpointDiscovery(id, b, second, () -> {}))
+                .isInstanceOf(AccessDeniedException.class);
     }
 
     @Test

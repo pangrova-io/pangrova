@@ -177,6 +177,47 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
     }
 
     @Override
+    public PollState poll(UUID id, ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            var header = requireOwnedHeader(connection, id, anchor);
+            if (header.sealed() || header.terminal()) return fullJob(connection, id, header);
+            var next = header.cancelled() ? Optional.<String>empty()
+                    : firstMissingSource(connection, id, header.submission());
+            return new DiscoveryStep(header.submission(), next, header.cancelled());
+        });
+    }
+
+    private static Optional<String> firstMissingSource(Connection connection, UUID id, Submission submission)
+            throws SQLException {
+        // The decoded Java selection supplies the original UTF-16 order even for historically unordered
+        // stored JSON. The existing discovery primary key is the only positive-membership authority.
+        var requested = connection.createArrayOf("text", submission.relativePaths().toArray(String[]::new));
+        try (var query = connection.prepareStatement("""
+                SELECT requested.path FROM unnest(?::text[]) WITH ORDINALITY AS requested(path, ordinal)
+                WHERE NOT EXISTS (SELECT 1 FROM stage_import_job_discovery observed
+                    WHERE observed.import_id=? AND observed.relative_path=requested.path)
+                ORDER BY requested.ordinal LIMIT 1
+                """)) {
+            query.setArray(1, requested);
+            query.setObject(2, id);
+            try (var rows = query.executeQuery()) {
+                return rows.next() ? Optional.of(rows.getString(1)) : Optional.empty();
+            }
+        } finally {
+            requested.free();
+        }
+    }
+
+    @Override
+    public void checkpointDiscovery(UUID id, StageImportManifest.Source discovered, ExecutionAnchor anchor,
+            Runnable reauthorize) {
+        transaction(anchor, connection -> {
+            recordDiscovery(connection, id, discovered, anchor, reauthorize);
+            return null;
+        });
+    }
+
+    @Override
     public Job discover(UUID id, StageImportManifest.Source discovered, ExecutionAnchor anchor) {
         return discover(id, discovered, anchor, () -> {});
     }
@@ -185,29 +226,40 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
     public Job discover(UUID id, StageImportManifest.Source discovered, ExecutionAnchor anchor,
             Runnable reauthorize) {
         return transaction(anchor, connection -> {
-            reauthorize.run();
-            Job job = requireOwned(connection, id, anchor);
-            requireOpen(job);
-            if (!job.submission().relativePaths().contains(discovered.relativePath())
-                    || !job.submission().matchesExpectedSource(discovered)) throw denied();
-            var previous = job.discovered().stream()
-                    .filter(entry -> entry.relativePath().equals(discovered.relativePath())).findFirst();
-            if (previous.isPresent()) {
-                if (!previous.orElseThrow().equals(discovered)) throw denied();
-                return job;
-            }
-            if (job.manifest().isPresent()) throw denied();
-            try (var insert = connection.prepareStatement("""
-                    INSERT INTO stage_import_job_discovery(import_id,relative_path,source_json)
-                    VALUES(?,?,?::jsonb)
-                    """)) {
-                insert.setObject(1, id);
-                insert.setString(2, discovered.relativePath());
-                insert.setString(3, encode(discovered));
-                if (insert.executeUpdate() != 1) throw denied();
-            }
+            recordDiscovery(connection, id, discovered, anchor, reauthorize);
             return required(connection, id, true);
         });
+    }
+
+    private static void recordDiscovery(Connection connection, UUID id, StageImportManifest.Source discovered,
+            ExecutionAnchor anchor, Runnable reauthorize) throws SQLException {
+        reauthorize.run();
+        var header = requireOwnedHeader(connection, id, anchor);
+        if (header.cancelled() || header.terminal()
+                || !header.submission().relativePaths().contains(discovered.relativePath())
+                || !header.submission().matchesExpectedSource(discovered)) throw denied();
+        try (var query = connection.prepareStatement("""
+                SELECT source_json::text FROM stage_import_job_discovery WHERE import_id=? AND relative_path=?
+                """)) {
+            query.setObject(1, id);
+            query.setString(2, discovered.relativePath());
+            try (var rows = query.executeQuery()) {
+                if (rows.next()) {
+                    if (!decode(rows.getString(1), StageImportManifest.Source.class).equals(discovered)) throw denied();
+                    return;
+                }
+            }
+        }
+        if (header.sealed()) throw denied();
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO stage_import_job_discovery(import_id,relative_path,source_json)
+                VALUES(?,?,?::jsonb)
+                """)) {
+            insert.setObject(1, id);
+            insert.setString(2, discovered.relativePath());
+            insert.setString(3, encode(discovered));
+            if (insert.executeUpdate() != 1) throw denied();
+        }
     }
 
     @Override
@@ -348,7 +400,7 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
     @Override
     public void defer(UUID id, ExecutionAnchor anchor) {
         transaction(anchor, connection -> {
-            requireOwned(connection, id, anchor);
+            requireOwnedHeader(connection, id, anchor);
             try (var update = connection.prepareStatement("""
                     UPDATE stage_import_jobs SET next_poll_at=clock_timestamp()+INTERVAL '1 second'
                     WHERE import_id=? AND terminal IS NULL
@@ -360,10 +412,21 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
         });
     }
 
+    private record JobHeader(Submission submission, Instant discoveredAt, String manifestSha256, boolean cancelled,
+            String terminalState, boolean childStarted, String abortCode) {
+        boolean sealed() { return discoveredAt != null; }
+        boolean terminal() { return terminalState != null; }
+    }
+
+    private static JobHeader requireOwnedHeader(Connection connection, UUID id, ExecutionAnchor anchor)
+            throws SQLException {
+        var header = readHeader(connection, id, true).orElseThrow(JdbcStageImportJobStore::denied);
+        if (!header.submission().executionId().equals(anchor.executionId())) throw denied();
+        return header;
+    }
+
     private static Job requireOwned(Connection connection, UUID id, ExecutionAnchor anchor) throws SQLException {
-        Job job = required(connection, id, true);
-        if (!job.submission().executionId().equals(anchor.executionId())) throw denied();
-        return job;
+        return fullJob(connection, id, requireOwnedHeader(connection, id, anchor));
     }
 
     private static void requireOpen(Job job) {
@@ -379,31 +442,39 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
     }
 
     private static Optional<Job> read(Connection connection, UUID id, boolean lock) throws SQLException {
+        var header = readHeader(connection, id, lock);
+        return header.isEmpty() ? Optional.empty() : Optional.of(fullJob(connection, id, header.orElseThrow()));
+    }
+
+    private static Optional<JobHeader> readHeader(Connection connection, UUID id, boolean lock) throws SQLException {
         try (var query = lock ? connection.prepareStatement(LOCK_JOB) : connection.prepareStatement(FIND_JOB)) {
             query.setObject(1, id);
             try (var rows = query.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
-                var submission = decodeSubmission(rows.getString(1));
-                var discovered = sources(connection, id);
-                if (!discovered.stream().allMatch(submission::matchesExpectedSource)) throw denied();
                 var timestamp = rows.getTimestamp(2);
-                Optional<StageImportManifest> manifest = timestamp == null ? Optional.empty()
-                        : Optional.of(submission.manifest(timestamp.toInstant(), discovered));
-                if (manifest.isPresent() && !manifest.orElseThrow().sha256().equals(rows.getString(3))) throw denied();
-                String terminal = rows.getString(5);
-                boolean cancelled = rows.getBoolean(4);
-                String abortCode = rows.getString(7);
-                Failure failure = abortCode == null ? null : new ChildFailure(abortCode);
-                if ("ABORTED".equals(terminal) && !cancelled && manifest.isEmpty()) {
-                    if (rows.getBoolean(6) || failure != null) throw denied();
-                    var rejection = JdbcStageDiscoveryRejections.require(connection, submission);
-                    failure = new DiscoveryFailure(rejection.observed().relativePath(), rejection.failureCode());
-                }
-                return Optional.of(new Job(submission, discovered, manifest, cancelled, rows.getBoolean(6),
-                        terminal == null ? Optional.empty() : Optional.of(StageImportTerminal.valueOf(terminal)),
-                            failure));
+                return Optional.of(new JobHeader(decodeSubmission(rows.getString(1)),
+                        timestamp == null ? null : timestamp.toInstant(), rows.getString(3), rows.getBoolean(4),
+                        rows.getString(5), rows.getBoolean(6), rows.getString(7)));
             }
         }
+    }
+
+    private static Job fullJob(Connection connection, UUID id, JobHeader header) throws SQLException {
+        var submission = header.submission();
+        var discovered = sources(connection, id);
+        if (!discovered.stream().allMatch(submission::matchesExpectedSource)) throw denied();
+        Optional<StageImportManifest> manifest = header.sealed() ? Optional.of(
+                submission.manifest(header.discoveredAt(), discovered)) : Optional.empty();
+        if (manifest.isPresent() && !manifest.orElseThrow().sha256().equals(header.manifestSha256())) throw denied();
+        Failure failure = header.abortCode() == null ? null : new ChildFailure(header.abortCode());
+        if ("ABORTED".equals(header.terminalState()) && !header.cancelled() && manifest.isEmpty()) {
+            if (header.childStarted() || failure != null) throw denied();
+            var rejection = JdbcStageDiscoveryRejections.require(connection, submission);
+            failure = new DiscoveryFailure(rejection.observed().relativePath(), rejection.failureCode());
+        }
+        return new Job(submission, discovered, manifest, header.cancelled(), header.childStarted(),
+                header.terminal() ? Optional.of(StageImportTerminal.valueOf(header.terminalState()))
+                        : Optional.empty(), failure);
     }
 
     private static List<StageImportManifest.Source> sources(Connection connection, UUID id) throws SQLException {

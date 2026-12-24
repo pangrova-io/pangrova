@@ -396,7 +396,17 @@ public final class StageImportJobService implements AutoCloseable {
     }
 
     private boolean advance(UUID id, ExecutionAnchor owner) {
-        var job = jobs.owned(id, owner);
+        var poll = jobs.poll(id, owner);
+        if (poll instanceof StageImportJobStore.DiscoveryStep step) {
+            var identity = current(step.submission());
+            if (step.cancelRequested()) {
+                finish(jobs.owned(id, owner), StageImportTerminal.ABORTED, owner);
+            } else {
+                advanceDiscovery(step, identity, owner);
+            }
+            return true;
+        }
+        var job = (StageImportJobStore.Job) poll;
         requireMode(job.submission());
         requireQualifiedTerminal(job);
         if (job.terminal().isPresent()) {
@@ -404,10 +414,6 @@ public final class StageImportJobService implements AutoCloseable {
             return false;
         }
         var identity = current(job.submission());
-        if (job.manifest().isEmpty()) {
-            advanceDiscovery(job, identity, owner);
-            return true;
-        }
         var manifest = job.manifest().orElseThrow();
         if (!governedImport() && recoverExactTerminal(job, manifest, identity, owner)) return true;
         if (!governedImport() && imports.observeFrozenExactIntent(manifest, identity, owner).isPresent()) {
@@ -485,34 +491,30 @@ public final class StageImportJobService implements AutoCloseable {
         return true;
     }
 
-    private void advanceDiscovery(StageImportJobStore.Job job, UserIdentity identity, ExecutionAnchor owner) {
-        UUID id = job.submission().importId();
-        if (job.cancelRequested()) {
-            finish(job, StageImportTerminal.ABORTED, owner);
-            return;
-        }
-        var seen = new HashSet<String>();
-        job.discovered().forEach(source -> seen.add(source.relativePath()));
-        var missing = job.submission().relativePaths().stream().filter(path -> !seen.contains(path)).findFirst();
-        Runnable reauthorize = () -> requireDiscoveryActor(identity, authority.currentDiscovery(job.submission()));
+    private void advanceDiscovery(StageImportJobStore.DiscoveryStep step, UserIdentity identity,
+            ExecutionAnchor owner) {
+        var submission = step.submission();
+        UUID id = submission.importId();
+        var missing = step.nextPath();
+        Runnable reauthorize = () -> requireDiscoveryActor(identity, authority.currentDiscovery(submission));
         if (missing.isEmpty()) {
             jobs.sealDiscovery(id, owner, reauthorize);
             return;
         }
         String path = missing.orElseThrow();
-        FileStat stat = discovery.head(job.submission(), path, identity);
+        FileStat stat = discovery.head(submission, path, identity);
         if (!path.equals(stat.path())) {
             throw new IllegalArgumentException("Stage discovery HEAD differs from the requested source");
         }
         var observed = stat.immutableVersionId() == null ? null
                 : new StageImportManifest.Source(path, stat.immutableVersionId(), stat.etag(), stat.size());
-        boolean rejected = observed == null || !job.submission().matchesExpectedSource(observed);
+        boolean rejected = observed == null || !submission.matchesExpectedSource(observed);
         // A blocked or in-flight Worker HEAD is not authorization to enroll its outcome.
         if (rejected) {
             jobs.rejectDiscovery(id, stat, owner, reauthorize);
             ownership.release(owner);
         } else {
-            jobs.discover(id, observed, owner, reauthorize);
+            jobs.checkpointDiscovery(id, observed, owner, reauthorize);
         }
     }
 
