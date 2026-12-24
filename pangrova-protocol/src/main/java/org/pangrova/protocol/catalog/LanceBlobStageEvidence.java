@@ -23,6 +23,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -31,7 +32,8 @@ import java.util.UUID;
  * This check neither enrolls an issuance nor assumes the original Arrow input can be replayed.
  */
 public final class LanceBlobStageEvidence {
-    private static final int MAX_MEMBERS = 258;
+    private static final int MAX_MEMBERS = 259;
+    private static final int MAX_DATA_MEMBERS = 256;
     private static final int MAX_ROWS = 4096;
     private static final int MAX_WIRE = 300 * 1024;
     private static final long MIB = 1024 * 1024L;
@@ -72,12 +74,19 @@ public final class LanceBlobStageEvidence {
      * neither the manifest itself nor its transaction is a data member in the read closure.
      */
     public record StageReceipts(ExactReceipt manifest, ExactReceipt transaction, List<ExactReceipt> dataAndMedia,
-            CatalogObjectMembership membership) {
+            CatalogObjectMembership membership, Optional<ExactReceipt> segmentManifest) {
+        /** Historical V1 and bounded producer-root-only receipts retain the same original meaning. */
+        public StageReceipts(ExactReceipt manifest, ExactReceipt transaction, List<ExactReceipt> dataAndMedia,
+                CatalogObjectMembership membership) {
+            this(manifest, transaction, dataAndMedia, membership, Optional.empty());
+        }
+
         public StageReceipts {
             Objects.requireNonNull(manifest);
             Objects.requireNonNull(transaction);
             dataAndMedia = List.copyOf(dataAndMedia);
             Objects.requireNonNull(membership);
+            Objects.requireNonNull(segmentManifest);
         }
     }
 
@@ -89,6 +98,7 @@ public final class LanceBlobStageEvidence {
         Objects.requireNonNull(receipts);
         ExactReceipt manifest = null;
         ExactReceipt transaction = null;
+        ExactReceipt segmentManifest = null;
         var selected = new ArrayList<Required>();
         var dataAndMedia = new ArrayList<ExactReceipt>();
         // Consume each receipt once, in the original SDK ordinal order. The sealed inventory is bounded.
@@ -112,6 +122,10 @@ public final class LanceBlobStageEvidence {
                 case TRANSACTION -> {
                     transaction = receipt;
                 }
+                case SEGMENT_MANIFEST -> {
+                    if (segmentManifest != null) throw new IllegalArgumentException("Duplicate segment manifest");
+                    segmentManifest = receipt;
+                }
                 case DATA, MEDIA -> {
                     selected.add(new Required(uri, target.sizeBytes()));
                     dataAndMedia.add(receipt);
@@ -123,15 +137,23 @@ public final class LanceBlobStageEvidence {
             throw new IllegalArgumentException("Unexpected durable staged member receipt");
         }
         var membership = CatalogObjectMembership.verifyExact(scope, selected.iterator(), dataAndMedia.iterator());
-        return new StageReceipts(manifest, transaction, dataAndMedia, membership);
+        return new StageReceipts(manifest, transaction, dataAndMedia, membership,
+                Optional.ofNullable(segmentManifest));
     }
 
     /** Original versioned inputs to an independent SDK candidate observation, not accepted read authority. */
     public record Candidate(LanceBlobStageInventory inventory, LanceReadObjectReceipt manifest,
             LanceReadObjectReceipt transaction, List<LanceReadObjectReceipt> dataAndMedia,
-            String membershipSha256) {
+            String membershipSha256, Optional<LanceReadObjectReceipt> segmentManifest) {
+        public Candidate(LanceBlobStageInventory inventory, LanceReadObjectReceipt manifest,
+                LanceReadObjectReceipt transaction, List<LanceReadObjectReceipt> dataAndMedia,
+                String membershipSha256) {
+            this(inventory, manifest, transaction, dataAndMedia, membershipSha256, Optional.empty());
+        }
+
         public Candidate {
             dataAndMedia = List.copyOf(dataAndMedia);
+            Objects.requireNonNull(segmentManifest);
         }
 
         public long version() { return inventory.getVersion(); }
@@ -149,6 +171,7 @@ public final class LanceBlobStageEvidence {
             switch (member.getRole()) {
                 case MANIFEST -> ordered.add(retained.manifest());
                 case TRANSACTION -> ordered.add(retained.transaction());
+                case SEGMENT_MANIFEST -> ordered.add(retained.segmentManifest().orElseThrow());
                 case DATA, MEDIA -> {
                     if (!data.hasNext()) {
                         throw new IllegalArgumentException("Missing retained candidate data receipt");
@@ -162,7 +185,8 @@ public final class LanceBlobStageEvidence {
             throw new IllegalArgumentException("Unexpected retained candidate data receipt");
         }
         var original = verifyReceipts(ordered.iterator());
-        if (!original.membership().digest(scope).equals(retained.membership().digest(scope))) {
+        if (!original.membership().digest(scope).equals(retained.membership().digest(scope))
+                || !original.segmentManifest().equals(retained.segmentManifest())) {
             throw new IllegalArgumentException("Retained candidate membership differs from its original receipts");
         }
         var root = scope.tableRoot();
@@ -170,7 +194,8 @@ public final class LanceBlobStageEvidence {
                 NativeDatasetReadReceiptCodec.encodeObject(root, original.transaction()),
                 original.dataAndMedia().stream()
                         .map(receipt -> NativeDatasetReadReceiptCodec.encodeObject(root, receipt)).toList(),
-                original.membership().digest(scope));
+                original.membership().digest(scope), original.segmentManifest()
+                        .map(receipt -> NativeDatasetReadReceiptCodec.encodeObject(root, receipt)));
     }
 
     /** Immutable identity and bounds of the actual Native invocation; never derived from its response. */
@@ -201,6 +226,10 @@ public final class LanceBlobStageEvidence {
                 || !inventory.getSemanticSchemaSha256().equals(parent.wire().getSemanticSchemaSha256())
                 || inventory.getBlobFieldIds(0) != parent.wire().getBlobFieldId()) {
             throw new IllegalArgumentException("Native Blob APPEND inventory differs from its accepted parent");
+        }
+        if (parent.wire().hasSegmentManifest() && inventory.getMembersList().stream()
+                .noneMatch(member -> member.getRole() == Member.Role.SEGMENT_MANIFEST)) {
+            throw new IllegalArgumentException("Blob APPEND cannot omit its original version segment manifest");
         }
         long bytes = parent.memberBytes();
         int count = parent.members().size();
@@ -330,7 +359,9 @@ public final class LanceBlobStageEvidence {
         long metadata = 0;
         int manifests = 0;
         int transactions = 0;
+        int segmentManifests = 0;
         int data = 0;
+        int dataAndMedia = 0;
         ByteString prior = ByteString.EMPTY;
         for (var member : report.getMembersList()) {
             var role = member.getRole();
@@ -356,11 +387,18 @@ public final class LanceBlobStageEvidence {
                     transactions++;
                     metadata += size;
                 }
+                case SEGMENT_MANIFEST -> {
+                    segmentManifests++;
+                    if (size > 1024) throw new IllegalArgumentException("Original segment manifest exceeds its bound");
+                    metadata += size;
+                }
                 case DATA -> {
                     data++;
+                    dataAndMedia++;
                     stage += size;
                 }
                 case MEDIA -> {
+                    dataAndMedia++;
                     stage += size;
                 }
                 default -> throw new IllegalArgumentException("Unknown SDK member role");
@@ -371,13 +409,22 @@ public final class LanceBlobStageEvidence {
             digest.update(member.getSha256().asReadOnlyByteBuffer());
             prior = bytes;
         }
-        if (manifests != 1 || transactions != 1 || data == 0 || stage > expected.stageBytes()
+        if (manifests != 1 || transactions != 1 || segmentManifests > 1
+                || (segmentManifests == 1 && !report.hasProducerSegmentSeal())
+                || data == 0 || dataAndMedia > MAX_DATA_MEMBERS || stage > expected.stageBytes()
                 || metadata > expected.metadataBytes() || stage + metadata != report.getTotalBytes()
                 || !MessageDigest.isEqual(digest.digest(), report.getInventorySha256().toByteArray())) {
             throw new IllegalArgumentException("Incomplete or inconsistent original staged Blob inventory");
         }
         return new LanceBlobStageEvidence(report, targets,
                 new CatalogObjectMembership.Scope(reservation.exactRevisionScopeSha256(), root));
+    }
+
+    static String segmentManifestPath(String intent, String sha256) {
+        if (!Sha256Digests.isSha256Hex(intent) || !Sha256Digests.isSha256Hex(sha256)) {
+            throw new IllegalArgumentException("Invalid original Blob segment manifest identity");
+        }
+        return "_pangrova/blob-segments/" + intent + "/" + sha256 + ".bin";
     }
 
     private static boolean matches(Member member, SourcePublicationReservation reservation, Expected expected) {
@@ -388,6 +435,8 @@ public final class LanceBlobStageEvidence {
                     + "-" + expected.transaction() + ".txn");
             case DATA -> path.startsWith("data/");
             case MEDIA -> path.startsWith("_blobs/");
+            case SEGMENT_MANIFEST -> path.equals(segmentManifestPath(reservation.fingerprint(),
+                    HexFormat.of().formatHex(member.getSha256().toByteArray())));
             default -> false;
         };
     }

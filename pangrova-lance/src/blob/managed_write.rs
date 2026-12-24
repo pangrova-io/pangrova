@@ -250,6 +250,12 @@ pub(crate) struct ManagedBlobMember {
     pub(crate) bytes: u64,
     pub(crate) sha256: [u8; 32],
 }
+pub(crate) struct PreparedBlobSegmentManifest {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) relative_path: String,
+    pub(crate) sha256: [u8; 32],
+}
+
 pub(crate) struct PreparedManagedBlob {
     pub(crate) manifest: Manifest,
     pub(crate) manifest_bytes: Vec<u8>,
@@ -260,6 +266,7 @@ pub(crate) struct PreparedManagedBlob {
     pub(crate) semantic_schema_sha256: [u8; 32],
     blob_field_ids: Vec<i32>,
     segment_roots: BTreeMap<i32, (u32, [u8; 32])>,
+    pub(crate) segment_manifest: Option<PreparedBlobSegmentManifest>,
     pub(crate) transaction_relative_path: String,
     pub(crate) transaction_bytes: Vec<u8>,
     pub(crate) transaction_sha256: [u8; 32],
@@ -857,6 +864,19 @@ async fn prepare_managed_blob_fields(
             .is_none_or(|observed| observed.as_slice() != facts.as_slice())) {
         return Err(invalid("Managed Blob actual payload or null/empty semantics differ from original input"));
     }
+    let segment_manifest = if let [field] = blob_field_ids.as_slice() {
+        let bytes = actual.segment_manifests.get(field).cloned()
+            .ok_or_else(|| invalid("Missing actual original segment manifest"))?;
+        let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+        let relative_path = format!("_pangrova/blob-segments/{intent_id}/{}.bin",
+            crate::write::write_identity::hex_digest(&sha256));
+        if (manifest_bytes.len() as u64).checked_add(transaction_bytes.len() as u64)
+                .and_then(|sum| sum.checked_add(bytes.len() as u64))
+                .is_none_or(|sum| sum > metadata_budget) {
+            return Err(invalid("Managed Blob segment manifest exceeds the original metadata grant"));
+        }
+        Some(PreparedBlobSegmentManifest { bytes, relative_path, sha256 })
+    } else { None };
     let reopened = actual.manifest;
     if reopened.schema.fields != manifest.schema.fields || reopened.schema.metadata != manifest.schema.metadata
         || reopened.fragments != manifest.fragments || reopened.version != manifest.version
@@ -866,6 +886,7 @@ async fn prepare_managed_blob_fields(
     Ok(PreparedManagedBlob {
         manifest: reopened, manifest_bytes, manifest_sha256, physical_schema_sha256, semantic_schema_sha256,
         blob_field_ids, segment_roots: actual.segment_roots,
+        segment_manifest,
         transaction_relative_path, transaction_bytes,
         transaction_sha256, members, objects, stage,
     })
@@ -958,6 +979,7 @@ pub(crate) struct ObservedManagedBlobCandidate {
     seals: BTreeMap<i32, [u8; 32]>,
     /// V2 root computed from the same actual independent payload observations.
     segment_roots: BTreeMap<i32, (u32, [u8; 32])>,
+    segment_manifests: BTreeMap<i32, Vec<u8>>,
     /// Stable ID of the first newly appended fact (zero for CREATE).
     first_row: u64,
     /// Only the newly admitted suffix, including explicit NULL witnesses.
@@ -993,6 +1015,16 @@ impl ObservedManagedBlobCandidate {
             .ok_or_else(|| invalid("Missing observed managed Blob segment root"))
     }
 
+    pub(crate) fn require_segment_manifest(&self, field: i32, bytes: &[u8]) -> Result<()> {
+        if self.segment_manifests.get(&field).is_none_or(|expected| expected.as_slice() != bytes) {
+            return Err(invalid("Retained managed Blob segment manifest differs from actual stable rows"));
+        }
+        if !super::segment_manifest::verify(bytes, field, self.manifest.next_row_id, self.segment_root(field)?) {
+            return Err(invalid("Invalid retained managed Blob segment manifest"));
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn rows_sha256(rows: &[Option<MediaFact>]) -> [u8; 32] {
         let mut hash = start_rows_sha256(rows.len() as u64);
@@ -1001,6 +1033,14 @@ impl ObservedManagedBlobCandidate {
         }
         hash.finalize().into()
     }
+}
+
+pub(crate) fn require_parent_segment_manifest(bytes: &[u8], field: i32, rows: u64,
+        root: (u32, [u8; 32])) -> Result<()> {
+    if !super::segment_manifest::verify(bytes, field, rows, root) {
+        return Err(invalid("Original Blob parent segment manifest differs from its retained root"));
+    }
+    Ok(())
 }
 
 /// Independent official SDK read of a complete exact candidate. This owner
@@ -1168,6 +1208,9 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
         super::row_segment_seal::RowSegmentSeal::new(field, original.rows)
             .map(|seal| (field, seal)).ok_or_else(|| invalid("Invalid managed Blob segment extent"))
     }).collect::<Result<BTreeMap<_, _>>>()?;
+    let mut segments = original.blob_field_ids.iter().map(|&field| {
+        (field, Vec::with_capacity(original.rows.div_ceil(256) as usize))
+    }).collect::<BTreeMap<_, _>>();
     let mut inherited = parent.map(|prior| (prior.field_id, start_rows_sha256(preceding_rows)));
     let mut inherited_segments = parent.filter(|prior| prior.segment_root.is_some()).map(|prior| {
         super::row_segment_seal::RowSegmentSeal::new(prior.field_id, preceding_rows)
@@ -1215,8 +1258,10 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
             update_rows_sha256(seals.get_mut(&field)
                 .ok_or_else(|| invalid("Missing observed managed Blob field seal"))?, &fact);
             let segment_fact = fact.as_ref().map(|value| (value.size, &value.digest));
-            segment_roots.get_mut(&field).and_then(|seal| seal.push(segment_fact))
-                .ok_or_else(|| invalid("Observed managed Blob segment extent differs"))?;
+            if let Some(segment) = segment_roots.get_mut(&field).and_then(|seal| seal.push_segment(segment_fact))
+                    .ok_or_else(|| invalid("Observed managed Blob segment extent differs"))? {
+                segments.get_mut(&field).ok_or_else(|| invalid("Missing original segment field"))?.push(segment);
+            }
             if id < preceding_rows {
                 if let Some((parent_field, hash)) = inherited.as_mut() {
                     if field == *parent_field {
@@ -1252,7 +1297,13 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
     let segment_roots = segment_roots.into_iter().map(|(field, seal)| seal.finish()
         .map(|root| (field, root)).ok_or_else(|| invalid("Incomplete observed managed Blob segment root")))
         .collect::<Result<BTreeMap<_, _>>>()?;
-    Ok(ObservedManagedBlobCandidate { manifest: actual, seals, segment_roots, first_row: preceding_rows, media })
+    let segment_manifests = segments.into_iter().map(|(field, facts)| {
+        let root = *segment_roots.get(&field).ok_or_else(|| invalid("Missing observed segment root"))?;
+        super::segment_manifest::encode(field, original.rows, &facts, root)
+            .map(|bytes| (field, bytes)).ok_or_else(|| invalid("Invalid observed segment manifest"))
+    }).collect::<Result<BTreeMap<_, _>>>()?;
+    Ok(ObservedManagedBlobCandidate { manifest: actual, seals, segment_roots, segment_manifests,
+        first_row: preceding_rows, media })
 }
 
 #[cfg(test)]

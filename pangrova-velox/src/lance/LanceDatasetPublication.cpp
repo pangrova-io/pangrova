@@ -1433,7 +1433,7 @@ proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandi
       inventory.rows() > 0 && inventory.rows() <= 4096 &&
       selection.retirement_response_sha256().size() == 32 && selection.metadata_budget_bytes() >= 64 * 1024 &&
       selection.metadata_budget_bytes() <= 8 * 1024 * 1024 && selection.data_and_media_size() > 0 &&
-      selection.data_and_media_size() <= 256 && inventory.members_size() == selection.data_and_media_size() + 2,
+      selection.data_and_media_size() <= 256 && inventory.members_size() == selection.data_and_media_size() + 2 + (selection.has_segment_manifest() ? 1 : 0),
       "Blob candidate observation requires bounded original retained stage");
   proto::LanceBlobCandidateObserveResult result;
   if (stage.dataset_uri().starts_with("oss://")) {

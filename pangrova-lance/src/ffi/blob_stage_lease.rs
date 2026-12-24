@@ -467,6 +467,8 @@ mod tests {
                 2 => assert!(path.starts_with("_transactions/0-")),
                 3 => assert!(path.starts_with("data/")),
                 4 => assert!(path.starts_with("_blobs/")),
+                5 => assert_eq!(path, format!("_pangrova/blob-segments/{}/{}.bin",
+                    "77".repeat(32), crate::write::write_identity::hex_digest(&member.sha256))),
                 other => panic!("unknown member role {other}"),
             }
             let mut data = Sha256::new();
@@ -478,6 +480,11 @@ mod tests {
                 offset += n as u64;
             }
             assert_eq!(<[u8; 32]>::from(data.finalize()), member.sha256);
+            if member.role == 5 {
+                assert!(member.size <= 1024);
+                crate::blob::managed_write::require_parent_segment_manifest(
+                    &window[..member.size as usize], expected_id, 4, (segment_count, segment_root)).unwrap();
+            }
             inventory.update(member.role.to_be_bytes());
             inventory.update((path.len() as u32).to_be_bytes());
             inventory.update(path.as_bytes());
@@ -485,7 +492,7 @@ mod tests {
             inventory.update(member.sha256);
             total += member.size;
         }
-        assert_eq!(roles, BTreeSet::from([1, 2, 3, 4]));
+        assert_eq!(roles, BTreeSet::from([1, 2, 3, 4, 5]));
         assert_eq!(<[u8; 32]>::from(inventory.finalize()), info.inventory_sha256);
         assert_eq!(total, info.total_bytes);
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);

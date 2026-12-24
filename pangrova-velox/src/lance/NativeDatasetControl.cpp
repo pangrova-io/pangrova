@@ -413,13 +413,30 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStageMember(
     if (stage.execution_id().empty() || stage.invocation_id().size() != 32 || stage.request_sha256().size() != 32 ||
         stage.publication_intent_sha256().size() != 32 || stage.exact_revision_scope_sha256().size() != 32 ||
         stage.security().tenant_id().empty() || stage.control_epoch() == 0 || !stage.has_execution_owner() ||
-        stage.has_input() || !stage.retirement_response_sha256().empty() || request.ordinal() >= 258 ||
+        stage.has_input() || !stage.retirement_response_sha256().empty() || request.ordinal() >= 259 ||
         request.inventory_sha256().size() != 32 || member.sha256().size() != 32 || member.size_bytes() == 0 ||
-        member.size_bytes() > lance::detail::kMaxSinglePut || member.role() < 1 || member.role() > 4 ||
+        member.size_bytes() > lance::detail::kMaxSinglePut || member.role() < 1 || member.role() > 5 ||
         request.has_acknowledged_revision() != (type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY)) {
       throw std::invalid_argument("Original Blob member requires its authentic sealed ordinal and scope");
     }
     lance::detail::requireMemberPath(member.relative_path());
+    if (member.role() == proto::LanceBlobStageInventory::Member::SEGMENT_MANIFEST) {
+      const auto hex = [](std::string_view bytes) {
+        std::string result;
+        result.reserve(bytes.size() * 2);
+        constexpr std::string_view digits = "0123456789abcdef";
+        for (unsigned char byte : bytes) {
+          result.push_back(digits[byte >> 4]);
+          result.push_back(digits[byte & 15]);
+        }
+        return result;
+      };
+      if (member.size_bytes() > 1024 ||
+          member.relative_path() != "_pangrova/blob-segments/" + hex(stage.publication_intent_sha256())
+              + "/" + hex(member.sha256()) + ".bin") {
+        throw std::invalid_argument("Original Blob segment manifest differs from its sealed identity");
+      }
+    }
     const auto& root = stage.dataset_uri();
     const auto uri = root + "/" + member.relative_path();
     const bool oss = root.starts_with("oss://");

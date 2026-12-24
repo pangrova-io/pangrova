@@ -310,6 +310,43 @@ class LanceBlobStageEvidenceTest {
                 seal.toBuilder().setUnknownFields(unknown).build())).isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void retainsOnlyOneExactSegmentMetadataReceiptWithoutChangingDataMembership() {
+        var original = original();
+        String text = "fixture-only manifest";
+        String sha = HexFormat.of().formatHex(Sha256Digests.sha256().digest(text.getBytes(StandardCharsets.UTF_8)));
+        var role = Member.Role.SEGMENT_MANIFEST;
+        var sidecar = member(role, LanceBlobStageEvidence.segmentManifestPath(ID, sha), text);
+        var with = original.toBuilder().setProducerSegmentSeal(
+                org.pangrova.protocol.v2.LanceBlobRowSegmentSeal.newBuilder()
+                        .setFormatVersion(2).setSegmentCount(1).setRootSha256(bytes("1e".repeat(32))));
+        var members = new ArrayList<>(original.getMembersList());
+        members.add(sidecar);
+        members.sort(java.util.Comparator.comparing(Member::getRelativePath));
+        with.clearMembers().addAllMembers(members).setTotalBytes(original.getTotalBytes() + sidecar.getSizeBytes());
+        var digest = Sha256Digests.sha256();
+        digest.update("pangrova.lance.managed-blob.members.v1\0".getBytes(StandardCharsets.UTF_8));
+        digest.update(java.nio.ByteBuffer.allocate(4).putInt(members.size()).array());
+        for (var member : members) {
+            var path = member.getRelativePathBytes();
+            digest.update(java.nio.ByteBuffer.allocate(8).putInt(member.getRoleValue()).putInt(path.size()).array());
+            digest.update(path.asReadOnlyByteBuffer());
+            digest.update(java.nio.ByteBuffer.allocate(8).putLong(member.getSizeBytes()).array());
+            digest.update(member.getSha256().asReadOnlyByteBuffer());
+        }
+        with.setInventorySha256(ByteString.copyFrom(digest.digest()));
+        var evidence = verify(with.build());
+        var retained = evidence.verifyReceipts(receipts(evidence).iterator());
+        assertThat(retained.segmentManifest()).isPresent();
+        assertThat(retained.dataAndMedia()).hasSize(2);
+        var candidate = evidence.candidate(retained);
+        assertThat(candidate.segmentManifest()).isPresent();
+        assertThat(LanceBlobCandidateCodec.selection(candidate, GRANT, new byte[] {1})
+                .wireSelection().hasSegmentManifest()).isTrue();
+        assertThatThrownBy(() -> verify(with.clone().clearProducerSegmentSeal().build()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static List<ExactReceipt> receipts(LanceBlobStageEvidence evidence) {
         var receipts = new ArrayList<ExactReceipt>();
         for (var member : evidence.inventory().getMembersList()) {

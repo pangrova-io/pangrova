@@ -487,14 +487,22 @@ Lance's Blob v2 encoding). Each segment covers exactly 256 stable-ID facts,
 except the final partial segment; null and present empty media remain distinct.
 The original producer records the locally reopened count and 32-byte root
 in its existing canonical stage inventory; the independent retained observer
-must reproduce it from the actual provider-qualified payloads. No per-row or
-per-segment metastore records are added. The original whole-row V1 seal remains mandatory. APPEND
+must reproduce it from the actual provider-qualified payloads. Newly produced
+versions also transfer one bounded content-addressed segment manifest through
+the same original per-member stage and independently verified exact-version
+receipt. Its binary encoding contains only the field ID, row extent, ordered
+segment descriptors and root, not media bytes. It is metadata, not a Lance
+DATA member; it consumes the existing metadata budget and has at most sixteen
+descriptors under the unchanged row cap. No per-row or per-segment metastore
+records are added. The original whole-row V1 seal remains mandatory. APPEND
 independently reopens and verifies the complete retained parent and its original
-V1 seal; if the prior receipt contains the segment root, it must match the
-same inherited payload observations. Previous V1-only receipts remain
-readable. This does not increase the row or any byte bound, skip inherited
-payload reads, or authorize a new object, write or read lease. It is not a
-claim of scalable append beyond the original qualified profile.
+V1 seal; if the prior receipt contains the segment root or exact manifest, it
+must match the same inherited payload observations. Previous V1-only and
+root-only receipts remain readable. The original version retirement governs
+its exact metadata manifest along with the original manifest and transaction,
+without releasing inherited DATA or MEDIA. This does not increase the row or
+any byte bound, skip inherited payload reads, or create a new authority or
+lease. It is not a claim of scalable append beyond the original qualified profile.
 
 Enable `worker.native.cache.enabled` and set `worker.native.cache.artifact-path`
 on each Worker that prepares writes. The tenant allowance must fit all elected

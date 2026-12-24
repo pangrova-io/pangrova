@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+use futures::StreamExt;
 use object_store::path::Path;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -26,6 +27,7 @@ use crate::{
     blob::retained_source::{digest32, joined_source, joined_source_at, manifest_input, RetainedSource},
     blob::managed_write::{digest_object_window, observe_managed_blob_candidate_with_parent,
         ManagedBlobCandidateExpectation, ManagedBlobParent, ManagedBlobParentExpectation, ObservedManagedBlobCandidate,
+        require_parent_segment_manifest,
         ResolvedManagedBlobSource, RetainedBlobAppendInput},
     table::managed_reference::{lance_object_membership_digest, remaining_commit_time, validate, validate_joined_ordinary, ordinary_provider},
     table::snapshot::{PartitionObjectRequirement, PreparedBlob, ReadMembership, SnapshotReadInput, SnapshotReadSession, MAX_DECODED_BYTES},
@@ -495,6 +497,43 @@ fn observed_field_rows(observation: &ObservedManagedBlobCandidate) -> Result<Vec
     }).collect()
 }
 
+async fn read_segment_manifest(object: &ExactObject) -> Result<Vec<u8>, String> {
+    if object.size() == 0 || object.size() > 1024 {
+        return Err("Original Blob segment manifest exceeds its bounded metadata extent".into());
+    }
+    let mut stream = object.stream_range(0..object.size(), object.size() as usize).await
+        .map_err(|error| error.to_string())?;
+    let mut bytes = Vec::with_capacity(object.size() as usize);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| error.to_string())?;
+        if bytes.len().checked_add(chunk.len()).is_none_or(|end| end > object.size() as usize) {
+            return Err("Original Blob segment manifest exceeds its exact retained extent".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() as u64 != object.size() {
+        return Err("Original Blob segment manifest is truncated".into());
+    }
+    Ok(bytes)
+}
+
+fn segment_manifest_path(intent: &str, sha: &[u8; 32]) -> String {
+    format!("_pangrova/blob-segments/{intent}/{}.bin", crate::write::write_identity::hex_digest(sha))
+}
+
+fn validate_parent_segment_receipt(base: &LanceBlobAppendBase, receipt: &LanceReadObjectReceipt,
+        object: &ExactObject, bytes: &[u8], intent: &str, field: i32) -> Result<(), String> {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    if receipt.relative_path != segment_manifest_path(intent, &digest)
+        || digest32(receipt.content_sha256.as_ref())? != digest
+        || receipt.revision.as_ref().and_then(|revision| revision.size_bytes) != Some(object.size()) {
+        return Err("Original Blob parent segment receipt differs from its exact bytes".into());
+    }
+    require_parent_segment_manifest(bytes, field, base.rows,
+        original_segment_root(base)?.ok_or("Missing retained parent segment root")?)
+        .map_err(|error| error.to_string())
+}
+
 /// Decode only the optional segment commitment from the original retained parent receipt.
 fn original_segment_root(base: &LanceBlobAppendBase) -> Result<Option<(u32, [u8; 32])>, String> {
     base.field_segment_seal.as_ref().map(|seal| {
@@ -552,6 +591,14 @@ pub(crate) async fn reopen_blob_append_parent(
             return Err("Blob APPEND parent differs from its exact retained bytes".into());
         }
     }
+    if let Some(receipt) = base.segment_manifest.as_ref() {
+        let exact = source.open(receipt).await?;
+        if manifest.size().checked_add(exact.size()).filter(|size| *size <= metadata_budget).is_none() {
+            return Err("Original Blob parent metadata exceeds its existing budget".into());
+        }
+        let bytes = read_segment_manifest(&exact).await?;
+        validate_parent_segment_receipt(base, receipt, &exact, &bytes, &accepted.membership_id, field_id)?;
+    }
     let original = ManagedBlobParentExpectation {
         membership: &accepted.membership_id, version: accepted.version, rows: base.rows,
         manifest_sha256: digest32(accepted.manifest_sha256.as_ref())?,
@@ -603,10 +650,12 @@ pub(crate) async unsafe fn reopen_oss_blob_append_parent(
     }
     let mut roster = vec![original_manifest];
     roster.extend(selected.objects.iter());
+    if let Some(receipt) = base.segment_manifest.as_ref() { roster.push(receipt); }
     if owners.len() != roster.len() {
         return Err("Original OSS Blob APPEND requires its exact finite parent roster".into());
     }
-    let source = unsafe { NativeJoinedBlobSource::take_root(dataset_uri, scope, &roster, owners, task, 256) }?;
+    let source = unsafe { NativeJoinedBlobSource::take_root(dataset_uri, scope, &roster, owners, task,
+        256 + usize::from(base.segment_manifest.is_some())) }?;
     let manifest = source.open(original_manifest).await?;
     let mut receipts = HashMap::new();
     let mut total = 0u64;
@@ -624,6 +673,14 @@ pub(crate) async unsafe fn reopen_oss_blob_append_parent(
             || receipts.insert((None, exact.location().clone()), exact).is_some() {
             return Err("Blob APPEND parent differs from its exact retained bytes".into());
         }
+    }
+    if let Some(receipt) = base.segment_manifest.as_ref() {
+        let exact = source.open(receipt).await?;
+        if manifest.size().checked_add(exact.size()).filter(|size| *size <= metadata_budget).is_none() {
+            return Err("Original Blob parent metadata exceeds its existing budget".into());
+        }
+        let bytes = read_segment_manifest(&exact).await?;
+        validate_parent_segment_receipt(base, receipt, &exact, &bytes, &accepted.membership_id, field_id)?;
     }
     let original = ManagedBlobParentExpectation {
         membership: &accepted.membership_id, version: accepted.version, rows: base.rows,
@@ -687,6 +744,7 @@ async fn run_candidate(
         || selection.metadata_budget_bytes < 64 * 1024 || selection.metadata_budget_bytes > 8 * MIB
         || selection.data_and_media.is_empty() || selection.data_and_media.len() > 256
         || inventory.members.len() != selection.data_and_media.len() + 2
+            + usize::from(selection.segment_manifest.is_some())
     {
         return Err("Invalid bounded original managed Blob candidate selection".into());
     }
@@ -709,6 +767,7 @@ async fn run_candidate(
         let mut transaction = None;
         let mut manifest_sha = None;
         let mut transaction_sha = None;
+        let mut segment_manifest = None;
         let mut metadata_bytes = 0_u64;
         let mut data_bytes = 0_u64;
         let mut selected = selection.data_and_media.iter();
@@ -723,6 +782,7 @@ async fn run_candidate(
             let receipt = match role {
                 Role::Manifest => selection.manifest.as_ref().ok_or("Missing original manifest receipt")?,
                 Role::Transaction => selection.transaction.as_ref().ok_or("Missing original transaction receipt")?,
+                Role::SegmentManifest => selection.segment_manifest.as_ref().ok_or("Missing original segment manifest receipt")?,
                 Role::Data | Role::Media => selected.next().ok_or("Missing original data/media receipt")?,
                 _ => return Err("Invalid original Blob candidate member role".into()),
             };
@@ -734,7 +794,11 @@ async fn run_candidate(
             let exact = source.open(receipt).await?;
             // One bounded mebibyte avoids per-64 KiB backend calls for
             // large staged carriers, retaining the existing joined range grant.
-            let digest = digest_object_window(&exact, MIB as usize).await.map_err(|error| error.to_string())?;
+            let segment_bytes = if role == Role::SegmentManifest { Some(read_segment_manifest(&exact).await?) }
+                else { None };
+            let digest: [u8; 32] = if let Some(bytes) = segment_bytes.as_ref() {
+                Sha256::digest(bytes).into()
+            } else { digest_object_window(&exact, MIB as usize).await.map_err(|error| error.to_string())? };
             if digest != sha(&member.sha256)? || exact.size() != member.size_bytes {
                 return Err("Retained candidate actual content differs from original SDK member".into());
             }
@@ -754,6 +818,14 @@ async fn run_candidate(
                     transaction_sha = Some(digest);
                     metadata_bytes += member.size_bytes;
                 }
+                Role::SegmentManifest => {
+                    if receipt.relative_path != segment_manifest_path(&intent, &digest)
+                        || inventory.producer_segment_seal.is_none()
+                        || segment_manifest.replace(segment_bytes.ok_or("Missing segment manifest bytes")?).is_some() {
+                        return Err("Invalid original retained segment manifest".into());
+                    }
+                    metadata_bytes += member.size_bytes;
+                }
                 Role::Data | Role::Media => {
                     data_bytes += member.size_bytes;
                     if objects.insert((None, exact.location().clone()), exact).is_some() {
@@ -764,7 +836,9 @@ async fn run_candidate(
             }
         }
         let observed_inventory: [u8; 32] = seal.finalize().into();
-        if selected.next().is_some() || metadata_bytes > selection.metadata_budget_bytes
+        if selected.next().is_some() || segment_manifest.is_some() != selection.segment_manifest.is_some()
+            || selection.append_base.as_ref().is_some_and(|base| base.segment_manifest.is_some() && segment_manifest.is_none())
+            || metadata_bytes > selection.metadata_budget_bytes
             || data_bytes == 0 || data_bytes > 256 * MIB
             || metadata_bytes + data_bytes != inventory.total_bytes
             || observed_inventory != sha(&inventory.inventory_sha256)? {
@@ -790,6 +864,10 @@ async fn run_candidate(
         let observation = observe_managed_blob_candidate_with_parent(&source.root,
             manifest.ok_or("Missing observed manifest")?, transaction.ok_or("Missing observed transaction")?,
             objects, &original, parent.as_ref()).await.map_err(|error| error.to_string())?;
+        if let Some(bytes) = segment_manifest.as_ref() {
+            observation.require_segment_manifest(inventory.blob_field_ids[0], bytes)
+                .map_err(|error| error.to_string())?;
+        }
         if let Some(file) = selection.retained_file.as_ref() {
             let base = selection.append_base.as_ref().ok_or("Missing retained FILE APPEND parent")?;
             let source = file.source_snapshot.as_ref().ok_or("Missing retained FILE source")?;
@@ -874,6 +952,7 @@ fn validate_initial_oss_candidate(request: &LanceBlobCandidateObserveRequest) ->
         || selection.metadata_budget_bytes < 64 * 1024 || selection.metadata_budget_bytes > 8 * MIB
         || selection.data_and_media.is_empty() || selection.data_and_media.len() > 256
         || inventory.members.len() != selection.data_and_media.len() + 2
+            + usize::from(selection.segment_manifest.is_some())
     {
         return Err("Invalid bounded original managed Blob candidate selection".into());
     }
@@ -919,6 +998,7 @@ fn validate_oss_append_candidate(request: &LanceBlobCandidateObserveRequest, ret
         || selection.metadata_budget_bytes < 64 * 1024 || selection.metadata_budget_bytes > 8 * MIB
         || selection.data_and_media.is_empty() || selection.data_and_media.len() > 256
         || inventory.members.len() != selection.data_and_media.len() + 2
+            + usize::from(selection.segment_manifest.is_some())
     {
         return Err("Invalid bounded original managed Blob candidate selection".into());
     }
@@ -959,6 +1039,7 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
     let mut transaction = None;
     let mut manifest_sha = None;
     let mut transaction_sha = None;
+        let mut segment_manifest = None;
     let mut metadata_bytes = 0_u64;
     let mut data_bytes = 0_u64;
     let mut selected = selection.data_and_media.iter();
@@ -973,6 +1054,7 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
         let receipt = match role {
             Role::Manifest => selection.manifest.as_ref().ok_or("Missing original manifest receipt")?,
             Role::Transaction => selection.transaction.as_ref().ok_or("Missing original transaction receipt")?,
+                Role::SegmentManifest => selection.segment_manifest.as_ref().ok_or("Missing original segment manifest receipt")?,
             Role::Data | Role::Media => selected.next().ok_or("Missing original data/media receipt")?,
             _ => return Err("Invalid original Blob candidate member role".into()),
         };
@@ -984,7 +1066,11 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
         let exact = source.open(receipt).await?;
         // One bounded mebibyte avoids per-64 KiB backend calls for
         // large staged carriers, retaining the existing joined range grant.
-        let digest = digest_object_window(&exact, MIB as usize).await.map_err(|error| error.to_string())?;
+        let segment_bytes = if role == Role::SegmentManifest { Some(read_segment_manifest(&exact).await?) }
+                else { None };
+            let digest: [u8; 32] = if let Some(bytes) = segment_bytes.as_ref() {
+                Sha256::digest(bytes).into()
+            } else { digest_object_window(&exact, MIB as usize).await.map_err(|error| error.to_string())? };
         if digest != sha(&member.sha256)? || exact.size() != member.size_bytes {
             return Err("Retained candidate actual content differs from original SDK member".into());
         }
@@ -1004,6 +1090,14 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
                 transaction_sha = Some(digest);
                 metadata_bytes += member.size_bytes;
             }
+            Role::SegmentManifest => {
+                if receipt.relative_path != segment_manifest_path(&intent, &digest)
+                    || inventory.producer_segment_seal.is_none()
+                    || segment_manifest.replace(segment_bytes.ok_or("Missing segment manifest bytes")?).is_some() {
+                    return Err("Invalid original retained segment manifest".into());
+                }
+                metadata_bytes += member.size_bytes;
+            }
             Role::Data | Role::Media => {
                 data_bytes += member.size_bytes;
                 if objects.insert((None, exact.location().clone()), exact).is_some() {
@@ -1014,7 +1108,9 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
         }
     }
     let observed_inventory: [u8; 32] = seal.finalize().into();
-    if selected.next().is_some() || metadata_bytes > selection.metadata_budget_bytes
+    if selected.next().is_some() || segment_manifest.is_some() != selection.segment_manifest.is_some()
+            || selection.append_base.as_ref().is_some_and(|base| base.segment_manifest.is_some() && segment_manifest.is_none())
+            || metadata_bytes > selection.metadata_budget_bytes
         || data_bytes == 0 || data_bytes > 256 * MIB
         || metadata_bytes + data_bytes != inventory.total_bytes
         || observed_inventory != sha(&inventory.inventory_sha256)? {
@@ -1032,6 +1128,10 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
     let observation = observe_managed_blob_candidate_with_parent(source.root(),
         manifest.ok_or("Missing observed manifest")?, transaction.ok_or("Missing observed transaction")?,
         objects, &original, parent).await.map_err(|error| error.to_string())?;
+    if let Some(bytes) = segment_manifest.as_ref() {
+        observation.require_segment_manifest(inventory.blob_field_ids[0], bytes)
+            .map_err(|error| error.to_string())?;
+    }
     if let Some(media) = selection.retained_media.as_ref() {
         let stage = request.stage.as_ref().ok_or("Missing original Blob invocation")?;
         let base = selection.append_base.as_ref().ok_or("Missing original retained media parent")?;
@@ -1458,7 +1558,7 @@ pub unsafe extern "C" fn lance_ffi_oss_blob_observe_candidate_from_joined(
     ffi(-1, || {
         let request: LanceBlobCandidateObserveRequest = unsafe { decode_request(bytes, len, out) }?;
         validate_initial_oss_candidate(&request)?;
-        if owners.is_null() || count < 3 || count > 258 {
+        if owners.is_null() || count < 3 || count > 259 {
             return Err("Original OSS Blob candidate requires its bounded verified receipt roster".into());
         }
         let slots = unsafe { std::slice::from_raw_parts_mut(owners, count) };
@@ -1467,11 +1567,12 @@ pub unsafe extern "C" fn lance_ffi_oss_blob_observe_candidate_from_joined(
         let mut receipts = vec![selection.manifest.as_ref().ok_or("Missing original manifest")?,
             selection.transaction.as_ref().ok_or("Missing original transaction")?];
         receipts.extend(selection.data_and_media.iter());
+        if let Some(receipt) = selection.segment_manifest.as_ref() { receipts.push(receipt); }
         let task = Arc::new(JoinedReadTask::default());
         let result = complete_command(stage.deadline_epoch_ms, async {
             let result = async {
                 let source = unsafe { NativeJoinedBlobSource::take_root(&stage.dataset_uri,
-                    &stage.exact_revision_scope_sha256, &receipts, slots, task.clone(), 258) }?;
+                    &stage.exact_revision_scope_sha256, &receipts, slots, task.clone(), 258 + usize::from(selection.segment_manifest.is_some())) }?;
                 observe_initial_oss_candidate(&source, &request).await
             }.await;
             task.close().await.map_err(|error| error.to_string())?;
@@ -1510,8 +1611,8 @@ unsafe fn observe_oss_append_joined(
     ffi(-1, || {
         let request: LanceBlobCandidateObserveRequest = unsafe { decode_request(bytes, len, out) }?;
         validate_oss_append_candidate(&request, retained)?;
-        if parent_owners.is_null() || parent_count < 2 || parent_count > 256
-            || candidate_owners.is_null() || candidate_count < 3 || candidate_count > 258 {
+        if parent_owners.is_null() || parent_count < 2 || parent_count > 257
+            || candidate_owners.is_null() || candidate_count < 3 || candidate_count > 259 {
             return Err("Original OSS Blob APPEND candidate requires its two bounded verified rosters".into());
         }
         let parent_slots = unsafe { std::slice::from_raw_parts_mut(parent_owners, parent_count) };
@@ -1522,13 +1623,14 @@ unsafe fn observe_oss_append_joined(
         let mut receipts = vec![selection.manifest.as_ref().ok_or("Missing original manifest")?,
             selection.transaction.as_ref().ok_or("Missing original transaction")?];
         receipts.extend(selection.data_and_media.iter());
+        if let Some(receipt) = selection.segment_manifest.as_ref() { receipts.push(receipt); }
         let task = Arc::new(JoinedReadTask::default());
         let result = complete_command(stage.deadline_epoch_ms, async {
             let result = async {
                 let (parent, _parent_source) = unsafe { reopen_oss_blob_append_parent(base, parent_slots,
                     task.clone(), selection.metadata_budget_bytes).await }?;
                 let source = unsafe { NativeJoinedBlobSource::take_root(&stage.dataset_uri,
-                    &stage.exact_revision_scope_sha256, &receipts, candidate_slots, task.clone(), 258) }?;
+                    &stage.exact_revision_scope_sha256, &receipts, candidate_slots, task.clone(), 258 + usize::from(selection.segment_manifest.is_some())) }?;
                 observe_oss_candidate(&source, &request, Some(&parent)).await
             }.await;
             task.close().await.map_err(|error| error.to_string())?;
@@ -1705,7 +1807,7 @@ mod original_append_owner_tests {
                     objects, selected_membership_sha256: Some(membership.clone()),
                     complete_membership_sha256: Some(membership), physical_projection: vec![],
                 }), rows: 4, semantic_schema_sha256: old.semantic_schema_sha256.to_vec(),
-                blob_field_id: Some(old.qualified_blob_field_id().unwrap()), field_rows_sha256: original_row_facts().to_vec(), field_segment_seal: None,
+                blob_field_id: Some(old.qualified_blob_field_id().unwrap()), field_rows_sha256: original_row_facts().to_vec(), field_segment_seal: None, segment_manifest: None,
             };
             let selected = base.receipts.as_ref().unwrap();
             let mut receipts = vec![selected.manifest.as_ref().unwrap()];

@@ -17,6 +17,7 @@ pub(crate) enum MemberRole {
     Transaction = 2,
     Data = 3,
     Media = 4,
+    SegmentManifest = 5,
 }
 
 pub(crate) struct Member {
@@ -62,6 +63,16 @@ impl LanceCBlobStage {
                 sha256: prepared.transaction_sha256,
             },
         });
+        if let Some(segment_manifest) = prepared.segment_manifest.as_ref() {
+            members.push(Member {
+                role: MemberRole::SegmentManifest,
+                fact: ManagedBlobMember {
+                    relative_path: segment_manifest.relative_path.clone(),
+                    bytes: segment_manifest.bytes.len() as u64,
+                    sha256: segment_manifest.sha256,
+                },
+            });
+        }
         members.sort_by(|left, right| left.fact.relative_path.cmp(&right.fact.relative_path));
         if members.windows(2).any(|pair| pair[0].fact.relative_path == pair[1].fact.relative_path) {
             return Err("Duplicate managed Blob stage member".into());
@@ -112,6 +123,8 @@ impl LanceCBlobStage {
         let direct = match member.role {
             MemberRole::Manifest => Some(&self.prepared.manifest_bytes),
             MemberRole::Transaction => Some(&self.prepared.transaction_bytes),
+            MemberRole::SegmentManifest => Some(&self.prepared.segment_manifest.as_ref()
+                .ok_or("Missing original segment manifest member")?.bytes),
             MemberRole::Data | MemberRole::Media => None,
         };
         if let Some(direct) = direct {

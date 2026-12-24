@@ -3,9 +3,17 @@
 
 use sha2::{Digest, Sha256};
 
-const SEGMENT_ROWS: u64 = 256;
+pub(super) const SEGMENT_ROWS: u64 = 256;
 const SEGMENT_DOMAIN: &[u8] = b"pangrova.lance.managed-blob.segment.v2\0";
-const ROOT_DOMAIN: &[u8] = b"pangrova.lance.managed-blob.segment-root.v2\0";
+pub(super) const ROOT_DOMAIN: &[u8] = b"pangrova.lance.managed-blob.segment-root.v2\0";
+
+/// One completed stable-ID segment fact. It never contains media payload bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SegmentFact {
+    pub(super) first: u64,
+    pub(super) rows: u32,
+    pub(super) sha256: [u8; 32],
+}
 
 /// Bounded independent accumulator: only the current segment and root hash
 /// are retained, regardless of the observed row count.
@@ -32,6 +40,12 @@ impl RowSegmentSeal {
     }
 
     pub(super) fn push(&mut self, fact: Option<(u64, &[u8; 32])>) -> Option<()> {
+        self.push_segment(fact).map(|_| ())
+    }
+
+    /// Return exactly one completed segment so the original producer may stream a version manifest.
+    pub(super) fn push_segment(&mut self, fact: Option<(u64, &[u8; 32])>)
+            -> Option<Option<SegmentFact>> {
         if self.next >= self.rows { return None; }
         let start = self.next - self.next % SEGMENT_ROWS;
         let count = (self.rows - start).min(SEGMENT_ROWS) as u32;
@@ -55,11 +69,13 @@ impl RowSegmentSeal {
         self.next += 1;
         if self.next - start == u64::from(count) {
             let hash = self.segment.take()?;
+            let sha256: [u8; 32] = hash.finalize().into();
             self.root.update(start.to_be_bytes());
             self.root.update(count.to_be_bytes());
-            self.root.update(hash.finalize());
+            self.root.update(sha256);
+            return Some(Some(SegmentFact { first: start, rows: count, sha256 }));
         }
-        Some(())
+        Some(None)
     }
 
     pub(super) fn finish(self) -> Option<(u32, [u8; 32])> {

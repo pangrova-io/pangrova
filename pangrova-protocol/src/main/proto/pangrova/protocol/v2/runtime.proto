@@ -1057,6 +1057,7 @@ message LanceBlobAppendBase {
   optional int32 blob_field_id = 5;
   bytes field_rows_sha256 = 6; // Original independently observed stable-row media facts.
   LanceBlobRowSegmentSeal field_segment_seal = 7;
+  LanceReadObjectReceipt segment_manifest = 8; // Exact original metadata sidecar, not DATA.
 }
 
 // Original elected input set reopened from the write and task journals.
@@ -1146,6 +1147,7 @@ message LanceBlobCandidateSelection {
   OriginalArrowRetainedMediaInput retained_media = 8;
   // Independently check the copied row against the original held FILE witness.
   OriginalArrowRetainedFileInput retained_file = 9;
+  LanceReadObjectReceipt segment_manifest = 10; // Same original elected and independently reopened sidecar.
 }
 // The candidate observation has a separate existing source invocation owner.
 message LanceBlobObserverInvocation {
@@ -1186,6 +1188,7 @@ message LanceBlobStageInventory {
       TRANSACTION = 2;
       DATA = 3;
       MEDIA = 4;
+      SEGMENT_MANIFEST = 5;
     }
     Role role = 1;
     string relative_path = 2;

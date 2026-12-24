@@ -17,6 +17,9 @@ pub(crate) mod managed_write;
 mod row_segment_seal;
 
 #[cfg(feature = "official-candidate")]
+mod segment_manifest;
+
+#[cfg(feature = "official-candidate")]
 pub(crate) mod stage_lease;
 
 #[cfg(feature = "official-candidate")]

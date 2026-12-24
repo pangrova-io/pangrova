@@ -174,7 +174,11 @@ class LanceOriginalReadOwners final {
       std::shared_ptr<Lease> originalLease, uint64_t originalDeadlineEpochMs, Lease::Deadline until,
       Factory originalFactory) {
     using namespace protocol::v2;
-    if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.size() < 3 || members.size() > 258
+    const auto segmentCount = static_cast<size_t>(std::count_if(members.begin(), members.end(), [](auto* receipt) {
+      return receipt && receipt->relative_path().starts_with("_pangrova/blob-segments/");
+    }));
+    if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.size() < 3
+        || segmentCount > 1 || members.size() - segmentCount > 258
         || scope.size() != 32 || original.role != QualifiedLanceOssBlobWrite::CANDIDATE_OBSERVER || original.input
         || !storage.has_qualified_lance_oss_blob_write() || storage.has_ordinary_oss_write_policy()
         || storage.has_qualified_lance_oss_blob_read() || storage.tenant_id() != originalTenant
@@ -209,7 +213,11 @@ class LanceOriginalReadOwners final {
       std::shared_ptr<Lease> originalLease, uint64_t originalDeadlineEpochMs, Lease::Deadline until,
       Factory originalFactory) {
     using namespace protocol::v2;
-    if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.size() < 2 || members.size() > 256
+    const auto segmentCount = static_cast<size_t>(std::count_if(members.begin(), members.end(), [](auto* receipt) {
+      return receipt && receipt->relative_path().starts_with("_pangrova/blob-segments/");
+    }));
+    if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.size() < 2
+        || segmentCount > 1 || members.size() - segmentCount > 256
         || std::any_of(members.begin(), members.end(), [](auto* receipt) { return !receipt; })
         || accepted.version() == 0 || accepted.tenant_id() != originalTenant || !accepted.has_catalog()
         || accepted.dataset_uri() != original.datasetUri || !accepted.dataset_uri().starts_with("oss://")

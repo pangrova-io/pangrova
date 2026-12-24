@@ -52,6 +52,14 @@ public final class LanceBlobAppendParent {
     public static LanceBlobAppendParent original(SourcePublicationReservation reservation,
             AcceptedSourceClosure closure, List<ExactReceipt> members, byte[] originalBinding,
             byte[] originalInventory, byte[] originalObservation) {
+        return original(reservation, closure, members, originalBinding, originalInventory, originalObservation,
+                Optional.empty());
+    }
+
+    /** Rebuild the original accepted parent, including its separately retained version metadata when present. */
+    public static LanceBlobAppendParent original(SourcePublicationReservation reservation,
+            AcceptedSourceClosure closure, List<ExactReceipt> members, byte[] originalBinding,
+            byte[] originalInventory, byte[] originalObservation, Optional<ExactReceipt> segmentManifest) {
         var accepted = reservation.baseSnapshot().orElseThrow();
         if (!SourceRetentionIdentity.from(accepted).equals(closure.publication())
                 || reservation.base().version() != accepted.version()
@@ -107,6 +115,24 @@ public final class LanceBlobAppendParent {
             if (observation.getFieldRows(0).hasSegmentSeal()) {
                 wire.setFieldSegmentSeal(observation.getFieldRows(0).getSegmentSeal());
             }
+            var segmentMembers = inventory.getMembersList().stream()
+                    .filter(member -> member.getRole() == LanceBlobStageInventory.Member.Role.SEGMENT_MANIFEST)
+                    .toList();
+            if (segmentMembers.size() != (segmentManifest.isPresent() ? 1 : 0)) {
+                throw new IllegalArgumentException("Original retained Blob segment manifest receipt is missing");
+            }
+            if (segmentManifest.isPresent()) {
+                var receipt = segmentManifest.orElseThrow();
+                var member = segmentMembers.get(0);
+                if (!inventory.hasProducerSegmentSeal()
+                        || !receipt.uri().equals(accepted.datasetUri() + "/" + member.getRelativePath())
+                        || receipt.revision().sizeBytes() != member.getSizeBytes()
+                        || !MessageDigest.isEqual(java.util.HexFormat.of().parseHex(receipt.sha256()),
+                                member.getSha256().toByteArray())) {
+                    throw new IllegalArgumentException("Blob parent segment manifest differs from the original member");
+                }
+                wire.setSegmentManifest(NativeDatasetReadReceiptCodec.encodeObject(accepted.datasetUri(), receipt));
+            }
             return decode(wire.build(), catalog, accepted.datasetUri(), accepted.exactRevisionScopeSha256());
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed original Blob APPEND parent", malformed);
@@ -161,6 +187,18 @@ public final class LanceBlobAppendParent {
                 || !Sha256Digests.equalSha256(snapshot.exactRevisionScopeSha256(), scopeSha256)
                 || (!datasetUri.startsWith("s3://") && !datasetUri.startsWith("oss://"))) {
             throw new IllegalArgumentException("Blob APPEND parent differs from the original deployment");
+        }
+        if (wire.hasSegmentManifest()) {
+            var manifest = NativeDatasetReadReceiptCodec.decodeObject(datasetUri, wire.getSegmentManifest());
+            String path = LanceBlobStageEvidence.segmentManifestPath(snapshot.membershipId(), manifest.sha256());
+            if (!wire.hasFieldSegmentSeal() || !manifest.uri().equals(datasetUri + "/" + path)
+                    || !Sha256Digests.equalSha256(manifest.revision().scopeSha256(), scopeSha256)
+                    || manifest.revision().sizeBytes() <= 0 || manifest.revision().sizeBytes() > 1024
+                    || !manifest.revision().provider().name()
+                            .equalsIgnoreCase(java.net.URI.create(datasetUri).getScheme())) {
+                throw new IllegalArgumentException(
+                        "Original Blob parent segment manifest is outside its retained scope");
+            }
         }
         var receipts = NativeDatasetReadReceiptCodec.decodeSelection(wire.getReceipts(), snapshot,
                 Optional.empty());

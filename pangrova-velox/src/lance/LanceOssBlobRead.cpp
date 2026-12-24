@@ -239,6 +239,7 @@ std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateO
   const auto lease = std::make_shared<Lease>(budget, Lease::Deadline::max(), 1, resource::kExactReadRangeBytes);
   std::vector<const pb::LanceReadObjectReceipt*> members{&selection.manifest(), &selection.transaction()};
   for (const auto& member : selection.data_and_media()) members.push_back(&member);
+  if (selection.has_segment_manifest()) members.push_back(&selection.segment_manifest());
   const auto root = stage.dataset_uri();
   ResponseBuffer buffer;
   try {
@@ -300,6 +301,7 @@ void withQualifiedOssBlobAppendParent(const protocol::v2::LanceBlobAppendBase& b
   const auto lease = std::make_shared<Lease>(budget, Lease::Deadline::max(), 1, resource::kExactReadRangeBytes);
   std::vector<const pb::LanceReadObjectReceipt*> parent{&base.receipts().manifest()};
   for (const auto& member : base.receipts().objects()) parent.push_back(&member);
+  if (base.has_segment_manifest()) parent.push_back(&base.segment_manifest());
   try {
     LanceOriginalReadOwners owners(LanceOriginalReadOwners::OssBlobAppendParentTag{}, base.snapshot(), original,
         parent, storage, tenant, lease, deadlineEpochMs, Lease::Deadline::max(),
@@ -363,8 +365,10 @@ std::string runQualifiedOssBlobAppendCandidate(const protocol::v2::LanceBlobCand
   const auto lease = std::make_shared<Lease>(budget, Lease::Deadline::max(), 1, resource::kExactReadRangeBytes);
   std::vector<const pb::LanceReadObjectReceipt*> parent{&base.receipts().manifest()};
   for (const auto& member : base.receipts().objects()) parent.push_back(&member);
+  if (base.has_segment_manifest()) parent.push_back(&base.segment_manifest());
   std::vector<const pb::LanceReadObjectReceipt*> candidate{&selection.manifest(), &selection.transaction()};
   for (const auto& member : selection.data_and_media()) candidate.push_back(&member);
+  if (selection.has_segment_manifest()) candidate.push_back(&selection.segment_manifest());
   const auto factory = [session, root, encryption, calls](const pb::LanceReadObjectReceipt& receipt) {
     const auto& revision = receipt.revision();
     auto reader = session->openVersion(root + "/" + receipt.relative_path(), revision.version_id(),

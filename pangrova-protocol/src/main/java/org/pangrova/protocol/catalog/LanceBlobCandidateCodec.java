@@ -158,6 +158,7 @@ public final class LanceBlobCandidateCodec {
                 || selection.getMetadataBudgetBytes() < 64 * 1024
                 || selection.getMetadataBudgetBytes() > MAX_METADATA_BYTES
                 || selection.getInventory().getMembersCount() != selection.getDataAndMediaCount() + 2
+                        + (selection.hasSegmentManifest() ? 1 : 0)
                 || selection.getDataAndMediaCount() == 0 || selection.getDataAndMediaCount() > MAX_DATA_MEMBERS) {
             throw new IllegalArgumentException("Invalid bounded original retired Blob candidate");
         }
@@ -169,6 +170,9 @@ public final class LanceBlobCandidateCodec {
         requireInventory(selection.getInventory(), stage.getPublicationIntentSha256(), parent);
         if (parent.isPresent()) {
             var prior = parent.orElseThrow();
+            if (prior.wire().hasSegmentManifest() && !selection.hasSegmentManifest()) {
+                throw new IllegalArgumentException("Blob APPEND cannot omit its original retained segment manifest");
+            }
             if (!prior.snapshot().tenant().equals(stage.getSecurity().getTenantId())
                     || prior.members().size() + selection.getDataAndMediaCount() > MAX_DATA_MEMBERS
                     || selection.getDataAndMediaList().stream()
@@ -254,6 +258,7 @@ public final class LanceBlobCandidateCodec {
         long dataBytes = 0;
         int manifests = 0;
         int transactions = 0;
+        int segmentManifests = 0;
         ByteString prior = ByteString.EMPTY;
         for (int ordinal = 0; ordinal < inventory.getMembersCount(); ordinal++) {
             var member = inventory.getMembers(ordinal);
@@ -273,6 +278,14 @@ public final class LanceBlobCandidateCodec {
                     transactions++;
                     metadataBytes = Math.addExact(metadataBytes, member.getSizeBytes());
                 }
+                case SEGMENT_MANIFEST -> {
+                    if (!selection.hasSegmentManifest() || !inventory.hasProducerSegmentSeal()) {
+                        throw new IllegalArgumentException("Missing original retained segment manifest receipt");
+                    }
+                    receipt = selection.getSegmentManifest();
+                    segmentManifests++;
+                    metadataBytes = Math.addExact(metadataBytes, member.getSizeBytes());
+                }
                 case DATA, MEDIA -> {
                     if (!data.hasNext()) throw new IllegalArgumentException("Missing retired candidate data");
                     receipt = data.next();
@@ -283,6 +296,7 @@ public final class LanceBlobCandidateCodec {
             requireReceipt(request, ordinal, receipt);
         }
         if (data.hasNext() || manifests != 1 || transactions != 1
+                || segmentManifests != (selection.hasSegmentManifest() ? 1 : 0)
                 || metadataBytes > selection.getMetadataBudgetBytes() || dataBytes <= 0 || dataBytes > MAX_STAGE_BYTES
                 || metadataBytes + dataBytes != inventory.getTotalBytes()) {
             throw new IllegalArgumentException("Incomplete bounded retired candidate member closure");
@@ -357,6 +371,7 @@ public final class LanceBlobCandidateCodec {
                 .setManifest(candidate.manifest()).setTransaction(candidate.transaction())
                 .addAllDataAndMedia(candidate.dataAndMedia()).setMetadataBudgetBytes(grant.metadataBytes())
                 .setRetirementResponseSha256(ProtocolChecksums.sha256(retirement).getDigest());
+        candidate.segmentManifest().ifPresent(builder::setSegmentManifest);
         parent.ifPresent(value -> builder.setAppendBase(value.wire()));
         media.ifPresent(builder::setRetainedMedia);
         file.ifPresent(value -> builder.setRetainedFile(value.wire()));

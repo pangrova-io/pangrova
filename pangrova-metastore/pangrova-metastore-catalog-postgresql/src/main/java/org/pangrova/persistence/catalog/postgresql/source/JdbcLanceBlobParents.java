@@ -58,6 +58,7 @@ final class JdbcLanceBlobParents {
         var members = new ArrayList<ExactReceipt>();
         JdbcSourceExactClosures.visitAcceptedMembers(c, parent, members::add);
         return Optional.of(LanceBlobAppendParent.original(reservation, closure, members, writeBinding,
-                inventory, observation));
+                inventory, observation, JdbcSourceExactClosures.blobSegmentManifest(c, parent.membershipId(),
+                        parent.datasetUri())));
     }
 }

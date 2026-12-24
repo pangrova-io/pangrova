@@ -199,10 +199,52 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         exerciseOriginalOssAppend(true);
     }
 
-    private static org.pangrova.protocol.v2.LanceBlobRowSegmentSeal testSegmentSeal() {
+    @Test
+    void historicalOriginalS3ClosureSurvivesSegmentMetadataMigration() throws Exception {
+        verifyHistoricalSegmentUpgrade(org.pangrova.testing.testkit.postgres.SharedPostgres.isolatedDataSource());
+    }
+
+    static void verifyHistoricalSegmentUpgrade(DataSource source) throws Exception {
+        var migrations = org.flywaydb.core.Flyway.configure().dataSource(source).locations("classpath:db/migration");
+        migrations.target("426").load().migrate();
+        var prior = exerciseOriginalManagedBlob(true, false, source);
+        var accepted = prior.authority().snapshot(prior.authority().load(KEY).orElseThrow()).reference();
+        var before = prior.authority().acceptedExactClosure(accepted).orElseThrow();
+        var members = new java.util.ArrayList<CatalogObjectMembership.ExactReceipt>();
+        prior.authority().visitAcceptedExactMembers(accepted, members::add);
+        org.flywaydb.core.Flyway.configure().dataSource(source).locations("classpath:db/migration").load().migrate();
+        assertThat(prior.authority().acceptedExactClosure(accepted)).contains(before);
+        var reopened = new java.util.ArrayList<CatalogObjectMembership.ExactReceipt>();
+        prior.authority().visitAcceptedExactMembers(accepted, reopened::add);
+        assertThat(reopened).containsExactlyElementsOf(members);
+        assertThat(prior.authority().verifiedBlobStage(prior.reservation()).segmentManifest()).isEmpty();
+    }
+
+    private static byte[] testSegmentEntry(long rows) {
+        if (rows <= 0 || rows > 256) {
+            throw new IllegalArgumentException("Test fixture uses one segment");
+        }
+        var hash = Sha256Digests.sha256();
+        hash.update("pangrova.lance.managed-blob.segment.v2\0".getBytes(StandardCharsets.UTF_8));
+        hash.update(ByteBuffer.allocate(16).putInt(0).putLong(0).putInt((int) rows).array());
+        hash.update(new byte[(int) rows]);
+        return ByteBuffer.allocate(44).putLong(0).putInt((int) rows).put(hash.digest()).array();
+    }
+
+    private static org.pangrova.protocol.v2.LanceBlobRowSegmentSeal testSegmentSeal(long rows) {
+        var hash = Sha256Digests.sha256();
+        hash.update("pangrova.lance.managed-blob.segment-root.v2\0".getBytes(StandardCharsets.UTF_8));
+        hash.update(ByteBuffer.allocate(16).putInt(0).putLong(rows).putInt(1).array());
+        hash.update(testSegmentEntry(rows));
         return org.pangrova.protocol.v2.LanceBlobRowSegmentSeal.newBuilder()
-                .setFormatVersion(2).setSegmentCount(1)
-                .setRootSha256(ByteString.copyFrom(HexFormat.of().parseHex("23".repeat(32)))).build();
+                .setFormatVersion(2).setSegmentCount(1).setRootSha256(ByteString.copyFrom(hash.digest())).build();
+    }
+
+    private static byte[] testSegmentManifest(long rows) {
+        var domain = "pangrova.lance.managed-blob.segment-manifest.v2\0".getBytes(StandardCharsets.UTF_8);
+        return ByteBuffer.allocate(domain.length + 48 + 44).put(domain)
+                .putInt(0).putLong(rows).putInt(1).put(testSegmentSeal(rows).getRootSha256().toByteArray())
+                .put(testSegmentEntry(rows)).array();
     }
 
     private static void exerciseOriginalOssAppend(boolean heldMedia) throws Exception {
@@ -279,7 +321,8 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var base = original.appendParent().orElseThrow();
         assertThat(base.snapshot().membershipId()).isEqualTo(parent.reference().membershipId());
         assertThat(base.members()).containsExactlyElementsOf(inherited);
-        assertThat(base.wire().getFieldSegmentSeal()).isEqualTo(testSegmentSeal());
+        assertThat(base.wire().getFieldSegmentSeal()).isEqualTo(testSegmentSeal(base.rows()));
+        assertThat(base.wire().hasSegmentManifest()).isTrue();
         assertThat(base.wire().getFieldRowsSha256()).isEqualTo(ByteString.copyFrom(SCHEMA_BYTES));
 
         assertThat(original.wireRequest().getRows()).isEqualTo(heldMedia ? 1 : 2);
@@ -497,7 +540,8 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var receipts = authority.verifiedBlobStage(reservation);
         assertThat(receipts.dataAndMedia()).hasSize(2);
         assertThat(fixtureHeadNumber(fixture, "visible_version")).isZero();
-        assertThat(count(fixture.source(), "managed_lance_blob_stage_members")).isEqualTo(4);
+        assertThat(count(fixture.source(), "managed_lance_blob_stage_members"))
+                .isEqualTo(evidence.inventory().getMembersCount());
         assertThat(count(fixture.source(), "managed_source_exact_closure_seals")).isZero();
         var retirement = org.pangrova.protocol.v2.LanceBlobStageControlResult.newBuilder()
                 .setInvocationId(issued.invocation().invocationId())
@@ -711,8 +755,9 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(prepared.candidate().manifestSha256())
                 .isEqualTo(HexFormat.of().parseHex(receipts.manifest().sha256()));
         assertThat(replay.objectsSha256()).isEqualTo(prepared.objectsSha256());
-        assertThat(count(fixture.source(), "managed_source_objects")).isEqualTo(4);
-        assertThat(count(fixture.source(), "managed_source_exact_closure_receipts")).isEqualTo(3);
+        int metadataSidecar = receipts.segmentManifest().isPresent() ? 1 : 0;
+        assertThat(count(fixture.source(), "managed_source_objects")).isEqualTo(4 + metadataSidecar);
+        assertThat(count(fixture.source(), "managed_source_exact_closure_receipts")).isEqualTo(3 + metadataSidecar);
         assertThat(count(fixture.source(), "managed_source_exact_closure_seals")).isOne();
         assertThat(authority.acceptedExactClosure(prepared.candidate())).isEmpty();
         assertThat(fixtureHeadNumber(fixture, "visible_version")).isZero();
@@ -820,7 +865,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var fieldRows = LanceBlobCandidateObserveResult.FieldRows.newBuilder()
                 .setFieldId(0).setRowsSha256(ByteString.copyFrom(SCHEMA_BYTES));
         if (reservation.base().datasetUri().startsWith("oss://")) {
-            fieldRows.setSegmentSeal(testSegmentSeal());
+            fieldRows.setSegmentSeal(testSegmentSeal(inventory.getRows()));
         }
         var actual = LanceBlobCandidateObserveResult.newBuilder().setSdkJoined(true)
                 .setOriginalObserver(original.issue(observer.invocation()).getOriginalObserver())
@@ -831,7 +876,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .setRows(inventory.getRows()).addFieldRows(fieldRows).build();
         if (inventory.hasProducerSegmentSeal()) {
             var wrongRoot = actual.toBuilder().setFieldRows(0, actual.getFieldRows(0).toBuilder()
-                    .setSegmentSeal(testSegmentSeal().toBuilder().setRootSha256(
+                    .setSegmentSeal(testSegmentSeal(inventory.getRows()).toBuilder().setRootSha256(
                             ByteString.copyFrom(HexFormat.of().parseHex("24".repeat(32)))))).build();
             assertThatThrownBy(() -> authority.observeBlobCandidate(reservation, observer.invocation(),
                     original, wrongRoot.toByteArray())).isInstanceOf(IllegalArgumentException.class)
@@ -875,12 +920,21 @@ class JdbcSourceJoinedPreparationIntegrationTest {
 
     private static byte[] stageInventory(SourcePublicationReservation reservation, UUID transaction, long rows) {
         boolean append = reservation.base().version() > 0;
-        var members = List.of(
+        var members = new java.util.ArrayList<>(List.of(
                 stageMember(Member.Role.MEDIA, append ? "_blobs/media-v2" : "_blobs/media", "media"),
                 stageMember(Member.Role.MANIFEST, reservation.manifestRelativePath(), "manifest"),
                 stageMember(Member.Role.TRANSACTION, "_transactions/" + reservation.base().version()
                         + "-" + transaction + ".txn", "transaction"),
-                stageMember(Member.Role.DATA, append ? "data/chunk-v2.lance" : "data/chunk.lance", "data"));
+                stageMember(Member.Role.DATA, append ? "data/chunk-v2.lance" : "data/chunk.lance", "data")));
+        long totalRows = reservation.base().rows() + rows;
+        boolean oss = reservation.base().datasetUri().startsWith("oss://");
+        if (oss) {
+            var bytes = testSegmentManifest(totalRows);
+            String sha = HexFormat.of().formatHex(Sha256Digests.sha256().digest(bytes));
+            members.add(stageMember(Member.Role.SEGMENT_MANIFEST,
+                    "_pangrova/blob-segments/" + reservation.fingerprint() + "/" + sha + ".bin", bytes));
+            members.sort(java.util.Comparator.comparing(Member::getRelativePath));
+        }
         var digest = Sha256Digests.sha256();
         digest.update("pangrova.lance.managed-blob.members.v1\0".getBytes(StandardCharsets.UTF_8));
         digest.update(ByteBuffer.allocate(4).putInt(members.size()).array());
@@ -903,16 +957,18 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .setPhysicalSchemaSha256(ByteString.copyFrom(reservation.base().schemaSha256()))
                 .setSemanticSchemaSha256(ByteString.copyFrom(SCHEMA_BYTES))
                 .addAllMembers(members);
-        // Test-only new producer evidence on CREATE and ordinary APPEND; the one-row held
-        // APPEND keeps the earlier V2 observer-only historical format for monotonicity coverage.
-        if (reservation.base().datasetUri().startsWith("oss://") && rows > 1) {
-            inventory.setProducerSegmentSeal(testSegmentSeal());
+        // Fixture-only typed sidecar on both original OSS create/append; S3 remains historical V1.
+        if (oss) {
+            inventory.setProducerSegmentSeal(testSegmentSeal(totalRows));
         }
         return inventory.build().toByteArray();
     }
 
     private static Member stageMember(Member.Role role, String path, String text) {
-        var bytes = text.getBytes(StandardCharsets.UTF_8);
+        return stageMember(role, path, text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static Member stageMember(Member.Role role, String path, byte[] bytes) {
         return Member.newBuilder().setRole(role).setRelativePath(path).setSizeBytes(bytes.length)
                 .setSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(bytes))).build();
     }

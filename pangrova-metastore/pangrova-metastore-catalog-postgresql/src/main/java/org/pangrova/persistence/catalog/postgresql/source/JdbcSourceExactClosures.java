@@ -562,6 +562,10 @@ final class JdbcSourceExactClosures {
         String digest = complete.digest(scope);
         if (alreadySealed(connection, reservation.fingerprint(), invocation, retirementDigest)) {
             requireReplayedManifest(connection, reservation, receipts.manifest());
+            if (!blobSegmentManifest(connection, reservation.fingerprint(), scope.tableRoot())
+                    .equals(receipts.segmentManifest())) {
+                throw new IllegalStateException("Original Blob segment manifest replay differs");
+            }
             try (var query = connection.prepareStatement("SELECT data_count,data_sha256,candidate_observation_sha256 "
                     + "FROM managed_source_exact_closure_seals WHERE fingerprint=?")) {
                 query.setString(1, reservation.fingerprint());
@@ -578,6 +582,11 @@ final class JdbcSourceExactClosures {
         }
         insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(),
                 receipts.manifest());
+        if (receipts.segmentManifest().isPresent()) {
+            var segment = receipts.segmentManifest().orElseThrow();
+            insertOwnedReceipt(connection, reservation.fingerprint(), relativePath(scope.tableRoot(), segment),
+                    segment);
+        }
         // Each old physical object is retained under its already accepted
         // exact receipt owner, including every managed MEDIA dependency.
         for (var member : inherited) {
@@ -1074,6 +1083,25 @@ final class JdbcSourceExactClosures {
     private static String relativePath(String root, ExactReceipt receipt) {
         if (!receipt.uri().startsWith(root + "/")) throw new IllegalArgumentException("Object outside exact root");
         return receipt.uri().substring(root.length() + 1);
+    }
+
+    /** Exact original version-level metadata receipt; not part of the SDK DATA membership. */
+    static Optional<ExactReceipt> blobSegmentManifest(Connection connection, String fingerprint, String root)
+            throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT r.relative_path,r.provider,r.scope_sha256,r.object_key,r.version_id,r.size_bytes,r.content_sha256
+                FROM managed_lance_blob_stage_members m JOIN managed_source_exact_closure_receipts r
+                    USING(fingerprint,relative_path)
+                WHERE m.fingerprint=? AND m.role='SEGMENT_MANIFEST' AND m.state='VERIFIED'
+                """)) {
+            query.setString(1, fingerprint);
+            try (var row = query.executeQuery()) {
+                if (!row.next()) return Optional.empty();
+                var receipt = readReceipt(row, root);
+                if (row.next()) throw new IllegalStateException("Repeated original Blob segment manifest");
+                return Optional.of(receipt);
+            }
+        }
     }
 
     private static ExactReceipt readReceipt(ResultSet row, String root) throws SQLException {

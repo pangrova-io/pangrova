@@ -6118,6 +6118,7 @@ file {
     field { name: "blob_field_id" number: 5 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "blobFieldId" proto3_optional: true }
     field { name: "field_rows_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "fieldRowsSha256" }
     field { name: "field_segment_seal" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobRowSegmentSeal" json_name: "fieldSegmentSeal" }
+    field { name: "segment_manifest" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "segmentManifest" }
     oneof_decl { name: "_blob_field_id" }
   }
   message_type {
@@ -6199,6 +6200,7 @@ file {
     field { name: "append_base" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobAppendBase" json_name: "appendBase" }
     field { name: "retained_media" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowRetainedMediaInput" json_name: "retainedMedia" }
     field { name: "retained_file" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowRetainedFileInput" json_name: "retainedFile" }
+    field { name: "segment_manifest" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "segmentManifest" }
   }
   message_type {
     name: "LanceBlobObserverInvocation"
@@ -6259,6 +6261,7 @@ file {
         value { name: "TRANSACTION" number: 2 }
         value { name: "DATA" number: 3 }
         value { name: "MEDIA" number: 4 }
+        value { name: "SEGMENT_MANIFEST" number: 5 }
       }
     }
     reserved_range { start: 7 end: 8 }

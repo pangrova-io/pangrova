@@ -15,7 +15,7 @@ import java.util.Locale;
 
 /** Exact private ordinal target and actual provider result, never a newly observed current object. */
 public final class LanceBlobStageMemberCodec {
-    private static final int MAX_MEMBERS = 258;
+    private static final int MAX_MEMBERS = 259;
     private static final long MAX_MEMBER_BYTES = 64L * 1024 * 1024;
 
     private LanceBlobStageMemberCodec() {}

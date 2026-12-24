@@ -121,7 +121,7 @@ final class ManagedBlobRetentionOracle {
                 members.add(new Original(rows.getString(1), rows.getString(2), rows.getString(3)));
             }
         }
-        assertThat(members).extracting(Original::role).contains("MANIFEST", "TRANSACTION", "MEDIA", "DATA");
+        assertThat(members).extracting(Original::role).contains("MANIFEST", "TRANSACTION", "SEGMENT_MANIFEST", "MEDIA", "DATA");
         var cutoff = System.currentTimeMillis() - Duration.ofDays(8).toMillis();
         try (var jdbc = processes.openJdbc(); var sql = jdbc.createStatement()) {
             var client = jdbc.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
@@ -133,8 +133,8 @@ final class ManagedBlobRetentionOracle {
                         + ".expire_snapshots('default.records', 10, " + cutoff + ", " + dry + ")")) {
                     assertThat(result.next()).isTrue();
                     assertThat(result.getBoolean("dry_run")).isEqualTo(dry);
-                    assertThat(result.getLong("eligible_objects")).isEqualTo(2);
-                    assertThat(result.getLong("confirmed_absent")).isEqualTo(dry ? 0 : 2);
+                    assertThat(result.getLong("eligible_objects")).isEqualTo(3);
+                    assertThat(result.getLong("confirmed_absent")).isEqualTo(dry ? 0 : 3);
                     assertThat(result.next()).isFalse();
                 }
             }
@@ -160,7 +160,7 @@ final class ManagedBlobRetentionOracle {
                         "S3", member.key(), member.version());
                 var pin = new org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.VersionPin(
                         java.util.UUID.randomUUID(), 1, identity);
-                if (List.of("MANIFEST", "TRANSACTION").contains(member.role())) {
+                if (List.of("MANIFEST", "TRANSACTION", "SEGMENT_MANIFEST").contains(member.role())) {
                     assertThatThrownBy(() -> org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence
                             .requireAvailable(connection, List.of(pin)))
                             .hasMessageContaining("Dataset media object version is held by exact cleanup");
@@ -179,7 +179,7 @@ final class ManagedBlobRetentionOracle {
                         GROUP BY t.fingerprint,t.retirement_run
                         """)) {
             assertThat(rows.next()).isTrue();
-            assertThat(rows.getInt(3)).isEqualTo(2);
+            assertThat(rows.getInt(3)).isEqualTo(3);
             org.slf4j.LoggerFactory.getLogger(ManagedBlobRetentionOracle.class)
                     .info("event=blob_expired fixtureClock=true fingerprint={} run={}", rows.getString(1), rows.getString(2));
             assertThat(rows.next()).isFalse();

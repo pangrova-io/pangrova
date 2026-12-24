@@ -423,7 +423,7 @@ void sdkInventoryAndTransfer() {
   originals.reserve(2 * report.members_size());
   std::array<char, 4096> scratch{};
   auto budget = std::make_shared<TaskObjectReadBudget>(4 * report.total_bytes());
-  std::array<bool, 5> seen{};
+  std::array<bool, 6> seen{};
   uint64_t total = 0;
   stageSlot.withStage(invocation, [&](LanceBlobStageTransfer& stage) {
     require(report.inventory_sha256().size() == 32 &&
@@ -460,10 +460,26 @@ void sdkInventoryAndTransfer() {
       rejected = true;
     }
     require(rejected, "untransferable final member must reject the entire inventory");
+    const auto segment = std::find_if(oversized.begin(), oversized.end(), [](const auto& member) {
+      return member.role == 5;
+    });
+    require(segment != oversized.end(), "original version includes one segment manifest");
+    oversized.back() = stage.member(stage.inventory().member_count - 1);
+    const auto duplicate = *segment;
+    oversized.push_back(duplicate);
+    rejected = false;
+    try {
+      pangrova::lance::detail::requireTransferableInventory(oversized,
+          report.total_bytes() + duplicate.content.size);
+    } catch (const std::runtime_error&) {
+      rejected = true;
+    }
+    require(rejected, "duplicate version-level metadata must reject before any PUT");
+
     for (int i = 0; i < report.members_size(); ++i) {
       const auto original = stage.member(i);
       const auto& reported = report.members(i);
-      require(original.role <= 4 && reported.relative_path() == original.relativePath
+      require(original.role <= 5 && reported.relative_path() == original.relativePath
           && reported.size_bytes() == original.content.size && reported.sha256() == original.content.sha256
           && static_cast<uint32_t>(reported.role()) == original.role, "exact SDK member identity");
       seen.at(original.role) = true;
@@ -484,7 +500,7 @@ void sdkInventoryAndTransfer() {
         originals.push_back(std::move(entry));
       }
     }
-    require(seen[1] && seen[2] && seen[3] && seen[4] && total == report.total_bytes(), "complete original closure");
+    require(seen[1] && seen[2] && seen[3] && seen[4] && seen[5] && total == report.total_bytes(), "complete original closure");
   });
   require(stageSlot.retire(invocation) && !stageSlot.observe(invocation), "retire original SDK stage exactly once");
   stageSlot.drain();
