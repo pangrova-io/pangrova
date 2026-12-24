@@ -267,6 +267,7 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
             QueryCase selected, String key, String id, int output, List<OriginalStageIssuanceBarrier.Issuance> previous,
             long previousFence, int compute, int computeTasks) throws Exception {
         var status = new AtomicReference<QueryStatusResponse>();
+        var temporalAdmissions = new AtomicReference<List<OriginalStageIssuanceBarrier.Issuance>>();
         try (var fresh = processes.coordinatorClientBuilder().build()) {
             await("same authenticated receipt gets the actual Native result").atMost(WAIT)
                     .ignoreExceptionsMatching(failure -> failure
@@ -281,6 +282,9 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
                     });
             assertThat(status.get().resultEndpoint().protocol()).isEqualTo(ResultProtocol.GRPC_TLS.value());
             assertRecoveredAdmissions(database, id, output, previous, previousFence, compute, computeTasks);
+            if (computeTasks > 1) {
+                temporalAdmissions.set(OriginalStageIssuanceBarrier.committedTasks(database, id));
+            }
             var rows = new ArrayList<List<Long>>();
             try (var cursor = fresh.openResult(status.get().resultEndpoint(),
                     System.currentTimeMillis() + WAIT.toMillis())) {
@@ -295,6 +299,10 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
             var terminal = processes.status(id);
             assertThat(terminal.state()).isEqualTo("FINISHED");
             assertThat(terminal.drained()).isTrue();
+            if (computeTasks > 1) {
+                // The original fixture has 12 reference rows, even when its final result is one aggregate row.
+                TemporalMatchWorkerProof.require(processes, id, compute, 12, temporalAdmissions.get());
+            }
             assertRecoveredAdmissions(database, id, output, previous, previousFence, compute, computeTasks);
             assertThat(processes.activeTenantReservations()).isZero();
             assertThat(processes.remoteShuffleObjectsReleased()).isTrue();

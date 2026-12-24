@@ -204,7 +204,9 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
                         + " SELECT CAST(77 AS BIGINT),n,n+100000 FROM GENERATE_SERIES(1,70000) AS s(n)", protocol);
                 processes.command("INSERT INTO " + observations + " VALUES (77,1,0,7701)", protocol);
                 String hot = "SELECT COUNT(*) AS n, COUNT(DISTINCT r.id) AS unique_ids,"
-                        + " SUM(CASE WHEN o.obs_id=7701 THEN 1 ELSE 0 END) AS matches FROM (SELECT * FROM "
+                        + " SUM(CASE WHEN o.obs_id=7701 THEN 1 ELSE 0 END) AS matches, MIN(r.id), MAX(r.id),"
+                        + " SUM(CASE WHEN (r.id BETWEEN 100001 AND 100006 AND o.obs_id=7701)"
+                        + " OR (r.id>100006 AND o.obs_id IS NULL) THEN 1 ELSE 0 END) AS exact_matches FROM (SELECT * FROM "
                         + frames + " WHERE episode=77) r LEFT ASOF JOIN (SELECT * FROM " + observations
                         + " WHERE episode=77) o MATCH_CONDITION (r.event_ns >= o.event_ns)"
                         + " ON r.episode=o.episode TOLERANCE_NS 5 TIE_BREAK BY (o.seq,o.obs_id)";
@@ -212,28 +214,16 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
                 // buckets the SAME reference roster consumes only its own home partition.
                 var unsplit = processes.executeSql(hot + " RESOURCE_BUDGET (60000,100663296)", protocol);
                 assertThat(unsplit.exitCode()).isNotZero();
-                var split = processes.query(hot
-                        + " RESOURCE_BUDGET (60000,100663296) TIME_BUCKET_NS 1000", protocol);
-                assertThat(resultRows(split.output(), 3)).containsExactly(List.of("70000", "70000", "6"));
+                var splitExecution = observeJoinBeforeRetirement(processes, hot
+                        + " RESOURCE_BUDGET (60000,100663296) TIME_BUCKET_NS 1000");
+                var split = splitExecution.result();
+                assertThat(resultRows(split.output(), 6)).containsExactly(
+                        List.of("70000", "70000", "6", "100001", "170000", "70000"));
                 Awaitility.await("both actual temporal Workers publish and drain the one hot group")
                         .atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
                             assertThat(processes.status(split.queryId()).drained()).isTrue();
-                            var publishers = new HashSet<String>();
-                            for (var delivery : processes.reports().deliveries()) {
-                                var wire = delivery.report();
-                                if (!split.queryId().equals(wire.queryId()) || wire.terminalEvidence() == null
-                                        || delivery.response().get() == null
-                                        || delivery.response().get().statusCode() != 200) continue;
-                                var report = wire.terminalEvidence().report();
-                                if (report.getState() == TaskState.TASK_STATE_FINISHED
-                                        && report.getNativeTaskStats().getShufflePayloadBytes() > 0
-                                        && report.getNativeTaskStats().getOperatorStatsList().stream()
-                                                .anyMatch(stat -> stat.getOperatorType().equals("TemporalMatch")
-                                                        && stat.getOutputRows() > 0)) {
-                                    publishers.add(wire.workerId());
-                                }
-                            }
-                            assertThat(publishers).contains("local-worker-1", "local-worker-2");
+                            TemporalMatchWorkerProof.require(processes, split.queryId(), null, 70000,
+                                    splitExecution.admitted());
                         });
                 processes.command("INSERT INTO " + observations + " VALUES (77,999,0,7710),(77,999,0,7710)",
                         protocol);
@@ -288,7 +278,25 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
                 assertThat(processes.status(witness.queryId()).resultEndpoint()).isNull();
                 assertThat(OriginalStageIssuanceBarrier.committedTasks(processes.metadataDataSource(),
                         witness.queryId())).noneMatch(task -> task.stageId() == 0);
-                held.close();
+                // The successful execution retires its journal on drain. Capture every original
+                // match admission while the final output report is still in flight.
+                var terminal = new CompletableFuture<String>();
+                List<OriginalStageIssuanceBarrier.Issuance> admissions;
+                try (var heldOutput = processes.reports().holdReports(report -> {
+                    if (!witness.queryId().equals(report.queryId()) || report.stageId() != 0
+                            || !"FINISHED".equals(report.state())) return false;
+                    terminal.complete(report.queryId());
+                    return true;
+                })) {
+                    held.close();
+                    Awaitility.await("temporal output before journal retirement").atMost(Duration.ofSeconds(90))
+                            .until(() -> {
+                                if (future.isDone()) future.get();
+                                return terminal.isDone();
+                            });
+                    admissions = OriginalStageIssuanceBarrier.committedTasks(processes.metadataDataSource(),
+                            witness.queryId());
+                }
                 var result = future.get(90, TimeUnit.SECONDS);
                 assertThat(result.queryId()).isEqualTo(witness.queryId());
                 var expected = new java.util.ArrayList<List<String>>();
@@ -302,6 +310,7 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
                 Awaitility.await("original publication drains").atMost(Duration.ofSeconds(30))
                         .untilAsserted(() -> {
                             assertThat(processes.status(result.queryId()).drained()).isTrue();
+                            TemporalMatchWorkerProof.require(processes, result.queryId(), 1, 12, admissions);
                             assertThat(releasedWorkers(processes, result.queryId()))
                                     .contains("local-worker-1", "local-worker-2");
                             assertThat(processes.remoteShuffleObjectsReleased()).isTrue();
@@ -376,10 +385,17 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
                                 assertThat(processes.activeTenantReservations()).isZero();
                                 assertThat(processes.remoteShuffleObjectsReleased()).isTrue();
                             });
-                    var fresh = processes.query(sql, protocol);
+                    var freshExecution = observeJoinBeforeRetirement(processes, sql);
+                    var fresh = freshExecution.result();
                     assertThat(fresh.queryId()).isNotEqualTo(queryId);
                     assertThat(resultRows(fresh.output())).containsExactlyInAnyOrder(
                             List.of("1", "1"), List.of("2", "2"), List.of("3", "3"), List.of("4", "4"));
+                    Awaitility.await("fresh original match partitions release").atMost(Duration.ofSeconds(60))
+                            .untilAsserted(() -> {
+                                assertThat(processes.status(fresh.queryId()).drained()).isTrue();
+                                TemporalMatchWorkerProof.require(processes, fresh.queryId(), 1, 4,
+                                        freshExecution.admitted());
+                            });
                 }
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
