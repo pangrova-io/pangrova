@@ -92,6 +92,11 @@ class TaskIdentityRegistryDrainContractTest {
                 public boolean completeWithoutScope(ExecutionAnchor anchor) {
                     throw new AssertionError("A tracked scope uses its current cleanup capability");
                 }
+
+                @Override
+                public boolean prepareProvenRecovery(ExecutionAnchor anchor) {
+                    throw new AssertionError("Normal tracked cleanup never adopts predecessor responsibility");
+                }
             }, new ShuffleCleanupRecovery() {
                 @Override
                 public boolean cleanupTrackedShuffle(String queryId, ShuffleExecutionOwner owner) {

@@ -44,6 +44,7 @@ public final class JdbcShuffleCleanupIntentStore implements ShuffleCleanupIntent
     }
 
     /** Ensures a proven predecessor has a cleanup intent if its remote scope still exists. */
+    @Override
     public boolean prepareProvenRecovery(ExecutionAnchor grant) {
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
