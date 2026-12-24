@@ -1044,6 +1044,13 @@ file {
     reserved_range { start: 2 end: 3 }
   }
   message_type {
+    name: "MetaCoverageCurrentWitness"
+    field { name: "scope_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "scopeRoute" }
+    field { name: "expected_progress_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "expectedProgressSha256" }
+    field { name: "current_owner" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupOwner" json_name: "currentOwner" }
+    field { name: "usage" number: 4 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.MetaBackupCapturedReadUse" json_name: "usage" }
+  }
+  message_type {
     name: "MetaBackupKnownCustody"
     field { name: "scope_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "scopeRoute" }
     field { name: "transfer_sequence" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "transferSequence" proto3_optional: true }
@@ -1101,6 +1108,7 @@ file {
     field { name: "required_through" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "requiredThrough" }
     field { name: "captured_witness" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupCapturedWitness" oneof_index: 0 json_name: "capturedWitness" }
     field { name: "captured_custody" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupKnownCustody" oneof_index: 0 json_name: "capturedCustody" }
+    field { name: "coverage_current_witness" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageCurrentWitness" oneof_index: 0 json_name: "coverageCurrentWitness" }
     oneof_decl { name: "captured_archive_member" }
     oneof_decl { name: "_offset" }
     oneof_decl { name: "_length" }
@@ -1163,6 +1171,96 @@ file {
     field { name: "expires_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
     field { name: "provider_logical_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "providerLogicalId" }
     field { name: "provider_process_incarnation" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "providerProcessIncarnation" }
+  }
+  message_type {
+    name: "MetaCoverageExtensionStart"
+    field { name: "scope_route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "scopeRoute" }
+    field { name: "expected_progress_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "expectedProgressSha256" }
+    field { name: "slot" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.MetaCoverageExtensionSlot" json_name: "slot" }
+    field { name: "original" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupObjectRevision" json_name: "original" }
+    field { name: "original_owner" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupOwner" json_name: "originalOwner" }
+    field { name: "started_at" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "startedAt" }
+    field { name: "absolute_deadline" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "prior_observed_at" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "priorObservedAt" }
+    field { name: "prior_required_through" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "priorRequiredThrough" }
+    field { name: "prior_retained_through" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "priorRetainedThrough" }
+    field { name: "required_through" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "requiredThrough" }
+  }
+  message_type {
+    name: "MetaCoverageExtensionAdmission"
+    field { name: "provider_admission" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupProviderAdmission" json_name: "providerAdmission" }
+    field { name: "prior_progress_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "priorProgressSha256" }
+    field { name: "original_absolute_deadline" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "originalAbsoluteDeadline" }
+  }
+  message_type {
+    name: "MetaCoverageExtensionReconcile"
+    field { name: "original_start" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageExtensionStart" json_name: "originalStart" }
+    field { name: "original_admission" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageExtensionAdmission" json_name: "originalAdmission" }
+    field { name: "expected_current_progress_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "expectedCurrentProgressSha256" }
+    field { name: "current_owner" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupOwner" json_name: "currentOwner" }
+    field { name: "absolute_deadline" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+  }
+  message_type {
+    name: "MetaCoverageExtensionAuthorityRequest"
+    field { name: "original_peer_certificate_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalPeerCertificateSha256" }
+    field { name: "preview_started" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageExtensionStart" oneof_index: 0 json_name: "previewStarted" }
+    field { name: "reconcile_admitted" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageExtensionReconcile" oneof_index: 0 json_name: "reconcileAdmitted" }
+    oneof_decl { name: "purpose" }
+  }
+  message_type {
+    name: "MetaCoverageExtensionObserver"
+    field { name: "certificate_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "certificateSha256" }
+    field { name: "enrollment_revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "enrollmentRevision" proto3_optional: true }
+    field { name: "enrollment_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "enrollmentSha256" }
+    field { name: "permanent_process_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "permanentProcessSha256" }
+    oneof_decl { name: "_enrollment_revision" }
+  }
+  message_type {
+    name: "MetaCoverageExtensionAuthorityObservation"
+    field { name: "request" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageExtensionAuthorityRequest" json_name: "request" }
+    field { name: "observed_applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "observedApplied" }
+    field { name: "expires_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+    field { name: "preview_started" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupProviderPreview" oneof_index: 0 json_name: "previewStarted" }
+    field { name: "current_read_only_observer" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageExtensionObserver" oneof_index: 0 json_name: "currentReadOnlyObserver" }
+    field { name: "provider_logical_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "providerLogicalId" }
+    field { name: "provider_process_incarnation" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "providerProcessIncarnation" }
+    oneof_decl { name: "selected" }
+  }
+  message_type {
+    name: "MetaCoverageExtensionAdmitRequest"
+    field { name: "original_peer_certificate_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalPeerCertificateSha256" }
+    field { name: "original_start" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageExtensionStart" json_name: "originalStart" }
+    field { name: "claim_id" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "claimId" }
+    field { name: "provider_enrollment_revision" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "providerEnrollmentRevision" proto3_optional: true }
+    oneof_decl { name: "_provider_enrollment_revision" }
+  }
+  message_type {
+    name: "MetaCoverageExtensionAdmitResponse"
+    field { name: "original_start" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageExtensionStart" json_name: "originalStart" }
+    field { name: "admission" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageExtensionAdmission" json_name: "admission" }
+    field { name: "admitted_progress_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "admittedProgressSha256" }
+    field { name: "expires_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+    field { name: "provider_logical_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "providerLogicalId" }
+    field { name: "provider_process_incarnation" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "providerProcessIncarnation" }
+  }
+  message_type {
+    name: "MetaCoverageExtensionReadback"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaBackupObjectRevision" json_name: "original" }
+    field { name: "observed_content_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "observedContentSha256" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "retained_through" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "retainedThrough" }
+  }
+  message_type {
+    name: "MetaCoverageExtensionAck"
+    field { name: "original_start" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageExtensionStart" json_name: "originalStart" }
+    field { name: "admission" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageExtensionAdmission" json_name: "admission" }
+    field { name: "readback" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageExtensionReadback" json_name: "readback" }
+    field { name: "admitted_progress_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "admittedProgressSha256" }
+  }
+  message_type {
+    name: "MetaCoverageExtensionReconciled"
+    field { name: "request" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageExtensionReconcile" json_name: "request" }
+    field { name: "readback" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MetaCoverageExtensionReadback" json_name: "readback" }
   }
   message_type {
     name: "CoordinatorProcessIdentity"
@@ -2590,6 +2688,12 @@ file {
     value { name: "META_BACKUP_ARCHIVE_SLOT_KIND_INDEX" number: 2 }
   }
   enum_type {
+    name: "MetaCoverageExtensionSlot"
+    value { name: "META_COVERAGE_EXTENSION_SLOT_UNSPECIFIED" number: 0 }
+    value { name: "META_COVERAGE_EXTENSION_SLOT_PAGE" number: 1 }
+    value { name: "META_COVERAGE_EXTENSION_SLOT_RECEIPT" number: 2 }
+  }
+  enum_type {
     name: "CoordinatorMemberLifecycle"
     value { name: "COORDINATOR_MEMBER_LIFECYCLE_UNSPECIFIED" number: 0 }
     value { name: "COORDINATOR_MEMBER_REGISTERED" number: 1 }
@@ -2652,6 +2756,8 @@ file {
     method { name: "ReadCurrentBackupAuthority" input_type: ".pangrova.protocol.meta.v1.MetaBackupAuthorityRequest" output_type: ".pangrova.protocol.meta.v1.MetaBackupAuthorityObservation" }
     method { name: "ReadCurrentCapturedBackupAuthority" input_type: ".pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityFrame" output_type: ".pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityObservation" client_streaming: true }
     method { name: "AdmitBackupPut" input_type: ".pangrova.protocol.meta.v1.MetaBackupAdmitPutRequest" output_type: ".pangrova.protocol.meta.v1.MetaBackupAdmitPutResponse" }
+    method { name: "ReadCurrentCoverageExtension" input_type: ".pangrova.protocol.meta.v1.MetaCoverageExtensionAuthorityRequest" output_type: ".pangrova.protocol.meta.v1.MetaCoverageExtensionAuthorityObservation" }
+    method { name: "AdmitCoverageExtension" input_type: ".pangrova.protocol.meta.v1.MetaCoverageExtensionAdmitRequest" output_type: ".pangrova.protocol.meta.v1.MetaCoverageExtensionAdmitResponse" }
   }
   service {
     name: "MetaBackupProviderService"
@@ -2660,6 +2766,8 @@ file {
     method { name: "VerifyReservedBackup" input_type: ".pangrova.protocol.meta.v1.MetaBackupVerifyRequest" output_type: ".pangrova.protocol.meta.v1.MetaBackupVerifyResponse" }
     method { name: "ReadExactBackupRange" input_type: ".pangrova.protocol.meta.v1.MetaBackupReadClaim" output_type: ".pangrova.protocol.meta.v1.MetaBackupReadFrame" server_streaming: true }
     method { name: "ReadCapturedArchiveRange" input_type: ".pangrova.protocol.meta.v1.MetaBackupCapturedReadFrame" output_type: ".pangrova.protocol.meta.v1.MetaBackupReadFrame" client_streaming: true server_streaming: true }
+    method { name: "ExtendExactCoverageRetention" input_type: ".pangrova.protocol.meta.v1.MetaCoverageExtensionStart" output_type: ".pangrova.protocol.meta.v1.MetaCoverageExtensionAck" }
+    method { name: "ReconcileExactCoverageRetention" input_type: ".pangrova.protocol.meta.v1.MetaCoverageExtensionReconcile" output_type: ".pangrova.protocol.meta.v1.MetaCoverageExtensionReconciled" }
   }
   service {
     name: "CoordinatorMembershipService"

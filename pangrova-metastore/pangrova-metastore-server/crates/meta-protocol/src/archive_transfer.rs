@@ -184,6 +184,14 @@ impl ArchiveTransferState{
   match &mut a.index{Some(slot)=>known(slot,index,required,clock,minimum_observed_at,limits.max_object_bytes)?,None if index.is_none()=>(),None=>return Err(CodecError::Inconsistent)}
   next.checked(limits.max_object_bytes)
  }
+ /// Retention-only commitment rebind AFTER the exact original known-custody
+ /// recovery transition. The immutable physical tree and every slot/ACK
+ /// stay unchanged; caller must bind actual completed all-voter floor proof.
+ pub fn rebind_retention_root(&self,sequence:u64,old:&ArchiveRoot,minimum:InstantValue,limits:ArchiveLimits)->Result<(Self,ArchiveRoot),CodecError>{
+  let mut next=self.checked(limits.max_object_bytes)?;let active=next.active.receipt_mut().ok_or(CodecError::Inconsistent)?;
+  if active.sequence!=sequence||active.root_commitment!=old.commitment(limits)?||old.scope_id!=self.scope_id||old.count==0||old.min_retained_through.is_none_or(|v|minimum<v)||[Some(&active.receipt),active.index.as_ref()].into_iter().flatten().any(|s|matches!(s.phase,SlotPhase::Started(_))){return Err(CodecError::Inconsistent)}
+  let mut root=old.clone();root.min_retained_through=Some(minimum);active.root_commitment=root.commitment(limits)?;Ok((next.checked(limits.max_object_bytes)?,root))
+ }
  pub fn start(&self,actor:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,kind:SlotKind,max:u64)->Result<Self,CodecError>{
   self.current_active(actor,anchor,clock)?;let mut n=self.checked(max)?;let slot=Self::slot_mut(n.active.receipt_mut().ok_or(CodecError::Inconsistent)?,kind)?;
   slot.start_exact(actor)?;n.checked(max)
@@ -250,7 +258,7 @@ mod tests{
   let(state,root,raw)=initial();let a=actor(1);let aa=anchor(&a,1000);
   let target=target(&state,SlotKind::Receipt,&raw);let object=ack(&target,"exact-v1");
   let reserved=state.begin(a.clone(),&aa,time(2),&root,&raw,target,limits()).unwrap();
-  let capture=|transfer:ArchiveTransferState|CapturedArchiveScope{route:crate::command_model::MetaScopeRoute{cluster_incarnation:transfer.cluster_incarnation.clone(),group_id:b"group".to_vec(),scope_id:transfer.scope_id.clone(),owner_epoch:1,directory_revision:1,authority_epoch:1},root:root.clone(),transfer,limits:limits(),mode:CapturedArchiveMode::KnownReceiptCustody,route_raw_sha256:[1;32],root_raw_sha256:[2;32],transfer_raw_sha256:[3;32],budget_raw_sha256:[4;32],policy_raw_sha256:[5;32]};
+  let capture=|transfer:ArchiveTransferState|CapturedArchiveScope{route:crate::command_model::MetaScopeRoute{cluster_incarnation:transfer.cluster_incarnation.clone(),group_id:b"group".to_vec(),scope_id:transfer.scope_id.clone(),owner_epoch:1,directory_revision:1,authority_epoch:1},root:root.clone(),transfer,limits:limits(),mode:CapturedArchiveMode::KnownReceiptCustody,coverage:None,route_raw_sha256:[1;32],root_raw_sha256:[2;32],transfer_raw_sha256:[3;32],budget_raw_sha256:[4;32],policy_raw_sha256:[5;32]};
   assert!(capture(reserved.clone()).known_custody_objects().unwrap().is_empty());
   let started=reserved.start(&a,&aa,time(3),SlotKind::Receipt,limits().max_object_bytes).unwrap();assert!(capture(started.clone()).known_custody_objects().is_err());
   let acked=started.acknowledge(&a,SlotKind::Receipt,object.clone(),limits().max_object_bytes).unwrap();let selected=capture(acked.clone());

@@ -157,7 +157,7 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous_id:Option<meta_protocol::storage_
   (state_model::archive_root_key(g,scope).map_err(err)?,archive.root.encode(revision,lim).map_err(err)?,Some(meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::immutable_root_ref::MAX_ROOT_REF_BYTES+256).map_err(err)?)),
   (state_model::archive_retention_key(g,scope).map_err(err)?,archive.retention.encode(revision).map_err(err)?,Some(meta_protocol::storage_model::max_encoded_envelope_bytes(512).map_err(err)?)),
   (state_model::archive_transfer_key(g,scope).map_err(err)?,archive.transfer.encode(revision,lim.max_object_bytes).map_err(err)?,Some(meta_protocol::storage_model::max_encoded_envelope_bytes(64*1024).map_err(err)?)),
-  (state_model::archive_safety_key(g,scope).map_err(err)?,archive.barrier.encode(revision,lim.max_object_bytes).map_err(err)?,Some(meta_protocol::storage_model::max_encoded_envelope_bytes(32*1024).map_err(err)?)),
+  (state_model::archive_safety_key(g,scope).map_err(err)?,archive.barrier.encode(revision,lim.max_object_bytes).map_err(err)?,Some(meta_protocol::storage_model::max_encoded_envelope_bytes(meta_protocol::receipt_archive_model::safety::MAX_BARRIER_BYTES).map_err(err)?)),
  ];
  let(recovery_count,recovery_bytes)=meta_protocol::snapshot_install_grant::scope_recovery_capacity(scope).map_err(err)?;
  let qualification_key=meta_protocol::scope_recovery_release::scope_recovery_qualified_key(g,scope).map_err(err)?;

@@ -167,24 +167,42 @@ impl OriginalReadWitness{
  pub fn maximum_stream_bytes(budget:PathReadLimits)->Result<u64,CodecError>{Self::check_bounds(budget)?;budget.max_total_bytes.checked_add(34+7*budget.max_page_reads as u64).ok_or(CodecError::Bounds)}
  #[allow(clippy::too_many_arguments)]
  pub fn require_target_stream<R:std::io::Read+?Sized>(source:&mut R,exact_len:u64,expected_sha256:Hash,root:&ArchiveRoot,transfer:&ArchiveTransferState,target:&ImmutableObjectRef,usage:OriginalReadUse,limits:ArchiveLimits,budget:PathReadLimits)->Result<(),CodecError>{
+  let (resolved,_)=Self::resolve_target_stream(source,exact_len,expected_sha256,root,transfer,limits,budget)?;Self::require_resolved_target(resolved,target,usage,limits)
+ }
+ fn resolve_target_stream<R:std::io::Read+?Sized>(source:&mut R,exact_len:u64,expected_sha256:Hash,root:&ArchiveRoot,transfer:&ArchiveTransferState,limits:ArchiveLimits,budget:PathReadLimits)->Result<(ResolvedArchiveRead,Option<(NodeRef,Hash)>),CodecError>{
   if exact_len<34||exact_len>Self::maximum_stream_bytes(budget)?||expected_sha256==[0;32]{return Err(CodecError::Bounds)}
   let mut read=WitnessSealReader{inner:source,remaining:exact_len,digest:Sha256::new()};let mut commitment=[0;32];read.take(&mut commitment)?;
   if root.require_original_transfer(transfer,limits)?!=commitment{return Err(CodecError::Inconsistent)}
   let count=usize::from(read.short()?);if count>budget.max_page_reads{return Err(CodecError::Bounds)}
-  let domain=ArchiveDomain{scope:&root.scope_id,limits,transfer:Some(transfer)};let mut resolved=ResolvedArchiveRead::Page(node(root).ok_or(CodecError::Inconsistent)?,[0;32]);let mut total=0u64;
+  let domain=ArchiveDomain{scope:&root.scope_id,limits,transfer:Some(transfer)};let mut resolved=ResolvedArchiveRead::Page(node(root).ok_or(CodecError::Inconsistent)?,[0;32]);let mut total=0u64;let mut receipt_parent=None;
   for i in 0..count{
    let len=usize::try_from(read.int()?).map_err(|_|CodecError::Bounds)?;total=total.checked_add(len as u64).ok_or(CodecError::Bounds)?;
    let ResolvedArchiveRead::Page(n,prefix)=resolved else{return Err(CodecError::NonCanonical)};
    if len==0||len>MAX_PAGE_BYTES||total>budget.max_total_bytes||len as u64!=n.object.size_bytes as u64{return Err(CodecError::Bounds)}
    let mut page=vec![0;len];read.take(&mut page)?;
    let next=match read.byte()?{1=>{let h=read.short()?;if usize::from(h)>=DEPTH{return Err(CodecError::Bounds)}ReadNext::Sibling(h)},2 if i+1==count=>ReadNext::Receipt,_=>return Err(CodecError::NonCanonical)};
+   if matches!(next,ReadNext::Receipt){receipt_parent=Some((n.clone(),prefix));}
    resolved=Self::follow(&domain,&n,prefix,&page,next,budget.max_total_bytes)?;
   }
-  read.finish(expected_sha256)?;Self::require_resolved_target(resolved,target,usage,limits)
+  read.finish(expected_sha256)?;Ok((resolved,receipt_parent))
  }
  pub fn require_source(source:&dyn WitnessProofSource,root:&ArchiveRoot,transfer:&ArchiveTransferState,target:&ImmutableObjectRef,usage:OriginalReadUse,limits:ArchiveLimits,budget:PathReadLimits)->Result<(),CodecError>{
   let len=source.len();let hash=source.sha256();if len<34||len>Self::maximum_stream_bytes(budget)?{return Err(CodecError::Bounds)}
   Self::require_target_stream(source.open_reader()?.as_mut(),len,hash,root,transfer,target,usage,limits,budget)
+ }
+ /// Exact current coverage frontier only. Ancestor pages may be read to
+ /// reconstruct the one selected path; retention and receipt targets must
+ /// be the actual pending page/pivot, not another reachable subtree.
+ fn require_pending_source(source:&dyn WitnessProofSource,root:&ArchiveRoot,transfer:&ArchiveTransferState,pending:&NodeRef,pending_prefix:Hash,target:&ImmutableObjectRef,usage:OriginalReadUse,limits:ArchiveLimits,budget:PathReadLimits)->Result<(),CodecError>{
+  let(resolved,parent)=Self::resolve_target_stream(source.open_reader()?.as_mut(),source.len(),source.sha256(),root,transfer,limits,budget)?;
+  match &resolved{
+   ResolvedArchiveRead::Page(n,prefix)=>{
+    let h=usize::from(n.height);let wanted=usize::from(pending.height);
+    if h<wanted||(0..DEPTH-h).any(|i|prefix[i/8]&(0x80>>(i%8))!=pending_prefix[i/8]&(0x80>>(i%8)))||h==wanted&&(n!=pending||*prefix!=pending_prefix)||matches!(usage,OriginalReadUse::FixedRetention)&&(n!=pending||*prefix!=pending_prefix){return Err(CodecError::Inconsistent)}
+   }
+   ResolvedArchiveRead::Receipt(_)=>if parent.as_ref()!=Some(&(pending.clone(),pending_prefix)){return Err(CodecError::Inconsistent)},
+  }
+  Self::require_resolved_target(resolved,target,usage,limits)
  }
  fn resolve_target(&self,root:&ArchiveRoot,transfer:&ArchiveTransferState,limits:ArchiveLimits,budget:PathReadLimits)->Result<ResolvedArchiveRead,CodecError>{
   self.bytes_bound(budget)?;
@@ -364,6 +382,94 @@ mod tests{
 
   let mut wrong=root.clone();wrong.min_retained_through=Some(InstantValue{epoch_second:301,nano:0});assert!(cursor.step(&wrong,&transfer,&mut reader,now,limits(),budget,&mut||Ok(now)).is_err());
   reader.fail_receipt=true;let cursor=CoverageCursor::begin(&root,&transfer,required,limits()).unwrap();assert!(cursor.step(&root,&transfer,&mut reader,now,limits(),budget,&mut||Ok(now)).is_err());
+ }
+ #[test]fn durable_coverage_one_page_cas_resume_and_exact_retention_renewal(){
+  use coverage::{CoverageIdentity,CoverageProgress,CoveragePageEvidence,DurableCoverage};
+  use super::super::{root_backup::ProviderIdentity,transfer::{ArchiveAuthority,ArchiveActor},safety::{ArchiveSafetyBarrier,FixedRetentionEvidence}};
+  use crate::{command_model::MetaScopeRoute,storage_model::PersistedLogId};
+  let t=|epoch_second|InstantValue{epoch_second,nano:0};let id=|index|PersistedLogId{term:1,node_id:1,index};
+  let mut fixture=Fixture::default();let mut root=ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
+  let mut receipts=BTreeMap::new();
+  for i in 0..16{let op=format!("durable-{i}");root=insert(&root,&mut fixture,op.as_bytes(),i);let(l,raw)=leaf(op.as_bytes(),i as u64+1);receipts.insert(l.object.object_key.clone(),(l.object,raw));}
+  let transfer=transfer(16);let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:root.scope_id.clone(),owner_epoch:1,directory_revision:1,authority_epoch:1};
+  let actor=ArchiveAuthority{actor:ArchiveActor{execution_id:"execution".into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:1},credential_sha256:[7;32],scoped_role_sha256:[8;32]};
+  let provider=ProviderIdentity{certificate_sha256:[9;32],enrollment_revision:1,enrollment_sha256:[10;32],process_sha256:[11;32]};
+  let policy=[12;32];let identity=CoverageIdentity::new(route.clone(),&root,&transfer,policy,id(20),t(210),t(350),actor.clone(),provider.clone(),limits()).unwrap();
+  let mut progress=CoverageProgress::begin(identity,&root,&transfer,limits()).unwrap();
+  assert!(progress.complete(progress.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(20),id(21),t(220),limits()).is_err());
+  // Walk the exact pending target via the common rooted parser in the same
+  // order as production traversal; fixed one-entry checkpoint round trip.
+  for i in 0..16u64{
+   let assembled=progress.require_selected(&root,&transfer,id(20+i),limits()).unwrap();
+   let target=assembled.next_object().unwrap();
+   let page_bytes=fixture.pages.get(&target.object_key).unwrap().1.clone();
+   let domain=ArchiveDomain{scope:&root.scope_id,limits:limits(),transfer:Some(&transfer)};
+   let body=physical::verify_subtree_bytes(&domain,&assembled.next_node().unwrap(),Some(assembled.next_prefix().unwrap()),&page_bytes,MAX_PAGE_BYTES as u64).unwrap();
+   let leaf=ArchiveLeaf::decode(body.body().unwrap(),limits()).unwrap();
+   let raw=receipts.get(&leaf.object.object_key).unwrap().1.clone();
+   let evidence=CoveragePageEvidence{page:page_bytes,receipt:raw,page_retention:FixedRetentionEvidence::from_provider_observation(&target,t(215),t(350),t(400),limits().max_object_bytes).unwrap(),receipt_retention:FixedRetentionEvidence::from_provider_observation(&leaf.object,t(216),t(350),t(410),limits().max_object_bytes).unwrap()};
+   let digest=progress.commitment().unwrap();
+   assert!(progress.advance([0;32],&route,&root,&transfer,policy,&actor,&provider,id(20+i),id(21+i),t(220),&evidence,limits()).is_err());
+   let mut bad=evidence.clone();bad.receipt[0]^=1;assert!(progress.advance(digest,&route,&root,&transfer,policy,&actor,&provider,id(20+i),id(21+i),t(220),&bad,limits()).is_err());
+   progress=progress.advance(digest,&route,&root,&transfer,policy,&actor,&provider,id(20+i),id(21+i),t(220),&evidence,limits()).unwrap();
+   let barrier=ArchiveSafetyBarrier{scope_id:root.scope_id.clone(),epoch:0,verified:None,coverage:DurableCoverage{progress:Some(progress.clone()),completed:None,last_cancelled:None}};
+   let raw=barrier.encode(21+i,limits().max_object_bytes).unwrap();let (_,restored)=ArchiveSafetyBarrier::decode(&raw,limits().max_object_bytes).unwrap();
+   let Some(restored)=restored.coverage.progress else{panic!("progress lost")};assert_eq!(restored,progress);progress=restored;
+   assert!(raw.len()<=super::super::safety::MAX_BARRIER_BYTES+56);
+  }
+  let mut complete=progress.complete(progress.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(36),id(37),t(220),limits()).unwrap();assert_eq!(complete.count,16);assert_eq!(complete.minimum,t(400));
+  let renewed=complete.renew_idle_root(&root,&transfer,limits()).unwrap();assert_eq!(renewed.tree_sha256,root.tree_sha256);assert_eq!(renewed.version,root.version);assert_ne!(renewed.commitment(limits()).unwrap(),root.commitment(limits()).unwrap());
+  assert!(complete.require_selected(&route,&root,&transfer,policy,id(37),t(350),t(220),limits()).is_err());
+  assert_eq!(complete.require_selected(&route,&renewed,&transfer,policy,id(37),t(350),t(220),limits()).unwrap(),t(400));
+  let mut changed=transfer.clone();changed.highwater+=1;assert!(complete.require_selected(&route,&renewed,&changed,policy,id(37),t(350),t(220),limits()).is_err());
+  assert!(complete.require_selected(&route,&renewed,&transfer,policy,id(37),t(401),t(220),limits()).is_err());
+  let later=CoverageIdentity::new(route.clone(),&renewed,&transfer,policy,id(38),t(221),t(450),actor.clone(),provider.clone(),limits()).unwrap();
+  let progress=CoverageProgress::begin(later,&renewed,&transfer,limits()).unwrap();
+  let mut barrier=ArchiveSafetyBarrier{scope_id:root.scope_id.clone(),epoch:0,verified:None,coverage:DurableCoverage{completed:Some(complete.clone()),progress:Some(progress.clone()),last_cancelled:None}};
+  let encoded=barrier.encode(38,limits().max_object_bytes).unwrap();let(_,decoded)=ArchiveSafetyBarrier::decode(&encoded,limits().max_object_bytes).unwrap();assert_eq!(decoded,barrier);
+  assert!(progress.complete(progress.commitment().unwrap(),&route,&renewed,&transfer,policy,&actor,&provider,id(38),id(39),t(222),limits()).is_err());
+  assert_eq!(decoded.coverage.completed.as_ref().unwrap().require_selected(&route,&renewed,&transfer,policy,id(38),t(350),t(221),limits()).unwrap(),t(400));
+  barrier.coverage.cancel_progress(progress.commitment().unwrap(),id(39),t(222)).unwrap();assert_eq!(barrier.coverage.completed,Some(complete));assert_eq!(barrier.coverage.last_cancelled.as_ref().unwrap().cancelled_at,id(39));
+
+ }
+ #[test]fn exact_version_retention_extension_never_reissues_unknown_and_reconciles_observed_state(){
+  use coverage::{CoverageIdentity,CoverageProgress,CoveragePageEvidence,DurableCoverage,extension::{CoverageExtensionKind as K,ExtensionObservation as O}};
+  use super::super::{root_backup::ProviderIdentity,transfer::{ArchiveAuthority,ArchiveActor,RecoveryVerifiedEvidence},safety::{ArchiveSafetyBarrier,FixedRetentionEvidence}};
+  use crate::{command_model::MetaScopeRoute,storage_model::PersistedLogId};
+  let t=|epoch_second|InstantValue{epoch_second,nano:0};let id=|index|PersistedLogId{term:1,node_id:1,index};
+  let mut fixture=Fixture::default();let empty=ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();let root=insert(&empty,&mut fixture,b"extend",0);let transfer=transfer(1);
+  let route=MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),scope_id:root.scope_id.clone(),owner_epoch:1,directory_revision:1,authority_epoch:1};
+  let actor=ArchiveAuthority{actor:ArchiveActor{execution_id:"execution".into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:1},credential_sha256:[7;32],scoped_role_sha256:[8;32]};
+  let provider=ProviderIdentity{certificate_sha256:[9;32],enrollment_revision:1,enrollment_sha256:[10;32],process_sha256:[11;32]};
+  let policy=[12;32];let identity=CoverageIdentity::new(route.clone(),&root,&transfer,policy,id(20),t(210),t(350),actor.clone(),provider.clone(),limits()).unwrap();
+  let progress=CoverageProgress::begin(identity,&root,&transfer,limits()).unwrap();let page_ref=root.index.as_ref().unwrap().object.clone();let page_bytes=fixture.pages.get(&page_ref.object_key).unwrap().1.clone();let(leaf,receipt)=leaf(b"extend",1);
+  let proof=|o:&ImmutableObjectRef,observed,required,retained|FixedRetentionEvidence::from_provider_observation(o,t(observed),t(required),t(retained),limits().max_object_bytes).unwrap();
+  let before=CoveragePageEvidence{page:page_bytes.clone(),receipt:receipt.clone(),page_retention:proof(&page_ref,211,220,300),receipt_retention:proof(&leaf.object,211,220,300)};
+  let prepared=progress.prepare_extension(progress.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(20),id(21),t(211),&before,limits()).unwrap();assert!(prepared.can_cancel_at(t(211)));
+  assert!(prepared.advance(prepared.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(21),id(22),t(212),&before,limits()).is_err());
+  let p=prepared.start_extension(prepared.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(21),id(22),t(212),K::Page,t(250),limits()).unwrap();assert!(!p.can_cancel_at(t(212)));
+  assert!(p.start_extension(p.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(22),id(23),t(213),K::Page,t(250),limits()).is_err());
+  let page_claim=p.extension_claim(K::Page,&provider).unwrap();assert!(p.can_cancel_at(t(250)));assert!(p.admit_extension(p.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(22),id(23),t(250),K::Page,id(22),page_claim,limits()).is_err());assert!(p.admit_extension(p.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(22),id(23),t(213),K::Page,id(22),[20;32],limits()).is_err());let p=p.admit_extension(p.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(22),id(23),t(213),K::Page,id(22),page_claim,limits()).unwrap();assert!(!p.can_cancel_at(t(250)));
+  assert!(p.admit_extension(p.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(23),id(24),t(214),K::Page,id(22),page_claim,limits()).is_err());
+  let p=p.start_extension(p.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(23),id(24),t(214),K::Receipt,t(250),limits()).unwrap();
+  let receipt_claim=p.extension_claim(K::Receipt,&provider).unwrap();assert!(p.admit_extension(p.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(24),id(25),t(215),K::Receipt,id(24),page_claim,limits()).is_err());let p=p.admit_extension(p.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(24),id(25),t(215),K::Receipt,id(24),receipt_claim,limits()).unwrap();
+  let final_page=proof(&page_ref,216,350,400);let final_receipt=proof(&leaf.object,260,350,410);
+  let witnessed=|o:&ImmutableObjectRef,e:FixedRetentionEvidence|RecoveryVerifiedEvidence{original:o.clone(),observed_sha256:o.content_sha256,retention:e};
+  let p=p.observe_extension(p.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(25),id(26),t(216),K::Page,page_claim,O::OriginalAckReadback,witnessed(&page_ref,final_page.clone()),limits()).unwrap();
+  // A valid checksummed envelope cannot invent a late direct original ACK.
+  let before_bad=ArchiveSafetyBarrier{scope_id:root.scope_id.clone(),epoch:0,verified:None,coverage:DurableCoverage{progress:Some(p.clone()),completed:None,last_cancelled:None}};
+  let valid=before_bad.encode(26,limits().max_object_bytes).unwrap();let(revision,feature,raw)=crate::storage_model::decode(crate::storage_model::Kind::ArchiveSafetyBarrier,&valid,super::super::retention::FEATURE_ARCHIVE,super::super::safety::MAX_BARRIER_BYTES).unwrap();
+  let mut raw=raw.to_vec();let mut exact=Vec::new();final_page.append(&mut exact).unwrap();let pos=raw.windows(exact.len()).position(|w|w==exact).unwrap();raw[pos+32..pos+40].copy_from_slice(&250i64.to_be_bytes());
+  let malformed=crate::storage_model::encode(crate::storage_model::Kind::ArchiveSafetyBarrier,revision,feature,&raw,super::super::safety::MAX_BARRIER_BYTES).unwrap();
+  assert!(ArchiveSafetyBarrier::decode(&malformed,limits().max_object_bytes).is_err());
+
+  let mut foreign=leaf.object.clone();foreign.version_id="foreign".into();assert!(p.observe_extension(p.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(26),id(27),t(260),K::Receipt,receipt_claim,O::ReconciledReadOnly,witnessed(&foreign,proof(&foreign,260,350,410)),limits()).is_err());
+  assert!(p.observe_extension(p.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(26),id(27),t(260),K::Receipt,receipt_claim,O::OriginalAckReadback,witnessed(&leaf.object,final_receipt.clone()),limits()).is_err());
+  let p=p.observe_extension(p.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(26),id(27),t(260),K::Receipt,receipt_claim,O::ReconciledReadOnly,witnessed(&leaf.object,final_receipt.clone()),limits()).unwrap();assert!(p.can_cancel_at(t(260)));
+  let barrier=ArchiveSafetyBarrier{scope_id:root.scope_id.clone(),epoch:0,verified:None,coverage:DurableCoverage{progress:Some(p.clone()),completed:None,last_cancelled:None}};let bytes=barrier.encode(27,limits().max_object_bytes).unwrap();assert_eq!(ArchiveSafetyBarrier::decode(&bytes,limits().max_object_bytes).unwrap().1,barrier);
+  let after=CoveragePageEvidence{page:page_bytes,receipt,page_retention:final_page,receipt_retention:final_receipt};
+  let p=p.advance(p.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(27),id(28),t(261),&after,limits()).unwrap();assert!(p.extension.is_none());
+  let complete=p.complete(p.commitment().unwrap(),&route,&root,&transfer,policy,&actor,&provider,id(28),id(29),t(261),limits()).unwrap();assert_eq!(complete.minimum,t(400));assert_eq!(complete.count,1);
  }
  #[test]fn captured_page_witness_produces_only_exact_typed_child_or_receipt_edges(){
   let mut fixture=Fixture::default();let mut root=ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();for i in 0..8{root=insert(&root,&mut fixture,format!("proof-{i}").as_bytes(),i);}

@@ -103,7 +103,37 @@ pub(super) fn actual_archive_control_root_cas_and_hot_miss_fail_closed()->::std:
  let mut reader=Page(index,page);let path=read_path(&root,&transferred,scope(),b"old",&mut reader,l,PathReadLimits{max_page_reads:2,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();let archived=ArchiveAdmissionEvidence::from_proof(&ArchiveAdmissionProof{membership:path.proof().unwrap(),archived_receipt_bytes:Some(raw.clone())},l).unwrap();
  let view=db.read_view().unwrap();let recovered=meta_state_machine::decide_selected(&view,generation(&db),e.root.next_index-1,meta_state_machine::OperationIdentity{scope:scope(),operation:b"old",kind:ReceiptKind::ExecutionOwner,intent_sha256:receipt.intent_sha256().unwrap()},Some(&archived),None).unwrap();assert_eq!(recovered,meta_protocol::receipt_archive_model::retention::AdmissionDecision::ExactReplay(receipt));drop(view);
  let path=read_path(&root,&transferred,scope(),b"next",&mut reader,l,PathReadLimits{max_page_reads:2,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();let absent=ArchiveAdmissionEvidence::from_proof(&ArchiveAdmissionProof{membership:path.proof().unwrap(),archived_receipt_bytes:None},l).unwrap();let c=renew(&e,b"next",31,40,Some(absent));assert!(matches!(apply(&sm,&mut e,c).await,TypedResponse::ExecutionOwner(_)));
+ // Controlled original immutable provider observations only: actual state,
+ // exact current provider identity, one admitted dispatch claim, and distinct
+ // read-only reconciliation are independently checked by production Apply.
+ let coverage=qualify_coverage_extension(&f,&db,&mut sm,&mut e,&reader.0,&reader.1,&leaf.object,&raw);assert!(::std::mem::size_of_val(&coverage)<=64);coverage.await;
  let records=sm.qualification_records().await.unwrap();drop(sm);drop(db);let(db,sm)=f.reopen().await;assert_eq!(sm.qualification_records().await.unwrap(),records);drop(sm);drop(db);
+})}
+#[inline(never)]
+fn qualify_coverage_extension<'a>(f:&'a Fixture,db:&'a GroupDb,sm:&'a mut StateMachine,e:&'a mut QualifiedExecutionFixture,index:&'a ImmutableObjectRef,page:&'a[u8],chunk:&'a ImmutableObjectRef,receipt:&'a[u8])->::std::pin::Pin<Box<dyn ::std::future::Future<Output=()>+Send+'a>>{Box::pin(async move{
+ use meta_protocol::receipt_archive_model::{root_backup::ProviderIdentity,index_pages::coverage::{CoveragePageEvidence,extension::{CoverageExtensionKind,ExtensionObservation,ExtensionPhase}},transfer::RecoveryVerifiedEvidence};
+ let g=generation(db);let p=value(db,Family::State,&root_directory_model::actor_enrollment_key(g,[5;32]).unwrap());let(revision,actor)=RootActorEnrollment::decode(&p).unwrap();let process=RootActorProcess::for_actor(&actor).unwrap();let process_raw=value(db,Family::State,&process.key(g).unwrap());
+ let provider=ProviderIdentity{certificate_sha256:[5;32],enrollment_revision:revision,enrollment_sha256:sha(&p),process_sha256:sha(&process_raw)};
+ let maintenance=e.root.actor.clone();let route=e.route.clone();let (_,limits)=archive_root(db);let key=state_model::archive_safety_key(g,scope()).unwrap();
+ let safety=||{let raw=value(db,Family::State,&key);ArchiveSafetyBarrier::decode(&raw,limits.max_object_bytes).unwrap().1};
+ let progress=||safety().coverage.progress.unwrap();let now=t(32);let required=t(350);
+ let c=control(db,&route,&maintenance,ArchiveAction::BeginCoverage{expected_safety:sha(&value(db,Family::State,&key)),provider:provider.clone(),required},32);updated(apply(sm,e,c).await);
+ let evidence=CoveragePageEvidence{page:page.to_vec(),receipt:receipt.to_vec(),page_retention:fixed(index,32,limits),receipt_retention:FixedRetentionEvidence::from_provider_observation(chunk,now,required,t(400),limits.max_object_bytes).unwrap()};
+ let c=control(db,&route,&maintenance,ArchiveAction::PrepareCoverageExtension{expected_progress:progress().commitment().unwrap(),provider:provider.clone(),evidence:evidence.clone()},32);updated(apply(sm,e,c).await);
+ let p=progress();assert!(matches!(p.extension.as_ref().unwrap().receipt.phase,ExtensionPhase::Sufficient));assert!(matches!(p.extension.as_ref().unwrap().page.phase,ExtensionPhase::Reserved));
+ let kind=CoverageExtensionKind::Page;let c=control(db,&route,&maintenance,ArchiveAction::StartCoverageExtension{expected_progress:p.commitment().unwrap(),provider:provider.clone(),kind,deadline:t(60)},32);updated(apply(sm,e,c).await);
+ let p=progress();let digest=p.commitment().unwrap();let claim=p.extension_claim(kind,&provider).unwrap();let ExtensionPhase::Started{at:start,..}=p.extension.as_ref().unwrap().page.phase else{panic!("actual durable START")};
+ let selected=crate::codec::log_from_library(&sm.applied_state().await.unwrap().0.unwrap());{let view=db.read_view().unwrap();let got=meta_state_machine::select_coverage_extension(&view,g,selected,&route,1,&maintenance,&provider,kind,digest,now,t(60),meta_state_machine::CoverageExtensionPurpose::PreviewStarted,f.snapshot).unwrap().unwrap();assert_eq!(got.claim,claim);assert_eq!(&got.original,index);}
+ let c=control(db,&route,&maintenance,ArchiveAction::AdmitCoverageExtension{expected_progress:digest,provider:provider.clone(),kind,start,claim},32);updated(apply(sm,e,c).await);
+ let admitted=progress();let admitted_sha=admitted.commitment().unwrap();let c=control(db,&route,&maintenance,ArchiveAction::AdmitCoverageExtension{expected_progress:admitted_sha,provider:provider.clone(),kind,start,claim},32);denied(apply(sm,e,c).await);
+ let c=control(db,&route,&maintenance,ArchiveAction::CancelCoverage{expected_progress:admitted_sha,provider:provider.clone()},32);denied(apply(sm,e,c).await);assert_eq!(progress().commitment().unwrap(),admitted_sha);
+ let selected=crate::codec::log_from_library(&sm.applied_state().await.unwrap().0.unwrap());{let view=db.read_view().unwrap();assert!(meta_state_machine::select_coverage_extension(&view,g,selected,&route,1,&maintenance,&provider,kind,admitted_sha,now,t(60),meta_state_machine::CoverageExtensionPurpose::PreviewStarted,f.snapshot).unwrap().is_none());}
+ let after=FixedRetentionEvidence::from_provider_observation(index,now,required,t(400),limits.max_object_bytes).unwrap();let observed=RecoveryVerifiedEvidence{original:index.clone(),observed_sha256:index.content_sha256,retention:after.clone()};let mut incorrect=observed.clone();incorrect.observed_sha256=[7;32];
+ let c=control(db,&route,&maintenance,ArchiveAction::ObserveCoverageExtension{expected_progress:admitted_sha,provider:provider.clone(),kind,claim,observation:ExtensionObservation::ReconciledReadOnly,evidence:incorrect},32);denied(apply(sm,e,c).await);assert_eq!(progress().commitment().unwrap(),admitted_sha);
+ let c=control(db,&route,&maintenance,ArchiveAction::ObserveCoverageExtension{expected_progress:admitted_sha,provider:provider.clone(),kind,claim,observation:ExtensionObservation::ReconciledReadOnly,evidence:observed},32);updated(apply(sm,e,c).await);
+ let c=control(db,&route,&maintenance,ArchiveAction::StepCoverage{expected_progress:progress().commitment().unwrap(),provider:provider.clone(),evidence:CoveragePageEvidence{page_retention:after,..evidence}},32);updated(apply(sm,e,c).await);
+ let c=control(db,&route,&maintenance,ArchiveAction::CompleteCoverage{expected_progress:progress().commitment().unwrap(),provider},32);updated(apply(sm,e,c).await);
+ assert!(safety().coverage.progress.is_none());assert!(safety().coverage.completed.unwrap().minimum>=required);assert_eq!(archive_root(db).0.count,1);
 })}
 /// Original independently signed operator recovery request against the exact
 /// current root/admin/anchor/process/transfer state. Current product pre-release

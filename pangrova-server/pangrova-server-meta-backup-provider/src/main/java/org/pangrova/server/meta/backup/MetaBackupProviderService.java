@@ -13,6 +13,13 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.metastore.client.MetaBackupAuthorityClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAck;
+import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAdmitRequest;
+import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAuthorityRequest;
+import org.pangrova.protocol.meta.v1.MetaCoverageExtensionReadback;
+import org.pangrova.protocol.meta.v1.MetaCoverageExtensionReconcile;
+import org.pangrova.protocol.meta.v1.MetaCoverageExtensionReconciled;
+import org.pangrova.protocol.meta.v1.MetaCoverageExtensionStart;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.MetaBackupAdmitPutRequest;
 import org.pangrova.protocol.meta.v1.MetaBackupAuthorityRequest;
@@ -110,6 +117,14 @@ final class MetaBackupProviderService {
                         MetaBackupProviderServiceGrpc.getReadCapturedArchiveRangeMethod(),
                         MetaBackupCapturedReadFrame.parser(), FRAME_BYTES),
                         ServerCalls.asyncBidiStreamingCall(this::readCaptured))
+                .addMethod(MetaWireCodec.strictIncoming(
+                        MetaBackupProviderServiceGrpc.getExtendExactCoverageRetentionMethod(),
+                        MetaCoverageExtensionStart.parser(), CONTROL_BYTES),
+                        ServerCalls.asyncUnaryCall(this::extendCoverage))
+                .addMethod(MetaWireCodec.strictIncoming(
+                        MetaBackupProviderServiceGrpc.getReconcileExactCoverageRetentionMethod(),
+                        MetaCoverageExtensionReconcile.parser(), CONTROL_BYTES),
+                        ServerCalls.asyncUnaryCall(this::reconcileCoverage))
                 .build();
     }
 
@@ -374,6 +389,107 @@ final class MetaBackupProviderService {
         });
     }
 
+    private void extendCoverage(MetaCoverageExtensionStart start, StreamObserver<MetaCoverageExtensionAck> out) {
+        final ByteString leaf;
+        final ExactObjectRevision original;
+        final CapturedBackupReadRoutes.CoverageAccess selected;
+        final MetaCallDeadline deadline;
+        try {
+            leaf = MetaBackupPeer.originalLeaf();
+            requireOwner(start.getOriginalOwner(), leaf);
+            original = coverageOriginal(start);
+            deadline = deadline(start.getAbsoluteDeadline());
+            selected = captured.selectCoverageExtension(original);
+        } catch (RuntimeException failure) {
+            out.onError(error(failure));
+            return;
+        }
+        run(out, () -> {
+            var proof = MetaCoverageExtensionAuthorityRequest.newBuilder()
+                    .setOriginalPeerCertificateSha256(leaf).setPreviewStarted(start).build();
+            var observation = authority.readCoverage(proof, providerLeaf, deadline);
+            var preview = observation.getPreviewStarted();
+            var admitted = authority.admitCoverage(MetaCoverageExtensionAdmitRequest.newBuilder()
+                    .setOriginalPeerCertificateSha256(leaf).setOriginalStart(start).setClaimId(preview.getClaimId())
+                    .setProviderEnrollmentRevision(preview.getProviderEnrollmentRevision()).build(),
+                    observation, providerLeaf, deadline);
+            // Only this direct known CAS can enter physical extension. Reconcile is read-only,
+            // including when a later owner observes an unknown original provider acknowledgement.
+            var reconcile = MetaCoverageExtensionReconcile.newBuilder().setOriginalStart(start)
+                    .setOriginalAdmission(admitted.getAdmission())
+                    .setExpectedCurrentProgressSha256(admitted.getAdmittedProgressSha256())
+                    .setCurrentOwner(start.getOriginalOwner()).setAbsoluteDeadline(start.getAbsoluteDeadline()).build();
+            var current = MetaCoverageExtensionAuthorityRequest.newBuilder()
+                    .setOriginalPeerCertificateSha256(leaf).setReconcileAdmitted(reconcile).build();
+            authority.readCoverage(current, providerLeaf, deadline);
+            var verified = selected.extend(original, hex(start.getOriginal().getTarget().getContentSha256()),
+                    instant(start.getPriorRetainedThrough()), instant(start.getRequiredThrough()), deadline);
+            authority.readCoverage(current, providerLeaf, deadline);
+            deadline.requireLive();
+            out.onNext(MetaCoverageExtensionAck.newBuilder().setOriginalStart(start)
+                    .setAdmission(admitted.getAdmission())
+                    .setAdmittedProgressSha256(admitted.getAdmittedProgressSha256())
+                    .setReadback(coverageReadback(start, verified)).build());
+        });
+    }
+
+    private void reconcileCoverage(MetaCoverageExtensionReconcile request,
+            StreamObserver<MetaCoverageExtensionReconciled> out) {
+        final ByteString leaf;
+        final ExactObjectRevision original;
+        final CapturedBackupReadRoutes.CoverageAccess selected;
+        final MetaCallDeadline deadline;
+        try {
+            leaf = MetaBackupPeer.originalLeaf();
+            requireOwner(request.getCurrentOwner(), leaf);
+            original = coverageOriginal(request.getOriginalStart());
+            deadline = deadline(request.getAbsoluteDeadline());
+            selected = captured.selectCoverageExtension(original);
+        } catch (RuntimeException failure) {
+            out.onError(error(failure));
+            return;
+        }
+        run(out, () -> {
+            var start = request.getOriginalStart();
+            var proof = MetaCoverageExtensionAuthorityRequest.newBuilder()
+                    .setOriginalPeerCertificateSha256(leaf).setReconcileAdmitted(request).build();
+            authority.readCoverage(proof, providerLeaf, deadline);
+            Instant prior = instant(start.getPriorRetainedThrough());
+            Instant required = instant(start.getRequiredThrough());
+            var verified = selected.reconcile(original, hex(start.getOriginal().getTarget().getContentSha256()),
+                    prior.isAfter(required) ? prior : required, deadline);
+            authority.readCoverage(proof, providerLeaf, deadline);
+            deadline.requireLive();
+            out.onNext(MetaCoverageExtensionReconciled.newBuilder().setRequest(request)
+                    .setReadback(coverageReadback(start, verified)).build());
+        });
+    }
+
+    private static ExactObjectRevision coverageOriginal(MetaCoverageExtensionStart start) {
+        if (!start.hasScopeRoute() || !start.hasStartedAt() || !start.hasOriginal() || !start.hasOriginalOwner()
+                || !start.hasAbsoluteDeadline() || !start.hasPriorObservedAt() || !start.hasPriorRequiredThrough()
+                || !start.hasPriorRetainedThrough() || !start.hasRequiredThrough()
+                || start.getSlotValue() != 1 && start.getSlotValue() != 2) {
+            throw new IllegalArgumentException("Missing exact coverage extension START");
+        }
+        digest(start.getExpectedProgressSha256());
+        Instant observed = instant(start.getPriorObservedAt());
+        Instant prior = instant(start.getPriorRequiredThrough());
+        Instant retained = instant(start.getPriorRetainedThrough());
+        Instant required = instant(start.getRequiredThrough());
+        if (!retained.isAfter(observed) || retained.isBefore(prior) || !required.isAfter(prior)) {
+            throw new IllegalArgumentException("Invalid exact prior and next coverage retention");
+        }
+        return revision(start.getOriginal());
+    }
+
+    private static MetaCoverageExtensionReadback coverageReadback(MetaCoverageExtensionStart start,
+            MetaBackupObjectProvider.Verification proof) {
+        return MetaCoverageExtensionReadback.newBuilder().setOriginal(start.getOriginal())
+                .setObservedContentSha256(ByteString.copyFrom(HexFormat.of().parseHex(proof.sha256())))
+                .setObservedAt(at(proof.observedAt())).setRetainedThrough(at(proof.retainedThrough())).build();
+    }
+
     private void read(MetaBackupReadClaim request, StreamObserver<MetaBackupReadFrame> output) {
         final MetaBackupAuthorityRequest proof;
         final ReadGate gate;
@@ -400,7 +516,13 @@ final class MetaBackupProviderService {
     }
 
     private static ExactObjectRevision validateRead(MetaBackupReadClaim request, boolean capturedMethod) {
-        digest(request.getCanonicalSnapshotManifestSha256());
+        if (request.hasCoverageCurrentWitness()) {
+            if (!request.getCanonicalSnapshotManifestSha256().isEmpty()) {
+                throw new IllegalArgumentException("Current coverage witness is not a prior snapshot manifest");
+            }
+        } else {
+            digest(request.getCanonicalSnapshotManifestSha256());
+        }
         if (!request.hasRoute() || !request.hasOriginal() || !request.hasOffset() || !request.hasLength()
                 || !request.hasRequiredThrough() || !request.hasAbsoluteDeadline()) {
             throw new IllegalArgumentException("Missing exact backup read identity or range");
@@ -544,12 +666,16 @@ final class MetaBackupProviderService {
         private void acceptHeader(MetaBackupCapturedReadHeader supplied) throws IOException {
             if (!supplied.hasClaim() || !supplied.hasWitnessBytes() || supplied.getSerializedSize() > CONTROL_BYTES
                     || supplied.getWitnessBytes() < 0 || supplied.getWitnessBytes() > maxCapturedWitnessBytes
-                    || supplied.getClaim().hasCapturedWitness() != (supplied.getWitnessBytes() > 0)) {
+                    || (supplied.getClaim().hasCapturedWitness() || supplied.getClaim().hasCoverageCurrentWitness())
+                            != (supplied.getWitnessBytes() > 0)) {
                 throw new IllegalArgumentException("Invalid exact captured witness length");
             }
             digest(supplied.getWitnessSha256());
             var claim = supplied.getClaim();
             original = validateRead(claim, true);
+            if (claim.hasCoverageCurrentWitness()) {
+                requireOwner(claim.getCoverageCurrentWitness().getCurrentOwner(), leaf);
+            }
             selected = captured.select(original);
             deadline.limit(instant(claim.getAbsoluteDeadline()));
             timeout.cancel(false);
@@ -654,7 +780,7 @@ final class MetaBackupProviderService {
 
     private static boolean fixedRetentionOnly(MetaBackupReadClaim request, boolean capturedMethod) {
         if (!capturedMethod) {
-            if (request.hasCapturedWitness() || request.hasCapturedCustody()) {
+            if (request.hasCapturedWitness() || request.hasCapturedCustody() || request.hasCoverageCurrentWitness()) {
                 throw new IllegalArgumentException("Captured archive proof requires its exact bounded method");
             }
             return false;
@@ -667,6 +793,14 @@ final class MetaBackupProviderService {
                     throw new IllegalArgumentException("Missing exact captured archive witness scope");
                 }
                 usage = witness.getUsage();
+            }
+            case COVERAGE_CURRENT_WITNESS -> {
+                var current = request.getCoverageCurrentWitness();
+                if (!current.hasScopeRoute() || !current.hasCurrentOwner()) {
+                    throw new IllegalArgumentException("Missing exact current coverage witness scope/owner");
+                }
+                digest(current.getExpectedProgressSha256());
+                usage = current.getUsage();
             }
             case CAPTURED_CUSTODY -> {
                 var custody = request.getCapturedCustody();

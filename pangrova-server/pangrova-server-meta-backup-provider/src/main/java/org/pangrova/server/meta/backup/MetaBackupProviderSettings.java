@@ -17,14 +17,16 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.Set;
 
 /** Explicit local trusted profile and service bounds; no provider credential enters the wire. */
 record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId, Path processState,
         Path readinessDirectory, Path stagingDirectory, String bindHost, int port, ObjectLocation location,
         int maxOperations, long maxObjectBytes, long maxCapturedWitnessBytes, Duration callCap,
-        List<ObjectLocation> capturedLocations) {
+        List<ObjectLocation> capturedLocations, Set<CapturedBackupReadRoutes.Scope> retentionExtensionScopes) {
     MetaBackupProviderSettings {
         capturedLocations = List.copyOf(capturedLocations);
+        retentionExtensionScopes = Set.copyOf(retentionExtensionScopes);
     }
     private static final int MAX_PORT = 65_535;
 
@@ -65,9 +67,11 @@ record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId,
                 location.revisionScopeSha256())) {
             throw new IllegalArgumentException("Configured backup object scope differs from the exact original route");
         }
+        var captured = capturedLocations(config, location);
+        var extensions = retentionExtensionScopes(config, location, captured);
         return new MetaBackupProviderSettings(meta, role, processState, readiness, staging,
                 required(config, "meta.backup-provider.bind-host"), port, location, operations, maxBytes, witnessBytes,
-                Duration.ofMillis(callMillis), capturedLocations(config, location));
+                Duration.ofMillis(callMillis), captured, extensions);
     }
 
     private static List<String> capturedAliases(PangrovaConfiguration config) {
@@ -110,6 +114,29 @@ record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId,
             locations.add(location);
         }
         return List.copyOf(locations);
+    }
+
+    private static Set<CapturedBackupReadRoutes.Scope> retentionExtensionScopes(PangrovaConfiguration config,
+            ObjectLocation primary, List<ObjectLocation> captured) {
+        var selected = new HashSet<CapturedBackupReadRoutes.Scope>();
+        if (retentionExtensionEnabled(config, "meta.backup-provider.coverage-retention-extension")) {
+            selected.add(CapturedBackupReadRoutes.scope(primary));
+        }
+        var aliases = capturedAliases(config);
+        for (int index = 0; index < aliases.size(); index++) {
+            if (retentionExtensionEnabled(config,
+                    "meta.backup-provider.captured." + aliases.get(index) + ".coverage-retention-extension")) {
+                selected.add(CapturedBackupReadRoutes.scope(captured.get(index)));
+            }
+        }
+        return Set.copyOf(selected);
+    }
+
+    private static boolean retentionExtensionEnabled(PangrovaConfiguration config, String key) {
+        String configured = optional(config, key);
+        if (configured == null || configured.equals("false")) return false;
+        if (configured.equals("true")) return true;
+        throw new IllegalArgumentException("Invalid explicit " + key);
     }
 
     /** Read-only operator diagnostic using the same original canonical provider scope hash. */

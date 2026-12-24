@@ -24,6 +24,7 @@ class MetaBackupProviderSettingsTest {
         assertEquals(1024, valid.maxObjectBytes());
         assertEquals(269485865, valid.maxCapturedWitnessBytes());
         assertTrue(valid.capturedLocations().isEmpty());
+        assertTrue(valid.retentionExtensionScopes().isEmpty());
         assertTrue(valid.toString().contains("redacted"));
         assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
                 changed(settings, "meta.backup-provider.storage.scope-sha256", "00".repeat(32))));
@@ -92,6 +93,15 @@ class MetaBackupProviderSettingsTest {
         var result = MetaBackupProviderSettings.from(PangrovaConfiguration.fromYaml(values));
         assertEquals(1, result.capturedLocations().size());
         assertEquals(captured, result.capturedLocations().get(0).revisionScopeSha256());
+        assertTrue(result.retentionExtensionScopes().isEmpty());
+        values.put("meta.backup-provider.coverage-retention-extension", "true");
+        values.put("meta.backup-provider.captured.archive.coverage-retention-extension", "true");
+        var optedIn = MetaBackupProviderSettings.from(PangrovaConfiguration.fromYaml(values));
+        assertEquals(java.util.Set.of(CapturedBackupReadRoutes.scope(optedIn.location()),
+                CapturedBackupReadRoutes.scope(optedIn.capturedLocations().get(0))), optedIn.retentionExtensionScopes());
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(values, "meta.backup-provider.captured.archive.coverage-retention-extension", "yes")));
+
         assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
                 changed(values, "meta.backup-provider.captured-scopes", "archive,archive")));
         assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(

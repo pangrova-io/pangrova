@@ -142,6 +142,44 @@ final class MetaBackupObjectProvider implements AutoCloseable {
         location.requireRevisionPath(accessor.storageType(), receipt);
     }
 
+    /** Called only after this exact extension acquired the original one-use root admission. */
+    Verification extendCoverageRetention(ExactObjectRevision receipt, String expectedDigest, Instant priorRetained,
+            Instant required, MetaCallDeadline deadline) throws IOException {
+        // Verify exact immutable bytes before an admitted physical mutation. The SDK itself
+        // independently rechecks version/encryption and prior active COMPLIANCE immediately before PUT.
+        var prior = reconcileCoverageRetention(receipt, expectedDigest, priorRetained, deadline);
+        if (!prior.retainedThrough().isAfter(Instant.now())) {
+            throw new IOException("Original compliance retention elapsed");
+        }
+        // Already covers the new commitment: do not enter a provider PUT.
+        if (!prior.retainedThrough().isBefore(required)) return prior;
+        Instant retained = accessor.extendImmutableRetentionThrough(location, receipt, priorRetained,
+                required, duration(deadline));
+        deadline.requireLive();
+        if (retained.isBefore(required) || retained.isBefore(prior.retainedThrough())) {
+            throw new IOException("Original fixed coverage retention regressed");
+        }
+        var readback = reconcileCoverageRetention(receipt, expectedDigest, required, deadline);
+        if (readback.retainedThrough().isBefore(retained)) {
+            throw new IOException("Original fixed coverage retention regressed after acknowledged extension");
+        }
+        return readback;
+    }
+
+    /** No retention PUT in reconciliation, even after a lost original extension acknowledgement. */
+    Verification reconcileCoverageRetention(ExactObjectRevision receipt, String expectedDigest, Instant required,
+            MetaCallDeadline deadline) throws IOException {
+        preflightRead(receipt);
+        Sha256Digests.requireSha256(expectedDigest, "coverage content digest");
+        accessor.statReservedRevision(location, receipt, duration(deadline));
+        var proof = readRetained(receipt, 0, receipt.sizeBytes(), required, deadline,
+                ignored -> {}, (offset, data, count) -> {});
+        if (!Sha256Digests.equalSha256(expectedDigest, proof.sha256())) {
+            throw new IOException("Original immutable coverage content digest differs");
+        }
+        return proof;
+    }
+
     /** Fixed-retention-only observation: exact SDK version stat/COMPLIANCE, no payload GET. */
     Verification fixedRetention(ExactObjectRevision receipt, Instant requiredThrough, MetaCallDeadline deadline)
             throws IOException {

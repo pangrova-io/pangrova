@@ -222,7 +222,7 @@ impl SnapshotOwner {
         let key=state_model::receipt_budget_key(generation,scope).map_err(ioerr)?;
         let (_,budget)=ReceiptBudget::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
         let key=state_model::archive_retention_key(generation,scope).map_err(ioerr)?;
-        let (_,policy)=ArchiveRetentionPolicy::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
+        let policy_raw=Self::get(view,Family::State,&key)?;let (_,policy)=ArchiveRetentionPolicy::decode(&policy_raw).map_err(ioerr)?;
         let limits=policy.limits(&budget).map_err(ioerr)?;
         let key=state_model::archive_root_key(generation,scope).map_err(ioerr)?;
         let (_,root)=ArchiveRoot::decode(&Self::get(view,Family::State,&key)?,limits).map_err(ioerr)?;
@@ -235,6 +235,15 @@ impl SnapshotOwner {
         let key=state_model::clock_key(generation,scope).map_err(ioerr)?;
         let (_,clock)=state_model::decode_clock(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
         let applied=manifest.last_applied.ok_or_else(||err("archive scope without explicit applied boundary"))?;
+        barrier.coverage.require_applied(applied).map_err(ioerr)?;
+        if (!meta_protocol::receipt_archive_model::safety::terminal_archive_scope(scope)||self.limits.supported_features&meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY==0)
+            &&(barrier.coverage.progress.is_some()||barrier.coverage.completed.is_some()||barrier.coverage.last_cancelled.is_some()){return Err(err("snapshot coverage unsupported for original scope capability"))}
+
+        if let Some(progress)=&barrier.coverage.progress{
+            let (_,route,_)=state_model::decode_route(&Self::get(view,Family::State,&state_model::route_key(generation,scope).map_err(ioerr)?)?).map_err(ioerr)?;
+            if progress.identity.route!=route||progress.identity.policy!=<[u8;32]>::from(sha2::Sha256::digest(&policy_raw)){return Err(err("snapshot current coverage cursor route/policy differs"))}
+            progress.require_selected(&root,&transfer,applied,limits).map_err(ioerr)?;
+        }
         if scope.as_slice()==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE{
             use meta_protocol::receipt_archive_model::root_backup::{RootBackupTransfer,root_backup_key};
             let (r,backup)=RootBackupTransfer::decode(&Self::get(view,Family::State,&root_backup_key(generation).map_err(ioerr)?)?).map_err(ioerr)?;
@@ -532,7 +541,7 @@ impl SnapshotOwner {
                             RelativeValue::ArchiveRoot(_)=>max_encoded_envelope_bytes(meta_protocol::immutable_root_ref::MAX_ROOT_REF_BYTES+256).map_err(ioerr)?,
                             RelativeValue::ArchiveRetention(_)=>max_encoded_envelope_bytes(512).map_err(ioerr)?,
                             RelativeValue::ArchiveTransfer(_)=>max_encoded_envelope_bytes(64*1024).map_err(ioerr)?,
-                            RelativeValue::ArchiveSafety(_)=>max_encoded_envelope_bytes(32*1024).map_err(ioerr)?,
+                            RelativeValue::ArchiveSafety(_)=>max_encoded_envelope_bytes(if self.limits.supported_features&meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY!=0{meta_protocol::receipt_archive_model::safety::MAX_BARRIER_BYTES}else{32*1024}).map_err(ioerr)?,
                             RelativeValue::Directory(row) if matches!(&row.value,meta_protocol::root_directory_model::DirectoryRelativeValue::GroupRecoveryFloor(_))=>meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().map_err(ioerr)?,
                             RelativeValue::RootBackup(_)=>meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes().map_err(ioerr)?,
                             RelativeValue::Watch(w) if matches!(&w.value,WatchRelativeValue::Watermark(_))=>max_encoded_envelope_bytes(128).map_err(ioerr)?,
@@ -1407,7 +1416,9 @@ fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::en
     if entry.supported_features&(FEATURE_ARCHIVE|FEATURE_SNAPSHOT_INSTALL_GRANT)!=(FEATURE_ARCHIVE|FEATURE_SNAPSHOT_INSTALL_GRANT){return Err(err("current scope requires archive and original snapshot-install grant features"))}
     grant_scope_capacity(batch,snapshot)?;
     let normal_overhead=if worker_enabled{worker_model::MAX_WORKER_STATIC_PAYLOAD.checked_add(128*1024).ok_or_else(||err("archive worker entry bound overflow"))?}else{128*1024};
-    let min_command=meta_protocol::receipt_archive_model::control::MIN_ARCHIVE_COMMAND_BYTES.max(normal_overhead.checked_add(apply.max_receipt_bytes).ok_or_else(||err("archive command receipt bound overflow"))?);
+    let root_enabled=entry.supported_features&meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY!=0;
+    let coverage_command=if root_enabled{meta_protocol::receipt_archive_model::control::minimum_coverage_command_bytes(apply.max_receipt_bytes).map_err(ioerr)?}else{0};
+    let min_command=meta_protocol::receipt_archive_model::control::MIN_ARCHIVE_COMMAND_BYTES.max(coverage_command).max(normal_overhead.checked_add(apply.max_receipt_bytes).ok_or_else(||err("archive command receipt bound overflow"))?);
     let min_payload=min_command.checked_add(37).ok_or_else(||err("archive entry payload overflow"))?;
     let encoded=entry.max_encoded_entry_bytes().map_err(ioerr)?;
     if entry.max_command_bytes<min_command||entry.max_entry_payload_bytes<min_payload||!batch.covers(1,8,encoded,encoded.checked_add(8).ok_or_else(||err("archive encoded entry overflow"))?){return Err(err("configured physical entry cannot cover canonical archive path/receipt command"))}
@@ -1430,8 +1441,7 @@ fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::en
             .max(max_encoded_envelope_bytes(apply.max_receipt_bytes).map_err(ioerr)?);
         min_value=min_value.max(max_encoded_envelope_bytes(64*1024).map_err(ioerr)?);
         if worker_enabled{min_value=min_value.max(max_encoded_envelope_bytes(worker_model::MAX_WORKER_STATIC_PAYLOAD).map_err(ioerr)?);}
-        let root_enabled=entry.supported_features&meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY!=0;
-        if root_enabled{min_value=min_value.max(meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes().map_err(ioerr)?).max(meta_protocol::group_provision_model::GroupProvisionWitness::max_encoded_bytes().map_err(ioerr)?);}
+        if root_enabled{min_value=min_value.max(meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes().map_err(ioerr)?).max(meta_protocol::group_provision_model::GroupProvisionWitness::max_encoded_bytes().map_err(ioerr)?).max(max_encoded_envelope_bytes(meta_protocol::receipt_archive_model::safety::MAX_BARRIER_BYTES).map_err(ioerr)?);}
         if source_enabled{min_value=min_value.max(meta_protocol::source_scope_policy::max_source_value_bytes().map_err(ioerr)?);}
         let min_key=state_model::max_state_key_bytes().max(if worker_enabled{worker_model::max_worker_key_bytes()}else{0}).max(if source_enabled{meta_protocol::source_scope_policy::max_source_key_bytes()}else{0}).max(meta_protocol::execution_owner_model::max_window_key_bytes());
         let min_record=min_key.checked_add(min_value).ok_or_else(||err("snapshot record bound overflow"))?;

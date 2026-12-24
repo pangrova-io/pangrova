@@ -8,7 +8,7 @@ use crate::command_model::{framed, opaque, read_frame, text};
 use sha2::{Digest,Sha256};
 use crate::storage_model::{CodecError, Cursor};
 
-const MAX_OBJECT_TEXT_BYTES: usize = 1024;
+pub const MAX_OBJECT_TEXT_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]

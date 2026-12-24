@@ -560,6 +560,20 @@ impl StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
             }
         }).await
     }
+    pub(crate) async fn coverage_progress_active(&self)->io::Result<bool>{
+        self.0.run(move|s,_|{
+            let view=s.db.read_view().map_err(ioerr)?;
+            Ok(super::coverage_reservation::selected(&view,None,s.codec.max_encoded_entry_bytes()?)?.is_some())
+        }).await
+    }
+    pub(crate) async fn coverage_intermediate_required(&self)->io::Result<bool>{
+        self.0.run(move|s,_|{
+            let view=s.db.read_view().map_err(ioerr)?;let meta=s.meta(&view)?;
+            let Some(used)=s.root_capacity_cut(&view,&meta,false)?else{return Ok(false)};
+            let Some(reserve)=super::coverage_reservation::selected(&view,None,s.codec.max_encoded_entry_bytes()?)?else{return Ok(false)};
+            super::coverage_reservation::needs_intermediate(&reserve,used,s.codec.max_encoded_entry_bytes()?)
+        }).await
+    }
     /// Trigger maintenance before ordinary admission reaches the retained
     /// lower half. This is a scheduling hint only; the actual signed repair
     /// reserve and selected proof are rechecked under the proposal owner.
@@ -567,6 +581,7 @@ impl StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
         self.0.run(move|s,_|{
             let view=s.db.read_view().map_err(ioerr)?;let meta=s.meta(&view)?;
             let Some((count,bytes,max_entries,max_bytes))=s.root_capacity_cut(&view,&meta,false)?else{return Ok(false)};
+            if let Some(reserve)=super::coverage_reservation::selected(&view,None,s.codec.max_encoded_entry_bytes()?)?{if super::coverage_reservation::needs_intermediate(&reserve,(count,bytes,max_entries,max_bytes),s.codec.max_encoded_entry_bytes()?)?{return Ok(true)}}
             if count<max_entries/4&&bytes<max_bytes/4{return Ok(false)}
             let Some(last)=meta.last.as_ref() else{return Ok(false)};
             let generation=meta_protocol::state_model::decode_active_generation(&view.read(Family::HardState,meta_protocol::state_model::ACTIVE_GENERATION_KEY).map_err(ioerr)?.ok_or_else(||err("actual floor pressure selector absent"))?).map_err(ioerr)?;
@@ -587,6 +602,7 @@ impl StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
             let view=s.db.read_view().map_err(ioerr)?;let meta=s.meta(&view)?;
             let Some(used)=s.root_capacity_cut(&view,&meta,provision)?else{
                 if matches!(command,meta_protocol::command_model::TypedCommand::SourceBootstrap(_)){return Err(err("explicit source bootstrap requires current durable source pending"))}
+                if let meta_protocol::command_model::TypedCommand::ArchiveControl(c)=&command{if c.is_coverage_control(s.codec.max_encoded_entry_bytes()?).map_err(ioerr)?{return Err(err("coverage control requires actual released signed physical owner"))}}
                 return Ok(None)
             };
             let repair=super::source_reservation::repair_roster(&view,s.codec.membership_limits())?;
@@ -660,7 +676,24 @@ impl StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
                     }
                 }
             }
-            Ok(Some(super::source_reservation::RootProposalCapacity{used,source,repair}))
+            let coverage=super::coverage_reservation::selected(&view,Some(&command),s.codec.max_encoded_entry_bytes()?)?;
+            if coverage.as_ref().is_some_and(|v|v.consumes){
+                use openraft::entry::EntryPayload;
+                use meta_protocol::command_model::TypedCommand;
+                let applied=meta_protocol::storage_model::PersistedLogId::decode(&view.read(Family::HardState,meta_protocol::state_model::LAST_APPLIED_KEY).map_err(ioerr)?.ok_or_else(||err("coverage original applied boundary absent"))?).map_err(ioerr)?;
+                if let Some(tail)=&meta.last{
+                    let start=applied.index.checked_add(1).ok_or_else(||err("coverage retained index overflow"))?;let began=Instant::now();
+                    for index in start..=tail.index(){
+                        if began.elapsed()>=s.limits.recovery_timeout{return Err(err("original unresolved coverage scan deadline"))}
+                        let entry=s.read_entry(&view,index)?;
+                        if let EntryPayload::Normal(TypedCommand::ArchiveControl(c))=&entry.payload{
+                            if c.is_coverage_control(s.codec.max_encoded_entry_bytes()?).map_err(ioerr)?{return Err(err("original coverage proposal retained with unresolved outcome"))}
+                        }
+                    }
+                }
+            }
+
+            Ok(Some(super::source_reservation::RootProposalCapacity{used,source,repair,coverage}))
         }).await
     }
     #[cfg(test)]

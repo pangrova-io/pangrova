@@ -25,7 +25,7 @@ fn wire_slot(v:&BackupSlotClaim)->wire::MetaBackupSlotClaim{wire::MetaBackupSlot
  size_bytes:Some(v.target.size_bytes),content_sha256:v.target.content_sha256.to_vec()}),owner:Some(wire_owner(&v.owner)),absolute_deadline:Some(wire_time(v.absolute_deadline))}}
 pub struct RootBackupSupervisor<R>{root:Arc<RunningGroup>,upload:BackupProviderClient<R>,read:BackupProviderClient<R>,network:Arc<dyn RootRecoveryPeerClient>,
  authority:Arc<dyn SnapshotArchiveAuthority>,local:LocalRootRecoveryIdentity,clock:Arc<dyn TrustedReadClock>,limits:SnapshotLimits,
- io:Arc<Semaphore>,ack_timeout:Duration}
+ io:Arc<Semaphore>,ack_timeout:Duration,provider_certificate:[u8;32],spool:Arc<super::witness_spool::WitnessSpoolPool>}
 #[derive(Debug)]
 pub struct RootBackupRunResult{pub released_at:PersistedLogId,pub floor_hydration:io::Result<bool>}
 struct KnownSlot{original:ImmutableObjectRef,retention:FixedRetentionEvidence}
@@ -33,9 +33,9 @@ impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
  #[allow(clippy::too_many_arguments)]
  pub fn new(root:Arc<RunningGroup>,upload:BackupProviderClient<R>,read:BackupProviderClient<R>,network:Arc<dyn RootRecoveryPeerClient>,
   authority:Arc<dyn SnapshotArchiveAuthority>,local:LocalRootRecoveryIdentity,clock:Arc<dyn TrustedReadClock>,limits:SnapshotLimits,
-  ack_timeout:Duration)->io::Result<Self>{
-  let io=authority.provider_io_permits();if io.is_closed()||ack_timeout.is_zero(){return Err(err("invalid original backup host admission"))}
-  Ok(Self{root,upload,read,network,authority,local,clock,limits,io,ack_timeout})
+  ack_timeout:Duration,provider_certificate:[u8;32],spool:Arc<super::witness_spool::WitnessSpoolPool>)->io::Result<Self>{
+  let io=authority.provider_io_permits();if io.is_closed()||ack_timeout.is_zero()||provider_certificate==[0;32]{return Err(err("invalid original backup host admission"))}
+  Ok(Self{root,upload,read,network,authority,local,clock,limits,io,ack_timeout,provider_certificate,spool})
  }
  async fn permit(&self,deadline:ReadDeadline)->io::Result<OwnedSemaphorePermit>{
   tokio::time::timeout_at(deadline.monotonic_end(),self.io.clone().acquire_owned()).await.map_err(err)?.map_err(err)
@@ -96,6 +96,8 @@ impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
    deadline.check(self.clock.now()?,None).map_err(|_|err("actual local root leadership unavailable"))?;
    tokio::time::sleep(deadline.remaining_monotonic().min(Duration::from_millis(50))).await;
   }
+  let status=self.root.root_backup_recovery_status(credential,self.clock.clone(),deadline).await?;
+  if matches!(&status,RootBackupRecoveryStatus::Idle|RootBackupRecoveryStatus::Released(_)){self.maintain_archive_coverage(credential,deadline).await?;}
   match self.root.root_backup_recovery_status(credential,self.clock.clone(),deadline).await?{
    RootBackupRecoveryStatus::Idle=>{if !self.root.prepare_floor_maintenance(credential,self.clock.clone(),deadline).await?{return Err(err("pending recovery not ready"))}self.run_capture(credential,deadline).await},
    RootBackupRecoveryStatus::Released(id)=>{if self.root.prepare_floor_maintenance(credential,self.clock.clone(),deadline).await?{self.run_capture(credential,deadline).await}else{Ok(RootBackupRunResult{released_at:id,floor_hydration:self.root.hydrate_current_recovery_floor(deadline).await})}},
@@ -255,3 +257,5 @@ impl<R:CurrentProviderResolver> Read for OriginalReader<R>{
   out[..data.len()].copy_from_slice(&data);self.position+=len;Ok(data.len())
  }
 }
+
+mod coverage_maintenance;

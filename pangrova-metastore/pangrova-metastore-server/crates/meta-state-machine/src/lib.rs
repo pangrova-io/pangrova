@@ -11,6 +11,7 @@ pub use worker_snapshot::{WorkerSnapshotProof,require_member,require_retired_rel
 mod archive_admission_apply;
 mod archive_apply;
 mod archive_control_apply;
+pub use archive_control_apply::{select_coverage_extension,select_coverage_extension_after_admit,select_coverage_current_read,select_coverage_maintenance,SelectedCoverageMaintenance,CoverageExtensionPurpose,SelectedCoverageExtension,SelectedCoverageRead};
 mod watch_stage;
 pub use archive_admission_apply::{decide_selected,OperationIdentity,select_current_archive_read,SelectedArchiveRead};
 

@@ -32,7 +32,7 @@ impl RootProviderAssembly{
     RootProviderResolver::new(root.clone(),network.clone(),self.certificate,self.clock.clone())?,self.clock.clone(),self.connect,self.limits.max_stream_bytes);
   let read=make(self.peer_identity.clone())?;let upload=make(self.admin.identity.clone())?;
   self.authority.bind(root.clone(),read.clone())?;
-  RootBackupSupervisor::new(root,upload,read,network,self.authority(),self.local.clone(),self.clock.clone(),self.limits,self.ack)
+  RootBackupSupervisor::new(root,upload,read,network,self.authority(),self.local.clone(),self.clock.clone(),self.limits,self.ack,self.certificate,self.spool.clone())
  }
  pub fn witness_spool(&self)->Arc<meta_service::witness_spool::WitnessSpoolPool>{self.spool.clone()}
  pub fn admin_certificate(&self)->[u8;32]{self.admin.leaf}

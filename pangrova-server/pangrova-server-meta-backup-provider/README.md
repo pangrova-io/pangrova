@@ -52,6 +52,13 @@ Required explicit configuration fields, expressed as YAML dotted keys:
   routes. Do not duplicate the primary route; the primary may serve an exact
   captured reference only when its provider and scope digest match. No request
   can select an arbitrary URI or borrow another route's credentials.
+- Coverage extension is separately disabled by default on every configured exact route.
+  Explicitly set `meta.backup-provider.coverage-retention-extension=true` for the
+  primary or `meta.backup-provider.captured.<alias>.coverage-retention-extension=true`
+  for one additional exact scope only when its original version-specific COMPLIANCE
+  retention role is independently authorized. These opt-ins neither authorize any
+  operation nor grant content-write, bucket-WORM, delete or governance-bypass
+  permission; the current root must still approve each dedicated one-use extension.
 
 The same main with `--print-storage-scope` prints the original non-secret
 canonical storage scope SHA-256 without opening any SDK client or serving
@@ -81,7 +88,19 @@ larger than 64 KiB, checked through exact EOF and whole SHA-256 in the private
 spool, and streamed unchanged to the root before and after original provider
 I/O. Captured range reads use the selected exact immutable version and configured
 object bound; retention-only reads return provider-confirmed COMPLIANCE without
-fetching payload bytes. No captured route permits a PUT or new acknowledgement.
+fetching payload bytes. Current coverage collection uses the same streamed proof
+bound but the exact live coverage cursor and current owner, never a prior snapshot
+manifest. No captured route permits a content PUT or new content acknowledgement.
+
+An exact coverage extension requires the original current scope, immutable
+version, prior fixed horizon, signed current owner and a single new root admission.
+The original SDK can only advance that version's active COMPLIANCE retention; it
+does not change the stored bytes. An already-covered horizon is read-only. A lost
+root admission cannot start provider I/O; a lost retention PUT acknowledgement is
+unknown and never triggers a second PUT. The distinct read-only reconciliation
+requires the current root and the original admitted claim, and verifies the whole
+original version SHA-256, encryption and fixed retention again. It does not
+manufacture an original write acknowledgement.
 Neither bucket defaults nor latest HEAD stand in for these proofs.
 
 Local mutual TLS and real SDK tests use isolated synthetic provider stores.

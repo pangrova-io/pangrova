@@ -9,8 +9,8 @@ use std::fmt;
 pub const FEATURE_RENEW_OWNED:u64=1; // Candidate feature identifier; actual activation gate not installed.
 #[cfg(test)]
 const INTENT_DOMAIN:&[u8]=b"PANGROVA-META-INTENT-V1\0RENEW_OWNED\0";
-const MAX_ID_BYTES:usize=128;
-const MAX_TEXT_BYTES:usize=4096;
+pub(crate) const MAX_ID_BYTES:usize=128;
+pub(crate) const MAX_TEXT_BYTES:usize=4096;
 
 #[derive(Clone,Copy,Debug,Eq,Ord,PartialEq,PartialOrd,Serialize,Deserialize)]
 pub struct InstantValue { pub epoch_second:i64, pub nano:u32 }

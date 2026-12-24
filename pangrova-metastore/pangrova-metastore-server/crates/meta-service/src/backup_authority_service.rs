@@ -96,8 +96,16 @@ impl BackupAuthorityService{
   ReadDeadline::start(self.clock.now().map_err(|_|status(ReadFailure::Unavailable))?,absolute).map_err(|f|status(match f{DeadlineFailure::Exceeded=>ReadFailure::DeadlineExceeded,DeadlineFailure::ClockRegressed=>ReadFailure::Unavailable}))
  }
 }
+pub(super) mod coverage_extension;
 #[tonic::async_trait]
 impl wire::meta_backup_operation_authority_service_server::MetaBackupOperationAuthorityService for BackupAuthorityService{
+ async fn read_current_coverage_extension(&self,request:Request<wire::MetaCoverageExtensionAuthorityRequest>)->Result<Response<wire::MetaCoverageExtensionAuthorityObservation>,Status>{
+    self.observe_coverage_extension(request).await
+ }
+ async fn admit_coverage_extension(&self,request:Request<wire::MetaCoverageExtensionAdmitRequest>)->Result<Response<wire::MetaCoverageExtensionAdmitResponse>,Status>{
+    self.admit_current_coverage_extension(request).await
+ }
+
  async fn read_current_backup_authority(&self,request:Request<wire::MetaBackupAuthorityRequest>)->Result<Response<wire::MetaBackupAuthorityObservation>,Status>{
   let cert=certificate(&request)?;let raw=request.into_inner();let caller=hash(raw.original_peer_certificate_sha256.clone())?;let claim=read_claim(raw.clone(),None)?;
   if matches!(&claim,BackupAuthorityClaim::Read(v) if !matches!(v.selection,BackupRangeSelection::BackupObject)){return Err(invalid())}
@@ -118,15 +126,24 @@ impl wire::meta_backup_operation_authority_service_server::MetaBackupOperationAu
   let mut deadline=ReadDeadline::start_recovery(now,absolute,end.saturating_duration_since(tokio::time::Instant::now())).map_err(|_|status(ReadFailure::DeadlineExceeded))?;
   let length=required(header.witness_bytes,"exact canonical witness bytes")?;let digest=hash(header.witness_sha256)?;
   let (witness,expected_provider):(Option<Arc<dyn WitnessProofSource>>,Option<ProviderIdentity>)=match &read.captured_archive_member{
-   Some(M::CapturedWitness(meta))=>{
+   Some(M::CapturedWitness(_)|M::CoverageCurrentWitness(_))=>{
     if length<34||length>MAX_CANONICAL_WITNESS_BYTES||length>self.spool.max_per_witness(){return Err(invalid())}
-    let scope=route(required(meta.scope_route.clone(),"exact captured scope route")?)?;
-    let offset=required(read.offset,"offset")?;let range=required(read.length,"length")?;
-    // Fresh exact current root selection and original actor before accepting
-    // any untrusted spool bytes. This header preflight is not a read grant.
-    let preflight=BackupRangeClaim{route:route(required(read.route.clone(),"root route")?)?,manifest_sha256:hash(read.canonical_snapshot_manifest_sha256.clone())?,
-      original:reference(read.original.clone())?,absolute_deadline:absolute,offset,length:range,required_through:time(required(read.required_through.clone(),"retention horizon")?)?,selection:BackupRangeSelection::CapturedWitnessHeader{scope_route:scope.clone(),witness_length:length,witness_sha256:digest,usage:read_use(meta.usage,offset,range)?}};
-    let qualified=self.root.read_captured_witness_preflight(preflight,cert,caller,deadline,self.clock.clone()).await.map_err(status)?;
+    // Header preflight uses an explicit distinct authority selection. Both
+    // routes share the original bounded sealed witness spool, never a grant.
+    let (scope,qualified)=match read.captured_archive_member.as_ref(){
+     Some(M::CapturedWitness(meta))=>{
+      let scope=route(required(meta.scope_route.clone(),"exact captured scope route")?)?;
+      let offset=required(read.offset,"offset")?;let range=required(read.length,"length")?;
+      let preflight=BackupRangeClaim{route:route(required(read.route.clone(),"root route")?)?,manifest_sha256:hash(read.canonical_snapshot_manifest_sha256.clone())?,
+       original:reference(read.original.clone())?,absolute_deadline:absolute,offset,length:range,required_through:time(required(read.required_through,"retention horizon")?)?,selection:BackupRangeSelection::CapturedWitnessHeader{scope_route:scope.clone(),witness_length:length,witness_sha256:digest,usage:read_use(meta.usage,offset,range)?}};
+      let q=self.root.read_captured_witness_preflight(preflight,cert,caller,deadline,self.clock.clone()).await.map_err(status)?;(scope,q)
+     },
+     Some(M::CoverageCurrentWitness(_))=>{
+      let claim=coverage_extension::coverage_witness_claim(read,length,digest)?;let scope=claim.scope_route.clone();
+      let q=self.root.read_current_coverage_witness_preflight(claim,cert,caller,deadline,self.clock.clone()).await.map_err(status)?;(scope,q)
+     },
+     _=>return Err(invalid()),
+    };
     deadline=deadline.shorten_recovery_to(self.clock.now().map_err(|_|status(ReadFailure::Unavailable))?,qualified.expires_at).map_err(|_|status(ReadFailure::DeadlineExceeded))?;
     let pool=self.spool.clone();let signed=qualified.maximum_bytes;let scope=scope.scope_id;let spool_permit=permit.clone();
     let mut spool=tokio::time::timeout_at(deadline.monotonic_end(),tokio::task::spawn_blocking(move||{let _permit=spool_permit;pool.reserve(&scope,length,signed)})).await.map_err(|_|status(ReadFailure::DeadlineExceeded))?.map_err(|_|status(ReadFailure::Unavailable))?.map_err(|_|Status::resource_exhausted("captured witness spool quota"))?;
@@ -147,8 +164,16 @@ impl wire::meta_backup_operation_authority_service_server::MetaBackupOperationAu
    },
    _=>return Err(invalid()),
   };
-  let claim=read_claim(raw.clone(),witness)?;
-  let observation=self.observe(raw,claim,cert,caller,deadline,expected_provider).await?;
+  let observation=if matches!(&read.captured_archive_member,Some(M::CoverageCurrentWitness(_))){
+   let claim=coverage_extension::coverage_witness_claim(read,length,digest)?;
+   let observed=self.root.read_current_coverage_witness(claim,required(witness,"sealed exact current coverage witness")?,cert,caller,deadline,self.clock.clone()).await.map_err(status)?;
+   if expected_provider.as_ref()!=Some(&observed.provider)||observed.preview_claim_id.is_some(){return Err(status(ReadFailure::PermissionDenied))}
+   wire::MetaBackupAuthorityObservation{request:Some(raw),observed_applied:Some(wire_log(observed.applied)),expires_at:Some(wire_time(observed.expires_at)),preview:None,
+    provider_logical_id:observed.provider_logical_id,provider_process_incarnation:observed.provider_process_incarnation}
+  }else{
+   let claim=read_claim(raw.clone(),witness)?;
+   self.observe(raw,claim,cert,caller,deadline,expected_provider).await?
+  };
   Ok(Response::new(wire::MetaBackupCapturedAuthorityObservation{observation:Some(observation),witness_bytes:Some(length),witness_sha256:digest.to_vec()}))
  }
  async fn admit_backup_put(&self,request:Request<wire::MetaBackupAdmitPutRequest>)->Result<Response<wire::MetaBackupAdmitPutResponse>,Status>{

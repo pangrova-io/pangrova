@@ -728,6 +728,13 @@ message MetaBackupCapturedWitness {
   reserved 2; // whole original canonical witness is carried only in ordered frames
   MetaBackupCapturedReadUse usage = 3;
 }
+// Current committed coverage cursor, not a captured snapshot grant.
+message MetaCoverageCurrentWitness {
+  ReadRoute scope_route = 1;
+  bytes expected_progress_sha256 = 2;
+  MetaBackupOwner current_owner = 3;
+  MetaBackupCapturedReadUse usage = 4;
+}
 message MetaBackupKnownCustody {
   ReadRoute scope_route = 1;
   optional uint64 transfer_sequence = 2;
@@ -784,6 +791,7 @@ message MetaBackupReadClaim {
   oneof captured_archive_member {
     MetaBackupCapturedWitness captured_witness = 8;
     MetaBackupKnownCustody captured_custody = 9;
+    MetaCoverageCurrentWitness coverage_current_witness = 10; // current cursor; snapshot-manifest digest must be absent
   }
 }
 message MetaBackupReadEnd {
@@ -843,10 +851,99 @@ message MetaBackupAdmitPutResponse {
   string provider_logical_id = 4;
   string provider_process_incarnation = 5;
 }
+// Scoped immutable coverage retention extension. The typed current root
+// cursor is the sole authority. No caller URL, latest-version lookup,
+// content PUT, or inferred acknowledgement.
+enum MetaCoverageExtensionSlot {
+  META_COVERAGE_EXTENSION_SLOT_UNSPECIFIED = 0;
+  META_COVERAGE_EXTENSION_SLOT_PAGE = 1;
+  META_COVERAGE_EXTENSION_SLOT_RECEIPT = 2;
+}
+message MetaCoverageExtensionStart {
+  ReadRoute scope_route = 1;
+  bytes expected_progress_sha256 = 2;
+  MetaCoverageExtensionSlot slot = 3;
+  MetaBackupObjectRevision original = 4;
+  MetaBackupOwner original_owner = 5;
+  RaftLogId started_at = 6;
+  AnchorInstant absolute_deadline = 7;
+  AnchorInstant prior_observed_at = 8;
+  AnchorInstant prior_required_through = 9;
+  AnchorInstant prior_retained_through = 10;
+  AnchorInstant required_through = 11;
+}
+message MetaCoverageExtensionAdmission {
+  MetaBackupProviderAdmission provider_admission = 1;
+  bytes prior_progress_sha256 = 2;
+  AnchorInstant original_absolute_deadline = 3;
+}
+message MetaCoverageExtensionReconcile {
+  MetaCoverageExtensionStart original_start = 1;
+  MetaCoverageExtensionAdmission original_admission = 2;
+  bytes expected_current_progress_sha256 = 3;
+  MetaBackupOwner current_owner = 4;
+  AnchorInstant absolute_deadline = 5;
+}
+message MetaCoverageExtensionAuthorityRequest {
+  bytes original_peer_certificate_sha256 = 1;
+  oneof purpose {
+    MetaCoverageExtensionStart preview_started = 2;
+    MetaCoverageExtensionReconcile reconcile_admitted = 3;
+  }
+}
+message MetaCoverageExtensionObserver {
+  bytes certificate_sha256 = 1;
+  optional uint64 enrollment_revision = 2;
+  bytes enrollment_sha256 = 3;
+  bytes permanent_process_sha256 = 4;
+}
+message MetaCoverageExtensionAuthorityObservation {
+  MetaCoverageExtensionAuthorityRequest request = 1;
+  RaftLogId observed_applied = 2;
+  AnchorInstant expires_at = 3;
+  oneof selected {
+    MetaBackupProviderPreview preview_started = 4;
+    MetaCoverageExtensionObserver current_read_only_observer = 7;
+  }
+  string provider_logical_id = 5;
+  string provider_process_incarnation = 6;
+}
+message MetaCoverageExtensionAdmitRequest {
+  bytes original_peer_certificate_sha256 = 1;
+  MetaCoverageExtensionStart original_start = 2;
+  bytes claim_id = 3;
+  optional uint64 provider_enrollment_revision = 4;
+}
+message MetaCoverageExtensionAdmitResponse {
+  MetaCoverageExtensionStart original_start = 1;
+  MetaCoverageExtensionAdmission admission = 2;
+  bytes admitted_progress_sha256 = 3;
+  AnchorInstant expires_at = 4;
+  string provider_logical_id = 5;
+  string provider_process_incarnation = 6;
+}
+message MetaCoverageExtensionReadback {
+  MetaBackupObjectRevision original = 1;
+  bytes observed_content_sha256 = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant retained_through = 4;
+}
+message MetaCoverageExtensionAck {
+  MetaCoverageExtensionStart original_start = 1;
+  MetaCoverageExtensionAdmission admission = 2;
+  MetaCoverageExtensionReadback readback = 3;
+  bytes admitted_progress_sha256 = 4;
+}
+message MetaCoverageExtensionReconciled {
+  MetaCoverageExtensionReconcile request = 1;
+  MetaCoverageExtensionReadback readback = 2;
+}
 service MetaBackupOperationAuthorityService {
   rpc ReadCurrentBackupAuthority(MetaBackupAuthorityRequest) returns (MetaBackupAuthorityObservation);
   rpc ReadCurrentCapturedBackupAuthority(stream MetaBackupCapturedAuthorityFrame) returns (MetaBackupCapturedAuthorityObservation);
   rpc AdmitBackupPut(MetaBackupAdmitPutRequest) returns (MetaBackupAdmitPutResponse);
+  rpc ReadCurrentCoverageExtension(MetaCoverageExtensionAuthorityRequest) returns (MetaCoverageExtensionAuthorityObservation);
+  rpc AdmitCoverageExtension(MetaCoverageExtensionAdmitRequest) returns (MetaCoverageExtensionAdmitResponse);
 }
 service MetaBackupProviderService {
   rpc PreflightBackupTarget(MetaBackupPreflightRequest) returns (MetaBackupPreflightResponse);
@@ -857,6 +954,10 @@ service MetaBackupProviderService {
   rpc VerifyReservedBackup(MetaBackupVerifyRequest) returns (MetaBackupVerifyResponse);
   rpc ReadExactBackupRange(MetaBackupReadClaim) returns (stream MetaBackupReadFrame);
   rpc ReadCapturedArchiveRange(stream MetaBackupCapturedReadFrame) returns (stream MetaBackupReadFrame);
+  // Exactly one known fresh admission may enter the original SDK PUT-retention.
+  rpc ExtendExactCoverageRetention(MetaCoverageExtensionStart) returns (MetaCoverageExtensionAck);
+  // Distinct read-only reconciliation never enters the retention mutation.
+  rpc ReconcileExactCoverageRetention(MetaCoverageExtensionReconcile) returns (MetaCoverageExtensionReconciled);
 }
 
 

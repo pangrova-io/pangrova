@@ -3,14 +3,35 @@
 //! normal command operation identity and receipt namespace remain separate.
 use super::*;
 use super::{index_pages::OriginalPath,transfer::{ArchiveAuthority,SlotKind,RecoveryVerifiedEvidence}};
-use crate::{command_model::MetaScopeRoute,immutable_root_ref::ImmutableObjectTarget};
+use crate::{command_model::MetaScopeRoute,immutable_root_ref::ImmutableObjectTarget,storage_model::PersistedLogId};
+use super::index_pages::coverage::extension::{CoverageExtensionKind,ExtensionObservation};
 use serde::{Serialize,Deserialize};
 /// Bounded sparse physical path plus typed leaf/actor/target framing.
 pub const MIN_ARCHIVE_COMMAND_BYTES:usize=2*1024*1024;
 
+/// Complete canonical StepCoverage command envelope, including both raw
+/// immutable objects and fixed original retention proofs. Same actual
+/// actor/route bounds as the canonical command and no payload truncation.
+pub fn minimum_coverage_command_bytes(max_receipt_payload:usize)->Result<usize,CodecError>{
+ let route=3*(2+crate::command_model::MAX_ID_BYTES)+24;
+ let actor=3*(2+crate::command_model::MAX_TEXT_BYTES)+8+2*32;
+ let provider=3*32+8;
+ let evidence=2*(32+3*12);
+ let fixed=2+route+12+2*32+4+actor+4+1+32+provider+2*4+evidence;
+ fixed.checked_add(crate::immutable_index_pages::MAX_PAGE_BYTES).and_then(|v|v.checked_add(crate::storage_model::max_encoded_envelope_bytes(max_receipt_payload).ok()?)).ok_or(CodecError::Bounds)
+}
+
 #[derive(Clone,Debug)]
 pub enum ArchiveAction{
  RootBackup(super::root_backup::RootBackupAction),
+ BeginCoverage{expected_safety:Hash,provider:super::root_backup::ProviderIdentity,required:InstantValue},
+ StepCoverage{expected_progress:Hash,provider:super::root_backup::ProviderIdentity,evidence:super::index_pages::coverage::CoveragePageEvidence},
+ CompleteCoverage{expected_progress:Hash,provider:super::root_backup::ProviderIdentity},
+ CancelCoverage{expected_progress:Hash,provider:super::root_backup::ProviderIdentity},
+ PrepareCoverageExtension{expected_progress:Hash,provider:super::root_backup::ProviderIdentity,evidence:super::index_pages::coverage::CoveragePageEvidence},
+ StartCoverageExtension{expected_progress:Hash,provider:super::root_backup::ProviderIdentity,kind:CoverageExtensionKind,deadline:InstantValue},
+ AdmitCoverageExtension{expected_progress:Hash,provider:super::root_backup::ProviderIdentity,kind:CoverageExtensionKind,start:PersistedLogId,claim:Hash},
+ ObserveCoverageExtension{expected_progress:Hash,provider:super::root_backup::ProviderIdentity,kind:CoverageExtensionKind,claim:Hash,observation:ExtensionObservation,evidence:RecoveryVerifiedEvidence},
  AdvanceWatermark,
  IssueSafetyBarrier{backup:super::backup_proof::VerifiedBackupCoverage},
  RebindRecoveryBarrier{sequence:u64,prior_barrier_sha256:Hash,backup:super::backup_proof::VerifiedBackupCoverage,receipt:Option<RecoveryVerifiedEvidence>,index:Option<RecoveryVerifiedEvidence>},
@@ -31,10 +52,18 @@ fn bytes(p:&mut Vec<u8>,raw:&[u8])->Result<(),CodecError>{p.extend(u32::try_from
 fn read_bytes<'a>(r:&mut Cursor<'a>,max:usize)->Result<&'a[u8],CodecError>{let n=usize::try_from(r.u32()?).map_err(|_|CodecError::Bounds)?;if n>max{return Err(CodecError::Bounds)}r.take(n)}
 
 impl ArchiveAction{
- pub fn requires_live_ordinary_floor(&self)->bool{!matches!(self,Self::RootBackup(_)|Self::Acknowledge{..}|Self::ClaimRecovery{..})}
+ pub fn requires_live_ordinary_floor(&self)->bool{!matches!(self,Self::RootBackup(_)|Self::BeginCoverage{..}|Self::StepCoverage{..}|Self::CompleteCoverage{..}|Self::CancelCoverage{..}|Self::PrepareCoverageExtension{..}|Self::StartCoverageExtension{..}|Self::AdmitCoverageExtension{..}|Self::ObserveCoverageExtension{..}|Self::Acknowledge{..}|Self::ClaimRecovery{..})}
  fn encode(&self,limits:ArchiveLimits)->Result<Vec<u8>,CodecError>{
   let mut p=Vec::new();match self{
    Self::RootBackup(v)=>v.append(&mut p)?,
+   Self::BeginCoverage{expected_safety,provider,required}=>{if *expected_safety==[0;32]{return Err(CodecError::Inconsistent)}required.validate()?;p.push(18);p.extend(expected_safety);provider.append(&mut p)?;required.append(&mut p);},
+   Self::StepCoverage{expected_progress,provider,evidence}=>{if *expected_progress==[0;32]{return Err(CodecError::Inconsistent)}p.push(19);p.extend(expected_progress);provider.append(&mut p)?;evidence.append(&mut p,limits)?;},
+   Self::PrepareCoverageExtension{expected_progress,provider,evidence}=>{if *expected_progress==[0;32]{return Err(CodecError::Inconsistent)}p.push(22);p.extend(expected_progress);provider.append(&mut p)?;evidence.append(&mut p,limits)?;},
+   Self::StartCoverageExtension{expected_progress,provider,kind,deadline}=>{if *expected_progress==[0;32]{return Err(CodecError::Inconsistent)}deadline.validate()?;p.push(23);p.extend(expected_progress);provider.append(&mut p)?;kind.append(&mut p);deadline.append(&mut p);},
+   Self::AdmitCoverageExtension{expected_progress,provider,kind,start,claim}=>{if [*expected_progress,*claim].contains(&[0;32])||start.index==0{return Err(CodecError::Inconsistent)}p.push(24);p.extend(expected_progress);provider.append(&mut p)?;kind.append(&mut p);start.append_payload(&mut p);p.extend(claim);},
+   Self::ObserveCoverageExtension{expected_progress,provider,kind,claim,observation,evidence}=>{if [*expected_progress,*claim].contains(&[0;32]){return Err(CodecError::Inconsistent)}p.push(25);p.extend(expected_progress);provider.append(&mut p)?;kind.append(&mut p);p.extend(claim);observation.append(&mut p);evidence.append(&mut p,limits.max_object_bytes)?;},
+   Self::CancelCoverage{expected_progress,provider}=>{if *expected_progress==[0;32]{return Err(CodecError::Inconsistent)}p.push(21);p.extend(expected_progress);provider.append(&mut p)?;},
+   Self::CompleteCoverage{expected_progress,provider}=>{if *expected_progress==[0;32]{return Err(CodecError::Inconsistent)}p.push(20);p.extend(expected_progress);provider.append(&mut p)?;},
    Self::AdvanceWatermark=>p.push(8),
    Self::IssueSafetyBarrier{backup}=>{p.push(9);backup.append(&mut p)?;},
    Self::RebindRecoveryBarrier{sequence,prior_barrier_sha256,backup,receipt,index}=>{p.push(10);seq(&mut p,*sequence)?;if *prior_barrier_sha256==[0;32]{return Err(CodecError::Inconsistent)}p.extend(prior_barrier_sha256);backup.append(&mut p)?;optional_evidence(&mut p,receipt,limits.max_object_bytes)?;optional_evidence(&mut p,index,limits.max_object_bytes)?;},
@@ -50,6 +79,14 @@ impl ArchiveAction{
  fn decode(raw:&[u8],limits:ArchiveLimits)->Result<Self,CodecError>{
   let mut r=Cursor::new(raw);let action=match r.u8()?{
    tag@11..=17=>Self::RootBackup(super::root_backup::RootBackupAction::read(tag,&mut r)?),
+   18=>Self::BeginCoverage{expected_safety:hash(&mut r)?,provider:super::root_backup::ProviderIdentity::read(&mut r)?,required:InstantValue::read(&mut r)?},
+   19=>Self::StepCoverage{expected_progress:hash(&mut r)?,provider:super::root_backup::ProviderIdentity::read(&mut r)?,evidence:super::index_pages::coverage::CoveragePageEvidence::read(&mut r,limits)?},
+   22=>Self::PrepareCoverageExtension{expected_progress:hash(&mut r)?,provider:super::root_backup::ProviderIdentity::read(&mut r)?,evidence:super::index_pages::coverage::CoveragePageEvidence::read(&mut r,limits)?},
+   23=>Self::StartCoverageExtension{expected_progress:hash(&mut r)?,provider:super::root_backup::ProviderIdentity::read(&mut r)?,kind:CoverageExtensionKind::read(&mut r)?,deadline:InstantValue::read(&mut r)?},
+   24=>Self::AdmitCoverageExtension{expected_progress:hash(&mut r)?,provider:super::root_backup::ProviderIdentity::read(&mut r)?,kind:CoverageExtensionKind::read(&mut r)?,start:PersistedLogId::read_payload(&mut r)?,claim:hash(&mut r)?},
+   25=>Self::ObserveCoverageExtension{expected_progress:hash(&mut r)?,provider:super::root_backup::ProviderIdentity::read(&mut r)?,kind:CoverageExtensionKind::read(&mut r)?,claim:hash(&mut r)?,observation:ExtensionObservation::read(&mut r)?,evidence:RecoveryVerifiedEvidence::read(&mut r,limits.max_object_bytes)?},
+   21=>Self::CancelCoverage{expected_progress:hash(&mut r)?,provider:super::root_backup::ProviderIdentity::read(&mut r)?},
+   20=>Self::CompleteCoverage{expected_progress:hash(&mut r)?,provider:super::root_backup::ProviderIdentity::read(&mut r)?},
    8=>Self::AdvanceWatermark,
    9=>Self::IssueSafetyBarrier{backup:super::backup_proof::VerifiedBackupCoverage::read(&mut r)?},
    10=>Self::RebindRecoveryBarrier{sequence:r.u64()?,prior_barrier_sha256:hash(&mut r)?,backup:super::backup_proof::VerifiedBackupCoverage::read(&mut r)?,receipt:read_evidence(&mut r,limits.max_object_bytes)?,index:read_evidence(&mut r,limits.max_object_bytes)?},
@@ -75,6 +112,10 @@ impl ArchiveControlCommand{
   match &action{ArchiveAction::RootBackup(_) if self.route.scope_id!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE=>return Err(CodecError::Inconsistent),ArchiveAction::ReserveIndex{leaf,..}|ArchiveAction::Retire{leaf,..} if leaf.scope_id!=self.route.scope_id=>return Err(CodecError::Inconsistent),_=>()};Ok((actor,action))
  }
  pub fn requires_live_ordinary_floor(&self,max_command_bytes:usize)->Result<bool,CodecError>{let(_,action)=self.decode_for_policy(Self::hard(max_command_bytes))?;Ok(action.requires_live_ordinary_floor())}
+ pub fn is_coverage_control(&self,max_command_bytes:usize)->Result<bool,CodecError>{
+  let(_,action)=self.decode_for_policy(Self::hard(max_command_bytes))?;
+  Ok(matches!(action,ArchiveAction::BeginCoverage{..}|ArchiveAction::StepCoverage{..}|ArchiveAction::CompleteCoverage{..}|ArchiveAction::CancelCoverage{..}|ArchiveAction::PrepareCoverageExtension{..}|ArchiveAction::StartCoverageExtension{..}|ArchiveAction::AdmitCoverageExtension{..}|ArchiveAction::ObserveCoverageExtension{..}))
+ }
  pub fn is_root_backup_control(&self,max_command_bytes:usize)->Result<bool,CodecError>{
   let (_,action)=self.decode_for_policy(Self::hard(max_command_bytes))?;
   Ok(self.route.scope_id==crate::root_directory_model::ROOT_DIRECTORY_SCOPE&&matches!(action,ArchiveAction::RootBackup(_)))

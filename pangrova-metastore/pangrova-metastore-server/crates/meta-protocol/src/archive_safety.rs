@@ -6,7 +6,9 @@ use super::*;
 use super::{retention::ArchiveRetentionPolicy,transfer::ArchiveAuthority};
 use crate::storage_model::PersistedLogId;
 const OBJECT_RETENTION_DOMAIN:&[u8]=b"PANGROVA-META-ARCHIVE-FIXED-RETENTION-V1\0";
-const MAX_BARRIER_BYTES:usize=32*1024;
+// Existing 32KiB verified barrier, two 16KiB canonical coverage
+// identities/transcripts, two 20KiB extension slots and 8KiB framing.
+pub const MAX_BARRIER_BYTES:usize=112*1024+super::index_pages::coverage::MAX_COVERAGE_CHECKPOINT_BYTES;
 
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct FixedRetentionEvidence{
@@ -58,11 +60,11 @@ impl VerifiedRetentionBarrier{
  fn read(r:&mut Cursor<'_>,max:u64)->Result<Self,CodecError>{let v=Self{actor:ArchiveAuthority::read(r)?,issued_at:PersistedLogId::read_payload(r)?,route_sha256:hash(r)?,hot_roster_count:r.u64()?,hot_roster_bytes:r.u64()?,terminal_roster_count:r.u64()?,terminal_roster_bytes:r.u64()?,original_verified_root:hash(r)?,current_covered_root:hash(r)?,safe_through_revision:r.u64()?,safe_before:InstantValue::read(r)?,required_archive_through:InstantValue::read(r)?,backup:super::backup_proof::VerifiedBackupCoverage::read(r)?,hold_epoch:r.u64()?,hold_root_sha256:hash(r)?,drain_frontier_sha256:hash(r)?,unknown_frontier_sha256:hash(r)?,recovery:match r.u8()?{0=>None,1=>Some(ArchiveRecoveryBarrierIdentity::read(r)?),_=>return Err(CodecError::Kind)}};let mut p=Vec::new();v.append(&mut p,max)?;Ok(v)}
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub struct ArchiveSafetyBarrier{pub scope_id:Vec<u8>,pub epoch:u64,pub verified:Option<VerifiedRetentionBarrier>}
+pub struct ArchiveSafetyBarrier{pub scope_id:Vec<u8>,pub epoch:u64,pub verified:Option<VerifiedRetentionBarrier>,pub coverage:super::index_pages::coverage::DurableCoverage}
 impl ArchiveSafetyBarrier{
- fn payload(&self,max:u64)->Result<Vec<u8>,CodecError>{opaque(&self.scope_id)?;let mut p=Vec::new();framed(&mut p,&self.scope_id)?;p.extend(self.epoch.to_be_bytes());match &self.verified{None=>p.push(0),Some(v)=>{if self.epoch==0||self.epoch!=v.hold_epoch{return Err(CodecError::Inconsistent)}p.push(1);v.append(&mut p,max)?;}}if p.len()>MAX_BARRIER_BYTES{return Err(CodecError::Bounds)}Ok(p)}
+ fn payload(&self,max:u64)->Result<Vec<u8>,CodecError>{opaque(&self.scope_id)?;let mut p=Vec::new();framed(&mut p,&self.scope_id)?;p.extend(self.epoch.to_be_bytes());match &self.verified{None=>p.push(0),Some(v)=>{if self.epoch==0||self.epoch!=v.hold_epoch{return Err(CodecError::Inconsistent)}p.push(1);v.append(&mut p,max)?;}}self.coverage.require_scope(&self.scope_id)?;self.coverage.append(&mut p)?;if p.len()>MAX_BARRIER_BYTES{return Err(CodecError::Bounds)}Ok(p)}
  pub fn encode(&self,revision:u64,max:u64)->Result<Vec<u8>,CodecError>{storage_model::encode(Kind::ArchiveSafetyBarrier,revision,super::retention::FEATURE_ARCHIVE,&self.payload(max)?,MAX_BARRIER_BYTES)}
- pub fn decode(bytes:&[u8],max:u64)->Result<(u64,Self),CodecError>{let(revision,features,p)=storage_model::decode(Kind::ArchiveSafetyBarrier,bytes,super::retention::FEATURE_ARCHIVE,MAX_BARRIER_BYTES)?;if features!=super::retention::FEATURE_ARCHIVE{return Err(CodecError::Feature)}let mut r=Cursor::new(p);let value=Self{scope_id:read_frame(&mut r,MAX_OP_ID)?,epoch:r.u64()?,verified:match r.u8()?{0=>None,1=>Some(VerifiedRetentionBarrier::read(&mut r,max)?),_=>return Err(CodecError::Kind)}};r.finish()?;if value.payload(max)?!=p{return Err(CodecError::NonCanonical)}Ok((revision,value))}
+ pub fn decode(bytes:&[u8],max:u64)->Result<(u64,Self),CodecError>{let(revision,features,p)=storage_model::decode(Kind::ArchiveSafetyBarrier,bytes,super::retention::FEATURE_ARCHIVE,MAX_BARRIER_BYTES)?;if features!=super::retention::FEATURE_ARCHIVE{return Err(CodecError::Feature)}let mut r=Cursor::new(p);let value=Self{scope_id:read_frame(&mut r,MAX_OP_ID)?,epoch:r.u64()?,verified:match r.u8()?{0=>None,1=>Some(VerifiedRetentionBarrier::read(&mut r,max)?),_=>return Err(CodecError::Kind)},coverage:super::index_pages::coverage::DurableCoverage::read(&mut r)?};r.finish()?;if value.payload(max)?!=p{return Err(CodecError::NonCanonical)}Ok((revision,value))}
  /// Actual selected barrier remains mandatory even for terminal Raft-only
  /// receipt retirement. It is not reconstructed from a clock or live anchor.
  pub fn require_current(&self,actor:&ArchiveAuthority,root:&ArchiveRoot,policy:&ArchiveRetentionPolicy,route_sha256:Hash,cluster:&[u8],group:&[u8],applied:PersistedLogId,clock:InstantValue,limits:ArchiveLimits)->Result<&VerifiedRetentionBarrier,CodecError>{
@@ -78,7 +80,7 @@ impl ArchiveSafetyBarrier{
  /// archive root insertion, after new/old reachable provider retention parity.
  /// Never advances safe frontier or changes original hold/backup facts.
  pub fn carry_after_verified_insert(&self,old:&ArchiveRoot,new:&ArchiveRoot,limits:ArchiveLimits)->Result<Self,CodecError>{
-  let mut next=self.clone();let v=next.verified.as_mut().ok_or(CodecError::Inconsistent)?;
+  let mut next=self.clone();next.coverage.progress=None;next.coverage.completed=None;let v=next.verified.as_mut().ok_or(CodecError::Inconsistent)?;
   if v.current_covered_root!=old.commitment(limits)?||old.scope_id!=new.scope_id||old.count.checked_add(1)!=Some(new.count)||new.min_retained_through.is_none_or(|m|m<v.required_archive_through){return Err(CodecError::Inconsistent)}
   v.current_covered_root=new.commitment(limits)?;next.payload(limits.max_object_bytes)?;Ok(next)
  }
@@ -103,7 +105,7 @@ mod tests{
   let backup=super::super::backup_proof::fixture_backup(b"cluster",b"group",7,clock,horizon);
   let issued_at=PersistedLogId{term:1,node_id:1,index:8};
   let commitment=root.commitment(limits).unwrap();
-  let barrier=ArchiveSafetyBarrier{scope_id:scope,epoch:1,verified:Some(VerifiedRetentionBarrier{actor:actor.clone(),issued_at,route_sha256:[6;32],hot_roster_count:1,hot_roster_bytes:1,terminal_roster_count:1,terminal_roster_bytes:1,original_verified_root:commitment,current_covered_root:commitment,safe_through_revision:7,safe_before:InstantValue{epoch_second:99,nano:0},required_archive_through:horizon,backup,hold_epoch:1,hold_root_sha256:[1;32],drain_frontier_sha256:[2;32],unknown_frontier_sha256:[3;32],recovery:None})};
+  let barrier=ArchiveSafetyBarrier{scope_id:scope,epoch:1,coverage:Default::default(),verified:Some(VerifiedRetentionBarrier{actor:actor.clone(),issued_at,route_sha256:[6;32],hot_roster_count:1,hot_roster_bytes:1,terminal_roster_count:1,terminal_roster_bytes:1,original_verified_root:commitment,current_covered_root:commitment,safe_through_revision:7,safe_before:InstantValue{epoch_second:99,nano:0},required_archive_through:horizon,backup,hold_epoch:1,hold_root_sha256:[1;32],drain_frontier_sha256:[2;32],unknown_frontier_sha256:[3;32],recovery:None})};
   let require=|id,route|barrier.require_current(&actor,&root,&policy,route,b"cluster",b"group",id,clock,limits);
   assert!(require(issued_at,[6;32]).is_ok());
   assert!(require(PersistedLogId{term:1,node_id:2,index:8},[6;32]).is_err());

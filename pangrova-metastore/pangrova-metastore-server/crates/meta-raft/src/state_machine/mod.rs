@@ -98,3 +98,5 @@ pub use root_snapshot_slot_read::{RootSnapshotPendingAttempt,RootSnapshotSlot,Ro
 
 pub(crate) mod directory_route_read;
 pub use directory_route_read::ResolvedScopeRoute;
+
+pub(crate) mod coverage_extension_read;

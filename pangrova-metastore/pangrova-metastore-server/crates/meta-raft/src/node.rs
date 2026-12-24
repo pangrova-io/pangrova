@@ -729,3 +729,6 @@ mod source_bootstrap;
 mod source_authority;
 
 mod directory_route;
+
+mod coverage_extension;
+pub use coverage_extension::{CoverageExtensionStartClaim,CoverageExtensionReconcileClaim,CoverageExtensionAuthorityClaim,CoverageExtensionAuthorityObservation,CoverageExtensionAdmitted,CoverageWitnessClaim,CoverageMaintenanceWork};

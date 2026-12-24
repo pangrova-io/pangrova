@@ -88,6 +88,29 @@ pub(crate) fn require_source_pending(
         .ok_or_else(||io::Error::other("source retained log bytes overflow"))?;
     require_hard(next,next_bytes,max_count/2,max_bytes/2)
 }
+/// Exact bounded complete coverage work. A full traversal is preferred
+/// when it fits; otherwise only the next complete original leaf window can
+/// fit. No coverage control uses the upper emergency half.
+pub(super) fn coverage_full_fits(used:(u64,u64,u64,u64),max:usize,remaining:u64,other:u64)->io::Result<bool>{
+ let(count,bytes,max_count,max_bytes)=used;let slots=remaining.checked_add(other).ok_or_else(||io::Error::other("coverage source reservation overflow"))?;
+ let n=count.checked_add(slots).ok_or_else(||io::Error::other("coverage count overflow"))?;
+ let b=bytes.checked_add(slots.checked_mul(entry_charge(max)?).ok_or_else(||io::Error::other("coverage charge overflow"))?).ok_or_else(||io::Error::other("coverage bytes overflow"))?;
+ Ok(n<=max_count/2&&b<=max_bytes/2)
+}
+pub(super) fn require_coverage_window(used:(u64,u64,u64,u64),max:usize,full:u64,window:u64,consumes:bool,other:u64,needs_intermediate:bool,starting_next:bool,reserved:bool)->io::Result<()>{
+ let full_fits=coverage_full_fits(used,max,full,other)?;
+ let remaining=if full_fits{full}else{
+  if needs_intermediate&&starting_next{return Err(io::Error::other("coverage window requires current verified intermediate recovery floor"))}
+  window
+ };
+ let left=if consumes{remaining.checked_sub(1).ok_or_else(||io::Error::other("coverage window underflow"))?}else{remaining};
+ let requested=left.checked_add(other).and_then(|v|v.checked_add(1)).ok_or_else(||io::Error::other("coverage work-window count overflow"))?;
+ let(count,bytes,max_count,max_bytes)=used;let n=count.checked_add(requested).ok_or_else(||io::Error::other("coverage retained count overflow"))?;
+ let b=bytes.checked_add(requested.checked_mul(entry_charge(max)?).ok_or_else(||io::Error::other("coverage retained charge overflow"))?).ok_or_else(||io::Error::other("coverage retained bytes overflow"))?;
+ // Only the separately authenticated original repair command can consume
+ // upper capacity, and it must leave the selected coverage window intact.
+ let(limit_n,limit_b)=if reserved&&!consumes{(max_count,max_bytes)}else{(max_count/2,max_bytes/2)};require_hard(n,b,limit_n,limit_b)
+}
 #[cfg(test)]
 mod tests{
  use super::*;
@@ -113,6 +136,22 @@ mod tests{
   assert!(require_floor_advance_begin((37,3996,74,7992),100,3,3,2).is_ok());
   assert!(require_floor_advance_begin((38,3996,74,7992),100,3,3,2).is_err());
   assert!(require_floor_advance_begin((37,3997,74,7992),100,3,3,2).is_err());
+ }
+ #[test]fn coverage_complete_window_and_exact_intermediate_gate(){
+  // 2 + eight per remaining leaf; each physical entry charges 108.
+  assert!(require_coverage_window((15,15*108,66,7128),100,18,9,true,0,false,true,false).is_ok());
+  assert!(require_coverage_window((15,15*108,66,7128),100,18,9,false,0,false,false,false).is_err());
+  // Full remainder cannot fit; one exact signed complete leaf window can.
+  assert!(require_coverage_window((24,24*108,66,7128),100,100,9,true,0,false,true,false).is_ok());
+  assert!(require_coverage_window((24,24*108,66,7128),100,100,9,true,0,true,true,false).is_err());
+  assert!(require_coverage_window((25,25*108,66,7128),100,100,9,true,0,false,true,false).is_err());
+  // Independent source import reserve must coexist, not be double spent.
+  assert!(require_coverage_window((23,23*108,66,7128),100,100,9,true,1,false,true,false).is_ok());
+  assert!(require_coverage_window((23,23*108,66,7128),100,100,9,true,2,false,true,false).is_err());
+  // Coverage never borrows the upper repair reserve on its own.
+  assert!(require_coverage_window((25,25*108,66,7128),100,100,9,true,0,false,true,true).is_err());
+  assert!(require_coverage_window((57,57*108,66,7128),100,100,8,false,0,false,false,true).is_ok());
+  assert!(require_coverage_window((58,58*108,66,7128),100,100,8,false,0,false,false,true).is_err());
  }
  #[test]fn exact_original_source_pages_and_dynamic_reserve(){
   // 5 source pages + provision + catalog qualifier + final qualifier + one renewal + one emergency = 10;

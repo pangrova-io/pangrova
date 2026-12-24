@@ -24,7 +24,7 @@ pub(super) enum SourceReservation{
     SourceImport(SourceImportReserve),
     Pending{remaining:u64,consumes_next:bool,reserved_recovery:bool,root_recovery_control:bool},
 }
-pub(crate) struct RootProposalCapacity{pub(super) used:(u64,u64,u64,u64),pub(super) source:SourceReservation,pub(super) repair:Option<RepairRoster>}
+pub(crate) struct RootProposalCapacity{pub(super) used:(u64,u64,u64,u64),pub(super) source:SourceReservation,pub(super) repair:Option<RepairRoster>,pub(super) coverage:Option<super::coverage_reservation::CoverageReserve>}
 impl RootProposalCapacity{
     #[cfg(test)]
     pub(crate) fn fixture_source_import(&self)->Option<(u64,bool,Option<&'static str>)>{
@@ -33,6 +33,23 @@ impl RootProposalCapacity{
     pub(crate) fn require(self,max_encoded:usize,reserved:bool)->io::Result<()>{
         use super::retention::{require_proposal,require_source_pending,require_source_provision,require_repair_reserve,require_floor_advance_begin};
         let reserve=|r:RepairRoster|require_repair_reserve(self.used,max_encoded,r.scopes,r.voters,r.pending_targets);
+        if let Some(c)=&self.coverage{
+            let other=match &self.source{
+                SourceReservation::Provision{pages,..}=>u64::from(*pages).checked_add(4).ok_or_else(||err("coverage/source provision reserve overflow"))?,
+                SourceReservation::SourceImport(s)=>s.remaining.checked_sub(u64::from(s.consumes_next)).ok_or_else(||err("coverage source import reserve underflow"))?,
+                SourceReservation::Pending{remaining,consumes_next,..}=>remaining.checked_sub(u64::from(*consumes_next)).ok_or_else(||err("coverage source remaining underflow"))?,
+                _=>0,
+            };
+            let exact_repair=reserved||matches!(&self.source,SourceReservation::FloorBegin{..}|SourceReservation::Pending{reserved_recovery:true,..});
+            let paused=!c.consumes&&exact_repair&&c.needs_intermediate&&!super::retention::coverage_full_fits(self.used,max_encoded,c.full_remaining,other)?;
+            // A completed leaf waiting for its actual intermediate floor
+            // does not reserve the *next* window during that exact repair.
+            // Only the original floor/repair gate below can spend upper
+            // capacity. No new coverage control can enter while paused.
+            if !paused{super::retention::require_coverage_window(self.used,max_encoded,c.full_remaining,c.window_remaining,c.consumes,other,c.needs_intermediate,c.starting_next,exact_repair)?;}
+
+        }
+
         match self.source{
             SourceReservation::None=>{if !reserved{if let Some(r)=self.repair{reserve(r)?;}}require_proposal(self.used,max_encoded,reserved)},
             SourceReservation::Control=>require_proposal(self.used,max_encoded,true),

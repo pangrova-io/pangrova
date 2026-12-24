@@ -96,6 +96,9 @@ MANDATORY=(
     "witness_spool::tests::expired_path_reader_stops_without_releasing_live_resource",
     "state_machine::root_recovery_local::tests::actual_source_pending_one_renew_reserved_and_unknown_never_replayed",
     "state_machine::root_recovery_local::tests::actual_prior_floor_cold_restart_near_expiry_preserves_original_horizon",
+    "store_adapter::retention::tests::coverage_complete_window_and_exact_intermediate_gate",
+    "receipt_archive_model::index_pages::tests::durable_coverage_one_page_cas_resume_and_exact_retention_renewal",
+    "receipt_archive_model::index_pages::tests::exact_version_retention_extension_never_reissues_unknown_and_reconciles_observed_state",
 )
 OFFICIAL_STORAGE="official_suite::concrete::actual_unmodified_official_openraft_storage_suite"
 

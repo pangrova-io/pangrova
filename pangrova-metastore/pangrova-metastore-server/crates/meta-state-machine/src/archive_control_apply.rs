@@ -20,6 +20,108 @@ fn current_maintenance_admin(view:&ReadView<'_>,generation:u64,target:&meta_prot
  if target.scope_id==ROOT_DIRECTORY_SCOPE||d.binding().map_err(ioerr)?!=*target||!d.permits_ordinary(target).map_err(ioerr)?||q.require_route(&d,previous).is_err()||root.group_id!=target.group_id||root.cluster_incarnation!=target.cluster_incarnation{return Ok(None)}
  pre.add(key,Some(raw))?;pre.add(ck,Some(cr))?;pre.add(tk,Some(tr))?;pre.add(qk,Some(qr))?;Ok(Some((role,hash,facts)))
 }
+/// Original exact current BackupProvider enrollment/process. The writer and
+/// read-only provider preview/reconcile share this selected authority check.
+fn current_coverage_provider(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,provider:&meta_protocol::receipt_archive_model::root_backup::ProviderIdentity,pre:&mut super::AdminPreimages)->io::Result<bool>{
+ use meta_protocol::root_directory_model::{self,RootActorEnrollment,RootActorProcess,RootActorRole,ROOT_DIRECTORY_SCOPE};
+ let provider_key=root_directory_model::actor_enrollment_key(generation,provider.certificate_sha256).map_err(ioerr)?;
+ let Some(provider_raw)=view.read(Family::State,&provider_key).map_err(ioerr)?else{return Ok(false)};
+ let(pr,enrollment)=RootActorEnrollment::decode(&provider_raw).map_err(ioerr)?;prior(pr,previous.index)?;
+ let root_route_key=state_model::route_key(generation,ROOT_DIRECTORY_SCOPE).map_err(ioerr)?;
+ let root_route_raw=need(view,Family::State,&root_route_key)?;let(rr,root_route,_)=state_model::decode_route(&root_route_raw).map_err(ioerr)?;prior(rr,previous.index)?;
+ if !enrollment.active||enrollment.role!=RootActorRole::BackupProvider||enrollment.certificate_sha256!=provider.certificate_sha256||enrollment.cluster_incarnation!=route.cluster_incarnation||enrollment.root_authority_epoch!=root_route.authority_epoch||enrollment.registry_authority_epoch!=root_route.authority_epoch||enrollment.allowed_scopes.as_slice()!=[ROOT_DIRECTORY_SCOPE.to_vec()]||pr!=provider.enrollment_revision||sha(&provider_raw)!=provider.enrollment_sha256{return Ok(false)}
+ let expected=RootActorProcess::for_actor(&enrollment).map_err(ioerr)?;let pk=expected.key(generation).map_err(ioerr)?;let raw=need(view,Family::State,&pk)?;let(rev,process)=RootActorProcess::decode(&raw).map_err(ioerr)?;prior(rev,previous.index)?;
+ if process!=expected||sha(&raw)!=provider.process_sha256{return Ok(false)}
+ pre.add(provider_key,Some(provider_raw))?;pre.add(pk,Some(raw))?;Ok(true)
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]pub enum CoverageExtensionPurpose{PreviewStarted,ReconcileAdmitted}
+#[derive(Clone,Debug,Eq,PartialEq)]pub struct SelectedCoverageExtension{
+ pub route:meta_protocol::command_model::MetaScopeRoute,pub activation_version:u64,pub root_commitment:[u8;32],pub policy_sha256:[u8;32],pub archive_limits:meta_protocol::receipt_archive_model::ArchiveLimits,pub progress_sha256:[u8;32],pub kind:meta_protocol::receipt_archive_model::index_pages::coverage::extension::CoverageExtensionKind,
+ pub original:meta_protocol::immutable_root_ref::ImmutableObjectRef,pub before:meta_protocol::receipt_archive_model::safety::FixedRetentionEvidence,pub prior_retained_through:meta_protocol::command_model::InstantValue,pub required_through:meta_protocol::command_model::InstantValue,
+ pub start:PersistedLogId,pub original_deadline:meta_protocol::command_model::InstantValue,pub claim:[u8;32],pub admitted:Option<PersistedLogId>,pub admitted_preimage_sha256:Option<[u8;32]>,pub original_actor:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,pub original_provider:meta_protocol::receipt_archive_model::root_backup::ProviderIdentity,pub current_provider:meta_protocol::receipt_archive_model::root_backup::ProviderIdentity,pub current_actor:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,pub expires_at:meta_protocol::command_model::InstantValue,
+}
+#[derive(Clone,Debug)]pub struct SelectedCoverageRead{
+ pub route:meta_protocol::command_model::MetaScopeRoute,pub activation_version:u64,pub selected_applied:PersistedLogId,pub root_commitment:[u8;32],pub policy_sha256:[u8;32],pub archive_limits:meta_protocol::receipt_archive_model::ArchiveLimits,
+ pub root:ArchiveRoot,pub transfer:ArchiveTransferState,pub progress:meta_protocol::receipt_archive_model::index_pages::coverage::CoverageProgress,
+ pub progress_sha256:[u8;32],pub current_provider:meta_protocol::receipt_archive_model::root_backup::ProviderIdentity,pub current_actor:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,pub expires_at:meta_protocol::command_model::InstantValue,
+}
+/// Selected bounded maintenance data, from the same actual route, clock,
+/// original root role/anchor and enrolled provider used by every extension
+/// and streamed current witness. No new authorization or write owner.
+#[derive(Clone,Debug)]pub struct SelectedCoverageMaintenance{
+ pub route:meta_protocol::command_model::MetaScopeRoute,pub activation_version:u64,pub selected_applied:PersistedLogId,pub root_commitment:[u8;32],
+ pub policy_sha256:[u8;32],pub archive_limits:meta_protocol::receipt_archive_model::ArchiveLimits,pub safety_sha256:[u8;32],pub min_archive_protection_millis:u64,
+ pub root:ArchiveRoot,pub transfer:ArchiveTransferState,pub progress:Option<meta_protocol::receipt_archive_model::index_pages::coverage::CoverageProgress>,
+ pub current_provider:meta_protocol::receipt_archive_model::root_backup::ProviderIdentity,pub current_actor:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,pub expires_at:meta_protocol::command_model::InstantValue,
+}
+#[allow(clippy::too_many_arguments)]
+pub fn select_coverage_maintenance(view:&ReadView<'_>,g:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,activation:u64,actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,provider:&meta_protocol::receipt_archive_model::root_backup::ProviderIdentity,now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,limits:SnapshotLimits)->io::Result<Option<SelectedCoverageMaintenance>>{
+ use meta_protocol::{root_directory_model::ROOT_DIRECTORY_SCOPE,snapshot_admin_role::{INSTALL,RETENTION}};
+ let key=state_model::route_key(g,&route.scope_id).map_err(ioerr)?;let raw=need(view,Family::State,&key)?;let(rev,actual,a)=state_model::decode_route(&raw).map_err(ioerr)?;prior(rev,previous.index)?;if actual!=*route||a!=activation||now.nano%1000!=0||deadline.nano%1000!=0||deadline<=now{return Ok(None)}
+ let ck=state_model::clock_key(g,&route.scope_id).map_err(ioerr)?;let(cr,clock)=state_model::decode_clock(&need(view,Family::State,&ck)?).map_err(ioerr)?;prior(cr,previous.index)?;if now<clock{return Ok(None)}
+ let pk=state_model::archive_retention_key(g,&route.scope_id).map_err(ioerr)?;let pr=need(view,Family::State,&pk)?;let(r,policy)=ArchiveRetentionPolicy::decode(&pr).map_err(ioerr)?;prior(r,previous.index)?;
+ let bk=state_model::receipt_budget_key(g,&route.scope_id).map_err(ioerr)?;let(r,budget)=ReceiptBudget::decode(&need(view,Family::State,&bk)?).map_err(ioerr)?;prior(r,previous.index)?;let archive_limits=policy.limits(&budget).map_err(ioerr)?;
+ let rk=state_model::archive_root_key(g,&route.scope_id).map_err(ioerr)?;let(r,root)=ArchiveRoot::decode(&need(view,Family::State,&rk)?,archive_limits).map_err(ioerr)?;prior(r,previous.index)?;
+ let tk=state_model::archive_transfer_key(g,&route.scope_id).map_err(ioerr)?;let(r,transfer)=ArchiveTransferState::decode(&need(view,Family::State,&tk)?,archive_limits.max_object_bytes).map_err(ioerr)?;prior(r,previous.index)?;
+ let sk=state_model::archive_safety_key(g,&route.scope_id).map_err(ioerr)?;let safety_raw=need(view,Family::State,&sk)?;let(r,safety)=ArchiveSafetyBarrier::decode(&safety_raw,archive_limits.max_object_bytes).map_err(ioerr)?;prior(r,previous.index)?;
+ if route.scope_id==ROOT_DIRECTORY_SCOPE{
+  let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&need(view,Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY)?).map_err(ioerr)?;
+  if marker.retention_released.as_ref().is_none_or(|r|!r.released_at.at_or_before(previous)){return Ok(None)}
+ }
+ if root.require_original_transfer(&transfer,archive_limits).is_err(){return Ok(None)}
+ if !meta_protocol::receipt_archive_model::safety::terminal_archive_scope(&route.scope_id)&&(root.count!=0||safety.coverage.progress.is_some()||safety.coverage.completed.is_some()){return Err(err("nonterminal scope cannot own original coverage cursor"))}
+ if let Some(progress)=&safety.coverage.progress{if progress.identity.route!=*route||progress.identity.policy!=sha(&pr)||progress.require_selected(&root,&transfer,previous,archive_limits).is_err(){return Ok(None)}}
+ if actor.actor.execution_id!=meta_protocol::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID{return Ok(None)}
+ let ak=state_model::authoritative_anchor_key(g,&actor.actor.execution_id).map_err(ioerr)?;let(ar,anchor)=AnchorState::decode(&need(view,Family::State,&ak)?).map_err(ioerr)?;prior(ar,previous.index)?;
+ let mut facts=super::AdminPreimages::default();let selected=if route.scope_id==ROOT_DIRECTORY_SCOPE{super::require_current_admin(view,g,route,&actor.actor,&anchor,actor.credential_sha256,INSTALL|RETENTION,previous,limits.membership,clock,now,&mut facts)?}else{current_maintenance_admin(view,g,route,actor,&anchor,previous,now,limits,&mut facts)?};
+ let Some((role,role_sha,_))=selected else{return Ok(None)};if role_sha!=actor.scoped_role_sha256||!current_coverage_provider(view,g,previous,route,provider,&mut facts)?{return Ok(None)}let expires=deadline.min(role.expires_at).min(anchor.anchor.expires_at);
+ if expires<=now{return Ok(None)}
+ Ok(Some(SelectedCoverageMaintenance{route:route.clone(),activation_version:activation,selected_applied:previous,root_commitment:root.commitment(archive_limits).map_err(ioerr)?,policy_sha256:sha(&pr),archive_limits,safety_sha256:sha(&safety_raw),min_archive_protection_millis:policy.min_archive_protection_millis,root,transfer,progress:safety.coverage.progress,current_provider:provider.clone(),current_actor:actor.clone(),expires_at:expires}))
+}
+#[allow(clippy::too_many_arguments)]
+fn select_current_coverage_context(view:&ReadView<'_>,g:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,activation:u64,actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,provider:&meta_protocol::receipt_archive_model::root_backup::ProviderIdentity,expected_progress:[u8;32],now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,require_original:bool,limits:SnapshotLimits)->io::Result<Option<SelectedCoverageRead>>{
+ let Some(selected)=select_coverage_maintenance(view,g,previous,route,activation,actor,provider,now,deadline,limits)?else{return Ok(None)};
+ let Some(progress)=selected.progress else{return Ok(None)};
+ if progress.commitment().map_err(ioerr)?!=expected_progress{return Ok(None)}
+ let mut expires=selected.expires_at;
+ if require_original{if progress.identity.actor!=*actor||progress.identity.provider!=*provider||now>=progress.identity.required{return Ok(None)}expires=expires.min(progress.identity.required);}
+ if expires<=now{return Ok(None)}
+ Ok(Some(SelectedCoverageRead{route:selected.route,activation_version:activation,selected_applied:previous,root_commitment:selected.root_commitment,policy_sha256:selected.policy_sha256,archive_limits:selected.archive_limits,root:selected.root,transfer:selected.transfer,progress,progress_sha256:expected_progress,current_provider:selected.current_provider,current_actor:selected.current_actor,expires_at:expires}))
+}
+/// Public narrow original cursor read. Provider still verifies the streamed
+/// exact pending path with CoverageProgress::require_next_original_read_source
+/// before any physical I/O, and reselects same current authority afterwards.
+#[allow(clippy::too_many_arguments)]
+pub fn select_coverage_current_read(view:&ReadView<'_>,g:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,activation:u64,actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,provider:&meta_protocol::receipt_archive_model::root_backup::ProviderIdentity,expected_progress:[u8;32],now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,requested_retention:Option<meta_protocol::command_model::InstantValue>,limits:SnapshotLimits)->io::Result<Option<SelectedCoverageRead>>{
+ let Some(selected)=select_current_coverage_context(view,g,previous,route,activation,actor,provider,expected_progress,now,deadline,true,limits)?else{return Ok(None)};
+ if requested_retention.is_some_and(|v|v<=now||v>selected.progress.identity.required){return Ok(None)}Ok(Some(selected))
+}
+/// Exact current selected TLS provider/current root maintenance authority.
+/// Preview never authorizes physical PUT: only the first known actual
+/// ProviderAdmit CAS response can. Reconcile is strictly read-only.
+#[allow(clippy::too_many_arguments)]
+pub fn select_coverage_extension(view:&ReadView<'_>,g:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,activation:u64,actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,provider:&meta_protocol::receipt_archive_model::root_backup::ProviderIdentity,kind:meta_protocol::receipt_archive_model::index_pages::coverage::extension::CoverageExtensionKind,expected_progress:[u8;32],now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,purpose:CoverageExtensionPurpose,limits:SnapshotLimits)->io::Result<Option<SelectedCoverageExtension>>{
+ use meta_protocol::receipt_archive_model::index_pages::coverage::extension::ExtensionPhase;
+ let Some(selected)=select_current_coverage_context(view,g,previous,route,activation,actor,provider,expected_progress,now,deadline,false,limits)?else{return Ok(None)};
+ let progress=&selected.progress;let expires=selected.expires_at;let Some(ext)=&progress.extension else{return Ok(None)};let slot=ext.slot(kind);
+ let(start,original_deadline,claim,admitted,admitted_preimage_sha256,original_provider)=match (&slot.phase,purpose){
+  (ExtensionPhase::Started{at,deadline:original},CoverageExtensionPurpose::PreviewStarted)=>{if progress.identity.actor!=*actor||progress.identity.provider!=*provider||now>=*original||now>=slot.before.retained_through||expires>*original{return Ok(None)}(*at,*original,progress.extension_claim(kind,provider).map_err(ioerr)?,None,None,provider.clone())},
+  (ExtensionPhase::Admitted(a),CoverageExtensionPurpose::ReconcileAdmitted)=>(a.started,a.deadline,a.claim,Some(a.admitted),Some(a.prior_progress_sha256),a.provider.clone()),_=>return Ok(None),
+ };
+ Ok(Some(SelectedCoverageExtension{route:route.clone(),activation_version:activation,root_commitment:selected.root_commitment,policy_sha256:selected.policy_sha256,archive_limits:selected.archive_limits,progress_sha256:expected_progress,kind,original:slot.original.clone(),before:slot.before.clone(),prior_retained_through:slot.before.retained_through,required_through:progress.identity.required,start,original_deadline,claim,admitted,admitted_preimage_sha256,original_actor:progress.identity.actor.clone(),original_provider,current_provider:provider.clone(),current_actor:actor.clone(),expires_at:expires}))
+}
+/// Read-after-known-success only. Caller must hold the actual first
+/// acknowledged durable ProviderAdmit outcome; this read alone is NEVER
+/// permission to perform the provider extension. Exact returned committed
+/// safety envelope, original claim and full admitted identity are checked.
+#[allow(clippy::too_many_arguments)]
+pub fn select_coverage_extension_after_admit(view:&ReadView<'_>,g:u64,previous:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,activation:u64,actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,provider:&meta_protocol::receipt_archive_model::root_backup::ProviderIdentity,kind:meta_protocol::receipt_archive_model::index_pages::coverage::extension::CoverageExtensionKind,expected_safety_sha256:[u8;32],expected_admitted:PersistedLogId,original_claim:[u8;32],now:meta_protocol::command_model::InstantValue,deadline:meta_protocol::command_model::InstantValue,limits:SnapshotLimits)->io::Result<Option<SelectedCoverageExtension>>{
+ let sk=state_model::archive_safety_key(g,&route.scope_id).map_err(ioerr)?;let raw=need(view,Family::State,&sk)?;if sha(&raw)!=expected_safety_sha256{return Ok(None)}
+ let(rev,safety)=ArchiveSafetyBarrier::decode(&raw,8*1024*1024).map_err(ioerr)?;if rev!=expected_admitted.index||!expected_admitted.at_or_before(previous){return Ok(None)}
+ let Some(progress)=safety.coverage.progress else{return Ok(None)};let expected=progress.commitment().map_err(ioerr)?;
+ let Some(selected)=select_coverage_extension(view,g,previous,route,activation,actor,provider,kind,expected,now,deadline,CoverageExtensionPurpose::ReconcileAdmitted,limits)?else{return Ok(None)};
+ if selected.admitted!=Some(expected_admitted)||selected.claim!=original_claim||selected.original_actor!=*actor||selected.original_provider!=*provider||now>=selected.original_deadline||selected.expires_at>selected.original_deadline{return Ok(None)}Ok(Some(selected))
+}
 fn sha(bytes:&[u8])->[u8;32]{Sha256::digest(bytes).into()}
 fn prior(revision:u64,previous:u64)->io::Result<()>{if revision>previous{return Err(err("archive control current value exceeds original applied boundary"))}Ok(())}
 fn need(view:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{view.read(family,key).map_err(ioerr)?.ok_or_else(||err("provisioned archive scope missing exact control state"))}
@@ -50,6 +152,7 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
  // Late actual original ACK may survive a separately advanced retention
  // watermark or expired/rebound owner. It still requires same selected root,
  // scope, frozen sequence and exact original authenticated starter.
+ let coverage_action=matches!(&action,ArchiveAction::BeginCoverage{..}|ArchiveAction::StepCoverage{..}|ArchiveAction::CompleteCoverage{..}|ArchiveAction::CancelCoverage{..}|ArchiveAction::PrepareCoverageExtension{..}|ArchiveAction::StartCoverageExtension{..}|ArchiveAction::AdmitCoverageExtension{..}|ArchiveAction::ObserveCoverageExtension{..});
  let original_ack=matches!(&action,ArchiveAction::Acknowledge{..}|ArchiveAction::RootBackup(meta_protocol::receipt_archive_model::root_backup::RootBackupAction::Acknowledge{..}));
  if !original_ack&&command.expected_policy_sha256!=sha(&policy_raw){return Ok(deny(revision,sequence,StalePolicy))}
  if scope.as_slice()==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE&&!matches!(&action,ArchiveAction::RootBackup(_)){
@@ -58,6 +161,7 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
   if marker.retention_released.is_none(){return Ok(deny(revision,sequence,RetentionNotSafe))}
  }
  if let ArchiveAction::Retire{sequence,leaf,path,index}=&action{
+  if safety.coverage.progress.is_some(){return Ok(deny(revision,*sequence,RetentionNotSafe))}
   return Ok(match stage_terminal_retirement(view,generation,previous_id,applied,VerifiedRetirement{route:&route,activation_version:activation,observed_at:clock,actor:&actor,transfer_sequence:*sequence,expected_root:commitment,expected_policy_sha256:command.expected_policy_sha256,old_path:path,leaf,new_index_object:index.clone()},batch,snapshot_limits.membership)?{
    StagedRetirement::Applied(plan)=>response(revision,*sequence,ArchiveControlOutcome::Retired{root_commitment:plan.root.next.commitment(limits).map_err(ioerr)?,receipt_sha256:plan.root.exact_hot_receipt_sha256}),
    StagedRetirement::NotAdmitted(reason)=>deny(revision,*sequence,retirement_reason(reason)),
@@ -74,7 +178,7 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
  let admin=if !original_ack{
   let a=anchor.as_ref().ok_or_else(||err("archive current scoped admin actor missing"))?;
   let caps=if matches!(&action,ArchiveAction::RootBackup(_)){meta_protocol::snapshot_admin_role::RETENTION|meta_protocol::snapshot_admin_role::INSTALL}else{meta_protocol::snapshot_admin_role::RETENTION};
-  let selected_admin=if scope.as_slice()==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE{super::require_current_admin(view,generation,&route,&actor.actor,a,actor.credential_sha256,caps,previous_id,snapshot_limits.membership,stored_clock,clock,&mut admin_preimages)?}else if matches!(&action,ArchiveAction::ClaimRecovery{..}){current_maintenance_admin(view,generation,&route,&actor,a,previous_id,clock,snapshot_limits,&mut admin_preimages)?}else{super::require_current_scoped_admin(view,generation,&route,&actor.actor,a,actor.credential_sha256,caps,previous_id,snapshot_limits.membership,stored_clock,clock,&mut admin_preimages,false)?};let Some((role,role_sha,facts))=selected_admin else{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))};
+  let selected_admin=if scope.as_slice()==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE{super::require_current_admin(view,generation,&route,&actor.actor,a,actor.credential_sha256,caps,previous_id,snapshot_limits.membership,stored_clock,clock,&mut admin_preimages)?}else if coverage_action||matches!(&action,ArchiveAction::ClaimRecovery{..}){current_maintenance_admin(view,generation,&route,&actor,a,previous_id,clock,snapshot_limits,&mut admin_preimages)?}else{super::require_current_scoped_admin(view,generation,&route,&actor.actor,a,actor.credential_sha256,caps,previous_id,snapshot_limits.membership,stored_clock,clock,&mut admin_preimages,false)?};let Some((role,role_sha,facts))=selected_admin else{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))};
   if role_sha!=actor.scoped_role_sha256{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}
   Some((role,facts))
  }else{None};
@@ -83,6 +187,44 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
     &[(&route_key,&route_raw),(&clock_key,&clock_raw),(&budget_key,&budget_raw),(&policy_key,&policy_raw),(&root_key,&root_raw),(&transfer_key,&transfer_raw),(&safety_key,&safety_raw)],
     &transfer_key,&clock_key,anchor_raw.as_ref().map(|r|(&anchor_key,r)),batch,snapshot_limits,limits.max_object_bytes);
  }
+ if coverage_action{
+  use meta_protocol::receipt_archive_model::index_pages::coverage::{CoverageIdentity,CoverageProgress};
+  let provider=match &action{ArchiveAction::BeginCoverage{provider,..}|ArchiveAction::StepCoverage{provider,..}|ArchiveAction::CompleteCoverage{provider,..}|ArchiveAction::CancelCoverage{provider,..}|ArchiveAction::PrepareCoverageExtension{provider,..}|ArchiveAction::StartCoverageExtension{provider,..}|ArchiveAction::AdmitCoverageExtension{provider,..}|ArchiveAction::ObserveCoverageExtension{provider,..}=>provider,_=>unreachable!()};
+  if !current_coverage_provider(view,generation,previous_id,&route,provider,&mut admin_preimages)?{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}
+  let mut next=safety.clone();
+  match &action{
+   ArchiveAction::CancelCoverage{expected_progress,..}=>{let Some(p)=&safety.coverage.progress else{return Ok(deny(revision,sequence,InvalidProof))};if p.commitment().map_err(ioerr)?!=*expected_progress||p.identity.route!=route||!p.can_cancel_at(clock){return Ok(deny(revision,sequence,UnknownHeld))}if next.coverage.cancel_progress(*expected_progress,applied,clock).is_err(){return Ok(deny(revision,sequence,UnknownHeld))}}
+   ArchiveAction::BeginCoverage{expected_safety,required,..}=>{
+    if !meta_protocol::receipt_archive_model::safety::terminal_archive_scope(scope){return Ok(deny(revision,sequence,InvalidProof))}
+    if *expected_safety!=sha(&safety_raw)||*required<policy.required_archive_horizon(clock).map_err(ioerr)?||safety.coverage.progress.is_some(){return Ok(deny(revision,sequence,InvalidProof))}
+    let identity=match CoverageIdentity::new(route.clone(),&root,&transfer,sha(&policy_raw),applied,clock,*required,actor.clone(),provider.clone(),limits){Ok(v)=>v,Err(_)=>return Ok(deny(revision,sequence,UnknownHeld))};
+    next.coverage.progress=match CoverageProgress::begin(identity,&root,&transfer,limits){Ok(v)=>Some(v),Err(_)=>return Ok(deny(revision,sequence,InvalidProof))};
+   }
+   ArchiveAction::StepCoverage{expected_progress,evidence,..}=>{let Some(p)=&safety.coverage.progress else{return Ok(deny(revision,sequence,InvalidProof))};next.coverage.progress=match p.advance(*expected_progress,&route,&root,&transfer,sha(&policy_raw),&actor,provider,previous_id,applied,clock,evidence,limits){Ok(v)=>Some(v),Err(_)=>return Ok(deny(revision,sequence,InvalidProof))};}
+   ArchiveAction::PrepareCoverageExtension{expected_progress,evidence,..}=>{let Some(p)=&safety.coverage.progress else{return Ok(deny(revision,sequence,InvalidProof))};next.coverage.progress=match p.prepare_extension(*expected_progress,&route,&root,&transfer,sha(&policy_raw),&actor,provider,previous_id,applied,clock,evidence,limits){Ok(v)=>Some(v),Err(_)=>return Ok(deny(revision,sequence,InvalidProof))};}
+   ArchiveAction::StartCoverageExtension{expected_progress,kind,deadline,..}=>{
+    let Some((role,_))=&admin else{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))};let Some(a)=&anchor else{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))};
+    if *deadline>role.expires_at.min(a.anchor.expires_at){return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}
+    let Some(p)=&safety.coverage.progress else{return Ok(deny(revision,sequence,InvalidProof))};next.coverage.progress=match p.start_extension(*expected_progress,&route,&root,&transfer,sha(&policy_raw),&actor,provider,previous_id,applied,clock,*kind,*deadline,limits){Ok(v)=>Some(v),Err(_)=>return Ok(deny(revision,sequence,UnknownHeld))};
+   }
+   ArchiveAction::AdmitCoverageExtension{expected_progress,kind,start,claim,..}=>{let Some(p)=&safety.coverage.progress else{return Ok(deny(revision,sequence,InvalidProof))};next.coverage.progress=match p.admit_extension(*expected_progress,&route,&root,&transfer,sha(&policy_raw),&actor,provider,previous_id,applied,clock,*kind,*start,*claim,limits){Ok(v)=>Some(v),Err(_)=>return Ok(deny(revision,sequence,UnknownHeld))};}
+   ArchiveAction::ObserveCoverageExtension{expected_progress,kind,claim,observation,evidence,..}=>{let Some(p)=&safety.coverage.progress else{return Ok(deny(revision,sequence,InvalidProof))};next.coverage.progress=match p.observe_extension(*expected_progress,&route,&root,&transfer,sha(&policy_raw),&actor,provider,previous_id,applied,clock,*kind,*claim,*observation,evidence.clone(),limits){Ok(v)=>Some(v),Err(_)=>return Ok(deny(revision,sequence,UnknownHeld))};}
+   ArchiveAction::CompleteCoverage{expected_progress,..}=>{let Some(p)=&safety.coverage.progress else{return Ok(deny(revision,sequence,InvalidProof))};let completed=match p.complete(*expected_progress,&route,&root,&transfer,sha(&policy_raw),&actor,provider,previous_id,applied,clock,limits){Ok(v)=>v,Err(_)=>return Ok(deny(revision,sequence,InvalidProof))};if safety.coverage.completed.as_ref().is_some_and(|old|old.covered_root==completed.covered_root&&completed.minimum<old.minimum){return Ok(deny(revision,sequence,InvalidProof))}next.coverage.completed=Some(completed);next.coverage.progress=None;}
+   _=>unreachable!(),
+  }
+  let renewed_root=if matches!(&action,ArchiveAction::CompleteCoverage{..})&&transfer.active.is_idle(){
+   let Some(proof)=&mut next.coverage.completed else{return Err(err("completed coverage state missing"))};
+   let renewed=match proof.renew_idle_root(&root,&transfer,limits){Ok(v)=>v,Err(_)=>return Ok(deny(revision,sequence,InvalidProof))};
+   if renewed!=root{next.verified=None;Some(renewed.encode(revision,limits).map_err(ioerr)?)}else{None}
+  }else{None};
+  let raw=next.encode(revision,limits.max_object_bytes).map_err(ioerr)?;
+  for(key,old)in [(&route_key,&route_raw),(&clock_key,&clock_raw),(&budget_key,&budget_raw),(&policy_key,&policy_raw),(&root_key,&root_raw),(&transfer_key,&transfer_raw),(&safety_key,&safety_raw)]{batch.compare(Family::State,key,Some(old)).map_err(ioerr)?;}if let Some(raw)=&anchor_raw{batch.compare(Family::State,&anchor_key,Some(raw)).map_err(ioerr)?;}admin_preimages.stage(batch)?;
+  if let Some(raw)=renewed_root{batch.put(Family::State,&root_key,&raw).map_err(ioerr)?;}batch.put(Family::State,&safety_key,&raw).map_err(ioerr)?;batch.put(Family::State,&clock_key,&state_model::encode_clock(clock,revision).map_err(ioerr)?).map_err(ioerr)?;
+  return Ok(response(revision,sequence,ArchiveControlOutcome::Updated{state_sha256:sha(&raw)}))
+ }
+ // Root/transfer changes are blocked while an exact coverage traversal is
+ // active. Late ACK still preserves actual custody, but invalidates coverage.
+ if safety.coverage.progress.is_some()&&!original_ack{return Ok(deny(revision,sequence,RetentionNotSafe))}
  if action.requires_live_ordinary_floor()&&!super::recovery_horizon::require_current(view,generation,previous_id,&route,clock,snapshot_limits.membership,batch)?{return Ok(deny(revision,sequence,RetentionNotSafe))}
  // Late exact original ACK and explicit recovery claim remain allowed to
  // preserve UNKNOWN even if the retention actor/barrier is unavailable.
@@ -105,7 +247,7 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
   // Explicit active recovery, never ordinary issuer with active exception.
   // Exact previous committed barrier and fenced current holder. Unknown
   // STARTED slots cannot be rebound or replayed until original ACK appears.
-  let mut rebound=None;let mut recovered_hot=None;let mut recovery_binding=None;
+  let mut rebound=None;let mut renewed_active_root:Option<ArchiveRoot>=None;let mut recovered_hot=None;let mut recovery_binding=None;
   match &action{
    ArchiveAction::IssueSafetyBarrier{..}=>if !transfer.active.is_idle(){return Ok(deny(revision,sequence,UnknownHeld))},
    ArchiveAction::RebindRecoveryBarrier{sequence:s,prior_barrier_sha256,receipt,index,..}=>{
@@ -123,6 +265,10 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
      match transfer.handoff_recovery_role(&active.actor,&actor,a,clock,limits.max_object_bytes){Ok(v)=>v,Err(_)=>return Ok(deny(revision,sequence,UnknownHeld))}
     };
     let next=match selected_transfer.rebind_recovery(&actor,&old.actor,a,clock,stored_clock,*s,&root,&raw,until,receipt.as_ref(),index.as_ref(),limits){Ok(v)=>v,Err(_)=>return Ok(deny(revision,sequence,UnknownHeld))};
+    let next=if root.min_retained_through.is_some_and(|old|old<until){
+     if captured.mode!=meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveMode::KnownReceiptCustody||floor.advanced_from.is_none()||floor.retained_through<until{return Ok(deny(revision,sequence,RetentionNotSafe))}
+     let (next,renewed)=match next.rebind_retention_root(*s,&root,floor.retained_through,limits){Ok(v)=>v,Err(_)=>return Ok(deny(revision,sequence,UnknownHeld))};renewed_active_root=Some(renewed);next
+    }else{next};
     let raw_next=next.encode(revision,limits.max_object_bytes).map_err(ioerr)?;
     recovery_binding=Some(ArchiveRecoveryBarrierIdentity{sequence:*s,prior_actor:old.actor.clone(),prior_barrier_sha256:*prior_barrier_sha256,prior_transfer_revision:transfer_rev,prior_transfer_sha256:sha(&transfer_raw),rebound_transfer_sha256:sha(&raw_next)});
     recovered_hot=Some((key,raw));rebound=Some(raw_next);
@@ -133,7 +279,7 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
    ||floor.retained_through<until
    ||until<policy.required_archive_horizon(clock).map_err(ioerr)?
    ||backup.require(&route.cluster_incarnation,&route.group_id,backup_id.index,until,clock).is_err()
-   ||root.min_retained_through.is_some_and(|m|m<until){return Ok(deny(revision,sequence,RetentionNotSafe))}
+   ||renewed_active_root.as_ref().unwrap_or(&root).min_retained_through.is_some_and(|m|m<until){return Ok(deny(revision,sequence,RetentionNotSafe))}
   let mut accumulator=meta_protocol::receipt_archive_model::safety::TerminalHotRoster::new(scope,previous_id,budget).map_err(ioerr)?;
   let(start,end)=state_model::receipt_range(generation,scope).map_err(ioerr)?;
   let mut cursor=view.state_cursor(StateFamily::Auxiliary,ScanStart::Inclusive(&start),Some(&end)).map_err(ioerr)?;
@@ -147,13 +293,13 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
   let mut unknown=Sha256::new();unknown.update(b"PANGROVA-TERMINAL-UNKNOWN-V1\0");unknown.update(roster);unknown.update(drain);let unknown=unknown.finalize().into();
   let epoch=safety.epoch.checked_add(1).ok_or_else(||err("archive safety epoch exhausted"))?;
   let maximum=advance_terminal_watermark(&policy,previous,clock).map_err(ioerr)?;
-  let next=ArchiveSafetyBarrier{scope_id:scope.clone(),epoch,verified:Some(VerifiedRetentionBarrier{actor:actor.clone(),issued_at:applied,route_sha256:sha(&route_raw),hot_roster_count:count,hot_roster_bytes:bytes,terminal_roster_count:terminal_count,terminal_roster_bytes:terminal_bytes,original_verified_root:commitment,current_covered_root:commitment,safe_through_revision:backup_id.index,safe_before:maximum.safe_before,required_archive_through:until,backup:backup.clone(),hold_epoch:epoch,hold_root_sha256:roster,drain_frontier_sha256:drain,unknown_frontier_sha256:unknown,recovery:recovery_binding})};
+  let next=ArchiveSafetyBarrier{scope_id:scope.clone(),epoch,coverage:{let mut c=safety.coverage.clone();if rebound.is_some(){c.progress=None;c.completed=None;}c},verified:Some(VerifiedRetentionBarrier{actor:actor.clone(),issued_at:applied,route_sha256:sha(&route_raw),hot_roster_count:count,hot_roster_bytes:bytes,terminal_roster_count:terminal_count,terminal_roster_bytes:terminal_bytes,original_verified_root:commitment,current_covered_root:renewed_active_root.as_ref().unwrap_or(&root).commitment(limits).map_err(ioerr)?,safe_through_revision:backup_id.index,safe_before:maximum.safe_before,required_archive_through:until,backup:backup.clone(),hold_epoch:epoch,hold_root_sha256:roster,drain_frontier_sha256:drain,unknown_frontier_sha256:unknown,recovery:recovery_binding})};
   let raw=next.encode(revision,limits.max_object_bytes).map_err(ioerr)?;
   for(key,old)in [(&route_key,&route_raw),(&clock_key,&clock_raw),(&budget_key,&budget_raw),(&policy_key,&policy_raw),(&root_key,&root_raw),(&transfer_key,&transfer_raw),(&safety_key,&safety_raw)]{batch.compare(Family::State,key,Some(old)).map_err(ioerr)?;}
   batch.compare(Family::State,&anchor_key,anchor_raw.as_deref()).map_err(ioerr)?;
   admin_preimages.stage(batch)?;
   if let Some((key,raw))=&recovered_hot{batch.compare(Family::Auxiliary,key,Some(raw)).map_err(ioerr)?;}
-  if let Some(new_transfer)=&rebound{batch.put(Family::State,&transfer_key,new_transfer).map_err(ioerr)?;}
+  if let Some(new_transfer)=&rebound{batch.put(Family::State,&transfer_key,new_transfer).map_err(ioerr)?;}if let Some(new_root)=renewed_active_root{batch.put(Family::State,&root_key,&new_root.encode(revision,limits).map_err(ioerr)?).map_err(ioerr)?;}
   batch.put(Family::State,&safety_key,&raw).map_err(ioerr)?;
   batch.put(Family::State,&clock_key,&state_model::encode_clock(clock,revision).map_err(ioerr)?).map_err(ioerr)?;
   return Ok(response(revision,sequence,ArchiveControlOutcome::Updated{state_sha256:sha(&raw)}))
@@ -183,6 +329,6 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
  if let Some(raw)=&anchor_raw{batch.compare(Family::State,&anchor_key,Some(raw)).map_err(ioerr)?}if let Some((key,raw))=&hot{batch.compare(Family::Auxiliary,key,Some(raw)).map_err(ioerr)?;}
  admin_preimages.stage(batch)?;
  batch.put(Family::State,&clock_key,&state_model::encode_clock(clock,revision).map_err(ioerr)?).map_err(ioerr)?;
- if let Some(raw)=policy_bytes{batch.put(Family::State,&policy_key,&raw).map_err(ioerr)?;Ok(response(revision,next.highwater,ArchiveControlOutcome::Updated{state_sha256:sha(&raw)}))}
+ if let Some(raw)=policy_bytes{if let Some(proof)=&safety.coverage.completed{if let Ok(proof)=proof.carry_watermark(sha(&policy_raw),sha(&raw)){let mut next=safety.clone();next.coverage.completed=Some(proof);batch.put(Family::State,&safety_key,&next.encode(revision,limits.max_object_bytes).map_err(ioerr)?).map_err(ioerr)?;}}batch.put(Family::State,&policy_key,&raw).map_err(ioerr)?;Ok(response(revision,next.highwater,ArchiveControlOutcome::Updated{state_sha256:sha(&raw)}))}
  else{batch.put(Family::State,&transfer_key,&next_bytes).map_err(ioerr)?;Ok(response(revision,next.highwater,ArchiveControlOutcome::Updated{state_sha256:sha(&next_bytes)}))}
 }

@@ -22,7 +22,7 @@ pub struct SnapshotArchiveBudget{pub max_scopes:usize,pub max_hot_records:u64,pu
 #[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
 pub struct ArchiveProofUsage{pub scopes:u64,pub hot_records:u64,pub hot_bytes:u64,pub page_reads:u64,pub page_bytes:u64}
 #[derive(Debug)]
-pub struct VerifiedSnapshotArchive{manifest_sha256:Hash,manifest:SnapshotManifest,scope_roster_sha256:Hash,usage:ArchiveProofUsage,activation_scopes:Vec<(MetaScopeRoute,ArchiveRoot)>,coverage_scopes:Vec<(ArchiveTransferState,ArchiveLimits)>}
+pub struct VerifiedSnapshotArchive{manifest_sha256:Hash,manifest:SnapshotManifest,scope_roster_sha256:Hash,usage:ArchiveProofUsage,activation_scopes:Vec<(MetaScopeRoute,ArchiveRoot)>,coverage_scopes:Vec<(ArchiveTransferState,ArchiveLimits,Option<super::index_pages::coverage::CompletedCoverage>,Hash)>}
 impl VerifiedSnapshotArchive{
  /// Binder for the one selected generation's actual activation transaction.
  /// Exact content digest and full applied identity are in this manifest.
@@ -59,9 +59,9 @@ impl VerifiedSnapshotArchive{
   use super::index_pages::coverage::{CoverageCursor,CoverageStep,CoverageBudget};
   required.validate()?;clock.validate()?;if required<=clock||self.coverage_scopes.len()!=self.activation_scopes.len(){return Err(CodecError::Inconsistent)}
   let mut minimum:Option<crate::command_model::InstantValue>=None;let mut remaining_pages=budget.max_pages.checked_sub(usize::try_from(self.usage.page_reads).map_err(|_|CodecError::Bounds)?).ok_or(CodecError::Bounds)?;let mut remaining_bytes=budget.max_page_bytes.checked_sub(self.usage.page_bytes).ok_or(CodecError::Bounds)?;let mut remaining_calls=budget.max_retention_calls;let mut remaining_receipts=budget.max_logical_receipt_bytes;
-  for ((route,root),(transfer,limits)) in self.activation_scopes.iter().zip(&self.coverage_scopes){
+  for ((route,root),(transfer,limits,durable,policy_hash)) in self.activation_scopes.iter().zip(&self.coverage_scopes){
    let scope=captured.map(|c|c.scope(&route.scope_id)).transpose()?;
-   if scope.is_some_and(|s|s.route!=*route||s.root!=*root||s.transfer!=*transfer||s.limits!=*limits)||scope.is_none()&&!transfer.active.is_idle(){return Err(CodecError::Inconsistent)}
+   if scope.is_some_and(|s|s.route!=*route||s.root!=*root||s.transfer!=*transfer||s.limits!=*limits||s.coverage!=*durable||s.policy_raw_sha256!=*policy_hash)||scope.is_none()&&!transfer.active.is_idle(){return Err(CodecError::Inconsistent)}
    provider.require_current_scope(route,root,self.manifest_sha256,self.manifest.last_applied.ok_or(CodecError::Inconsistent)?)?;
    if let Some(s)=scope.filter(|s|s.mode==super::captured_roster::CapturedArchiveMode::KnownReceiptCustody){
     let sequence=s.transfer.active.receipt().ok_or(CodecError::Inconsistent)?.sequence;
@@ -77,6 +77,12 @@ impl VerifiedSnapshotArchive{
     }
    }
    if root.count==0{continue}
+   // A compact, actual consensus-selected completed proof was part of the
+   // verified immutable artifact. Requalify current scope independently;
+   // prior WORM facts are not live actor permission.
+   if let Some(c)=durable.as_ref().filter(|_|scope.is_some()){let now=sample()?;if let Ok(retained)=c.require_selected(route,root,transfer,*policy_hash,self.manifest.last_applied.ok_or(CodecError::Inconsistent)?,required,now,*limits){
+    if now<clock||now>=required{return Err(CodecError::Inconsistent)}minimum=Some(minimum.map_or(retained,|v|v.min(retained)));provider.require_current_scope(route,root,self.manifest_sha256,self.manifest.last_applied.ok_or(CodecError::Inconsistent)?)?;continue
+   }}
    if root.count>u64::try_from(remaining_pages).map_err(|_|CodecError::Bounds)?{return Err(CodecError::Bounds)}
    let cursor=if let Some(s)=scope{CoverageCursor::begin_captured(s,required)?}else{CoverageCursor::begin(root,transfer,required,*limits)?};let result=cursor.step(root,transfer,provider,clock,*limits,CoverageBudget{max_pages:remaining_pages,max_page_bytes:remaining_bytes,max_retention_calls:remaining_calls,max_logical_receipt_bytes:remaining_receipts},sample)?;
    let CoverageStep::Complete{coverage,usage}=result else{return Err(CodecError::Bounds)};
@@ -90,7 +96,7 @@ impl VerifiedSnapshotArchive{
  pub fn usage(&self)->ArchiveProofUsage{self.usage}
 }
 #[derive(Default)]
-struct Scope{route:Option<MetaScopeRoute>,budget:Option<ReceiptBudget>,policy:Option<ArchiveRetentionPolicy>,root:Option<ArchiveRoot>,transfer:Option<ArchiveTransferState>,count:u64,bytes:u64}
+struct Scope{route:Option<MetaScopeRoute>,budget:Option<ReceiptBudget>,policy:Option<ArchiveRetentionPolicy>,root:Option<ArchiveRoot>,transfer:Option<ArchiveTransferState>,coverage:Option<super::index_pages::coverage::CompletedCoverage>,progress:Option<super::index_pages::coverage::CoverageProgress>,policy_hash:Option<Hash>,count:u64,bytes:u64}
 fn assign<T>(dst:&mut Option<T>,v:T)->io::Result<()>{if dst.replace(v).is_some(){return Err(invalid("duplicate archive scope fact"))}Ok(())}
 fn get<'a>(map:&'a mut BTreeMap<Vec<u8>,Scope>,scope:&[u8],limit:usize)->io::Result<&'a mut Scope>{
  if !map.contains_key(scope)&&map.len()>=limit{return Err(invalid("snapshot archive scope capacity"))}
@@ -137,7 +143,8 @@ pub fn verify_hot_archive_disjoint<R:Read+Seek,P:AuthorizedSnapshotArchiveReader
    RelativeValue::Route{binding,..}=>{if binding.cluster_incarnation!=cluster||binding.group_id!=group{return Err(invalid("snapshot archive route scope mismatch"))}assign(&mut scope.route,binding)?;},
    RelativeValue::ReceiptBudget(v)=>assign(&mut scope.budget,v)?,
    RelativeValue::ArchiveRoot(v)=>assign(&mut scope.root,v)?,
-   RelativeValue::ArchiveRetention(v)=>assign(&mut scope.policy,v)?,
+   RelativeValue::ArchiveRetention(value)=>{assign(&mut scope.policy,value)?;assign(&mut scope.policy_hash,sha(v))?;},
+   RelativeValue::ArchiveSafety(value)=>{value.coverage.require_applied(last.ok_or_else(||invalid("archive coverage lacks applied boundary"))?).map_err(err)?;if let Some(c)=value.coverage.completed{assign(&mut scope.coverage,c)?;}if let Some(p)=value.coverage.progress{assign(&mut scope.progress,p)?;}},
    RelativeValue::ArchiveTransfer(v)=>assign(&mut scope.transfer,v)?,
    RelativeValue::Receipt(receipt)=>{
     let receipt_budget=scope.budget.as_ref().ok_or_else(||invalid("hot receipt lacks original committed budget"))?;
@@ -167,6 +174,10 @@ pub fn verify_hot_archive_disjoint<R:Read+Seek,P:AuthorizedSnapshotArchiveReader
   if let Some(index)=&root.index{transfer.namespace.require_index_ref(cluster,id,transfer.prior_committed_sequence().map_err(err)?,&index.object,limits.max_object_bytes).map_err(err)?;}
   let commitment=root.commitment(limits).map_err(err)?;
   if transfer.active.receipt().is_some_and(|a|a.root_commitment!=commitment){return Err(invalid("snapshot current archive transfer differs from root"))}
+  if let Some(progress)=&scope.progress{
+   if &progress.identity.route!=route||Some(progress.identity.policy)!=scope.policy_hash{return Err(invalid("snapshot current coverage cursor route/policy differs"))}
+   progress.require_selected(root,transfer,last.ok_or_else(||invalid("coverage cursor lacks applied boundary"))?,limits).map_err(err)?;
+  }
   provider.require_current_scope(route,root,manifest_sha256,last.ok_or_else(||invalid("scope has no full applied boundary"))?).map_err(err)?;
   digest.update((id.len() as u64).to_be_bytes());digest.update(id);digest.update(commitment);digest.update(scope.count.to_be_bytes());digest.update(scope.bytes.to_be_bytes());
  }
@@ -195,7 +206,12 @@ pub fn verify_hot_archive_disjoint<R:Read+Seek,P:AuthorizedSnapshotArchiveReader
  // Revalidate the original role after all external reads, before handing a
  // process-local certificate to the same actual selector owner.
  for scope in map.values(){provider.require_current_scope(scope.route.as_ref().ok_or_else(||invalid("archive route absent"))?,scope.root.as_ref().ok_or_else(||invalid("archive root absent"))?,manifest_sha256,last.ok_or_else(||invalid("scope has no applied boundary"))?).map_err(err)?;}
- let mut activation_scopes=Vec::with_capacity(map.len());let mut coverage_scopes=Vec::with_capacity(map.len());for s in map.into_values(){let limits=s.policy.as_ref().ok_or_else(||invalid("archive policy absent"))?.limits(s.budget.as_ref().ok_or_else(||invalid("archive budget absent"))?).map_err(err)?;activation_scopes.push((s.route.ok_or_else(||invalid("archive route absent"))?,s.root.ok_or_else(||invalid("archive root absent"))?));coverage_scopes.push((s.transfer.ok_or_else(||invalid("archive transfer absent"))?,limits));}
+ let mut activation_scopes=Vec::with_capacity(map.len());let mut coverage_scopes=Vec::with_capacity(map.len());for s in map.into_values(){
+  let limits=s.policy.as_ref().ok_or_else(||invalid("archive policy absent"))?.limits(s.budget.as_ref().ok_or_else(||invalid("archive budget absent"))?).map_err(err)?;
+  let route=s.route.ok_or_else(||invalid("archive route absent"))?;let root=s.root.ok_or_else(||invalid("archive root absent"))?;
+  let transfer=s.transfer.ok_or_else(||invalid("archive transfer absent"))?;let policy=s.policy_hash.ok_or_else(||invalid("archive policy digest absent"))?;
+  activation_scopes.push((route,root));coverage_scopes.push((transfer,limits,s.coverage,policy));
+ }
  Ok(VerifiedSnapshotArchive{manifest_sha256,manifest,scope_roster_sha256:digest.finalize().into(),usage,activation_scopes,coverage_scopes})
 }
 

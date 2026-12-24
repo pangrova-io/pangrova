@@ -98,7 +98,11 @@ pub fn stage_terminal_retirement(view:&ReadView<'_>,generation:u64,previous_id:P
   old_path:command.old_path,leaf:command.leaf,exact_hot_receipt:&receipt_raw,verified_receipt_chunk:&receipt_raw,
   new_index_object:command.new_index_object,verified_index_page:&canonical_page},revision){Ok(v)=>v,Err(_)=>return Ok(StagedRetirement::NotAdmitted(InvalidProof))};
  // Encode both next values before staging any mutation.
- let next_root=plan.root.next.encode(revision,limits).map_err(ioerr)?;let next_budget=plan.next_budget.encode(revision).map_err(ioerr)?;let next_transfer=cleared.encode(revision,limits.max_object_bytes).map_err(ioerr)?;let next_safety=safety.carry_after_verified_insert(&root,&plan.root.next,limits).map_err(ioerr)?.encode(revision,limits.max_object_bytes).map_err(ioerr)?;
+ let next_root=plan.root.next.encode(revision,limits).map_err(ioerr)?;let next_budget=plan.next_budget.encode(revision).map_err(ioerr)?;let next_transfer=cleared.encode(revision,limits.max_object_bytes).map_err(ioerr)?;let mut carried=safety.carry_after_verified_insert(&root,&plan.root.next,limits).map_err(ioerr)?;
+ if let Some(proof)=&safety.coverage.completed{
+  if let Ok(next)=proof.carry_verified_insert(&root,&transfer,&cleared,&plan.root,sha(&policy_raw),applied,limits){carried.coverage.completed=Some(next);}
+ }
+ let next_safety=carried.encode(revision,limits.max_object_bytes).map_err(ioerr)?;
  for (family,key,raw) in [(Family::State,&route_key,&route_raw),(Family::State,&clock_key,&clock_raw),(Family::State,&policy_key,&policy_raw),
   (Family::State,&root_key,&root_raw),(Family::State,&budget_key,&budget_raw),(Family::State,&anchor_key,&anchor_raw),(Family::State,&transfer_key,&transfer_raw),(Family::State,&safety_key,&safety_raw),(Family::Auxiliary,&receipt_key,&receipt_raw)]{
   batch.compare(family,key,Some(raw)).map_err(ioerr)?;

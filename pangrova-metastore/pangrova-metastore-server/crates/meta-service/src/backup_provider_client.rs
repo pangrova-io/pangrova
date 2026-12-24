@@ -178,6 +178,10 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
   if !matches!((&input.captured_archive_member,witness),(Some(M::CapturedWitness(_)),Some(_))|(Some(M::CapturedCustody(_)),None)){return Err(invalid())}
   self.read_selected(input,witness,deadline).await
  }
+ pub(super) async fn read_coverage_range(&self,input:wire::MetaBackupReadClaim,witness:&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource,deadline:ReadDeadline)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
+  if !matches!(&input.captured_archive_member,Some(wire::meta_backup_read_claim::CapturedArchiveMember::CoverageCurrentWitness(_)))||!input.canonical_snapshot_manifest_sha256.is_empty(){return Err(invalid())}
+  self.read_selected(input,Some(witness),deadline).await
+ }
  async fn read_selected(&self,input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>,deadline:ReadDeadline)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
   tokio::time::timeout_at(deadline.monotonic_end(),async{
    use wire::meta_backup_read_frame::Value;
@@ -186,7 +190,7 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
    let size=u64::try_from(required(target.size_bytes)?).map_err(|_|invalid())?;
    use wire::meta_backup_read_claim::CapturedArchiveMember as M;
    let captured=input.captured_archive_member.is_some();
-   let fixed=match &input.captured_archive_member{Some(M::CapturedWitness(w))=>w.usage==2,Some(M::CapturedCustody(w))=>w.usage==2,None=>false};
+   let fixed=match &input.captured_archive_member{Some(M::CapturedWitness(w))=>w.usage==2,Some(M::CapturedCustody(w))=>w.usage==2,Some(M::CoverageCurrentWitness(w))=>w.usage==2,None=>false};
    if (fixed&&(length!=0||offset!=0))||(!fixed&&length==0)||(!captured&&length>CHUNK as u64)||size>self.0.max_object||offset.checked_add(length).is_none_or(|v|v>size){return Err(invalid())}
    if time(required(input.absolute_deadline)?).map_err(|_|invalid())?!=deadline.absolute_deadline(){return Err(invalid())}
    let minimum=time(required(input.required_through)?).map_err(|_|invalid())?;
@@ -248,3 +252,5 @@ fn captured_frames(input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_prot
  });
  Ok((tokio_stream::wrappers::ReceiverStream::new(rx),producer))
 }
+
+mod coverage_extension;
