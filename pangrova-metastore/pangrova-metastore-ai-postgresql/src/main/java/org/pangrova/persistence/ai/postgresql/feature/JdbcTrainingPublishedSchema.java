@@ -14,6 +14,7 @@ import org.pangrova.generation.codec.format.TabularOutputCohortContract;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Base64;
+import java.util.List;
 
 /** Reopens the saved winner, not an object store listing, a new task, or a synthesized projection. */
 final class JdbcTrainingPublishedSchema {
@@ -73,8 +74,12 @@ final class JdbcTrainingPublishedSchema {
                     schema.requireLogicalTypes(org.pangrova.ai.control.feature.DatasetTabularLogicalSchema.require(
                             version.definition(), declared.schemaJson(), declared.sourceSnapshots(),
                             manifest.dependencySet()));
-                } else if (!report.tabularOutputLogicalTypesSha256().isEmpty()) {
-                    throw new IllegalStateException("Ordinary published result contains unsupported VECTOR evidence");
+                } else {
+                    if (!report.tabularOutputLogicalTypesSha256().isEmpty()) {
+                        throw new IllegalStateException(
+                                "Ordinary published result contains unsupported VECTOR evidence");
+                    }
+                    schema.requireLogicalTypes(List.of());
                 }
                 return new PublishedArrowSchema("ARROW_IPC_SCHEMA_STREAM_V1",
                         schema.ipcBase64(), schema.sha256(), logical);

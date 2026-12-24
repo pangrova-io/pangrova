@@ -740,6 +740,16 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), wrongReceipt,
                     Sha256Digests.sha256Hex(wrongReceipt), outputs, Instant.now(), owner)))
                     .hasMessageContaining("physical schema");
+            if (cohort == Cohort.ZERO_ROWS) {
+                // Same original physical field, page, objects and valid report checksum,
+                // but a VECTOR extension absent from the frozen logical commitment.
+                byte[] uncommitted = uncommittedVectorSchema(report);
+                assertThatThrownBy(() -> jobs.completePage(new GenerationPageCompletion(job.tenantId(), job.jobId(),
+                        lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), uncommitted,
+                        Sha256Digests.sha256Hex(uncommitted), outputs, Instant.now(), owner)))
+                        .hasMessageContaining("VECTOR");
+                assertThat(jobs.findJob(job.tenantId(), job.jobId()).orElseThrow().completedPages()).isZero();
+            }
             // The original complete evidence cannot be made into an accepted prefix.
             assertThatThrownBy(() -> jobs.completePage(new GenerationPageCompletion(job.tenantId(), job.jobId(),
                     lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report),
@@ -1344,6 +1354,28 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                                 .setOwnerId(owner.ownerId()).setOwnerIncarnation(owner.ownerIncarnation())
                                 .setFencingToken(owner.fencingToken())))
                 .setArtifactWork(work).build().toByteArray();
+    }
+
+    private static byte[] uncommittedVectorSchema(byte[] report) throws Exception {
+        var field = new org.apache.arrow.vector.types.pojo.Field("label",
+                new org.apache.arrow.vector.types.pojo.FieldType(true,
+                        new org.apache.arrow.vector.types.pojo.ArrowType.Int(64, true), null,
+                        Map.of("ARROW:extension:name", "pangrova.vector", "ARROW:extension:metadata", "3")),
+                List.of());
+        var encoded = new java.io.ByteArrayOutputStream();
+        try (var channel = new org.apache.arrow.vector.ipc.WriteChannel(
+                java.nio.channels.Channels.newChannel(encoded))) {
+            org.apache.arrow.vector.ipc.message.MessageSerializer.serialize(channel,
+                    new org.apache.arrow.vector.types.pojo.Schema(List.of(field)));
+            org.apache.arrow.vector.ipc.ArrowStreamWriter.writeEndOfStream(channel,
+                    org.apache.arrow.vector.ipc.message.IpcOption.DEFAULT);
+        }
+        var task = TaskReport.parseFrom(report).toBuilder();
+        var work = task.getArtifactWork().toBuilder().clearReportChecksum()
+                .setTabularArrowSchemaIpc(ByteString.copyFrom(encoded.toByteArray()))
+                .setTabularArrowSchemaIpcSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(encoded.toByteArray())));
+        work.setReportChecksum(checksum(Sha256Digests.sha256().digest(work.build().toByteArray())));
+        return task.setArtifactWork(work).build().toByteArray();
     }
 
     private static org.apache.arrow.vector.types.pojo.Schema fixtureArrowSchema() {

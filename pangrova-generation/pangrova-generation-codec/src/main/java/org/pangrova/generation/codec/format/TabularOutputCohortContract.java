@@ -326,6 +326,11 @@ public final class TabularOutputCohortContract {
                 bytes, reportSha256, expected, authority);
         requireReportSchema(verified.tabularOutputSchemaSha256());
         requireReportLogicalTypes(verified.tabularOutputLogicalTypesSha256());
+        // A full schema receipt must match the original declaration before the
+        // durable winning page is accepted. Publication still independently checks
+        // the representative page coordinates and common schema digest coverage.
+        verified.wireSchema().filter(TabularWireSchema::hasIpc)
+                .ifPresent(schema -> requireWireSchemaSource(schema, true));
         var reported = verified.outputs();
         requireOutputs(expected.pageId(), reported);
         long totalBytes = reported.stream().mapToLong(GenerationOutput::sizeBytes).reduce(0L, Math::addExact);

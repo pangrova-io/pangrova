@@ -8,12 +8,16 @@ import org.pangrova.protocol.v2.ResultColumnLogicalType;
 import org.pangrova.protocol.type.VectorLogicalType;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
 import io.substrait.proto.Type;
 
+import java.util.ArrayDeque;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /** Physical schema evidence, not a data lease or the logical Substrait digest. */
 public final class TabularWireSchema {
@@ -21,6 +25,7 @@ public final class TabularWireSchema {
     private final String sha256;
     private final ByteString ipc;
     private final List<String> columns;
+    private final List<Field> fields;
 
     private TabularWireSchema(ByteString digest, ByteString ipc) {
         if (digest.size() != 32 || ipc.size() > MAX_BYTES) {
@@ -29,13 +34,15 @@ public final class TabularWireSchema {
         this.sha256 = HexFormat.of().formatHex(digest.toByteArray());
         this.ipc = ipc;
         if (ipc.isEmpty()) {
+            fields = List.of();
             columns = List.of();
         } else {
             byte[] bytes = ipc.toByteArray();
             if (!Sha256Digests.matchesSha256(bytes, sha256)) {
                 throw new IllegalArgumentException("Tabular Arrow schema digest differs from its exact stream");
             }
-            columns = SchemaOnlyIpc.open(bytes, MAX_BYTES).getFields().stream().map(field -> field.getName()).toList();
+            fields = List.copyOf(SchemaOnlyIpc.open(bytes, MAX_BYTES).getFields());
+            columns = fields.stream().map(Field::getName).toList();
         }
     }
 
@@ -58,37 +65,66 @@ public final class TabularWireSchema {
         return Base64.getEncoder().encodeToString(ipc.toByteArray());
     }
 
+    boolean hasIpc() {
+        return !ipc.isEmpty();
+    }
+
     public void requireSource(boolean representative, List<String> expectedColumns) {
         if (representative == ipc.isEmpty() || (representative && !columns.equals(expectedColumns))) {
             throw new IllegalArgumentException("Tabular Arrow schema differs from its frozen terminal page or columns");
         }
     }
-    /** Typed representative schema must preserve actual Flight field metadata, not infer VECTOR from LIST. */
+    /** Representative schema has exactly the committed top-level VECTOR fields, not inferred LIST types. */
     public void requireLogicalTypes(List<ResultColumnLogicalType> types) {
-        if (types.isEmpty()) return;
-        var fields = SchemaOnlyIpc.open(ipc.toByteArray(), MAX_BYTES).getFields();
+        if (ipc.isEmpty()) throw invalidLogicalType();
+        var declared = new HashSet<Integer>();
         for (var column : types) {
-            int dimension = VectorLogicalType.requireStorageDimension(column.getLogicalType());
-            if (column.getColumnIndex() < 0 || column.getColumnIndex() >= fields.size()) throw invalidLogicalType();
-            var field = fields.get(column.getColumnIndex());
-            var list = column.getLogicalType().getSubstraitType().getList();
-            var child = list.getType();
-            var precision = child.hasFp32() ? FloatingPointPrecision.SINGLE : FloatingPointPrecision.DOUBLE;
-            var childNullability = child.hasFp32() ? child.getFp32().getNullability()
-                    : child.getFp64().getNullability();
-            if (!(field.getType() instanceof ArrowType.List) || field.getChildren().size() != 1
-                    || field.isNullable() != (list.getNullability() == Type.Nullability.NULLABILITY_NULLABLE)
-                    || !"pangrova.vector".equals(field.getMetadata().get("ARROW:extension:name"))
-                    || !Integer.toString(dimension).equals(field.getMetadata().get("ARROW:extension:metadata"))) {
-                throw invalidLogicalType();
-            }
-            var element = field.getChildren().get(0);
-            if (!(element.getType() instanceof ArrowType.FloatingPoint floating)
-                    || floating.getPrecision() != precision
-                    || element.isNullable() != (childNullability == Type.Nullability.NULLABILITY_NULLABLE)) {
-                throw invalidLogicalType();
+            if (column.getColumnIndex() < 0 || column.getColumnIndex() >= fields.size()
+                    || !declared.add(column.getColumnIndex())) throw invalidLogicalType();
+            requireVectorField(column);
+        }
+        requireExactVectorMetadata(declared);
+    }
+
+    private void requireVectorField(ResultColumnLogicalType column) {
+        int dimension = VectorLogicalType.requireStorageDimension(column.getLogicalType());
+        var field = fields.get(column.getColumnIndex());
+        var list = column.getLogicalType().getSubstraitType().getList();
+        var child = list.getType();
+        var precision = child.hasFp32() ? FloatingPointPrecision.SINGLE : FloatingPointPrecision.DOUBLE;
+        var childNullability = child.hasFp32() ? child.getFp32().getNullability()
+                : child.getFp64().getNullability();
+        if (!(field.getType() instanceof ArrowType.List) || field.getChildren().size() != 1
+                || field.isNullable() != (list.getNullability() == Type.Nullability.NULLABILITY_NULLABLE)
+                || !isVector(field)
+                || !Integer.toString(dimension).equals(field.getMetadata().get("ARROW:extension:metadata"))) {
+            throw invalidLogicalType();
+        }
+        var element = field.getChildren().get(0);
+        if (!(element.getType() instanceof ArrowType.FloatingPoint floating)
+                || floating.getPrecision() != precision
+                || element.isNullable() != (childNullability == Type.Nullability.NULLABILITY_NULLABLE)) {
+            throw invalidLogicalType();
+        }
+    }
+
+    private void requireExactVectorMetadata(Set<Integer> declared) {
+        for (int ordinal = 0; ordinal < fields.size(); ordinal++) {
+            var field = fields.get(ordinal);
+            if (isVector(field) != declared.contains(ordinal)) throw invalidLogicalType();
+            // This contract has no logical declaration for a nested VECTOR field. Do not
+            // permit metadata to silently reinterpret an ordinary nested physical field.
+            var children = new ArrayDeque<>(field.getChildren());
+            while (!children.isEmpty()) {
+                var child = children.removeFirst();
+                if (isVector(child)) throw invalidLogicalType();
+                children.addAll(child.getChildren());
             }
         }
+    }
+
+    private static boolean isVector(Field field) {
+        return "pangrova.vector".equals(field.getMetadata().get("ARROW:extension:name"));
     }
 
     private static IllegalArgumentException invalidLogicalType() {

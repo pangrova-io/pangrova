@@ -43,17 +43,53 @@ class TabularWireSchemaVectorTest {
         receipt("", FloatingPointPrecision.SINGLE, false, true).requireLogicalTypes(List.of());
     }
 
+    @Test
+    void uncommittedVectorMetadataCannotAppearInAnOrdinaryOrPartialTypedReceipt() throws Exception {
+        var declared = field("embedding", "3", FloatingPointPrecision.SINGLE, false, true);
+        var uncommitted = field("other", "3", FloatingPointPrecision.SINGLE, false, true);
+        var ordinary = field("other", "", FloatingPointPrecision.SINGLE, false, true);
+        assertThatThrownBy(() -> receipt(List.of(declared)).requireLogicalTypes(List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> receipt(List.of(declared, uncommitted)).requireLogicalTypes(LOGICAL))
+                .isInstanceOf(IllegalArgumentException.class);
+        receipt(List.of(declared, ordinary)).requireLogicalTypes(LOGICAL);
+        receipt(List.of(ordinary)).requireLogicalTypes(List.of());
+        var otherExtension = new Field("tensor", new FieldType(true, ArrowType.Binary.INSTANCE, null,
+                Map.of("ARROW:extension:name", "other.extension", "ARROW:extension:metadata", "opaque")), List.of());
+        receipt(List.of(ordinary, otherExtension)).requireLogicalTypes(List.of());
+    }
+
+    @Test
+    void nestedUncommittedVectorMetadataAndDuplicateLogicalOrdinalsAreRejected() throws Exception {
+        var declared = field("embedding", "3", FloatingPointPrecision.SINGLE, false, true);
+        var nested = new Field("struct", FieldType.nullable(ArrowType.Struct.INSTANCE),
+                List.of(field("child", "3", FloatingPointPrecision.SINGLE, false, true)));
+        assertThatThrownBy(() -> receipt(List.of(nested)).requireLogicalTypes(List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> receipt(List.of(declared, nested)).requireLogicalTypes(LOGICAL))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> receipt(List.of(declared)).requireLogicalTypes(List.of(LOGICAL.get(0), LOGICAL.get(0))))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static TabularWireSchema receipt(String dimension, FloatingPointPrecision precision,
             boolean childNullable, boolean nullable) throws Exception {
+        return receipt(List.of(field("embedding", dimension, precision, childNullable, nullable)));
+    }
+
+    private static Field field(String name, String dimension, FloatingPointPrecision precision,
+            boolean childNullable, boolean nullable) {
         var element = new Field("item", new FieldType(childNullable, new ArrowType.FloatingPoint(precision), null),
                 List.of());
         var metadata = dimension.isEmpty() ? Map.<String, String>of()
                 : Map.of("ARROW:extension:name", "pangrova.vector", "ARROW:extension:metadata", dimension);
-        var field = new Field("embedding", new FieldType(nullable, ArrowType.List.INSTANCE, null, metadata),
-                List.of(element));
+        return new Field(name, new FieldType(nullable, ArrowType.List.INSTANCE, null, metadata), List.of(element));
+    }
+
+    private static TabularWireSchema receipt(List<Field> fields) throws Exception {
         var bytes = new ByteArrayOutputStream();
         try (var channel = new WriteChannel(Channels.newChannel(bytes))) {
-            MessageSerializer.serialize(channel, new Schema(List.of(field)));
+            MessageSerializer.serialize(channel, new Schema(fields));
             ArrowStreamWriter.writeEndOfStream(channel, IpcOption.DEFAULT);
         }
         var stream = ByteString.copyFrom(bytes.toByteArray());
