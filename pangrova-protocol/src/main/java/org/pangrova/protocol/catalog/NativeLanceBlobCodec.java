@@ -238,6 +238,7 @@ public final class NativeLanceBlobCodec {
 
     private static AcceptedSourceSnapshot requireSelection(LanceBlobSelection selection,
             CatalogExecutionBinding catalog, boolean qualifiedOss) {
+        LanceBlobExtentProfile.requireLegacyBlobSelection(selection);
         if (selection.getDescriptorObjectsCount() == 0
                 || selection.getDescriptorObjectsCount() > MAX_DESCRIPTOR_OBJECTS
                 || selection.getCompleteDataObjects() < selection.getDescriptorObjectsCount()) {

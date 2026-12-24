@@ -110,6 +110,7 @@ public final class LanceScalarIndexCommandProof {
 
         /** Only the original durable closure can confirm a manifest observation. */
         public void requireClosure(AcceptedSourceClosure closure) {
+            closure.requireLegacy();
             if (!org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(source).equals(closure.publication())
                     || !request.getRetainedManifest().equals(
                             NativeDatasetReadReceiptCodec.encodeObject(source.datasetUri(), closure.manifest()))) {

@@ -27,7 +27,7 @@ public interface SourceExactClosureAuthority extends AcceptedSourceClosure.Looku
     record SelectedMembers(AcceptedSourceClosure closure, List<ExactReceipt> receipts,
             String selectedMembershipSha256) {
         public SelectedMembers {
-            Objects.requireNonNull(closure);
+            Objects.requireNonNull(closure).requireLegacy();
             receipts = List.copyOf(receipts);
             if (receipts.size() > MAX_SELECTED_MEMBERS || receipts.size() > closure.dataObjects()
                     || !Sha256Digests.isSha256Hex(selectedMembershipSha256)) {

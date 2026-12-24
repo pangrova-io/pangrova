@@ -24,6 +24,7 @@ public final class LanceBlobStageControlCodec {
 
     /** Require the complete original invocation and the input only for its single preparation call. */
     public static void requireRequest(RuntimeCommandType type, LanceBlobStageControlRequest request) {
+        LanceBlobExtentProfile.requireLegacyStage(request);
         boolean prepare = type == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE;
         requireInvocation(request);
         boolean ack = type == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT;
@@ -83,6 +84,9 @@ public final class LanceBlobStageControlCodec {
     public static LanceBlobStageControlResult requireResult(RuntimeCommandType type,
             LanceBlobStageControlRequest request, LanceBlobStageControlResult result) {
         requireRequest(type, request);
+        if (result.hasInventory()) {
+            LanceBlobExtentProfile.requireLegacyInventory(result.getInventory());
+        }
         boolean validState = switch (type) {
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE ->
                 result.getState() == LanceBlobStageControlResult.State.PRESENT;

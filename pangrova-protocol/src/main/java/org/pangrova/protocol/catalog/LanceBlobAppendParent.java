@@ -176,6 +176,7 @@ public final class LanceBlobAppendParent {
     /** Revalidate the exact canonical parent; the caller must already hold the original authority. */
     public static LanceBlobAppendParent decode(LanceBlobAppendBase wire, CatalogExecutionBinding catalog,
             String datasetUri, String scopeSha256) {
+        LanceBlobExtentProfile.requireLegacyAppend(wire);
         if (!wire.getUnknownFields().asMap().isEmpty() || !wire.hasSnapshot() || !wire.hasReceipts()
                 || wire.getRows() <= 0 || wire.getRows() >= MAX_ROWS || !wire.hasBlobFieldId()
                 || wire.getBlobFieldId() < 0 || wire.getSemanticSchemaSha256().size() != 32

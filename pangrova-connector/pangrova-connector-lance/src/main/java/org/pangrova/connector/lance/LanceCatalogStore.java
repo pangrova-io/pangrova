@@ -208,7 +208,8 @@ final class LanceCatalogStore {
         }
         var sealed = retained == null ? exact.acceptedExactClosure(reference) : Optional.of(retained.closure());
         return sealed.filter(closure ->
-                SourceRetentionIdentity.from(reference).equals(closure.publication())
+                closure.profile() == AcceptedSourceClosure.Profile.LEGACY
+                        && SourceRetentionIdentity.from(reference).equals(closure.publication())
                         && closure.dataObjects() > 0
                         && closure.dataObjects() <= AcceptedSourceClosure.Lookup.MAX_SELECTED_MEMBERS)
                 .map(ignored -> snapshot.table());
@@ -266,6 +267,7 @@ final class LanceCatalogStore {
             }
             var closure = exact.acceptedExactClosure(reference).orElseThrow(
                     () -> new IllegalStateException("Merged event base lacks its accepted object closure"));
+            closure.requireLegacy();
             if (closure.dataObjects() != 1 || !closure.publication().equals(SourceRetentionIdentity.from(reference))) {
                 throw new IllegalStateException("Merged event base requires its exact single DATA object");
             }

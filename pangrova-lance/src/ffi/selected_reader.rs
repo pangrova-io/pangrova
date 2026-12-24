@@ -316,6 +316,7 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8], provider: Provi
         let root = crate::table::managed_reference::exact_oss_root(&external.dataset_uri)?;
         let scope = external.exact_revision_scope_sha256.as_slice();
         let receipts = partition.exact_read_receipts.as_ref().ok_or("Missing observed exact receipts")?;
+        crate::table::managed_reference::require_legacy_receipts(receipts)?;
         let selected = digest32(receipts.selected_membership_sha256.as_ref())?;
         if provider != Provider::Oss || partition.accepted_snapshot.is_some()
             || external.tenant_id.is_empty() || external.registration_id.is_empty() || external.version == 0
@@ -352,6 +353,7 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8], provider: Provi
         _ => return Err("Selected partition requires an explicitly qualified provider".into()),
     };
     let receipts = partition.exact_read_receipts.as_ref().ok_or("Missing original selected receipts")?;
+    crate::table::managed_reference::require_legacy_receipts(receipts)?;
     let scope = accepted.exact_revision_scope_sha256.as_slice();
     if scope.len() != 32 || accepted.size_bytes > task.metadata_bytes
         || partition.partition_id >= u64::from(u32::MAX)
@@ -500,6 +502,7 @@ struct IndexedSelection {
 fn decode_index_members(task: &LanceCSelectedReadTask, accepted: &AcceptedSourceSnapshotRef,
     receipts: &LancePartitionReadReceipts, field: Option<i32>, projection: &[String],
     manifest_only: bool, provider: Provider) -> Result<IndexedSelection> {
+    crate::table::managed_reference::require_legacy_receipts(receipts)?;
     let root = match provider {
         Provider::S3 => exact_managed_root(accepted)?,
         Provider::Oss => exact_managed_oss_root(accepted)?,

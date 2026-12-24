@@ -55,6 +55,7 @@ fn require_blob_selection<'a>(
     selection: &'a LanceBlobSelection, catalog: &CatalogExecutionBinding, security: &SecurityContext,
 ) -> Result<&'a AcceptedSourceSnapshotRef, String> {
     let accepted = selection.accepted_snapshot.as_ref().ok_or("Blob requires accepted source membership")?;
+    crate::table::managed_reference::require_legacy_blob_selection(selection)?;
     if accepted.catalog.as_ref() != Some(catalog)
         || accepted.tenant_id != security.tenant_id || security.principal.is_empty()
         || accepted.exact_revision_scope_sha256.len() != 32
@@ -239,6 +240,7 @@ pub(crate) async fn manifest_requirements(
 async fn plan(
     source: &impl BlobReadSource, selection: &LanceBlobSelection,
 ) -> Result<(LanceBlobPlanResult, Option<PreparedBlob>), String> {
+    crate::table::managed_reference::require_legacy_blob_selection(selection)?;
     let accepted = selection.accepted_snapshot.as_ref().ok_or("Missing accepted Blob snapshot")?;
     let manifest_receipt = selection.manifest.as_ref().ok_or("Missing original Blob manifest receipt")?;
     let manifest_sha = digest32(accepted.manifest_sha256.as_ref())?;
@@ -422,8 +424,13 @@ async fn resolve_exact_retained_append_input(
     media: &OriginalArrowRetainedMediaInput,
 ) -> Result<RetainedBlobAppendInput, String> {
     let selection = media.selection.as_ref().ok_or("Missing original retained media selection")?;
+    crate::table::managed_reference::require_legacy_blob_selection(selection)?;
     let parent = base.snapshot.as_ref().ok_or("Missing original retained media parent")?;
+    if base.closure_profile != 0 || base.extent_root.is_some() || base.extent_pack.is_some() {
+        return Err("Extent-pack parent is not admitted by the original flat Blob APPEND".into());
+    }
     let receipts = base.receipts.as_ref().ok_or("Missing original retained media parent receipts")?;
+    crate::table::managed_reference::require_legacy_receipts(receipts)?;
     let payload = media.payload.as_ref().ok_or("Missing original retained media receipt")?;
     if selection.accepted_snapshot.as_ref() != Some(parent)
         || selection.field_id != base.blob_field_id.ok_or("Missing original retained media field")?
@@ -502,7 +509,7 @@ fn observed_field_rows(observation: &ObservedManagedBlobCandidate,
         } else { None };
         Ok(FieldRows { field_id: Some(id), rows_sha256: rows.to_vec(),
             segment_seal: Some(LanceBlobRowSegmentSeal { format_version: 2,
-                segment_count, root_sha256: root.to_vec() }), tree_seal })
+                segment_count, root_sha256: root.to_vec() }), tree_seal, extent_root: None })
     }).collect()
 }
 
@@ -527,6 +534,37 @@ fn original_tree_root(base: &LanceBlobAppendBase) -> Result<Option<(u32, [u8; 32
 
 /// This root-only addition never replaces the original V1/V2 evidence, and
 /// an already corroborated parent cannot be downgraded by a later producer.
+fn require_legacy_candidate_request(request: &LanceBlobCandidateObserveRequest) -> Result<(), String> {
+    use crate::canonical::pangrova::protocol::v2::lance_blob_stage_inventory::member::Role;
+    let stage = request.stage.as_ref().ok_or("Missing original candidate stage")?;
+    let selection = request.selection.as_ref().ok_or("Missing original candidate selection")?;
+    let inventory = selection.inventory.as_ref().ok_or("Missing original candidate inventory")?;
+    if stage.closure_profile != 0 || selection.closure_profile != 0 || selection.extent_pack.is_some()
+        || inventory.closure_profile != 0 || inventory.producer_extent_root.is_some()
+        || inventory.members.iter().any(|member| member.role == Role::ExtentPack as i32)
+        || selection.append_base.as_ref().is_some_and(|base| base.closure_profile != 0
+            || base.extent_root.is_some() || base.extent_pack.is_some()) {
+        return Err("Extent-pack candidate is not admitted by the original flat Blob observer".into());
+    }
+    if let Some(media) = selection.retained_media.as_ref() {
+        crate::table::managed_reference::require_legacy_blob_selection(
+            media.selection.as_ref().ok_or("Missing original retained media selection")?)?;
+    }
+    if let Some(file) = selection.retained_file.as_ref() {
+        crate::table::managed_reference::require_legacy_snapshot(
+            file.source_snapshot.as_ref().ok_or("Missing original retained FILE snapshot")?)?;
+    }
+    if let Some(base) = selection.append_base.as_ref() {
+        if let Some(snapshot) = base.snapshot.as_ref() {
+            crate::table::managed_reference::require_legacy_snapshot(snapshot)?;
+        }
+        if let Some(receipts) = base.receipts.as_ref() {
+            crate::table::managed_reference::require_legacy_receipts(receipts)?;
+        }
+    }
+    Ok(())
+}
+
 fn require_tree_profile(inventory: &LanceBlobStageInventory,
         base: Option<&LanceBlobAppendBase>, has_segment_manifest: bool) -> Result<(), String> {
     if let Some(seal) = inventory.producer_tree_seal.as_ref() {
@@ -606,7 +644,11 @@ pub(crate) async fn reopen_blob_append_parent(
     metadata_budget: u64,
 ) -> Result<ManagedBlobParent, String> {
     let accepted = base.snapshot.as_ref().ok_or("Missing original Blob APPEND parent")?;
+    if base.closure_profile != 0 || base.extent_root.is_some() || base.extent_pack.is_some() {
+        return Err("Extent-pack parent is not admitted by the original flat Blob APPEND".into());
+    }
     let selected = base.receipts.as_ref().ok_or("Missing original Blob APPEND complete membership")?;
+    crate::table::managed_reference::require_legacy_receipts(selected)?;
     validate(accepted, dataset_uri, accepted.version)?;
     let field_id = base.blob_field_id.filter(|id| *id >= 0)
         .ok_or("Missing stable original Blob field")?;
@@ -673,7 +715,11 @@ pub(crate) async unsafe fn reopen_oss_blob_append_parent(
     metadata_budget: u64,
 ) -> Result<(ManagedBlobParent, NativeJoinedBlobSource), String> {
     let accepted = base.snapshot.as_ref().ok_or("Missing original Blob APPEND parent")?;
+    if base.closure_profile != 0 || base.extent_root.is_some() || base.extent_pack.is_some() {
+        return Err("Extent-pack parent is not admitted by the original flat Blob APPEND".into());
+    }
     let selected = base.receipts.as_ref().ok_or("Missing original Blob APPEND complete membership")?;
+    crate::table::managed_reference::require_legacy_receipts(selected)?;
     let dataset_uri = accepted.dataset_uri.as_str();
     let scope = accepted.exact_revision_scope_sha256.as_slice();
     validate_joined_ordinary(accepted, dataset_uri, accepted.version, Provider::Oss)?;
@@ -762,6 +808,7 @@ async fn run_candidate(
     use crate::canonical::pangrova::protocol::v2::lance_blob_stage_inventory::member::Role;
     const MIB: u64 = 1024 * 1024;
     const MAX_CANDIDATE_READ: u64 = 768 * MIB;
+    require_legacy_candidate_request(&request)?;
     let observer = request.original_observer.as_ref().ok_or("Missing original independent Blob observer")?;
     let worker = observer.target_worker.as_ref().ok_or("Missing original registered observer process")?;
     let mut unissued = request.clone();
@@ -963,7 +1010,7 @@ async fn run_candidate(
             semantic_schema_sha256: SemanticSchemaIdentityV3::from_arrow(&schema).digest().to_vec(),
             field_rows: observed_field_rows(&observation, inventory)?,
             rows: observation.manifest.next_row_id, sdk_joined: true,
-            original_observer: request.original_observer.clone(),
+            original_observer: request.original_observer.clone(), closure_profile: 0,
         })
     }.await;
     task.close().await.map_err(|error| error.to_string())?;
@@ -973,6 +1020,7 @@ async fn run_candidate(
 
 // Independent private OSS observer accepts only the original version-one CREATE.
 fn validate_initial_oss_candidate(request: &LanceBlobCandidateObserveRequest) -> Result<(), String> {
+    require_legacy_candidate_request(request)?;
     const MIB: u64 = 1024 * 1024;
     let observer = request.original_observer.as_ref().ok_or("Missing original independent Blob observer")?;
     let worker = observer.target_worker.as_ref().ok_or("Missing original registered observer process")?;
@@ -1016,6 +1064,7 @@ fn validate_initial_oss_candidate(request: &LanceBlobCandidateObserveRequest) ->
 }
 
 fn validate_oss_append_candidate(request: &LanceBlobCandidateObserveRequest, retained: bool) -> Result<(), String> {
+    require_legacy_candidate_request(request)?;
     const MIB: u64 = 1024 * 1024;
     let observer = request.original_observer.as_ref().ok_or("Missing original independent Blob observer")?;
     let worker = observer.target_worker.as_ref().ok_or("Missing original registered observer process")?;
@@ -1060,7 +1109,11 @@ fn validate_oss_append_candidate(request: &LanceBlobCandidateObserveRequest, ret
     }
     let base = selection.append_base.as_ref().ok_or("Missing original OSS Blob APPEND parent")?;
     let accepted = base.snapshot.as_ref().ok_or("Missing original accepted OSS Blob APPEND parent")?;
+    if base.closure_profile != 0 || base.extent_root.is_some() || base.extent_pack.is_some() {
+        return Err("Extent-pack parent is not admitted by the original flat Blob APPEND".into());
+    }
     let receipts = base.receipts.as_ref().ok_or("Missing original OSS Blob APPEND parent receipts")?;
+    crate::table::managed_reference::require_legacy_receipts(receipts)?;
     if accepted.catalog != stage.catalog || accepted.tenant_id != security.tenant_id
         || accepted.dataset_uri != stage.dataset_uri
         || accepted.exact_revision_scope_sha256 != stage.exact_revision_scope_sha256
@@ -1080,6 +1133,7 @@ async fn observe_initial_oss_candidate(source: &NativeJoinedBlobSource,
 
 async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceBlobCandidateObserveRequest,
         parent: Option<&ManagedBlobParent>) -> Result<LanceBlobCandidateObserveResult, String> {
+    require_legacy_candidate_request(request)?;
     use crate::canonical::pangrova::protocol::v2::lance_blob_stage_inventory::member::Role;
     const MIB: u64 = 1024 * 1024;
     let selection = request.selection.as_ref().ok_or("Missing original Blob candidate selection")?;
@@ -1193,7 +1247,11 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
         let stage = request.stage.as_ref().ok_or("Missing original Blob invocation")?;
         let base = selection.append_base.as_ref().ok_or("Missing original retained media parent")?;
         let source_cell = media.selection.as_ref().ok_or("Missing original retained media candidate cell")?;
+        if base.closure_profile != 0 || base.extent_root.is_some() || base.extent_pack.is_some() {
+            return Err("Extent-pack parent is not admitted by the original flat Blob APPEND".into());
+        }
         let receipts = base.receipts.as_ref().ok_or("Missing original retained parent receipts")?;
+        crate::table::managed_reference::require_legacy_receipts(receipts)?;
         if media.external_reference || media.execution_id != stage.execution_id || source_cell.accepted_snapshot != base.snapshot
             || source_cell.field_id != base.blob_field_id.ok_or("Missing original retained media field")?
             || !receipts.objects.contains(media.payload.as_ref().ok_or("Missing original payload")?)
@@ -1212,7 +1270,7 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
         semantic_schema_sha256: SemanticSchemaIdentityV3::from_arrow(&schema).digest().to_vec(),
         field_rows: observed_field_rows(&observation, inventory)?,
         rows: observation.manifest.next_row_id, sdk_joined: true,
-        original_observer: request.original_observer.clone(),
+        original_observer: request.original_observer.clone(), closure_profile: 0,
     })
 }
 
@@ -1363,6 +1421,7 @@ pub unsafe extern "C" fn lance_ffi_plan_oss_blob_manifest_from_joined(
                 let accepted = partition.accepted_snapshot.as_ref().ok_or("Missing original Blob snapshot")?;
                 let security = request.security.as_ref().ok_or("Missing original Blob security")?;
                 let receipts = partition.exact_read_receipts.as_ref().ok_or("Missing original Blob receipts")?;
+                crate::table::managed_reference::require_legacy_receipts(receipts)?;
                 let manifest = receipts.manifest.as_ref().ok_or("Missing original Blob manifest")?;
                 let field_id = request.blob_field_id.filter(|id| *id >= 0).ok_or("Missing original Blob field")?;
                 if request.original_oss_selected_owner.is_some()
@@ -1564,6 +1623,7 @@ pub unsafe extern "C" fn lance_ffi_plan_oss_selected_manifest_from_joined(
         let accepted = partition.accepted_snapshot.as_ref().ok_or("Missing original OSS Dataset snapshot")?;
         let security = request.security.as_ref().ok_or("Missing original OSS Dataset principal")?;
         let receipts = partition.exact_read_receipts.as_ref().ok_or("Missing original OSS Dataset receipts")?;
+        crate::table::managed_reference::require_legacy_receipts(receipts)?;
         let manifest = receipts.manifest.as_ref().ok_or("Missing original OSS Dataset manifest")?;
         let manifest_hash = digest32(accepted.manifest_sha256.as_ref())?;
         let schema = digest32(accepted.physical_schema_sha256.as_ref())?;
@@ -1850,6 +1910,7 @@ mod original_append_owner_tests {
                 catalog_incarnation_id: "fixture-incarnation".into(), catalog_revision: 1,
                 configuration_fingerprint: Some(checksum(b"fixture")) };
             let accepted = AcceptedSourceSnapshotRef {
+            closure_profile: 0,
                 catalog: Some(catalog.clone()), table_id: "fixture-table".into(), table_generation: 1,
                 dataset_uri: root.clone(), version: 1, manifest_relative_path: manifest_path,
                 manifest_sha256: manifest_receipt.content_sha256.clone(),
@@ -1859,7 +1920,9 @@ mod original_append_owner_tests {
                 accepted_origin_catalog_revision: 1, exact_revision_scope_sha256: SCOPE.to_vec(),
             };
             let base = LanceBlobAppendBase {
+            closure_profile: 0, extent_root: None, extent_pack: None,
                 snapshot: Some(accepted.clone()), receipts: Some(LancePartitionReadReceipts {
+            closure_profile: 0, extent_root: None, extent_pack: None, member_proofs: vec![],
                     manifest: Some(manifest_receipt.clone()), complete_data_objects: objects.len() as u64,
                     objects, selected_membership_sha256: Some(membership.clone()),
                     complete_membership_sha256: Some(membership), physical_projection: vec![],
@@ -1895,6 +1958,7 @@ mod original_append_owner_tests {
                 let descriptor_digest = lance_object_membership_digest(&root, &SCOPE, &descriptors).unwrap();
                 let row = if inline { 2 } else { 3 };
                 let selected_cell = LanceBlobSelection {
+            closure_profile: 0, extent_root: None, extent_pack: None, member_proofs: vec![],
                     accepted_snapshot: Some(accepted.clone()), semantic_schema_sha256: Some(Checksum {
                         algorithm: Algorithm::Sha256 as i32, digest: old.semantic_schema_sha256.to_vec() }),
                     partition_id: page.partitions[0].partition_id, physical_offset: row, stable_row_id: u64::from(row),

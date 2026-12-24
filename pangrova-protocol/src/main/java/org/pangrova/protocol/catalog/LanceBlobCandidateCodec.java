@@ -154,6 +154,7 @@ public final class LanceBlobCandidateCodec {
         LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
                 stage);
         var selection = request.getSelection();
+        LanceBlobExtentProfile.requireLegacyCandidate(selection);
         if (!request.hasSelection() || !selection.hasInventory() || !selection.hasManifest()
                 || !selection.hasTransaction() || selection.getRetirementResponseSha256().size() != 32
                 || selection.getMetadataBudgetBytes() < 64 * 1024
@@ -235,6 +236,7 @@ public final class LanceBlobCandidateCodec {
 
     private static void requireInventory(LanceBlobStageInventory inventory, ByteString intent,
             Optional<LanceBlobAppendParent> parent) {
+        LanceBlobExtentProfile.requireLegacyInventory(inventory);
         if (inventory.getTransactionUuid().size() != 16 || inventory.getTimestampNanos() <= 0
                 || inventory.getPhysicalSchemaSha256().size() != 32 || inventory.getSemanticSchemaSha256().size() != 32
                 || !inventory.getPublicationIntentSha256().equals(intent)
@@ -423,6 +425,8 @@ public final class LanceBlobCandidateCodec {
 
     private static LanceBlobCandidateObserveResult requireObservation(LanceBlobCandidateSelection selection,
             LanceBlobCandidateObserveResult result) {
+        LanceBlobExtentProfile.requireLegacyCandidate(selection);
+        LanceBlobExtentProfile.requireLegacyObservation(result);
         var inventory = selection.getInventory();
         if (!result.getSdkJoined()
                 || !result.getSelectionSha256().equals(ProtocolChecksums.sha256(selection.toByteArray()).getDigest())
@@ -476,6 +480,8 @@ public final class LanceBlobCandidateCodec {
 
     /** The original V1 field witness must remain exact during both observation and parent replay. */
     static void requireOriginalFieldRows(LanceBlobStageInventory inventory, LanceBlobCandidateObserveResult result) {
+        LanceBlobExtentProfile.requireLegacyInventory(inventory);
+        LanceBlobExtentProfile.requireLegacyObservation(result);
         if (!LanceBlobStageEvidence.qualifiedField(inventory)
                 || result.getFieldRowsCount() != inventory.getBlobFieldIdsCount()) {
             throw new IllegalArgumentException("SDK candidate field rows differ from the original inventory field");

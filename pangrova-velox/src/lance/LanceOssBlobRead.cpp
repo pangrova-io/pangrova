@@ -1,4 +1,5 @@
 #include "lance/LanceOssBlobRead.h"
+#include "lance/LanceClosureProfile.h"
 
 #include <stdexcept>
 #include <vector>
@@ -59,7 +60,8 @@ static std::string runOriginalJoinedOssRead(
   throw std::invalid_argument("Original OSS Blob requires the explicitly linked V4 read owner");
 #else
   pb::ObjectStoreExecutionBinding storage;
-  require(storage.ParseFromString(localStorage) && storage.GetReflection()->GetUnknownFields(storage).empty()
+  require(pangrova::lance::closure_profile::legacy(accepted)
+      && storage.ParseFromString(localStorage) && storage.GetReflection()->GetUnknownFields(storage).empty()
       && selected == storage.has_qualified_lance_oss_selected_read()
       && (!selected && !retainedResult) == storage.has_qualified_lance_oss_blob_read()
       && retainedResult == storage.has_qualified_lance_retained_blob_result()
@@ -183,7 +185,9 @@ std::string runQualifiedOssRowDelete(protocol::v2::RuntimeCommandType operation,
     std::string_view requestSha256, const std::string& localStorage, uint64_t* requestedBytes,
     const protocol::v2::ObserveRowDeletionRequest* observer) {
   using namespace protocol::v2;
-  if ((operation != RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS &&
+  if (!pangrova::lance::closure_profile::legacy(accepted) ||
+      !pangrova::lance::closure_profile::legacy(receipts) ||
+      (operation != RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS &&
        operation != RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE &&
        operation != RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION) ||
       (operation == RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION) != (observer != nullptr) ||
@@ -211,6 +215,9 @@ std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateO
   (void)request; (void)canonicalRequest; (void)localStorage;
   throw std::invalid_argument("Original OSS Blob candidate requires the linked V4 owner");
 #else
+  if (!pangrova::lance::closure_profile::legacy(request)) {
+    throw std::invalid_argument("Extent-pack candidate requires its qualified original OSS observer");
+  }
   const auto& stage = request.stage();
   const auto& selection = request.selection();
   const auto& observer = request.original_observer();
@@ -278,7 +285,7 @@ void withQualifiedOssBlobAppendParent(const protocol::v2::LanceBlobAppendBase& b
   throw std::invalid_argument("Original OSS Blob APPEND requires the linked V4 read owner");
 #else
   pb::ObjectStoreExecutionBinding storage;
-  require(call && storage.ParseFromString(localStorage) && storage.GetReflection()->GetUnknownFields(storage).empty()
+  require(pangrova::lance::closure_profile::legacy(base) && call && storage.ParseFromString(localStorage) && storage.GetReflection()->GetUnknownFields(storage).empty()
       && storage.has_qualified_lance_oss_blob_write() && !storage.has_ordinary_oss_write_policy()
       && !storage.has_qualified_lance_oss_blob_read() && storage.has_oss() && !storage.has_s3()
       && base.has_snapshot() && base.has_receipts() && base.receipts().has_manifest()
@@ -328,6 +335,9 @@ std::string runQualifiedOssBlobAppendCandidate(const protocol::v2::LanceBlobCand
   (void)request; (void)canonicalRequest; (void)localStorage;
   throw std::invalid_argument("Original OSS Blob APPEND observer requires the linked V4 read owner");
 #else
+  if (!pangrova::lance::closure_profile::legacy(request)) {
+    throw std::invalid_argument("Extent-pack candidate requires its qualified original OSS observer");
+  }
   const auto& stage = request.stage();
   const auto& selection = request.selection();
   const auto& observer = request.original_observer();

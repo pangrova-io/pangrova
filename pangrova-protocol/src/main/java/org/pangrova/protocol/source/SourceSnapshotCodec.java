@@ -4,6 +4,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.common.crypto.Sha256Digests;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
@@ -37,6 +38,7 @@ public final class SourceSnapshotCodec {
     /** Decodes the canonical membership proof and rejects another deployment or unknown fields. */
     public static AcceptedSourceSnapshot decode(AcceptedSourceSnapshotRef reference, CatalogExecutionBinding catalog) {
         requireCatalog(catalog);
+        LanceBlobExtentProfile.requireLegacySnapshot(reference);
         if (!reference.getUnknownFields().asMap().isEmpty() || !reference.hasCatalog()
                 || !reference.getCatalog().equals(catalog)) {
             throw new IllegalArgumentException("Accepted source catalog binding differs");

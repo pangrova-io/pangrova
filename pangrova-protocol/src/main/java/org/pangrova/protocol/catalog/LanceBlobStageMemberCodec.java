@@ -39,6 +39,7 @@ public final class LanceBlobStageMemberCodec {
         if (!isMemberCommand(type) || value.getOrdinal() < 0 || value.getOrdinal() >= MAX_MEMBERS
                 || !value.hasMember() || member.getRole() == LanceBlobStageInventory.Member.Role.UNSPECIFIED
                 || member.getRole() == LanceBlobStageInventory.Member.Role.UNRECOGNIZED
+                || member.getRole() == LanceBlobStageInventory.Member.Role.EXTENT_PACK
                 || member.getSha256().size() != 32 || value.getInventorySha256().size() != 32
                 || member.getSizeBytes() <= 0 || member.getSizeBytes() > MAX_MEMBER_BYTES
                 || value.hasAcknowledgedRevision()

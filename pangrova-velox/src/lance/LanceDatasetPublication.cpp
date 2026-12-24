@@ -1,4 +1,5 @@
 #include <type_traits>
+#include "lance/LanceClosureProfile.h"
 #include "lance/LanceDatasetPublication.h"
 #include "lance/RetainedBlobWindowPlan.h"
 #include "lance/LanceBlobCandidateVersion.h"
@@ -597,6 +598,7 @@ proto::DatasetPlanPartitionReadResult LanceDatasetPublication::planPartitionRead
       canonical(partition.physical_schema_sha256()) == canonical(accepted.physical_schema_sha256()),
       "Partition read planning requires its exact accepted catalog membership");
   const auto& receipts = partition.exact_read_receipts();
+  require(pangrova::lance::closure_profile::legacy(partition), "Extent-pack partition requires a qualified original reader");
   require(receipts.has_manifest() && receipts.objects_size() == 0 && receipts.physical_projection_size() == 0 &&
       text(receipts.manifest().relative_path()) &&
       receipts.manifest().relative_path() == accepted.manifest_relative_path() &&
@@ -685,6 +687,7 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
       request.page_size() > 0 && request.page_size() <= 256 && checksum(request.physical_schema_sha256()),
       "Dataset scan requires a bounded immutable manifest partition request");
   const auto& accepted = request.accepted_snapshot();
+  require(pangrova::lance::closure_profile::legacy(accepted), "Extent-pack snapshot requires a qualified original reader");
   require(request.has_accepted_snapshot() && canonical(accepted.catalog()) == canonical(request.catalog()) &&
       accepted.tenant_id() == request.security().tenant_id() && accepted.dataset_uri() == request.dataset_uri() &&
       accepted.version() == request.version() && accepted.table_generation() > 0 && text(accepted.table_id()) &&
@@ -720,6 +723,7 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
   if (request.has_delete_selection()) {
     const auto& selection = request.delete_selection();
     const auto& receipts = selection.receipts();
+    require(pangrova::lance::closure_profile::legacy(receipts), "Extent-pack receipts require a qualified original reader");
     require((selection.all_visible() || (selection.has_bigint_equality() &&
                 text(selection.bigint_equality().field_name()))) &&
             canonical(receipts.manifest()) == canonical(request.retained_manifest()) &&
@@ -1120,6 +1124,7 @@ void validateBlobSelection(const Request& request) {
   validateDeadline(request.deadline_epoch_ms());
   const auto& selection = request.selection();
   const auto& accepted = selection.accepted_snapshot();
+  require(pangrova::lance::closure_profile::legacy(selection), "Extent-pack Blob selection requires a qualified original reader");
   const bool oss = accepted.dataset_uri().starts_with("oss://");
   require(oss == request.has_original_oss_blob_target(),
       "Original OSS Blob requires its independent registered read target");
@@ -1221,6 +1226,7 @@ Result joinedRetainedBlobCommand(const Request& request, const std::string& stor
   proto::ObjectStoreExecutionBinding storage;
   const auto& selection = request.selection();
   const auto& accepted = selection.accepted_snapshot();
+  require(pangrova::lance::closure_profile::legacy(selection), "Extent-pack Blob selection requires a qualified original reader");
   const bool oss = request.has_original_oss_blob_target();
   require(live && !live->stopped() && live->tenantId() == accepted.tenant_id() &&
       storage.ParseFromString(storageBinding) && storage.has_oss() == oss && storage.has_s3() != oss,
@@ -1399,6 +1405,8 @@ std::optional<RetainedBlobWindowValue> LanceDatasetPublication::readRetainedBlob
 proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandidate(
     const proto::LanceBlobCandidateObserveRequest& request, const std::string& storageBinding) {
   validateKnownFields(request);
+  require(pangrova::lance::closure_profile::legacy(request),
+      "Extent-pack candidate requires its qualified original observer");
   const auto& stage = request.stage();
   const auto& selection = request.selection();
   const auto& inventory = selection.inventory();

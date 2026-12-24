@@ -53,6 +53,7 @@ fn original_source(request: &PrepareRealtimeEventInitializationRequest) -> Resul
     let wire = request.source.as_ref().ok_or("Realtime initialization lacks its original source")?;
     let accepted = wire.accepted_snapshot.as_ref().ok_or("Realtime initialization lacks its original accepted snapshot")?;
     let original = wire.exact_receipts.as_ref().ok_or("Realtime initialization lacks its complete inventory")?;
+    crate::table::managed_reference::require_legacy_receipts(original)?;
     let security = request.security.as_ref().ok_or("Realtime initialization lacks its original source identity")?;
     let catalog = request.catalog.as_ref().ok_or("Realtime initialization lacks its original catalog")?;
     let provider = crate::table::managed_reference::ordinary_provider(&accepted.dataset_uri)?;

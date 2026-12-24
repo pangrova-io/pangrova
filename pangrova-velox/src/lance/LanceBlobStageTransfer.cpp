@@ -1,5 +1,6 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #include "lance/LanceBlobStageTransfer.h"
+#include "lance/LanceClosureProfile.h"
 #include "lance/LanceStorageContext.h"
 #include "lance/LanceBlobStageAdmission.h"
 #include "lance/LanceOssBlobRead.h"
@@ -272,7 +273,7 @@ LanceBlobInputSchema LanceBlobStageTransfer::requireElectedInput(
   constexpr uint64_t kMaxObject = 64ULL * 1024 * 1024 - kWindow;
   constexpr uint64_t kMaxMetadata = 8ULL * 1024 * 1024;
   const auto& allocation = request.allocation();
-  if (!pool || request.ByteSizeLong() > kMaxWire || request.publication_intent_sha256().size() != 32 ||
+  if (!pangrova::lance::closure_profile::legacy(request) || !pool || request.ByteSizeLong() > kMaxWire || request.publication_intent_sha256().size() != 32 ||
       request.transaction_uuid().size() != 16 || request.transaction_uuid() == std::string(16, '\0') ||
       request.timestamp_nanos() == 0 || request.stage_bytes() == 0 ||
       request.stage_bytes() > blob_input::kMaxInputBytes || request.metadata_bytes() < kWindow ||

@@ -272,6 +272,7 @@ fn actual_fixture() -> (Vec<u8>, Vec<Arc<[u8]>>, Schema) {
         let membership_sha = Checksum { algorithm: Algorithm::Sha256 as i32,
             digest: membership_digest(ROOT, &SCOPE, &objects).unwrap().to_vec() };
         let source = AcceptedSourceSnapshotRef {
+            closure_profile: 0,
             catalog: Some(CatalogExecutionBinding {
                 catalog_name: "lake".into(), connector_provider: "lance".into(),
                 catalog_incarnation_id: "ordinary-fixture".into(), catalog_revision: 1,
@@ -287,6 +288,7 @@ fn actual_fixture() -> (Vec<u8>, Vec<Arc<[u8]>>, Schema) {
             partition_id, physical_rows, manifest_sha256: source.manifest_sha256.clone(),
             physical_schema_sha256: Some(schema_hash), accepted_snapshot: Some(source),
             exact_read_receipts: Some(LancePartitionReadReceipts {
+            closure_profile: 0, extent_root: None, extent_pack: None, member_proofs: vec![],
                 manifest: Some(manifest_receipt), selected_membership_sha256: Some(membership_sha.clone()),
                 complete_data_objects: objects.len() as u64, complete_membership_sha256: Some(membership_sha),
                 objects, physical_projection: vec!["id".into(), ROW_POSITION.into()],
@@ -389,6 +391,7 @@ fn check_single_scalar_index_read(uri: &str, provider: Provider) {
         let membership_sha = Checksum { algorithm: Algorithm::Sha256 as i32,
             digest: membership_digest(uri, &SCOPE, &objects).unwrap().to_vec() };
         let accepted = AcceptedSourceSnapshotRef {
+            closure_profile: 0,
             catalog: Some(CatalogExecutionBinding { catalog_name: "lake".into(), connector_provider: "lance".into(),
                 catalog_incarnation_id: "ordinary-fixture".into(), catalog_revision: 1,
                 configuration_fingerprint: Some(checksum(b"local-fixture")) }),
@@ -398,7 +401,7 @@ fn check_single_scalar_index_read(uri: &str, provider: Provider) {
             naming_scheme: "V2".into(), membership_id: membership, accepted_origin_catalog_revision: 1,
             exact_revision_scope_sha256: SCOPE.to_vec(),
         };
-        let receipts = LancePartitionReadReceipts { manifest: Some(manifest_receipt),
+        let receipts = LancePartitionReadReceipts { closure_profile: 0, extent_root: None, extent_pack: None, member_proofs: vec![],  manifest: Some(manifest_receipt),
             selected_membership_sha256: Some(membership_sha.clone()), complete_data_objects: objects.len() as u64,
             complete_membership_sha256: Some(membership_sha), objects,
             physical_projection: vec!["payload".into(), "key".into()] };
@@ -406,7 +409,7 @@ fn check_single_scalar_index_read(uri: &str, provider: Provider) {
     });
     let closed = Arc::new(AtomicUsize::new(0));
     let mut metadata_owner = callbacks(&data[..1], &closed);
-    let manifest_only = LancePartitionReadReceipts { manifest: receipts.manifest.clone(),
+    let manifest_only = LancePartitionReadReceipts { closure_profile: 0, extent_root: None, extent_pack: None, member_proofs: vec![],  manifest: receipts.manifest.clone(),
         selected_membership_sha256: Some(Checksum { algorithm: Algorithm::Sha256 as i32,
             digest: membership_digest(uri, &SCOPE, &[]).unwrap().to_vec() }),
         complete_data_objects: receipts.complete_data_objects,
@@ -469,6 +472,7 @@ pub(crate) fn exercise_exact_multi_scalar_abi(
     let relative = format!("_pangrova/prepared/{membership}.manifest");
     let manifest = receipt(&relative, &manifest_bytes);
     let accepted = AcceptedSourceSnapshotRef {
+            closure_profile: 0,
         catalog: Some(CatalogExecutionBinding { catalog_name: "lake".into(), connector_provider: "lance".into(),
             catalog_incarnation_id: "exact-roster-fixture".into(), catalog_revision: 1,
             configuration_fingerprint: Some(checksum(b"local-fixture")) }),
@@ -483,6 +487,7 @@ pub(crate) fn exercise_exact_multi_scalar_abi(
         digest: membership_digest(ROOT, &SCOPE, &objects).unwrap().to_vec() };
     let projection = vec!["payload".into(), "key".into()];
     let manifest_only = LancePartitionReadReceipts {
+            closure_profile: 0, extent_root: None, extent_pack: None, member_proofs: vec![],
         manifest: Some(manifest.clone()),
         selected_membership_sha256: Some(Checksum { algorithm: Algorithm::Sha256 as i32,
             digest: membership_digest(ROOT, &SCOPE, &[]).unwrap().to_vec() }),
@@ -514,6 +519,7 @@ pub(crate) fn exercise_exact_multi_scalar_abi(
     assert_eq!(plan.objects.iter().map(|item| &item.relative_path).collect::<Vec<_>>(),
         files.keys().collect::<Vec<_>>());
     let receipts = LancePartitionReadReceipts {
+            closure_profile: 0, extent_root: None, extent_pack: None, member_proofs: vec![],
         manifest: Some(manifest), selected_membership_sha256: Some(complete.clone()),
         complete_data_objects: objects.len() as u64, complete_membership_sha256: Some(complete), objects,
         physical_projection: projection,
@@ -631,6 +637,7 @@ fn actual_host_official_index_c_abi_returns_original_ranked_values() {
             let membership_sha = Checksum { algorithm: Algorithm::Sha256 as i32,
                 digest: membership_digest(ROOT, &SCOPE, &objects).unwrap().to_vec() };
             let accepted = AcceptedSourceSnapshotRef {
+            closure_profile: 0,
                 catalog: Some(CatalogExecutionBinding { catalog_name: "lake".into(), connector_provider: "lance".into(),
                     catalog_incarnation_id: "ordinary-fixture".into(), catalog_revision: 1,
                     configuration_fingerprint: Some(checksum(b"local-fixture")) }),
@@ -640,7 +647,7 @@ fn actual_host_official_index_c_abi_returns_original_ranked_values() {
                 naming_scheme: "V2".into(), membership_id: membership, accepted_origin_catalog_revision: 1,
                 exact_revision_scope_sha256: SCOPE.to_vec(),
             };
-            let receipts = LancePartitionReadReceipts { manifest: Some(manifest_receipt),
+            let receipts = LancePartitionReadReceipts { closure_profile: 0, extent_root: None, extent_pack: None, member_proofs: vec![],  manifest: Some(manifest_receipt),
                 selected_membership_sha256: Some(membership_sha.clone()), complete_data_objects: complete.len() as u64,
                 complete_membership_sha256: Some(complete_hash), objects,
                 physical_projection: vec!["id".into(), field_name.into()] };
@@ -648,7 +655,7 @@ fn actual_host_official_index_c_abi_returns_original_ranked_values() {
         });
         let closed = Arc::new(AtomicUsize::new(0));
         let mut metadata_owner = callbacks(&data[..1], &closed);
-        let manifest_only = LancePartitionReadReceipts { manifest: receipts.manifest.clone(),
+        let manifest_only = LancePartitionReadReceipts { closure_profile: 0, extent_root: None, extent_pack: None, member_proofs: vec![],  manifest: receipts.manifest.clone(),
             selected_membership_sha256: Some(Checksum { algorithm: Algorithm::Sha256 as i32,
                 digest: membership_digest(ROOT, &SCOPE, &[]).unwrap().to_vec() }),
             complete_data_objects: receipts.complete_data_objects,

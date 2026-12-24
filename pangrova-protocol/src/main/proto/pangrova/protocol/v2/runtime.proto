@@ -1068,6 +1068,9 @@ message LanceBlobAppendBase {
   LanceBlobRowSegmentSeal field_segment_seal = 7;
   LanceReadObjectReceipt segment_manifest = 8; // Exact original metadata sidecar, not DATA.
   LanceBlobRowTreeSeal field_tree_seal = 9; // Optional original corroboration, never replaces V1/V2.
+  LanceSourceClosureProfile closure_profile = 10;
+  LanceBlobExtentRoot extent_root = 11;
+  LanceReadObjectReceipt extent_pack = 12;
 }
 
 // Original elected input set reopened from the write and task journals.
@@ -1084,6 +1087,7 @@ message LanceBlobStageInputRequest {
   uint64 input_object_bytes = 9;
   // Absent for original CREATE; APPEND requires this exact accepted cohort.
   LanceBlobAppendBase append_base = 10;
+  LanceSourceClosureProfile closure_profile = 11;
 }
 
 // Private control of an already-issued V269 stage. PREPARE alone includes
@@ -1102,6 +1106,7 @@ message LanceBlobStageControlRequest {
   bytes retirement_response_sha256 = 11;
   string dataset_uri = 12;
   bytes exact_revision_scope_sha256 = 13;
+  LanceSourceClosureProfile closure_profile = 14;
 }
 message LanceBlobStageControlResult {
   enum State {
@@ -1158,6 +1163,8 @@ message LanceBlobCandidateSelection {
   // Independently check the copied row against the original held FILE witness.
   OriginalArrowRetainedFileInput retained_file = 9;
   LanceReadObjectReceipt segment_manifest = 10; // Same original elected and independently reopened sidecar.
+  LanceReadObjectReceipt extent_pack = 11;
+  LanceSourceClosureProfile closure_profile = 12;
 }
 // The candidate observation has a separate existing source invocation owner.
 message LanceBlobObserverInvocation {
@@ -1185,10 +1192,12 @@ message LanceBlobCandidateObserveResult {
     bytes rows_sha256 = 2;  // Original stable-row fact framing for this field.
     LanceBlobRowSegmentSeal segment_seal = 3;
     LanceBlobRowTreeSeal tree_seal = 4; // Independently reproduced only when original producer elected it.
+    LanceBlobExtentRoot extent_root = 5;
   }
   // One independent seal per original inventory field, in original schema order.
   repeated FieldRows field_rows = 8;
   LanceBlobObserverInvocation original_observer = 9;
+  LanceSourceClosureProfile closure_profile = 10;
 }
 
 message LanceBlobStageInventory {
@@ -1200,6 +1209,7 @@ message LanceBlobStageInventory {
       DATA = 3;
       MEDIA = 4;
       SEGMENT_MANIFEST = 5;
+      EXTENT_PACK = 6;
     }
     Role role = 1;
     string relative_path = 2;
@@ -1226,6 +1236,8 @@ message LanceBlobStageInventory {
   // retained provider observer. V1 member digest framing is unchanged.
   LanceBlobRowSegmentSeal producer_segment_seal = 13;
   LanceBlobRowTreeSeal producer_tree_seal = 14; // Optional corroboration under the existing row grant.
+  LanceSourceClosureProfile closure_profile = 15;
+  LanceBlobExtentRoot producer_extent_root = 16;
 }
 
 message PrepareRealtimeEventInitializationRequest {

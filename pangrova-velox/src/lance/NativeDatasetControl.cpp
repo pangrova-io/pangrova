@@ -1,4 +1,5 @@
 #include "lance/NativeDatasetControl.h"
+#include "lance/LanceClosureProfile.h"
 
 #include <vector>
 #include <stdexcept>
@@ -215,7 +216,8 @@ proto::RuntimeCommandResponse NativeDatasetControl::cleanupObjects(const proto::
 proto::RuntimeCommandResponse NativeDatasetControl::planPartitionRead(const proto::RuntimeCommand& command) {
   try {
     const auto request = unpack<proto::DatasetPlanPartitionReadRequest>(command);
-    if (!request.has_manifest_partition() || !request.manifest_partition().has_accepted_snapshot()) {
+    if (!request.has_manifest_partition() || !request.manifest_partition().has_accepted_snapshot() ||
+        !pangrova::lance::closure_profile::legacy(request.manifest_partition())) {
       throw std::invalid_argument("Partition read planning requires its accepted manifest partition");
     }
     const auto storage = pangrova::resource::workerLocalStorage(command.worker_local_storage_bindings(), request.catalog(),
@@ -294,7 +296,8 @@ proto::RuntimeCommandResponse NativeDatasetControl::observeRowDeletion(const pro
 proto::RuntimeCommandResponse NativeDatasetControl::planBlob(const proto::RuntimeCommand& command) {
   try {
     const auto request = unpack<proto::LanceBlobPlanRequest>(command);
-    if (!request.has_selection() || !request.selection().has_accepted_snapshot()) {
+    if (!request.has_selection() || !request.selection().has_accepted_snapshot() ||
+        !pangrova::lance::closure_profile::legacy(request.selection())) {
       throw std::invalid_argument("Blob plan requires its exact accepted selection");
     }
     const auto storage = pangrova::resource::workerLocalStorage(command.worker_local_storage_bindings(), request.catalog(),
@@ -307,7 +310,8 @@ proto::RuntimeCommandResponse NativeDatasetControl::planBlob(const proto::Runtim
 proto::RuntimeCommandResponse NativeDatasetControl::readBlob(const proto::RuntimeCommand& command) {
   try {
     const auto request = unpack<proto::LanceBlobReadRequest>(command);
-    if (!request.has_selection() || !request.selection().has_accepted_snapshot()) {
+    if (!request.has_selection() || !request.selection().has_accepted_snapshot() ||
+        !pangrova::lance::closure_profile::legacy(request.selection())) {
       throw std::invalid_argument("Blob read requires its exact accepted selection");
     }
     const auto storage = pangrova::resource::workerLocalStorage(command.worker_local_storage_bindings(), request.catalog(),
@@ -326,7 +330,7 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStage(
           std::chrono::system_clock::now().time_since_epoch()).count();
     };
     const auto type = command.command_type();
-    if (request.execution_id().empty() || request.invocation_id().size() != 32 ||
+    if (!pangrova::lance::closure_profile::legacy(request) || request.execution_id().empty() || request.invocation_id().size() != 32 ||
         request.request_sha256().size() != 32 || request.publication_intent_sha256().size() != 32 ||
         request.dataset_uri().empty() || request.exact_revision_scope_sha256().size() != 32 ||
         request.security().tenant_id().empty() || request.control_epoch() == 0 ||
@@ -400,6 +404,10 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStageMember(
     const proto::RuntimeCommand& command, velox::VeloxMemoryGovernor* governor) {
   try {
     const auto request = unpack<proto::LanceBlobStageMemberRequest>(command);
+    if (!pangrova::lance::closure_profile::legacy(request.stage()) ||
+        request.member().role() == proto::LanceBlobStageInventory::Member::EXTENT_PACK) {
+      throw std::invalid_argument("Extent-pack member requires a qualified original stage");
+    }
     const auto& stage = request.stage();
     const auto& member = request.member();
     const auto type = command.command_type();
@@ -532,6 +540,9 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStageMember(
 proto::RuntimeCommandResponse NativeDatasetControl::observeBlobCandidate(const proto::RuntimeCommand& command) {
   try {
     const auto request = unpack<proto::LanceBlobCandidateObserveRequest>(command);
+    if (!pangrova::lance::closure_profile::legacy(request)) {
+      throw std::invalid_argument("Extent-pack candidate requires a qualified original observer");
+    }
     const auto& stage = request.stage();
     const auto storage = resource::workerLocalStorage(command.worker_local_storage_bindings(),
         stage.catalog(), stage.security().tenant_id(), stage.dataset_uri());

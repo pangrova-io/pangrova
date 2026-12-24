@@ -279,6 +279,7 @@ public final class LanceBlobStageEvidence {
         }
         try {
             var inventory = LanceBlobStageInventory.parseFrom(bytes);
+            LanceBlobExtentProfile.requireLegacyInventory(inventory);
             if (inventory.hasProducerSegmentSeal()) {
                 LanceBlobCandidateCodec.requireSegmentSeal(inventory.getRows(), inventory.getProducerSegmentSeal());
             }

@@ -1,4 +1,5 @@
 #include "lance/LanceRetainedBlobResultOperator.h"
+#include "lance/LanceClosureProfile.h"
 #include "capabilities/artifact/GeneratedInputWitnessReadOperator.h"
 // Deserializes the canonical v2 TaskRequest into Native executor configuration.
 #include "command/task/TaskRequestParser.h"
@@ -780,6 +781,9 @@ void requireRetainedExportReadBudget(const proto::TaskRequest& request) {
       continue;
     }
     const auto& partition = selected.file_detail().scan_partition();
+    if (!pangrova::lance::closure_profile::legacy(partition)) {
+      throw std::runtime_error("Extent-pack partition requires a qualified original reader");
+    }
     if (!partition.has_accepted_snapshot() || partition.accepted_snapshot().exact_revision_scope_sha256().empty()) {
       ordinary = true;
       continue;
@@ -912,6 +916,9 @@ void requireExternalLanceRead(const proto::TaskRequest& request, std::string_vie
   const auto& part = split.file_detail().scan_partition();
   const auto& observed = part.external_lance();
   const auto& receipts = part.exact_read_receipts();
+  if (!pangrova::lance::closure_profile::legacy(receipts)) {
+    throw std::invalid_argument("Extent-pack receipts cannot describe an external partition");
+  }
   const auto& local = bindings.Get(0);
   if (split.file_detail().file_format() != proto::FILE_FORMAT_LANCE || part.has_accepted_snapshot() ||
       split.has_exact_source_revision() || split.has_external_iceberg_read() || split.has_external_paimon_read() ||
@@ -1561,6 +1568,9 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         "Metadata JSON split requires typed system table detail");
   }
   if (config.file_format == split::FileFormatType::LANCE) {
+    if (detail.has_scan_partition() && !pangrova::lance::closure_profile::legacy(detail.scan_partition())) {
+      throw std::invalid_argument("Extent-pack partition requires a qualified original reader");
+    }
     if (!split.has_catalog() || split.start_offset() != 0) {
       throw std::runtime_error("Lance DataSplit requires exact catalog and explicit read unit");
     }
@@ -1574,6 +1584,9 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
     } else if (detail.has_lance_scalar_index()) {
       const auto& scalar = detail.lance_scalar_index();
       const auto& accepted = scalar.accepted_snapshot();
+      if (!pangrova::lance::closure_profile::legacy(accepted) || !pangrova::lance::closure_profile::legacy(scalar.exact_read_receipts())) {
+        throw std::invalid_argument("Extent-pack snapshot cannot describe a legacy scalar index");
+      }
       if (originalAdmissionDigest.size() != 32 || request.task_kind() != proto::TASK_KIND_READ ||
           request.splits_size() != 1 || request.operator_bindings_size() != 0 ||
           request.exchange_inputs_size() != 0 || request.execution_options().has_write() ||
@@ -1633,6 +1646,9 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
     } else if (detail.has_lance_official_index()) {
       const auto& official = detail.lance_official_index();
       const auto& accepted = official.accepted_snapshot();
+      if (!pangrova::lance::closure_profile::legacy(accepted) || !pangrova::lance::closure_profile::legacy(official.exact_read_receipts())) {
+        throw std::invalid_argument("Extent-pack snapshot cannot describe a legacy official index");
+      }
       if (originalAdmissionDigest.size() != 32 || request.task_kind() != proto::TASK_KIND_READ ||
           request.splits_size() != 1 || request.operator_bindings_size() != 0 ||
           request.exchange_inputs_size() != 0 || request.execution_options().has_write() ||
@@ -1722,6 +1738,9 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         && detail.scan_partition().accepted_snapshot().dataset_uri().starts_with("oss://")) {
       const auto& partition = detail.scan_partition();
       const auto& accepted = partition.accepted_snapshot();
+      if (!pangrova::lance::closure_profile::legacy(partition)) {
+        throw std::invalid_argument("Extent-pack partition requires a qualified original reader");
+      }
       const auto& receipts = partition.exact_read_receipts();
       const bool stableTarget = std::find(receipts.physical_projection().begin(),
           receipts.physical_projection().end(), "$pangrova$stable_row_id") != receipts.physical_projection().end();
@@ -2851,6 +2870,9 @@ executor::WriteConfigInfo parseWriteOptions(
         "Lance write requires connector-owned WriteOutputBinding.lance");
   }
   const auto& lance = options.output_binding().lance();
+  if (lance.has_base_snapshot() && !pangrova::lance::closure_profile::legacy(lance.base_snapshot())) {
+    throw std::invalid_argument("Extent-pack snapshot cannot describe an original legacy write");
+  }
   const bool originalInput = lance.has_original_input_allocation() || lance.has_original_input_task();
   if (originalInput && (!lance.has_original_input_allocation() || !lance.has_original_input_task())) {
     throw std::invalid_argument("Original Arrow input requires its complete private retained task");
@@ -3028,6 +3050,12 @@ executor::WriteConfigInfo parseWriteOptions(
   }
   if (originalInput) {
     const auto& input = lance.original_input_allocation();
+    if ((input.has_retained_media() &&
+         !pangrova::lance::closure_profile::legacy(input.retained_media().selection())) ||
+        (input.has_retained_file() &&
+         !pangrova::lance::closure_profile::legacy(input.retained_file().source_snapshot()))) {
+      throw std::invalid_argument("Extent-pack retained input cannot enter the original legacy writer");
+    }
     const auto& issued = lance.original_input_task();
     const auto& authority = issued.storage_authority();
     const auto inputBytes = input.SerializeAsString();
@@ -3228,6 +3256,9 @@ std::string serializeCallbackContext(const proto::TaskRequest& request) {
 void bindRetainedFile(const proto::TaskRequest& request, executor::TaskExecutorConfig& config) {
   const auto& original = request.execution_options().write().output_binding().lance();
   const auto& file = original.original_input_allocation().retained_file();
+  if (!pangrova::lance::closure_profile::legacy(file.source_snapshot())) {
+    throw std::invalid_argument("Extent-pack snapshot cannot enter the original retained FILE writer");
+  }
   const auto& local = request.worker_local_retained_file();
   const auto& revision = file.revision();
   const auto& tenant = request.security().tenant_id();
@@ -3312,6 +3343,9 @@ void requireOriginalOssTensorTask(const proto::TaskRequest& request, std::string
     const auto& detail = member.file_detail();
     const auto& page = detail.scan_partition();
     const auto& exact = page.exact_read_receipts();
+    if (!pangrova::lance::closure_profile::legacy(page)) {
+      throw std::invalid_argument("Extent-pack partition requires a qualified original reader");
+    }
     if (detail.file_format() != proto::FILE_FORMAT_LANCE || !detail.has_scan_partition() ||
         !page.has_accepted_snapshot() || !page.accepted_snapshot().dataset_uri().starts_with("oss://") ||
         !page.has_exact_read_receipts() || !exact.has_manifest() ||
@@ -3785,6 +3819,9 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       const auto& read = envelope.retained_blob_read();
       const auto& selection = read.selection();
       const auto& snapshot = selection.accepted_snapshot();
+      if (!pangrova::lance::closure_profile::legacy(selection)) {
+        throw std::invalid_argument("Extent-pack Blob selection requires a qualified original reader");
+      }
       const auto& task_grant = request.resource_grant();
       const auto& expected = lance::retainedBlobResultSchema();
       const bool oss = snapshot.dataset_uri().starts_with("oss://");

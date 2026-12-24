@@ -3183,6 +3183,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             SourceExactClosureAuthority sources) {
         var closure = sources.acceptedExactClosure(intent.base().reference()).orElseThrow(() ->
                 new IllegalStateException("Scalar index requires its original accepted exact closure"));
+        closure.requireLegacy();
         if (closure.dataObjects() <= 0 || closure.dataObjects() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
             throw new IllegalArgumentException("First scalar index cohort exceeds its original member bound");
         }
@@ -3337,6 +3338,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             SourceExactClosureAuthority sources) {
         var closure = sources.acceptedExactClosure(intent.base().reference()).orElseThrow(() ->
                 new IllegalStateException("Official index requires its original accepted exact closure"));
+        closure.requireLegacy();
         if (closure.dataObjects() <= 0 || closure.dataObjects() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
             throw new IllegalArgumentException("First official index cohort exceeds its original member bound");
         }
