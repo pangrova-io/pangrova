@@ -191,6 +191,7 @@ final class JdbcMaterializationPublications {
     private PublicationResult publishInTransaction(Connection connection, PublishCommand command,
             MaterializationEvent event, Instant now) throws SQLException {
         Head head = lockHead(connection, command);
+        lockExecutionAnchor(connection, command.fence());
         requireLiveFence(connection, command.fence());
         requireCommittedAttempt(connection, command);
         requireCommittedGeneration(connection, command);
@@ -207,6 +208,7 @@ final class JdbcMaterializationPublications {
         publishGeneration(connection, command, now);
         publishAttempt(connection, command, now);
         recordPublication(connection, command, admission, mode.isPresent(), event, now);
+        requireCommitFence(connection, command.fence());
         return new PublicationResult(desired,
                 JdbcMaterializationRows.publishedView(
                         command.generation(), command.evidence(), now), true);
@@ -442,6 +444,50 @@ final class JdbcMaterializationPublications {
                             "generation " + command.generation().id().value()
                                     + " is not the committed candidate of its attempt");
                 }
+            }
+        }
+    }
+
+    private static void lockExecutionAnchor(Connection connection, ExecutionFence fence) throws SQLException {
+        // Keep the original execution owner stable across all publication mutations. Match the
+        // materialization admission order: anchor before attempt and control lease.
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT execution_id FROM execution_anchor WHERE execution_id=? FOR SHARE")) {
+            statement.setString(1, fence.executionAnchor());
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    throw MaterializationException.fenceRejected("publication execution anchor is absent");
+                }
+            }
+        }
+    }
+
+    private static void requireCommitFence(Connection connection, ExecutionFence fence) throws SQLException {
+        // The anchor is already transaction-locked. Lock the current control lease only after
+        // publication has acquired its remaining rows, then sample the DB clock separately.
+        Instant leaderExpiry;
+        Instant anchorExpiry;
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT l.epoch, l.expires_at AS leader_expiry, a.expires_at AS anchor_expiry "
+                        + "FROM distributed_lease l CROSS JOIN execution_anchor a "
+                        + "WHERE l.lease_key='coordinator_leader' AND a.execution_id=? FOR SHARE OF l")) {
+            statement.setString(1, fence.executionAnchor());
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next() || result.getLong("epoch") != fence.controlEpoch()) {
+                    throw MaterializationException.fenceRejected("publication control lease was replaced");
+                }
+                leaderExpiry = getInstant(result, "leader_expiry");
+                anchorExpiry = getInstant(result, "anchor_expiry");
+            }
+        }
+        try (PreparedStatement statement = connection.prepareStatement("SELECT clock_timestamp() AS sampled_at");
+             ResultSet result = statement.executeQuery()) {
+            if (!result.next()) {
+                throw new SQLException("publication database clock returned no row");
+            }
+            Instant now = getInstant(result, "sampled_at");
+            if (!leaderExpiry.isAfter(now) || !anchorExpiry.isAfter(now) || fence.isExpiredAt(now)) {
+                throw MaterializationException.fenceRejected("publication fence expired before commit");
             }
         }
     }
