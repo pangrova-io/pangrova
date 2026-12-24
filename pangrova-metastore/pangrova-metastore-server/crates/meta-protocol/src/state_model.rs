@@ -1,0 +1,340 @@
+//! Strict current state keys and deterministic renewal plan. All mutations
+//! are proposals for one selected generation and must commit with Raft progress.
+use crate::storage_model::{CodecError, Cursor, Kind, encode, decode};
+use crate::command_model::{AnchorReceipt, InstantValue, RenewOwnedCommand, RouteBinding, TypedResponse, RenewalRejection, FEATURE_RENEW_OWNED, framed, opaque, text, read_text, read_frame};
+
+pub const ACTIVE_GENERATION_KEY: &[u8] = b"\x01fsm-active-generation";
+pub const GENERATION_HIGH_WATER_KEY: &[u8] = b"\x01fsm-generation-high-water";
+pub const LAST_APPLIED_KEY: &[u8] = b"\x01fsm-last-applied";
+pub const APPLIED_MEMBERSHIP_KEY: &[u8] = b"\x01fsm-applied-membership";
+pub const SNAPSHOT_SELECTION_KEY: &[u8] = b"\x01fsm-snapshot-selection";
+const MAX_STATE: usize = 32768;
+
+pub fn encode_active_generation(generation: u64) -> Result<Vec<u8>,CodecError> {
+    if generation == 0 { return Err(CodecError::Bounds); }
+    encode(Kind::ActiveGeneration,generation,0,&generation.to_be_bytes(),8)
+}
+pub fn decode_active_generation(bytes:&[u8])->Result<u64,CodecError>{
+    let(rev,_,p)=decode(Kind::ActiveGeneration,bytes,0,8)?;
+    let mut c=Cursor::new(p);let g=c.u64()?;c.finish()?;
+    if g==0||g!=rev{return Err(CodecError::Inconsistent)}Ok(g)
+}
+pub fn generation_prefix(generation:u64)->Result<Vec<u8>,CodecError>{
+    if generation==0{return Err(CodecError::Bounds)}let mut k=vec![1];k.extend(generation.to_be_bytes());Ok(k)
+}
+pub fn generation_range(generation:u64)->Result<(Vec<u8>,Vec<u8>),CodecError>{
+    Ok((generation_prefix(generation)?,match generation.checked_add(1){Some(g)=>generation_prefix(g)?,None=>vec![2]}))
+}
+fn relative_key(kind:u8,scope:&[u8],fields:&[&[u8]])->Result<Vec<u8>,CodecError>{
+    opaque(scope)?;let mut k=vec![kind,1]; // explicit owner-control scope, never implicit tenant.
+    framed(&mut k,scope)?;for f in fields{framed(&mut k,f)?;}Ok(k)
+}
+fn key(generation:u64,kind:u8,scope:&[u8],fields:&[&[u8]])->Result<Vec<u8>,CodecError>{
+    let mut k=generation_prefix(generation)?;k.extend(relative_key(kind,scope,fields)?);Ok(k)
+}
+pub fn route_key(g:u64,s:&[u8])->Result<Vec<u8>,CodecError>{key(g,1,s,&[])}
+pub fn anchor_key(g:u64,s:&[u8],id:&str)->Result<Vec<u8>,CodecError>{identity(id,128)?;key(g,2,s,&[id.as_bytes()])}
+pub fn owner_index_prefix(g:u64,s:&[u8],owner:&str,inc:&str)->Result<Vec<u8>,CodecError>{identity(owner,128)?;identity(inc,64)?;key(g,3,s,&[owner.as_bytes(),inc.as_bytes()])}
+pub fn owner_index_key(g:u64,s:&[u8],owner:&str,inc:&str,id:&str)->Result<Vec<u8>,CodecError>{identity(id,128)?;let mut k=owner_index_prefix(g,s,owner,inc)?;framed(&mut k,id.as_bytes())?;Ok(k)}
+pub fn receipt_key(g:u64,s:&[u8],op:&[u8])->Result<Vec<u8>,CodecError>{opaque(op)?;key(g,4,s,&[op])}
+pub fn clock_key(g:u64,s:&[u8])->Result<Vec<u8>,CodecError>{key(g,5,s,&[])}
+pub fn receipt_budget_key(g:u64,s:&[u8])->Result<Vec<u8>,CodecError>{key(g,6,s,&[])}
+fn identity(s:&str,max:usize)->Result<(),CodecError>{text(s)?;if s.chars().count()>max||s.contains('\0'){return Err(CodecError::Bounds)}Ok(())}
+fn micros(v:InstantValue)->Result<(),CodecError>{v.validate()?;if v.nano%1000!=0{return Err(CodecError::NonCanonical)}Ok(())}
+fn plus_millis(v:InstantValue,ms:i64)->Result<InstantValue,CodecError>{
+    micros(v)?;if ms<=0{return Err(CodecError::Bounds)}
+    let nanos=u64::from(v.nano)+(ms%1000) as u64*1_000_000;
+    let epoch_second=v.epoch_second.checked_add(ms/1000).and_then(|x|x.checked_add((nanos/1_000_000_000) as i64)).ok_or(CodecError::Bounds)?;
+    let out=InstantValue{epoch_second,nano:(nanos%1_000_000_000) as u32};micros(out)?;Ok(out)
+}
+fn append_anchor(a:&AnchorReceipt,p:&mut Vec<u8>)->Result<(),CodecError>{
+    identity(&a.execution_id,128)?;identity(&a.owner_id,128)?;identity(&a.owner_incarnation,64)?;
+    micros(a.acquired_at)?;micros(a.expires_at)?;if a.fencing_token<=0||a.expires_at<a.acquired_at{return Err(CodecError::Inconsistent)}
+    for s in [&a.execution_id,&a.owner_id,&a.owner_incarnation]{framed(p,s.as_bytes())?;}
+    p.extend(a.fencing_token.to_be_bytes());a.acquired_at.append(p);a.expires_at.append(p);Ok(())
+}
+fn read_anchor(c:&mut Cursor<'_>)->Result<AnchorReceipt,CodecError>{
+    let a=AnchorReceipt{execution_id:read_text(c)?,owner_id:read_text(c)?,owner_incarnation:read_text(c)?,fencing_token:c.u64()? as i64,acquired_at:InstantValue::read(c)?,expires_at:InstantValue::read(c)?};append_anchor(&a,&mut Vec::new())?;Ok(a)
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct AnchorState{
+    pub anchor:AnchorReceipt,pub version:i64,pub recovery_drain_state:u8,
+    pub coordinator_work_token:Option<i64>,pub coordinator_work_identity:Option<(String,String)>,
+    pub coordinator_work_exited:bool,pub quality_parent:Option<(String,i64)>,
+}
+impl AnchorState {
+    fn payload(&self)->Result<Vec<u8>,CodecError>{
+        let mut p=Vec::new();append_anchor(&self.anchor,&mut p)?;
+        if self.version<=0||self.recovery_drain_state>2||self.coordinator_work_token.is_some_and(|t|t<=0||t>self.anchor.fencing_token)
+            ||(self.coordinator_work_token.is_none()&&(self.coordinator_work_identity.is_some()||self.coordinator_work_exited)){return Err(CodecError::Inconsistent)}
+        p.extend(self.version.to_be_bytes());p.push(self.recovery_drain_state);
+        match self.coordinator_work_token{None=>p.push(0),Some(t)=>{p.push(1);p.extend(t.to_be_bytes());}}
+        match &self.coordinator_work_identity{None=>p.push(0),Some((d,i))=>{text(d)?;text(i)?;if d.contains('\0')||i.contains('\0'){return Err(CodecError::Bounds)}p.push(1);framed(&mut p,d.as_bytes())?;framed(&mut p,i.as_bytes())?;}}
+        p.push(u8::from(self.coordinator_work_exited));
+        match &self.quality_parent{None=>p.push(0),Some((id,t))=>{identity(id,128)?;if *t<=0||*id==self.anchor.execution_id{return Err(CodecError::Inconsistent)}p.push(1);framed(&mut p,id.as_bytes())?;p.extend(t.to_be_bytes());}}
+        Ok(p)
+    }
+    pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{encode(Kind::AnchorState,revision,FEATURE_RENEW_OWNED,&self.payload()?,MAX_STATE)}
+    pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{
+        let(rev,f,p)=decode(Kind::AnchorState,bytes,FEATURE_RENEW_OWNED,MAX_STATE)?;if f!=FEATURE_RENEW_OWNED{return Err(CodecError::Feature)}
+        let mut c=Cursor::new(p);let v=Self{anchor:read_anchor(&mut c)?,version:c.u64()? as i64,recovery_drain_state:c.u8()?,
+          coordinator_work_token:if flag(&mut c)?{Some(c.u64()? as i64)}else{None},
+          coordinator_work_identity:if flag(&mut c)?{Some((read_text(&mut c)?,read_text(&mut c)?))}else{None},
+          coordinator_work_exited:flag(&mut c)?,quality_parent:if flag(&mut c)?{Some((read_text(&mut c)?,c.u64()? as i64))}else{None}};
+        c.finish()?;if v.payload()?!=p{return Err(CodecError::NonCanonical)}Ok((rev,v))
+    }
+}
+fn flag(c:&mut Cursor<'_>)->Result<bool,CodecError>{match c.u8()?{0=>Ok(false),1=>Ok(true),_=>Err(CodecError::NonCanonical)}}
+pub fn encode_route(route:&RouteBinding,activation:u64,rev:u64)->Result<Vec<u8>,CodecError>{
+    if activation==0{return Err(CodecError::Bounds)}let mut p=Vec::new();route.append(&mut p)?;p.extend(activation.to_be_bytes());encode(Kind::RouteState,rev,FEATURE_RENEW_OWNED,&p,MAX_STATE)
+}
+pub fn decode_route(bytes:&[u8])->Result<(u64,RouteBinding,u64),CodecError>{
+    let(rev,f,p)=decode(Kind::RouteState,bytes,FEATURE_RENEW_OWNED,MAX_STATE)?;if f!=FEATURE_RENEW_OWNED{return Err(CodecError::Feature)}
+    let mut c=Cursor::new(p);let r=RouteBinding::read(&mut c)?;let a=c.u64()?;c.finish()?;if a==0{return Err(CodecError::Bounds)}Ok((rev,r,a))
+}
+pub fn encode_clock(t:InstantValue,rev:u64)->Result<Vec<u8>,CodecError>{micros(t)?;let mut p=Vec::new();t.append(&mut p);encode(Kind::ClockFloor,rev,FEATURE_RENEW_OWNED,&p,12)}
+pub fn decode_clock(b:&[u8])->Result<(u64,InstantValue),CodecError>{
+    let(rev,f,p)=decode(Kind::ClockFloor,b,FEATURE_RENEW_OWNED,12)?;if f!=FEATURE_RENEW_OWNED{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let t=InstantValue::read(&mut c)?;c.finish()?;micros(t)?;Ok((rev,t))
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct OwnerIndex {pub token:i64,pub version:i64}
+impl OwnerIndex{
+    pub fn encode(self,rev:u64)->Result<Vec<u8>,CodecError>{if self.token<=0||self.version<=0{return Err(CodecError::Bounds)}let mut p=Vec::new();p.extend(self.token.to_be_bytes());p.extend(self.version.to_be_bytes());encode(Kind::OwnerIndex,rev,FEATURE_RENEW_OWNED,&p,16)}
+    pub fn decode(b:&[u8])->Result<(u64,Self),CodecError>{let(rev,f,p)=decode(Kind::OwnerIndex,b,FEATURE_RENEW_OWNED,16)?;if f!=FEATURE_RENEW_OWNED{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let v=Self{token:c.u64()? as i64,version:c.u64()? as i64};c.finish()?;v.encode(rev)?;Ok((rev,v))}
+}
+
+/// One immutable business receipt. The original absolute deadline remains
+/// available for future verified archive/retirement; there is no TTL erasure.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct PersistedRenewalReceipt{pub response:TypedResponse,pub absolute_deadline:InstantValue}
+impl PersistedRenewalReceipt{
+ pub fn operation_id(&self)->Result<&[u8],CodecError>{match &self.response{TypedResponse::RenewOwned{operation_id,..}|TypedResponse::Rejected{operation_id,..}=>Ok(operation_id),_=>Err(CodecError::Kind)}}
+}
+pub fn encode_receipt(v:&PersistedRenewalReceipt,max:usize)->Result<Vec<u8>,CodecError>{
+    let mut p=Vec::new();v.absolute_deadline.validate()?;v.absolute_deadline.append(&mut p);
+    let(op,digest,rev)=match &v.response{
+      TypedResponse::RenewOwned{operation_id,intent_sha256,applied_revision,anchors}=>{
+        p.push(1);let mut last:Option<&str>=None;
+        p.extend(u32::try_from(anchors.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());
+        for a in anchors{if last.is_some_and(|l|l>=a.execution_id.as_str()){return Err(CodecError::NonCanonical)}append_anchor(a,&mut p)?;if p.len()>max{return Err(CodecError::Bounds)}last=Some(&a.execution_id);}
+        (operation_id,intent_sha256,*applied_revision)
+      },
+      TypedResponse::Rejected{operation_id,intent_sha256,applied_revision,reason}=>{if *reason!=RenewalRejection::Capacity{return Err(CodecError::Kind)}p.push(2);p.push(1);(operation_id,intent_sha256,*applied_revision)},
+      _=>return Err(CodecError::Kind)};
+    opaque(op)?;framed(&mut p,op)?;p.extend(digest);encode(Kind::RenewalReceipt,rev,FEATURE_RENEW_OWNED,&p,max)
+}
+pub fn decode_receipt(b:&[u8],max:usize,max_anchors:usize)->Result<PersistedRenewalReceipt,CodecError>{
+    let(rev,f,p)=decode(Kind::RenewalReceipt,b,FEATURE_RENEW_OWNED,max)?;if f!=FEATURE_RENEW_OWNED{return Err(CodecError::Feature)}
+    let mut c=Cursor::new(p);let absolute_deadline=InstantValue::read(&mut c)?;let kind=c.u8()?;
+    let mut anchors=Vec::new();let mut reason=None;
+    match kind{1=>{let n=c.u32()? as usize;if n>max_anchors||n>c.rest.len()/40{return Err(CodecError::Bounds)}for _ in 0..n{anchors.push(read_anchor(&mut c)?);}},
+    2=>{if c.u8()?!=1{return Err(CodecError::Kind)}reason=Some(RenewalRejection::Capacity);},_=>return Err(CodecError::Kind)}
+    let op=read_frame(&mut c,128)?;let digest=c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?;c.finish()?;
+    let response=if let Some(reason)=reason{TypedResponse::Rejected{operation_id:op,intent_sha256:digest,applied_revision:rev,reason}}else{TypedResponse::RenewOwned{operation_id:op,intent_sha256:digest,applied_revision:rev,anchors}};
+    let v=PersistedRenewalReceipt{response,absolute_deadline};if encode_receipt(&v,max)?!=b{return Err(CodecError::NonCanonical)}Ok(v)
+}
+/// Durable effective policy and exact occupancy, not local memory limits.
+/// Physical admission must guarantee enough capacity for these committed bounds.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct ReceiptBudget{pub max_roster_anchors:u32,pub max_receipt_payload:u32,pub max_count:u64,pub max_bytes:u64,pub used_count:u64,pub used_bytes:u64}
+impl ReceiptBudget{
+ pub fn validate(self)->Result<(),CodecError>{
+    // Minimum payload for any rejection with maximum operation ID, digest and deadline.
+    if self.max_roster_anchors==0||self.max_receipt_payload<176||self.max_count==0||self.max_bytes==0||self.used_count>self.max_count||self.used_bytes>self.max_bytes||(self.used_count==0)!=(self.used_bytes==0){return Err(CodecError::Bounds)}Ok(())
+ }
+ pub fn encode(self,rev:u64)->Result<Vec<u8>,CodecError>{self.validate()?;let mut p=Vec::new();p.extend(self.max_roster_anchors.to_be_bytes());p.extend(self.max_receipt_payload.to_be_bytes());for v in [self.max_count,self.max_bytes,self.used_count,self.used_bytes]{p.extend(v.to_be_bytes())}encode(Kind::ReceiptBudget,rev,0,&p,40)}
+ pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{
+    let(rev,_,p)=decode(Kind::ReceiptBudget,bytes,0,40)?;
+    let mut c=Cursor::new(p);let v=Self{max_roster_anchors:c.u32()?,max_receipt_payload:c.u32()?,max_count:c.u64()?,max_bytes:c.u64()?,used_count:c.u64()?,used_bytes:c.u64()?};c.finish()?;v.validate()?;Ok((rev,v))
+ }
+ pub fn admit(self,scope:&[u8],receipt:&PersistedRenewalReceipt)->Result<Option<Self>,CodecError>{
+    self.validate()?;let bytes=receipt_storage_bytes(scope,receipt,self.max_receipt_payload as usize)?;
+    self.admit_encoded_bytes(bytes)
+ }
+ /// Caller supplies exact canonical full key + envelope length; no direct authority.
+ pub fn admit_encoded_bytes(self,bytes:u64)->Result<Option<Self>,CodecError>{
+    self.validate()?;if bytes==0{return Err(CodecError::Bounds)}
+    let Some(count)=self.used_count.checked_add(1) else{return Ok(None)};
+    let Some(total)=self.used_bytes.checked_add(bytes) else{return Ok(None)};
+    if count>self.max_count||total>self.max_bytes{return Ok(None)}
+    Ok(Some(Self{used_count:count,used_bytes:total,..self}))
+ }
+}
+/// Exact portable occupancy includes full key, including fixed generation
+/// prefix bytes, and full checksum envelope, independent of generation value.
+pub fn receipt_storage_bytes(scope:&[u8],receipt:&PersistedRenewalReceipt,max:usize)->Result<u64,CodecError>{
+ let key=receipt_key(1,scope,receipt.operation_id()?)?;let value=encode_receipt(receipt,max)?;
+ u64::try_from(key.len().checked_add(value.len()).ok_or(CodecError::Bounds)?).map_err(|_|CodecError::Bounds)
+}
+#[derive(Debug)]
+pub struct RenewalInput<'a>{pub route:&'a RouteBinding,pub activation_version:u64,pub clock_floor:InstantValue,pub roster:&'a [(AnchorState,OwnerIndex)],pub existing_receipt:Option<&'a PersistedRenewalReceipt>,pub receipt_budget:&'a ReceiptBudget}
+#[derive(Debug)]
+pub struct RenewalPlan{pub response:TypedResponse,pub changes:Vec<AnchorState>,pub receipt_to_write:Option<PersistedRenewalReceipt>,pub new_receipt_budget:Option<ReceiptBudget>,pub new_clock_floor:Option<InstantValue>}
+fn terminal(response:TypedResponse)->RenewalPlan{RenewalPlan{response,changes:vec![],receipt_to_write:None,new_receipt_budget:None,new_clock_floor:None}}
+/// Caller MUST obtain complete owner index range and all primary values from
+/// one pinned selected generation. Effective bounds come from durable policy.
+pub fn plan_renew_owned(input:RenewalInput<'_>,cmd:&RenewOwnedCommand,revision:u64)->Result<RenewalPlan,CodecError>{
+    cmd.validate()?;micros(cmd.observed_at)?;micros(input.clock_floor)?;input.route.validate()?;input.receipt_budget.validate()?;
+    let max_anchors=input.receipt_budget.max_roster_anchors as usize;let max_receipt=input.receipt_budget.max_receipt_payload as usize;
+    let reject=|reason|TypedResponse::Rejected{operation_id:cmd.intent.operation_id.clone(),intent_sha256:cmd.intent_sha256,applied_revision:revision,reason};
+    let admit=|response:TypedResponse,changes:Vec<AnchorState>|->Result<RenewalPlan,CodecError>{
+      let receipt=PersistedRenewalReceipt{response:response.clone(),absolute_deadline:cmd.intent.absolute_deadline};
+      match input.receipt_budget.admit(&cmd.intent.scope_id,&receipt)?{
+       Some(next)=>Ok(RenewalPlan{response,changes,receipt_to_write:Some(receipt),new_receipt_budget:Some(next),new_clock_floor:Some(cmd.observed_at)}),
+       None=>Ok(RenewalPlan{response:TypedResponse::NotAdmitted{operation_id:cmd.intent.operation_id.clone(),intent_sha256:cmd.intent_sha256,applied_revision:revision},changes:vec![],receipt_to_write:None,new_receipt_budget:None,new_clock_floor:Some(cmd.observed_at)})
+      }
+    };
+    // Do not persist rejection or advance time into stale/foreign scope.
+    if &cmd.route != input.route||cmd.activation_version!=input.activation_version{return Ok(terminal(reject(RenewalRejection::StaleRoute)))}
+    if let Some(r)=input.existing_receipt{
+        let(op,digest,old_rev)=match &r.response{TypedResponse::RenewOwned{operation_id,intent_sha256,applied_revision,..}|TypedResponse::Rejected{operation_id,intent_sha256,applied_revision,..}=>(operation_id,intent_sha256,*applied_revision),_=>return Err(CodecError::Inconsistent)};
+        if op!=&cmd.intent.operation_id||old_rev>=revision{return Err(CodecError::Inconsistent)}
+        encode_receipt(r,max_receipt)?;
+        if digest!=&cmd.intent_sha256{return Ok(terminal(reject(RenewalRejection::Conflict)))}
+        if r.absolute_deadline!=cmd.intent.absolute_deadline{return Err(CodecError::Inconsistent)}
+        return Ok(terminal(r.response.clone()))
+    }
+    if cmd.observed_at<input.clock_floor{return Err(CodecError::Inconsistent)}
+    if input.roster.len()>max_anchors{return admit(reject(RenewalRejection::Capacity),vec![])}
+    let expiry=plus_millis(cmd.observed_at,cmd.intent.lease_millis)?;
+    let mut changes=Vec::new();let mut last:Option<&str>=None;
+    for (a,index) in input.roster{
+        a.payload()?;let v=&a.anchor;
+        if v.owner_id!=cmd.intent.owner_id||v.owner_incarnation!=cmd.intent.owner_incarnation||index.token!=v.fencing_token||index.version!=a.version||last.is_some_and(|l|l>=v.execution_id.as_str()){return Err(CodecError::Inconsistent)}
+        last=Some(&v.execution_id);
+        if v.expires_at>cmd.observed_at{let mut updated=a.clone();updated.anchor.expires_at=expiry;updated.version=updated.version.checked_add(1).ok_or(CodecError::Bounds)?;updated.payload()?;changes.push(updated);}
+    }
+    let response=TypedResponse::RenewOwned{operation_id:cmd.intent.operation_id.clone(),intent_sha256:cmd.intent_sha256,applied_revision:revision,anchors:changes.iter().map(|a|a.anchor.clone()).collect()};
+    let candidate=PersistedRenewalReceipt{response:response.clone(),absolute_deadline:cmd.intent.absolute_deadline};
+    if let Err(CodecError::Bounds)=encode_receipt(&candidate,max_receipt){return admit(reject(RenewalRejection::Capacity),vec![])}
+    encode_receipt(&candidate,max_receipt)?;
+    admit(response,changes)
+}
+/// Validate one complete relative record before staging an inactive snapshot.
+/// Cross-record invariants (all owner indexes, primaries, receipts, route,
+/// clock and typed checkpoint) are additionally checked over the full roster.
+#[derive(Debug)]
+pub enum RelativeValue {
+    Route{binding:RouteBinding,activation_version:u64}, Anchor(AnchorState),
+    OwnerIndex{owner_id:String,owner_incarnation:String,execution_id:String,index:OwnerIndex},
+    Receipt(PersistedRenewalReceipt),Clock(InstantValue),ReceiptBudget(ReceiptBudget),
+}
+#[derive(Debug)]
+pub struct ValidatedRelativeRecord{pub scope_id:Vec<u8>,pub revision:u64,pub required_features:u64,pub value:RelativeValue}
+pub fn validate_relative_record(auxiliary:bool,k:&[u8],value:&[u8],max_receipt:usize,max_anchors:usize)->Result<ValidatedRelativeRecord,CodecError>{
+    let mut c=Cursor::new(k);let kind=c.u8()?;if c.u8()?!=1{return Err(CodecError::NonCanonical)}
+    let scope=read_frame(&mut c,128)?;opaque(&scope)?;
+    let (canonical,revision,value)=match(kind,auxiliary){
+        (1,false)=>{let(rev,r,a)=decode_route(value)?;if r.scope_id!=scope{return Err(CodecError::Inconsistent)}(route_key(1,&scope)?,rev,RelativeValue::Route{binding:r,activation_version:a})},
+        (2,false)=>{let id=read_text(&mut c)?;let(rev,a)=AnchorState::decode(value)?;if a.anchor.execution_id!=id{return Err(CodecError::Inconsistent)}(anchor_key(1,&scope,&id)?,rev,RelativeValue::Anchor(a))},
+        (3,true)=>{let owner=read_text(&mut c)?;let inc=read_text(&mut c)?;let id=read_text(&mut c)?;let(rev,index)=OwnerIndex::decode(value)?;(owner_index_key(1,&scope,&owner,&inc,&id)?,rev,RelativeValue::OwnerIndex{owner_id:owner,owner_incarnation:inc,execution_id:id,index})},
+        (4,true)=>{let op=read_frame(&mut c,128)?;let v=decode_receipt(value,max_receipt,max_anchors)?;let(actual,rev)=match &v.response{TypedResponse::RenewOwned{operation_id,applied_revision,..}|TypedResponse::Rejected{operation_id,applied_revision,..}=>(operation_id,*applied_revision),_=>return Err(CodecError::Kind)};if actual!=&op{return Err(CodecError::Inconsistent)}(receipt_key(1,&scope,&op)?,rev,RelativeValue::Receipt(v))},
+        (5,false)=>{let(rev,t)=decode_clock(value)?;(clock_key(1,&scope)?,rev,RelativeValue::Clock(t))},
+        (6,false)=>{let(rev,b)=ReceiptBudget::decode(value)?;(receipt_budget_key(1,&scope)?,rev,RelativeValue::ReceiptBudget(b))},
+        _=>return Err(CodecError::Kind)};
+    c.finish()?;if canonical.get(9..)!=Some(k){return Err(CodecError::NonCanonical)}
+    Ok(ValidatedRelativeRecord{scope_id:scope,revision,required_features:if kind==6{0}else{FEATURE_RENEW_OWNED},value})
+}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ fn instant(s:i64)->InstantValue{InstantValue{epoch_second:s,nano:123_000}}
+ fn command()->RenewOwnedCommand{let mut c=crate::command_model::fixture();c.observed_at=instant(100);c.intent.absolute_deadline=instant(120);c.intent_sha256=c.intent.digest().unwrap();c}
+ fn anchor(c:&RenewOwnedCommand,id:&str,expiry:i64)->(AnchorState,OwnerIndex){
+    let a=AnchorState{anchor:AnchorReceipt{execution_id:id.into(),owner_id:c.intent.owner_id.clone(),owner_incarnation:c.intent.owner_incarnation.clone(),fencing_token:5,acquired_at:instant(1),expires_at:instant(expiry)},version:3,recovery_drain_state:2,coordinator_work_token:Some(4),coordinator_work_identity:Some(("domain".into(),"incarnation".into())),coordinator_work_exited:true,quality_parent:Some(("parent".into(),4))};
+    (a,OwnerIndex{token:5,version:3})
+ }
+ fn budget()->ReceiptBudget{ReceiptBudget{max_roster_anchors:10,max_receipt_payload:32768,max_count:10,max_bytes:1_000_000,used_count:0,used_bytes:0}}
+ fn run(c:&RenewOwnedCommand,roster:&[(AnchorState,OwnerIndex)],receipt:Option<&PersistedRenewalReceipt>,r:u64)->Result<RenewalPlan,CodecError>{plan_renew_owned(RenewalInput{route:&c.route,activation_version:1,clock_floor:instant(99),roster,existing_receipt:receipt,receipt_budget:&budget()},c,r)}
+ #[test]fn exact_all_original_fields_and_receipt_replay(){
+   let c=command();let old=vec![anchor(&c,"a",99),anchor(&c,"b",100),anchor(&c,"c",101),anchor(&c,"d",102)];
+   let p=run(&c,&old,None,5).unwrap();assert_eq!(p.changes.len(),2);assert_eq!(p.new_clock_floor,Some(c.observed_at));assert!(p.receipt_to_write.is_some());
+   for (i,a) in p.changes.iter().enumerate(){let mut expect=old[i+2].0.clone();expect.version+=1;expect.anchor.expires_at=instant(130);assert_eq!(*a,expect);let enc=a.encode(5).unwrap();assert_eq!(AnchorState::decode(&enc).unwrap(),(5,expect));}
+   let enc=encode_receipt(p.receipt_to_write.as_ref().unwrap(),32_768).unwrap();assert_eq!(decode_receipt(&enc,32_768,10).unwrap(),*p.receipt_to_write.as_ref().unwrap());
+   let replay=run(&c,&old,p.receipt_to_write.as_ref(),6).unwrap();assert_eq!(replay.response,p.response);assert!(replay.changes.is_empty()&&replay.receipt_to_write.is_none()&&replay.new_clock_floor.is_none());
+   let mut diff=c.clone();diff.intent.lease_millis+=1;diff.intent_sha256=diff.intent.digest().unwrap();let conflict=run(&diff,&old,p.receipt_to_write.as_ref(),7).unwrap();assert!(matches!(conflict.response,TypedResponse::Rejected{reason:RenewalRejection::Conflict,..}));assert!(conflict.receipt_to_write.is_none());
+ }
+ #[test]fn bounded_roster_corruption_and_generation_framing(){
+   let c=command();let mut a=anchor(&c,"a",110);a.1.version+=1;assert!(run(&c,&[a],None,1).is_err());
+   let a=anchor(&c,"a",110);assert!(run(&c,&[a.clone(),a.clone()],None,1).is_err());
+   let mut physical=vec![anchor(&c,"z",110),anchor(&c,"aa",110),anchor(&c,"执行",110)];physical.sort_by_key(|(a,_)|owner_index_key(7,&c.route.scope_id,&a.anchor.owner_id,&a.anchor.owner_incarnation,&a.anchor.execution_id).unwrap());assert_eq!(physical[0].0.anchor.execution_id,"z");physical.sort_by(|a,b|a.0.anchor.execution_id.cmp(&b.0.anchor.execution_id));let plan=run(&c,&physical,None,3).unwrap();assert_eq!(plan.changes.iter().map(|a|a.anchor.execution_id.as_str()).collect::<Vec<_>>(),vec!["aa","z","执行"]);
+   let k=anchor_key(7,&c.route.scope_id,"a").unwrap();let b=a.0.encode(1).unwrap();let validated=validate_relative_record(false,&k[9..],&b,32_768,10).unwrap();assert_eq!(validated.revision,1);assert_eq!(validated.scope_id,c.route.scope_id);assert!(matches!(validated.value,RelativeValue::Anchor(ref value) if value==&a.0));assert!(validate_relative_record(true,&k[9..],&b,32_768,10).is_err());
+   let k=anchor_key(7,&c.route.scope_id,"b").unwrap();assert!(validate_relative_record(false,&k[9..],&b,32_768,10).is_err());
+   assert_eq!(generation_range(u64::MAX).unwrap().1,vec![2]);assert!(generation_prefix(0).is_err());assert_eq!(decode_active_generation(&encode_active_generation(7).unwrap()).unwrap(),7);
+ }
+ #[test]fn durable_receipt_quota_and_no_admission(){
+   let c=command();let a=anchor(&c,"a",110);let b=ReceiptBudget{max_count:1,..budget()};
+   let p=plan_renew_owned(RenewalInput{route:&c.route,activation_version:1,clock_floor:instant(99),roster:&[a.clone()],existing_receipt:None,receipt_budget:&b},&c,1).unwrap();
+   let receipt=p.receipt_to_write.as_ref().unwrap();let next=p.new_receipt_budget.unwrap();assert_eq!(next.used_count,1);assert_eq!(next.used_bytes,receipt_storage_bytes(&c.intent.scope_id,receipt,b.max_receipt_payload as usize).unwrap());assert_eq!(ReceiptBudget::decode(&next.encode(1).unwrap()).unwrap(),(1,next));
+   let replay=plan_renew_owned(RenewalInput{route:&c.route,activation_version:1,clock_floor:instant(110),roster:&[],existing_receipt:Some(receipt),receipt_budget:&next},&c,2).unwrap();assert_eq!(replay.response,p.response);assert!(replay.new_receipt_budget.is_none()&&replay.receipt_to_write.is_none());
+   let mut other=c.clone();other.intent.operation_id=b"op-b".to_vec();other.observed_at=instant(101);other.intent_sha256=other.intent.digest().unwrap();
+   let no=plan_renew_owned(RenewalInput{route:&other.route,activation_version:1,clock_floor:instant(100),roster:&[a],existing_receipt:None,receipt_budget:&next},&other,3).unwrap();assert!(matches!(no.response,TypedResponse::NotAdmitted{..}));assert!(no.changes.is_empty()&&no.receipt_to_write.is_none()&&no.new_receipt_budget.is_none());assert_eq!(no.new_clock_floor,Some(other.observed_at));
+   for reason in [RenewalRejection::StaleRoute,RenewalRejection::WrongOwner,RenewalRejection::ExpiredIntent,RenewalRejection::Conflict]{let impossible=PersistedRenewalReceipt{response:TypedResponse::Rejected{operation_id:c.intent.operation_id.clone(),intent_sha256:c.intent_sha256,applied_revision:1,reason},absolute_deadline:c.intent.absolute_deadline};assert_eq!(encode_receipt(&impossible,b.max_receipt_payload as usize),Err(CodecError::Kind));}
+   // Construct correctly checksummed but impossible persisted rejection
+   // bytes, as an invalid snapshot sender could; strict decode refuses.
+   for code in [0,2,3,4,255]{let mut raw=Vec::new();c.intent.absolute_deadline.append(&mut raw);raw.extend([2,code]);framed(&mut raw,&c.intent.operation_id).unwrap();raw.extend(c.intent_sha256);let wire=encode(Kind::RenewalReceipt,1,FEATURE_RENEW_OWNED,&raw,32768).unwrap();assert_eq!(decode_receipt(&wire,32768,10),Err(CodecError::Kind));}
+   assert_eq!(b.admit_encoded_bytes(0),Err(CodecError::Bounds));assert_eq!(b.admit_encoded_bytes(next.used_bytes).unwrap(),Some(next));
+   let mut wrong=receipt.clone();wrong.absolute_deadline.nano+=1;assert!(plan_renew_owned(RenewalInput{route:&c.route,activation_version:1,clock_floor:instant(99),roster:&[],existing_receipt:Some(&wrong),receipt_budget:&next},&c,4).is_err());
+ }
+ #[test]fn accepted_clock_and_stale_route_fail_closed(){
+   let mut c=command();c.observed_at.nano+=1;assert!(run(&c,&[],None,1).is_err());
+   let c=command();let mut stale=c.route.clone();stale.owner_epoch+=1;
+   let p=plan_renew_owned(RenewalInput{route:&stale,activation_version:1,clock_floor:instant(99),roster:&[],existing_receipt:None,receipt_budget:&budget()},&c,1).unwrap();assert!(matches!(p.response,TypedResponse::Rejected{reason:RenewalRejection::StaleRoute,..}));assert!(p.receipt_to_write.is_none());
+   assert!(plan_renew_owned(RenewalInput{route:&c.route,activation_version:1,clock_floor:instant(101),roster:&[],existing_receipt:None,receipt_budget:&budget()},&c,1).is_err());
+   let capacity=plan_renew_owned(RenewalInput{route:&c.route,activation_version:1,clock_floor:instant(99),roster:&[anchor(&c,"a",101),anchor(&c,"b",101)],existing_receipt:None,receipt_budget:&ReceiptBudget{max_roster_anchors:1,..budget()}},&c,1).unwrap();assert_eq!(capacity.new_clock_floor,Some(c.observed_at));assert!(capacity.receipt_to_write.is_some());let mut lower=c.clone();lower.observed_at=instant(99);assert!(plan_renew_owned(RenewalInput{route:&lower.route,activation_version:1,clock_floor:capacity.new_clock_floor.unwrap(),roster:&[],existing_receipt:None,receipt_budget:&budget()},&lower,2).is_err());
+   let empty=run(&c,&[],None,1).unwrap();assert!(matches!(empty.response,TypedResponse::RenewOwned{anchors,..} if anchors.is_empty()));
+ }
+}
+/// Exact exclusive upper bound of a framed owner prefix; no stored key alias.
+pub fn owner_index_range(g:u64,s:&[u8],owner:&str,inc:&str)->Result<(Vec<u8>,Vec<u8>),CodecError>{
+    let start=owner_index_prefix(g,s,owner,inc)?;let mut end=start.clone();
+    let pos=end.iter().rposition(|b|*b!=u8::MAX).ok_or(CodecError::Bounds)?;
+    end[pos]+=1;end.truncate(pos+1);Ok((start,end))
+}
+pub fn decode_owner_index_key(g:u64,s:&[u8],owner:&str,inc:&str,k:&[u8])->Result<String,CodecError>{
+    let prefix=owner_index_prefix(g,s,owner,inc)?;let tail=k.strip_prefix(prefix.as_slice()).ok_or(CodecError::Inconsistent)?;
+    let mut c=Cursor::new(tail);let id=read_text(&mut c)?;c.finish()?;
+    if owner_index_key(g,s,owner,inc,&id)?!=k{return Err(CodecError::NonCanonical)}Ok(id)
+}
+pub fn stale_route_response(cmd:&RenewOwnedCommand,revision:u64)->Result<TypedResponse,CodecError>{
+    cmd.validate()?;Ok(TypedResponse::Rejected{operation_id:cmd.intent.operation_id.clone(),intent_sha256:cmd.intent_sha256,applied_revision:revision,reason:RenewalRejection::StaleRoute})
+}
+/// Conservative canonical upper bound including v1 generation prefix, owner
+/// scope tag and every length-framed Unicode identity of the longest key.
+pub const fn max_state_key_bytes()->usize{9+2+2+128+2+128*4+2+64*4+2+128*4}
+pub fn max_state_value_bytes()->Result<usize,CodecError>{crate::storage_model::max_encoded_envelope_bytes(MAX_STATE)}
+/// Durable local voter placement. Normal process restart retains this storage
+/// identity; transient process incarnation is authenticated independently.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct GroupPlacementIdentity {
+ pub cluster_incarnation:Vec<u8>,pub group_id:Vec<u8>,pub node_id:u64,pub storage_generation:u64,
+}
+impl GroupPlacementIdentity {
+ pub fn encode(&self)->Result<Vec<u8>,CodecError>{
+    opaque(&self.cluster_incarnation)?;opaque(&self.group_id)?;if self.storage_generation==0{return Err(CodecError::Bounds)}
+    let mut p=Vec::new();framed(&mut p,&self.cluster_incarnation)?;framed(&mut p,&self.group_id)?;p.extend(self.node_id.to_be_bytes());p.extend(self.storage_generation.to_be_bytes());
+    encode(Kind::GroupPlacementIdentity,self.storage_generation,0,&p,276)
+ }
+ pub fn decode(bytes:&[u8])->Result<Self,CodecError>{
+    let(rev,_,p)=decode(Kind::GroupPlacementIdentity,bytes,0,276)?;let mut c=Cursor::new(p);
+    let v=Self{cluster_incarnation:read_frame(&mut c,128)?,group_id:read_frame(&mut c,128)?,node_id:c.u64()?,storage_generation:c.u64()?};c.finish()?;
+    if rev!=v.storage_generation||v.encode()?!=bytes{return Err(CodecError::NonCanonical)}Ok(v)
+ }
+}
+#[cfg(test)]
+mod placement_tests{
+ use super::*;
+ #[test]fn exact_placement_identity_stable_node_and_generation(){
+    let p=GroupPlacementIdentity{cluster_incarnation:b"cluster".to_vec(),group_id:b"group".to_vec(),node_id:0,storage_generation:1};
+    let b=p.encode().unwrap();assert_eq!(GroupPlacementIdentity::decode(&b).unwrap(),p);
+    for i in 0..4{let mut q=p.clone();match i{0=>q.cluster_incarnation.push(1),1=>q.group_id.push(1),2=>q.node_id=1,_=>q.storage_generation=2};assert_ne!(q.encode().unwrap(),b);}
+    let mut bad=p.clone();bad.storage_generation=0;assert!(bad.encode().is_err());
+    let mut corrupt=b;corrupt[10]^=1;assert!(GroupPlacementIdentity::decode(&corrupt).is_err());
+ }
+}
+pub fn split_generation_key(key:&[u8])->Result<(u64,&[u8]),CodecError>{
+    let mut c=Cursor::new(key);if c.u8()?!=1{return Err(CodecError::NonCanonical)}
+    let g=c.u64()?;if g==0||c.rest.is_empty(){return Err(CodecError::Bounds)}
+    Ok((g,c.rest))
+}

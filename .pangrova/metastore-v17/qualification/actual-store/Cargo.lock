@@ -383,6 +383,7 @@ dependencies = [
  "meta-storage",
  "openraft",
  "openraft-rt-tokio",
+ "sha2",
  "tokio",
 ]
 

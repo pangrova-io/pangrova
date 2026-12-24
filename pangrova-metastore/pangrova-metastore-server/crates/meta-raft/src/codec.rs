@@ -15,11 +15,11 @@ pub fn log_to_library(id: PersistedLogId) -> LogIdOf<MetaConfig> { openraft::Log
 pub fn vote_from_library(v: &VoteOf<MetaConfig>) -> PersistedVote { PersistedVote { term:v.leader_id.term,node_id:v.leader_id.node_id,committed:v.committed } }
 pub fn vote_to_library(v:PersistedVote) -> VoteOf<MetaConfig> { if v.committed {openraft::impls::Vote::new_committed(v.term,v.node_id)}else{openraft::impls::Vote::new(v.term,v.node_id)} }
 pub fn membership_from_library(m:&Membership<u64,BasicNode>)->PersistedMembership { PersistedMembership{configs:m.get_joint_config().iter().map(|s|s.iter().copied().collect()).collect(),nodes:m.nodes().map(|(id,node)|(*id,node.addr.clone())).collect()} }
-pub fn membership_to_library(m:PersistedMembership)->Result<Membership<u64,BasicNode>,CodecError>{ let configs:Vec<BTreeSet<u64>>=m.configs.into_iter().map(|v|v.into_iter().collect()).collect();let nodes:BTreeMap<u64,BasicNode>=m.nodes.into_iter().map(|(id,addr)|(id,BasicNode{addr})).collect();Membership::new(configs,nodes).map_err(|_|CodecError::Inconsistent) }
+fn membership_to_library(m:PersistedMembership)->Result<Membership<u64,BasicNode>,CodecError>{ let configs:Vec<BTreeSet<u64>>=m.configs.into_iter().map(|v|v.into_iter().collect()).collect();let nodes:BTreeMap<u64,BasicNode>=m.nodes.into_iter().map(|(id,addr)|(id,BasicNode{addr})).collect();Membership::new(configs,nodes).map_err(|_|CodecError::Inconsistent) }
 
 pub type LibraryStoredMembership = openraft::StoredMembership<LeaderId<u64,u64>,Membership<u64,BasicNode>>;
 pub fn stored_from_library(m:&LibraryStoredMembership)->PersistedStoredMembership { PersistedStoredMembership { log_id:m.log_id().as_ref().map(log_from_library),membership:membership_from_library(m.membership()) } }
-pub fn stored_to_library(m:PersistedStoredMembership)->Result<LibraryStoredMembership,CodecError> { Ok(openraft::StoredMembership::new(m.log_id.map(log_to_library),membership_to_library(m.membership)?)) }
+fn stored_to_library(m:PersistedStoredMembership)->Result<LibraryStoredMembership,CodecError> { Ok(openraft::StoredMembership::new(m.log_id.map(log_to_library),membership_to_library(m.membership)?)) }
 #[test] fn library_advanced_log_vote_lossless() {
     fn selected<C: openraft::RaftTypeConfig<LeaderId=LeaderId<u64,u64>,Term=u64,NodeId=u64>>() {}
     selected::<MetaConfig>();
@@ -60,6 +60,8 @@ pub fn decode_entry(expected_index:u64,bytes:&[u8],limits:EntryLimits)->Result<E
     for e in [blank,member,normal.clone()] {let persisted=entry_from_library(&e);let bytes=encode_entry(&e,limits).unwrap();assert_eq!(bytes,persisted.encode(limits).unwrap());assert_eq!(decode_entry(e.log_id.index,&bytes,limits).unwrap(),e);assert_eq!(PersistedEntry::decode(e.log_id.index.wrapping_add(1),&bytes,limits),Err(CodecError::Inconsistent));let mut corrupt=bytes.clone();let i=corrupt.len()-1;corrupt[i]^=1;assert_eq!(PersistedEntry::decode(e.log_id.index,&corrupt,limits),Err(CodecError::Checksum));}
     let bytes=entry_from_library(&normal).encode(limits).unwrap();let unsupported=EntryLimits{supported_features:0,..limits};assert_eq!(PersistedEntry::decode(8,&bytes,unsupported),Err(CodecError::Feature));assert_eq!(entry_from_library(&normal).encode(unsupported),Err(CodecError::Feature));
 }
+
+pub fn decode_stored_membership(bytes:&[u8],limits:meta_protocol::storage_model::MembershipLimits)->Result<LibraryStoredMembership,CodecError>{stored_to_library(PersistedStoredMembership::decode(bytes,limits)?)}
 
 #[cfg(test)]
 fn entry_command_fixture()->meta_protocol::command_model::RenewOwnedCommand {

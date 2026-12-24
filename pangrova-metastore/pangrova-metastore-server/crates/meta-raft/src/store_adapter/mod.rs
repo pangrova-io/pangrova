@@ -8,3 +8,9 @@ pub use store::{LogCodec, Marker, StoreAdapter, StoreReader, StoreLimits};
 
 #[cfg(test)]
 pub mod qualification;
+
+#[cfg(test)]
+pub mod official_suite;
+
+#[cfg(test)]
+pub mod renewal_case;

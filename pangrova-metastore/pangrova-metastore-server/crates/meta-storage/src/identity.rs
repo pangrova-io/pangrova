@@ -165,6 +165,35 @@ impl GroupDirectory {
         Ok(())
     }
 
+    /// Fixed private artifact child of the same trusted physical group.
+    /// Only fresh group provisioning calls this; never repair on reopen.
+    pub(crate) fn create_snapshot_directory(&self) -> Result<(), IdentityError> {
+        self.validate_existing_directory()?;
+        let path=self.path.join("meta-snapshots");
+        let mut builder=fs::DirBuilder::new();
+        #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
+        builder.create(&path)?;
+        self.validate_snapshot_directory()?;
+        fs::File::open(&self.path)?.sync_all()?;
+        Ok(())
+    }
+
+    pub(crate) fn validate_snapshot_directory(&self)->Result<PathBuf,IdentityError> {
+        self.validate_existing_directory()?;
+        let path=self.path.join("meta-snapshots");
+        let meta=fs::symlink_metadata(&path)?;
+        if !meta.is_dir() || meta.file_type().is_symlink() || fs::canonicalize(&path)?!=path {
+            return Err(IdentityError::Invalid("snapshot directory is not an exact local group child"));
+        }
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(IdentityError::Invalid("snapshot directory is not private"));
+            }
+        }
+        Ok(path)
+    }
+
     pub(crate) fn sync_parent(&self) -> Result<(), IdentityError> {
         fs::File::open(&self.root)?.sync_all()?;
         Ok(())
@@ -190,6 +219,38 @@ mod tests {
         assert!(StorageIdentity::new(b"", b"format", 9).is_err());
         assert!(StorageIdentity::new(b"identity", b"", 9).is_err());
         assert!(StorageIdentity::new(&[0, 255, 1], b"format", 8).is_err());
+    }
+
+    #[test]
+    fn snapshot_child_is_private_exclusive_and_never_repaired_on_open() {
+        let root=std::env::temp_dir().join(format!("v17-snapshot-path-test-{}",std::process::id()));
+        let mut builder=fs::DirBuilder::new();
+        #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
+        builder.create(&root).unwrap();
+        let root=fs::canonicalize(root).unwrap();
+        let d=GroupDirectory::new(&root,OsStr::new("a")).unwrap();
+        d.create_new_directory().unwrap();
+        assert!(d.validate_snapshot_directory().is_err());
+        d.create_snapshot_directory().unwrap();
+        let snapshots=d.validate_snapshot_directory().unwrap();
+        assert_eq!(snapshots,d.path().join("meta-snapshots"));
+        assert!(d.create_snapshot_directory().is_err());
+        #[cfg(unix)] {
+            use std::os::unix::fs::{symlink,PermissionsExt};
+            fs::set_permissions(&snapshots,fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(d.validate_snapshot_directory().is_err());
+            fs::set_permissions(&snapshots,fs::Permissions::from_mode(0o700)).unwrap();
+            fs::remove_dir(&snapshots).unwrap();
+            symlink(&root,&snapshots).unwrap();
+            assert!(d.validate_snapshot_directory().is_err());
+            assert!(d.create_snapshot_directory().is_err());
+            fs::remove_file(&snapshots).unwrap();
+        }
+        #[cfg(not(unix))]
+        fs::remove_dir(&snapshots).unwrap();
+        assert!(d.validate_snapshot_directory().is_err());
+        assert!(!snapshots.exists());
+        fs::remove_dir(d.path()).unwrap();fs::remove_dir(root).unwrap();
     }
 
     #[test]

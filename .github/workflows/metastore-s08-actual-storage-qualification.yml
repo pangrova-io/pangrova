@@ -1,4 +1,4 @@
-name: V17 S08 actual typed durable storage qualification
+name: V17 actual typed storage and StateMachine qualification
 
 on:
   pull_request:
@@ -45,7 +45,7 @@ jobs:
           bash .pangrova/metastore-v17/qualification/actual-store/select-s08-scope.sh
 
   qualify:
-    name: Actual typed RocksDB and OpenRaft log adapter (Linux x86_64)
+    name: Actual typed RocksDB, OpenRaft log and state machine (Linux x86_64)
     needs: select
     if: needs.select.outputs.selected == 'true'
     runs-on: ubuntu-24.04
@@ -104,8 +104,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --lib -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/s08-evidence/actual-tests.log"
+          # Preserve actual directed/ApplicationSuite results even when the
+          # unmodified official Storage Suite fails. Neither outcome can
+          # turn a failed Cargo test invocation green. --no-fail-fast
+          # also executes later actual crate binaries on a real earlier failure.
+          set +e
+          cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --lib --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/s08-evidence/actual-tests.log"
+          cargo_status=${PIPESTATUS[0]}
           python3 "$PROBE/test_qualification_inputs.py" "$RUNNER_TEMP/s08-evidence/actual-tests.log"
+          evidence_status=$?
+          set -e
+          test "$cargo_status" = 0
+          test "$evidence_status" = 0
           git diff --exit-code -- "$STORE/Cargo.lock" .pangrova/metastore-v17/qualification/rust/Cargo.lock
       - name: Preserve actual source and result evidence
         if: always()

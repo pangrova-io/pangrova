@@ -47,6 +47,15 @@ impl BatchLimits {
         })
     }
 
+    /// Check a typed state adapter's precomputed worst-case physical
+    /// compare/mutation count and byte bounds before it claims ownership.
+    /// Does not reserve or mutate any data.
+    pub fn covers(&self, entries: usize, key_bytes: usize, value_bytes: usize, total_bytes: usize) -> bool {
+        entries > 0 && key_bytes > 0 && total_bytes > 0
+            && entries <= self.max_entries && key_bytes <= self.max_key_bytes
+            && value_bytes <= self.max_value_bytes && total_bytes <= self.max_total_bytes
+    }
+
     /// Validate the complete worst-case actual log write (including canonical
     /// hard-state markers) and the full encoded record/read-page boundary.
     /// Marker order: vote, committed, purged, first-present, last-present.
@@ -336,6 +345,18 @@ mod tests {
         assert_eq!(Family::RaftLog.name(), "raft_log");
         assert_eq!(Family::State.name(), "state");
         assert_eq!(Family::Auxiliary.name(), "auxiliary");
+    }
+
+    #[test]
+    fn state_adapter_worst_case_physical_coverage_is_exact() {
+        let limits=BatchLimits::new(10,16,32,256).unwrap();
+        assert!(limits.covers(10,16,32,256));
+        assert!(limits.covers(1,1,0,1));
+        assert!(!limits.covers(11,16,32,256));
+        assert!(!limits.covers(10,17,32,256));
+        assert!(!limits.covers(10,16,33,256));
+        assert!(!limits.covers(10,16,32,257));
+        assert!(!limits.covers(0,16,32,256));
     }
 
     #[test]

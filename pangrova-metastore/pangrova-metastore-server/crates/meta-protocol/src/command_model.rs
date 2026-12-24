@@ -13,16 +13,16 @@ const MAX_TEXT_BYTES:usize=4096;
 #[derive(Clone,Copy,Debug,Eq,Ord,PartialEq,PartialOrd,Serialize,Deserialize)]
 pub struct InstantValue { pub epoch_second:i64, pub nano:u32 }
 impl InstantValue {
-    fn validate(self)->Result<(),CodecError>{if !(-31557014167219200..=31556889864403199).contains(&self.epoch_second)||self.nano>=1_000_000_000{return Err(CodecError::Bounds)}Ok(())}
-    fn append(self,p:&mut Vec<u8>){p.extend(self.epoch_second.to_be_bytes());p.extend(self.nano.to_be_bytes());}
-    fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let t=Self{epoch_second:r.u64()? as i64,nano:r.u32()?};t.validate()?;Ok(t)}
+    pub(crate) fn validate(self)->Result<(),CodecError>{if !(-31557014167219200..=31556889864403199).contains(&self.epoch_second)||self.nano>=1_000_000_000{return Err(CodecError::Bounds)}Ok(())}
+    pub(crate) fn append(self,p:&mut Vec<u8>){p.extend(self.epoch_second.to_be_bytes());p.extend(self.nano.to_be_bytes());}
+    pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let t=Self{epoch_second:r.u64()? as i64,nano:r.u32()?};t.validate()?;Ok(t)}
 }
 fn java_blank(c:char)->bool {matches!(c,'\u{0009}'..='\u{000d}'|'\u{001c}'..='\u{001f}'|'\u{0020}'|'\u{1680}'|'\u{2000}'..='\u{2006}'|'\u{2008}'..='\u{200a}'|'\u{2028}'..='\u{2029}'|'\u{205f}'|'\u{3000}')}
-fn text(s:&str)->Result<(),CodecError>{if s.len()>MAX_TEXT_BYTES||s.chars().all(java_blank){Err(CodecError::Bounds)}else{Ok(())}}
-fn opaque(b:&[u8])->Result<(),CodecError>{if b.is_empty()||b.len()>MAX_ID_BYTES{Err(CodecError::Bounds)}else{Ok(())}}
-fn framed(p:&mut Vec<u8>,b:&[u8]) -> Result<(),CodecError>{p.extend(u16::try_from(b.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());p.extend(b);Ok(())}
-fn read_frame(r:&mut Cursor<'_>,max:usize)->Result<Vec<u8>,CodecError>{let len=usize::from(r.u16()?);if len>max{return Err(CodecError::Bounds)}Ok(r.take(len)?.to_vec())}
-fn read_text(r:&mut Cursor<'_>)->Result<String,CodecError>{let s=String::from_utf8(read_frame(r,MAX_TEXT_BYTES)?).map_err(|_|CodecError::Utf8)?;text(&s)?;Ok(s)}
+pub(crate) fn text(s:&str)->Result<(),CodecError>{if s.len()>MAX_TEXT_BYTES||s.chars().all(java_blank){Err(CodecError::Bounds)}else{Ok(())}}
+pub(crate) fn opaque(b:&[u8])->Result<(),CodecError>{if b.is_empty()||b.len()>MAX_ID_BYTES{Err(CodecError::Bounds)}else{Ok(())}}
+pub(crate) fn framed(p:&mut Vec<u8>,b:&[u8]) -> Result<(),CodecError>{p.extend(u16::try_from(b.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());p.extend(b);Ok(())}
+pub(crate) fn read_frame(r:&mut Cursor<'_>,max:usize)->Result<Vec<u8>,CodecError>{let len=usize::from(r.u16()?);if len>max{return Err(CodecError::Bounds)}Ok(r.take(len)?.to_vec())}
+pub(crate) fn read_text(r:&mut Cursor<'_>)->Result<String,CodecError>{let s=String::from_utf8(read_frame(r,MAX_TEXT_BYTES)?).map_err(|_|CodecError::Utf8)?;text(&s)?;Ok(s)}
 
 /// Same route fields as the isolated typed read contract. This persisted model
 /// is not an independent product protobuf; it is the candidate internal state
@@ -33,9 +33,9 @@ pub struct RouteBinding {
     pub owner_epoch:u64, pub directory_revision:u64, pub authority_epoch:u64,
 }
 impl RouteBinding {
-    fn validate(&self)->Result<(),CodecError>{opaque(&self.cluster_incarnation)?;opaque(&self.group_id)?;opaque(&self.scope_id)?;if self.owner_epoch==0||self.directory_revision==0||self.authority_epoch==0{return Err(CodecError::Bounds)}Ok(())}
-    fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.validate()?;framed(p,&self.cluster_incarnation)?;framed(p,&self.group_id)?;framed(p,&self.scope_id)?;p.extend(self.owner_epoch.to_be_bytes());p.extend(self.directory_revision.to_be_bytes());p.extend(self.authority_epoch.to_be_bytes());Ok(())}
-    fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{cluster_incarnation:read_frame(r,MAX_ID_BYTES)?,group_id:read_frame(r,MAX_ID_BYTES)?,scope_id:read_frame(r,MAX_ID_BYTES)?,owner_epoch:r.u64()?,directory_revision:r.u64()?,authority_epoch:r.u64()?};v.validate()?;Ok(v)}
+    pub(crate) fn validate(&self)->Result<(),CodecError>{opaque(&self.cluster_incarnation)?;opaque(&self.group_id)?;opaque(&self.scope_id)?;if self.owner_epoch==0||self.directory_revision==0||self.authority_epoch==0{return Err(CodecError::Bounds)}Ok(())}
+    pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.validate()?;framed(p,&self.cluster_incarnation)?;framed(p,&self.group_id)?;framed(p,&self.scope_id)?;p.extend(self.owner_epoch.to_be_bytes());p.extend(self.directory_revision.to_be_bytes());p.extend(self.authority_epoch.to_be_bytes());Ok(())}
+    pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{cluster_incarnation:read_frame(r,MAX_ID_BYTES)?,group_id:read_frame(r,MAX_ID_BYTES)?,scope_id:read_frame(r,MAX_ID_BYTES)?,owner_epoch:r.u64()?,directory_revision:r.u64()?,authority_epoch:r.u64()?};v.validate()?;Ok(v)}
 }
 
 /// Original `ExecutionAnchorStore.renewOwned(ownerId,ownerIncarnation,Duration)`
@@ -50,9 +50,9 @@ pub struct RenewOwnedIntent {
     pub lease_millis:i64, pub absolute_deadline:InstantValue,
 }
 impl RenewOwnedIntent {
-    fn validate(&self)->Result<(),CodecError>{opaque(&self.scope_id)?;opaque(&self.operation_id)?;text(&self.owner_id)?;text(&self.owner_incarnation)?;self.absolute_deadline.validate()?;if self.lease_millis<=0{return Err(CodecError::Bounds)}Ok(())}
-    fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.validate()?;framed(p,&self.scope_id)?;framed(p,&self.operation_id)?;framed(p,self.owner_id.as_bytes())?;framed(p,self.owner_incarnation.as_bytes())?;p.extend(self.lease_millis.to_be_bytes());self.absolute_deadline.append(p);Ok(())}
-    fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{scope_id:read_frame(r,MAX_ID_BYTES)?,operation_id:read_frame(r,MAX_ID_BYTES)?,owner_id:read_text(r)?,owner_incarnation:read_text(r)?,lease_millis:r.u64()? as i64,absolute_deadline:InstantValue::read(r)?};v.validate()?;Ok(v)}
+    pub(crate) fn validate(&self)->Result<(),CodecError>{opaque(&self.scope_id)?;opaque(&self.operation_id)?;text(&self.owner_id)?;text(&self.owner_incarnation)?;self.absolute_deadline.validate()?;if self.lease_millis<=0{return Err(CodecError::Bounds)}Ok(())}
+    pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.validate()?;framed(p,&self.scope_id)?;framed(p,&self.operation_id)?;framed(p,self.owner_id.as_bytes())?;framed(p,self.owner_incarnation.as_bytes())?;p.extend(self.lease_millis.to_be_bytes());self.absolute_deadline.append(p);Ok(())}
+    pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{scope_id:read_frame(r,MAX_ID_BYTES)?,operation_id:read_frame(r,MAX_ID_BYTES)?,owner_id:read_text(r)?,owner_incarnation:read_text(r)?,lease_millis:r.u64()? as i64,absolute_deadline:InstantValue::read(r)?};v.validate()?;Ok(v)}
     pub fn canonical_bytes(&self)->Result<Vec<u8>,CodecError>{let mut p=Vec::new();p.extend(INTENT_DOMAIN);self.append(&mut p)?;Ok(p)}
     pub fn digest(&self)->Result<[u8;32],CodecError>{Ok(Sha256::digest(self.canonical_bytes()?).into())}
 }
@@ -69,8 +69,8 @@ pub struct RenewOwnedCommand {
 }
 impl RenewOwnedCommand {
     pub fn validate(&self)->Result<(),CodecError>{self.route.validate()?;self.intent.validate()?;self.observed_at.validate()?;if self.route.scope_id!=self.intent.scope_id||self.intent.digest()?!=self.intent_sha256||self.activation_version==0||self.observed_at>=self.intent.absolute_deadline{return Err(CodecError::Inconsistent)}Ok(())}
-    fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.validate()?;self.route.append(p)?;self.intent.append(p)?;p.extend(self.intent_sha256);self.observed_at.append(p);Ok(())}
-    fn read(r:&mut Cursor<'_>,activation_version:u64)->Result<Self,CodecError>{let command=Self{route:RouteBinding::read(r)?,intent:RenewOwnedIntent::read(r)?,intent_sha256:r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,observed_at:InstantValue::read(r)?,activation_version};command.validate()?;Ok(command)}
+    pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.validate()?;self.route.append(p)?;self.intent.append(p)?;p.extend(self.intent_sha256);self.observed_at.append(p);Ok(())}
+    pub(crate) fn read(r:&mut Cursor<'_>,activation_version:u64)->Result<Self,CodecError>{let command=Self{route:RouteBinding::read(r)?,intent:RenewOwnedIntent::read(r)?,intent_sha256:r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,observed_at:InstantValue::read(r)?,activation_version};command.validate()?;Ok(command)}
 }
 
 #[derive(Clone,Eq,PartialEq,Serialize,Deserialize)]
@@ -93,7 +93,7 @@ pub struct AnchorReceipt { pub execution_id:String,pub owner_id:String,pub owner
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub enum RenewalRejection { StaleRoute, WrongOwner, ExpiredIntent, Capacity, Conflict }
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
-pub enum TypedResponse { RenewOwned { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64, anchors:Vec<AnchorReceipt> }, Rejected { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64, reason:RenewalRejection } }
+pub enum TypedResponse { ControlApplied { applied_revision:u64 }, NotAdmitted { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64 }, RenewOwned { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64, anchors:Vec<AnchorReceipt> }, Rejected { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64, reason:RenewalRejection } }
 
 #[cfg(test)]
 pub(crate) fn fixture()->RenewOwnedCommand{

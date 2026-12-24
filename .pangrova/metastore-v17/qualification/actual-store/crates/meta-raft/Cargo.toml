@@ -15,3 +15,4 @@ futures-util.workspace = true
 tokio.workspace = true
 meta-protocol = { path = "../meta-protocol" }
 meta-storage = { path = "../meta-storage" }
+sha2.workspace = true

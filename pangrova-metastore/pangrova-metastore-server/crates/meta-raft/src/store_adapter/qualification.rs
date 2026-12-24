@@ -53,6 +53,22 @@ pub async fn verify_durable_log_and_stream<C:RaftTypeConfig,K:LogCodec<C>+Clone>
     assert!(!limited.is_empty());
     assert_eq!(limited.into_iter().next().unwrap().log_id(),initial[1]);
 
+    // An atomic stream begun before a later append must not include the
+    // new suffix even when its requested end was beyond the original tail.
+    {
+        let mut reader=store.get_log_reader().await;
+        let stream=reader.entries_stream(0..6).await;
+        pin_mut!(stream);
+        let extra=[LogIdOf::<C>::new(initial[3].leader_id.clone(),4),
+                   LogIdOf::<C>::new(initial[3].leader_id.clone(),5)];
+        append(&mut store,&extra).await?;
+        let actual:Vec<_>=stream.map(|entry|entry.map(|e|e.log_id())).collect::<Vec<_>>().await
+            .into_iter().collect::<Result<_,_>>()?;
+        assert_eq!(actual,initial);
+    }
+    store.truncate_after(Some(initial[3].clone())).await?;
+    assert_ids(&mut store,&initial).await?;
+
     // Actual reader and writer are independent handles on the same group.
     store.save_vote(&old_vote).await?;
     {
@@ -157,7 +173,8 @@ mod concrete {
     use meta_protocol::{
         command_model::{InstantValue,RenewOwnedCommand,RenewOwnedIntent,RouteBinding,TypedCommand,FEATURE_RENEW_OWNED},
         entry_model::EntryLimits,
-        storage_model::{MembershipLimits,STORAGE_FORMAT},
+        storage_model::MembershipLimits,
+        state_model::GroupPlacementIdentity,
     };
     use crate::codec::MetaConfig;
     use meta_storage::BatchLimits;
@@ -174,11 +191,10 @@ mod concrete {
             Self {root}
         }
         fn group(&self,name:&str)->(GroupDirectory,StorageIdentity) {
-            // Test identity is isolated and distinct; production placement's
-            // final canonical group identity still comes from the actual supervisor.
             let group=GroupDirectory::new(&self.root,OsStr::new(name)).unwrap();
-            let model=format!("isolated-native-s08-fixture:{name}");
-            (group,StorageIdentity::new(model.as_bytes(),STORAGE_FORMAT,256).unwrap())
+            let placement=GroupPlacementIdentity{cluster_incarnation:b"native-log-fixture".to_vec(),
+                group_id:name.as_bytes().to_vec(),node_id:0,storage_generation:1};
+            (group,crate::state_machine::physical_identity(&placement).unwrap())
         }
     }
     impl Drop for Fixture {

@@ -1,42 +1,50 @@
-# V17 actual S08 typed storage qualification (temporary harness)
+# V17 actual typed storage and state-machine qualification (temporary harness)
 
-This is one **qualification-only Cargo harness**, not a production workspace,
-new service, deployed storage authority, fallback, or second implementation.
-Each package [lib] path references the actual intended source under
-`pangrova-metastore/pangrova-metastore-server/crates`: the pure typed
-meta-protocol model (no OpenRaft dependency), actual four-CF meta-storage,
-and actual meta-raft codec/log adapter. No source copies are maintained in
-this harness. Retire the temporary manifests when the single actual product
-workspace is activated after the design gates; do not maintain two workspaces.
+This is one qualification-only Cargo harness, not a production workspace,
+new service, deployed authority, fallback or second implementation. Each
+package [lib] path references the actual intended source under
+pangrova-metastore/pangrova-metastore-server/crates: pure typed meta-protocol,
+actual four-CF meta-storage, and actual meta-raft codec, log and state machine.
+No duplicate source is maintained here. Retire the temporary manifests when
+the original product workspace is activated; no old runtime/codec is supported.
 
-The lock was derived from the already approved R0 lock by an offline Cargo
-resolution, then verified using locked metadata: 92 registry packages all
-exact version/source/checksum members of the R0 registry lock, with 88 actual
-selected Linux x86_64 archives independently SHA-256 verified. The workflow
-repeats the lock and actual archive checks and uses exact Rust 1.98.1,
-OpenRaft 0.10.2, RocksDB 0.25.0 and its 11.8.1 static native source.
+Previous exact source b0b1f2c356742db8df83559dd2b3f093f311922c really completed
+the linked Linux x86_64 storage/log qualification in GitHub job 159474252512,
+artifact 17771989550, actual 27/27 zero failed/ignored/filtered and all 12
+mandatory named tests. That evidence predates this combined successor.
 
-Run from the repository root:
-```sh
-cargo test --manifest-path .pangrova/metastore-v17/qualification/actual-store/Cargo.toml --locked --workspace --lib -- --test-threads=1
-```
-This requires a genuine linked RocksDB C++ build and libclang headers. The
-one Linux hosted job checks all actual crate tests and exactly one pass
-for each mandatory physical and concrete typed native test. Its scope
-selection does not run duplicate native builds on unrelated synchronizations.
-No product runtime or existing R0/Validation gate is changed.
+The successor uses the same approved R0 registry lock subset: exact
+92 registry packages and 88 selected Linux archives independently
+checksum-verified. The new state snapshot artifact code uses the already
+approved sha2 package; no new registry package or provider. Exact selected
+Rust 1.98.1, OpenRaft 0.10.2, RocksDB 0.25.0/static native source11.8.1.
 
-Locally reviewed actual split: pure model 7/7 executed, physical identity/batch
-6/6 executed, original actual selected writer concrete codec 11/11 executed
-before the import-only model split, production/test metadata for all intended
-crates with -D warnings zero, qualification input/result parser 3/3.
-The concrete native log tests are genuine GroupDb+actual MetaConfig+sole typed
-Entry codec with exact canonical durable bytes, independent vote and destructive
-stream invalidation, zero/MAX IDs, actual callback success/error, reopen,
-interior-hole quarantine, and membership/normal-command feature mismatch.
-They have been typechecked but **not linked or executed locally**. Earlier
-R0 native-library smoke on Linux is separate. Hosted linked results are still
-required, and even a green result here does not qualify the full S08/S09
-state machine, snapshots, service lifecycle, or official OpenRaft Suite and
-ApplicationSuite. Those must extend this same actual source/qualification
-path after the real typed application/snapshot adapter exists.
+Run:
+cargo test --manifest-path .pangrova/metastore-v17/qualification/actual-store/Cargo.toml --locked --workspace --lib --no-fail-fast -- --test-threads=1
+
+Requires genuine linked native RocksDB and libclang headers. The single
+Linux hosted job executes all actual library tests. The gate checks every
+named directed physical/typed/native/ApplicationSuite test exactly once.
+The actual unmodified upstream Storage Suite result is printed separately
+and a failure of either suite or Cargo fails the entire gate. This suite
+contains direct sparse state-machine setup for recovery scenarios; V17
+production actual strict initial-zero/contiguous committed apply remains
+mandatory. If the upstream fixture contract conflicts, preserve the actual
+reported failure and resolve only via explicit genuine fixture provisioning,
+not by weakening production or skipping applicable tests.
+
+The actual ApplicationSuite fixture uses an independently specified
+legitimate canonical typed initial snapshot installed through ordinary
+StateMachine.install_snapshot: route, clock, anchor, index and receipt budget.
+Membership then RenewOwned opA, exact replay, conflicting opA, opB, and
+capacity NotAdmitted opC are applied via actual sole owner; independent
+expected full logical records and responses include exact receipt deadlines,
+count/bytes and deterministic clock floor. No raw state bootstrap.
+
+Local successor evidence: exact selected compiler production/test metadata
+for all intended crates with -D warnings zero, pure model17/17, physical
+identity/batch/private-path8/8, independently expected application oracle
+plus actual codec5/5, actual qualification input/result parser3/3. The
+concrete linked state machine/snapshot/official suites in this successor
+remain unrun locally; actual hosted outcome is required. None of this
+establishes multi-node, production service readiness or migration cutover.

@@ -5,7 +5,7 @@ use crate::{
 use rocksdb::{ColumnFamily, DBRawIteratorWithThreadMode, DBRecoveryMode, Options, Snapshot, WriteBatch, WriteOptions, DB};
 use std::{
     fmt, fs, io,
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
+    sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc, Mutex},
 };
 
 #[derive(Debug)]
@@ -20,6 +20,7 @@ pub enum GroupError {
     Poisoned,
     LogOwnerClaimed,
     StateOwnerClaimed,
+    ReadViewCapacity,
     CommitOutcomeUnknown,
     IoUncertain(rocksdb::Error),
     DirectoryIo(io::Error),
@@ -34,6 +35,7 @@ impl fmt::Display for GroupError {
             Self::InvalidCurrent => f.write_str("missing or invalid RocksDB CURRENT"),
             Self::IteratorInvariant => f.write_str("inconsistent native ordered group iterator"),
             Self::Batch(err) => err.fmt(f),
+            Self::ReadViewCapacity => f.write_str("group pinned read-view count exhausted"),
             Self::StateOwnerClaimed => f.write_str("group already has a state-machine writer lifecycle"),
             Self::LogOwnerClaimed => f.write_str("group already has a log writer lifecycle"),
             Self::Poisoned => f.write_str("group storage unhealthy; reopen only through recovery owner"),
@@ -56,10 +58,13 @@ impl From<rocksdb::Error> for GroupError {
 
 struct Inner {
     db: DB,
+    identity: StorageIdentity,
+    directory: GroupDirectory,
     writer: Mutex<()>,
     failed: AtomicBool,
     log_owner_claimed: AtomicBool,
     state_owner_claimed: AtomicBool,
+    pinned_views: AtomicUsize,
     limits: BatchLimits,
 }
 
@@ -157,6 +162,39 @@ impl GroupDb {
         Ok(())
     }
 
+    /// Bind another typed adapter to the exact verified local placement of
+    /// this same handle. A wrong caller expectation is rejected without
+    /// mutating or poisoning an otherwise healthy group. A changed/missing
+    /// actual reserved identity after successful open quarantines the handle.
+    pub fn require_identity(&self, expected: &StorageIdentity) -> Result<(), GroupError> {
+        self.require_healthy()?;
+        if expected != &self.0.identity {return Err(GroupError::IdentityMismatch);}
+        if let Err(e)=verify_identity(&self.0.db,&self.0.identity) {
+            self.quarantine();
+            return Err(e);
+        }
+        self.require_healthy()
+    }
+
+    /// Trusted path is derived solely from the owned verified placement.
+    /// A missing/changed child on a live group fails closed, not recreated.
+    pub fn snapshot_directory(&self)->Result<std::path::PathBuf,GroupError> {
+        self.require_healthy()?;
+        let path=self.0.directory.validate_snapshot_directory().map_err(|e|{self.quarantine();GroupError::Identity(e)})?;
+        self.require_healthy()?;
+        Ok(path)
+    }
+
+    /// Conservative quiescence of all physical ReadViews. Only the actual
+    /// state owner may use this after durably switching the active selector
+    /// under its mutation gate. A later ReadView sees the new selector.
+    pub fn read_views_drained(&self)->Result<bool,GroupError> {
+        self.require_healthy()?;
+        let drained=self.0.pinned_views.load(Ordering::Acquire)==0;
+        self.require_healthy()?;
+        Ok(drained)
+    }
+
     /// Only an explicit authorized provisioning action may invoke this method.
     /// Existing or incomplete directories are never reused or deleted.
     pub fn create_new(
@@ -172,8 +210,9 @@ impl GroupDb {
         batch.put_cf(hard, IDENTITY_KEY, identity.canonical());
         batch.put_cf(hard, FORMAT_KEY, identity.format());
         db.write_opt(batch, &synchronous_write_options())?;
+        directory.create_snapshot_directory()?;
         directory.sync_parent()?;
-        Ok(Self::from_db(db, limits))
+        Ok(Self::from_db(db, identity.clone(),directory.clone(), limits))
     }
 
     /// Ordinary restart/recovery never enables RocksDB create-if-missing
@@ -184,6 +223,7 @@ impl GroupDb {
         limits: BatchLimits,
     ) -> Result<Self, GroupError> {
         directory.validate_existing_directory()?;
+        directory.validate_snapshot_directory()?;
         let current = fs::symlink_metadata(directory.path().join("CURRENT"))
             .map_err(GroupError::DirectoryIo)?;
         if !current.is_file() || current.file_type().is_symlink() {
@@ -205,12 +245,13 @@ impl GroupDb {
         // operator; there is no client-supplied path authority.
         let db = DB::open_cf(&options(false), directory.path(), Family::NAMES)?;
         verify_identity(&db, identity)?;
-        Ok(Self::from_db(db, limits))
+        directory.validate_snapshot_directory()?;
+        Ok(Self::from_db(db, identity.clone(),directory.clone(), limits))
     }
 
-    fn from_db(db: DB, limits: BatchLimits) -> Self {
+    fn from_db(db: DB, identity: StorageIdentity, directory: GroupDirectory, limits: BatchLimits) -> Self {
         Self(Arc::new(Inner {
-            db, writer: Mutex::new(()), failed: AtomicBool::new(false), log_owner_claimed: AtomicBool::new(false), state_owner_claimed: AtomicBool::new(false), limits,
+            db, identity, directory, writer: Mutex::new(()), failed: AtomicBool::new(false), log_owner_claimed: AtomicBool::new(false), state_owner_claimed: AtomicBool::new(false), pinned_views:AtomicUsize::new(0), limits,
         }))
     }
 
@@ -287,9 +328,13 @@ impl GroupDb {
     /// barrier; the original caller must qualify the applied and route fence.
     pub fn read_view(&self) -> Result<ReadView<'_>, GroupError> {
         self.require_healthy()?;
+        // Count before acquiring the native snapshot. If a selector switch
+        // races snapshot acquisition, the old generation cannot be collected
+        // while the counted snapshot might still see it.
+        let pin=ReadPin::acquire(self)?;
         let snapshot = self.0.db.snapshot();
         self.require_healthy()?;
-        Ok(ReadView { owner: self, snapshot })
+        Ok(ReadView { owner: self, snapshot, _pin:pin })
     }
 }
 
@@ -338,9 +383,23 @@ pub struct OrderedCursor<'view, 'db> {
     finished: bool,
 }
 
+struct ReadPin<'a>(&'a GroupDb);
+impl<'a> ReadPin<'a> {
+    fn acquire(db:&'a GroupDb)->Result<Self,GroupError>{
+        db.0.pinned_views.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1))
+            .map_err(|_|GroupError::ReadViewCapacity)?;
+        Ok(Self(db))
+    }
+}
+impl Drop for ReadPin<'_> {
+    fn drop(&mut self){self.0.0.pinned_views.fetch_sub(1,Ordering::AcqRel);}
+}
 pub struct ReadView<'a> {
     owner: &'a GroupDb,
+    // Rust drops struct fields in declaration order. The native snapshot is
+    // released BEFORE the read pin decrements; never declare the pin first.
     snapshot: Snapshot<'a>,
+    _pin: ReadPin<'a>,
 }
 
 impl<'db> ReadView<'db> {
@@ -616,6 +675,70 @@ mod tests {
         assert_eq!(reopened.read(Family::State, b"state").unwrap().unwrap(), result);
         assert_eq!(reopened.read(Family::Auxiliary, b"receipt").unwrap().unwrap(), result);
         assert_eq!(reopened.read(Family::Auxiliary, b"applied").unwrap().unwrap(), b"2");
+    }
+
+    #[test]
+    fn same_group_snapshot_directory_reopens_and_never_repairs_missing() {
+        let root=TestRoot::new("snapshot-placement");
+        let d=directory(&root,"a");let identity=identity(b"group-a");
+        let db=GroupDb::create_new(&d,&identity,limits()).unwrap();
+        let snapshots=db.snapshot_directory().unwrap();
+        assert_eq!(snapshots,d.path().join("meta-snapshots"));
+        let artifact=snapshots.join("fixture-canonical-artifact");
+        fs::write(&artifact,b"immutable snapshot fixture").unwrap();
+        drop(db);
+        let db=GroupDb::open_existing(&d,&identity,limits()).unwrap();
+        assert_eq!(db.snapshot_directory().unwrap(),snapshots);
+        assert_eq!(fs::read(&artifact).unwrap(),b"immutable snapshot fixture");
+        drop(db);
+        // Deliberately remove only our own empty test child; ordinary open
+        // must not recreate it or retrieve from an alternative root.
+        fs::remove_file(&artifact).unwrap();
+        fs::remove_dir(&snapshots).unwrap();
+        assert!(GroupDb::open_existing(&d,&identity,limits()).is_err());
+        assert!(!snapshots.exists());
+    }
+
+    #[test]
+    fn read_view_quiescence_waits_until_actual_snapshot_drop() {
+        let root=TestRoot::new("snapshot-quiescence");
+        let d=directory(&root,"a");
+        let db=GroupDb::create_new(&d,&identity(b"group-a"),limits()).unwrap();
+        let clone=db.clone();
+        assert!(db.read_views_drained().unwrap());
+        let old=db.read_view().unwrap();
+        assert!(!clone.read_views_drained().unwrap());
+        let later=clone.read_view().unwrap();
+        let mut batch=AtomicBatch::new(limits());
+        batch.put(Family::State,b"selected",b"new").unwrap();
+        db.commit(batch).unwrap();
+        assert_eq!(old.read(Family::State,b"selected").unwrap(),None);
+        drop(old);
+        assert!(!db.read_views_drained().unwrap());
+        drop(later);
+        assert!(db.read_views_drained().unwrap());
+        let current=clone.read_view().unwrap();
+        assert_eq!(current.read(Family::State,b"selected").unwrap(),Some(b"new".to_vec()));
+        assert!(!db.read_views_drained().unwrap());
+        drop(current);
+        assert!(db.read_views_drained().unwrap());
+    }
+
+    #[test]
+    fn typed_placement_binding_rechecks_actual_reserved_identity() {
+        let root=TestRoot::new("typed-placement-binding");
+        let d=directory(&root,"a");
+        let expected=identity(b"group-a");
+        let db=GroupDb::create_new(&d,&expected,limits()).unwrap();
+        assert!(db.require_identity(&expected).is_ok());
+        assert!(matches!(db.require_identity(&identity(b"group-b")),Err(GroupError::IdentityMismatch)));
+        assert!(db.check_healthy().is_ok());
+        // In the deliberately isolated physical fixture only, bypass the
+        // reserved-key AtomicBatch guard to model corrupt persisted identity.
+        let hard=family(&db.0.db,Family::HardState).unwrap();
+        db.0.db.put_cf(hard,IDENTITY_KEY,b"corrupt").unwrap();
+        assert!(matches!(db.require_identity(&expected),Err(GroupError::IdentityMismatch)));
+        assert!(matches!(db.check_healthy(),Err(GroupError::Poisoned)));
     }
 
     #[test]

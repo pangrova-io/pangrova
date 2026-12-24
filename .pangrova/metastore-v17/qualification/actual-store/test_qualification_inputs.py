@@ -25,24 +25,52 @@ MANDATORY=(
     "qualification::concrete::actual_concrete_native_membership_command_bytes_and_feature_fence",
     "actual_typed_entry_roundtrip_key_and_feature_fences",
     "library_advanced_log_vote_lossless",
+    "group::tests::typed_placement_binding_rechecks_actual_reserved_identity",
+    "group::tests::same_group_snapshot_directory_reopens_and_never_repairs_missing",
+    "group::tests::read_view_quiescence_waits_until_actual_snapshot_drop",
+    "identity::tests::snapshot_child_is_private_exclusive_and_never_repaired_on_open",
+    "batch::tests::state_adapter_worst_case_physical_coverage_is_exact",
+    "state_machine::native_qualification::original_quality_parent_unique_rejects_invalid_snapshot_before_selector",
+    "state_machine::native_qualification::reopen_missing_reverse_owner_index_refuses_before_serving",
+    "state_machine::native_qualification::actual_stream_gap_never_skips_committed_effect",
+    "state_machine::native_qualification::retired_generation_waits_for_actual_old_pinned_view",
+    "state_machine::native_qualification::exact_snapshot_install_replay_does_not_allocate_next_generation",
+    "state_machine::native_qualification::mismatched_scope_receipt_occupancy_refuses_snapshot_without_selector_change",
+    "state_machine::native_qualification::unobserved_committed_receipt_reopens_and_exact_replay_does_not_extend",
+    "renewal_case::tests::actual_canonical_seed_and_independent_application_workload_oracle",
+    "official_suite::concrete::actual_official_openraft_application_suite",
 )
+OFFICIAL_STORAGE="official_suite::concrete::actual_unmodified_official_openraft_storage_suite"
 
 def verify_test_log(text):
-    # Concrete test names may be nested in the actual crate path, but
-    # every exact suffix must be present once and only once as successful.
     lines=text.splitlines()
-    for name in MANDATORY:
+    def observations(name):
         pattern=re.compile(r"^test (?:[A-Za-z_][A-Za-z0-9_]*::)*"+re.escape(name)+r" \.\.\. (.+)$")
-        observed=[m.group(1) for line in lines if (m:=pattern.fullmatch(line))]
-        if observed!=["ok"]:
-            raise ValueError(f"actual mandatory test {name}: observed {observed!r}")
+        return [m.group(1) for line in lines if (m:=pattern.fullmatch(line))]
+    problems=[]
+    passed=0
+    for name in MANDATORY:
+        observed=observations(name)
+        if observed==["ok"]:
+            passed+=1
+        else:
+            problems.append(f"actual mandatory test {name}: observed {observed!r}")
+    print(f"actual named directed/native/application qualification tests: {passed}/{len(MANDATORY)}")
+    # Report the unmodified upstream result separately. Its known sparse
+    # recovery-fixture semantics may conflict with strict production apply;
+    # actual failure remains visible and fails the whole qualification.
+    official=observations(OFFICIAL_STORAGE)
+    print(f"unmodified official OpenRaft Storage Suite: {official!r}")
+    if official!=["ok"]:
+        problems.append(f"unmodified official Storage Suite not qualified: {official!r}")
     summaries=[line for line in lines if line.startswith("test result:")]
     if not summaries:
-        raise ValueError("missing actual Cargo test summaries")
+        problems.append("missing actual Cargo test summaries")
     for line in summaries:
         if not re.fullmatch(r"test result: ok\. \d+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in .+",line):
-            raise ValueError("unqualified test summary: "+line)
-    print(f"actual named native/typed qualification tests: {len(MANDATORY)}/{len(MANDATORY)}")
+            problems.append("unqualified test summary: "+line)
+    if problems:
+        raise ValueError("; ".join(problems))
 
 class QualificationInputs(unittest.TestCase):
     def test_exact_subset(self):
@@ -51,13 +79,14 @@ class QualificationInputs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 lock_subset.verify_subset({("a","1"):"x"},bad)
     def test_actual_named_results(self):
-        good="\n".join(f"test actual::{name} ... ok" for name in MANDATORY)
-        summary="\ntest result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s"
+        good="\n".join(f"test actual::{name} ... ok" for name in (*MANDATORY,OFFICIAL_STORAGE))
+        summary=f"\ntest result: ok. {len(MANDATORY)+1} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s"
         verify_test_log(good+summary)
         for bad in (good.replace(MANDATORY[0], "unrelated"),
                     good.replace("... ok","... ignored",1),
                     good+"\n"+good.splitlines()[0],
-                    good+summary.replace("0 ignored","1 ignored")):
+                    good+summary.replace("0 ignored","1 ignored"),
+                    good.replace(OFFICIAL_STORAGE+" ... ok",OFFICIAL_STORAGE+" ... FAILED")):
             with self.assertRaises(ValueError):
                 verify_test_log(bad+summary)
     def test_select_exact_inputs(self):
