@@ -1307,7 +1307,12 @@ The bucket must exceed the tolerance and meet that original size contract.
 The driver needs the original explicit resource/spill admission and requires
 successful Flight EOF, physical drain and actual qualified Worker query
 profiles. It records the distinct observed Worker identities rather than
-assuming that two deployed Workers both participated. Use the same original
+assuming that two deployed Workers both participated. Pass
+`--require-cross-worker-halo` with the original time bucket to require physical
+FINISHED TemporalMatch output on at least two distinct Workers in the selected
+attempts of each halo query. A scan, losing retry or registered Worker alone
+is not evidence; a smaller input may correctly fail this stronger admission.
+Use the same original
 data and compare the mapping digest for an independent process replay.
 Inspect the original tables before recovery; preparation never replaces a
 table and verification never writes new tables.

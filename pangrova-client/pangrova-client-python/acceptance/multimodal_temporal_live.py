@@ -50,7 +50,35 @@ def encode_events(reference, observations):
     return ref, obs, dictionaries["sample_id"], hashlib.sha256(payload).hexdigest()
 
 
-def _read(client, sql, limit, *, workers=None):
+def _selected_temporal_workers(profile):
+    """Count only accepted successful physical attempts that produced TemporalMatch rows."""
+    keys = ("stageId", "partitionId", "planEpoch", "attemptId", "taskId")
+
+    def identity(item):
+        if (type(item) is not dict or any(type(item.get(key)) is not int or item[key] < 0 for key in keys[:-1])
+                or type(item.get("taskId")) is not str or not item["taskId"]):
+            raise RuntimeError("Missing exact temporal attempt identity")
+        return tuple(item[key] for key in keys)
+
+    graph = profile.get("executionGraph")
+    if type(graph) is not dict or type(graph.get("selectedAttempts")) is not list:
+        raise RuntimeError("Actual selected temporal attempt evidence unavailable")
+    selected = {identity(attempt) for attempt in graph["selectedAttempts"]}
+    if not selected:
+        raise RuntimeError("Actual selected temporal attempt evidence unavailable")
+    active = set()
+    for attempt in profile["attempts"]:
+        if (identity(attempt) not in selected or attempt.get("reportState") != "FINISHED"
+                or type(attempt.get("operators")) is not list):
+            continue
+        if any(type(operator) is dict and operator.get("operatorType") == "TemporalMatch"
+               and type(operator.get("outputRows")) is int and operator["outputRows"] > 0
+               for operator in attempt["operators"]):
+            active.add(attempt["workerId"])
+    return active
+
+
+def _read(client, sql, limit, *, workers=None, require_temporal_workers=False):
     rows = []
     with client.submit(sql) as query:
         with query.batches() as stream:
@@ -72,6 +100,12 @@ def _read(client, sql, limit, *, workers=None):
             used = {attempt["workerId"] for attempt in profile["attempts"]}
             if not used or not used <= workers:
                 raise RuntimeError("Temporal result used an unqualified Worker")
+            if require_temporal_workers:
+                used = _selected_temporal_workers(profile)
+                if len(used) < 2:
+                    raise RuntimeError("Two selected TemporalMatch Workers required for this halo query")
+        elif require_temporal_workers:
+            raise ValueError("Qualified Workers are required for cross-Worker halo evidence")
         return query.query_id, rows, sorted(used)
 
 
@@ -125,7 +159,9 @@ def _match_sql(left, right, tolerance, mode, bucket_ns):
 
 
 def verify_live(factory, reference_table, observation_table, reference_snapshot, observation_snapshot,
-                reference, observations, tolerance, workers, *, expected_mapping_sha256, bucket_ns=None):
+                reference, observations, tolerance, workers, *, expected_mapping_sha256, bucket_ns=None, require_cross_worker_halo=False):
+    if require_cross_worker_halo and (bucket_ns is None or len(workers) < 2):
+        raise ValueError("Cross-Worker halo qualification needs a bucket and at least two qualified Workers")
     ref, obs, ranks, digest = encode_events(reference, observations)
     if (type(expected_mapping_sha256) is not str
             or re.fullmatch("[0-9a-f]{64}", expected_mapping_sha256) is None or digest != expected_mapping_sha256):
@@ -148,7 +184,10 @@ def verify_live(factory, reference_table, observation_table, reference_snapshot,
     evidence = []
     for (mode, bucket), sql in zip(variants, sqls):
         with factory() as client:
-            query_id, rows, used = _read(client, sql, len(ref), workers=workers)
+            if require_cross_worker_halo and bucket is not None:
+                query_id, rows, used = _read(client, sql, len(ref), workers=workers, require_temporal_workers=True)
+            else:
+                query_id, rows, used = _read(client, sql, len(ref), workers=workers)
         decoded = []
         for row in rows:
             if (set(row) != set(_RESULT) or type(row["reference_id"]) is not int
@@ -164,8 +203,11 @@ def verify_live(factory, reference_table, observation_table, reference_snapshot,
         decoded.sort(key=lambda row: row["reference_id"].encode("utf-8"))
         if decoded != align(reference, observations, tolerance, mode=mode):
             raise ValueError("Actual ASOF Flight result differs from the independent original oracle")
-        evidence.append({"mode": mode, "bucket_ns": bucket, "query_id": query_id, "workers_observed": used,
-                         "rows": len(decoded)})
+        proof = {"mode": mode, "bucket_ns": bucket, "query_id": query_id, "workers_observed": used,
+                 "rows": len(decoded)}
+        if require_cross_worker_halo and bucket is not None:
+            proof["worker_evidence"] = "selected-finished-temporal-match-output-v1"
+        evidence.append(proof)
     return {"qualification": "live-bounded-original-temporal-oracle-v1", "source_mapping_sha256": digest,
             "reference_rows": len(ref), "observation_rows": len(obs), "reference_table": names[0],
             "observation_table": names[1], "reference_snapshot": reference_snapshot,
@@ -184,6 +226,8 @@ def main():
     parser.add_argument("--observation-snapshot")
     parser.add_argument("--tolerance-ns", type=int)
     parser.add_argument("--bucket-ns", type=int)
+    parser.add_argument("--require-cross-worker-halo", action="store_true",
+                        help="Require two selected, finished TemporalMatch Workers with positive output per bucket query")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     reference, observations = _read_json(args.reference), _read_json(args.observations)
@@ -201,7 +245,8 @@ def main():
         parser.error("verify requires both committed snapshots, prepare mapping digest, tolerance and a new private report")
     evidence = verify_live(connect, args.reference_table, args.observation_table, args.reference_snapshot,
                            args.observation_snapshot, reference, observations, args.tolerance_ns, ids,
-                           expected_mapping_sha256=args.expected_mapping_sha256, bucket_ns=args.bucket_ns)
+                           expected_mapping_sha256=args.expected_mapping_sha256, bucket_ns=args.bucket_ns,
+                           require_cross_worker_halo=args.require_cross_worker_halo)
     evidence.update(git_revision=deployment["gitRevision"], image_digest=deployment["imageDigest"])
     descriptor = os.open(args.report, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as output:

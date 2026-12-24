@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <limits>
+#include <optional>
 #include <random>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 #include "capabilities/temporal/TemporalObservationIndex.h"
@@ -76,6 +79,63 @@ TEST(TemporalObservationIndexTest, MatchesExhaustiveIndependentOracleAcrossSorte
       }
     }
   }
+}
+
+TEST(TemporalObservationIndexTest, PerHomeHaloMatchesCompleteIndependentOracle) {
+  std::mt19937_64 generator(517);
+  std::vector<TemporalObservation> observations;
+  for (uint64_t index = 0; index < 350; ++index) {
+    observations.push_back({{{static_cast<int64_t>(index % 4), static_cast<int64_t>((index / 4) % 2)},
+                            static_cast<int64_t>(generator() % 1001) - 500},
+                            static_cast<int64_t>(index % 7), static_cast<int64_t>(index), index});
+  }
+
+  constexpr int64_t width = 50;
+  constexpr int64_t tolerance = 12;
+  size_t comparisons = 0;
+  // Compare each independently ordered home interval with the complete input
+  // oracle. This exercises the selector, not the physical shuffle or planner.
+  for (int64_t bucket = -10; bucket <= 10; ++bucket) {
+    const auto start = bucket * width;
+    std::vector<TemporalObservation> halo;
+    for (const auto& observation : observations) {
+      if (observation.event.time_ns >= start - tolerance &&
+          observation.event.time_ns < start + width + tolerance) {
+        halo.push_back(observation);
+      }
+    }
+    std::shuffle(halo.begin(), halo.end(), generator);
+    TemporalObservationIndex index(halo, 2, observations.size());
+    for (int64_t tick = start; tick < start + width; ++tick) {
+      for (int64_t group = 0; group < 4; ++group) {
+        for (int64_t subgroup = 0; subgroup < 2; ++subgroup) {
+          const std::vector<int64_t> key{group, subgroup};
+          for (auto mode : {TemporalLookupMode::kAtOrBefore, TemporalLookupMode::kNearest}) {
+            std::optional<std::tuple<int64_t, int64_t, int64_t, int64_t, uint64_t>> best;
+            for (const auto& observation : observations) {
+              if (observation.event.group != key) {
+                continue;
+              }
+              const auto delta = observation.event.time_ns - tick;
+              if (delta < -tolerance || delta > tolerance ||
+                  (mode == TemporalLookupMode::kAtOrBefore && delta > 0)) {
+                continue;
+              }
+              auto rank = std::make_tuple(delta < 0 ? -delta : delta, observation.event.time_ns,
+                                          observation.sequence, observation.id, observation.source_row);
+              if (!best || rank < *best) {
+                best = rank;
+              }
+            }
+            const auto expected = best ? std::optional<uint64_t>{std::get<4>(*best)} : std::nullopt;
+            EXPECT_EQ(index.find({key, tick}, mode, tolerance), expected);
+            ++comparisons;
+          }
+        }
+      }
+    }
+  }
+  EXPECT_EQ(comparisons, size_t{16800});
 }
 
 TEST(TemporalObservationIndexTest, HotTimestampKeepsCanonicalWinnerAndChecksCancellationDuringOrdering) {

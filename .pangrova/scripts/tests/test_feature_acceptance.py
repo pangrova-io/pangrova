@@ -247,6 +247,45 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write()
         self.assertEqual(compute_status(), "observed-local")
 
+    def test_each_temporal_v2_qualification_requires_its_own_native_case_and_runtime(self):
+        expected = {
+            "Temporal V2 original two-worker completion and hot group": (
+                "RemoteShuffleSqlCoalescingE2ETest",
+                "temporalV2RequiresEveryOriginalMatchProducerAndSupportsAHotGroupBeyondV1"),
+            "Temporal V2 time halo splits one hot group": (
+                "RemoteShuffleSqlCoalescingE2ETest",
+                "temporalV2TimeHaloSplitsOneHotGroupWithoutDuplicatingOrMissingReferences"),
+            "Temporal V2 incomplete publication failure": (
+                "RemoteShuffleSqlCoalescingE2ETest",
+                "temporalV2CoordinatorLossCannotPublishAnUncommittedMatchCohort"),
+            "Temporal V2 untouched compute recovery": (
+                "OriginalRemoteResultRecoveryE2ETest",
+                "sameAuthenticatedRetryRecoversOnlyUntouchedTemporalV2BucketsUnderSuccessorFence"),
+        }
+        mapped = {feature: (suite, method) for feature, _, suite, method, _ in capture.FEATURES
+                  if feature in expected}
+        self.assertEqual(mapped, expected)
+
+        def statuses():
+            return {row["feature"]: row["status"] for row in capture.matrix(self.args)["features"]
+                    if row["feature"] in expected}
+
+        for feature, (suite, method) in expected.items():
+            with self.subTest(feature=feature):
+                self.name = capture.PACKAGE + suite
+                self.path = self.root / f"TEST-{self.name}.xml"
+                self.method = method
+                self.write()
+                self.assertEqual(statuses(), {name: "observed-local" if name == feature else "not-run"
+                                              for name in expected})
+                self.write(outcome="skipped")
+                self.assertEqual(statuses()[feature], "skipped")
+                self.write(roles=["coordinator", "local-worker-1", "cli"])
+                self.assertEqual(statuses()[feature], "unverified-topology")
+                self.write(runtime="f" * 64)
+                self.assertEqual(statuses()[feature], "different-runtime")
+                self.path.unlink()
+
     def test_lance_btree_publication_requires_its_own_native_case(self):
         self.name = capture.PACKAGE + "IndependentLancePartitionDatasetE2ETest"
         self.path = self.root / f"TEST-{self.name}.xml"

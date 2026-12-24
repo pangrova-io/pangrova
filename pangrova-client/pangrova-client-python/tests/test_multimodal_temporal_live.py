@@ -148,3 +148,178 @@ class TemporalLiveCaseTest(TestCase):
             else:
                 with self.assertRaises((ValueError, RuntimeError)):
                     live._read(client, "SELECT 1", limit, workers=self.workers)
+
+    def test_strict_cross_worker_halo_uses_only_selected_finished_temporal_output_attempts(self):
+        def attempt(worker, partition, *, state="FINISHED", operator="TemporalMatch", output=1, retry=0):
+            return {"stageId": 1, "partitionId": partition, "planEpoch": 2, "attemptId": retry,
+                    "taskId": f"task-{partition}-{retry}", "workerId": worker, "reportState": state,
+                    "operators": [{"operatorType": operator, "outputRows": output}]}
+
+        def selected(task):
+            return {key: task[key] for key in ("stageId", "partitionId", "planEpoch", "attemptId", "taskId")}
+
+        first, second = attempt("w1", 1), attempt("w2", 2)
+        base = {"attempts": [first, second], "executionGraph": {"selectedAttempts": [selected(first), selected(second)]}}
+        self.assertEqual(live._selected_temporal_workers(base), {"w1", "w2"})
+        lost = attempt("w2", 2, retry=1)
+        for other, selection in (
+                (attempt("w2", 2, operator="TableScan"), selected(second)),
+                (attempt("w2", 2, output=0), selected(second)),
+                (attempt("w2", 2, state="CANCELLED"), selected(second)),
+                (lost, selected(second)),
+                (attempt("w1", 2), selected(second))):
+            with self.subTest(other=other, selection=selection):
+                self.assertEqual(live._selected_temporal_workers(
+                    {"attempts": [first, other], "executionGraph": {"selectedAttempts": [selected(first), selection]}}),
+                    {"w1"})
+        with self.assertRaises(RuntimeError):
+            live._selected_temporal_workers({"attempts": [first, second]})
+
+    def test_strict_halo_checks_each_bucket_variant_and_never_uses_baseline_or_source_worker_union(self):
+        calls = []
+        factory, base, queries, _ = self.fixture()
+
+        def read(client, sql, limit, *, workers=None, require_temporal_workers=False):
+            calls.append(require_temporal_workers)
+            query, rows, used = base(client, sql, limit, workers=workers)
+            if require_temporal_workers and "MODE NEAREST" in sql:
+                raise RuntimeError("Two selected TemporalMatch Workers required")
+            return query, rows, used
+
+        digest = live.encode_events(self.reference, self.observations)[3]
+        args = (factory, *self.names, *self.snapshots, self.reference, self.observations, 5, self.workers)
+        with patch.object(live, "_read", side_effect=read):
+            with self.assertRaisesRegex(RuntimeError, "Two selected TemporalMatch"):
+                live.verify_live(*args, expected_mapping_sha256=digest, bucket_ns=10,
+                                 require_cross_worker_halo=True)
+        self.assertEqual(calls, [False, False, False, False, True, True])
+        queries.clear()
+        with patch.object(live, "_read", side_effect=read):
+            with self.assertRaisesRegex(ValueError, "bucket"):
+                live.verify_live(*args, expected_mapping_sha256=digest, require_cross_worker_halo=True)
+        self.assertEqual(queries, [])
+
+    def test_strict_read_checks_actual_profile_and_returns_only_qualified_temporal_workers(self):
+        import pyarrow as pa
+
+        class Stream(list):
+            terminal_status = SimpleNamespace(state="FINISHED")
+
+        batch = pa.record_batch([pa.array([7], type=pa.int64())], names=["x"])
+        attempts = [
+            {"workerId": worker, "stageId": 2, "partitionId": position,
+             "taskId": f"task-{position}", "planEpoch": 1, "attemptId": 0, "reportState": "FINISHED",
+             "operators": [{"operatorType": operator, "outputRows": 1}]}
+            for position, (worker, operator) in enumerate((("w1", "TemporalMatch"), ("w2", "TemporalMatch"),
+                                                           ("w3", "TableScan")))
+        ]
+        keys = ("stageId", "partitionId", "planEpoch", "attemptId", "taskId")
+        profile = {"queryId": "q", "success": True, "telemetryAvailable": True, "attempts": attempts,
+                   "executionGraph": {"selectedAttempts": [{key: task[key] for key in keys} for task in attempts]}}
+
+        @contextmanager
+        def batches():
+            yield Stream([batch])
+
+        query = SimpleNamespace(query_id="q", batches=batches, wait=lambda _: SimpleNamespace(drained=True),
+                                profile=lambda: profile)
+
+        @contextmanager
+        def submit(_):
+            yield query
+
+        client = SimpleNamespace(submit=submit)
+        self.assertEqual(live._read(client, "SELECT 1", 1, workers={"w1", "w2", "w3"},
+                                    require_temporal_workers=True), ("q", [{"x": 7}], ["w1", "w2"]))
+        # A selected scan on a separate Worker cannot establish a two-Worker temporal join.
+        attempts[1]["operators"][0]["operatorType"] = "TableScan"
+        with self.assertRaisesRegex(RuntimeError, "Two selected TemporalMatch"):
+            live._read(client, "SELECT 1", 1, workers={"w1", "w2", "w3"}, require_temporal_workers=True)
+
+    def test_strict_halo_over_real_tls_rest_and_arrow_flight_with_fixture_profile(self):
+        import pyarrow as pa
+        from pangrova import Client
+        from test_client import CoordinatorFixture, coordinator
+        from test_flight import result_server, streaming_status
+        from urllib.parse import urlsplit
+
+        root = Path(__file__).resolve().parents[3]
+        tls = root / "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls"
+        cert, key = tls / "localhost-cert.pem", tls / "localhost-key.pem"
+        ref, obs, ranks, digest = live.encode_events(self.reference, self.observations)
+        queries = []
+        source_schema = pa.schema([(column, pa.int64()) for column in live._COLUMNS])
+        result_schema = pa.schema([("reference_id", pa.int64()), ("candidate_id", pa.int64()),
+                                   ("delta_ns", pa.int64()), ("missing", pa.bool_())])
+
+        for only_one_temporal in (False, True):
+            with self.subTest(only_one_temporal=only_one_temporal), result_server(
+                    (cert.read_bytes(), key.read_bytes())) as server:
+                queries.clear()
+                fixture = CoordinatorFixture()
+                profiles = {}
+
+                def responder(method, path, body):
+                    path = urlsplit(path).path
+                    if path == "/v1/query/submit":
+                        sql = body["query"]
+                        queries.append(sql)
+                        fixture.query_id = f"temporal-fixture-{len(queries)}"
+                        server.eof.clear()
+                        join = "LEFT ASOF JOIN" in sql
+                        if join:
+                            mode = "nearest" if "MODE NEAREST" in sql else "past"
+                            answer = align(self.reference, self.observations, 5, mode=mode)
+                            rows = [{**item, "reference_id": ranks[item["reference_id"]],
+                                     "candidate_id": ranks.get(item["candidate_id"])} for item in answer]
+                            schema = result_schema
+                        else:
+                            rows = [dict(zip(live._COLUMNS, item)) for item in (
+                                obs if "observations" in sql else ref)]
+                            schema = source_schema
+                        server.schema = schema
+                        server.batches = pa.Table.from_pylist(rows, schema=schema).to_batches(max_chunksize=1)
+                        attempts = [
+                            {"stageId": 1, "partitionId": position, "planEpoch": 2, "attemptId": 0,
+                             "taskId": f"{fixture.query_id}-partition-{position}", "workerId": worker,
+                             "reportState": "FINISHED", "operators": [{"operatorType": operator, "outputRows": 1}]}
+                            for position, (worker, operator) in enumerate((
+                                ("w1", "TemporalMatch" if join else "TableScan"),
+                                ("w2", "TableScan" if only_one_temporal or not join else "TemporalMatch")))]
+                        fields = ("stageId", "partitionId", "planEpoch", "attemptId", "taskId")
+                        profiles[fixture.query_id] = {
+                            "queryId": fixture.query_id, "success": True, "telemetryAvailable": True,
+                            "attempts": attempts, "executionGraph": {
+                                "selectedAttempts": [{field: task[field] for field in fields} for task in attempts]}}
+                        return 200, fixture.receipt(body)
+                    if path.endswith("/state"):
+                        status = streaming_status(fixture, server)
+                        status["result_endpoint"].update(host="localhost", protocol="grpc+tls")
+                        return 200, status
+                    if path.endswith("/json"):
+                        if not server.eof.is_set():
+                            raise AssertionError("Profile must follow original physical Flight EOF")
+                        return 200, profiles[fixture.query_id]
+                    if path == "/v1/server/info":
+                        return 200, {"api_version": 2, "min_api_version": 2}
+                    raise AssertionError((method, path))
+                fixture.override = responder
+
+                with coordinator(fixture, (str(cert), str(key))) as url:
+                    def factory():
+                        return Client(url, ca_file=str(cert), flight_ca_file=str(cert), query_timeout=5.0)
+
+                    args = (factory, *self.names, *self.snapshots, self.reference, self.observations, 5, self.workers)
+                    if only_one_temporal:
+                        with self.assertRaisesRegex(RuntimeError, "Two selected TemporalMatch"):
+                            live.verify_live(*args, expected_mapping_sha256=digest, bucket_ns=10,
+                                             require_cross_worker_halo=True)
+                        self.assertEqual(len(queries), 5)
+                    else:
+                        result = live.verify_live(*args, expected_mapping_sha256=digest, bucket_ns=10,
+                                                  require_cross_worker_halo=True)
+                        self.assertEqual(len(queries), 6)
+                        self.assertEqual([entry.get("worker_evidence") for entry in result["queries"]],
+                                         [None, None, "selected-finished-temporal-match-output-v1",
+                                          "selected-finished-temporal-match-output-v1"])
+                    self.assertEqual(len(server.tickets), len(queries))
