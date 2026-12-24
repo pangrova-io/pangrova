@@ -404,16 +404,24 @@ public final class LanceBlobCandidateCodec {
                 || !result.getInventorySha256().equals(inventory.getInventorySha256())
                 || !result.getPhysicalSchemaSha256().equals(inventory.getPhysicalSchemaSha256())
                 || !result.getSemanticSchemaSha256().equals(inventory.getSemanticSchemaSha256())
-                || result.getRows() != inventory.getRows() || !LanceBlobStageEvidence.qualifiedField(inventory)
-                || result.getFieldRowsCount() != inventory.getBlobFieldIdsCount()) {
+                || result.getRows() != inventory.getRows()) {
             throw new IllegalArgumentException(
                     "SDK candidate observation differs from its original retained selection");
+        }
+        requireOriginalFieldRows(inventory, result);
+        return result;
+    }
+
+    /** The original V1 field witness must remain exact during both observation and parent replay. */
+    static void requireOriginalFieldRows(LanceBlobStageInventory inventory, LanceBlobCandidateObserveResult result) {
+        if (!LanceBlobStageEvidence.qualifiedField(inventory)
+                || result.getFieldRowsCount() != inventory.getBlobFieldIdsCount()) {
+            throw new IllegalArgumentException("SDK candidate field rows differ from the original inventory field");
         }
         var field = result.getFieldRows(0);
         if (!field.hasFieldId() || field.getFieldId() != inventory.getBlobFieldIds(0)
                 || field.getRowsSha256().size() != 32 || !field.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("SDK candidate field rows differ from the original inventory field");
         }
-        return result;
     }
 }

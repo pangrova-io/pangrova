@@ -77,7 +77,7 @@ public final class LanceBlobAppendParent {
                     || !MessageDigest.isEqual(originalObservation, observation.toByteArray())
                     || !inventory.getUnknownFields().asMap().isEmpty()
                     || !observation.getUnknownFields().asMap().isEmpty()
-                    || !observation.getSdkJoined() || !LanceBlobStageEvidence.qualifiedField(inventory)
+                    || !observation.getSdkJoined()
                     || inventory.getVersion() != accepted.version()
                     || !inventory.getPublicationIntentSha256().equals(ByteString.copyFrom(
                             java.util.HexFormat.of().parseHex(accepted.membershipId())))
@@ -87,13 +87,10 @@ public final class LanceBlobAppendParent {
                     || !observation.getInventorySha256().equals(inventory.getInventorySha256())
                     || !observation.getSemanticSchemaSha256().equals(inventory.getSemanticSchemaSha256())
                     || !observation.getPhysicalSchemaSha256().equals(inventory.getPhysicalSchemaSha256())
-                    || !inventory.getPhysicalSchemaSha256().equals(ByteString.copyFrom(accepted.schemaSha256()))
-                    || observation.getFieldRowsCount() != 1
-                    || !observation.getFieldRows(0).hasFieldId()
-                    || observation.getFieldRows(0).getFieldId() != inventory.getBlobFieldIds(0)
-                    || observation.getFieldRows(0).getRowsSha256().size() != 32) {
+                    || !inventory.getPhysicalSchemaSha256().equals(ByteString.copyFrom(accepted.schemaSha256()))) {
                 throw new IllegalArgumentException("Blob APPEND requires the original observed V289 parent");
             }
+            LanceBlobCandidateCodec.requireOriginalFieldRows(inventory, observation);
             var retained = LancePartitionReadReceipts.newBuilder()
                     .setManifest(NativeDatasetReadReceiptCodec.encodeObject(accepted.datasetUri(), closure.manifest()))
                     .setSelectedMembershipSha256(NativeDatasetReadReceiptCodec.checksum(
