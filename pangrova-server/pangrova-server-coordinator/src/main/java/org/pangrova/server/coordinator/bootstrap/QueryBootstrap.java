@@ -144,6 +144,7 @@ final class QueryBootstrap {
     private final PostgresGenerationStores artifactStores;
 
     private WorkerManager workerManager;
+    private WorkerRegistry workerRegistry;
     private QueryManager queryManager;
     private final QueryAuditServices queryAuditServices;
     private java.util.concurrent.ExecutorService asyncSubmitExecutor;
@@ -581,7 +582,7 @@ final class QueryBootstrap {
         var runtimeFactory = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
                 config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
                 queryAuditServices.auditService(), queryAuditServices.operatorStatsRegistry()));
-        WorkerRegistry workerRegistry = runtimeFactory.createWorkerRegistry();
+        workerRegistry = runtimeFactory.createWorkerRegistry();
         workerManager = new WorkerManager(
                 config.workerSuspectThresholdMs(), config.workerDeadThresholdMs(), workerRegistry,
                 new org.pangrova.coordination.api.membership.WorkerShuffleDeployment(config.shuffleMode().name(),
@@ -1276,6 +1277,9 @@ final class QueryBootstrap {
     }
 
     WorkerManager workerManager() { return workerManager; }
+    WorkerRegistry workerRegistry() {
+        return java.util.Objects.requireNonNull(workerRegistry, "Worker registry not initialized");
+    }
     AuditEventEmitter auditEmitter() { return auditEmitter; }
     org.pangrova.persistence.query.api.commit.WriteCommitJournal writeCommitJournal() { return writeCommitJournal; }
     MetricsProvider metricsProvider() {
