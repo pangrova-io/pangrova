@@ -24,11 +24,17 @@ final class JdbcSourceRevisionCleanup {
             + "exact_revision_provider,exact_revision_scope_sha256,exact_revision_key,exact_revision_version,"
             + "winner_write_sha256";
 
+    // ABORTED is only the durable admission barrier, not evidence that an issued sibling
+    // preparation has physically exited. Keep the existing overlapping-path veto until drain.
     private static final String LIVE_SIBLING = """
             SELECT 1 FROM managed_source_objects other JOIN managed_source_publications p
                 ON p.fingerprint=other.fingerprint
             CROSS JOIN (VALUES (CAST(? AS text),CAST(? AS text))) AS reserved(dataset_uri,bucket_prefix)
-            WHERE p.fingerprint<>o.fingerprint AND p.state<>'ABORTED' AND other.deleted_at IS NULL
+            WHERE p.fingerprint<>o.fingerprint AND other.deleted_at IS NULL
+                AND (p.state<>'ABORTED' OR EXISTS (
+                    SELECT 1 FROM managed_source_prepare_invocations invocation
+                    WHERE invocation.fingerprint=p.fingerprint AND invocation.state<>'DRAINED'
+                ))
                 AND (
                     (other.relative_path=o.relative_path AND p.dataset_uri=reserved.dataset_uri)
                     OR (starts_with(p.dataset_uri,reserved.bucket_prefix)

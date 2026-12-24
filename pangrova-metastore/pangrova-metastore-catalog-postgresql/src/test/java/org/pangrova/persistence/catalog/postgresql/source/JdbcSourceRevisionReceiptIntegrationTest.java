@@ -372,13 +372,72 @@ class JdbcSourceRevisionReceiptIntegrationTest {
         }
         assertThat(JdbcSourceObjectCleanup.reserve(connection, reservation, true)).isEmpty();
 
+        issueSiblingPreparation(connection, sibling);
         try (var abort = connection.prepareStatement(
                 "UPDATE managed_source_publications SET state='ABORTED' WHERE fingerprint=?")) {
             abort.setString(1, siblingFingerprint);
             assertThat(abort.executeUpdate()).isOne();
         }
+        assertThat(JdbcSourceObjectCleanup.reserve(connection, reservation, true)).isEmpty();
+        drainSiblingPreparation(connection, sibling);
         assertThat(JdbcSourceObjectCleanup.reserve(connection, reservation, true).orElseThrow().cleanupId())
                 .isEqualTo(batch.cleanupId());
+    }
+
+    @Test
+    void abortedOverlappingSiblingCannotAuthorizeCleanupBeforeActualPreparationDrain() throws Exception {
+        exerciseAbortedSiblingDrain(MigratedPostgres.create());
+    }
+
+    static void exerciseAbortedSiblingDrain(DataSource source) throws Exception {
+        var fixture = seedCleanupRegistrationCompetition(source);
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            var sibling = fixture.incoming();
+            registerCompetingSidecar(connection, sibling, "shared-version");
+            issueSiblingPreparation(connection, sibling);
+            try (var abort = connection.prepareStatement(
+                    "UPDATE managed_source_publications SET state='ABORTED' WHERE fingerprint=?")) {
+                abort.setString(1, sibling.fingerprint());
+                assertThat(abort.executeUpdate()).isOne();
+            }
+            connection.commit();
+            // Original abort barrier does not revoke a physically issued preparation's custody.
+            assertThat(JdbcSourceObjectCleanup.reserve(connection, fixture.retiring(), true)).isEmpty();
+            drainSiblingPreparation(connection, sibling);
+            connection.commit();
+            var claim = JdbcSourceObjectCleanup.reserve(connection, fixture.retiring(), true).orElseThrow();
+            assertThat(claim.exactRevisions()).singleElement().satisfies(revision ->
+                    assertThat(revision.versionId()).isEqualTo("shared-version"));
+            connection.rollback();
+        }
+    }
+
+    private static void issueSiblingPreparation(Connection connection, SourcePublicationReservation sibling)
+            throws SQLException {
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO managed_source_prepare_invocations (invocation_id,fingerprint,execution_id,page_index,
+                    after_path,worker_endpoint,request_sha256,issued_owner_id,issued_owner_incarnation,
+                    issued_owner_token,state,response_sha256,issued_at,drained_at)
+                VALUES(repeat('d',32),?,?,0,'','worker',decode(repeat('ab',32),'hex'),
+                    'coordinator','process',1,'ISSUED',NULL,clock_timestamp(),NULL)
+                """)) {
+            insert.setString(1, sibling.fingerprint());
+            insert.setString(2, sibling.executionId());
+            assertThat(insert.executeUpdate()).isOne();
+        }
+    }
+
+    private static void drainSiblingPreparation(Connection connection, SourcePublicationReservation sibling)
+            throws SQLException {
+        try (var update = connection.prepareStatement("""
+                UPDATE managed_source_prepare_invocations SET state='DRAINED',
+                    response_sha256=decode(repeat('ab',32),'hex'),drained_at=clock_timestamp()
+                WHERE fingerprint=? AND invocation_id=repeat('d',32)
+                """)) {
+            update.setString(1, sibling.fingerprint());
+            assertThat(update.executeUpdate()).isOne();
+        }
     }
 
     @Test
