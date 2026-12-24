@@ -50,7 +50,6 @@ import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.query.api.session.StageImportWritePermit;
 import org.pangrova.query.runtime.QueryManager;
@@ -228,16 +227,16 @@ final class StageImportRuntime implements AutoCloseable {
             throw new IllegalStateException("Displaced FILE retirement requires the original terminal Stage job");
         }
         var manifest = job.manifest().orElseThrow();
-        var anchors = new JdbcExecutionAnchorStore(deps.source());
-        // A fresh durable lease only: do not borrow a cached live or recovery owner from another execution path.
-        var owner = anchors.tryAcquire(manifest.executionId(), deps.config().coordinatorId(),
-                deps.coordination().getLocalIncarnation(), DISPLACED_RETIREMENT_LEASE)
+        // Only a fresh grant from the same selected process authority: never adopt any cached/live owner.
+        var lease = deps.coordination().acquireFreshExecution(manifest.executionId(), deps.config().coordinatorId(),
+                DISPLACED_RETIREMENT_LEASE)
                 .orElseThrow(() -> new IllegalStateException("Original Stage job already has a live owner"));
         try {
+            var owner = lease.anchor();
             UUID candidate = selection.apply(manifest, owner);
             return reclaimDisplaced(role, manifest, candidate, actor, owner);
         } finally {
-            anchors.release(owner);
+            lease.close();
         }
     }
 

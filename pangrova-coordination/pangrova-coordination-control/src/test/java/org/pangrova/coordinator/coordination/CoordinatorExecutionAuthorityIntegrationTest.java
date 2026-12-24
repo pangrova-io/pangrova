@@ -49,6 +49,79 @@ class CoordinatorExecutionAuthorityIntegrationTest {
     }
 
     @Test
+    void freshStageRetirementUsesSelectedBackendAndCannotAdoptOrReleaseOtherOwner() throws Exception {
+        var source = SharedPostgresContainer.migratedDataSource("fresh_stage_retirement");
+        var backend = new JdbcExecutionAnchorStore(source);
+        var peer = new JdbcExecutionAnchorStore(source);
+        Duration leaseDuration = Duration.ofSeconds(30);
+        try (var authority = new CoordinatorExecutionAuthority(backend, "local", "local-process",
+                    Duration.ofMinutes(2));
+                var ha = new HighAvailabilityCoordinationService(new InMemoryDistributedLease(), backend)) {
+            ha.bindExecutionAuthority(authority);
+            ha.start("local");
+            assertThat(ha.acquireQueryOwnership("stage-cached", "local")).isTrue();
+            var cached = ha.requireExecutionAnchor("stage-cached");
+            assertThat(ha.acquireFreshExecution(cached.executionId(), "local", leaseDuration)).isEmpty();
+            assertThat(backend.current(cached.executionId())).contains(cached);
+            assertThat(ha.releaseQueryOwnership(cached.executionId(), "local")).isTrue();
+            assertThatThrownBy(() -> ha.acquireFreshExecution("stage-new", "other", leaseDuration))
+                    .isInstanceOf(IllegalStateException.class);
+            try (var fresh = ha.acquireFreshExecution("stage-new", "local", leaseDuration).orElseThrow()) {
+                var original = fresh.anchor();
+                assertThat(Duration.between(original.acquiredAt(), original.expiresAt())).isEqualTo(leaseDuration);
+                assertThat(peer.current(original.executionId())).contains(original);
+                assertThatThrownBy(() -> ha.requireExecutionAnchor(original.executionId()))
+                        .isInstanceOf(IllegalStateException.class);
+                assertThat(ha.acquireFreshExecution(original.executionId(), "local", leaseDuration)).isEmpty();
+                assertThat(peer.tryAcquire(original.executionId(), "other", "peer-process", leaseDuration)).isEmpty();
+                // A displaced token's exact release must not change the newly acquired predecessor owner.
+                assertThat(authority.yield(original)).isTrue();
+                var successor = peer.tryAcquire(original.executionId(), "other", "peer-process", leaseDuration)
+                        .orElseThrow();
+                assertThat(successor.fencingToken()).isGreaterThan(original.fencingToken());
+                fresh.close();
+                assertThat(peer.current(original.executionId())).contains(successor);
+                assertThat(peer.release(successor)).isTrue();
+            }
+            try (var fresh = ha.acquireFreshExecution("stage-clean", "local", leaseDuration).orElseThrow()) {
+                assertThat(peer.current("stage-clean")).contains(fresh.anchor());
+            }
+            assertThat(peer.current("stage-clean")).isEmpty();
+        }
+    }
+
+    @Test
+    void freshExecutionRequiresBoundAuthorityInsteadOfMemoryFallback() {
+        try (var ha = new HighAvailabilityCoordinationService(new InMemoryDistributedLease(),
+                new org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore())) {
+            assertThatThrownBy(() -> ha.acquireFreshExecution("stage-new", "local", Duration.ofSeconds(30)))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("bound process authority");
+        }
+    }
+
+    @Test
+    void freshAuthorityRejectsUnrelatedReturnedExecutionBeforeWork() {
+        var memory = new org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore();
+        var backend = (org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore)
+                java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                        new Class<?>[]{org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore.class},
+                        (proxy, method, args) -> {
+                            if ("tryAcquire".equals(method.getName())) {
+                                var now = java.time.Instant.now();
+                                return Optional.of(new org.pangrova.execution.api.ownership.ExecutionAnchor(
+                                        "unrelated", "local", "process", 1L, now, now.plusSeconds(30)));
+                            }
+                            return method.invoke(memory, args);
+                        });
+        try (var authority = new CoordinatorExecutionAuthority(backend, "local", "process", Duration.ofMinutes(2));
+                var ha = new HighAvailabilityCoordinationService(new InMemoryDistributedLease(), backend)) {
+            ha.bindExecutionAuthority(authority);
+            assertThatThrownBy(() -> ha.acquireFreshExecution("stage", "local", Duration.ofSeconds(30)))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("different execution");
+        }
+    }
+
+    @Test
     void authoritativeReadPropagatesUnavailableBackendRatherThanReportingAbsent() {
         var source = (DataSource) java.lang.reflect.Proxy.newProxyInstance(
                 getClass().getClassLoader(), new Class<?>[]{DataSource.class},

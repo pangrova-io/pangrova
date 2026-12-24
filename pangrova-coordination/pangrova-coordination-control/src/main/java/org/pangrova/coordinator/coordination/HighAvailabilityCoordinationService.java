@@ -245,6 +245,40 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
         return ownership.acquire(queryId, coordinatorId, requireLocalIncarnation());
     }
 
+    /** Fresh standalone operation grant from the already bound durable process authority, never the query cache. */
+    @org.pangrova.common.api.annotation.Internal
+    public Optional<FreshExecutionLease> acquireFreshExecution(String executionId, String coordinatorId,
+            Duration duration) {
+        var authority = processAuthority;
+        if (authority == null || !authority.coordinatorId().equals(coordinatorId)
+                || !authority.incarnation().equals(requireLocalIncarnation())) {
+            throw new IllegalStateException("Fresh execution requires the exact bound process authority");
+        }
+        return authority.acquireNew(executionId, duration).map(anchor -> new FreshExecutionLease(authority, anchor));
+    }
+
+    /** Only releases the exact fresh grant produced above; cannot be constructed from an arbitrary cached anchor. */
+    @org.pangrova.common.api.annotation.Internal
+    public static final class FreshExecutionLease implements AutoCloseable {
+        private final CoordinatorExecutionAuthority authority;
+        private final ExecutionAnchor anchor;
+        private final AtomicBoolean closeStarted = new AtomicBoolean();
+
+        private FreshExecutionLease(CoordinatorExecutionAuthority authority, ExecutionAnchor anchor) {
+            this.authority = authority;
+            this.anchor = anchor;
+        }
+
+        public ExecutionAnchor anchor() { return anchor; }
+
+        @Override public void close() {
+            if (closeStarted.compareAndSet(false, true)) {
+                // One exact release attempt, never automatic retry or a new acquisition after an unknown result.
+                authority.release(anchor);
+            }
+        }
+    }
+
     /** Acquires a query grant carrying the catalog revision observed by the backend. */
     public Optional<org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore.QueryAcquisition>
             acquireQueryOwnership(String queryId, String coordinatorId, String tenantId) {
