@@ -172,6 +172,25 @@ mod concrete {
                 uniqueness_records:128,uniqueness_bytes:2*1024*1024},
         }
     }
+    // The root backup transfer now retains the bounded canonical manifest
+    // while an original PUT is active. A root-enabled fixture must admit
+    // that actual canonical envelope and its full scan / GC mutation, not
+    // merely the small cells used by a particular test.
+    fn root_fixture_caps(mut c:Config)->Config{
+        use meta_protocol::{receipt_archive_model::root_backup,state_model,storage_model::max_encoded_envelope_bytes};
+        let key=state_model::max_state_key_bytes();
+        let value=state_model::max_state_value_bytes().unwrap()
+            .max(max_encoded_envelope_bytes(c.apply.max_receipt_bytes).unwrap())
+            .max(max_encoded_envelope_bytes(64*1024).unwrap())
+            .max(root_backup::max_encoded_bytes().unwrap());
+        let record=key.checked_add(value).unwrap();
+        let mutation=key.checked_mul(2).unwrap().checked_add(value).unwrap();
+        c.snapshot.max_value_bytes=c.snapshot.max_value_bytes.max(value);
+        c.apply.scan_bytes=c.apply.scan_bytes.max(record);
+        c.runtime.stage_bytes=c.runtime.stage_bytes.max(mutation);
+        c.runtime.gc_bytes=c.runtime.gc_bytes.max(mutation);
+        c
+    }
     pub(super) async fn create(fresh:FreshGroup,c:Config,permits:Arc<Semaphore>)->io::Result<(GroupDb,StateMachine)>{
         StateMachine::create_new(&fresh.directory,&fresh.placement,c.log.batch,c.entry,c.apply,c.snapshot,c.runtime,permits).await
     }
@@ -290,6 +309,17 @@ mod concrete {
         use openraft::RaftSnapshotBuilder;
         let mut c=config();c.entry.supported_features|=FEATURE_ROOT_DIRECTORY;c.snapshot.supported_features=c.entry.supported_features;
         c.snapshot.max_records=256;c.snapshot.max_stream_bytes=4*1024*1024;c.runtime.max_inactive_records=512;c.runtime.max_inactive_bytes=8*1024*1024;c.runtime.uniqueness_records=512;c.runtime.uniqueness_bytes=4*1024*1024;c.runtime.artifact_bytes=16*1024*1024;
+        // Original root-enabled configuration really failed before opening
+        // the physical test owner. Keep that explicit negative coverage.
+        {
+            let insufficient=c;
+            let permits=Arc::new(Semaphore::new(2));let factory_permits=permits.clone();
+            let rejected=NativeSuiteBuilder::new(CanonicalLogCodec::new(insufficient.entry),insufficient.log,permits,
+                move|fresh|create(fresh,insufficient,factory_permits.clone())).unwrap();
+            let failure=rejected.build_fresh().await.err().expect("old root fixture capacity must be denied");
+            assert!(failure.to_string().contains("snapshot configuration cannot cover canonical admitted state and complete uniqueness proof"));
+        }
+        c=root_fixture_caps(c);
         let permits=Arc::new(Semaphore::new(2));let factory_permits=permits.clone();
         let builder=NativeSuiteBuilder::new(CanonicalLogCodec::new(c.entry),c.log,permits,move|fresh|create(fresh,c,factory_permits.clone())).unwrap();
         let(cluster,group)=builder.fixture_scope();let case=RenewalCase::new(cluster,group);
