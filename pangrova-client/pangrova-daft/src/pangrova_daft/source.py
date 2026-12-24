@@ -11,7 +11,7 @@ from pangrova.integrations._reader import (discover_physical_shards, open_comple
                                            open_shard_batches)
 
 from ._bridge import pull_batches
-from ._projection import projected_columns, require_supported_pushdowns
+from ._projection import native_scan_columns, projected_columns
 
 _DAFT_VERSION = "0.7.26"
 
@@ -115,8 +115,9 @@ class DatasetSource(DataSource):
         return _schema(self._arrow_schema)
 
     async def get_tasks(self, pushdowns):
-        require_supported_pushdowns(pushdowns)
-        columns = projected_columns(self._selection.projection, pushdowns.columns)
+        # The native ScanTask owns its final predicate evaluation/projection.
+        # This is the input schema it needs, not a second filtered data path.
+        columns = native_scan_columns(self._selection.projection, pushdowns)
         output = pa.schema([self._arrow_schema.field(n) for n in columns],
                            metadata=self._arrow_schema.metadata)
         _schema(output)

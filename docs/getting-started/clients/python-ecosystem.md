@@ -165,8 +165,13 @@ Qualified physical members use `discover_physical_sources` one bounded original
 member page at a time. They retain the exact authorized source schema, project
 locally, and require the member to exhaust within budget. Metadata continuation
 and successful Daft execution are not durable application acknowledgments.
-Unsupported predicate/partition/limit/aggregate and zero-column requests
-fail rather than silently discarding a residual. Unsupported Arrow schema
+Native Daft residual predicates retain the original authorized predicate
+columns in each scan input, even when the final projection omits them. Daft's
+pinned native Python scan evaluator applies those predicates before final
+projection; this is not Pangrova SQL predicate pushdown. Low-level tasks yield
+native residual inputs, not completed filtered results. Unknown predicate
+columns, partition filters, limit/aggregate and zero-column requests fail
+rather than silently discarding a required operation. Unsupported Arrow schema
 conversion fails rather than silently coercing types.
 
 The official Daft 0.7.26 optional distributed runner declares Ray versions

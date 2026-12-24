@@ -171,6 +171,38 @@ class DaftContractTests(unittest.TestCase):
                     return [task async for task in source.get_tasks(Pushdowns(columns=["secret"]))]
                 asyncio.run(bad_tasks())
 
+    def test_native_residual_uses_authorized_hidden_column_in_both_modes(self):
+        import daft
+        schema = pa.schema([("a", pa.int64()), ("b", pa.int64())])
+        factory = WorkerClientFactory("my_worker", "factory")
+        budget = ReadBudget(10, 4096, 4, 2, 10)
+        versions = (DatasetSourceVersion("c.s.src", "ICEBERG", "1"),)
+        ordered = MaterializedDatasetManifest("c", "s", "d", 1, "a"*64, "b"*64, "order-v1",
+            ("a", "b"), 4, 9999999999999, versions)
+        snapshot = SnapshotDatasetManifest("c", "s", "snp", 1, "c"*64, "d"*64, ("a", "b"),
+            9999999999999, versions)
+        selections = (InputSelection(ordered, "MATERIALIZED", ("a", "b"), budget, 0, 4),
+                      InputSelection(snapshot, "SNAPSHOT", ("a", "b"), budget))
+        @contextmanager
+        def reader(factory, shard):
+            self.assertEqual(shard.selection.projection, ("a", "b"))
+            batch = pa.RecordBatch.from_arrays([pa.array([1, 2, 3, 4]), pa.array([50, None, 20, 10])], schema=schema)
+            yield iter([(0, 4, batch)])
+        for selection in selections:
+            source = DatasetSource(selection, factory, schema)
+            async def tasks(push):
+                return [task async for task in source.get_tasks(push)]
+            predicate = daft.col("b") < 30
+            task, = asyncio.run(tasks(Pushdowns(columns=["a"], filters=predicate)))
+            self.assertEqual(tuple(task._output_schema.names), ("a", "b"))
+            with self.assertRaisesRegex(ValueError, "outside the authorized selection"):
+                asyncio.run(tasks(Pushdowns(columns=["a"], filters=daft.col("secret") == 1)))
+            with patch("pangrova_daft.source.open_shard_batches", reader):
+                self.assertEqual(source.read().where(predicate).select("a").to_pydict(), {"a": [3, 4]})
+                self.assertEqual(source.read().where(daft.col("b").is_null()).select("a").to_pydict(), {"a": [2]})
+                self.assertEqual(source.read().where(predicate & (daft.col("a") > 3)).select("a").to_pydict(), {"a": [4]})
+                self.assertEqual(source.read().where(daft.col("b") < 0).select("a").to_pydict(), {"a": []})
+
 
 if __name__ == "__main__":
     unittest.main()

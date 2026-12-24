@@ -20,8 +20,33 @@ def projected_columns(original, requested):
 
 
 def require_supported_pushdowns(pushdowns):
-    # For 0.7.26, the optimizer may discard Filter when no strict residual
-    # provider is implemented. These operations must never be ignored.
+    # Partition pruning, global limits and aggregation have a different
+    # execution contract. Never silently consume them as regular row reads.
     if any(getattr(pushdowns, key) is not None for key in
-           ("filters", "partition_filters", "limit", "aggregation")):
-        raise NotImplementedError("Dataset predicate/limit/aggregate pushdown not qualified")
+           ("partition_filters", "limit", "aggregation")):
+        raise NotImplementedError("Dataset partition/limit/aggregate pushdown not qualified")
+    if pushdowns.filters is not None and not callable(getattr(pushdowns, "filter_required_column_names", None)):
+        raise NotImplementedError("Native Dataset residual predicate unavailable")
+
+
+def native_scan_columns(original, pushdowns):
+    """Exact authorized scan input for Daft's native residual evaluator.
+
+    Pinned 0.7.26 read_pyfunc_into_table_iter applies its ScanTask filters
+    before materialized-schema projection. A task must preserve the predicate
+    fields even when the final requested output omits them. We neither evaluate
+    a second expression nor claim Pangrova server-side predicate pushdown.
+    """
+    require_supported_pushdowns(pushdowns)
+    output = projected_columns(original, pushdowns.columns)
+    if pushdowns.filters is None:
+        return output
+    try:
+        required = pushdowns.filter_required_column_names()
+    except Exception as failure:
+        raise NotImplementedError("Native Dataset residual predicate columns unavailable") from failure
+    if (type(required) is not set or any(type(name) is not str for name in required)
+            or not required.issubset(original)):
+        raise ValueError("Predicate references columns outside the authorized selection")
+    wanted = set(output) | required
+    return tuple(name for name in original if name in wanted)

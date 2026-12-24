@@ -95,6 +95,59 @@ class DaftTlsSourceTest(unittest.TestCase):
         self.assertGreater(rest.opened, 0)
         self.assertEqual(closed, rest.opened)
 
+    def test_native_residual_predicate_retains_hidden_exact_tls_column(self):
+        import daft
+        import pyarrow.flight as fl
+        path, flight_type, rest_type = _load_fixture()
+        cert, key = path / "tls/localhost-cert.pem", path / "tls/localhost-key.pem"
+        base = 1 << 53
+        ids = [base + i for i in (1, 2, 3, 4, 5, 6)]
+        quality = [None, 0, 7, -2, None, 9]
+        schema = pa.schema([("id", pa.int64()), ("quality", pa.int64())])
+
+        class PredicateFlight(flight_type):
+            def do_get(self, context, ticket):
+                self.calls += 1
+                prefix, start, stop = ticket.ticket.decode().split(":")
+                if prefix != "fixture-range-ticket":
+                    raise ValueError("unexpected fixture ticket")
+                lo, hi = int(start), int(stop)
+                return fl.RecordBatchStream(pa.Table.from_arrays([
+                    pa.array(ids[lo:hi], type=pa.int64()),
+                    pa.array(quality[lo:hi], type=pa.int64())], schema=schema))
+
+        flight = PredicateFlight((cert.read_bytes(), key.read_bytes()))
+        thread = Thread(target=flight.serve)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(flight.shutdown)
+        rest = rest_type(flight, tls=(str(cert), str(key)))
+        self.addCleanup(rest.close)
+        rest.manifest.update(columns=["id", "quality"], splitRowCounts={"all": 6})
+        rest.segments = [(0, 3, 48 << 20), (3, 6, 48 << 20)]
+        with rest.client("framework-token") as client:
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        selection = InputSelection(manifest, "MATERIALIZED", ("id", "quality"),
+                                   ReadBudget(6, 1024 * 1024, 8, 2, 30), 0, 6)
+        source = DatasetSource(selection, WorkerClientFactory(__name__, "_fixture_connect"), schema, partitions=2)
+        with patch(__name__ + "._fixture_connect", side_effect=lambda: rest.client("framework-token")):
+            for expression, expected in ((daft.col("quality") > 0, [ids[2], ids[5]]),
+                                         (daft.col("quality").is_null(), [ids[0], ids[4]]),
+                                         ((daft.col("quality") >= 0) & (daft.col("id") >= ids[2]), [ids[2], ids[5]]),
+                                         (daft.col("quality") > 100, [])):
+                actual = source.read().where(expression).select("id").to_pydict()
+                self.assertEqual(set(actual), {"id"})
+                self.assertEqual(sorted(actual["id"]), expected)
+            before = rest.opened
+            with self.assertRaises(Exception):
+                source.read().where(daft.col("secret") == 1).select("id").to_pydict()
+            self.assertEqual(rest.opened, before)
+        opens = [event for event in rest.events if event[0] == "POST" and event[1].endswith("/open-range")]
+        self.assertGreater(len(opens), 0)
+        self.assertTrue(all(event[2]["columns"] == ["id", "quality"] for event in opens))
+        closes = sum(event[0] == "DELETE" and event[1].startswith("/v1/training-datasets/reads/") for event in rest.events)
+        self.assertEqual(closes, rest.opened)
+
     def test_original_variable_tensor_schema_preserved_or_explicitly_unqualified(self):
         from ecosystem_typed_fixture import configure_variable_snapshot
         path, flight_type, rest_type = _load_fixture()

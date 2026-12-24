@@ -35,6 +35,17 @@ class ProjectionContract(unittest.TestCase):
                 with self.assertRaises(NotImplementedError):
                     mod.require_supported_pushdowns(SimpleNamespace(**(neutral | {field: value})))
 
+    def test_residual_native_scan_keeps_only_authorized_predicate_fields(self):
+        neutral = dict(filters=None, partition_filters=None, limit=None, aggregation=None, columns=["a"])
+        self.assertEqual(mod.native_scan_columns(("a", "b", "c"), SimpleNamespace(**neutral)), ("a",))
+        for required, expected in [({"b"}, ("a", "b")), (set(), ("a",))]:
+            push = SimpleNamespace(**(neutral | {"filters": object(), "filter_required_column_names": lambda: required}))
+            self.assertEqual(mod.native_scan_columns(("a", "b", "c"), push), expected)
+        for required in ({"secret"}, {1}, ["b"]):
+            push = SimpleNamespace(**(neutral | {"filters": object(), "filter_required_column_names": lambda: required}))
+            with self.assertRaises(ValueError):
+                mod.native_scan_columns(("a", "b", "c"), push)
+
 
 if __name__ == "__main__":
     unittest.main()

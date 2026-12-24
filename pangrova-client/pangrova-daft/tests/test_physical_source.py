@@ -86,6 +86,32 @@ class DaftPhysicalTest(unittest.TestCase):
         self.assertEqual(events, [("open", a.start), ("close", a.start)]*2)
         self.assertEqual(a.start.confirmed_position, -1)
 
+    def test_native_residual_keeps_sparse_member_exact_then_projects(self):
+        import daft
+        selected = selection()
+        a = member(selected, "d")
+        source = DatasetSource(selected, FACTORY, SCHEMA, physical_shards=(a,))
+        expected = pa.record_batch([pa.array([10, 20, 30], type=pa.int64()),
+                                    pa.array([None, 1, 0], type=pa.int64())], schema=SCHEMA)
+        end = replace(a.start, confirmed_position=800, exhausted=True)
+        events = []
+
+        @contextmanager
+        def pages(factory, shard, checkpoint, schema):
+            self.assertEqual(shard, a)
+            self.assertEqual(schema, SCHEMA)
+            events.append("open")
+            try:
+                yield iter([(checkpoint, (expected,), end)])
+            finally:
+                events.append("close")
+
+        with patch("pangrova.integrations._reader.open_physical_shard_pages", pages):
+            actual = source.read().where(daft.col("value") > 0).select("sample").to_pydict()
+            self.assertEqual(actual, {"sample": [20]})
+        self.assertEqual(events, ["open", "close"])
+        self.assertEqual(a.start.confirmed_position, -1)
+
     def test_incomplete_member_cannot_silently_complete(self):
         selected = selection()
         a = member(selected, "d")
