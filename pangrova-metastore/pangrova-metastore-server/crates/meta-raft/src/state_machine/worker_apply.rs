@@ -1,0 +1,208 @@
+//! Worker typed stage of the sole StateMachine apply. No independent commit,
+//! clock, backend or response authority. Read exact current generation, stage
+//! compare preimages, state, quota, receipt and clock in the caller's batch.
+use std::io;
+use meta_storage::{AtomicBatch,BatchLimits,Family,ReadView};
+use meta_protocol::{
+ state_model::{self,ReceiptBudget,OperationReceipt},
+ storage_model::max_encoded_envelope_bytes,
+ worker_model::{self,WorkerCommand,WorkerInput,WorkerLeaseRecord,WorkerMember,WorkerOutcome,
+    WorkerReceipt,WorkerRegistrationRecord,WorkerRegistryBudget,WorkerRetiredIdentity,
+    MAX_WORKER_STATIC_PAYLOAD,MAX_WORKER_SMALL_PAYLOAD},
+};
+
+fn err(s:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
+fn ioerr(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
+fn prior(rev:u64,previous:Option<u64>)->io::Result<()>{
+ if rev>previous.unwrap_or(0){return Err(err("worker record revision exceeds selected applied boundary"))}Ok(())
+}
+fn compare(view:&ReadView<'_>,batch:&mut AtomicBatch,family:Family,key:&[u8])->io::Result<Option<Vec<u8>>>{
+ let raw=view.read(family,key).map_err(ioerr)?;
+ batch.compare(family,key,raw.as_deref()).map_err(ioerr)?;
+ Ok(raw)
+}
+fn required(view:&ReadView<'_>,batch:&mut AtomicBatch,family:Family,key:&[u8])->io::Result<Vec<u8>>{
+ compare(view,batch,family,key)?.ok_or_else(||err("provisioned worker scope is missing required record"))
+}
+
+/// Physical readiness for the committed policy. Not a logical quota, not a
+/// caller-selected policy. Insufficient local capacity must fail storage startup
+/// before the group accepts Worker command features; never choose a different
+/// logical outcome on different voters.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct WorkerApplyLimits { pub max_receipt_payload:usize }
+impl WorkerApplyLimits{
+ pub(crate) fn require_physical(self,limits:BatchLimits,membership_payload:usize)->io::Result<()>{
+  if self.max_receipt_payload<184{return Err(err("worker committed receipt capacity not serviceable"))}
+  let key=worker_model::max_worker_key_bytes().max(state_model::max_state_key_bytes());
+  let static_size=max_encoded_envelope_bytes(MAX_WORKER_STATIC_PAYLOAD).map_err(ioerr)?;
+  let small=max_encoded_envelope_bytes(MAX_WORKER_SMALL_PAYLOAD.max(self.max_receipt_payload).max(membership_payload)).map_err(ioerr)?;
+  let value=static_size.max(small);
+  // Two actual large registration records (old compare and new put);
+  // all other exact compares/writes are small, including original outer
+  // generation, progress, membership and activation checks.
+  let entries=32usize;
+  let bytes=entries.checked_mul(key).and_then(|n|n.checked_add(static_size.checked_mul(2)?))
+    .and_then(|n|n.checked_add(small.checked_mul(entries-2)?)).ok_or_else(||err("worker physical batch bound overflow"))?;
+  if !limits.covers(entries,key,value,bytes){return Err(err("physical group batch cannot serve worker committed policy"))}Ok(())
+ }
+ fn require_budget(self,budget:&ReceiptBudget)->io::Result<()>{
+  if budget.max_receipt_payload<184||usize::try_from(budget.max_receipt_payload).map_err(ioerr)?>self.max_receipt_payload {
+   return Err(err("local physical capacity cannot serve committed worker receipt policy"))
+  }Ok(())
+ }
+}
+
+/// No view read, state change or clock floor update is performed after stale
+/// route. An existing operation receipt is read by the same shared operation
+/// key and exact typed decoder; there is no second ledger or fallback.
+pub(crate) fn stage_worker(view:&ReadView<'_>,generation:u64,command:&WorkerCommand,
+ revision:u64,previous:Option<u64>,batch:&mut AtomicBatch,limits:WorkerApplyLimits)->io::Result<WorkerReceipt>{
+ command.validate().map_err(ioerr)?;
+ let scope=&command.intent.scope_id;
+ let route_key=state_model::route_key(generation,scope).map_err(ioerr)?;
+ let Some(route_raw)=compare(view,batch,Family::State,&route_key)? else{
+  return WorkerReceipt::stale_route(command,revision).map_err(ioerr)
+ };
+ let(route_rev,route,activation)=state_model::decode_route(&route_raw).map_err(ioerr)?;prior(route_rev,previous)?;
+ if route.scope_id!=*scope{return Err(err("durable route key/scope mismatch"))}
+ if route!=command.route||activation!=command.activation_version{
+  return WorkerReceipt::stale_route(command,revision).map_err(ioerr)
+ }
+ let clock_key=state_model::clock_key(generation,scope).map_err(ioerr)?;
+ let clock_raw=required(view,batch,Family::State,&clock_key)?;
+ let(clock_rev,clock_floor)=state_model::decode_clock(&clock_raw).map_err(ioerr)?;prior(clock_rev,previous)?;
+ let receipt_budget_key=state_model::receipt_budget_key(generation,scope).map_err(ioerr)?;
+ let receipt_budget_raw=required(view,batch,Family::State,&receipt_budget_key)?;
+ let(receipt_budget_rev,receipt_budget)=ReceiptBudget::decode(&receipt_budget_raw).map_err(ioerr)?;
+ prior(receipt_budget_rev,previous)?;limits.require_budget(&receipt_budget)?;
+ let receipt_key=state_model::receipt_key(generation,scope,&command.intent.operation_id).map_err(ioerr)?;
+ let receipt_raw=compare(view,batch,Family::Auxiliary,&receipt_key)?;
+ // Same original finite receipt namespace across all typed commands.
+ // A different typed operation using the same ID is an exact conflict, not an
+ // unrecognized value to overwrite. Same intent digest with wrong kind is
+ // corruption and stops apply.
+ let existing=receipt_raw.as_ref().map(|raw|state_model::decode_operation_receipt(raw,
+   receipt_budget.max_receipt_payload as usize,receipt_budget.max_roster_anchors as usize)).transpose().map_err(ioerr)?;
+ let worker_receipt=if let Some(existing)=existing {
+    if existing.operation_id().map_err(ioerr)?!=command.intent.operation_id.as_slice(){
+     return Err(err("shared operation receipt key mismatch"))
+    }
+    prior(existing.applied_revision().map_err(ioerr)?,previous)?;
+    let digest=existing.intent_sha256().map_err(ioerr)?;
+    match existing{
+      OperationReceipt::Worker(receipt)=>Some(receipt),
+      OperationReceipt::Renewal(_)=>{
+       if digest==command.intent_sha256{return Err(err("shared receipt digest has incorrect command kind"))}
+       return Ok(WorkerReceipt{operation_id:command.intent.operation_id.clone(),intent_sha256:command.intent_sha256,
+        applied_revision:revision,absolute_deadline:command.intent.absolute_deadline,outcome:WorkerOutcome::Rejected(worker_model::WorkerRejection::Conflict)})
+      }
+    }
+ }else{None};
+ let worker_budget_key=worker_model::worker_budget_key(generation,scope).map_err(ioerr)?;
+ let worker_budget_raw=required(view,batch,Family::State,&worker_budget_key)?;
+ let(worker_budget_rev,worker_budget)=WorkerRegistryBudget::decode(&worker_budget_raw).map_err(ioerr)?;
+ prior(worker_budget_rev,previous)?;
+
+ // Replay is immutable by receipt, must not touch current member or tombstones.
+ if worker_receipt.is_some(){
+  let plan=worker_model::plan_worker_mutation(WorkerInput{route:&route,activation_version:activation,clock_floor,current:None,
+   receipt:worker_receipt.as_ref(),prior_retired_identity:None,displaced_retired_identity:None,receipt_budget:&receipt_budget,worker_budget:&worker_budget},command,revision).map_err(ioerr)?;
+  if plan.changed.is_some()||plan.retired.is_some()||plan.persist_receipt||plan.new_worker_budget.is_some()||
+    plan.new_receipt_budget.is_some()||plan.new_clock_floor.is_some(){return Err(err("worker replay proposed a durable mutation"))}
+  return Ok(plan.receipt)
+ }
+
+ let identity=&command.intent.identity;
+ let registration_key=worker_model::registration_key(generation,scope,identity).map_err(ioerr)?;
+ let lease_key=worker_model::lease_key(generation,scope,identity).map_err(ioerr)?;
+ let registration_raw=compare(view,batch,Family::State,&registration_key)?;
+ let lease_raw=compare(view,batch,Family::State,&lease_key)?;
+ let current=match (&registration_raw,&lease_raw){
+  (Some(a),Some(b))=>{
+   let r=WorkerRegistrationRecord::decode(a).map_err(ioerr)?;prior(r.revision,previous)?;
+   let l=WorkerLeaseRecord::decode(b).map_err(ioerr)?;prior(l.revision,previous)?;
+   if r.fence.identity.worker_id!=identity.worker_id{return Err(err("worker registration key identity mismatch"))}
+   Some(WorkerMember::join_records(r,l).map_err(ioerr)?)
+  },(None,None)=>None,_=>return Err(err("worker registration and lease must form one exact pair"))
+ };
+ let incoming_tombstone_key=worker_model::retired_identity_key(generation,scope,identity).map_err(ioerr)?;
+ let incoming_raw=compare(view,batch,Family::Auxiliary,&incoming_tombstone_key)?;
+ let incoming_tombstone=incoming_raw.as_ref().map(|raw|WorkerRetiredIdentity::decode(raw)).transpose().map_err(ioerr)?;
+ if let Some(t)=&incoming_tombstone{
+  prior(t.retired_revision,previous)?;
+  if t.fence.identity!=*identity{return Err(err("worker tombstone key identity mismatch"))}
+ }
+ let displaced=if let Some(old)=current.as_ref().filter(|m|m.fence.identity!=*identity){
+  let k=worker_model::retired_identity_key(generation,scope,&old.fence.identity).map_err(ioerr)?;
+  let raw=compare(view,batch,Family::Auxiliary,&k)?;
+  let tombstone=raw.as_ref().map(|raw|WorkerRetiredIdentity::decode(raw)).transpose().map_err(ioerr)?;
+  if let Some(t)=&tombstone{prior(t.retired_revision,previous)?;if t.fence!=old.fence{return Err(err("worker predecessor tombstone identity mismatch"))}}
+  Some((k,raw,tombstone))
+ }else{None};
+ let plan=worker_model::plan_worker_mutation(WorkerInput{
+  route:&route,activation_version:activation,clock_floor,current:current.as_ref(),receipt:None,
+  prior_retired_identity:incoming_tombstone.as_ref(),displaced_retired_identity:displaced.as_ref().and_then(|(_,_,t)|t.as_ref()),
+  receipt_budget:&receipt_budget,worker_budget:&worker_budget},command,revision).map_err(ioerr)?;
+ if let Some(next)=&plan.changed{
+  if !plan.persist_receipt||next.revision!=revision||next.fence.identity!=*identity{return Err(err("worker changed without original exact receipt and identity"))}
+  let (r,l)=next.split_records().map_err(ioerr)?;
+  let r=r.encode().map_err(ioerr)?;let l=l.encode().map_err(ioerr)?;
+  let actual=worker_model::actual_record_bytes(&registration_key,&r).map_err(ioerr)?
+    .checked_add(worker_model::actual_record_bytes(&lease_key,&l).map_err(ioerr)?).ok_or_else(||err("worker encoded bytes overflow"))?;
+  let previous_bytes=match (&registration_raw,&lease_raw){
+   (Some(a),Some(b))=>worker_model::actual_record_bytes(&registration_key,a).map_err(ioerr)?
+     .checked_add(worker_model::actual_record_bytes(&lease_key,b).map_err(ioerr)?).ok_or_else(||err("worker previous bytes overflow"))?,
+   (None,None)=>0,_=>return Err(err("worker pair disappeared during plan"))
+  };
+  let mut expected=worker_budget;
+  expected.used_bytes=expected.used_bytes.checked_sub(previous_bytes).and_then(|n|n.checked_add(actual)).ok_or_else(||err("worker occupancy bytes mismatch"))?;
+  if current.is_none(){expected.used_members=expected.used_members.checked_add(1).ok_or_else(||err("worker occupancy member overflow"))?;}
+  if plan.registration_changed{
+   batch.put(Family::State,&registration_key,&r).map_err(ioerr)?;
+  }else if registration_raw.as_deref()!=Some(r.as_slice()){return Err(err("unchanged worker registration differs from stored bytes"))}
+  batch.put(Family::State,&lease_key,&l).map_err(ioerr)?;
+  if let Some(retired)=&plan.retired{
+   let (k,raw)=if retired.fence.identity==*identity{
+    (&incoming_tombstone_key,&incoming_raw)
+   }else{
+    let Some((k,raw,_))=&displaced else{return Err(err("worker retirement has no exact observed predecessor"))};
+    (k,raw)
+   };
+   if raw.is_some()||retired.retired_revision!=revision||current.as_ref().is_none_or(|m|m.fence!=retired.fence){
+    return Err(err("worker retirement would overwrite or invent predecessor"))
+   }
+   let value=retired.encode().map_err(ioerr)?;
+   expected.used_retired_identities=expected.used_retired_identities.checked_add(1).ok_or_else(||err("retired worker occupancy overflow"))?;
+   expected.used_bytes=expected.used_bytes.checked_add(worker_model::actual_record_bytes(k,&value).map_err(ioerr)?).ok_or_else(||err("retired worker occupancy bytes overflow"))?;
+   batch.put(Family::Auxiliary,k,&value).map_err(ioerr)?;
+  }
+  if plan.new_worker_budget!=(expected!=worker_budget).then_some(expected){
+   return Err(err("worker planner quota differs from exact encoded physical records"))
+  }
+  if let Some(next_budget)=plan.new_worker_budget{
+   batch.put(Family::State,&worker_budget_key,&next_budget.encode(revision).map_err(ioerr)?).map_err(ioerr)?;
+  }
+ }else if plan.retired.is_some()||plan.registration_changed||plan.new_worker_budget.is_some(){
+  return Err(err("worker rejection proposed a durable member mutation"))
+ }
+ match (plan.persist_receipt,plan.new_receipt_budget){
+  (true,Some(next_budget))=>{
+   let value=plan.receipt.encode(receipt_budget.max_receipt_payload as usize).map_err(ioerr)?;
+   let bytes=worker_model::actual_record_bytes(&receipt_key,&value).map_err(ioerr)?;
+   if plan.receipt.operation_id!=command.intent.operation_id||plan.receipt.intent_sha256!=command.intent_sha256||
+      plan.receipt.absolute_deadline!=command.intent.absolute_deadline||plan.receipt.applied_revision!=revision||
+      receipt_budget.admit_encoded_bytes(bytes).map_err(ioerr)?!=Some(next_budget){
+    return Err(err("worker receipt and occupancy differ from exact original operation"))
+   }
+   batch.put(Family::Auxiliary,&receipt_key,&value).map_err(ioerr)?;
+   batch.put(Family::State,&receipt_budget_key,&next_budget.encode(revision).map_err(ioerr)?).map_err(ioerr)?;
+  },(false,None)=>{if plan.changed.is_some(){return Err(err("worker not admitted but proposed member changes"))}},
+  _=>return Err(err("worker receipt and shared occupancy must be one atomic pair"))
+ }
+ if let Some(floor)=plan.new_clock_floor{
+  if floor!=command.observed_at{return Err(err("worker planner clock differs from original accepted time"))}
+  batch.put(Family::State,&clock_key,&state_model::encode_clock(floor,revision).map_err(ioerr)?).map_err(ioerr)?;
+ }
+ Ok(plan.receipt)
+}

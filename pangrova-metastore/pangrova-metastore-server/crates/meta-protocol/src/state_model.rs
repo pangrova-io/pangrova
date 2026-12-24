@@ -86,15 +86,15 @@ impl AnchorState {
 }
 fn flag(c:&mut Cursor<'_>)->Result<bool,CodecError>{match c.u8()?{0=>Ok(false),1=>Ok(true),_=>Err(CodecError::NonCanonical)}}
 pub fn encode_route(route:&RouteBinding,activation:u64,rev:u64)->Result<Vec<u8>,CodecError>{
-    if activation==0{return Err(CodecError::Bounds)}let mut p=Vec::new();route.append(&mut p)?;p.extend(activation.to_be_bytes());encode(Kind::RouteState,rev,FEATURE_RENEW_OWNED,&p,MAX_STATE)
+    if activation==0{return Err(CodecError::Bounds)}let mut p=Vec::new();route.append(&mut p)?;p.extend(activation.to_be_bytes());encode(Kind::RouteState,rev,0,&p,MAX_STATE)
 }
 pub fn decode_route(bytes:&[u8])->Result<(u64,RouteBinding,u64),CodecError>{
-    let(rev,f,p)=decode(Kind::RouteState,bytes,FEATURE_RENEW_OWNED,MAX_STATE)?;if f!=FEATURE_RENEW_OWNED{return Err(CodecError::Feature)}
+    let(rev,_,p)=decode(Kind::RouteState,bytes,0,MAX_STATE)?;
     let mut c=Cursor::new(p);let r=RouteBinding::read(&mut c)?;let a=c.u64()?;c.finish()?;if a==0{return Err(CodecError::Bounds)}Ok((rev,r,a))
 }
-pub fn encode_clock(t:InstantValue,rev:u64)->Result<Vec<u8>,CodecError>{micros(t)?;let mut p=Vec::new();t.append(&mut p);encode(Kind::ClockFloor,rev,FEATURE_RENEW_OWNED,&p,12)}
+pub fn encode_clock(t:InstantValue,rev:u64)->Result<Vec<u8>,CodecError>{micros(t)?;let mut p=Vec::new();t.append(&mut p);encode(Kind::ClockFloor,rev,0,&p,12)}
 pub fn decode_clock(b:&[u8])->Result<(u64,InstantValue),CodecError>{
-    let(rev,f,p)=decode(Kind::ClockFloor,b,FEATURE_RENEW_OWNED,12)?;if f!=FEATURE_RENEW_OWNED{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let t=InstantValue::read(&mut c)?;c.finish()?;micros(t)?;Ok((rev,t))
+    let(rev,_,p)=decode(Kind::ClockFloor,b,0,12)?;let mut c=Cursor::new(p);let t=InstantValue::read(&mut c)?;c.finish()?;micros(t)?;Ok((rev,t))
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct OwnerIndex {pub token:i64,pub version:i64}
@@ -132,6 +132,29 @@ pub fn decode_receipt(b:&[u8],max:usize,max_anchors:usize)->Result<PersistedRene
     let op=read_frame(&mut c,128)?;let digest=c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?;c.finish()?;
     let response=if let Some(reason)=reason{TypedResponse::Rejected{operation_id:op,intent_sha256:digest,applied_revision:rev,reason}}else{TypedResponse::RenewOwned{operation_id:op,intent_sha256:digest,applied_revision:rev,anchors}};
     let v=PersistedRenewalReceipt{response,absolute_deadline};if encode_receipt(&v,max)?!=b{return Err(CodecError::NonCanonical)}Ok(v)
+}
+/// One operation receipt roster and key domain, with an explicit persisted type.
+/// No alternate decoder on errors and no opaque generic value admission.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum OperationReceipt{Renewal(PersistedRenewalReceipt),Worker(crate::worker_model::WorkerReceipt)}
+impl OperationReceipt{
+ pub fn operation_id(&self)->Result<&[u8],CodecError>{match self{Self::Renewal(r)=>r.operation_id(),Self::Worker(r)=>Ok(&r.operation_id)}}
+ pub fn intent_sha256(&self)->Result<[u8;32],CodecError>{match self{Self::Renewal(r)=>match &r.response{TypedResponse::RenewOwned{intent_sha256,..}|TypedResponse::Rejected{intent_sha256,..}=>Ok(*intent_sha256),_=>Err(CodecError::Kind)},Self::Worker(r)=>Ok(r.intent_sha256)}}
+ pub fn applied_revision(&self)->Result<u64,CodecError>{match self{Self::Renewal(r)=>match &r.response{TypedResponse::RenewOwned{applied_revision,..}|TypedResponse::Rejected{applied_revision,..}=>Ok(*applied_revision),_=>Err(CodecError::Kind)},Self::Worker(r)=>Ok(r.applied_revision)}}
+ pub fn absolute_deadline(&self)->Result<InstantValue,CodecError>{let t=match self{Self::Renewal(r)=>r.absolute_deadline,Self::Worker(r)=>r.absolute_deadline};t.validate()?;Ok(t)}
+ pub fn required_features(&self)->u64{match self{Self::Renewal(_)=>FEATURE_RENEW_OWNED,Self::Worker(_)=>crate::worker_model::FEATURE_WORKER_REGISTRY}}
+ pub fn encode(&self,max:usize)->Result<Vec<u8>,CodecError>{match self{Self::Renewal(r)=>encode_receipt(r,max),Self::Worker(r)=>r.encode(max)}}
+}
+pub fn decode_operation_receipt(bytes:&[u8],max_receipt_payload:usize,max_anchors:usize)->Result<OperationReceipt,CodecError>{
+ let mut c=Cursor::new(bytes);let kind=c.u16()?;
+ if kind==Kind::RenewalReceipt as u16{Ok(OperationReceipt::Renewal(decode_receipt(bytes,max_receipt_payload,max_anchors)?))}
+ else if kind==Kind::WorkerReceipt as u16{Ok(OperationReceipt::Worker(crate::worker_model::WorkerReceipt::decode(bytes,max_receipt_payload)?))}
+ else{Err(CodecError::Kind)}
+}
+pub fn operation_receipt_storage_bytes(scope:&[u8],receipt:&OperationReceipt,max:usize)->Result<u64,CodecError>{
+ if matches!(receipt,OperationReceipt::Worker(_)){crate::worker_model::require_worker_registry_scope(scope)?;}
+ let key=receipt_key(1,scope,receipt.operation_id()?)?;let value=receipt.encode(max)?;
+ u64::try_from(key.len().checked_add(value.len()).ok_or(CodecError::Bounds)?).map_err(|_|CodecError::Bounds)
 }
 /// Durable effective policy and exact occupancy, not local memory limits.
 /// Physical admission must guarantee enough capacity for these committed bounds.
@@ -217,23 +240,24 @@ pub fn plan_renew_owned(input:RenewalInput<'_>,cmd:&RenewOwnedCommand,revision:u
 pub enum RelativeValue {
     Route{binding:RouteBinding,activation_version:u64}, Anchor(AnchorState),
     OwnerIndex{owner_id:String,owner_incarnation:String,execution_id:String,index:OwnerIndex},
-    Receipt(PersistedRenewalReceipt),Clock(InstantValue),ReceiptBudget(ReceiptBudget),
+    Receipt(OperationReceipt),Clock(InstantValue),ReceiptBudget(ReceiptBudget),Worker(crate::worker_model::WorkerRelativeRecord),
 }
 #[derive(Debug)]
 pub struct ValidatedRelativeRecord{pub scope_id:Vec<u8>,pub revision:u64,pub required_features:u64,pub value:RelativeValue}
 pub fn validate_relative_record(auxiliary:bool,k:&[u8],value:&[u8],max_receipt:usize,max_anchors:usize)->Result<ValidatedRelativeRecord,CodecError>{
+    if matches!(k.first(),Some(7..=10)){let record=crate::worker_model::validate_worker_relative_record(auxiliary,k,value)?;return Ok(ValidatedRelativeRecord{scope_id:record.scope_id.clone(),revision:record.revision,required_features:crate::worker_model::FEATURE_WORKER_REGISTRY,value:RelativeValue::Worker(record)})}
     let mut c=Cursor::new(k);let kind=c.u8()?;if c.u8()?!=1{return Err(CodecError::NonCanonical)}
     let scope=read_frame(&mut c,128)?;opaque(&scope)?;
     let (canonical,revision,value)=match(kind,auxiliary){
         (1,false)=>{let(rev,r,a)=decode_route(value)?;if r.scope_id!=scope{return Err(CodecError::Inconsistent)}(route_key(1,&scope)?,rev,RelativeValue::Route{binding:r,activation_version:a})},
         (2,false)=>{let id=read_text(&mut c)?;let(rev,a)=AnchorState::decode(value)?;if a.anchor.execution_id!=id{return Err(CodecError::Inconsistent)}(anchor_key(1,&scope,&id)?,rev,RelativeValue::Anchor(a))},
         (3,true)=>{let owner=read_text(&mut c)?;let inc=read_text(&mut c)?;let id=read_text(&mut c)?;let(rev,index)=OwnerIndex::decode(value)?;(owner_index_key(1,&scope,&owner,&inc,&id)?,rev,RelativeValue::OwnerIndex{owner_id:owner,owner_incarnation:inc,execution_id:id,index})},
-        (4,true)=>{let op=read_frame(&mut c,128)?;let v=decode_receipt(value,max_receipt,max_anchors)?;let(actual,rev)=match &v.response{TypedResponse::RenewOwned{operation_id,applied_revision,..}|TypedResponse::Rejected{operation_id,applied_revision,..}=>(operation_id,*applied_revision),_=>return Err(CodecError::Kind)};if actual!=&op{return Err(CodecError::Inconsistent)}(receipt_key(1,&scope,&op)?,rev,RelativeValue::Receipt(v))},
+        (4,true)=>{let op=read_frame(&mut c,128)?;let v=decode_operation_receipt(value,max_receipt,max_anchors)?;if matches!(&v,OperationReceipt::Worker(_)){crate::worker_model::require_worker_registry_scope(&scope)?;}let actual=v.operation_id()?;let rev=v.applied_revision()?;if actual!=op.as_slice(){return Err(CodecError::Inconsistent)}(receipt_key(1,&scope,&op)?,rev,RelativeValue::Receipt(v))},
         (5,false)=>{let(rev,t)=decode_clock(value)?;(clock_key(1,&scope)?,rev,RelativeValue::Clock(t))},
         (6,false)=>{let(rev,b)=ReceiptBudget::decode(value)?;(receipt_budget_key(1,&scope)?,rev,RelativeValue::ReceiptBudget(b))},
         _=>return Err(CodecError::Kind)};
     c.finish()?;if canonical.get(9..)!=Some(k){return Err(CodecError::NonCanonical)}
-    Ok(ValidatedRelativeRecord{scope_id:scope,revision,required_features:if kind==6{0}else{FEATURE_RENEW_OWNED},value})
+    Ok(ValidatedRelativeRecord{scope_id:scope,revision,required_features:match &value{RelativeValue::Route{..}|RelativeValue::Clock(_)|RelativeValue::ReceiptBudget(_)=>0,RelativeValue::Receipt(r)=>r.required_features(),_=>FEATURE_RENEW_OWNED},value})
 }
 
 #[cfg(test)]
@@ -337,4 +361,18 @@ pub fn split_generation_key(key:&[u8])->Result<(u64,&[u8]),CodecError>{
     let mut c=Cursor::new(key);if c.u8()?!=1{return Err(CodecError::NonCanonical)}
     let g=c.u64()?;if g==0||c.rest.is_empty(){return Err(CodecError::Bounds)}
     Ok((g,c.rest))
+}
+
+#[cfg(test)]
+mod operation_receipt_tests{
+ use super::*;
+ use crate::worker_model::{WorkerReceipt,WorkerOutcome,WorkerRejection};
+ #[test]fn single_discriminator_common_receipt_facts(){
+   let deadline=InstantValue{epoch_second:200,nano:1};
+   let op=b"shared-op".to_vec();
+   let worker=OperationReceipt::Worker(WorkerReceipt{operation_id:op.clone(),intent_sha256:[9;32],applied_revision:3,absolute_deadline:deadline,outcome:WorkerOutcome::Rejected(WorkerRejection::Fenced)});
+   let renewal=OperationReceipt::Renewal(PersistedRenewalReceipt{response:TypedResponse::Rejected{operation_id:op.clone(),intent_sha256:[8;32],applied_revision:2,reason:RenewalRejection::Capacity},absolute_deadline:deadline});
+   let scope=crate::worker_model::WORKER_REGISTRY_SCOPE;let foreign=receipt_key(8,b"foreign",&op).unwrap();let worker_bytes=worker.encode(32768).unwrap();assert!(validate_relative_record(true,&foreign[9..],&worker_bytes,32768,10).is_err());assert!(operation_receipt_storage_bytes(b"foreign",&worker,32768).is_err());let k=receipt_key(8,scope,&op).unwrap();
+   for r in [worker,renewal]{let wire=r.encode(32768).unwrap();let got=decode_operation_receipt(&wire,32768,10).unwrap();assert_eq!(got,r);assert_eq!(got.operation_id().unwrap(),op);assert_eq!(got.absolute_deadline().unwrap(),deadline);let validated=validate_relative_record(true,&k[9..],&wire,32768,10).unwrap();assert_eq!(validated.required_features,r.required_features());assert_eq!(validated.revision,r.applied_revision().unwrap());assert_eq!(operation_receipt_storage_bytes(scope,&r,32768).unwrap(),(k.len()+wire.len()) as u64);let mut bad=wire;bad[0]=255;assert!(decode_operation_receipt(&bad,32768,10).is_err());}
+ }
 }

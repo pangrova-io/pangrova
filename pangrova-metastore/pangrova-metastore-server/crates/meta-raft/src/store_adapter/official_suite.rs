@@ -151,8 +151,8 @@ mod concrete {
     use std::time::Duration;
 
     #[derive(Clone,Copy)]
-    struct Config { log:StoreLimits,entry:EntryLimits,apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits }
-    fn config()->Config {
+    pub(super) struct Config { pub(super) log:StoreLimits,pub(super) entry:EntryLimits,apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits }
+    pub(super) fn config()->Config {
         let membership=MembershipLimits{max_configs:4,max_voters_per_config:16,max_nodes:32,max_endpoint_bytes:256,max_payload_bytes:4096};
         Config {
             log:StoreLimits{batch:BatchLimits::new(512,4096,262144,16*1024*1024).unwrap(),
@@ -166,7 +166,7 @@ mod concrete {
                 uniqueness_records:128,uniqueness_bytes:2*1024*1024},
         }
     }
-    async fn create(fresh:FreshGroup,c:Config,permits:Arc<Semaphore>)->io::Result<(GroupDb,StateMachine)>{
+    pub(super) async fn create(fresh:FreshGroup,c:Config,permits:Arc<Semaphore>)->io::Result<(GroupDb,StateMachine)>{
         StateMachine::create_new(&fresh.directory,&fresh.placement,c.log.batch,c.entry,c.apply,c.snapshot,c.runtime,permits).await
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
@@ -207,3 +207,6 @@ mod concrete {
         NativeApplicationBuilder::new(builder,case).run_official().await.unwrap();
     }
 }
+
+#[path="official_fixture.rs"]
+mod official_fixture;

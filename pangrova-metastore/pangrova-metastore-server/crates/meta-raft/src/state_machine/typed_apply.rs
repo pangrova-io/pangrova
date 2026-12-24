@@ -4,8 +4,8 @@
 use std::{collections::BTreeMap,io};
 use meta_storage::{AtomicBatch,BatchLimits,Family,ReadView,ScanStart,StateFamily};
 use meta_protocol::{
-    command_model::{TypedCommand,TypedResponse},
-    state_model::{self,AnchorState,OwnerIndex,ReceiptBudget,RenewalInput},
+    command_model::{TypedCommand,TypedResponse,RenewalRejection},
+    state_model::{self,AnchorState,OwnerIndex,ReceiptBudget,RenewalInput,OperationReceipt},
     storage_model::max_encoded_envelope_bytes,
 };
 fn err(msg:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,msg)}
@@ -77,6 +77,8 @@ pub(crate) fn stage(view:&ReadView<'_>,generation:u64,command:&TypedCommand,
     revision:u64,previous:Option<u64>,batch:&mut AtomicBatch,limits:ApplyLimits)->io::Result<TypedResponse>{
     limits.validate()?;
     match command {
+        TypedCommand::Worker(cmd)=>super::worker_apply::stage_worker(view,generation,cmd,revision,previous,batch,
+            super::worker_apply::WorkerApplyLimits{max_receipt_payload:limits.max_receipt_bytes}).map(TypedResponse::Worker),
         TypedCommand::RenewOwned(cmd)=>{
             cmd.validate().map_err(ioerr)?;
             let s=&cmd.intent.scope_id;
@@ -109,15 +111,22 @@ pub(crate) fn stage(view:&ReadView<'_>,generation:u64,command:&TypedCommand,
             let receipt_key=state_model::receipt_key(generation,s,&cmd.intent.operation_id).map_err(ioerr)?;
             let receipt_raw=view.read(Family::Auxiliary,&receipt_key).map_err(ioerr)?;
             batch.compare(Family::Auxiliary,&receipt_key,receipt_raw.as_deref()).map_err(ioerr)?;
-            let receipt=receipt_raw.as_ref().map(|raw|state_model::decode_receipt(raw,max_receipt,max_anchors))
+            let operation=receipt_raw.as_ref().map(|raw|state_model::decode_operation_receipt(raw,max_receipt,max_anchors))
                 .transpose().map_err(ioerr)?;
-            if let Some(r)=&receipt {
-                let old=match &r.response {
-                    TypedResponse::RenewOwned{applied_revision,..}|TypedResponse::Rejected{applied_revision,..}=>*applied_revision,
-                    _=>return Err(err("unexpected receipt kind")),
-                };
-                prior(old,previous)?;
+            if let Some(r)=&operation {
+                prior(r.applied_revision().map_err(ioerr)?,previous)?;
+                if r.operation_id().map_err(ioerr)?!=cmd.intent.operation_id.as_slice(){return Err(err("shared receipt key mismatch"))}
+                if let OperationReceipt::Worker(_)=r{
+                    if r.intent_sha256().map_err(ioerr)?==cmd.intent_sha256{return Err(err("shared receipt type differs for exact intent"))}
+                    return Ok(TypedResponse::Rejected{operation_id:cmd.intent.operation_id.clone(),intent_sha256:cmd.intent_sha256,
+                        applied_revision:revision,reason:RenewalRejection::Conflict});
+                }
             }
+            let receipt=match &operation{
+                Some(OperationReceipt::Renewal(r))=>Some(r),
+                None=>None,
+                _=>return Err(err("unexpected shared receipt kind after conflict decision")),
+            };
 
             let mut originals=BTreeMap::new();
             if receipt.is_none(){
@@ -157,7 +166,7 @@ pub(crate) fn stage(view:&ReadView<'_>,generation:u64,command:&TypedCommand,
             }
             let roster=originals.values().map(|v|(v.anchor.clone(),v.index)).collect::<Vec<_>>();
             let plan=state_model::plan_renew_owned(RenewalInput{route:&route,activation_version:activation,
-                clock_floor,roster:&roster,existing_receipt:receipt.as_ref(),receipt_budget:&budget},cmd,revision).map_err(ioerr)?;
+                clock_floor,roster:&roster,existing_receipt:receipt,receipt_budget:&budget},cmd,revision).map_err(ioerr)?;
             for next in &plan.changes {
                 let original=originals.get(&next.anchor.execution_id).ok_or_else(||err("planner emitted unrostered primary"))?;
                 // Exact old compare preimages already staged; no replacement of

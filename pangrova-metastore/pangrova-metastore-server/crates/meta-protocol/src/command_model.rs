@@ -13,7 +13,7 @@ const MAX_TEXT_BYTES:usize=4096;
 #[derive(Clone,Copy,Debug,Eq,Ord,PartialEq,PartialOrd,Serialize,Deserialize)]
 pub struct InstantValue { pub epoch_second:i64, pub nano:u32 }
 impl InstantValue {
-    pub(crate) fn validate(self)->Result<(),CodecError>{if !(-31557014167219200..=31556889864403199).contains(&self.epoch_second)||self.nano>=1_000_000_000{return Err(CodecError::Bounds)}Ok(())}
+    pub fn validate(self)->Result<(),CodecError>{if !(-31557014167219200..=31556889864403199).contains(&self.epoch_second)||self.nano>=1_000_000_000{return Err(CodecError::Bounds)}Ok(())}
     pub(crate) fn append(self,p:&mut Vec<u8>){p.extend(self.epoch_second.to_be_bytes());p.extend(self.nano.to_be_bytes());}
     pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let t=Self{epoch_second:r.u64()? as i64,nano:r.u32()?};t.validate()?;Ok(t)}
 }
@@ -33,7 +33,7 @@ pub struct RouteBinding {
     pub owner_epoch:u64, pub directory_revision:u64, pub authority_epoch:u64,
 }
 impl RouteBinding {
-    pub(crate) fn validate(&self)->Result<(),CodecError>{opaque(&self.cluster_incarnation)?;opaque(&self.group_id)?;opaque(&self.scope_id)?;if self.owner_epoch==0||self.directory_revision==0||self.authority_epoch==0{return Err(CodecError::Bounds)}Ok(())}
+    pub fn validate(&self)->Result<(),CodecError>{opaque(&self.cluster_incarnation)?;opaque(&self.group_id)?;opaque(&self.scope_id)?;if self.owner_epoch==0||self.directory_revision==0||self.authority_epoch==0{return Err(CodecError::Bounds)}Ok(())}
     pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{self.validate()?;framed(p,&self.cluster_incarnation)?;framed(p,&self.group_id)?;framed(p,&self.scope_id)?;p.extend(self.owner_epoch.to_be_bytes());p.extend(self.directory_revision.to_be_bytes());p.extend(self.authority_epoch.to_be_bytes());Ok(())}
     pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{cluster_incarnation:read_frame(r,MAX_ID_BYTES)?,group_id:read_frame(r,MAX_ID_BYTES)?,scope_id:read_frame(r,MAX_ID_BYTES)?,owner_epoch:r.u64()?,directory_revision:r.u64()?,authority_epoch:r.u64()?};v.validate()?;Ok(v)}
 }
@@ -74,14 +74,14 @@ impl RenewOwnedCommand {
 }
 
 #[derive(Clone,Eq,PartialEq,Serialize,Deserialize)]
-pub enum TypedCommand { RenewOwned(RenewOwnedCommand) }
-impl fmt::Debug for TypedCommand { fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result { f.write_str("TypedCommand::RenewOwned") } }
-impl fmt::Display for TypedCommand { fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result { f.write_str("RenewOwned") } }
+pub enum TypedCommand { RenewOwned(RenewOwnedCommand), Worker(crate::worker_model::WorkerCommand) }
+impl fmt::Debug for TypedCommand { fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result { f.write_str(match self{Self::RenewOwned(_)=>"TypedCommand::RenewOwned",Self::Worker(_)=>"TypedCommand::Worker"}) } }
+impl fmt::Display for TypedCommand { fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result { f.write_str(match self{Self::RenewOwned(_)=>"RenewOwned",Self::Worker(_)=>"Worker"}) } }
 impl TypedCommand {
-    pub fn required_features(&self)->u64{match self{Self::RenewOwned(_)=>FEATURE_RENEW_OWNED}}
-    pub fn activation_version(&self)->u64{match self{Self::RenewOwned(v)=>v.activation_version}}
-    pub fn encode_payload(&self,max:usize)->Result<Vec<u8>,CodecError>{let mut p=Vec::new();match self{Self::RenewOwned(v)=>{p.extend(1u16.to_be_bytes());v.append(&mut p)?;}}if p.len()>max{return Err(CodecError::Bounds)}Ok(p)}
-    pub fn decode_payload(p:&[u8],features:u64,activation_version:u64,max:usize)->Result<Self,CodecError>{if p.len()>max{return Err(CodecError::Bounds)}let mut r=Cursor::new(p);let v=match r.u16()?{1=>{if features!=FEATURE_RENEW_OWNED{return Err(CodecError::Feature)}Self::RenewOwned(RenewOwnedCommand::read(&mut r,activation_version)?)},_=>return Err(CodecError::Kind)};r.finish()?;Ok(v)}
+    pub fn required_features(&self)->u64{match self{Self::RenewOwned(_)=>FEATURE_RENEW_OWNED,Self::Worker(_)=>crate::worker_model::FEATURE_WORKER_REGISTRY}}
+    pub fn activation_version(&self)->u64{match self{Self::RenewOwned(v)=>v.activation_version,Self::Worker(v)=>v.activation_version}}
+    pub fn encode_payload(&self,max:usize)->Result<Vec<u8>,CodecError>{let mut p=Vec::new();match self{Self::RenewOwned(v)=>{p.extend(1u16.to_be_bytes());v.append(&mut p)?;},Self::Worker(v)=>{p.extend(2u16.to_be_bytes());p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);}}if p.len()>max{return Err(CodecError::Bounds)}Ok(p)}
+    pub fn decode_payload(p:&[u8],features:u64,activation_version:u64,max:usize)->Result<Self,CodecError>{if p.len()>max{return Err(CodecError::Bounds)}let mut r=Cursor::new(p);let v=match r.u16()?{1=>{if features!=FEATURE_RENEW_OWNED{return Err(CodecError::Feature)}Self::RenewOwned(RenewOwnedCommand::read(&mut r,activation_version)?)},2=>{if features!=crate::worker_model::FEATURE_WORKER_REGISTRY{return Err(CodecError::Feature)}let len=r.rest.len();Self::Worker(crate::worker_model::WorkerCommand::decode_payload(r.take(len)?,activation_version,max.checked_sub(2).ok_or(CodecError::Bounds)?)?)},_=>return Err(CodecError::Kind)};r.finish()?;Ok(v)}
 }
 
 /// Original immutable receipt facts, not a new lease. The eventual state
@@ -93,7 +93,7 @@ pub struct AnchorReceipt { pub execution_id:String,pub owner_id:String,pub owner
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub enum RenewalRejection { StaleRoute, WrongOwner, ExpiredIntent, Capacity, Conflict }
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
-pub enum TypedResponse { ControlApplied { applied_revision:u64 }, NotAdmitted { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64 }, RenewOwned { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64, anchors:Vec<AnchorReceipt> }, Rejected { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64, reason:RenewalRejection } }
+pub enum TypedResponse { Worker(crate::worker_model::WorkerReceipt), ControlApplied { applied_revision:u64 }, NotAdmitted { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64 }, RenewOwned { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64, anchors:Vec<AnchorReceipt> }, Rejected { operation_id:Vec<u8>, intent_sha256:[u8;32], applied_revision:u64, reason:RenewalRejection } }
 
 #[cfg(test)]
 pub(crate) fn fixture()->RenewOwnedCommand{
@@ -112,4 +112,20 @@ mod tests {
         assert_eq!(TypedCommand::decode_payload(&bytes,0,1,32768),Err(CodecError::Feature));assert_eq!(TypedCommand::decode_payload(&bytes,FEATURE_RENEW_OWNED,0,32768),Err(CodecError::Inconsistent));
     }
     #[test] fn reject_bad_digest_scope_expiry_input_and_bounds(){let good=fixture();for change in 0..7{let mut x=good.clone();match change{0=>x.intent_sha256[0]^=1,1=>x.route.scope_id.push(1),2=>x.observed_at=x.intent.absolute_deadline,3=>x.intent.lease_millis=0,4=>x.intent.owner_id="\u{2003}".into(),5=>x.intent.absolute_deadline.nano=1_000_000_000,_=>x.route.owner_epoch=0};assert!(x.validate().is_err(),"change {change}");}let bytes=TypedCommand::RenewOwned(good).encode_payload(32768).unwrap();assert_eq!(TypedCommand::decode_payload(&bytes,FEATURE_RENEW_OWNED,1,1),Err(CodecError::Bounds));}
+}
+#[cfg(test)]
+mod common_worker_entry_test{
+ use super::*;
+ use crate::worker_model::{WorkerIdentity,WorkerFence,WorkerAction,WorkerIntent,WorkerCommand,FEATURE_WORKER_REGISTRY};
+ use crate::entry_model::{EntryBody,EntryLimits,PersistedEntry};use crate::storage_model::{MembershipLimits,PersistedLogId};
+ #[test]fn worker_command_same_typed_entry_and_strict_activation(){
+   let mut route=fixture().route;route.scope_id=crate::worker_model::WORKER_REGISTRY_SCOPE.to_vec();
+   let identity=WorkerIdentity{worker_id:"worker-执行".into(),admission_domain_id:"00000000-0000-0000-0000-000000000001".into(),incarnation_id:"00000000-0000-0000-0000-000000000002".into()};
+   let intent=WorkerIntent{scope_id:route.scope_id.clone(),operation_id:b"worker-op".to_vec(),identity:identity.clone(),action:WorkerAction::Renew{expected:WorkerFence{identity,generation:4,token:5},lease_millis:30000},absolute_deadline:InstantValue{epoch_second:120,nano:123_456}};
+   let c=TypedCommand::Worker(WorkerCommand{route,intent_sha256:intent.digest().unwrap(),intent,observed_at:InstantValue{epoch_second:100,nano:123_000},activation_version:1});
+   let limits=EntryLimits{max_entry_payload_bytes:65536,max_command_bytes:32768,membership:MembershipLimits{max_configs:2,max_voters_per_config:4,max_nodes:4,max_endpoint_bytes:128,max_payload_bytes:4096},supported_features:FEATURE_RENEW_OWNED|FEATURE_WORKER_REGISTRY};
+   let entry=PersistedEntry{log_id:PersistedLogId{term:1,node_id:2,index:3},body:EntryBody::Normal(c.clone())};let bytes=entry.encode(limits).unwrap();assert_eq!(PersistedEntry::decode(3,&bytes,limits).unwrap(),entry);
+   assert_eq!(PersistedEntry::decode(3,&bytes,EntryLimits{supported_features:FEATURE_RENEW_OWNED,..limits}),Err(CodecError::Feature));
+   let p=c.encode_payload(32768).unwrap();assert_eq!(TypedCommand::decode_payload(&p,FEATURE_RENEW_OWNED,1,32768),Err(CodecError::Feature));assert_eq!(TypedCommand::decode_payload(&p,FEATURE_WORKER_REGISTRY,1,32768).unwrap(),c);
+ }
 }

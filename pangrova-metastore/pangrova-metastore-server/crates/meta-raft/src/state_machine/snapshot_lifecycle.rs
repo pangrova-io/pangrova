@@ -8,6 +8,7 @@ use meta_protocol::{
     snapshot_model::{SnapshotContent,SnapshotFamily,SnapshotLimits,SnapshotManifest,SnapshotWriter,read_snapshot},
     state_model::{self,GroupPlacementIdentity,ReceiptBudget,RelativeValue,ValidatedRelativeRecord,ACTIVE_GENERATION_KEY,GENERATION_HIGH_WATER_KEY,
         LAST_APPLIED_KEY,APPLIED_MEMBERSHIP_KEY,SNAPSHOT_SELECTION_KEY},
+    worker_model::{self,WorkerRelativeValue,WorkerRegistrationRecord,WorkerLeaseRecord,WorkerRetiredIdentity,WorkerRegistryBudget,WorkerLifecycle},
     storage_model::{CodecError,max_encoded_envelope_bytes,STORAGE_FORMAT},
 };
 use openraft::{
@@ -17,6 +18,7 @@ use openraft::{
 };
 use futures_util::Stream;
 use tokio::sync::Semaphore;
+use super::worker_snapshot::{WorkerSnapshotProof,require_member,require_retired_relationship};
 use super::{apply_core::{ApplyCore,Inner},snapshot_artifact::{ArtifactStore,SnapshotData},typed_apply::ApplyLimits};
 
 fn err(s:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
@@ -78,6 +80,18 @@ impl SnapshotOwner {
             if required.scope_id!=*scope||relative.first()!=Some(&kind){return Err(err("snapshot original route/clock/budget scope mismatch"))}
             if let RelativeValue::ReceiptBudget(budget)=required.value{
                 apply.require_committed_budget(&budget)?;
+                if scope.as_slice()==worker_model::WORKER_REGISTRY_SCOPE&&budget.max_receipt_payload<184{
+                    return Err(err("committed worker receipt policy cannot admit mandatory outcomes"));
+                }
+            }
+        }
+        if scope.as_slice()==worker_model::WORKER_REGISTRY_SCOPE{
+            let key=worker_model::worker_budget_key(generation,scope).map_err(ioerr)?;
+            let raw=Self::get(view,Family::State,&key)?;
+            let relative=self.relative(generation,&key)?;
+            let v=self.typed(manifest,SnapshotFamily::State,&relative,&raw,apply).map_err(ioerr)?;
+            if !matches!(&v.value,RelativeValue::Worker(worker) if matches!(&worker.value,WorkerRelativeValue::Budget(_))){
+                return Err(err("canonical worker route lacks exact committed registry budget"));
             }
         }
         match &rec.value {
@@ -113,6 +127,39 @@ impl SnapshotOwner {
                     _=>return Err(err("snapshot owner index has no exact primary anchor")),
                 }
             }
+            RelativeValue::Worker(worker)=>{
+                let scope=&worker.scope_id;
+                let identity=match &worker.value{
+                    WorkerRelativeValue::Registration(v)=>Some(&v.fence.identity),
+                    WorkerRelativeValue::Lease(v)=>Some(&v.fence.identity),
+                    WorkerRelativeValue::Retired(v)=>Some(&v.fence.identity),
+                    WorkerRelativeValue::Budget(_)=>None,
+                };
+                if let Some(identity)=identity{
+                    let key=worker_model::registration_key(generation,scope,identity).map_err(ioerr)?;
+                    let registration=WorkerRegistrationRecord::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
+                    let key=worker_model::lease_key(generation,scope,identity).map_err(ioerr)?;
+                    let lease=WorkerLeaseRecord::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
+                    let current=require_member(registration,lease)?;
+                    let key=state_model::clock_key(generation,scope).map_err(ioerr)?;
+                    let raw=Self::get(view,Family::State,&key)?;
+                    let (_,floor)=state_model::decode_clock(&raw).map_err(ioerr)?;
+                    if current.registered_at>floor{return Err(err("worker registration time exceeds exact committed scope clock floor"))}
+                    if current.fence.identity.worker_id!=identity.worker_id{return Err(err("worker logical key differs from exact primary"))}
+                    let key=worker_model::retired_identity_key(generation,scope,&current.fence.identity).map_err(ioerr)?;
+                    let terminal=view.read(Family::Auxiliary,&key).map_err(ioerr)?;
+                    match (&current.lifecycle,terminal){
+                        (WorkerLifecycle::Retired,Some(raw))=>{
+                            let retired=WorkerRetiredIdentity::decode(&raw).map_err(ioerr)?;
+                            if retired.fence!=current.fence{return Err(err("current retired worker tombstone differs from exact current fence"))}
+                            require_retired_relationship(&current,&retired)?;
+                        }
+                        (WorkerLifecycle::Retired,None)|(_,Some(_))=>return Err(err("worker terminal tombstone closure differs from current lifecycle")),
+                        _=>(),
+                    }
+                    if let WorkerRelativeValue::Retired(retired)=&worker.value{require_retired_relationship(&current,retired)?;}
+                }
+            }
             _=>(),
         }
         Ok(())
@@ -128,6 +175,14 @@ impl SnapshotOwner {
         // bounded whole generation, even across logical scope prefixes.
         let mut executions=BTreeSet::new();let mut parents=BTreeSet::new();
         let mut budgets:BTreeMap<Vec<u8>,(ReceiptBudget,u64,u64)>=BTreeMap::new();
+        let mut workers=WorkerSnapshotProof::new(self.runtime.uniqueness_records,self.runtime.uniqueness_bytes)?;
+        let worker_scope=worker_model::WORKER_REGISTRY_SCOPE;
+        let worker_budget_key=worker_model::worker_budget_key(generation,worker_scope).map_err(ioerr)?;
+        if let Some(raw)=view.read(Family::State,&worker_budget_key).map_err(ioerr)?{
+            let (_,budget)=WorkerRegistryBudget::decode(&raw).map_err(ioerr)?;
+            workers.budget(worker_scope,budget)?;
+        }
+
         // This first typed state machine can only grow original receipts;
         // nonreceipt state is preserved/renewed with fixed canonical lengths.
         // Commit scope maxima must collectively fit the group's local
@@ -156,7 +211,8 @@ impl SnapshotOwner {
                             if !set.insert(id.clone()){return Err(err("snapshot duplicate execution id or quality parent"))}
                         }
                     }
-                    if !matches!(&rec.value,RelativeValue::Receipt(_)){
+                    if !matches!(&rec.value,RelativeValue::Receipt(_))
+                        && !matches!(&rec.value,RelativeValue::Worker(worker) if !matches!(&worker.value,WorkerRelativeValue::Budget(_))){
                         future_records=future_records.checked_add(1).ok_or_else(||err("snapshot future record count overflow"))?;
                         let stored=row.key.len().checked_add(row.value.len()).ok_or_else(||err("snapshot future record byte overflow"))?;
                         future_bytes=future_bytes.checked_add(u64::try_from(stored).map_err(ioerr)?).ok_or_else(||err("snapshot future byte overflow"))?;
@@ -182,15 +238,30 @@ impl SnapshotOwner {
                             // State family precedes auxiliary. Decode/encode
                             // against committed limits in addition to hard
                             // local capability; exact physical storage bytes.
-                            let actual=state_model::decode_receipt(&row.value,budget.max_receipt_payload as usize,budget.max_roster_anchors as usize).map_err(ioerr)?;
+                            let actual=state_model::decode_operation_receipt(&row.value,budget.max_receipt_payload as usize,budget.max_roster_anchors as usize).map_err(ioerr)?;
                             if &actual!=receipt{return Err(err("receipt differs under committed scope policy"))}
-                            let amount=state_model::receipt_storage_bytes(&rec.scope_id,receipt,budget.max_receipt_payload as usize).map_err(ioerr)?;
+                            let amount=state_model::operation_receipt_storage_bytes(&rec.scope_id,receipt,budget.max_receipt_payload as usize).map_err(ioerr)?;
                             if u64::try_from(row.key.len().checked_add(row.value.len()).ok_or_else(||err("receipt occupancy overflow"))?).map_err(ioerr)?!=amount{
                                 return Err(err("receipt stored bytes differ from canonical occupancy"))
                             }
                             *count=count.checked_add(1).ok_or_else(||err("receipt count overflow"))?;
                             *bytes=bytes.checked_add(amount).ok_or_else(||err("receipt bytes overflow"))?;
                             if *count>budget.max_count||*bytes>budget.max_bytes{return Err(err("snapshot scope receipt capacity exceeded"))}
+                        }
+                        RelativeValue::Worker(worker)=>{
+                            let scope=&worker.scope_id;
+                            let amount=worker.storage_bytes;
+                            match &worker.value{
+                                WorkerRelativeValue::Registration(v)=>{
+                                    let key=worker_model::lease_key(generation,scope,&v.fence.identity).map_err(ioerr)?;
+                                    let lease=WorkerLeaseRecord::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
+                                    let current=require_member(v.clone(),lease)?;
+                                    workers.registration(scope,&current,amount)?;
+                                }
+                                WorkerRelativeValue::Lease(_)=>workers.lease(scope,amount)?,
+                                WorkerRelativeValue::Retired(_)=>workers.retired(scope,amount)?,
+                                WorkerRelativeValue::Budget(_)=>(),
+                            }
                         }
                         _=>(),
                     }
@@ -199,6 +270,9 @@ impl SnapshotOwner {
                 if !page.has_more{break}
             }
         }
+        let (worker_records,worker_bytes)=workers.finish()?;
+        future_records=future_records.checked_add(worker_records).ok_or_else(||err("worker record capacity sum overflow"))?;
+        future_bytes=future_bytes.checked_add(worker_bytes).ok_or_else(||err("worker byte capacity sum overflow"))?;
         if future_records>self.limits.max_records||future_bytes>self.limits.max_stream_bytes{
             return Err(err("local snapshot capability cannot cover complete committed scope receipt budgets"))
         }
@@ -554,6 +628,11 @@ pub(crate) fn physical_identity(placement:&GroupPlacementIdentity)->io::Result<S
 fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::entry_model::EntryLimits,
     apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits)->io::Result<()>{
     apply.require_physical(batch,entry.membership.max_payload_bytes)?;
+    let worker_enabled=entry.supported_features&worker_model::FEATURE_WORKER_REGISTRY!=0;
+    if worker_enabled{
+        super::worker_apply::WorkerApplyLimits{max_receipt_payload:apply.max_receipt_bytes}
+            .require_physical(batch,entry.membership.max_payload_bytes)?;
+    }
         if runtime.max_inactive_records<snapshot.max_records||runtime.max_inactive_bytes<snapshot.max_stream_bytes
             ||runtime.stage_records==0||runtime.stage_bytes==0||runtime.gc_records==0||runtime.gc_bytes==0
             ||runtime.uniqueness_records==0||runtime.uniqueness_bytes==0{return Err(err("invalid local snapshot owner contract"))}
@@ -564,14 +643,15 @@ fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::en
             return Err(err("snapshot and actual entry canonical limits disagree"))
         }
         let key=snapshot.max_key_bytes.checked_add(9).ok_or_else(||err("snapshot key bound overflow"))?;
-        let min_value=state_model::max_state_value_bytes().map_err(ioerr)?
+        let mut min_value=state_model::max_state_value_bytes().map_err(ioerr)?
             .max(max_encoded_envelope_bytes(apply.max_receipt_bytes).map_err(ioerr)?);
-        let min_key=state_model::max_state_key_bytes();
+        if worker_enabled{min_value=min_value.max(max_encoded_envelope_bytes(worker_model::MAX_WORKER_STATIC_PAYLOAD).map_err(ioerr)?);}
+        let min_key=state_model::max_state_key_bytes().max(if worker_enabled{worker_model::max_worker_key_bytes()}else{0});
         let min_record=min_key.checked_add(min_value).ok_or_else(||err("snapshot record bound overflow"))?;
         let min_mutation=min_key.checked_mul(2).and_then(|n|n.checked_add(min_value))
             .ok_or_else(||err("snapshot mutation bound overflow"))?;
         if snapshot.max_records==0||key<min_key||snapshot.max_value_bytes<min_value
-            ||snapshot.max_stream_bytes<u64::try_from(min_record).map_err(ioerr)?
+            ||snapshot.max_stream_bytes<u64::try_from(min_record).map_err(ioerr)?||apply.scan_bytes<min_record
             ||snapshot.max_manifest_bytes<SnapshotManifest::max_manifest_payload_bytes(entry.membership.max_payload_bytes).map_err(ioerr)?
             ||runtime.stage_bytes<min_mutation||runtime.gc_bytes<min_mutation
             ||u64::try_from(runtime.uniqueness_records).map_err(ioerr)?<snapshot.max_records
@@ -734,4 +814,9 @@ impl RaftStateMachine<MetaConfig> for StateMachine{
         let owner=self.snapshots.clone();
         self.core.run(move|inner|owner.selected_snapshot(inner)).await
     }
+}
+
+#[cfg(test)]
+impl StateMachine{
+    pub(super) fn read_qualification_core(&self)->ApplyCore{self.core.clone()}
 }

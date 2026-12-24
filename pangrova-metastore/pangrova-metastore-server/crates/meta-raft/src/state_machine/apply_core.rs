@@ -145,6 +145,20 @@ impl ApplyCore {
         }).await
     }
 
+    async fn apply_durable(&self,entry:EntryOf<MetaConfig>)->io::Result<TypedResponse>{
+        self.run(move|inner| match inner.apply_one(entry) {
+            Ok(value)=>Ok(value),
+            Err(failure)=>{inner.db.quarantine();Err(failure)},
+        }).await
+    }
+
+    /// Test only: observe the actual same durable response immediately before
+    /// the real trait responder is sent. No alternate state or apply logic.
+    #[cfg(test)]
+    pub(super) async fn qualification_apply_one(&self,entry:EntryOf<MetaConfig>)->io::Result<TypedResponse>{
+        self.apply_durable(entry).await
+    }
+
     /// Exact actual RaftStateMachine::apply signature. The later outer
     /// StateMachine also implements the original same-DB snapshot generation
     /// lifecycle; no placeholder install or unsupported-success path exists.
@@ -152,10 +166,7 @@ impl ApplyCore {
     where Strm:Stream<Item=Result<EntryResponder<MetaConfig>,io::Error>>+Unpin+OptionalSend {
         while let Some(next)=entries.next().await {
             let (entry,responder)=next?;
-            let response=self.run(move|inner| match inner.apply_one(entry) {
-                Ok(value)=>Ok(value),
-                Err(failure)=>{inner.db.quarantine();Err(failure)},
-            }).await?;
+            let response=self.apply_durable(entry).await?;
             // GroupDb synchronous WAL WriteBatch was durable before this
             // point. On unknown physical result, no response; original
             // recovery owner reopens and resolves the exact receipt/progress.

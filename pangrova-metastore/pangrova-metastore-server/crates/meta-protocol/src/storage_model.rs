@@ -20,7 +20,7 @@ pub fn max_encoded_envelope_bytes(max_payload: usize) -> Result<usize, CodecErro
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u16)]
-pub enum Kind { LogId = 1, Vote = 2, StoredMembership = 3, Entry = 4, ActiveGeneration = 5, RouteState = 6, AnchorState = 7, OwnerIndex = 8, RenewalReceipt = 9, ClockFloor = 10, SnapshotManifest = 11, GroupPlacementIdentity = 12, ReceiptBudget = 17 }
+pub enum Kind { LogId = 1, Vote = 2, StoredMembership = 3, Entry = 4, ActiveGeneration = 5, RouteState = 6, AnchorState = 7, OwnerIndex = 8, RenewalReceipt = 9, ClockFloor = 10, SnapshotManifest = 11, GroupPlacementIdentity = 12, WorkerRegistration = 13, WorkerLease = 14, WorkerReceipt = 15, WorkerRetiredIdentity = 16, ReceiptBudget = 17, WorkerRegistryBudget = 18 }
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum CodecError { Truncated, Bounds, Kind, Schema, Feature, Checksum, Inconsistent, NonCanonical, Utf8 }
 impl fmt::Display for CodecError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "invalid persisted Meta value: {self:?}") } }

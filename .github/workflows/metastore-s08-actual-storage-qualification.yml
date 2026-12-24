@@ -94,13 +94,22 @@ jobs:
           } > "$RUNNER_TEMP/s08-evidence/toolchain.txt"
           sha256sum "$STORE/Cargo.lock" .pangrova/metastore-v17/qualification/rust/Cargo.lock > "$RUNNER_TEMP/s08-evidence/lock-sha256.txt"
       - name: Resolve actual workspace and verify approved locked registry bytes
+        id: resolved
         shell: bash
         run: |
           set -euo pipefail
           cargo metadata --manifest-path "$STORE/Cargo.toml" --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > "$RUNNER_TEMP/s08-metadata.json"
           cargo tree --manifest-path "$STORE/Cargo.toml" --locked -e normal,build > "$RUNNER_TEMP/s08-evidence/dependency-tree.txt"
           python3 "$PROBE/verify-r0-lock-subset.py" .pangrova/metastore-v17/qualification/rust/Cargo.lock "$STORE/Cargo.lock" "$RUNNER_TEMP/s08-metadata.json" "$RUNNER_TEMP/s08-evidence/selected-host-packages.json"
+      - name: Reproduce exact advanced LogId regressions on actual pre-fix source
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/s08-shared-target
+        run: bash "$PROBE/regressions/run_advanced_order_red.sh"
       - name: Execute actual linked storage and concrete typed log adapter tests
+        if: always() && steps.resolved.outcome == 'success'
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/s08-shared-target
         shell: bash
         run: |
           set -euo pipefail
@@ -109,7 +118,7 @@ jobs:
           # turn a failed Cargo test invocation green. --no-fail-fast
           # also executes later actual crate binaries on a real earlier failure.
           set +e
-          cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --lib --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/s08-evidence/actual-tests.log"
+          cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --lib --no-fail-fast -- --test-threads=1 --show-output 2>&1 | tee "$RUNNER_TEMP/s08-evidence/actual-tests.log"
           cargo_status=${PIPESTATUS[0]}
           python3 "$PROBE/test_qualification_inputs.py" "$RUNNER_TEMP/s08-evidence/actual-tests.log"
           evidence_status=$?

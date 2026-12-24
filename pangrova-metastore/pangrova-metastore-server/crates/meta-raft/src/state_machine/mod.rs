@@ -10,3 +10,13 @@ pub(crate) use snapshot_lifecycle::physical_identity;
 
 #[cfg(test)]
 mod native_qualification;
+
+mod worker_apply;
+mod worker_snapshot;
+#[cfg(test)]
+mod read_index_qualification;
+#[cfg(test)]
+mod read_deadline;
+
+#[cfg(test)]
+mod worker_state_native_qualification;

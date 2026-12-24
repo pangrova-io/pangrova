@@ -1,4 +1,4 @@
-use super::bounds::interval;
+use super::{bounds::interval,order::follows};
 use futures_util::{stream, Stream};
 use meta_storage::{AtomicBatch, BatchLimits, CommitOutcome, Family, GroupDb, ScanStart, ReadView};
 use openraft::{
@@ -78,8 +78,8 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
                 let mut c=v.log_cursor(ScanStart::Beginning,None).map_err(ioerr)?;
                 if !c.next_page(1,self.limits.max_bytes).map_err(ioerr)?.records.is_empty() { return self.corrupt("unanchored durable log"); }
             }
-            (Some(f),Some(l)) if f.index()<=l.index() => {
-                if let Some(p)=&m.purged { if p.index().checked_add(1)!=Some(f.index()) { return self.corrupt("purged boundary is not contiguous"); } }
+            (Some(f),Some(l)) if f.index()<=l.index() && f<=l => {
+                if let Some(p)=&m.purged { if !follows(p,f) { return self.corrupt("purged boundary is not contiguous in advanced LogId order"); } }
                 if self.read_entry(v,f.index())?.log_id()!=*f || self.read_entry(v,l.index())?.log_id()!=*l { return self.corrupt("log anchor does not identify exact entry"); }
                 let mut c=v.log_cursor(ScanStart::Beginning,Some(&self.key(f.index()))).map_err(ioerr)?;
                 if !c.next_page(1,self.limits.max_bytes).map_err(ioerr)?.records.is_empty() { return self.corrupt("unanchored log prefix"); }
@@ -96,6 +96,7 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
         let m=self.meta(&v)?;
         if let (Some(f),Some(l))=(&m.first,&m.last) {
             let mut next=Some(f.index());
+            let mut previous=m.purged.clone();
             let mut c=v.log_cursor(ScanStart::Beginning,None).map_err(ioerr)?;
             loop {
                 if started.elapsed()>=self.limits.recovery_timeout {return self.corrupt("durable log recovery scan timed out");}
@@ -103,7 +104,9 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
                 for row in page.records {
                     let Some(i)=next else {return self.corrupt("extra durable entry beyond maximum index");};
                     if i>l.index() || row.key!=self.key(i) {return self.corrupt("hole or malformed key during recovery");}
-                    self.decode_entry(&row.value,i)?;
+                    let id=self.decode_entry(&row.value,i)?.log_id();
+                    if previous.as_ref().is_some_and(|old|!follows(old,&id)){return self.corrupt("descending advanced LogId during recovery");}
+                    previous=Some(id);
                     next=i.checked_add(1);
                 }
                 if !page.has_more {
@@ -165,7 +168,7 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
         if start>end { return Ok(vec![]); }
         let stop=self.end_key(end);
         let mut c=v.log_cursor(ScanStart::Inclusive(&self.key(start)),Some(&stop)).map_err(ioerr)?;
-        let mut out=Vec::new(); let mut used=0usize; let mut next=Some(start);
+        let mut out:Vec<C::Entry>=Vec::new(); let mut used=0usize; let mut next=Some(start);
         loop {
             let p=c.next_page(self.limits.page_entries,self.limits.page_bytes).map_err(ioerr)?;
             for row in p.records {
@@ -176,7 +179,9 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
                     return if limited && !out.is_empty() {Ok(out)} else { Err(err("requested log result exceeds configured bound")) };
                 }
                 used+=bytes;
-                out.push(self.decode_entry(&row.value,i)?);
+                let e=self.decode_entry(&row.value,i)?;
+                if out.last().is_some_and(|prior|!follows(&prior.log_id(),&e.log_id())){return self.corrupt("descending advanced LogId in retained page");}
+                out.push(e);
                 next=i.checked_add(1);
             }
             if !p.has_more {
@@ -380,11 +385,11 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
                 let _guard=s.gate.lock().map_err(|_|{s.db.quarantine();err("log submission gate poisoned")})?;
                 let v=s.db.read_view().map_err(ioerr)?;
                 let mut m=s.meta(&v)?;let mut b=s.batch();
-                let mut previous=None;
+                let mut previous:Option<LogIdOf<C>>=None;
                 for (id,bytes) in records {
                     let i=id.index();
-                    if previous.is_some_and(|p:u64|p.checked_add(1)!=Some(i)){return Err(err("append input is not contiguous"));}
-                    previous=Some(i);
+                    if previous.as_ref().is_some_and(|p|!follows(p,&id)){return Err(err("append input is not contiguous in advanced LogId order"));}
+                    previous=Some(id.clone());
                     if m.purged.as_ref().is_some_and(|p|i<=p.index()){return Err(err("append intersects purged prefix"));}
                     if m.last.as_ref().is_some_and(|l|i<=l.index()) {
                         if m.first.as_ref().is_none_or(|f|i<f.index()){return Err(err("append precedes durable first anchor"));}
@@ -393,7 +398,7 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
                         if existing!=bytes{return Err(err("append overlaps a different durable entry; truncate first"));}
                         continue;
                     }
-                    if let Some(l)=m.last.as_ref().or(m.purged.as_ref()) {if l.index().checked_add(1)!=Some(i){return Err(err("append would create a log hole"));}}
+                    if let Some(l)=m.last.as_ref().or(m.purged.as_ref()) {if !follows(l,&id){return Err(err("append would create a log hole or descending advanced LogId"));}}
                     b.put(Family::RaftLog,&s.key(i),&bytes).map_err(ioerr)?;
                     if m.first.is_none(){m.first=Some(id.clone());}
                     m.last=Some(id);
@@ -436,12 +441,15 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
     async fn purge(&mut self,id:LogIdOf<C>)->io::Result<()> {
         self.run_write(move|s,epoch|{
             let v=s.db.read_view().map_err(ioerr)?;let mut m=s.meta(&v)?;
-            if let Some(p)=&m.purged {if id.index()<p.index(){return Err(err("purge moves backwards"));}if id.index()==p.index(){return if id==*p {Ok(())}else{Err(err("purge boundary log id mismatch"))};}}
+            if let Some(p)=&m.purged {if id.index()<p.index(){return Err(err("purge moves backwards"));}if id.index()==p.index(){return if id==*p {Ok(())}else{Err(err("purge boundary log id mismatch"))};}if id<=*p{return Err(err("purge moves backwards in advanced LogId order"));}}
             if let (Some(f),Some(l))=(&m.first,&m.last) {
                 if id.index()>=f.index() && id.index()<=l.index() && s.read_entry(&v,id.index())?.log_id()!=id {return Err(err("purge boundary log id mismatch"));}
-                if id.index()>=l.index(){m.first=None;m.last=None;}
+                if id.index()>=l.index(){
+                    if id<*l{return Err(err("purge moves backwards from retained tail in advanced LogId order"));}
+                    m.first=None;m.last=None;
+                }
                 else if id.index()>=f.index(){m.first=Some(s.read_entry(&v,id.index()+1)?.log_id());}
-                else if id.index().checked_add(1)!=Some(f.index()){return Err(err("purge would create a durable hole"));}
+                else if !follows(&id,f){return Err(err("purge would create a durable hole or descending advanced LogId"));}
             }
             let mut b=s.batch();b.delete_log_range(&s.key(0),&s.end_key(id.index())).map_err(ioerr)?;
             s.set_id(&mut b,Marker::Purged,Some(&id))?;s.set_id(&mut b,Marker::First,m.first.as_ref())?;s.set_id(&mut b,Marker::Last,m.last.as_ref())?;

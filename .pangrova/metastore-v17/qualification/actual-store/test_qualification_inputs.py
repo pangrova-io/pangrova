@@ -39,8 +39,66 @@ MANDATORY=(
     "state_machine::native_qualification::unobserved_committed_receipt_reopens_and_exact_replay_does_not_extend",
     "renewal_case::tests::actual_canonical_seed_and_independent_application_workload_oracle",
     "official_suite::concrete::actual_official_openraft_application_suite",
+    "order::tests::actual_advanced_leader_order_preserves_valid_and_rejects_descending",
+    "qualification::concrete::actual_concrete_native_advanced_log_order_rejects_descending_append",
+    "qualification::concrete::actual_concrete_native_advanced_log_order_quarantines_descending_reopen",
+    "official_suite::official_fixture::actual_explicit_fixture_openraft_storage_suite_all_47",
+    "state_machine::read_index_qualification::actual_three_replica_readindex_same_state_and_partition",
+    "state_machine::read_deadline::tests::actual_late_ready_and_clock_regression_rejected",
+    "state_machine::worker_state_native_qualification::actual_worker_lifecycle_common_receipt_conflicts_snapshot_reopen",
+    "state_machine::worker_state_native_qualification::actual_worker_shared_receipt_full_preserves_current_lease_across_reopen",
 )
 OFFICIAL_STORAGE="official_suite::concrete::actual_unmodified_official_openraft_storage_suite"
+
+EXPLICIT_FIXTURE_CASES=(
+    ('last_membership_in_log_initial',0),
+    ('last_membership_in_log',1),
+    ('last_membership_in_log_multi_step',0),
+    ('get_membership_initial',0),
+    ('get_membership_from_log_and_empty_sm',0),
+    ('get_membership_from_empty_log_and_sm',1),
+    ('get_membership_from_log_le_sm_last_applied',1),
+    ('get_membership_from_log_gt_sm_last_applied_1',1),
+    ('get_membership_from_log_gt_sm_last_applied_2',1),
+    ('get_initial_state_without_init',0),
+    ('get_initial_state_membership_from_empty_log_and_sm',1),
+    ('get_initial_state_membership_from_sm_inlog_is_smaller',1),
+    ('get_initial_state_membership_from_log_insm_is_smaller',1),
+    ('get_initial_state_with_state',1),
+    ('get_initial_state_last_log_gt_sm',1),
+    ('get_initial_state_last_log_lt_sm',1),
+    ('get_initial_state_last_log_lt_sm_past_snapshot',1),
+    ('get_initial_state_sm_lt_purged',1),
+    ('get_initial_state_inverted_log_order',1),
+    ('get_initial_state_conflict_at_same_index',1),
+    ('get_initial_state_log_ids',3),
+    ('get_initial_state_re_apply_committed',1),
+    ('save_vote',0),
+    ('get_log_entries',0),
+    ('limited_get_log_entries',0),
+    ('leader_bounded_stream',0),
+    ('entries_stream',0),
+    ('try_get_log_entry',0),
+    ('log_reader_reads_new_entries',0),
+    ('initial_logs',0),
+    ('get_log_state',0),
+    ('get_log_id',0),
+    ('last_id_in_log',1),
+    ('last_applied_state',2),
+    ('purge_logs_upto_0',0),
+    ('purge_logs_upto_5',0),
+    ('purge_logs_upto_20',0),
+    ('delete_logs_after_11',0),
+    ('delete_logs_after_5',0),
+    ('delete_logs_after_0',0),
+    ('delete_logs_after_none',0),
+    ('append_to_log',0),
+    ('snapshot_meta',0),
+    ('snapshot_meta_optional',0),
+    ('apply_single',0),
+    ('apply_multiple',0),
+    ('transfer_snapshot',1),
+)
 
 def verify_test_log(text):
     lines=text.splitlines()
@@ -63,6 +121,13 @@ def verify_test_log(text):
     print(f"unmodified official OpenRaft Storage Suite: {official!r}")
     if official!=["ok"]:
         problems.append(f"unmodified official Storage Suite not qualified: {official!r}")
+    case_pattern=re.compile(r"^explicit fixture case (\w+): (ok|FAILED) \(\d+ exact setup steps\)$")
+    actual_cases=[line for line in lines if line.startswith("explicit fixture case ")]
+    expected_cases=[f"explicit fixture case {name}: ok ({count} exact setup steps)" for name,count in EXPLICIT_FIXTURE_CASES]
+    good_cases=sum(line in actual_cases and actual_cases.count(line)==1 for line in expected_cases)
+    print(f"explicit fixture OpenRaft original methods: {good_cases}/{len(expected_cases)}")
+    if actual_cases!=expected_cases or any(not case_pattern.fullmatch(line) for line in actual_cases):
+        problems.append("explicit fixture OpenRaft case roster/order/result or exact setup count differs")
     summaries=[line for line in lines if line.startswith("test result:")]
     if not summaries:
         problems.append("missing actual Cargo test summaries")
@@ -73,6 +138,16 @@ def verify_test_log(text):
         raise ValueError("; ".join(problems))
 
 class QualificationInputs(unittest.TestCase):
+    def test_actual_red_parser_rejects_false_failure(self):
+        spec=importlib.util.spec_from_file_location("red_parser",HERE/"regressions"/"verify_advanced_order_red.py")
+        red=importlib.util.module_from_spec(spec);spec.loader.exec_module(red)
+        lines=[f"test actual::{name} ... FAILED\n{assertion}" for name,assertion in red.CASES]
+        good="\n".join(lines)+"\ntest result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 42 filtered out; finished in 1s"
+        red.verify(good)
+        for bad in (good.replace("... FAILED","... ok",1),good.replace(red.CASES[1][1],"unrelated"),
+                    good.replace("2 failed","1 failed"),"error: could not compile"):
+            with self.assertRaises(ValueError):red.verify(bad)
+
     def test_exact_subset(self):
         lock_subset.verify_subset({("a","1"):"x",("b","2"):"y"},{("a","1"):"x"})
         for bad in ({("a","1"):"changed"},{("a","2"):"x"}):
@@ -80,13 +155,18 @@ class QualificationInputs(unittest.TestCase):
                 lock_subset.verify_subset({("a","1"):"x"},bad)
     def test_actual_named_results(self):
         good="\n".join(f"test actual::{name} ... ok" for name in (*MANDATORY,OFFICIAL_STORAGE))
+        good+="\n"+"\n".join(f"explicit fixture case {name}: ok ({count} exact setup steps)" for name,count in EXPLICIT_FIXTURE_CASES)
         summary=f"\ntest result: ok. {len(MANDATORY)+1} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s"
         verify_test_log(good+summary)
         for bad in (good.replace(MANDATORY[0], "unrelated"),
                     good.replace("... ok","... ignored",1),
                     good+"\n"+good.splitlines()[0],
                     good+summary.replace("0 ignored","1 ignored"),
-                    good.replace(OFFICIAL_STORAGE+" ... ok",OFFICIAL_STORAGE+" ... FAILED")):
+                    good.replace(OFFICIAL_STORAGE+" ... ok",OFFICIAL_STORAGE+" ... FAILED"),
+                    good.replace("explicit fixture case transfer_snapshot: ok (1 exact setup steps)",""),
+                    good.replace("explicit fixture case transfer_snapshot: ok (1 exact setup steps)","explicit fixture case transfer_snapshot: FAILED (1 exact setup steps)"),
+                    good.replace("explicit fixture case transfer_snapshot: ok (1 exact setup steps)","explicit fixture case transfer_snapshot: ok (0 exact setup steps)"),
+                    good+"\nexplicit fixture case transfer_snapshot: ok (1 exact setup steps)") :
             with self.assertRaises(ValueError):
                 verify_test_log(bad+summary)
     def test_select_exact_inputs(self):
