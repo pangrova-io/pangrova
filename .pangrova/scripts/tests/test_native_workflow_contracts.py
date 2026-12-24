@@ -20,6 +20,21 @@ def step_script(workflow, title):
 
 
 class NativeWorkflowContractsTest(unittest.TestCase):
+    def test_native_arm_fixture_jdk_is_pinned_without_runtime_fallback(self):
+        workflow = (ROOT / "workflows/native-platform.yml").read_text()
+        native = workflow.split("\n  native-build:\n", 1)[1].split("\n  native-oss-linked:\n", 1)[0]
+        fixture = native.split("- name: Set up Native fixture JDK\n", 1)[1].split("\n\n", 1)[0]
+        platform = "fromJSON(inputs.platform).name == 'linux-aarch_64'"
+        self.assertEqual(native.count("actions/setup-java@"), 1)
+        self.assertIn("java-version: ${{ " + platform + " && '17.0.21.1.2' || '17' }}", fixture)
+        self.assertIn("distribution: ${{ " + platform + " && 'corretto' || 'temurin' }}", fixture)
+        self.assertNotIn("continue-on-error", fixture)
+        self.assertNotIn("if:", fixture)
+        independent = workflow.split("\n  native-oss-linked:\n", 1)[1]
+        fixture = independent.split("- name: Set up Native fixture JDK\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("java-version: '17'", fixture)
+        self.assertIn("distribution: temurin", fixture)
+
     def test_linked_oss_qualification_has_its_own_x86_runner_and_artifact(self):
         workflow = (ROOT / "workflows/native-platform.yml").read_text()
         canonical, independent = workflow.split("\n  native-oss-linked:\n", 1)
