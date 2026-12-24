@@ -479,6 +479,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "pangrova.test.materialized-qualification", "materialized-qualification");
     }
 
+    /** Only TLS trust for the ordinary typed OSS target fixture; no private qualification is activated. */
+    void configureTypedOssTargetTrust(Path ca) throws IOException {
+        if (coordinator != null || ossQualificationCa != null || originalOssBlobTrustCa != null) {
+            throw new IllegalStateException("Configure the independent OSS fixture before startup");
+        }
+        originalOssBlobTrustCa = ca.toRealPath();
+    }
+
     /** Test-only native OSS trust, retaining the ordinary worker launcher rather than artifact qualification. */
     Path enableOriginalOssBlobQualification(Path ca) throws IOException {
         if (coordinator != null || ossQualificationCa != null || originalOssBlobTrustCa != null) {
@@ -1422,6 +1430,36 @@ final class IndependentLocalProcesses implements AutoCloseable {
     /** Synthetic test-only release enrolls a candidate pair, never an external production signature. */
     void restartWithIndependentTypedS3TargetFixture(Path report, String targetRoot) throws Exception {
         restartWithTypedMaterializedAcceptance(report, "ICEBERG:S3:S3:INDEPENDENT_TARGET_V2", targetRoot);
+    }
+
+    /** Test-only signed provider pair is independently loaded by both original processes. */
+    void restartWithIndependentTypedOssTargetFixture(Path report, String targetRoot) throws Exception {
+        String id = workerId(1);
+        var before = acceptedWorkers.get(id).request();
+        var inventory = CapabilityInventoryCodec.decode(before.capabilityInventory()).toByteArray();
+        Path root = Files.createDirectory(workspace.resolve("typed-materialized-oss-release"));
+        var added = LocalReleaseEvidence.DATASET.signedArguments(root, artifacts,
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), "ICEBERG:S3:OSS:INDEPENDENT_TARGET_V2:" + id,
+                Map.of(TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED, report), inventory);
+        var workerArgs = new ArrayList<>(workerReleaseArguments);
+        workerArgs.addAll(added);
+        workerArgs.add("--dataset-coordinator-artifact");
+        workerArgs.add(artifacts.roleArtifact("coordinator").toString());
+        workerReleaseArguments = List.copyOf(workerArgs);
+        restartWorker(id);
+        var current = acceptedWorkers.get(id).request();
+        if (!java.util.Arrays.equals(inventory,
+                CapabilityInventoryCodec.decode(current.capabilityInventory()).toByteArray())
+                || before.workerExecutionIdentity().equals(current.workerExecutionIdentity())) {
+            throw new IllegalStateException("Expected new independently enrolled typed OSS Worker on exact inventory");
+        }
+        var roles = new ArrayList<>(coordinatorReleaseArguments);
+        roles.addAll(added);
+        restartStageCoordinatorKeepingWorkers(() -> {
+            coordinatorQualification = null;
+            artifactRoot = targetRoot;
+            coordinatorReleaseArguments = List.copyOf(roles);
+        });
     }
 
     private void restartWithTypedMaterializedAcceptance(Path report, String cohort, String targetRoot)

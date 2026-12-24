@@ -56,27 +56,37 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
 
     @Test
     void actualPrivateTypedOutputQualifiesAnIndependentFreshPublicVersion() throws Exception {
-        qualifyTyped(null, false);
+        qualifyTyped(null, false, null);
     }
 
     @Test
     void actualTypedDatasetUsesIndependentS3DestinationAndOriginalSource() throws Exception {
-        qualifyTyped(null, true);
+        qualifyTyped(null, true, null);
     }
 
     @Test
     void privateTypedS3OutputReadsOriginalVersionedOssGeneratedInput(@TempDir Path scratch) throws Exception {
         try (var oss = new GeneratedValuesOssObjects(scratch)) {
-            qualifyTyped(oss, false);
+            qualifyTyped(oss, false, null);
         }
     }
 
-    private static void qualifyTyped(GeneratedValuesOssObjects oss, boolean independentTarget) throws Exception {
+    @Test
+    void actualTypedDatasetUsesIndependentOssDestinationAndOriginalS3Source(@TempDir Path scratch)
+            throws Exception {
+        try (var target = new GeneratedValuesOssObjects(scratch)) {
+            qualifyTyped(null, true, target);
+        }
+    }
+
+    private static void qualifyTyped(GeneratedValuesOssObjects oss, boolean independentTarget,
+            GeneratedValuesOssObjects ossTarget) throws Exception {
         try (var provider = new SharedAiProvider(); var storage = IndependentStageStorage.retainedMedia()) {
             try (var processes = IndependentLocalProcesses.indexed(provider.prepare())) {
                 try {
                     processes.allowCatalog(CATALOG);
                     if (independentTarget) processes.allowCatalog(TARGET);
+                    if (ossTarget != null) processes.configureTypedOssTargetTrust(ossTarget.ca());
                     if (oss == null) {
                         processes.configureStageStorage(storage);
                         processes.enableOrdinaryWriteReceipts();
@@ -89,7 +99,8 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                     }
                     createS3SourceCatalog(processes, storage);
                     if (independentTarget) {
-                        createS3Catalog(processes, storage, TARGET, storage.managedBucket());
+                        if (ossTarget == null) createS3Catalog(processes, storage, TARGET, storage.managedBucket());
+                        else createOssTarget(processes, ossTarget);
                         processes.command("CREATE SCHEMA IF NOT EXISTS " + TARGET + ".default", FLIGHT);
                     }
                     processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", FLIGHT);
@@ -148,8 +159,12 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                     if (independentTarget) {
                         // The test signer only enables the candidate, not a production attestation.
                         // The output bytes and original source proof below determine the actual result.
-                        processes.restartWithIndependentTypedS3TargetFixture(report,
-                                "s3://" + storage.managedBucket() + "/warehouse/dataset-artifacts");
+                        if (ossTarget == null) {
+                            processes.restartWithIndependentTypedS3TargetFixture(report,
+                                    "s3://" + storage.managedBucket() + "/warehouse/dataset-artifacts");
+                        } else {
+                            processes.restartWithIndependentTypedOssTargetFixture(report, ossTarget.root());
+                        }
                         assertThatThrownBy(() -> publish(processes, snapshots, query, 1))
                                 .hasMessageContaining("independently qualified release");
                     } else {
@@ -161,10 +176,17 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                     publish(processes, snapshots, query + " WHERE id=999", 2, destination);
                     var publicManifest = verifyPublic(processes, expected, full, destination, generation.snapshot());
                     if (independentTarget) {
-                        requireExactS3TypedOutputs(processes, storage, publicManifest,
-                                destination, PUBLIC, storage.managedBucket(), true);
+                        if (ossTarget == null) {
+                            requireExactS3TypedOutputs(processes, storage, publicManifest,
+                                    destination, PUBLIC, storage.managedBucket(), true);
+                        } else {
+                            requireExactOssTypedOutput(processes, publicManifest, ossTarget);
+                            ossTarget.clearRequestsAfterReplacement();
+                            processes.restartWorker("local-worker-1");
+                        }
                         assertThat(verifyPublic(processes, expected, full, destination, generation.snapshot()))
                                 .isEqualTo(publicManifest);
+                        if (ossTarget != null) ossTarget.requireOriginalNativeReads();
                     }
                     assertThat(provider.requestCount("/v1/embeddings")).isEqualTo(before);
                     retirePrivate(processes);
@@ -236,6 +258,47 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                 + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'='"
                 + credential.accessKeyId() + "','native.storage.s3.secret-key'='" + credential.secretAccessKey() + "')",
                 FLIGHT);
+    }
+
+    private static void createOssTarget(IndependentLocalProcesses processes, GeneratedValuesOssObjects target)
+            throws Exception {
+        processes.command("CREATE CATALOG " + TARGET + " WITH ('connector'='lance',"
+                + "'warehouse'='oss://" + java.net.URI.create(target.root()).getHost() + "/warehouse',"
+                + "'native.storage.oss.endpoint'='" + target.endpoint() + "',"
+                + "'native.storage.oss.region'='cn-hangzhou','native.storage.oss.path-style-access'='true',"
+                + "'native.storage.oss.tls-enabled'='true','native.storage.oss.access-key'='"
+                + GeneratedValuesOssObjects.WRITE + "','native.storage.oss.secret-key'='"
+                + GeneratedValuesOssObjects.WRITE_SECRET + "')", FLIGHT);
+    }
+
+    private static void requireExactOssTypedOutput(IndependentLocalProcesses processes, String manifest,
+            GeneratedValuesOssObjects target) throws Exception {
+        long rowsObserved = 0;
+        long objects = 0;
+        try (var connection = processes.metadataDataSource().getConnection(); var statement = connection.prepareStatement("""
+                SELECT o.opaque_uri,o.size_bytes,o.checksum_sha256,o.exact_revision_provider,
+                       o.exact_revision_key,o.exact_revision_version,o.s3_version_id,o.row_count
+                FROM training_dataset_lifecycle d JOIN artifact_build_outputs o USING(tenant_id,job_id)
+                WHERE d.tenant_id=? AND d.catalog_name=? AND d.dataset_name=? AND d.version=1
+                    AND d.manifest_sha256=? AND d.state='PUBLISHED' AND o.object_role='TABULAR_DATA'
+                """)) {
+            statement.setString(1, ProcessSecurityAuthority.TENANT);
+            statement.setString(2, TARGET);
+            statement.setString(3, PUBLIC);
+            statement.setString(4, manifest);
+            try (var rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    assertThat(rows.getString(1)).startsWith(target.root() + "/v2/tenants/");
+                    assertThat(rows.getString(7)).isNull();
+                    target.readOriginalThenReplaceLatest(rows.getString(1), rows.getLong(2), rows.getString(3),
+                            rows.getString(4), rows.getString(5), rows.getString(6));
+                    rowsObserved += rows.getLong(8);
+                    objects++;
+                }
+            }
+        }
+        assertThat(objects).isPositive();
+        assertThat(rowsObserved).isEqualTo(TEXT.size());
     }
 
     private static void requireLocalPublishedArtifact(IndependentLocalProcesses processes, String manifest)

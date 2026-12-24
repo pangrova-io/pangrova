@@ -27,7 +27,9 @@ TYPED_SINGLETON_CASES = {(PACKAGE + "IndependentTypedMaterializedDatasetE2ETest"
                          (PACKAGE + "IndependentTypedMaterializedDatasetE2ETest",
                           "privateTypedS3OutputReadsOriginalVersionedOssGeneratedInput"),
                          (PACKAGE + "IndependentTypedMaterializedDatasetE2ETest",
-                          "actualTypedDatasetUsesIndependentS3DestinationAndOriginalSource")}
+                          "actualTypedDatasetUsesIndependentS3DestinationAndOriginalSource"),
+                         (PACKAGE + "IndependentTypedMaterializedDatasetE2ETest",
+                          "actualTypedDatasetUsesIndependentOssDestinationAndOriginalS3Source")}
 
 
 def suite_class(suite, method):
@@ -80,6 +82,10 @@ FEATURES = (
     ("Typed Dataset on independent S3 destination", "Two versioned MinIO buckets (fixture-signed)",
      "IndependentTypedMaterializedDatasetE2ETest", "actualTypedDatasetUsesIndependentS3DestinationAndOriginalSource",
      "Original retained source and independent target; actual signed test-only pair, exact source vectors and historical output"),
+    ("Typed Dataset on independent OSS destination", "Versioned MinIO and OSS wire fixture (fixture-signed)",
+     "IndependentTypedMaterializedDatasetE2ETest",
+     "actualTypedDatasetUsesIndependentOssDestinationAndOriginalS3Source",
+     "Original retained S3 source; signed exact OSS target Worker, latest-key replacement and cold original-version Flight"),
     ("Iceberg retained Tensor Dataset on S3", "Versioned MinIO", "IndependentDatasetSnapshotE2ETest",
      "icebergS3RetainedTensorValuesReachTheInstalledPythonWheel",
      "Exact installed tensor row-ID bytes; distinct non-overlapping original Native source ranges or partitions survive both role restarts"),

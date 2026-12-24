@@ -126,8 +126,16 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write(roles=sorted(capture.ANN_ROLES))
         self.assertEqual(status()[feature], "observed-local")
         self.assertEqual(status()["Typed materialized Dataset on S3"], "not-run")
+        oss = "Typed Dataset on independent OSS destination"
+        self.assertEqual(status()[oss], "not-run")
         self.write(roles=sorted(capture.ANN_ROLES), outcome="failure")
         self.assertEqual(status()[feature], "failed")
+        self.method = next(row[3] for row in capture.FEATURES if row[0] == oss)
+        self.write(roles=["coordinator", "cli"])
+        self.assertEqual(status()[oss], "unverified-topology")
+        self.write(roles=sorted(capture.ANN_ROLES))
+        self.assertEqual(status()[oss], "observed-local")
+        self.assertEqual(status()[feature], "not-run")
 
     def test_private_typed_oss_input_never_substitutes_for_public_typed_s3(self):
         private = "Private typed S3 Dataset with OSS generated input"
