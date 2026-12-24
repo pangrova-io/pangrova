@@ -1,0 +1,182 @@
+name: Linux Release Native SDK
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: Exact Linux platform descriptor
+        required: true
+        type: string
+      sdk-only:
+        description: Publish a fresh baseline on the trusted main branch
+        type: boolean
+        default: false
+    outputs:
+      sdk_artifact_id:
+        value: ${{ jobs.sdk.outputs.sdk_artifact_id }}
+      cached_sdk_id:
+        value: ${{ jobs.sdk.outputs.cached_sdk_id }}
+      cached_sdk_run:
+        value: ${{ jobs.sdk.outputs.cached_sdk_run }}
+      cached_sdk_revision:
+        value: ${{ jobs.sdk.outputs.cached_sdk_revision }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  sdk:
+    name: Resolve or build the exact Linux Release SDK
+    runs-on: ${{ fromJSON(inputs.platform).runner }}
+    timeout-minutes: 360
+    outputs:
+      sdk_artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      cached_sdk_id: ${{ steps.lookup.outputs.artifact_id }}
+      cached_sdk_run: ${{ steps.lookup.outputs.run }}
+      cached_sdk_revision: ${{ steps.lookup.outputs.revision }}
+    env:
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install and verify the native toolchain
+        uses: ./.github/actions/setup-native-build
+        with:
+          recover-noble-gflags: ${{ fromJSON(inputs.platform).name == 'linux-x86_64' }}
+
+      - name: Compute exact dependency and toolchain identity
+        id: identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          key=$(bash .pangrova/scripts/linux-release-sdk-stage.sh cache-key)
+          [[ "$key" =~ ^[0-9a-f]{64}$ ]]
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve a compatible trusted main SDK
+        if: ${{ !inputs.sdk-only }}
+        id: lookup
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ fromJSON(inputs.platform).name }}
+          KEY: ${{ steps.identity.outputs.key }}
+        run: |
+          set -euo pipefail
+          index="linux-release-sdk-index-$PLATFORM-$KEY"
+          lookup() {
+            local output attempt
+            for attempt in 1 2 3; do
+              if output=$(gh api "$@" 2>/dev/null); then printf '%s' "$output"; return 0; fi
+              sleep "$((attempt * 3))"
+            done
+            return 1
+          }
+          indexes=$(lookup --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+            -f name="$index" -f per_page=30 \
+            --jq '.artifacts | sort_by(.created_at) | reverse | .[] |
+              select(.expired == false and .workflow_run.head_branch == "main" and
+                     .workflow_run.repository_id != null and
+                     .workflow_run.repository_id == .workflow_run.head_repository_id) |
+              [.id, .workflow_run.id] | @tsv') || indexes=""
+          while IFS=$'\t' read -r index_id run; do
+            [[ "$index_id" =~ ^[0-9]+$ && "$run" =~ ^[0-9]+$ ]] || continue
+            source=$(lookup "repos/$GITHUB_REPOSITORY/actions/runs/$run" \
+              --jq 'select(.head_branch == "main" and (.event == "push" or .event == "schedule" or
+                     .event == "workflow_dispatch")) | [.path, .head_sha] | @tsv') || continue
+            IFS=$'\t' read -r path revision <<< "$source"
+            [[ "$run" =~ ^[0-9]+$ && "$revision" =~ ^[0-9a-f]{40}$ ]] || continue
+            case "$path" in
+              .github/workflows/ci.yml|.github/workflows/native-deps-baseline.yml) ;;
+              *) continue ;;
+            esac
+            artifact=$(lookup "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" \
+              --jq ".artifacts[] | select(.expired == false and .name ==
+                \"linux-release-sdk-$PLATFORM\" and (.expires_at | fromdateiso8601) > (now + 86400)) | .id") || continue
+            [[ "$artifact" =~ ^[0-9]+$ ]] || continue
+            index_zip="$RUNNER_TEMP/linux-sdk-index-$index_id.zip"
+            if ! gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$index_id/zip" > "$index_zip"; then
+              continue
+            fi
+            [[ "$(unzip -Z1 "$index_zip")" == artifact-id ]] || continue
+            claimed=$(unzip -p "$index_zip" artifact-id)
+            [[ "$claimed" == "$artifact" ]] || continue
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+            echo "revision=$revision" >> "$GITHUB_OUTPUT"
+            echo "artifact_id=$artifact" >> "$GITHUB_OUTPUT"
+            echo "Using trusted dependency SDK from run $run, source $revision, artifact $artifact."
+            exit 0
+          done <<< "$indexes"
+          echo "No exact retained SDK. Build the pinned dependencies once on this runner."
+
+      - name: Restore source archive cache only for a cold SDK
+        if: ${{ steps.lookup.outputs.artifact_id == '' }}
+        uses: actions/cache@v6
+        with:
+          path: ~/.pangrova/velox/archive-cache
+          key: pangrova-v1-archives-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt') }}
+
+      - name: Restore compiler results for a cold SDK
+        if: ${{ steps.lookup.outputs.artifact_id == '' }}
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-baseline-${{ github.sha }}
+          restore-keys: |
+            pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-baseline-
+            pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-
+
+      - name: Capture original runner install identities
+        if: ${{ steps.lookup.outputs.artifact_id == '' }}
+        run: bash .pangrova/scripts/linux-release-sdk-stage.sh capture "$RUNNER_TEMP/linux-sdk-preimage.json"
+
+      - name: Build the original Linux Release dependency SDK once
+        if: ${{ steps.lookup.outputs.artifact_id == '' }}
+        uses: ./.github/actions/run-native-step
+        with:
+          log: linux-sdk-setup
+          title: Shared Linux Release SDK setup failed
+          command: bash -x ./pangrova-velox/bin/setup-native-build-env.sh
+
+      - name: Seal actual Linux Release native dependencies
+        if: ${{ steps.lookup.outputs.artifact_id == '' }}
+        id: sealed
+        run: |
+          bash .pangrova/scripts/linux-release-sdk-stage.sh pack "$RUNNER_TEMP/linux-release-sdk" \
+              "$RUNNER_TEMP/linux-sdk-preimage.json"
+          key=$(sha256sum "$RUNNER_TEMP/linux-release-sdk/dependency-identity.txt" | cut -d' ' -f1)
+          [[ "$key" =~ ^[0-9a-f]{64}$ ]]
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the exact same-run SDK
+        if: ${{ steps.lookup.outputs.artifact_id == '' }}
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-release-sdk-${{ fromJSON(inputs.platform).name }}
+          path: ${{ runner.temp }}/linux-release-sdk/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Publish the exact trusted main SDK index
+        if: ${{ steps.lookup.outputs.artifact_id == '' && github.ref == 'refs/heads/main' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/linux-sdk-index"
+          printf '%s\n' "${{ steps.upload.outputs.artifact-id }}" > "$RUNNER_TEMP/linux-sdk-index/artifact-id"
+
+      - name: Retain the trusted main SDK index
+        if: ${{ steps.lookup.outputs.artifact_id == '' && github.ref == 'refs/heads/main' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-release-sdk-index-${{ fromJSON(inputs.platform).name }}-${{ steps.sealed.outputs.key }}
+          path: ${{ runner.temp }}/linux-sdk-index/
+          if-no-files-found: error
+          retention-days: 14

@@ -9,6 +9,19 @@ on:
       preset:
         type: string
         required: true
+      sdk-id:
+        type: string
+        default: ''
+      sdk-cached-id:
+        type: string
+        default: ''
+      sdk-cached-run:
+        type: string
+        default: ''
+      sdk-cached-revision:
+        type: string
+        default: ''
+
 
 permissions:
   contents: read
@@ -133,22 +146,6 @@ jobs:
       - name: Prepare the Lance Java fixture
         uses: ./.github/actions/prepare-native-java-fixture
 
-      - name: Cache dependency archives
-        if: inputs.name == 'ubsan'
-        uses: actions/cache@v6
-        with:
-          path: ~/.pangrova/velox/archive-cache
-          key: pangrova-v1-archives-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt') }}
-
-      - name: Cache native dependency prefixes
-        if: inputs.name == 'ubsan'
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.pangrova/native-deps
-            ~/.pangrova/velox/deps-install
-          key: pangrova-v1-deps-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt', '.github/actions/setup-native-build/action.yml', 'pangrova-velox/patches/*') }}
-
       - name: Cache compiler results
         uses: actions/cache@v6
         with:
@@ -162,13 +159,14 @@ jobs:
         with:
           recover-noble-gflags: ${{ inputs.name == 'asan' }}
 
-      - name: Setup native build environment
+      - name: Restore verified Linux Release SDK
         if: inputs.name == 'ubsan'
-        uses: ./.github/actions/run-native-step
+        uses: ./.github/actions/restore-linux-release-sdk
         with:
-          log: native-setup
-          title: Native setup failed
-          command: bash -x pangrova-velox/bin/setup-native-build-env.sh
+          artifact-id: ${{ inputs.sdk-id }}
+          cached-id: ${{ inputs.sdk-cached-id }}
+          cached-run: ${{ inputs.sdk-cached-run }}
+          cached-revision: ${{ inputs.sdk-cached-revision }}
 
       - name: Download same-run ASan dependency outputs
         if: inputs.name == 'asan'

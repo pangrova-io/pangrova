@@ -319,7 +319,10 @@ class StructuralPolicyTest(unittest.TestCase):
             workflow = (ROOT / '.github/workflows' / workflow_name).read_text()
             # A whole Velox tree exceeds the 10 GB repository cache limit and a
             # cold build exceeds the runner disk; cache only the install prefixes.
-            self.assertIn('~/.pangrova/velox/deps-install', workflow, workflow_name)
+            if workflow_name == 'native-sanitizer.yml':
+                self.assertIn('~/.pangrova/velox/deps-install', workflow, workflow_name)
+            else:
+                self.assertIn('./.github/actions/restore-linux-release-sdk', workflow, workflow_name)
             self.assertIn('~/.cache/ccache', workflow, workflow_name)
             self.assertNotRegex(workflow, r'\n\s+~/\.pangrova/velox\n', workflow_name)
         for workflow_name in ('native-sanitizer.yml', 'native-platform.yml'):
@@ -358,7 +361,7 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn('dependencies|velox) build_velox ;;', bootstrap)
 
     def test_asan_stages_require_verified_same_run_dependencies(self):
-        caller = (WORKFLOWS / 'ci.yml').read_text().split('  native-sanitizers:\n', 1)[1]
+        caller = (WORKFLOWS / 'ci.yml').read_text().split('  native-asan:\n', 1)[1]
         caller = caller.split('  jmh-benchmarks:\n', 1)[0]
         self.assertIn('uses: ./.github/workflows/native-sanitizer.yml', caller)
         producer, consumer = SANITIZER_WORKFLOW.read_text().split('  native-tests:\n', 1)
@@ -391,7 +394,7 @@ class StructuralPolicyTest(unittest.TestCase):
             'Setup native build environment': (
                 'native-setup', 'Native setup failed',
                 '# macOS already verified both outputs on this runner.\n'
-                'if [[ "$RUNNER_OS" == macOS ]]; then\nexport SKIP_DEPS=1 SKIP_VELOX=1\nfi\n'
+                'export SKIP_DEPS=1 SKIP_VELOX=1\n'
                 'bash -x ./pangrova-velox/bin/setup-native-build-env.sh'),
             'Build required Lance C FFI': (
                 'native-lance', 'Lance FFI build failed',
@@ -419,32 +422,49 @@ class StructuralPolicyTest(unittest.TestCase):
         canonical, independent = platform.split('\n  native-oss-linked:\n', 1)
         independent = independent.split('\n  native-validation:\n', 1)[0]
         independent_names = {
-            'Setup native build environment', 'Build required Lance C FFI', 'CMake configure',
+            'Build required Lance C FFI', 'CMake configure',
             'Qualify pinned Native OSS SDK component', 'Build independently linked Native OSS qualification',
         }
         linked_name = 'Build independently linked Native OSS qualification'
-        platform_steps = canonical + '\n' + textwrap.indent(macos, '  ')
+        linux_restore = (ROOT / '.github/actions/restore-linux-release-sdk/action.yml').read_text()
+        platform_steps = canonical + '\n' + textwrap.indent(macos, '  ') + '\n' + textwrap.indent(linux_restore, '  ')
         diagnostics = {}
         for step in re.split(r'(?m)^      - name: ', platform_steps)[1:]:
             name, body = step.split('\n', 1)
             if 'uses: ./.github/actions/run-native-step' in body:
                 self.assertNotIn(name, diagnostics)
                 diagnostics[name] = body
+        restore = diagnostics.pop('Restore verified Linux Release SDK')
+        self.assertIn('log: linux-sdk-restore', restore)
+        self.assertIn('title: Linux Release SDK restore failed', restore)
+        self.assertIn('linux-release-sdk-stage.sh restore ', restore)
+        self.assertIn('linux-release-sdk-stage.sh restore-cached ', restore)
+        self.assertNotIn('continue-on-error', restore)
+        producer = (WORKFLOWS / 'linux-release-sdk.yml').read_text()
+        cold = producer.split('- name: Build the original Linux Release dependency SDK once', 1)[1].split(
+            '- name: Seal actual Linux Release native dependencies', 1)[0]
+        self.assertIn('uses: ./.github/actions/run-native-step', cold)
+        self.assertIn('log: linux-sdk-setup', cold)
+        self.assertIn('command: bash -x ./pangrova-velox/bin/setup-native-build-env.sh', cold)
+        self.assertNotIn('continue-on-error', cold)
         self.assertEqual(set(diagnostics), set(expected) - {linked_name})
-        self.assertEqual(platform_steps.count('uses: ./.github/actions/run-native-step'), len(expected) - 1)
+        self.assertEqual(platform_steps.count('uses: ./.github/actions/run-native-step'), len(expected))
         independent_steps = {}
         for step in re.split(r'(?m)^      - name: ', independent)[1:]:
             name, body = step.split('\n', 1)
             if 'uses: ./.github/actions/run-native-step' in body:
                 self.assertNotIn(name, independent_steps)
                 independent_steps[name] = body
+        self.assertEqual(canonical.count('./.github/actions/restore-linux-release-sdk'), 1)
+        self.assertEqual(independent.count('./.github/actions/restore-linux-release-sdk'), 1)
         self.assertEqual(set(independent_steps), independent_names)
         self.assertEqual(independent.count('uses: ./.github/actions/run-native-step'), len(independent_names))
         for name, body in independent_steps.items():
             if name != linked_name:
+                expected_body = diagnostics[name]
                 for field in ("log", "title", "command"):
                     pattern = rf'(?m)^          {field}: (?:\|\n(?:            .*\n)+|[^\n]+)'
-                    self.assertEqual(re.search(pattern, body)[0], re.search(pattern, diagnostics[name])[0])
+                    self.assertEqual(re.search(pattern, body)[0], re.search(pattern, expected_body)[0])
         diagnostics[linked_name] = independent_steps[linked_name]
         for name, (log, title, command) in expected.items():
             with self.subTest(step=name):
@@ -482,7 +502,8 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn('if-no-files-found: error', linked_upload)
         self.assertIn('native-oss-linked-qualification-linux-x86_64', linked_upload)
         self.assertNotRegex(linked_upload, r'(?m)^\s*continue-on-error:')
-        for log in ('native-setup', 'native-asan-setup', 'native-asan-restore',
+        self.assertEqual(sanitizer.count('./.github/actions/restore-linux-release-sdk'), 1)
+        for log in ('native-asan-setup', 'native-asan-restore',
                     'native-lance', 'native-sanitizer-configure', 'native-sanitizer-build',
                     'native-sanitizer-tests'):
             self.assertRegex(sanitizer, rf'uses: ./\.github/actions/run-native-step\s+with:\s+log: {log}\b')
@@ -728,6 +749,9 @@ class RuntimeScopeTest(unittest.TestCase):
         for path in ('.pangrova/scripts/setup-macos-native-test-docker.sh',
                      '.pangrova/scripts/setup-macos-native-test-docker.yaml',
                      '.pangrova/scripts/linux-asan-stage.sh',
+                     '.pangrova/scripts/linux-release-sdk-stage.sh',
+                     '.pangrova/scripts/linux-sdk-install-identity.py',
+                     '.pangrova/scripts/validate-linux-sdk-archive.py',
                      '.pangrova/scripts/record-native-capability-capture.py'):
             with self.subTest(path=path):
                 self.assertTrue(scope.needs_runtime([path]))
@@ -784,7 +808,7 @@ class RuntimeScopeTest(unittest.TestCase):
             with self.subTest(job=start):
                 self.assertEqual(job.count('actions/setup-java@'), 1)
                 self.assertLess(job.index('uses: ./.github/actions/prepare-native-java-fixture'),
-                                job.index('Setup native build environment'))
+                                job.index('Restore verified Linux Release SDK'))
                 self.assertIn('--prepared-java "$RUNNER_TEMP/native-java-fixture"', job)
 
     def test_runtime_validation_uses_verified_official_iceberg_release(self):
@@ -797,7 +821,7 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('bash .pangrova/scripts/verify-iceberg-release.sh', producer)
         self.assertNotIn('continue-on-error', producer)
         self.assertNotIn('actions/upload-artifact@', producer)
-        for name in ('linux-native', 'native-build', 'native-sanitizers', 'java-build', 'static-analysis',
+        for name in ('linux-native', 'native-build', 'native-asan', 'native-ubsan', 'java-build', 'static-analysis',
                      'production-image', 'production-regression', 'jmh-benchmarks', 'validation'):
             with self.subTest(name=name):
                 self.assertIn('iceberg-sdk', re.search(r'^    needs: .*', jobs[name], re.MULTILINE)[0])
@@ -899,29 +923,23 @@ class RuntimeScopeTest(unittest.TestCase):
 
     def test_native_dependency_cache_is_layered_and_scoped(self):
         native = (WORKFLOWS / 'native-platform.yml').read_text().split('  native-build:\n', 1)[1]
+        producer = (WORKFLOWS / 'linux-release-sdk.yml').read_text()
+        stage = (SCRIPTS / 'linux-release-sdk-stage.sh').read_text()
         asan_deps, sanitizer = SANITIZER_WORKFLOW.read_text().split('  native-tests:\n', 1)
-        runner = next(item['runner'] for item in scope.NATIVE_PLATFORMS
-                      if item['name'] == 'linux-x86_64')
         native_caches = self._cache_steps(native)
         sanitizer_caches = self._cache_steps(sanitizer)
-        deps = native_caches['Cache native dependency prefixes']
-        deps_key = re.search(r'^\s+key: (.+)$', deps, re.MULTILINE).group(1)
-        self.assertEqual(
-            deps_key.replace('${{ fromJSON(inputs.platform).runner }}', runner),
-            re.search(r'^\s+key: (.+)$', sanitizer_caches[
-                'Cache native dependency prefixes'], re.MULTILINE).group(1))
-        self.assertIn("hashFiles('pangrova-velox/dependency-versions.txt', "
-                      "'.github/actions/setup-native-build/action.yml', "
-                      "'pangrova-velox/patches/*')", deps_key)
-        self.assertNotIn('setup-native-build-env.sh', deps_key)
-        for name in ('Cache dependency archives', 'Cache native dependency prefixes',
-                     'Cache Velox build layer'):
-            self.assertNotIn('restore-keys:', native_caches[name])
-        velox = native_caches['Cache Velox build layer']
-        for path in ('_build/release/_deps', '_build/release/lib', 'CMakeCache.txt'):
-            self.assertIn(path, velox)
-        self.assertIn("'pangrova-velox/patches/velox-*.patch'", velox)
-        self.assertNotIn("'pangrova-velox/patches/*'", velox)
+        for old in ('Cache dependency archives', 'Cache native dependency prefixes', 'Cache Velox build layer'):
+            self.assertNotIn(old, native_caches)
+        self.assertIn('Restore source archive cache only for a cold SDK', producer)
+        self.assertIn('archive-cache', producer)
+        self.assertIn('linux-release-sdk-index-$PLATFORM-$KEY', producer)
+        self.assertIn('dependency_identity', stage)
+        for path in ('pangrova-velox/dependency-versions.txt', 'pangrova-velox/bin', 'pangrova-velox/patches',
+                     'pangrova-protocol/tools/function-contracts', 'execution-selection.json'):
+            self.assertIn(path, stage)
+        self.assertIn('verify-before', stage)
+        self.assertIn('verify-after', stage)
+        self.assertIn('digest-mismatch: error', (ROOT / '.github/actions/restore-linux-release-sdk/action.yml').read_text())
         ccache = native_caches['Cache compiler results']
         self.assertIn('${{ github.sha }}', ccache)
         self.assertIn('restore-keys:', ccache)
@@ -932,13 +950,8 @@ class RuntimeScopeTest(unittest.TestCase):
     def test_native_cache_saves_are_bound_to_their_completed_stage(self):
         native = (WORKFLOWS / 'native-platform.yml').read_text().split('  native-build:\n', 1)[1]
         cache = self._cache_steps(native)
-        dependency_saves = ('Save Linux dependency archives', 'Save Linux native dependency prefixes',
-                            'Save Linux Velox build layer')
         compiler_saves = ('Save completed Linux Native compiler results', 'Save completed macOS Native compiler results')
         steps = (
-            ('Cache dependency archives', dependency_saves[0], 'linux-archives-cache', 'Linux', 'native-setup'),
-            ('Cache native dependency prefixes', dependency_saves[1], 'linux-prefix-cache', 'Linux', 'native-setup'),
-            ('Cache Velox build layer', dependency_saves[2], 'linux-velox-cache', 'Linux', 'native-setup'),
             ('Cache compiler results', compiler_saves[0], 'linux-compiler-cache', 'Linux', 'native-cmake-build'),
             ('Restore macOS Native compiler results', compiler_saves[1], 'macos-native-compiler-cache',
              'macOS', 'native-cmake-build'),
@@ -956,9 +969,13 @@ class RuntimeScopeTest(unittest.TestCase):
                 self.assertEqual(re.search(path_pattern, cache[restore]).group(1),
                                  re.search(path_pattern, cache[save]).group(1))
                 self.assertNotIn('always()', cache[save])
-        for name in dependency_saves:
-            self.assertLess(native.index('name: Setup native build environment'), native.index(f'name: {name}'))
-            self.assertLess(native.index(f'name: {name}'), native.index('name: Build required Lance C FFI'))
+        producer = (WORKFLOWS / 'linux-release-sdk.yml').read_text()
+        self.assertLess(producer.index('Build the original Linux Release dependency SDK once'),
+                        producer.index('Seal actual Linux Release native dependencies'))
+        self.assertLess(producer.index('Seal actual Linux Release native dependencies'),
+                        producer.index('Upload the exact same-run SDK'))
+        self.assertLess(native.index('Restore verified Linux Release SDK'),
+                        native.index('Build required Lance C FFI'))
         for name in compiler_saves:
             self.assertLess(native.index('name: CMake build'), native.index(f'name: {name}'))
             self.assertLess(native.index(f'name: {name}'),
@@ -970,7 +987,6 @@ class RuntimeScopeTest(unittest.TestCase):
     def test_native_cache_admission_on_success_failure_and_fork(self):
         native = (WORKFLOWS / 'native-platform.yml').read_text().split('  native-build:\n', 1)[1]
         cache = self._cache_steps(native)
-        dependency = 'Save Linux Velox build layer'
         compilers = ('Save completed Linux Native compiler results', 'Save completed macOS Native compiler results')
         # A minimal evaluator for the actual four-factor step predicates, not a substitute for hosted cache I/O.
         def admitted(name, runner, status, outcomes, hit):
@@ -985,9 +1001,11 @@ class RuntimeScopeTest(unittest.TestCase):
         complete = {'native-setup': 'success', 'native-cmake-build': 'success'}
         setup_failed = {'native-setup': 'failure', 'native-cmake-build': 'skipped'}
         compile_failed = {'native-setup': 'success', 'native-cmake-build': 'failure'}
-        self.assertTrue(admitted(dependency, 'Linux', True, complete, {}))
-        self.assertFalse(admitted(dependency, 'Linux', False, setup_failed, {}))
-        self.assertFalse(admitted(dependency, 'Linux', True, complete, {'linux-velox-cache': 'true'}))
+        producer = (WORKFLOWS / 'linux-release-sdk.yml').read_text()
+        self.assertIn("github.ref == 'refs/heads/main'", producer)
+        self.assertIn('.workflow_run.repository_id == .workflow_run.head_repository_id', producer)
+        self.assertIn('[[ "$claimed" == "$artifact" ]]', producer)
+        self.assertNotIn('pull_request_target', producer)
         for name, runner in zip(compilers, ('Linux', 'macOS'), strict=True):
             self.assertTrue(admitted(name, runner, True, complete, {}))
             self.assertFalse(admitted(name, runner, False, compile_failed, {}))
@@ -1014,7 +1032,8 @@ class RuntimeScopeTest(unittest.TestCase):
             self.assertIn(f"      - '{path}'", triggers)
         self.assertIn('branches: [main]', triggers)
         self.assertNotIn('pull_request', triggers)
-        self.assertIn('CCACHE_COMPILERCHECK: content', baseline)
+        self.assertIn('uses: ./.github/workflows/linux-release-sdk.yml', baseline)
+        self.assertIn('CCACHE_COMPILERCHECK: content', (WORKFLOWS / 'linux-release-sdk.yml').read_text())
 
     def test_native_platform_stage_names_do_not_depend_on_skipped_input_evaluation(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
@@ -1050,7 +1069,7 @@ class RuntimeScopeTest(unittest.TestCase):
         stages = (WORKFLOWS / 'macos-native-sdk.yml').read_text()
         self.assertIn("if: fromJSON(inputs.platform).os == 'osx'", warm)
         self.assertIn("uses: ./.github/workflows/macos-native-sdk.yml", warm)
-        self.assertIn('needs: macos-native-sdk', native)
+        self.assertIn('needs: [macos-native-sdk, linux-native-sdk]', native)
         self.assertIn("needs.macos-native-sdk.result == 'success'", native)
         core, sdk = stages.split('  sdk:\n', 1)
         self.assertIn('needs: core', sdk)
@@ -1140,7 +1159,7 @@ class RuntimeScopeTest(unittest.TestCase):
                         action.index('Build canonical prerequisite packages'))
 
         platform_gate = workflow.split('  native-validation:\n', 1)[1]
-        self.assertIn('needs: [macos-native-sdk, native-build, native-oss-linked]', platform_gate)
+        self.assertIn('needs: [macos-native-sdk, linux-native-sdk, native-build, native-oss-linked]', platform_gate)
         self.assertIn('!cancelled() && !inputs.sdk-only', platform_gate)
         self.assertIn('[[ "$NATIVE_RESULT" != success ]]', platform_gate)
 
@@ -1175,8 +1194,8 @@ class RuntimeScopeTest(unittest.TestCase):
         baseline = (ROOT / '.github/workflows/native-deps-baseline.yml').read_text()
         self.assertIn('schedule:', baseline)
         self.assertIn('push:\n    branches: [main]\n    paths:', baseline)
-        self.assertIn('pangrova-v1-deps-${{ matrix.platform.runner }}-${{ runner.arch }}-', baseline)
-        self.assertIn('pangrova-v1-velox-${{ matrix.platform.runner }}-${{ runner.arch }}-', baseline)
+        self.assertIn('uses: ./.github/workflows/linux-release-sdk.yml', baseline)
+        self.assertIn('sdk-only: true', baseline)
         linux, macos = baseline.split('  warm-macos:\n', 1)
         self.assertNotIn('macos-15', linux)
         self.assertIn('uses: ./.github/workflows/macos-native-sdk.yml', macos)
@@ -1190,36 +1209,35 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn("sdk-only: ${{ inputs.sdk-only }}", sdk)
         self.assertIn('!cancelled() && !inputs.sdk-only', native)
 
-    def test_dependency_baseline_consumers_are_opt_in(self):
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-        native = (ROOT / '.github/workflows/native-platform.yml').read_text().split('  native-build:\n', 1)[1]
-        # Linux keeps its opt-in prefix and macOS verifies the selected SDK.
+    def test_dependency_baseline_consumers_require_exact_sdk(self):
+        native = (WORKFLOWS / 'native-platform.yml').read_text()
+        restore = (ROOT / '.github/actions/restore-linux-release-sdk/action.yml').read_text()
         self.assertNotIn("vars.PANGROVA_NATIVE_DEPS_ARTIFACT == 'true'", native)
-        self.assertIn("vars.PANGROVA_NATIVE_DEPS_IMAGE == 'ghcr'", native)
+        self.assertNotIn("vars.PANGROVA_NATIVE_DEPS_IMAGE == 'ghcr'", native)
+        self.assertIn('./.github/actions/restore-linux-release-sdk', native)
+        self.assertIn('digest-mismatch: error', restore)
+        self.assertIn('PANGROVA_SDK_PRODUCER_RUN', restore)
+        self.assertIn('PANGROVA_SDK_PRODUCER_REVISION', restore)
         action = (ROOT / '.github/actions/prepare-macos-native-sdk/action.yml').read_text()
         self.assertIn('name: macos-sdk-${{ fromJSON(inputs.platform).name }}', action)
         self.assertIn('macos-native-stage.sh restore-cached sdk', action)
         self.assertIn('macos-native-stage.sh verify-local sdk', action)
-        revision = ("tr -d '\\n' < pangrova-velox/dependency-versions.txt "
-                    "| sha256sum | cut -c1-16")
-        self.assertIn(revision, native)
-        baseline = (ROOT / '.github/workflows/native-deps-baseline.yml').read_text()
-        self.assertIn(revision, baseline)
 
-    def test_linux_dependency_image_uses_the_built_prefix(self):
+    def test_linux_dependency_sdk_uses_actual_built_prefix_and_system_delta(self):
         baseline = (WORKFLOWS / 'native-deps-baseline.yml').read_text()
-        linux = baseline.split('  warm:\n', 1)[1].split('  warm-macos:', 1)[0]
-        self.assertIn('setup-native-build-env.sh\n\n      - name: Publish Linux dependency prefix', linux)
-        publish = linux.split('      - name: Publish Linux dependency prefix', 1)[1]
-        self.assertIn("vars.PANGROVA_NATIVE_DEPS_IMAGE == 'ghcr'", publish)
-        self.assertIn('docker build -t "$image" -f - "$HOME/.pangrova/native-deps"', publish)
-        self.assertIn('COPY . /opt/pangrova/native-deps/', publish)
-        platform = (WORKFLOWS / 'native-platform.yml').read_text()
-        restore = platform.split('      - name: Restore Linux dependency baseline image', 1)[1]
-        restore = restore.split('      - name:', 1)[0]
-        self.assertIn('docker create "$image" /bin/false', restore)
-        self.assertIn('docker cp "$container:/opt/pangrova/native-deps" "$HOME/.pangrova/"', restore)
-        self.assertNotIn('/opt/pangrova/velox', restore)
+        self.assertIn('uses: ./.github/workflows/linux-release-sdk.yml', baseline)
+        stage = (SCRIPTS / 'linux-release-sdk-stage.sh').read_text()
+        self.assertIn('global=/usr/local', stage)
+        self.assertIn('env.sh native-deps velox', stage)
+        self.assertIn('install.tar.zst', stage)
+        self.assertIn('verify-before', stage)
+        self.assertIn('verify-unchanged', stage)
+        self.assertIn('verify-after', stage)
+        self.assertIn('validate-linux-sdk-archive.py', stage)
+        self.assertLess(stage.index('verify-unchanged'), stage.index('sudo tar'))
+        self.assertLess(stage.index('SDK system dependency/toolchain mismatch before global activation'), stage.index('sudo tar'))
+        self.assertIn('dpkg-query -W', stage)
+        self.assertIn('libvelox.a.pangrova-provenance', stage)
 
     def test_jmh_compares_real_base_and_candidate_measurements(self):
         workflow = (WORKFLOWS / 'ci.yml').read_text()
@@ -1425,7 +1443,8 @@ class WorkflowPolicyTest(unittest.TestCase):
         program = textwrap.dedent(final_job.split("python3 - <<'PY'\n", 1)[1].rsplit('          PY', 1)[0])
         jobs = {name: {'result': 'success'} for name in
                 ['change-scope', 'lint', 'website', 'lance-sdk',
-                 'iceberg-sdk', 'static-analysis', 'linux-native', 'native-build', 'java-build', 'native-sanitizers',
+                 'iceberg-sdk', 'static-analysis', 'linux-x86-release-sdk', 'linux-native', 'native-build', 'java-build',
+                 'native-sanitizers', 'native-asan', 'native-ubsan',
                  'production-image', 'production-regression', 'historical-production-image', 'historical-oss-linked',
                  'tpch-performance', 'jmh-benchmarks', 'python-sdk']}
         jobs['change-scope']['outputs'] = {'runtime': runtime, 'performance': performance, 'website': website,
@@ -1538,7 +1557,8 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotEqual(self.result(overrides={'lint': 'skipped'}).returncode, 0)
 
     def test_selected_checks_cannot_fail_cancel_or_disappear(self):
-        for name in ['iceberg-sdk', 'linux-native', 'native-build', 'java-build', 'native-sanitizers',
+        for name in ['iceberg-sdk', 'linux-x86-release-sdk', 'linux-native', 'native-build', 'java-build', 'native-sanitizers',
+                     'native-asan', 'native-ubsan',
                      'production-image', 'production-regression', 'historical-production-image', 'historical-oss-linked']:
             for outcome in ['failure', 'cancelled', 'skipped']:
                 with self.subTest(name=name, outcome=outcome):
@@ -1567,7 +1587,7 @@ class WorkflowPolicyTest(unittest.TestCase):
 
     def test_java_only_changes_may_skip_standalone_native_sanitizers(self):
         result = self.result(runtime='true', native='false',
-                             overrides={'native-sanitizers': 'skipped', 'native-build': 'skipped'})
+                             overrides={'native-sanitizers': 'skipped', 'native-build': 'skipped', 'native-asan': 'skipped', 'native-ubsan': 'skipped'})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotEqual(self.result(runtime='true', native='false',
                                        overrides={'production-regression': 'skipped'}).returncode, 0)

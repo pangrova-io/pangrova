@@ -40,7 +40,8 @@ class NativeWorkflowContractsTest(unittest.TestCase):
         canonical, independent = workflow.split("\n  native-oss-linked:\n", 1)
         independent, aggregate = independent.split("\n  native-validation:\n", 1)
         self.assertIn("!inputs.sdk-only && fromJSON(inputs.platform).name == 'linux-x86_64'", independent)
-        self.assertNotIn("needs:", independent)
+        self.assertIn("inputs.x86-sdk-result == 'success'", independent)
+        self.assertNotIn("needs: native-build", independent)
         self.assertNotIn("actions/cache/save", independent)
         seal = "Seal actual Native OSS qualification artifacts"
         canonical_seal = workflow.split(seal, 1)[1].split("      - name:", 1)[0]
@@ -48,14 +49,21 @@ class NativeWorkflowContractsTest(unittest.TestCase):
         self.assertEqual(canonical_seal.split("        run: |", 1)[1],
                          independent_seal.split("        run: |", 1)[1])
         self.assertLess(independent.index(seal), independent.index('(cd "$sdk/artifact" && sha256sum -c SHA256SUMS)'))
-        self.assertNotIn("actions/download-artifact", independent)
+        self.assertEqual(independent.count("./.github/actions/restore-linux-release-sdk"), 1)
+        self.assertIn("artifact-id: ${{ inputs.x86-sdk-id }}", independent)
+        self.assertIn("cached-id: ${{ inputs.x86-sdk-cached-id }}", independent)
+        restore = (ROOT / "actions/restore-linux-release-sdk/action.yml").read_text()
+        self.assertEqual(restore.count("actions/download-artifact@v8"), 2)
+        self.assertIn("artifact-ids: ${{ inputs.artifact-id }}", restore)
+        self.assertIn("artifact-ids: ${{ inputs.cached-id }}", restore)
+        self.assertNotIn("java-native-test-runtime-linux-x86_64", independent)
         self.assertIn("Run native tests (GTest via CTest)", canonical)
         self.assertNotIn("native-oss-linked-qualification-linux-x86_64", canonical)
         for evidence in ("-DPANGROVA_LINK_OSS_READER=ON", 'sha256sum -c SHA256SUMS',
                          '"$GITHUB_SHA" > "$stage/source.commit"', "sdk-build-",
                          "native-oss-linked-qualification-linux-x86_64"):
             self.assertIn(evidence, independent)
-        self.assertIn("needs: [macos-native-sdk, native-build, native-oss-linked]", aggregate)
+        self.assertIn("needs: [macos-native-sdk, linux-native-sdk, native-build, native-oss-linked]", aggregate)
 
     def test_native_gate_does_not_accept_incomplete_oss_or_canonical_results(self):
         workflow = (ROOT / "workflows/native-platform.yml").read_text()
@@ -65,14 +73,43 @@ class NativeWorkflowContractsTest(unittest.TestCase):
             for native in states:
                 for oss in states:
                     for sdk in states:
-                        with self.subTest(platform=platform, native=native, oss=oss, sdk=sdk):
-                            env = dict(os.environ, PLATFORM=platform, NATIVE_RESULT=native,
-                                       OSS_RESULT=oss, SDK_RESULT=sdk)
-                            result = subprocess.run(["bash", "-eu", "-c", script], env=env, capture_output=True)
-                            expected = (native == "success"
-                                        and oss == ("success" if platform == "linux-x86_64" else "skipped")
-                                        and sdk == ("success" if platform.startswith("osx-") else "skipped"))
-                            self.assertEqual(result.returncode == 0, expected)
+                        for linux_sdk in states:
+                            with self.subTest(platform=platform, native=native, oss=oss, sdk=sdk,
+                                              linux_sdk=linux_sdk):
+                                env = dict(os.environ, PLATFORM=platform, NATIVE_RESULT=native,
+                                           OSS_RESULT=oss, SDK_RESULT=sdk, LINUX_SDK_RESULT=linux_sdk,
+                                           X86_SDK_RESULT="success" if platform == "linux-x86_64" else "skipped")
+                                result = subprocess.run(["bash", "-eu", "-c", script], env=env, capture_output=True)
+                                expected = (native == "success"
+                                            and oss == ("success" if platform == "linux-x86_64" else "skipped")
+                                            and sdk == ("success" if platform.startswith("osx-") else "skipped")
+                                            and linux_sdk == ("success" if platform == "linux-aarch_64" else "skipped"))
+                                self.assertEqual(result.returncode == 0, expected)
+
+    def test_x86_shared_sdk_is_exclusive_and_sanitizers_remain_independent(self):
+        workflow = (ROOT / "workflows/native-platform.yml").read_text()
+        ci = (ROOT / "workflows/ci.yml").read_text()
+        script = step_script(workflow, "Require the platform test job to succeed")
+        for platform, mac, arm in (("linux-x86_64", "skipped", "skipped"),
+                                   ("linux-aarch_64", "skipped", "success"),
+                                   ("osx-x86_64", "success", "skipped")):
+            for shared in ("success", "failure", "cancelled", "skipped", "queued", ""):
+                env = dict(os.environ, PLATFORM=platform, NATIVE_RESULT="success",
+                           OSS_RESULT="success" if platform == "linux-x86_64" else "skipped",
+                           SDK_RESULT=mac, LINUX_SDK_RESULT=arm, X86_SDK_RESULT=shared)
+                actual = subprocess.run(["bash", "-eu", "-c", script], env=env, capture_output=True)
+                self.assertEqual(actual.returncode == 0, shared == ("success" if platform == "linux-x86_64" else "skipped"))
+        asan, ubsan = ci.split("\n  native-asan:\n", 1)[1].split("\n  native-ubsan:\n", 1)
+        ubsan, gate = ubsan.split("\n  native-sanitizers:\n", 1)
+        self.assertNotIn("linux-x86-release-sdk", asan)
+        self.assertIn("needs: [change-scope, iceberg-sdk, linux-x86-release-sdk]", ubsan)
+        self.assertIn("sdk-id: ${{ needs.linux-x86-release-sdk.outputs.sdk_artifact_id }}", ubsan)
+        self.assertIn("needs: [change-scope, native-asan, native-ubsan]", gate)
+        script = step_script(ci, "Require both original sanitizer jobs")
+        for a in ("success", "failure", "cancelled", "skipped", ""):
+            for u in ("success", "failure", "cancelled", "skipped", ""):
+                actual = subprocess.run(["bash", "-eu", "-c", script], env=dict(os.environ, ASAN=a, UBSAN=u), capture_output=True)
+                self.assertEqual(actual.returncode == 0, a == u == "success")
 
     def test_sdk_qualification_requires_complete_exclusive_handoff(self):
         workflow = (ROOT / "workflows/macos-native-sdk.yml").read_text()
@@ -181,7 +218,7 @@ class NativeWorkflowContractsTest(unittest.TestCase):
 
     def test_native_downloads_require_digests_and_checkout_does_not_retain_credentials(self):
         java = (ROOT / "actions/restore-java-native-test-runtime/action.yml").read_text()
-        for workflow in (RELEASE, SANITIZER, SDK, java):
+        for workflow in (RELEASE, SANITIZER, SDK, java, (ROOT / "actions/restore-linux-release-sdk/action.yml").read_text()):
             self.assertGreater(workflow.count("actions/download-artifact@"), 0)
             for step in workflow.split("actions/download-artifact@")[1:]:
                 self.assertIn("digest-mismatch: error", step.split("\n\n", 1)[0])
