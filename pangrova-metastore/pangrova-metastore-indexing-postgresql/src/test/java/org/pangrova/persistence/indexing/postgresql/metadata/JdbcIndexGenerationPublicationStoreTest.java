@@ -562,13 +562,10 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
 
     // The Native index storage contract requires an original versioned authority and no application key reference.
     private static GenerationDispatchSpec dispatch(GenerationJob job, List<GenerationPage> pages) {
-        var bindings = org.pangrova.protocol.v2.OperatorBindingSet.newBuilder()
-                .addBindings(org.pangrova.protocol.v2.OperatorBinding.newBuilder()
-                        .setOutputArtifact(VersionedIndexReportFixture.outputTemplate(job)))
-                .build();
+        byte[] bindings = VersionedIndexReportFixture.originalBindings(job);
         return GenerationDispatchSpecFactory.create(
                 job.jobId(), org.pangrova.generation.submission.GenerationStageGraphFactory.forArtifactPages(
-                        "substrait-plan".getBytes(StandardCharsets.UTF_8), bindings.toByteArray(), pages, List.of()),
+                        "substrait-plan".getBytes(StandardCharsets.UTF_8), bindings, pages, List.of()),
                 TENANT, "principal-1",
                 org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(
                         new org.pangrova.connector.api.metadata.table.QualifiedTableName("catalog", "schema", "items"),
