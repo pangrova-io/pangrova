@@ -85,8 +85,9 @@ where SM:RaftStateMachine<MetaConfig>, F:Fn(FreshGroup)->Fut+Send+Sync,
     /// Invoke the **unmodified upstream** suite against the real owners.
     /// If its intentionally sparse recovery fixtures conflict with strict
     /// V17 apply semantics, retain the actual failure; no skip or retry.
-    pub async fn run_official(self)->Result<(),StorageError<MetaConfig>>{
-        Suite::test_all(self).await
+    #[inline(never)]
+    pub fn run_official(self)->std::pin::Pin<Box<impl Future<Output=Result<(),StorageError<MetaConfig>>>>>{
+        Box::pin(Suite::test_all(self))
     }
     async fn build_fresh(&self)->io::Result<(SuiteDirectory,LogStore,SM)>{
         let next=self.next.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1))
@@ -195,8 +196,11 @@ mod concrete {
         c.runtime.gc_bytes=c.runtime.gc_bytes.max(mutation);
         c
     }
-    pub(super) async fn create(fresh:FreshGroup,c:Config,permits:Arc<Semaphore>)->io::Result<(GroupDb,StateMachine)>{
-        StateMachine::create_new(&fresh.directory,&fresh.placement,c.log.batch,c.entry,c.apply,c.snapshot,c.runtime,permits,Arc::new(rustls::crypto::aws_lc_rs::default_provider())).await
+    #[inline(never)]
+    pub(super) fn create(fresh:FreshGroup,c:Config,permits:Arc<Semaphore>)->std::pin::Pin<Box<impl Future<Output=io::Result<(GroupDb,StateMachine)>>+Send>>{
+        Box::pin(async move{
+            StateMachine::create_new(&fresh.directory,&fresh.placement,c.log.batch,c.entry,c.apply,c.snapshot,c.runtime,permits,Arc::new(rustls::crypto::aws_lc_rs::default_provider())).await
+        })
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn actual_unmodified_official_openraft_storage_suite() {
@@ -205,7 +209,8 @@ mod concrete {
             move|fresh|create(fresh,c,factory_permits.clone())).unwrap();
         // Intentionally unmodified: record actual upstream fixture mismatch
         // if strict initial-zero/contiguous application rejects sparse setup.
-        builder.run_official().await.unwrap();
+        let original_suite=builder.run_official();assert!(std::mem::size_of_val(&original_suite)<=64);
+        original_suite.await.unwrap();
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]

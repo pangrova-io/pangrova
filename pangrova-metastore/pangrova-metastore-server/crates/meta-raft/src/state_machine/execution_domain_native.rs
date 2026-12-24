@@ -146,8 +146,8 @@ async fn actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal()
  let place=GroupPlacementIdentity{cluster_incarnation:b"actual-execution-fixture".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
  let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
  let features=1|4|8|32|64|128|256;
- let batch=BatchLimits::new(4096,16384,4*1024*1024,128*1024*1024).unwrap();
  let entry=EntryLimits{max_entry_payload_bytes:4*1024*1024+256,max_command_bytes:4*1024*1024,membership:member,supported_features:features};
+ let batch=BatchLimits::new(4096,16384,entry.max_encoded_entry_bytes().unwrap(),128*1024*1024).unwrap();
  let apply_limits=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:32,scan_bytes:8*1024*1024};
  let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:8192,max_stream_bytes:16*1024*1024,max_key_bytes:16375,max_value_bytes:4*1024*1024};
  let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:8*1024*1024,artifact_files:32,artifact_bytes:256*1024*1024,max_inactive_records:16384,max_inactive_bytes:128*1024*1024,gc_records:16,gc_bytes:8*1024*1024,uniqueness_records:8192,uniqueness_bytes:16*1024*1024};

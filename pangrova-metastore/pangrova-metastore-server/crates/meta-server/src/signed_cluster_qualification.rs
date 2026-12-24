@@ -44,10 +44,19 @@ fn config(root:&Path,node:u64,peer:SocketAddr,user:SocketAddr,provider:SocketAdd
   "ca_pem":root.join("ca.pem"),"admin_certificate_pem":root.join("admin.pem"),"admin_private_key_pem":root.join("admin.key"),"max_captured_witness_bytes":269485865,"captured_witness_spool_bytes":1077943460,"captured_witness_scope_bytes":1077943460});
  j["groups"][0]["group_id_hex"]=serde_json::json!(hex(b"root"));j["groups"][0]["node_id"]=serde_json::json!(node);
  let st=&mut j["groups"][0]["storage"];
- st["supported_features"]=serde_json::json!(201);st["batch_value_bytes"]=serde_json::json!(4*1024*1024);st["batch_total_bytes"]=serde_json::json!(64*1024*1024);
- st["snapshot"]["max_records"]=serde_json::json!(512);st["snapshot"]["max_stream_bytes"]=serde_json::json!(16*1024*1024);st["snapshot"]["max_value_bytes"]=serde_json::json!(1024*1024);
- st["apply"]["scan_bytes"]=serde_json::json!(2*1024*1024);st["artifact"]["stage_bytes"]=serde_json::json!(2*1024*1024);
- st["artifact"]["gc_bytes"]=serde_json::json!(2*1024*1024);st["artifact"]["artifact_bytes"]=serde_json::json!(64*1024*1024);
+ // Canonical complete root backup/floor envelopes include the bounded
+ // captured scope roster; the original 1 MiB local value cap is too small.
+ let value=meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes().unwrap()
+  .max(meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().unwrap())
+  .max(meta_protocol::state_model::max_state_value_bytes().unwrap());
+ assert!(value>1024*1024);
+ let key=meta_protocol::state_model::max_state_key_bytes();
+ let record=key.checked_add(value).unwrap();
+ let mutation=key.checked_mul(2).unwrap().checked_add(value).unwrap();
+ st["supported_features"]=serde_json::json!(201);st["batch_value_bytes"]=serde_json::json!(value.max(4*1024*1024));st["batch_total_bytes"]=serde_json::json!(64*1024*1024);
+ st["snapshot"]["max_records"]=serde_json::json!(512);st["snapshot"]["max_stream_bytes"]=serde_json::json!(16*1024*1024);st["snapshot"]["max_value_bytes"]=serde_json::json!(value);
+ st["apply"]["scan_bytes"]=serde_json::json!(record.max(2*1024*1024));st["artifact"]["stage_bytes"]=serde_json::json!(mutation.max(2*1024*1024));
+ st["artifact"]["gc_bytes"]=serde_json::json!(mutation.max(2*1024*1024));st["artifact"]["artifact_bytes"]=serde_json::json!(64*1024*1024);
  st["artifact"]["max_inactive_records"]=serde_json::json!(1024);st["artifact"]["max_inactive_bytes"]=serde_json::json!(32*1024*1024);
  st["artifact"]["uniqueness_records"]=serde_json::json!(512);st["artifact"]["uniqueness_bytes"]=serde_json::json!(16*1024*1024);
  OperatorConfig::parse(&serde_json::to_vec(&j).unwrap()).unwrap()
@@ -115,6 +124,15 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  // Keep provider port reserved and deliberately no provider service. Ready
  // requires actual three root peers, not a fabricated provider or floor.
  let mut sockets=sockets;let provider_socket=sockets.pop().unwrap();let provider=provider_socket.local_addr().unwrap();drop(sockets);
+ // Preserve the formerly insufficient local physical limit as a genuine
+ // negative through the same real signed root startup preflight. No group
+ // directory may be created by this failed preflight.
+ let mut insufficient=config(dir,0,addrs[0],addrs[3],provider,provider_cert).validate().unwrap();
+ insufficient.groups[0].storage.snapshot.max_value_bytes=1024*1024;
+ let denied=runtime::start_root(insufficient,RootStart::Fresh,verified.clone(),command.clone(),b"process-0",
+  Arc::new(CurrentRootAuthority::new(clock.clone())),clock.clone(),crypto.clone()).await;
+ match denied{Err(e)=>assert_eq!(e.to_string(),"local physical snapshot cannot cover original backup/floor authority"),Ok(_)=>panic!("undersized local root snapshot unexpectedly started")}
+ assert!(!dir.join("node-0").join("group-zero").exists());
  let mut starts=tokio::task::JoinSet::new();
  for n in 0..3u64{let c=config(dir,n,addrs[n as usize],addrs[3+n as usize],provider,provider_cert).validate().unwrap();let v=verified.clone();let cmd=command.clone();let crypto=crypto.clone();let clock=clock.clone();
   starts.spawn(async move{runtime::start_root(c,RootStart::Fresh,v,cmd,format!("process-{n}").as_bytes(),Arc::new(CurrentRootAuthority::new(clock.clone())),clock,crypto).await});
