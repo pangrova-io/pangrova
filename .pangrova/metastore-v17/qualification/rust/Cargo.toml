@@ -1,0 +1,32 @@
+[package]
+name = "pangrova-v17-dependency-probe"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.98.1"
+publish = false
+
+[features]
+default = []
+rocksdb-probe = ["dep:rocksdb", "dep:librocksdb-sys"]
+
+[dependencies]
+openraft = { version = "=0.10.2", default-features = false, features = ["tokio-rt", "serde"] }
+rocksdb = { version = "=0.25.0", default-features = false, features = ["bindgen-runtime"], optional = true }
+librocksdb-sys = { version = "=0.19.0", default-features = false, features = ["static", "bindgen-runtime"], optional = true }
+tonic = { version = "=0.14.11", default-features = false, features = ["router", "transport", "codegen", "tls-ring"] }
+tonic-prost = "=0.14.11"
+prost = "=0.14.6"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+
+tokio-stream = { version = "=0.1.19", features = ["net"] }
+
+[build-dependencies]
+tonic-prost-build = { version = "=0.14.11", default-features = false, features = ["transport"] }
+tonic-build = { version = "=0.14.11", default-features = false, features = ["transport"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+[profile.test]
+debug = 0
+incremental = false

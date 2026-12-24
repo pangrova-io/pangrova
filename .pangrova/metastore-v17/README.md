@@ -70,18 +70,35 @@ repository. The normalized file records all 147 module roots and 10,020
 resolved dependency entries. Incomplete, failed or mismatched reactor logs
 are rejected.
 
+## Subsequent isolated R0 evidence
+
+- [Installed PostgreSQL schema baseline](installed-schema/README.md): actual
+  fresh PostgreSQL 16.16, 412 main SQL migrations through V433 and 17 separate
+  Shuffle SQL migrations through V17, with a Flyway schema-creation marker.
+  Repeat migrations applied zero. The 300 original managed relations match the
+  source registry, and the catalog-only column/constraint/trigger inventory
+  is preserved without business rows or secrets.
+- [Rust dependency qualification probe](qualification/rust/README.md):
+  isolated, test-only exact candidate dependency lock, official archive
+  verification, generated Protobuf/gRPC with real mTLS and two passing
+  transport tests. This is not a product workspace or product IDL.
+  Native RocksDB durability and OpenRaft storage, four-platform releases, and
+  license/security/SBOM qualification remain open.
+
 ## Remaining qualification
 
-- S01: installed PostgreSQL catalog and SDK-created relations, all actual
-  columns/constraints/triggers/sequences/readers/writers, and public SQL,
-  API, UI and original format contracts.
+- S01: the installed PostgreSQL catalog is captured above. Remaining work
+  includes SDK-created relations, original field/read/write ownership, and
+  public SQL, API, UI and original format contracts.
 - S02: field-level ownership and the original atomic transaction behavior,
   including effective authorization, fences, receipts, lease/drain, exact
   native roots, historical access and UNKNOWN outcomes. Do not treat source
   name matching as a proven ownership map.
-- S03: one independently qualified lock and actual native storage, consensus
-  and transport build/test evidence. Existing Lance's Rust lock is not a
-  new Meta implementation.
+- S03: the isolated transport/codegen probe is recorded above. Remaining
+  work includes one independently qualified production workspace lock,
+  actual native storage and consensus contracts, other target builds,
+  cross-language and security qualification. Existing Lance's Rust lock is
+  not a new Meta implementation.
 - S04/S05: neutral semantic ports and the single original typed IDL are
   downstream of S02/S03. Neither is activated here.
 

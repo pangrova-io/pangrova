@@ -1,0 +1,9 @@
+syntax = "proto3";
+package pangrova.r0probe;
+service Echo {
+  rpc RoundTrip (Envelope) returns (Envelope);
+}
+message Envelope {
+  uint64 exact_id = 1;
+  bytes digest = 2;
+}

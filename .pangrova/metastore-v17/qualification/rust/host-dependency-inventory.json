@@ -1,0 +1,2723 @@
+{
+  "components": [
+    {
+      "license_declared": "Unlicense OR MIT",
+      "name": "aho-corasick",
+      "purl": "pkg:cargo/aho-corasick@1.1.5",
+      "registry_sha256": "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba",
+      "version": "1.1.5"
+    },
+    {
+      "license_declared": "Apache-2.0",
+      "name": "anyerror",
+      "purl": "pkg:cargo/anyerror@0.1.14",
+      "registry_sha256": "048b0637d8284a32a368190259b060cf72ced34103b7ded49d233799f7a59272",
+      "version": "0.1.14"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "anyhow",
+      "purl": "pkg:cargo/anyhow@1.0.105",
+      "registry_sha256": "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902",
+      "version": "1.0.105"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "async-trait",
+      "purl": "pkg:cargo/async-trait@0.1.92",
+      "registry_sha256": "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667",
+      "version": "0.1.92"
+    },
+    {
+      "license_declared": "Apache-2.0 OR MIT",
+      "name": "atomic-waker",
+      "purl": "pkg:cargo/atomic-waker@1.1.2",
+      "registry_sha256": "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0",
+      "version": "1.1.2"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "axum-core",
+      "purl": "pkg:cargo/axum-core@0.5.6",
+      "registry_sha256": "08c78f31d7b1291f7ee735c1c6780ccde7785daae9a9206026862dab7d8792d1",
+      "version": "0.5.6"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "axum",
+      "purl": "pkg:cargo/axum@0.8.9",
+      "registry_sha256": "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90",
+      "version": "0.8.9"
+    },
+    {
+      "license_declared": "Apache-2.0",
+      "name": "backoff-series",
+      "purl": "pkg:cargo/backoff-series@0.1.2",
+      "registry_sha256": "82aaef27c80771248947706e00ad1b161700b4b9c150f8de177fd669c98440bb",
+      "version": "0.1.2"
+    },
+    {
+      "license_declared": "Apache-2.0",
+      "name": "base2histogram",
+      "purl": "pkg:cargo/base2histogram@0.2.4",
+      "registry_sha256": "5ccfb7ad702381f5efc47ea5572dca0d00cf9b608fc4bf6bedf2c0c06cd7c3b5",
+      "version": "0.2.4"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "base64",
+      "purl": "pkg:cargo/base64@0.22.1",
+      "registry_sha256": "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6",
+      "version": "0.22.1"
+    },
+    {
+      "license_declared": "BSD-3-Clause",
+      "name": "bindgen",
+      "purl": "pkg:cargo/bindgen@0.72.1",
+      "registry_sha256": "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895",
+      "version": "0.72.1"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "bitflags",
+      "purl": "pkg:cargo/bitflags@2.13.2",
+      "registry_sha256": "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06",
+      "version": "2.13.2"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "block-buffer",
+      "purl": "pkg:cargo/block-buffer@0.10.4",
+      "registry_sha256": "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71",
+      "version": "0.10.4"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "bytes",
+      "purl": "pkg:cargo/bytes@1.12.2",
+      "registry_sha256": "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c",
+      "version": "1.12.2"
+    },
+    {
+      "license_declared": "MIT/Apache-2.0",
+      "name": "bzip2-sys",
+      "purl": "pkg:cargo/bzip2-sys@0.1.13+1.0.8",
+      "registry_sha256": "225bff33b2141874fe80d71e07d6eec4f85c5c216453dd96388240f96e1acc14",
+      "version": "0.1.13+1.0.8"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "cc",
+      "purl": "pkg:cargo/cc@1.15.0",
+      "registry_sha256": "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915",
+      "version": "1.15.0"
+    },
+    {
+      "license_declared": "Apache-2.0/MIT",
+      "name": "cexpr",
+      "purl": "pkg:cargo/cexpr@0.6.0",
+      "registry_sha256": "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766",
+      "version": "0.6.0"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "cfg-if",
+      "purl": "pkg:cargo/cfg-if@1.0.5",
+      "registry_sha256": "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600",
+      "version": "1.0.5"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "chacha20",
+      "purl": "pkg:cargo/chacha20@0.10.2",
+      "registry_sha256": "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06",
+      "version": "0.10.2"
+    },
+    {
+      "license_declared": "Apache-2.0",
+      "name": "clang-sys",
+      "purl": "pkg:cargo/clang-sys@1.9.1",
+      "registry_sha256": "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a",
+      "version": "1.9.1"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "convert_case",
+      "purl": "pkg:cargo/convert_case@0.10.0",
+      "registry_sha256": "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9",
+      "version": "0.10.0"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "cpufeatures",
+      "purl": "pkg:cargo/cpufeatures@0.2.17",
+      "registry_sha256": "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280",
+      "version": "0.2.17"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "cpufeatures",
+      "purl": "pkg:cargo/cpufeatures@0.3.2",
+      "registry_sha256": "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f",
+      "version": "0.3.2"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "crypto-common",
+      "purl": "pkg:cargo/crypto-common@0.1.7",
+      "registry_sha256": "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a",
+      "version": "0.1.7"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "derive_more-impl",
+      "purl": "pkg:cargo/derive_more-impl@2.1.1",
+      "registry_sha256": "799a97264921d8623a957f6c3b9011f3b5492f557bbb7a5a19b7fa6d06ba8dcb",
+      "version": "2.1.1"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "derive_more",
+      "purl": "pkg:cargo/derive_more@2.1.1",
+      "registry_sha256": "d751e9e49156b02b44f9c1815bcb94b984cdcc4396ecc32521c739452808b134",
+      "version": "2.1.1"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "digest",
+      "purl": "pkg:cargo/digest@0.10.7",
+      "registry_sha256": "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292",
+      "version": "0.10.7"
+    },
+    {
+      "license_declared": "Apache-2.0",
+      "name": "display-more",
+      "purl": "pkg:cargo/display-more@0.2.8",
+      "registry_sha256": "034daeda877a020bd1c9a51d1897820e8193d5331593806996fb33155ff07d4d",
+      "version": "0.2.8"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "either",
+      "purl": "pkg:cargo/either@1.19.0",
+      "registry_sha256": "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be",
+      "version": "1.19.0"
+    },
+    {
+      "license_declared": "Apache-2.0 OR MIT",
+      "name": "equivalent",
+      "purl": "pkg:cargo/equivalent@1.0.3",
+      "registry_sha256": "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826",
+      "version": "1.0.3"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "errno",
+      "purl": "pkg:cargo/errno@0.3.15",
+      "registry_sha256": "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776",
+      "version": "0.3.15"
+    },
+    {
+      "license_declared": "Apache-2.0 OR MIT",
+      "name": "fastrand",
+      "purl": "pkg:cargo/fastrand@2.5.0",
+      "registry_sha256": "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223",
+      "version": "2.5.0"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "find-msvc-tools",
+      "purl": "pkg:cargo/find-msvc-tools@0.1.18",
+      "registry_sha256": "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1",
+      "version": "0.1.18"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "fixedbitset",
+      "purl": "pkg:cargo/fixedbitset@0.5.9",
+      "registry_sha256": "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175",
+      "version": "0.5.9"
+    },
+    {
+      "license_declared": "Apache-2.0 / MIT",
+      "name": "fnv",
+      "purl": "pkg:cargo/fnv@1.0.7",
+      "registry_sha256": "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1",
+      "version": "1.0.7"
+    },
+    {
+      "license_declared": "Zlib",
+      "name": "foldhash",
+      "purl": "pkg:cargo/foldhash@0.1.5",
+      "registry_sha256": "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2",
+      "version": "0.1.5"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "futures-channel",
+      "purl": "pkg:cargo/futures-channel@0.3.34",
+      "registry_sha256": "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4",
+      "version": "0.3.34"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "futures-core",
+      "purl": "pkg:cargo/futures-core@0.3.34",
+      "registry_sha256": "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e",
+      "version": "0.3.34"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "futures-macro",
+      "purl": "pkg:cargo/futures-macro@0.3.34",
+      "registry_sha256": "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44",
+      "version": "0.3.34"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "futures-sink",
+      "purl": "pkg:cargo/futures-sink@0.3.34",
+      "registry_sha256": "1944426bf7d03f1d14f708785e4b33efd750b36d48a157b836b3efc15ede8e1d",
+      "version": "0.3.34"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "futures-task",
+      "purl": "pkg:cargo/futures-task@0.3.34",
+      "registry_sha256": "cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd",
+      "version": "0.3.34"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "futures-util",
+      "purl": "pkg:cargo/futures-util@0.3.34",
+      "registry_sha256": "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc",
+      "version": "0.3.34"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "generic-array",
+      "purl": "pkg:cargo/generic-array@0.14.7",
+      "registry_sha256": "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a",
+      "version": "0.14.7"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "getrandom",
+      "purl": "pkg:cargo/getrandom@0.2.17",
+      "registry_sha256": "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0",
+      "version": "0.2.17"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "getrandom",
+      "purl": "pkg:cargo/getrandom@0.4.4",
+      "registry_sha256": "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f",
+      "version": "0.4.4"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "glob",
+      "purl": "pkg:cargo/glob@0.3.4",
+      "registry_sha256": "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b",
+      "version": "0.3.4"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "h2",
+      "purl": "pkg:cargo/h2@0.4.21",
+      "registry_sha256": "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8",
+      "version": "0.4.21"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "hashbrown",
+      "purl": "pkg:cargo/hashbrown@0.15.5",
+      "registry_sha256": "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1",
+      "version": "0.15.5"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "hashbrown",
+      "purl": "pkg:cargo/hashbrown@0.17.2",
+      "registry_sha256": "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc",
+      "version": "0.17.2"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "heck",
+      "purl": "pkg:cargo/heck@0.5.0",
+      "registry_sha256": "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea",
+      "version": "0.5.0"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "http-body-util",
+      "purl": "pkg:cargo/http-body-util@0.1.5",
+      "registry_sha256": "23169fe34a5fbcdd3f3862e78fb9b6fccd5f02a6dc6f732547005d45631ce71c",
+      "version": "0.1.5"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "http-body",
+      "purl": "pkg:cargo/http-body@1.1.0",
+      "registry_sha256": "ca2a8f2913ee65f60facd6a5905613afaa448497a0230cc41ce022d93290bc2c",
+      "version": "1.1.0"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "http",
+      "purl": "pkg:cargo/http@1.6.0",
+      "registry_sha256": "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05",
+      "version": "1.6.0"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "httparse",
+      "purl": "pkg:cargo/httparse@1.10.1",
+      "registry_sha256": "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87",
+      "version": "1.10.1"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "httpdate",
+      "purl": "pkg:cargo/httpdate@1.0.4",
+      "registry_sha256": "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3",
+      "version": "1.0.4"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "hyper-timeout",
+      "purl": "pkg:cargo/hyper-timeout@0.5.2",
+      "registry_sha256": "2b90d566bffbce6a75bd8b09a05aa8c2cb1fabb6cb348f8840c9e4c90a0d83b0",
+      "version": "0.5.2"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "hyper-util",
+      "purl": "pkg:cargo/hyper-util@0.1.22",
+      "registry_sha256": "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a",
+      "version": "0.1.22"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "hyper",
+      "purl": "pkg:cargo/hyper@1.13.1",
+      "registry_sha256": "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c",
+      "version": "1.13.1"
+    },
+    {
+      "license_declared": "Apache-2.0 OR MIT",
+      "name": "indexmap",
+      "purl": "pkg:cargo/indexmap@2.15.0",
+      "registry_sha256": "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78",
+      "version": "2.15.0"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "itertools",
+      "purl": "pkg:cargo/itertools@0.13.0",
+      "registry_sha256": "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186",
+      "version": "0.13.0"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "itertools",
+      "purl": "pkg:cargo/itertools@0.15.0",
+      "registry_sha256": "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc",
+      "version": "0.15.0"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "itoa",
+      "purl": "pkg:cargo/itoa@1.0.19",
+      "registry_sha256": "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4",
+      "version": "1.0.19"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "jobserver",
+      "purl": "pkg:cargo/jobserver@0.1.36",
+      "registry_sha256": "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2",
+      "version": "0.1.36"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "libc",
+      "purl": "pkg:cargo/libc@0.2.192",
+      "registry_sha256": "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308",
+      "version": "0.2.192"
+    },
+    {
+      "license_declared": "ISC",
+      "name": "libloading",
+      "purl": "pkg:cargo/libloading@0.8.9",
+      "registry_sha256": "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55",
+      "version": "0.8.9"
+    },
+    {
+      "license_declared": "MIT/Apache-2.0/BSD-3-Clause",
+      "name": "librocksdb-sys",
+      "purl": "pkg:cargo/librocksdb-sys@0.19.0+11.8.1",
+      "registry_sha256": "4f45e86edad8e88efe97dbf384b4e48e1ff0f111eabf154c7b09d7a1e5fb573c",
+      "version": "0.19.0+11.8.1"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "libz-sys",
+      "purl": "pkg:cargo/libz-sys@1.1.33",
+      "registry_sha256": "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045",
+      "version": "1.1.33"
+    },
+    {
+      "license_declared": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+      "name": "linux-raw-sys",
+      "purl": "pkg:cargo/linux-raw-sys@0.12.1",
+      "registry_sha256": "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53",
+      "version": "0.12.1"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "log",
+      "purl": "pkg:cargo/log@0.4.35",
+      "registry_sha256": "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c",
+      "version": "0.4.35"
+    },
+    {
+      "license_declared": "MIT/Apache-2.0",
+      "name": "maplit",
+      "purl": "pkg:cargo/maplit@1.0.2",
+      "registry_sha256": "3e2e65a1a2e43cfcb47a895c4c8b10d1f4a61097f9f254f183aee60cad9c651d",
+      "version": "1.0.2"
+    },
+    {
+      "license_declared": "MIT AND BSD-3-Clause",
+      "name": "matchit",
+      "purl": "pkg:cargo/matchit@0.8.4",
+      "registry_sha256": "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3",
+      "version": "0.8.4"
+    },
+    {
+      "license_declared": "Unlicense OR MIT",
+      "name": "memchr",
+      "purl": "pkg:cargo/memchr@2.8.4",
+      "registry_sha256": "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36",
+      "version": "2.8.4"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "mime",
+      "purl": "pkg:cargo/mime@0.3.18",
+      "registry_sha256": "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1",
+      "version": "0.3.18"
+    },
+    {
+      "license_declared": "MIT/Apache-2.0",
+      "name": "minimal-lexical",
+      "purl": "pkg:cargo/minimal-lexical@0.2.1",
+      "registry_sha256": "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a",
+      "version": "0.2.1"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "mio",
+      "purl": "pkg:cargo/mio@1.2.6",
+      "registry_sha256": "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b",
+      "version": "1.2.6"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "multimap",
+      "purl": "pkg:cargo/multimap@0.10.1",
+      "registry_sha256": "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084",
+      "version": "0.10.1"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "nom",
+      "purl": "pkg:cargo/nom@7.1.3",
+      "registry_sha256": "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a",
+      "version": "7.1.3"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "once_cell",
+      "purl": "pkg:cargo/once_cell@1.21.4",
+      "registry_sha256": "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50",
+      "version": "1.21.4"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "openraft-macros",
+      "purl": "pkg:cargo/openraft-macros@0.10.2",
+      "registry_sha256": "bb3c655ffe10e3d2fc763e2909ed831f2fbe7288a899643a35f50449ca69b9c1",
+      "version": "0.10.2"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "openraft-rt-tokio",
+      "purl": "pkg:cargo/openraft-rt-tokio@0.10.2",
+      "registry_sha256": "b9b59ac80d81a5cb8c48872e152a12be3e8468884e036f3f3709c91c81925eef",
+      "version": "0.10.2"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "openraft-rt",
+      "purl": "pkg:cargo/openraft-rt@0.10.2",
+      "registry_sha256": "d4d7ebb71e0978be54d0fa3b9ad3e3ac95541db656c5c0bd81651b927272492a",
+      "version": "0.10.2"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "openraft",
+      "purl": "pkg:cargo/openraft@0.10.2",
+      "registry_sha256": "868351338c7502549b10057f9c356ef994142d9b7b991a2cbd1340db31f4614a",
+      "version": "0.10.2"
+    },
+    {
+      "license_declared": null,
+      "name": "pangrova-v17-dependency-probe",
+      "version": "0.0.0"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "peel-off",
+      "purl": "pkg:cargo/peel-off@0.1.1",
+      "registry_sha256": "f3420ea4424090cbd75a688996f696a807c68d6744b4863591b86435dc3078e9",
+      "version": "0.1.1"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "percent-encoding",
+      "purl": "pkg:cargo/percent-encoding@2.3.2",
+      "registry_sha256": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220",
+      "version": "2.3.2"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "petgraph",
+      "purl": "pkg:cargo/petgraph@0.8.3",
+      "registry_sha256": "8701b58ea97060d5e5b155d383a69952a60943f0e6dfe30b04c287beb0b27455",
+      "version": "0.8.3"
+    },
+    {
+      "license_declared": "Apache-2.0 OR MIT",
+      "name": "pin-project-internal",
+      "purl": "pkg:cargo/pin-project-internal@1.2.0",
+      "registry_sha256": "358938fd6df944c1e44bb328b60fb275f13c804aac47ba26a1165d45a3f87756",
+      "version": "1.2.0"
+    },
+    {
+      "license_declared": "Apache-2.0 OR MIT",
+      "name": "pin-project-lite",
+      "purl": "pkg:cargo/pin-project-lite@0.2.19",
+      "registry_sha256": "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe",
+      "version": "0.2.19"
+    },
+    {
+      "license_declared": "Apache-2.0 OR MIT",
+      "name": "pin-project",
+      "purl": "pkg:cargo/pin-project@1.2.0",
+      "registry_sha256": "a6c2123f4708bbd422630a6dae7c03f678b1ce1f1c99e4c4b3beac69c8174cc9",
+      "version": "1.2.0"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "pkg-config",
+      "purl": "pkg:cargo/pkg-config@0.3.34",
+      "registry_sha256": "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548",
+      "version": "0.3.34"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "prettyplease",
+      "purl": "pkg:cargo/prettyplease@0.2.37",
+      "registry_sha256": "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b",
+      "version": "0.2.37"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "prettyplease",
+      "purl": "pkg:cargo/prettyplease@0.3.0",
+      "registry_sha256": "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0",
+      "version": "0.3.0"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "proc-macro2",
+      "purl": "pkg:cargo/proc-macro2@1.0.107",
+      "registry_sha256": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9",
+      "version": "1.0.107"
+    },
+    {
+      "license_declared": "Apache-2.0",
+      "name": "prost-build",
+      "purl": "pkg:cargo/prost-build@0.14.6",
+      "registry_sha256": "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2",
+      "version": "0.14.6"
+    },
+    {
+      "license_declared": "Apache-2.0",
+      "name": "prost-derive",
+      "purl": "pkg:cargo/prost-derive@0.14.6",
+      "registry_sha256": "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d",
+      "version": "0.14.6"
+    },
+    {
+      "license_declared": "Apache-2.0",
+      "name": "prost-types",
+      "purl": "pkg:cargo/prost-types@0.14.6",
+      "registry_sha256": "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b",
+      "version": "0.14.6"
+    },
+    {
+      "license_declared": "Apache-2.0",
+      "name": "prost",
+      "purl": "pkg:cargo/prost@0.14.6",
+      "registry_sha256": "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4",
+      "version": "0.14.6"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "quorum-set",
+      "purl": "pkg:cargo/quorum-set@0.6.2",
+      "registry_sha256": "cb2d258d9ae363883cddb09272af10aa6e1a5404fc64551fea20f3dc02091132",
+      "version": "0.6.2"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "quote",
+      "purl": "pkg:cargo/quote@1.0.47",
+      "registry_sha256": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001",
+      "version": "1.0.47"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "rand",
+      "purl": "pkg:cargo/rand@0.10.5",
+      "registry_sha256": "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7",
+      "version": "0.10.5"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "rand_core",
+      "purl": "pkg:cargo/rand_core@0.10.1",
+      "registry_sha256": "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69",
+      "version": "0.10.1"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "regex-automata",
+      "purl": "pkg:cargo/regex-automata@0.4.19",
+      "registry_sha256": "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158",
+      "version": "0.4.19"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "regex-syntax",
+      "purl": "pkg:cargo/regex-syntax@0.8.12",
+      "registry_sha256": "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6",
+      "version": "0.8.12"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "regex",
+      "purl": "pkg:cargo/regex@1.13.2",
+      "registry_sha256": "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857",
+      "version": "1.13.2"
+    },
+    {
+      "license_declared": "Apache-2.0 AND ISC",
+      "name": "ring",
+      "purl": "pkg:cargo/ring@0.17.14",
+      "registry_sha256": "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7",
+      "version": "0.17.14"
+    },
+    {
+      "license_declared": "Apache-2.0",
+      "name": "rocksdb",
+      "purl": "pkg:cargo/rocksdb@0.25.0",
+      "registry_sha256": "d8d90add70d1d420ee487bce4a1449880a8d147451c6051b2ee5f8354553dcbf",
+      "version": "0.25.0"
+    },
+    {
+      "license_declared": "Apache-2.0 OR MIT",
+      "name": "rustc-hash",
+      "purl": "pkg:cargo/rustc-hash@2.1.5",
+      "registry_sha256": "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf",
+      "version": "2.1.5"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "rustc_version",
+      "purl": "pkg:cargo/rustc_version@0.4.1",
+      "registry_sha256": "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92",
+      "version": "0.4.1"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "rustflags",
+      "purl": "pkg:cargo/rustflags@0.1.7",
+      "registry_sha256": "a39e0e9135d7a7208ee80aa4e3e4b88f0f5ad7be92153ed70686c38a03db2e63",
+      "version": "0.1.7"
+    },
+    {
+      "license_declared": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+      "name": "rustix",
+      "purl": "pkg:cargo/rustix@1.1.7",
+      "registry_sha256": "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51",
+      "version": "1.1.7"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "rustls-pki-types",
+      "purl": "pkg:cargo/rustls-pki-types@1.16.0",
+      "registry_sha256": "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb",
+      "version": "1.16.0"
+    },
+    {
+      "license_declared": "ISC",
+      "name": "rustls-webpki",
+      "purl": "pkg:cargo/rustls-webpki@0.103.17",
+      "registry_sha256": "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5",
+      "version": "0.103.17"
+    },
+    {
+      "license_declared": "Apache-2.0 OR ISC OR MIT",
+      "name": "rustls",
+      "purl": "pkg:cargo/rustls@0.23.49",
+      "registry_sha256": "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f",
+      "version": "0.23.49"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "semver",
+      "purl": "pkg:cargo/semver@1.0.28",
+      "registry_sha256": "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd",
+      "version": "1.0.28"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "serde",
+      "purl": "pkg:cargo/serde@1.0.230",
+      "registry_sha256": "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9",
+      "version": "1.0.230"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "serde_core",
+      "purl": "pkg:cargo/serde_core@1.0.230",
+      "registry_sha256": "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28",
+      "version": "1.0.230"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "serde_derive",
+      "purl": "pkg:cargo/serde_derive@1.0.230",
+      "registry_sha256": "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e",
+      "version": "1.0.230"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "sha2",
+      "purl": "pkg:cargo/sha2@0.10.9",
+      "registry_sha256": "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283",
+      "version": "0.10.9"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "shlex",
+      "purl": "pkg:cargo/shlex@1.3.0",
+      "registry_sha256": "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64",
+      "version": "1.3.0"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "shlex",
+      "purl": "pkg:cargo/shlex@2.0.1",
+      "registry_sha256": "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba",
+      "version": "2.0.1"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "slab",
+      "purl": "pkg:cargo/slab@0.4.12",
+      "registry_sha256": "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5",
+      "version": "0.4.12"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "smallvec",
+      "purl": "pkg:cargo/smallvec@1.16.7",
+      "registry_sha256": "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b",
+      "version": "1.16.7"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "socket2",
+      "purl": "pkg:cargo/socket2@0.6.7",
+      "registry_sha256": "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b",
+      "version": "0.6.7"
+    },
+    {
+      "license_declared": "BSD-3-Clause",
+      "name": "subtle",
+      "purl": "pkg:cargo/subtle@2.6.1",
+      "registry_sha256": "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292",
+      "version": "2.6.1"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "syn",
+      "purl": "pkg:cargo/syn@2.0.119",
+      "registry_sha256": "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297",
+      "version": "2.0.119"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "syn",
+      "purl": "pkg:cargo/syn@3.0.10",
+      "registry_sha256": "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79",
+      "version": "3.0.10"
+    },
+    {
+      "license_declared": "Apache-2.0",
+      "name": "sync_wrapper",
+      "purl": "pkg:cargo/sync_wrapper@1.0.3",
+      "registry_sha256": "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb",
+      "version": "1.0.3"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "tempfile",
+      "purl": "pkg:cargo/tempfile@3.27.0",
+      "registry_sha256": "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd",
+      "version": "3.27.0"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "thiserror-impl",
+      "purl": "pkg:cargo/thiserror-impl@2.0.24",
+      "registry_sha256": "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1",
+      "version": "2.0.24"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "thiserror",
+      "purl": "pkg:cargo/thiserror@2.0.24",
+      "registry_sha256": "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6",
+      "version": "2.0.24"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "tokio-macros",
+      "purl": "pkg:cargo/tokio-macros@2.7.2",
+      "registry_sha256": "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e",
+      "version": "2.7.2"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "tokio-rustls",
+      "purl": "pkg:cargo/tokio-rustls@0.26.6",
+      "registry_sha256": "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db",
+      "version": "0.26.6"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "tokio-stream",
+      "purl": "pkg:cargo/tokio-stream@0.1.19",
+      "registry_sha256": "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b",
+      "version": "0.1.19"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "tokio-util",
+      "purl": "pkg:cargo/tokio-util@0.7.20",
+      "registry_sha256": "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b",
+      "version": "0.7.20"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "tokio",
+      "purl": "pkg:cargo/tokio@1.54.1",
+      "registry_sha256": "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3",
+      "version": "1.54.1"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "tonic-build",
+      "purl": "pkg:cargo/tonic-build@0.14.11",
+      "registry_sha256": "9f4e7394dec76dde7ff659c98b3811284b3c5b9d07e93f1fc8b11e5bb8f85bd2",
+      "version": "0.14.11"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "tonic-prost-build",
+      "purl": "pkg:cargo/tonic-prost-build@0.14.11",
+      "registry_sha256": "2ce20d800dbf14ee4f5df0483bc9021f538a38381bb4a19f64601f5bb2201fde",
+      "version": "0.14.11"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "tonic-prost",
+      "purl": "pkg:cargo/tonic-prost@0.14.11",
+      "registry_sha256": "8b9b1c05c69c6c411668895468406dc13fe15785ca349e50d3817ccc24b21dbc",
+      "version": "0.14.11"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "tonic",
+      "purl": "pkg:cargo/tonic@0.14.11",
+      "registry_sha256": "1dfb7aff91a5e87d127cd57d64b28c318ecce73f8c494cdfa3dede165eaa5064",
+      "version": "0.14.11"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "tower-layer",
+      "purl": "pkg:cargo/tower-layer@0.3.3",
+      "registry_sha256": "121c2a6cda46980bb0fcd1647ffaf6cd3fc79a013de288782836f6df9c48780e",
+      "version": "0.3.3"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "tower-service",
+      "purl": "pkg:cargo/tower-service@0.3.3",
+      "registry_sha256": "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3",
+      "version": "0.3.3"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "tower",
+      "purl": "pkg:cargo/tower@0.5.3",
+      "registry_sha256": "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4",
+      "version": "0.5.3"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "tracing-attributes",
+      "purl": "pkg:cargo/tracing-attributes@0.1.32",
+      "registry_sha256": "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64",
+      "version": "0.1.32"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "tracing-core",
+      "purl": "pkg:cargo/tracing-core@0.1.37",
+      "registry_sha256": "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f",
+      "version": "0.1.37"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "tracing",
+      "purl": "pkg:cargo/tracing@0.1.45",
+      "registry_sha256": "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77",
+      "version": "0.1.45"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "try-lock",
+      "purl": "pkg:cargo/try-lock@0.2.5",
+      "registry_sha256": "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b",
+      "version": "0.2.5"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "typenum",
+      "purl": "pkg:cargo/typenum@1.20.1",
+      "registry_sha256": "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20",
+      "version": "1.20.1"
+    },
+    {
+      "license_declared": "(MIT OR Apache-2.0) AND Unicode-3.0",
+      "name": "unicode-ident",
+      "purl": "pkg:cargo/unicode-ident@1.0.27",
+      "registry_sha256": "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563",
+      "version": "1.0.27"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "unicode-segmentation",
+      "purl": "pkg:cargo/unicode-segmentation@1.14.0",
+      "registry_sha256": "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc",
+      "version": "1.14.0"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "unicode-xid",
+      "purl": "pkg:cargo/unicode-xid@0.2.6",
+      "registry_sha256": "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853",
+      "version": "0.2.6"
+    },
+    {
+      "license_declared": "ISC",
+      "name": "untrusted",
+      "purl": "pkg:cargo/untrusted@0.9.0",
+      "registry_sha256": "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1",
+      "version": "0.9.0"
+    },
+    {
+      "license_declared": "MIT OR Apache-2.0",
+      "name": "validit",
+      "purl": "pkg:cargo/validit@0.2.6",
+      "registry_sha256": "4417835826b78aa6265724624d424df2b1e6e71a33329227d8b04a88950780dc",
+      "version": "0.2.6"
+    },
+    {
+      "license_declared": "MIT/Apache-2.0",
+      "name": "vcpkg",
+      "purl": "pkg:cargo/vcpkg@0.2.15",
+      "registry_sha256": "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426",
+      "version": "0.2.15"
+    },
+    {
+      "license_declared": "MIT/Apache-2.0",
+      "name": "version_check",
+      "purl": "pkg:cargo/version_check@0.9.5",
+      "registry_sha256": "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a",
+      "version": "0.9.5"
+    },
+    {
+      "license_declared": "MIT",
+      "name": "want",
+      "purl": "pkg:cargo/want@0.3.2",
+      "registry_sha256": "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b",
+      "version": "0.3.2"
+    },
+    {
+      "license_declared": "Apache-2.0 OR MIT",
+      "name": "zeroize",
+      "purl": "pkg:cargo/zeroize@1.9.2",
+      "registry_sha256": "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa",
+      "version": "1.9.2"
+    }
+  ],
+  "lock_sha256": "47b81c7b392c15c10f58b0208d5960c2a5245cece994958d1a2ac3173b2be4b2",
+  "registry_archives_verified": 155,
+  "resolved_edges": [
+    {
+      "dependencies": [
+        "memchr@2.8.4"
+      ],
+      "features": [
+        "std"
+      ],
+      "package": "aho-corasick@1.1.5"
+    },
+    {
+      "dependencies": [
+        "serde@1.0.230"
+      ],
+      "features": [
+        "default"
+      ],
+      "package": "anyerror@0.1.14"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "default",
+        "std"
+      ],
+      "package": "anyhow@1.0.105"
+    },
+    {
+      "dependencies": [
+        "proc-macro2@1.0.107",
+        "quote@1.0.47",
+        "syn@3.0.10"
+      ],
+      "features": [],
+      "package": "async-trait@0.1.92"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "atomic-waker@1.1.2"
+    },
+    {
+      "dependencies": [
+        "bytes@1.12.2",
+        "futures-core@0.3.34",
+        "http-body-util@0.1.5",
+        "http-body@1.1.0",
+        "http@1.6.0",
+        "mime@0.3.18",
+        "pin-project-lite@0.2.19",
+        "sync_wrapper@1.0.3",
+        "tower-layer@0.3.3",
+        "tower-service@0.3.3"
+      ],
+      "features": [],
+      "package": "axum-core@0.5.6"
+    },
+    {
+      "dependencies": [
+        "axum-core@0.5.6",
+        "bytes@1.12.2",
+        "futures-util@0.3.34",
+        "http-body-util@0.1.5",
+        "http-body@1.1.0",
+        "http@1.6.0",
+        "itoa@1.0.19",
+        "matchit@0.8.4",
+        "memchr@2.8.4",
+        "mime@0.3.18",
+        "percent-encoding@2.3.2",
+        "pin-project-lite@0.2.19",
+        "serde_core@1.0.230",
+        "sync_wrapper@1.0.3",
+        "tower-layer@0.3.3",
+        "tower-service@0.3.3",
+        "tower@0.5.3"
+      ],
+      "features": [],
+      "package": "axum@0.8.9"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "backoff-series@0.1.2"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "base2histogram@0.2.4"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "alloc",
+        "default",
+        "std"
+      ],
+      "package": "base64@0.22.1"
+    },
+    {
+      "dependencies": [
+        "bitflags@2.13.2",
+        "cexpr@0.6.0",
+        "clang-sys@1.9.1",
+        "itertools@0.13.0",
+        "proc-macro2@1.0.107",
+        "quote@1.0.47",
+        "regex@1.13.2",
+        "rustc-hash@2.1.5",
+        "shlex@1.3.0",
+        "syn@2.0.119"
+      ],
+      "features": [
+        "runtime"
+      ],
+      "package": "bindgen@0.72.1"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "std"
+      ],
+      "package": "bitflags@2.13.2"
+    },
+    {
+      "dependencies": [
+        "generic-array@0.14.7"
+      ],
+      "features": [],
+      "package": "block-buffer@0.10.4"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "default",
+        "std"
+      ],
+      "package": "bytes@1.12.2"
+    },
+    {
+      "dependencies": [
+        "cc@1.15.0",
+        "pkg-config@0.3.34"
+      ],
+      "features": [
+        "static"
+      ],
+      "package": "bzip2-sys@0.1.13+1.0.8"
+    },
+    {
+      "dependencies": [
+        "find-msvc-tools@0.1.18",
+        "jobserver@0.1.36",
+        "libc@0.2.192",
+        "shlex@2.0.1"
+      ],
+      "features": [
+        "parallel"
+      ],
+      "package": "cc@1.15.0"
+    },
+    {
+      "dependencies": [
+        "nom@7.1.3"
+      ],
+      "features": [],
+      "package": "cexpr@0.6.0"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "cfg-if@1.0.5"
+    },
+    {
+      "dependencies": [
+        "cfg-if@1.0.5",
+        "cpufeatures@0.3.2",
+        "rand_core@0.10.1"
+      ],
+      "features": [
+        "rng"
+      ],
+      "package": "chacha20@0.10.2"
+    },
+    {
+      "dependencies": [
+        "glob@0.3.4",
+        "libc@0.2.192",
+        "libloading@0.8.9"
+      ],
+      "features": [
+        "clang_10_0",
+        "clang_11_0",
+        "clang_3_5",
+        "clang_3_6",
+        "clang_3_7",
+        "clang_3_8",
+        "clang_3_9",
+        "clang_4_0",
+        "clang_5_0",
+        "clang_6_0",
+        "clang_7_0",
+        "clang_8_0",
+        "clang_9_0",
+        "libloading",
+        "runtime"
+      ],
+      "package": "clang-sys@1.9.1"
+    },
+    {
+      "dependencies": [
+        "unicode-segmentation@1.14.0"
+      ],
+      "features": [],
+      "package": "convert_case@0.10.0"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "cpufeatures@0.2.17"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "cpufeatures@0.3.2"
+    },
+    {
+      "dependencies": [
+        "generic-array@0.14.7",
+        "typenum@1.20.1"
+      ],
+      "features": [
+        "std"
+      ],
+      "package": "crypto-common@0.1.7"
+    },
+    {
+      "dependencies": [
+        "convert_case@0.10.0",
+        "proc-macro2@1.0.107",
+        "quote@1.0.47",
+        "rustc_version@0.4.1",
+        "syn@2.0.119",
+        "unicode-xid@0.2.6"
+      ],
+      "features": [
+        "default",
+        "display",
+        "from",
+        "try_into"
+      ],
+      "package": "derive_more-impl@2.1.1"
+    },
+    {
+      "dependencies": [
+        "derive_more-impl@2.1.1"
+      ],
+      "features": [
+        "default",
+        "display",
+        "from",
+        "std",
+        "try_into"
+      ],
+      "package": "derive_more@2.1.1"
+    },
+    {
+      "dependencies": [
+        "block-buffer@0.10.4",
+        "crypto-common@0.1.7"
+      ],
+      "features": [
+        "alloc",
+        "block-buffer",
+        "core-api",
+        "default",
+        "std"
+      ],
+      "package": "digest@0.10.7"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "display-more@0.2.8"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "std",
+        "use_std"
+      ],
+      "package": "either@1.19.0"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "equivalent@1.0.3"
+    },
+    {
+      "dependencies": [
+        "libc@0.2.192"
+      ],
+      "features": [
+        "std"
+      ],
+      "package": "errno@0.3.15"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "alloc",
+        "default",
+        "std"
+      ],
+      "package": "fastrand@2.5.0"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "find-msvc-tools@0.1.18"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "fixedbitset@0.5.9"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "default",
+        "std"
+      ],
+      "package": "fnv@1.0.7"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "foldhash@0.1.5"
+    },
+    {
+      "dependencies": [
+        "futures-core@0.3.34"
+      ],
+      "features": [
+        "alloc",
+        "default",
+        "std"
+      ],
+      "package": "futures-channel@0.3.34"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "alloc",
+        "default",
+        "std"
+      ],
+      "package": "futures-core@0.3.34"
+    },
+    {
+      "dependencies": [
+        "proc-macro2@1.0.107",
+        "quote@1.0.47",
+        "syn@3.0.10"
+      ],
+      "features": [],
+      "package": "futures-macro@0.3.34"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "alloc",
+        "default",
+        "std"
+      ],
+      "package": "futures-sink@0.3.34"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "alloc",
+        "std"
+      ],
+      "package": "futures-task@0.3.34"
+    },
+    {
+      "dependencies": [
+        "futures-core@0.3.34",
+        "futures-macro@0.3.34",
+        "futures-task@0.3.34",
+        "pin-project-lite@0.2.19",
+        "slab@0.4.12"
+      ],
+      "features": [
+        "alloc",
+        "async-await",
+        "async-await-macro",
+        "default",
+        "futures-macro",
+        "slab",
+        "std"
+      ],
+      "package": "futures-util@0.3.34"
+    },
+    {
+      "dependencies": [
+        "typenum@1.20.1",
+        "version_check@0.9.5"
+      ],
+      "features": [
+        "more_lengths"
+      ],
+      "package": "generic-array@0.14.7"
+    },
+    {
+      "dependencies": [
+        "cfg-if@1.0.5",
+        "libc@0.2.192"
+      ],
+      "features": [],
+      "package": "getrandom@0.2.17"
+    },
+    {
+      "dependencies": [
+        "cfg-if@1.0.5",
+        "libc@0.2.192",
+        "rand_core@0.10.1"
+      ],
+      "features": [
+        "std",
+        "sys_rng"
+      ],
+      "package": "getrandom@0.4.4"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "glob@0.3.4"
+    },
+    {
+      "dependencies": [
+        "atomic-waker@1.1.2",
+        "bytes@1.12.2",
+        "fnv@1.0.7",
+        "futures-core@0.3.34",
+        "futures-sink@0.3.34",
+        "http@1.6.0",
+        "indexmap@2.15.0",
+        "slab@0.4.12",
+        "tokio-util@0.7.20",
+        "tokio@1.54.1",
+        "tracing@0.1.45"
+      ],
+      "features": [],
+      "package": "h2@0.4.21"
+    },
+    {
+      "dependencies": [
+        "foldhash@0.1.5"
+      ],
+      "features": [
+        "default-hasher",
+        "inline-more"
+      ],
+      "package": "hashbrown@0.15.5"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "hashbrown@0.17.2"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "heck@0.5.0"
+    },
+    {
+      "dependencies": [
+        "bytes@1.12.2",
+        "futures-core@0.3.34",
+        "http-body@1.1.0",
+        "http@1.6.0",
+        "pin-project-lite@0.2.19"
+      ],
+      "features": [
+        "default"
+      ],
+      "package": "http-body-util@0.1.5"
+    },
+    {
+      "dependencies": [
+        "bytes@1.12.2",
+        "http@1.6.0"
+      ],
+      "features": [],
+      "package": "http-body@1.1.0"
+    },
+    {
+      "dependencies": [
+        "bytes@1.12.2",
+        "itoa@1.0.19"
+      ],
+      "features": [
+        "default",
+        "std"
+      ],
+      "package": "http@1.6.0"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "default",
+        "std"
+      ],
+      "package": "httparse@1.10.1"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "httpdate@1.0.4"
+    },
+    {
+      "dependencies": [
+        "hyper-util@0.1.22",
+        "hyper@1.13.1",
+        "pin-project-lite@0.2.19",
+        "tokio@1.54.1",
+        "tower-service@0.3.3"
+      ],
+      "features": [],
+      "package": "hyper-timeout@0.5.2"
+    },
+    {
+      "dependencies": [
+        "bytes@1.12.2",
+        "futures-channel@0.3.34",
+        "futures-util@0.3.34",
+        "http-body@1.1.0",
+        "http@1.6.0",
+        "httparse@1.10.1",
+        "hyper@1.13.1",
+        "libc@0.2.192",
+        "pin-project-lite@0.2.19",
+        "socket2@0.6.7",
+        "sync_wrapper@1.0.3",
+        "tokio@1.54.1",
+        "tower-service@0.3.3",
+        "tracing@0.1.45"
+      ],
+      "features": [
+        "client",
+        "client-legacy",
+        "default",
+        "http1",
+        "http2",
+        "server",
+        "server-auto",
+        "service",
+        "tokio"
+      ],
+      "package": "hyper-util@0.1.22"
+    },
+    {
+      "dependencies": [
+        "atomic-waker@1.1.2",
+        "bytes@1.12.2",
+        "futures-channel@0.3.34",
+        "futures-core@0.3.34",
+        "h2@0.4.21",
+        "http-body@1.1.0",
+        "http@1.6.0",
+        "httparse@1.10.1",
+        "httpdate@1.0.4",
+        "itoa@1.0.19",
+        "pin-project-lite@0.2.19",
+        "smallvec@1.16.7",
+        "tokio@1.54.1",
+        "want@0.3.2"
+      ],
+      "features": [
+        "client",
+        "default",
+        "http1",
+        "http2",
+        "server"
+      ],
+      "package": "hyper@1.13.1"
+    },
+    {
+      "dependencies": [
+        "equivalent@1.0.3",
+        "hashbrown@0.17.2"
+      ],
+      "features": [
+        "default",
+        "std"
+      ],
+      "package": "indexmap@2.15.0"
+    },
+    {
+      "dependencies": [
+        "either@1.19.0"
+      ],
+      "features": [],
+      "package": "itertools@0.13.0"
+    },
+    {
+      "dependencies": [
+        "either@1.19.0"
+      ],
+      "features": [
+        "default",
+        "use_alloc",
+        "use_std"
+      ],
+      "package": "itertools@0.15.0"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "itoa@1.0.19"
+    },
+    {
+      "dependencies": [
+        "libc@0.2.192"
+      ],
+      "features": [],
+      "package": "jobserver@0.1.36"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "default",
+        "std"
+      ],
+      "package": "libc@0.2.192"
+    },
+    {
+      "dependencies": [
+        "cfg-if@1.0.5"
+      ],
+      "features": [],
+      "package": "libloading@0.8.9"
+    },
+    {
+      "dependencies": [
+        "bindgen@0.72.1",
+        "bzip2-sys@0.1.13+1.0.8",
+        "cc@1.15.0",
+        "libc@0.2.192",
+        "libz-sys@1.1.33",
+        "rustflags@0.1.7"
+      ],
+      "features": [
+        "bindgen-runtime",
+        "static"
+      ],
+      "package": "librocksdb-sys@0.19.0+11.8.1"
+    },
+    {
+      "dependencies": [
+        "cc@1.15.0",
+        "pkg-config@0.3.34",
+        "vcpkg@0.2.15"
+      ],
+      "features": [
+        "static"
+      ],
+      "package": "libz-sys@1.1.33"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "auxvec",
+        "elf",
+        "errno",
+        "general",
+        "ioctl",
+        "no_std"
+      ],
+      "package": "linux-raw-sys@0.12.1"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "log@0.4.35"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "maplit@1.0.2"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "default"
+      ],
+      "package": "matchit@0.8.4"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "alloc",
+        "default",
+        "std"
+      ],
+      "package": "memchr@2.8.4"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "mime@0.3.18"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "std"
+      ],
+      "package": "minimal-lexical@0.2.1"
+    },
+    {
+      "dependencies": [
+        "libc@0.2.192"
+      ],
+      "features": [
+        "net",
+        "os-ext",
+        "os-poll"
+      ],
+      "package": "mio@1.2.6"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "multimap@0.10.1"
+    },
+    {
+      "dependencies": [
+        "memchr@2.8.4",
+        "minimal-lexical@0.2.1"
+      ],
+      "features": [
+        "alloc",
+        "std"
+      ],
+      "package": "nom@7.1.3"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "alloc",
+        "race",
+        "std"
+      ],
+      "package": "once_cell@1.21.4"
+    },
+    {
+      "dependencies": [
+        "proc-macro2@1.0.107",
+        "quote@1.0.47",
+        "semver@1.0.28",
+        "syn@3.0.10"
+      ],
+      "features": [],
+      "package": "openraft-macros@0.10.2"
+    },
+    {
+      "dependencies": [
+        "futures-util@0.3.34",
+        "openraft-rt@0.10.2",
+        "rand@0.10.5",
+        "tokio@1.54.1"
+      ],
+      "features": [
+        "default"
+      ],
+      "package": "openraft-rt-tokio@0.10.2"
+    },
+    {
+      "dependencies": [
+        "futures-channel@0.3.34",
+        "futures-util@0.3.34",
+        "openraft-macros@0.10.2",
+        "pin-project-lite@0.2.19",
+        "rand@0.10.5"
+      ],
+      "features": [
+        "default"
+      ],
+      "package": "openraft-rt@0.10.2"
+    },
+    {
+      "dependencies": [
+        "anyerror@0.1.14",
+        "backoff-series@0.1.2",
+        "base2histogram@0.2.4",
+        "derive_more@2.1.1",
+        "display-more@0.2.8",
+        "futures-util@0.3.34",
+        "itertools@0.15.0",
+        "maplit@1.0.2",
+        "openraft-macros@0.10.2",
+        "openraft-rt-tokio@0.10.2",
+        "openraft-rt@0.10.2",
+        "peel-off@0.1.1",
+        "quorum-set@0.6.2",
+        "rand@0.10.5",
+        "serde@1.0.230",
+        "smallvec@1.16.7",
+        "thiserror@2.0.24",
+        "tracing@0.1.45",
+        "validit@0.2.6"
+      ],
+      "features": [
+        "serde",
+        "tokio-rt"
+      ],
+      "package": "openraft@0.10.2"
+    },
+    {
+      "dependencies": [
+        "librocksdb-sys@0.19.0+11.8.1",
+        "openraft@0.10.2",
+        "prost@0.14.6",
+        "rocksdb@0.25.0",
+        "tokio-stream@0.1.19",
+        "tokio@1.54.1",
+        "tonic-build@0.14.11",
+        "tonic-prost-build@0.14.11",
+        "tonic-prost@0.14.11",
+        "tonic@0.14.11"
+      ],
+      "features": [
+        "default",
+        "rocksdb-probe"
+      ],
+      "package": "pangrova-v17-dependency-probe@0.0.0"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "peel-off@0.1.1"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "alloc",
+        "default",
+        "std"
+      ],
+      "package": "percent-encoding@2.3.2"
+    },
+    {
+      "dependencies": [
+        "fixedbitset@0.5.9",
+        "hashbrown@0.15.5",
+        "indexmap@2.15.0"
+      ],
+      "features": [
+        "std"
+      ],
+      "package": "petgraph@0.8.3"
+    },
+    {
+      "dependencies": [
+        "proc-macro2@1.0.107",
+        "quote@1.0.47",
+        "syn@3.0.10"
+      ],
+      "features": [],
+      "package": "pin-project-internal@1.2.0"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "pin-project-lite@0.2.19"
+    },
+    {
+      "dependencies": [
+        "pin-project-internal@1.2.0"
+      ],
+      "features": [],
+      "package": "pin-project@1.2.0"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "pkg-config@0.3.34"
+    },
+    {
+      "dependencies": [
+        "proc-macro2@1.0.107",
+        "syn@2.0.119"
+      ],
+      "features": [],
+      "package": "prettyplease@0.2.37"
+    },
+    {
+      "dependencies": [
+        "proc-macro2@1.0.107",
+        "syn@3.0.10"
+      ],
+      "features": [],
+      "package": "prettyplease@0.3.0"
+    },
+    {
+      "dependencies": [
+        "unicode-ident@1.0.27"
+      ],
+      "features": [
+        "default",
+        "proc-macro"
+      ],
+      "package": "proc-macro2@1.0.107"
+    },
+    {
+      "dependencies": [
+        "heck@0.5.0",
+        "itertools@0.15.0",
+        "log@0.4.35",
+        "multimap@0.10.1",
+        "petgraph@0.8.3",
+        "prettyplease@0.3.0",
+        "prost-types@0.14.6",
+        "prost@0.14.6",
+        "regex@1.13.2",
+        "syn@3.0.10",
+        "tempfile@3.27.0"
+      ],
+      "features": [
+        "default",
+        "format"
+      ],
+      "package": "prost-build@0.14.6"
+    },
+    {
+      "dependencies": [
+        "anyhow@1.0.105",
+        "itertools@0.15.0",
+        "proc-macro2@1.0.107",
+        "quote@1.0.47",
+        "syn@2.0.119"
+      ],
+      "features": [],
+      "package": "prost-derive@0.14.6"
+    },
+    {
+      "dependencies": [
+        "prost@0.14.6"
+      ],
+      "features": [
+        "default",
+        "std"
+      ],
+      "package": "prost-types@0.14.6"
+    },
+    {
+      "dependencies": [
+        "bytes@1.12.2",
+        "prost-derive@0.14.6"
+      ],
+      "features": [
+        "default",
+        "derive",
+        "std"
+      ],
+      "package": "prost@0.14.6"
+    },
+    {
+      "dependencies": [
+        "sha2@0.10.9",
+        "validit@0.2.6"
+      ],
+      "features": [],
+      "package": "quorum-set@0.6.2"
+    },
+    {
+      "dependencies": [
+        "proc-macro2@1.0.107"
+      ],
+      "features": [
+        "default",
+        "proc-macro"
+      ],
+      "package": "quote@1.0.47"
+    },
+    {
+      "dependencies": [
+        "chacha20@0.10.2",
+        "getrandom@0.4.4",
+        "rand_core@0.10.1"
+      ],
+      "features": [
+        "alloc",
+        "default",
+        "std",
+        "std_rng",
+        "sys_rng",
+        "thread_rng"
+      ],
+      "package": "rand@0.10.5"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "rand_core@0.10.1"
+    },
+    {
+      "dependencies": [
+        "aho-corasick@1.1.5",
+        "memchr@2.8.4",
+        "regex-syntax@0.8.12"
+      ],
+      "features": [
+        "alloc",
+        "meta",
+        "nfa-pikevm",
+        "nfa-thompson",
+        "std",
+        "syntax",
+        "unicode-bool",
+        "unicode-perl",
+        "unicode-word-boundary"
+      ],
+      "package": "regex-automata@0.4.19"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "std",
+        "unicode-bool",
+        "unicode-perl"
+      ],
+      "package": "regex-syntax@0.8.12"
+    },
+    {
+      "dependencies": [
+        "aho-corasick@1.1.5",
+        "memchr@2.8.4",
+        "regex-automata@0.4.19",
+        "regex-syntax@0.8.12"
+      ],
+      "features": [
+        "std",
+        "unicode-bool",
+        "unicode-perl"
+      ],
+      "package": "regex@1.13.2"
+    },
+    {
+      "dependencies": [
+        "cc@1.15.0",
+        "cfg-if@1.0.5",
+        "getrandom@0.2.17",
+        "untrusted@0.9.0"
+      ],
+      "features": [
+        "alloc",
+        "default",
+        "dev_urandom_fallback"
+      ],
+      "package": "ring@0.17.14"
+    },
+    {
+      "dependencies": [
+        "libc@0.2.192",
+        "librocksdb-sys@0.19.0+11.8.1"
+      ],
+      "features": [
+        "bindgen-runtime"
+      ],
+      "package": "rocksdb@0.25.0"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "default",
+        "std"
+      ],
+      "package": "rustc-hash@2.1.5"
+    },
+    {
+      "dependencies": [
+        "semver@1.0.28"
+      ],
+      "features": [],
+      "package": "rustc_version@0.4.1"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "rustflags@0.1.7"
+    },
+    {
+      "dependencies": [
+        "bitflags@2.13.2",
+        "errno@0.3.15",
+        "libc@0.2.192",
+        "linux-raw-sys@0.12.1"
+      ],
+      "features": [
+        "alloc",
+        "default",
+        "fs",
+        "std"
+      ],
+      "package": "rustix@1.1.7"
+    },
+    {
+      "dependencies": [
+        "zeroize@1.9.2"
+      ],
+      "features": [
+        "alloc",
+        "default",
+        "std"
+      ],
+      "package": "rustls-pki-types@1.16.0"
+    },
+    {
+      "dependencies": [
+        "ring@0.17.14",
+        "rustls-pki-types@1.16.0",
+        "untrusted@0.9.0"
+      ],
+      "features": [
+        "alloc",
+        "ring",
+        "std"
+      ],
+      "package": "rustls-webpki@0.103.17"
+    },
+    {
+      "dependencies": [
+        "log@0.4.35",
+        "once_cell@1.21.4",
+        "ring@0.17.14",
+        "rustls-pki-types@1.16.0",
+        "rustls-webpki@0.103.17",
+        "subtle@2.6.1",
+        "zeroize@1.9.2"
+      ],
+      "features": [
+        "log",
+        "logging",
+        "ring",
+        "std",
+        "tls12"
+      ],
+      "package": "rustls@0.23.49"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "default",
+        "std"
+      ],
+      "package": "semver@1.0.28"
+    },
+    {
+      "dependencies": [
+        "serde_core@1.0.230",
+        "serde_derive@1.0.230"
+      ],
+      "features": [
+        "default",
+        "derive",
+        "rc",
+        "serde_derive",
+        "std"
+      ],
+      "package": "serde@1.0.230"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "default",
+        "rc",
+        "result",
+        "std"
+      ],
+      "package": "serde_core@1.0.230"
+    },
+    {
+      "dependencies": [
+        "proc-macro2@1.0.107",
+        "quote@1.0.47",
+        "syn@3.0.10"
+      ],
+      "features": [
+        "default"
+      ],
+      "package": "serde_derive@1.0.230"
+    },
+    {
+      "dependencies": [
+        "cfg-if@1.0.5",
+        "cpufeatures@0.2.17",
+        "digest@0.10.7"
+      ],
+      "features": [
+        "default",
+        "std"
+      ],
+      "package": "sha2@0.10.9"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "default",
+        "std"
+      ],
+      "package": "shlex@1.3.0"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "default",
+        "std"
+      ],
+      "package": "shlex@2.0.1"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "default",
+        "std"
+      ],
+      "package": "slab@0.4.12"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "const_generics",
+        "const_new"
+      ],
+      "package": "smallvec@1.16.7"
+    },
+    {
+      "dependencies": [
+        "libc@0.2.192"
+      ],
+      "features": [
+        "all"
+      ],
+      "package": "socket2@0.6.7"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "subtle@2.6.1"
+    },
+    {
+      "dependencies": [
+        "proc-macro2@1.0.107",
+        "quote@1.0.47",
+        "unicode-ident@1.0.27"
+      ],
+      "features": [
+        "clone-impls",
+        "default",
+        "derive",
+        "extra-traits",
+        "full",
+        "parsing",
+        "printing",
+        "proc-macro",
+        "visit-mut"
+      ],
+      "package": "syn@2.0.119"
+    },
+    {
+      "dependencies": [
+        "proc-macro2@1.0.107",
+        "quote@1.0.47",
+        "unicode-ident@1.0.27"
+      ],
+      "features": [
+        "clone-impls",
+        "default",
+        "derive",
+        "extra-traits",
+        "full",
+        "parsing",
+        "printing",
+        "proc-macro",
+        "visit-mut"
+      ],
+      "package": "syn@3.0.10"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "sync_wrapper@1.0.3"
+    },
+    {
+      "dependencies": [
+        "fastrand@2.5.0",
+        "getrandom@0.4.4",
+        "once_cell@1.21.4",
+        "rustix@1.1.7"
+      ],
+      "features": [
+        "default",
+        "getrandom"
+      ],
+      "package": "tempfile@3.27.0"
+    },
+    {
+      "dependencies": [
+        "proc-macro2@1.0.107",
+        "quote@1.0.47",
+        "syn@3.0.10"
+      ],
+      "features": [],
+      "package": "thiserror-impl@2.0.24"
+    },
+    {
+      "dependencies": [
+        "thiserror-impl@2.0.24"
+      ],
+      "features": [
+        "default",
+        "std"
+      ],
+      "package": "thiserror@2.0.24"
+    },
+    {
+      "dependencies": [
+        "proc-macro2@1.0.107",
+        "quote@1.0.47",
+        "syn@3.0.10"
+      ],
+      "features": [],
+      "package": "tokio-macros@2.7.2"
+    },
+    {
+      "dependencies": [
+        "rustls@0.23.49",
+        "tokio@1.54.1"
+      ],
+      "features": [
+        "logging",
+        "ring",
+        "tls12"
+      ],
+      "package": "tokio-rustls@0.26.6"
+    },
+    {
+      "dependencies": [
+        "futures-core@0.3.34",
+        "pin-project-lite@0.2.19",
+        "tokio@1.54.1"
+      ],
+      "features": [
+        "default",
+        "net",
+        "time"
+      ],
+      "package": "tokio-stream@0.1.19"
+    },
+    {
+      "dependencies": [
+        "bytes@1.12.2",
+        "futures-core@0.3.34",
+        "futures-sink@0.3.34",
+        "libc@0.2.192",
+        "pin-project-lite@0.2.19",
+        "tokio@1.54.1"
+      ],
+      "features": [
+        "codec",
+        "default",
+        "io",
+        "libc"
+      ],
+      "package": "tokio-util@0.7.20"
+    },
+    {
+      "dependencies": [
+        "bytes@1.12.2",
+        "libc@0.2.192",
+        "mio@1.2.6",
+        "pin-project-lite@0.2.19",
+        "socket2@0.6.7",
+        "tokio-macros@2.7.2"
+      ],
+      "features": [
+        "bytes",
+        "default",
+        "io-util",
+        "libc",
+        "macros",
+        "mio",
+        "net",
+        "rt",
+        "rt-multi-thread",
+        "socket2",
+        "sync",
+        "time",
+        "tokio-macros",
+        "windows-sys"
+      ],
+      "package": "tokio@1.54.1"
+    },
+    {
+      "dependencies": [
+        "prettyplease@0.2.37",
+        "proc-macro2@1.0.107",
+        "quote@1.0.47",
+        "syn@2.0.119"
+      ],
+      "features": [
+        "transport"
+      ],
+      "package": "tonic-build@0.14.11"
+    },
+    {
+      "dependencies": [
+        "prettyplease@0.2.37",
+        "proc-macro2@1.0.107",
+        "prost-build@0.14.6",
+        "prost-types@0.14.6",
+        "quote@1.0.47",
+        "syn@2.0.119",
+        "tempfile@3.27.0",
+        "tonic-build@0.14.11"
+      ],
+      "features": [
+        "transport"
+      ],
+      "package": "tonic-prost-build@0.14.11"
+    },
+    {
+      "dependencies": [
+        "bytes@1.12.2",
+        "prost@0.14.6",
+        "tonic@0.14.11"
+      ],
+      "features": [],
+      "package": "tonic-prost@0.14.11"
+    },
+    {
+      "dependencies": [
+        "async-trait@0.1.92",
+        "axum@0.8.9",
+        "base64@0.22.1",
+        "bytes@1.12.2",
+        "h2@0.4.21",
+        "http-body-util@0.1.5",
+        "http-body@1.1.0",
+        "http@1.6.0",
+        "hyper-timeout@0.5.2",
+        "hyper-util@0.1.22",
+        "hyper@1.13.1",
+        "percent-encoding@2.3.2",
+        "pin-project@1.2.0",
+        "socket2@0.6.7",
+        "sync_wrapper@1.0.3",
+        "tokio-rustls@0.26.6",
+        "tokio-stream@0.1.19",
+        "tokio-util@0.7.20",
+        "tokio@1.54.1",
+        "tower-layer@0.3.3",
+        "tower-service@0.3.3",
+        "tower@0.5.3",
+        "tracing@0.1.45"
+      ],
+      "features": [
+        "_tls-any",
+        "channel",
+        "codegen",
+        "h2",
+        "router",
+        "server",
+        "tls-connect-info",
+        "tls-ring",
+        "transport"
+      ],
+      "package": "tonic@0.14.11"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "tower-layer@0.3.3"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "tower-service@0.3.3"
+    },
+    {
+      "dependencies": [
+        "futures-core@0.3.34",
+        "futures-util@0.3.34",
+        "indexmap@2.15.0",
+        "pin-project-lite@0.2.19",
+        "slab@0.4.12",
+        "sync_wrapper@1.0.3",
+        "tokio-util@0.7.20",
+        "tokio@1.54.1",
+        "tower-layer@0.3.3",
+        "tower-service@0.3.3",
+        "tracing@0.1.45"
+      ],
+      "features": [
+        "balance",
+        "buffer",
+        "discover",
+        "futures-core",
+        "futures-util",
+        "indexmap",
+        "limit",
+        "load",
+        "load-shed",
+        "make",
+        "pin-project-lite",
+        "ready-cache",
+        "slab",
+        "sync_wrapper",
+        "tokio",
+        "tokio-util",
+        "tracing",
+        "util"
+      ],
+      "package": "tower@0.5.3"
+    },
+    {
+      "dependencies": [
+        "proc-macro2@1.0.107",
+        "quote@1.0.47",
+        "syn@3.0.10"
+      ],
+      "features": [],
+      "package": "tracing-attributes@0.1.32"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "std"
+      ],
+      "package": "tracing-core@0.1.37"
+    },
+    {
+      "dependencies": [
+        "pin-project-lite@0.2.19",
+        "tracing-attributes@0.1.32",
+        "tracing-core@0.1.37"
+      ],
+      "features": [
+        "attributes",
+        "default",
+        "std",
+        "tracing-attributes"
+      ],
+      "package": "tracing@0.1.45"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "try-lock@0.2.5"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "typenum@1.20.1"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "unicode-ident@1.0.27"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "unicode-segmentation@1.14.0"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "default"
+      ],
+      "package": "unicode-xid@0.2.6"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "untrusted@0.9.0"
+    },
+    {
+      "dependencies": [
+        "anyerror@0.1.14"
+      ],
+      "features": [
+        "default",
+        "macros"
+      ],
+      "package": "validit@0.2.6"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "vcpkg@0.2.15"
+    },
+    {
+      "dependencies": [],
+      "features": [],
+      "package": "version_check@0.9.5"
+    },
+    {
+      "dependencies": [
+        "try-lock@0.2.5"
+      ],
+      "features": [],
+      "package": "want@0.3.2"
+    },
+    {
+      "dependencies": [],
+      "features": [
+        "alloc",
+        "default"
+      ],
+      "package": "zeroize@1.9.2"
+    }
+  ],
+  "schema": "pangrova-r0-probe-resolved-host-inventory-v1",
+  "scope": "isolated S03 probe, all-feature x86_64-unknown-linux-gnu cargo metadata; not production SBOM or advisory scan"
+}
