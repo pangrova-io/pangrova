@@ -2905,6 +2905,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private NativeWritePreparation prepareRetainedBlobCandidate(ConnectorSession session,
             ConnectorOutputTableHandle output, WriteCommitEntry intent, SourcePublicationReservation reservation) {
         long retainedBytes = 0;
+        boolean eagerInput;
+        boolean typedBase;
         try {
             var original = WriteOutputBinding.parseFrom(intent.writeOutputBinding()).getLance();
             if (!catalogBinding().equals(original.getCatalog())
@@ -2913,6 +2915,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     || !reservation.fingerprint().equals(intent.commitFingerprint())) {
                 throw new SecurityException("Private Blob candidate differs from original write intent");
             }
+            int baseProfile = original.hasBaseSnapshot() ? original.getBaseSnapshot().getClosureProfileValue() : 0;
+            if (baseProfile != 0 && baseProfile != 2) {
+                throw new IllegalArgumentException("Unrecognized original Blob APPEND base profile");
+            }
+            typedBase = baseProfile == 2;
+            eagerInput = !original.getOriginalInputAllocation().hasRetainedMedia()
+                    && !original.getOriginalInputAllocation().hasRetainedFile();
             if (original.getOriginalInputAllocation().hasRetainedMedia()) {
                 var retained = original.getOriginalInputAllocation().getRetainedMedia();
                 NativeLanceBlobCodec.requireOriginalInput(retained, original);
@@ -2944,11 +2953,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var qualified = Objects.requireNonNull(dependencies.blobExtentQualification.get())
                 .filter(value -> reservation.baseSnapshot().isPresent()
                         && value.matches(reservation.baseSnapshot().orElseThrow()));
-        if (enrollment == 2 && qualified.isEmpty()) {
-            throw new IllegalStateException("Original Blob extent requires its current signed source qualification");
-        }
         Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> publication;
-        if (enrollment != 1 && qualified.isPresent()) {
+        if (selectOriginalBlobExtent(enrollment, typedBase, eagerInput, qualified.isPresent())) {
             publication = prepareQualifiedExtent(reservation, grant, dispatch, stages, enrollment,
                     qualified.orElseThrow());
         } else {
@@ -2960,6 +2966,22 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         return publication.isPresent()
                 ? new NativeWritePreparation(NativeWritePreparationOutcome.PREPARED, publication)
                 : new NativeWritePreparation(NativeWritePreparationOutcome.UNKNOWN, Optional.empty());
+    }
+
+    /** Select once from immutable input kind, accepted base profile and original durable enrollment. */
+    static boolean selectOriginalBlobExtent(int enrollment, boolean typedBase, boolean eagerInput, boolean qualified) {
+        if (enrollment < 0 || enrollment > 2) {
+            throw new IllegalArgumentException("Unrecognized original Blob closure enrollment");
+        }
+        if (typedBase || enrollment == 2) {
+            if (enrollment == 1 || !eagerInput || !qualified) {
+                throw new IllegalStateException("Original Blob extent requires its eager input and current "
+                        + "signed source qualification without a legacy enrollment");
+            }
+            return true;
+        }
+        // Existing legacy attempts and special retained inputs never switch physical producers.
+        return enrollment == 0 && eagerInput && qualified;
     }
 
     private Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> prepareQualifiedExtent(
