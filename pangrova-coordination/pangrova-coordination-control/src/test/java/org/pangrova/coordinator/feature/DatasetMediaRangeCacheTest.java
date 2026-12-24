@@ -67,6 +67,30 @@ class DatasetMediaRangeCacheTest {
     }
 
     @Test
+    void backingReadThatCrossesExpiryCannotReturnCachedBytes() {
+        var ticks = new AtomicLong();
+        var discards = new java.util.concurrent.atomic.AtomicInteger();
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        var cache = new DatasetMediaRangeCache(ticks::get, 2050, 1025, exact ->
+                new DatasetMediaRangeCache.Stored() {
+                    @Override public JoinedWindow read() {
+                        if (reads.incrementAndGet() == 2) ticks.set(Duration.ofSeconds(30).toNanos());
+                        return exact;
+                    }
+                    @Override public void discard() { discards.incrementAndGet(); }
+                });
+        var key = key("a", "1", "v1");
+        cache.put(key, proof(key));
+        assertThat(cache.get(key)).isNotNull();
+        assertThat(discards).hasValue(0);
+        assertThat(cache.get(key)).isNull();
+        assertThat(discards).hasValue(1);
+        assertThat(cache.get(key)).isNull();
+        assertThat(reads).hasValue(2);
+        assertThat(discards).hasValue(1);
+    }
+
+    @Test
     void memoryBackingDoesNotRepeatTheAlreadyCurrentOriginalAuthorization() {
         var cache = new DatasetMediaRangeCache(System::nanoTime, 2050, 1025);
         var key = key("a", "1", "v1");

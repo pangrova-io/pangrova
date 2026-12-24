@@ -91,7 +91,8 @@ final class DatasetMediaRangeCache {
                 return null;
             }
             var actual = observed.require(key.object(), key.interval());
-            if (!Sha256Digests.equalSha256(entry.windowSha256(), actual.windowSha256())) {
+            if (!Sha256Digests.equalSha256(entry.windowSha256(), actual.windowSha256())
+                    || ticks.getAsLong() - entry.insertedAt() >= TTL_NANOS) {
                 remove(key);
                 return null;
             }
