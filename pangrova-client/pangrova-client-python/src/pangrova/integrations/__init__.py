@@ -3,6 +3,7 @@
 from ._checkpoint import ApplicationCheckpoint, LocalCheckpointStore
 from ._input import InputSelection, InputShard, PhysicalInputShard, ReadBudget, WorkerClientFactory
 from ._output import (FileOutputAttempt, FileOutputIntent, FileOutputOutcomeUncertain,
+                      FileOutputRosterAttempt, FileOutputRosterIntent,
                       StageOutputIntent, VerifiedStageArtifact, require_published_stage_output,
                       submit_or_observe_stage_output, verify_acknowledged_stage_artifact)
 from ._receipt_roster import StageReceiptRoster
@@ -13,5 +14,6 @@ __all__ = [
     "ReadBudget", "WorkerClientFactory", "consume_physical_shard", "discover_physical_shards",
     "open_physical_shard_pages", "open_shard_batches", "StageOutputIntent", "StageReceiptRoster", "VerifiedStageArtifact",
     "FileOutputAttempt", "FileOutputIntent", "FileOutputOutcomeUncertain",
+    "FileOutputRosterAttempt", "FileOutputRosterIntent",
     "require_published_stage_output", "submit_or_observe_stage_output", "verify_acknowledged_stage_artifact",
 ]

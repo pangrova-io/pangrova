@@ -556,3 +556,195 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                             self.assertEqual(store.pending_stage_output(initial), expected)
                             self.assertEqual(state["stage"], 1)
                     self.assertEqual(state["put"], 1)
+
+
+class BoundedFileRosterDriverTest(unittest.TestCase):
+    payloads = (b"\x00first-exact-file", b"second-exact-file\xff", b"third-file")
+
+    def build(self):
+        from pangrova.integrations import FileOutputRosterIntent
+        fixture = test_integration_contract.IntegrationContractTest()
+        fixture.setUp()
+        initial = ApplicationCheckpoint.begin(fixture.select().shard(0, 1), "original")
+        candidate = initial.next(initial.cursor.advance(0, 3))
+        space = FileSpace("stages", "lake", "data", "incoming")
+        originals = tuple(FileOutputIntent.for_payload(candidate, "a"*64,
+            "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222",
+            space, f"dedicated-output/{index}", payload) for index, payload in enumerate(self.payloads))
+        roster = FileOutputRosterIntent(tuple(reversed(originals)))
+        payloads = {original.location.path: payload for original, payload in zip(originals, self.payloads)}
+        artifacts = tuple(VerifiedStageArtifact(space, StageSource(original.location.path, f"actual-put-v{index+1}",
+            original.size), original.content_sha256, "application/octet-stream") for index, original in enumerate(roster.outputs))
+        stage_intent = StageOutputIntent(candidate, "a"*64, originals[0].stage_id,
+                                        originals[0].destination_table_id, artifacts)
+        return initial, roster, payloads, stage_intent
+
+    def test_actual_tls_roster_one_stage_and_atomic_cursor(self):
+        from pangrova.integrations import FileOutputRosterAttempt, FileOutputRosterIntent
+        from ecosystem_file_driver_fixture import file_roster_stage_driver_fixture
+        initial, roster, payloads, expected = self.build()
+        self.assertEqual(FileOutputRosterIntent.from_wire(roster.wire()), roster)
+        with self.assertRaises(ValueError):
+            FileOutputRosterIntent((roster.outputs[0], roster.outputs[0]))
+        with self.assertRaises(ValueError):
+            FileOutputRosterIntent((roster.outputs[0], replace(roster.outputs[1], transform_sha256="f"*64)))
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            store = LocalCheckpointStore(directory / "owner.db")
+            store.enroll(initial)
+            with file_roster_stage_driver_fixture(directory, roster.outputs, expected) as (endpoint, origin, cert, state, local):
+                def before_put():
+                    saved = store.pending_file_roster_output(initial)
+                    self.assertTrue(saved.entered)
+                    self.assertEqual(len(saved.acknowledged), state["put"]-1)
+                    self.assertEqual(FileOutputRosterAttempt.from_wire(saved.wire()), saved)
+                state["before_put"] = before_put
+                with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    with self.assertRaisesRegex(DatasetReadError, "Every unentered FILE"):
+                        store.submit_file_outputs(initial, files, stage, roster, {next(iter(payloads)): next(iter(payloads.values()))})
+                    self.assertEqual(state["grants"], {})
+                    self.assertIsNone(store.pending_file_roster_output(initial))
+                    actual, status = store.submit_file_outputs(initial, files, stage, roster, payloads, window_bytes=5)
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(status.state, "PUBLISHED")
+                    self.assertEqual(store.read(initial), initial)
+                    self.assertEqual(store.pending_stage_output(initial), actual)
+                    self.assertEqual(state["put_records"], [item.location.path for item in roster.outputs])
+                    self.assertEqual(state["head"], len(roster.outputs))
+                    self.assertGreater(state["get"], len(roster.outputs))
+                    self.assertEqual(state["stage"], 1)
+                    self.assertEqual({path: file.read_bytes() for path, file in local.items()}, payloads)
+                    committed = store.confirm_stage_output(initial, stage, actual, lambda con, key, receipt: (
+                        con.execute("CREATE TABLE app_outputs (key TEXT, manifest TEXT)"),
+                        con.execute("INSERT INTO app_outputs VALUES (?,?)", (key, receipt.manifest_sha256))))
+                    self.assertEqual(committed, roster.candidate)
+                    self.assertIsNone(store.pending_stage_output(committed))
+                    with sqlite3.connect(directory / "owner.db") as con:
+                        self.assertEqual(con.execute("SELECT * FROM app_outputs").fetchall(),
+                                         [(committed.output_key, "b"*64)])
+
+    def test_actual_second_lost_ack_blocks_remaining_and_replacement(self):
+        from ecosystem_file_driver_fixture import file_roster_stage_driver_fixture
+        initial, roster, payloads, expected = self.build()
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            store = LocalCheckpointStore(directory / "owner.db")
+            store.enroll(initial)
+            with file_roster_stage_driver_fixture(directory, roster.outputs, expected) as (endpoint, origin, cert, state, local):
+                state["lost_ack_path"] = roster.outputs[1].location.path
+                with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    with self.assertRaises(FileOutputOutcomeUncertain):
+                        store.submit_file_outputs(initial, files, stage, roster, payloads)
+                    saved = store.pending_file_roster_output(initial)
+                    self.assertTrue(saved.entered)
+                    self.assertEqual(len(saved.acknowledged), 1)
+                    self.assertEqual(saved.acknowledged[0].version, "actual-put-v1")
+                    self.assertFalse(local[roster.outputs[2].location.path].exists())
+                    self.assertEqual(state["stage"], 0)
+                    self.assertEqual(state["head"], 0)
+                    state["lost_ack_path"] = None
+                    for attempt_payloads in (None, payloads):
+                        with self.assertRaises(FileOutputOutcomeUncertain):
+                            store.submit_file_outputs(initial, files, stage, roster, attempt_payloads)
+                    with self.assertRaises(DatasetReadError):
+                        store.submit_stage_output(initial, stage, expected)
+                    replacement = store.handoff(initial, "replacement")
+                    self.assertEqual(store.pending_file_roster_output(replacement), saved)
+                    with self.assertRaises(FileOutputOutcomeUncertain):
+                        store.submit_file_outputs(replacement, files, stage, roster, payloads)
+                    self.assertEqual(state["put_records"], [item.location.path for item in roster.outputs[:2]])
+                    self.assertEqual(state["stage"], 0)
+                    self.assertEqual(store.read(initial), replacement)
+
+    def test_known_actual_ack_prefix_can_continue_and_readback_retry_without_put(self):
+        from ecosystem_file_driver_fixture import file_roster_stage_driver_fixture
+        initial, roster, payloads, expected = self.build()
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            db = directory / "owner.db"
+            store = LocalCheckpointStore(db)
+            store.enroll(initial)
+            with file_roster_stage_driver_fixture(directory, roster.outputs, expected) as (endpoint, origin, cert, state, local):
+                with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                    files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
+                    claim, first = store._claim_file_roster_next(initial, roster, payloads)
+                    ack = files.put_file(first.location, io.BytesIO(payloads[first.location.path]), size=first.size)
+                    saved = store._record_file_roster_ack(initial, claim, ack)
+                    self.assertFalse(saved.entered)
+                    restarted = LocalCheckpointStore(db)
+                    self.assertEqual(restarted.pending_file_roster_output(initial), saved)
+                    state["bad_get_path"] = roster.outputs[1].location.path
+                    remaining = {path: data for path, data in payloads.items() if path != first.location.path}
+                    with self.assertRaisesRegex(DatasetReadError, "bytes differ"):
+                        restarted.submit_file_outputs(initial, files, stage, roster, remaining)
+                    self.assertEqual(state["put"], 3)
+                    self.assertEqual(state["stage"], 0)
+                    self.assertTrue(restarted.pending_file_roster_output(initial).complete)
+                    state["bad_get_path"] = None
+                    state["stage_lost"] = True
+                    with self.assertRaises(RequestError):
+                        restarted.submit_file_outputs(initial, files, stage, roster, None)
+                    self.assertEqual(state["put"], 3)
+                    self.assertEqual(state["stage"], 1)
+                    self.assertEqual(restarted.pending_stage_output(initial), expected)
+                    self.assertEqual(restarted.submit_stage_output(initial, stage, expected).state, "PUBLISHED")
+                    self.assertEqual(state["stage"], 1)
+                    self.assertEqual(state["put"], 3)
+
+    def test_actual_concurrent_owner_and_second_ack_commit_failure_never_repeat(self):
+        from ecosystem_file_driver_fixture import file_roster_stage_driver_fixture
+        from threading import Event
+        initial, roster, payloads, expected = self.build()
+        for fail_persist in (False, True):
+            with self.subTest(fail_persist=fail_persist), TemporaryDirectory() as directory:
+                directory = Path(directory)
+                db = directory / "owner.db"
+                store = LocalCheckpointStore(db)
+                store.enroll(initial)
+                entered, release = Event(), Event()
+                with file_roster_stage_driver_fixture(directory, roster.outputs, expected) as (endpoint, origin, cert, state, local):
+                    def before_put():
+                        if state["put"] == 1:
+                            entered.set()
+                            if not release.wait(10):
+                                raise AssertionError("Second application connection did not fence")
+                    def before_ack():
+                        if fail_persist and state["put"] == 2:
+                            with sqlite3.connect(db) as con:
+                                con.execute("""CREATE TRIGGER block_roster_ack BEFORE UPDATE ON pangrova_application_checkpoint
+                                               BEGIN SELECT RAISE(IGNORE); END""")
+                    state["before_put"] = before_put
+                    state["before_ack"] = before_ack
+                    def perform():
+                        with Client(endpoint, token="fixture-token", ca_file=cert) as client:
+                            return LocalCheckpointStore(db).submit_file_outputs(initial,
+                                FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client), roster, payloads)
+                    with ThreadPoolExecutor(2) as pool:
+                        first = pool.submit(perform)
+                        try:
+                            self.assertTrue(entered.wait(10))
+                            self.assertTrue(store.pending_file_roster_output(initial).entered)
+                            with self.assertRaises(FileOutputOutcomeUncertain):
+                                pool.submit(perform).result(timeout=5)
+                        finally:
+                            release.set()
+                        if fail_persist:
+                            with self.assertRaises(FileOutputOutcomeUncertain):
+                                first.result(timeout=10)
+                            with sqlite3.connect(db) as con:
+                                con.execute("DROP TRIGGER block_roster_ack")
+                            failed = store.pending_file_roster_output(initial)
+                            self.assertTrue(failed.entered)
+                            self.assertEqual(len(failed.acknowledged), 1)
+                            self.assertEqual(local[roster.outputs[1].location.path].read_bytes(),
+                                             payloads[roster.outputs[1].location.path])
+                            with self.assertRaises(FileOutputOutcomeUncertain):
+                                perform()
+                            self.assertEqual(state["put"], 2)
+                            self.assertEqual(state["stage"], 0)
+                        else:
+                            self.assertEqual(first.result(timeout=10)[0], expected)
+                            self.assertEqual(state["put"], 3)
+                            self.assertEqual(state["stage"], 1)

@@ -10,7 +10,19 @@ from pangrova.stage import StageClient, StageSource
 
 
 def single_put_stage_driver_fixture(directory, expected_intent, expected_stage, *, tls_dir=None):
-    """Actual TLS HTTP Worker + original Coordinator fixture; no fake SDK calls."""
+    """Compatibility facade for the single exact original FILE fixture."""
+    from contextlib import contextmanager
+
+    @contextmanager
+    def run():
+        with file_roster_stage_driver_fixture(directory, (expected_intent,), expected_stage, tls_dir=tls_dir) as (
+                endpoint, origin, cert, state, local):
+            yield endpoint, origin, cert, state, local[expected_intent.location.path]
+    return run()
+
+
+def file_roster_stage_driver_fixture(directory, expected_intents, expected_stage, *, tls_dir=None):
+    """Actual TLS Worker + original Coordinator fixture, exact distinct FILE identities."""
     from contextlib import contextmanager
     from datetime import datetime, timedelta, timezone
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,10 +50,13 @@ def single_put_stage_driver_fixture(directory, expected_intent, expected_stage, 
         state = {"put": 0, "head": 0, "get": 0, "stage": 0, "stage_get": 0, "grants": {},
                  "lost_ack": False, "deny_write": False, "deny_read": False, "bad_head": False,
                  "bad_get": False, "stage_lost": False,
-                 "before_put": None, "before_ack": None}
-        local = directory / "actual-put-bytes"
-        version = "actual-single-put-v1"
-        etag = '"' + expected_intent.content_sha256 + '"'
+                 "before_put": None, "before_ack": None, "put_records": [],
+                 "lost_ack_path": None, "bad_head_path": None, "bad_get_path": None}
+        originals = {item.location.path: item for item in expected_intents}
+        local = {path: directory / f"actual-put-bytes-{index}" for index, path in enumerate(originals)}
+        versions = {path: "actual-single-put-v1" if len(originals) == 1 else f"actual-put-v{index+1}"
+                    for index, path in enumerate(originals)}
+        etags = {path: '"' + item.content_sha256 + '"' for path, item in originals.items()}
 
         class Worker(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -54,71 +69,72 @@ def single_put_stage_driver_fixture(directory, expected_intent, expected_stage, 
                 self.end_headers()
                 self.wfile.write(data)
 
-            def metadata(self, *, head=False):
-                actual = "changed-version" if head and state["bad_head"] else version
-                return {"path": expected_intent.location.path, "providerVersion": actual,
-                        "immutableVersionId": actual, "size": local.stat().st_size,
-                        "etag": etag, "contentType": "application/octet-stream",
+            def metadata(self, path, *, head=False):
+                actual = "changed-version" if head and (state["bad_head"] or state["bad_head_path"] == path) else versions[path]
+                return {"path": path, "providerVersion": actual,
+                        "immutableVersionId": actual, "size": local[path].stat().st_size,
+                        "etag": etags[path], "contentType": "application/octet-stream",
                         "lastModified": "2026-11-30T00:00:00Z"}
 
             def require_grant(self, descriptor, signature, operation):
-                if (signature != "fixture-signature" or state["grants"].get(descriptor)
-                        != (expected_intent.location.path, operation)
-                        or self.headers.get("Authorization") is not None):
+                granted = state["grants"].get(descriptor)
+                if (signature != "fixture-signature" or granted is None or granted[0] not in originals
+                        or granted[1] != operation or self.headers.get("Authorization") is not None):
                     self.send_error(403)
-                    return False
-                return True
+                    return None
+                return granted[0]
 
             def do_PUT(self):
                 query = parse_qs(urlsplit(self.path).query)
-                if (urlsplit(self.path).path != "/v1/file-space/object" or
-                        not self.require_grant(self.headers.get("X-Pangrova-File-Descriptor"),
-                                               self.headers.get("X-Pangrova-File-Signature"), "write")):
+                path = self.require_grant(self.headers.get("X-Pangrova-File-Descriptor"),
+                                          self.headers.get("X-Pangrova-File-Signature"), "write")
+                if urlsplit(self.path).path != "/v1/file-space/object" or path is None:
                     return
                 count = int(self.headers["Content-Length"])
                 if query.get("length") != [str(count)]:
                     self.send_error(400)
                     return
                 state["put"] += 1
+                state["put_records"].append(path)
                 if state["before_put"] is not None:
                     state["before_put"]()
                 data = self.rfile.read(count)
-                local.write_bytes(data)
+                local[path].write_bytes(data)
                 if state["before_ack"] is not None:
                     state["before_ack"]()
-                if state["lost_ack"]:
+                if state["lost_ack"] or state["lost_ack_path"] == path:
                     # Bytes have actually reached the Worker; the response
                     # is deliberately lost on the connected socket.
                     self.connection.shutdown(socket.SHUT_RDWR)
                     self.close_connection = True
                     return
-                self.result(self.metadata())
+                self.result(self.metadata(path))
 
             def do_POST(self):
                 query = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-                if (urlsplit(self.path).path != "/v1/file-space/head" or
-                        not self.require_grant(query.get("descriptor"), query.get("signature"), "head")):
+                path = self.require_grant(query.get("descriptor"), query.get("signature"), "head")
+                if urlsplit(self.path).path != "/v1/file-space/head" or path is None:
                     return
                 state["head"] += 1
-                self.result(self.metadata(head=True))
+                self.result(self.metadata(path, head=True))
 
             def do_GET(self):
                 query = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-                if (urlsplit(self.path).path != "/v1/file-space/object" or
-                        not self.require_grant(query.get("descriptor"), query.get("signature"), "read")):
+                path = self.require_grant(query.get("descriptor"), query.get("signature"), "read")
+                if urlsplit(self.path).path != "/v1/file-space/object" or path is None:
                     return
-                if query.get("version") != version or self.headers.get("If-Match") != etag:
+                if query.get("version") != versions[path] or self.headers.get("If-Match") != etags[path]:
                     self.send_error(412)
                     return
                 state["get"] += 1
                 start, last = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
-                payload = local.read_bytes()[start:last+1]
-                if state["bad_get"]:
+                payload = local[path].read_bytes()[start:last+1]
+                if state["bad_get"] or state["bad_get_path"] == path:
                     payload = bytes([payload[0] ^ 1]) + payload[1:]
                 self.send_response(206)
-                self.send_header("Content-Range", f"bytes {start}-{last}/{local.stat().st_size}")
+                self.send_header("Content-Range", f"bytes {start}-{last}/{local[path].stat().st_size}")
                 self.send_header("Content-Length", str(len(payload)))
-                self.send_header("ETag", etag)
+                self.send_header("ETag", etags[path])
                 self.end_headers()
                 self.wfile.write(payload)
 
@@ -130,8 +146,8 @@ def single_put_stage_driver_fixture(directory, expected_intent, expected_stage, 
         thread.start()
         origin = f"https://localhost:{server.server_port}"
         control = protocol.CoordinatorFixture()
-        status = dict(importId=expected_stage.request.import_id, state="PUBLISHED", requestedSources=1,
-                      discoveredSources=1, manifestSha256="b"*64, requestSha256=expected_stage.request.request_sha256())
+        status = dict(importId=expected_stage.request.import_id, state="PUBLISHED", requestedSources=len(originals),
+                      discoveredSources=len(originals), manifestSha256="b"*64, requestSha256=expected_stage.request.request_sha256())
 
         def respond(method, path, body):
             if method == "POST" and path.endswith("/files/access"):
@@ -146,7 +162,8 @@ def single_put_stage_driver_fixture(directory, expected_intent, expected_stage, 
                                                            timedelta(minutes=5)).timestamp()*1000)}
             if method == "POST" and path == "/v1/stage-imports":
                 if (body != expected_stage.request.to_wire()
-                        or sha256(local.read_bytes()).hexdigest() != expected_intent.content_sha256):
+                        or any(sha256(local[path].read_bytes()).hexdigest() != original.content_sha256
+                               for path, original in originals.items())):
                     raise AssertionError("Stage must receive the exact original verified FILE request")
                 state["stage"] += 1
                 if state["stage_lost"]:
@@ -154,10 +171,10 @@ def single_put_stage_driver_fixture(directory, expected_intent, expected_stage, 
                 return 202, status
             if "/sources?" in path:
                 return 200, {"status": status, "offset": 0, "nextOffset": None, "sources": [
-                    {"ordinal": 0, "relativePath": expected_intent.location.path, "phase": "PUBLISHED",
-                     "sourceSha256": "c"*64, "sizeBytes": expected_intent.size,
-                     "contentSha256": expected_intent.content_sha256, "mimeType": "application/octet-stream",
-                     "discoveryFailureCode": None}]}
+                    {"ordinal": ordinal, "relativePath": artifact.source.relative_path, "phase": "PUBLISHED",
+                     "sourceSha256": "c"*64, "sizeBytes": artifact.source.size_bytes,
+                     "contentSha256": artifact.content_sha256, "mimeType": "application/octet-stream",
+                     "discoveryFailureCode": None} for ordinal, artifact in enumerate(expected_stage.artifacts)]}
             if method == "GET" and path == "/v1/stage-imports/" + expected_stage.request.import_id:
                 state["stage_get"] += 1
                 return 200, status

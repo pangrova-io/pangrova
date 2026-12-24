@@ -214,10 +214,89 @@ class FileOutputAttempt:
         return restored
 
 
+@dataclass(frozen=True, slots=True)
+class FileOutputRosterIntent:
+    """A single application progress with a bounded, exact multi-FILE roster."""
+    outputs: tuple[FileOutputIntent, ...]
+
+    def __post_init__(self):
+        if (type(self.outputs) is not tuple or not 2 <= len(self.outputs) <= 64
+                or any(not isinstance(item, FileOutputIntent) for item in self.outputs)):
+            raise ValueError("A bounded roster of two to 64 exact FILE intents is required")
+        ordered = tuple(sorted(self.outputs, key=lambda item: item.location.path.encode("utf-16-be")))
+        first = ordered[0]
+        space = FileSpace(first.location.kind, first.location.catalog, first.location.schema, first.location.space)
+        if (len({item.location.path for item in ordered}) != len(ordered)
+                or sum(item.size for item in ordered) > _MAX_DRIVER_PUT_BYTES
+                or any((item.candidate, item.transform_sha256, item.stage_id, item.destination_table_id,
+                        FileSpace(item.location.kind, item.location.catalog, item.location.schema, item.location.space))
+                       != (first.candidate, first.transform_sha256, first.stage_id, first.destination_table_id, space)
+                       for item in ordered)):
+            raise ValueError("One exact application, Stage, destination and unique bounded FILE roster required")
+        object.__setattr__(self, "outputs", ordered)
+
+    @property
+    def candidate(self):
+        return self.outputs[0].candidate
+
+    def wire(self):
+        return {"outputs": [item.wire() for item in self.outputs]}
+
+    @classmethod
+    def from_wire(cls, value):
+        if (type(value) is not dict or set(value) != {"outputs"} or type(value["outputs"]) is not list
+                or not 2 <= len(value["outputs"]) <= 64):
+            raise ValueError("Invalid saved FILE output roster")
+        restored = cls(tuple(FileOutputIntent.from_wire(item) for item in value["outputs"]))
+        if restored.wire() != value:
+            raise ValueError("FILE roster differs from exact canonical saved evidence")
+        return restored
+
+
+@dataclass(frozen=True, slots=True)
+class FileOutputRosterAttempt:
+    """The acknowledged exact prefix; entered without ACK is permanently UNKNOWN."""
+    intent: FileOutputRosterIntent
+    acknowledged: tuple[FileVersion, ...] = ()
+    entered: bool = False
+
+    def __post_init__(self):
+        if (not isinstance(self.intent, FileOutputRosterIntent) or type(self.acknowledged) is not tuple
+                or type(self.entered) is not bool or len(self.acknowledged) > len(self.intent.outputs)
+                or (self.entered and self.complete)):
+            raise ValueError("Invalid bounded exact FILE attempt prefix")
+        for original, ack in zip(self.intent.outputs, self.acknowledged):
+            if not isinstance(ack, FileVersion):
+                raise ValueError("A saved prefix requires actual positive FILE acknowledgements")
+            FileOutputAttempt(original, ack)
+
+    @property
+    def complete(self):
+        return len(self.acknowledged) == len(self.intent.outputs)
+
+    def wire(self):
+        return {"version": 3, "kind": "bounded_file_roster_stage_output", "intent": self.intent.wire(),
+                "acknowledged": [item.to_dict() for item in self.acknowledged], "entered": self.entered}
+
+    @classmethod
+    def from_wire(cls, value):
+        if (type(value) is not dict or set(value) != {"version", "kind", "intent", "acknowledged", "entered"}
+                or type(value["version"]) is not int or value["version"] != 3
+                or value["kind"] != "bounded_file_roster_stage_output"
+                or type(value["acknowledged"]) is not list or len(value["acknowledged"]) > 64
+                or type(value["entered"]) is not bool):
+            raise ValueError("Invalid saved FILE output roster attempt")
+        restored = cls(FileOutputRosterIntent.from_wire(value["intent"]),
+                       tuple(FileVersion.from_dict(item) for item in value["acknowledged"]), value["entered"])
+        if restored.wire() != value:
+            raise ValueError("Saved FILE roster attempt is not exact canonical evidence")
+        return restored
+
+
 class FileOutputOutcomeUncertain(DatasetReadError):
     """No positive FILE ACK was durably saved. Never repeat this PUT automatically."""
 
-    def __init__(self, attempt: FileOutputAttempt):
+    def __init__(self, attempt: FileOutputAttempt | FileOutputRosterAttempt):
         super().__init__("Original FILE PUT outcome is UNKNOWN; no automatic retry, path reuse or clearing")
         self.attempt = attempt
 

@@ -307,6 +307,24 @@ namespace is the caller's responsibility. This is not an automatic
 multipart/framework-worker payload writer, distributed exactly-once or
 provider authorship proof.
 
+For a bounded multi-file output, construct `FileOutputRosterIntent(tuple(file_intents))`
+from 2–64 distinct exact `FileOutputIntent` objects (64 MiB total, one
+current candidate, transform, Stage and destination). Pass a path-to-immutable-bytes
+mapping to `LocalCheckpointStore.submit_file_outputs(previous, files, stage, roster, payloads)`.
+The same checkpoint CAS stores the frozen roster and its exact acknowledged
+prefix; each next member is durably marked entered before its sole PUT.
+If a member's ACK is not saved, the full roster is UNKNOWN; neither that
+PUT nor later members can be retried or dispatched. The current owner can
+resume a saved acknowledged prefix using only original unentered payloads,
+or pass `None` once all ACKs are saved. All originals are conditionally
+reopened and digest-checked before a single existing Stage v1 submission.
+Once transitioned to v1, recover only with `pending_stage_output` and
+`submit_stage_output` on the original GET-only path; do not rerun
+`submit_file_outputs`. Confirm using the same `confirm_stage_output` receipt.
+This remains bounded local driver output, not multipart, framework-worker
+writing, cross-host CAS, exactly-once or provider authorship. No second
+server authority is introduced.
+
 These are adapters for already verified ordinary Stage output receipts,
 not framework payload writers. They do not infer FILE write success,
 automatically upload/model-transform payloads, establish independent
