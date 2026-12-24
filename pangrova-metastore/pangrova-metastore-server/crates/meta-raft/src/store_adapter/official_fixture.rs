@@ -92,6 +92,36 @@ impl RaftStateMachine<MetaConfig> for FixtureState {
     }
     async fn get_snapshot_builder(&mut self)->Self::SnapshotBuilder{self.actual.get_snapshot_builder().await}
     async fn install_snapshot(&mut self,m:&SnapshotMetaOf<MetaConfig>,data:SnapshotData)->io::Result<()>{
+        if std::ptr::eq(self.steps,TRANSFER){
+            // Upstream hands the leader's selected local handle directly to
+            // another process. Adapt ONLY this exact zero-scope fixture into
+            // the actual transport receiver with its true physical source and
+            // destination inside the original voter membership. No mutable
+            // root/role records, and no production LocalCaptured bypass.
+            use crate::state_machine::snapshot_install_qualification::FixtureSnapshotAuthority;
+            use crate::peer::{VerifiedPeer,PeerRole};
+            use meta_protocol::{command_model::InstantValue,storage_model::PersistedLogId};
+            let dest=self.actual.qualification_placement();
+            let (_,prior)=self.actual.applied_state().await?;
+            if dest.node_id!=2||self.actual.applied_state().await?.0.is_some()||
+                prior.log_id().is_some()||m.last_log_id!=Some(log_id((3,3)))||
+                m.last_membership.log_id()!=&Some(log_id((1,2)))||m.last_membership.membership().voter_ids().collect::<Vec<_>>()!=vec![1,2,3]{
+                return Err(io::Error::other("unexpected exact upstream transfer fixture"));
+            }
+            let mut source_placement=dest.clone();source_placement.node_id=1;
+            data.require_qualification_source(&source_placement)?;
+            let mut source=data.prepare_transfer(config().snapshot.max_stream_bytes,16)?;
+            let manifest=source.manifest().to_vec();let bytes=source.artifact_bytes();let digest=source.artifact_sha256();
+            let receiver=self.actual.snapshot_receiver(16).await?;
+            let mut incoming=receiver.begin(m,manifest,bytes,digest).await?;
+            while let Some((offset,chunk))=source.next_chunk()?{incoming=incoming.chunk(offset,chunk).await?;}
+            let peer=VerifiedPeer{placement:source_placement,process_incarnation:b"official-fixture-voter-1".to_vec(),
+                role:PeerRole::Voter,membership_log_id:PersistedLogId{term:1,node_id:0,index:2}};
+            let authority=Arc::new(FixtureSnapshotAuthority{target:dest.clone(),identities:Vec::new(),
+                clock:InstantValue{epoch_second:1000,nano:0},expire_on_sample:None});
+            let verified=incoming.finish(dest,peer,authority).await?;
+            return self.actual.install_snapshot(m,verified).await
+        }
         self.actual.install_snapshot(m,data).await
     }
     async fn get_current_snapshot(&mut self)->io::Result<Option<SnapshotOf<MetaConfig,SnapshotData>>>{
@@ -216,8 +246,12 @@ where B:StoreBuilder<MetaConfig,LogStore,StateMachine,SuiteDirectory>+Send+Sync 
     case!(snapshot_meta_optional,&[]);
     case!(apply_single,&[]);
     case!(apply_multiple,&[]);
-    builder.steps=TRANSFER;
-    builder.completed.store(0,Ordering::Release);
+    // Independent actual source/target nodes 1/2 are members of the
+    // original fixed upstream [1,2,3] roster, not arbitrary high fixture IDs.
+    let c=config();let permits=Arc::new(Semaphore::new(2));let factory_permits=permits.clone();
+    let actual=NativeSuiteBuilder::new(CanonicalLogCodec::new(c.entry),c.log,permits,
+        move|fresh|create(fresh,c,factory_permits.clone())).unwrap().with_transfer_voters();
+    let builder=AdaptedBuilder{actual,steps:TRANSFER,completed:Arc::new(AtomicUsize::new(0))};
     println!("explicit fixture begin transfer_snapshot");
     #[inline(never)]
     fn invoke_transfer<B>(builder:&AdaptedBuilder<B>)

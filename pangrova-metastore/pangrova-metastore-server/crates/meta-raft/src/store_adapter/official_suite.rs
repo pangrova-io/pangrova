@@ -71,6 +71,12 @@ where SM:RaftStateMachine<MetaConfig>, F:Fn(FreshGroup)->Fut+Send+Sync,
         Ok(Self{root,next:AtomicU64::new(0),codec,limits,cluster_incarnation,
             group_id:b"official-suite-fixture-group".to_vec(),permits,state_factory,_state:PhantomData})
     }
+    /// Only the original upstream transfer fixture uses explicit voters
+    /// [1,2,3] and two actual replicas. Other cases retain fresh identities.
+    #[cfg(test)]
+    pub(super) fn with_transfer_voters(self)->Self{
+        self.next.store(1,Ordering::Release);self
+    }
     pub fn fixture_scope(&self)->(&[u8],&[u8]){(&self.cluster_incarnation,&self.group_id)}
     /// Invoke the **unmodified upstream** suite against the real owners.
     /// If its intentionally sparse recovery fixtures conflict with strict
@@ -151,7 +157,7 @@ mod concrete {
     use std::time::Duration;
 
     #[derive(Clone,Copy)]
-    pub(super) struct Config { pub(super) log:StoreLimits,pub(super) entry:EntryLimits,apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits }
+    pub(super) struct Config { pub(super) log:StoreLimits,pub(super) entry:EntryLimits,apply:ApplyLimits,pub(super) snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits }
     pub(super) fn config()->Config {
         let membership=MembershipLimits{max_configs:4,max_voters_per_config:16,max_nodes:32,max_endpoint_bytes:256,max_payload_bytes:4096};
         Config {

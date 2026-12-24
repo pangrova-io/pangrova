@@ -85,5 +85,10 @@ impl SnapshotData{
  }
  pub(crate) fn manifest(&self)->&[u8]{self.physical.manifest()}
  #[cfg(test)]
+ pub(crate) fn require_qualification_source(&self,placement:&GroupPlacementIdentity)->io::Result<()>{
+  let Provenance::LocalCaptured(owner)=&self.provenance else{return Err(err("official transfer fixture requires actual selected original source"))};
+  owner.require_identity(&crate::state_machine::physical_identity(placement)?).map_err(err)
+ }
+ #[cfg(test)]
  pub(crate) fn read_handle(&mut self)->io::Result<&mut std::fs::File>{self.physical.read_handle()}
 }
