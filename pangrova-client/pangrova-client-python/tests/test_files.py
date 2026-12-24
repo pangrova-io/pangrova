@@ -46,7 +46,7 @@ class FileFixture:
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
-                    self.wfile.write(data)
+                    self.write_control_body(data)
                     return
                 head = {"path": "images/item.png", "size": owner.size, "providerVersion": owner.version,
                         "etag": owner.etag, "contentType": "image/png", "lastModified": "2026-11-30T00:00:00Z"}
@@ -56,7 +56,21 @@ class FileFixture:
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data) + (5 if owner.response_mode == "truncated-stat" else 0)))
                 self.end_headers()
-                self.wfile.write(data)
+                self.write_control_body(data)
+
+            def write_control_body(self, data):
+                if owner.response_mode != "slow-control-body":
+                    self.wfile.write(data)
+                    return
+                import time
+                owner.slow_entered.set()
+                try:
+                    for offset in range(0, len(data), 4):
+                        self.wfile.write(data[offset:offset + 4])
+                        self.wfile.flush()
+                        time.sleep(0.035)
+                except (BrokenPipeError, ConnectionResetError, SSLEOFError):
+                    owner.slow_disconnected.set()
 
             def do_PUT(self):
                 import json
@@ -615,6 +629,50 @@ class FileClientTest(unittest.TestCase):
                         watcher.join(1)
                         self.assertFalse(watcher.is_alive())
 
+    def test_control_grant_bounds_head_and_list_and_releases_socket(self):
+        from pathlib import Path
+        import time
+        tls = Path(__file__).resolve().parents[3] / (
+            "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls")
+        cert, key = str(tls / "localhost-cert.pem"), str(tls / "localhost-key.pem")
+        for transport in (None, (cert, key)):
+            for operation in ("head", "list"):
+                with self.subTest(tls=transport is not None, operation=operation):
+                    fixture = FileFixture(24)
+                    with fixture.worker(transport) as origin:
+                        coord = fixture.coord(origin)
+                        original = coord.override
+
+                        def short_grant(method, path, body):
+                            status, payload = original(method, path, body)
+                            payload["expiresAtEpochMillis"] = int((datetime.now(timezone.utc)
+                                                                  + timedelta(milliseconds=350)).timestamp() * 1000)
+                            return status, payload
+
+                        coord.override = short_grant
+                        with coordinator(coord) as url, Client(url, allow_insecure=True) as client:
+                            files = FileClient(client, worker_origins=[origin], allow_insecure=transport is None,
+                                               ca_file=cert if transport is not None else None, timeout=3)
+                            space = FileSpace(self.location.kind, self.location.catalog,
+                                              self.location.schema, self.location.space)
+
+                            def read():
+                                return (files.metadata(self.location) if operation == "head"
+                                        else files.list_page(space, prefix="images"))
+
+                            self.assertIsNotNone(read())  # Actual fresh short grant is legal.
+                            fixture.response_mode = "slow-control-body"
+                            started = time.monotonic()
+                            with self.assertRaises(TimeoutError):
+                                read()
+                            self.assertLess(time.monotonic() - started, 0.9)
+                            self.assertTrue(fixture.slow_disconnected.wait(1))
+                            self.assertFalse(files._worker_http._range_deadlines)
+                            fixture.response_mode = "normal"
+                            self.assertIsNotNone(read())  # Fresh independent grant, no replay.
+                            self.assertEqual(len(fixture.requests), 3)
+                            self.assertEqual([r[3]["operation"] for r in coord.requests], [operation] * 3)
+
     def test_expiring_one_range_does_not_cancel_another_active_range(self):
         from concurrent.futures import ThreadPoolExecutor
         fixture = FileFixture(48)
@@ -656,6 +714,10 @@ class FileClientTest(unittest.TestCase):
             with Client(url, allow_insecure=True) as client:
                 files = FileClient(client, worker_origins=[origin], allow_insecure=True)
                 version = files.stat(self.location)
+            # HEAD also has an absolute deadline now. Use a fresh transport to
+            # exercise unavailable watcher startup rather than its idle reuse.
+            with Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True)
                 with patch("pangrova._file_worker_http.Thread") as unavailable:
                     unavailable.return_value.start.side_effect = RuntimeError("cannot spawn")
                     with self.assertRaisesRegex(PangrovaError, "Could not enforce"):

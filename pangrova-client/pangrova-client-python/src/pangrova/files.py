@@ -471,10 +471,12 @@ class FileClient:
             path += "?" + urlencode(fields)
         multipart = resource == "multipart" or resource.startswith("multipart/")
         bounded_write = multipart or (resource == "object" and method == "PUT")
+        bounded_control = resource in {"head", "list"} and method == "POST"
+        bound_lifetime = bounded_write or bounded_control
         reuse_ack = multipart and method in {"POST", "PUT"}
-        if bounded_write:
+        if bound_lifetime:
             # Bound the entire authorized transfer, not only consecutive idle
-            # socket operations; a slow acknowledgment is not proof of success.
+            # socket operations; a late ACK or read observation is not valid.
             range_deadline = monotonic() + self._remaining(grant)
         timeout = self._remaining(grant, range_deadline)
         with ExitStack() as stack:
@@ -490,19 +492,19 @@ class FileClient:
                 self._remaining(grant, range_deadline)
             if not 200 <= response.status < 300:
                 code = self._admission_refusal_code(response, resource, method)
-                if bounded_write:
+                if bound_lifetime:
                     self._remaining(grant, range_deadline)
                 raise RequestError(response.status, code, "FILE Worker rejected authorized operation")
             try:
                 yield response
             except (ConnectionError, HTTPException, OSError, ProtocolError):
-                if bounded_write:
+                if bound_lifetime:
                     # A watchdog shutdown may surface as a short TLS body, not a socket
-                    # exception. Classify it by the original write deadline, preserving
+                    # exception. Classify it by the original operation deadline, preserving
                     # any genuine protocol error before that deadline.
                     self._remaining(grant, range_deadline)
                 raise
-            if bounded_write:
+            if bound_lifetime:
                 self._remaining(grant, range_deadline)
 
     @staticmethod
@@ -571,6 +573,7 @@ class FileClient:
         token = payload.get("nextPageToken")
         if token is not None and (type(token) is not str or not token or len(token) > 8192 or token == page_token):
             raise ProtocolError("Invalid FILE listing continuation")
+        self._remaining(grant)
         return FilePage(tuple(entries), token)
 
     def delete(self, version: FileVersion) -> None:
