@@ -366,3 +366,7 @@ changed version, deadlines, restart and fault recovery. This need not
 expose or remove actual business data. No production mode is enabled by
 this diagnostic report; real provider, scale and long-run qualification
 and the original authorization owner remain required.
+
+A slow external backing miss rechecks the same original grant and current
+Stage/Dataset authority before the original Worker fetch; a cold/no-I/O miss
+does not add redundant authority checks. Final authorization remains mandatory.

@@ -496,6 +496,34 @@ class DatasetMediaRangeCacheTest {
         assertThat(stores.get()).isEqualTo(2);
     }
 
+    @Test
+    void lookupDistinguishesColdAndMemoryMissesFromActualExternalBackingIo() {
+        var key = key("a", "1", "v1");
+        var ticks = new AtomicLong();
+        var memory = new DatasetMediaRangeCache(ticks::get, 1025, 1025);
+        assertThat(memory.lookup(key).externalIo()).isFalse();
+        memory.put(key, proof(key));
+        assertThat(memory.lookup(key).externalIo()).isFalse();
+        ticks.addAndGet(Duration.ofSeconds(30).toNanos());
+        assertThat(memory.lookup(key).externalIo()).isFalse();
+
+        var external = new DatasetMediaRangeCache(ticks::get, 1025, 1025, exact ->
+                new DatasetMediaRangeCache.Stored() {
+                    @Override public JoinedWindow read() { return exact; }
+                    @Override public void discard() {}
+                });
+        assertThat(external.lookup(key).externalIo()).isFalse();
+        external.put(key, proof(key));
+        var hit = external.lookup(key);
+        assertThat(hit.bytes()).isNotNull();
+        assertThat(hit.externalIo()).isTrue();
+        ticks.addAndGet(Duration.ofSeconds(30).toNanos());
+        var expired = external.lookup(key);
+        assertThat(expired.bytes()).isNull();
+        assertThat(expired.externalIo()).isTrue();
+        assertThat(external.lookup(key).externalIo()).isFalse();
+    }
+
     private static void await(CountDownLatch latch) throws IOException {
         try {
             if (!latch.await(5, TimeUnit.SECONDS)) {

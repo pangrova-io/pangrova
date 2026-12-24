@@ -64,12 +64,15 @@ public final class DatasetExternalMediaProofs {
                 ownerDeadline);
         var cacheKey = identity == null ? null
                 : new DatasetMediaRangeCache.Key(identity, stage, retained.memberId(), challenge, window);
-        var cached = cacheKey == null ? null : rangeCache.get(cacheKey);
+        var lookup = cacheKey == null ? null : rangeCache.lookup(cacheKey);
+        var cached = lookup == null ? null : lookup.bytes();
+        if (cached == null && lookup != null && lookup.externalIo()) {
+            // A slow expired/corrupt backing lookup cannot cause a Worker fetch after the
+            // original live Stage/Dataset authority has changed. Never renew that grant.
+            requireCurrentWindowAuthority(subject, tenant, stage, grant, requireCurrent);
+        }
         var proof = cached == null ? readWindow.read(grant, challenge, window) : cached.require(challenge, window);
-        requireCurrentWindowGrant.accept(grant);
-        fileAccess.requireCurrentRetentionStage(subject, tenant, stage);
-        requireCurrent.run();
-        requireCurrentWindowGrant.accept(grant);
+        requireCurrentWindowAuthority(subject, tenant, stage, grant, requireCurrent);
         if (cacheKey != null && cached == null) {
             // A backing write may outlive the original grant or current Stage/Dataset authority.
             // Recheck before indexing and returning bytes; failed admission discards only this replica.
@@ -79,6 +82,14 @@ public final class DatasetExternalMediaProofs {
             });
         }
         return proof;
+    }
+
+    private void requireCurrentWindowAuthority(UserIdentity subject, String tenant,
+            FileSpaceAccessService.StageHeadScope stage, FileAccessGrant grant, Runnable requireCurrent) {
+        requireCurrentWindowGrant.accept(grant);
+        fileAccess.requireCurrentRetentionStage(subject, tenant, stage);
+        requireCurrent.run();
+        requireCurrentWindowGrant.accept(grant);
     }
 
     List<DatasetExternalMediaWindowBatch.Part> readBatch(UserIdentity subject, String tenant,

@@ -25,6 +25,8 @@ final class DatasetMediaRangeCache {
 
     record Key(Identity identity, StageHeadScope stage, String memberId, Challenge object, Window interval) {}
 
+    record Lookup(JoinedWindow bytes, boolean externalIo) {}
+
     /** Only the same original authorization owner may supply or consume cached bytes. */
     interface Backend {
         // A null result guarantees no retained backing bytes. An exception may leave an
@@ -95,13 +97,17 @@ final class DatasetMediaRangeCache {
     }
 
     JoinedWindow get(Key key) {
+        return lookup(key).bytes();
+    }
+
+    Lookup lookup(Key key) {
         Entry entry;
         Entry disposable = null;
         boolean acquired = false;
         synchronized (this) {
             entry = entries.get(key);
             if (entry == null) {
-                return null;
+                return new Lookup(null, false);
             }
             if (expired(entry)) {
                 disposable = retire(key, entry);
@@ -114,7 +120,7 @@ final class DatasetMediaRangeCache {
             discard(key, disposable);
         }
         if (!acquired) {
-            return null;
+            return new Lookup(null, externalBacking && disposable != null);
         }
 
         JoinedWindow actual = null;
@@ -142,7 +148,7 @@ final class DatasetMediaRangeCache {
                 discard(key, disposable);
             }
         }
-        return actual;
+        return new Lookup(actual, externalBacking);
     }
 
     private boolean expired(Entry entry) {

@@ -418,6 +418,78 @@ class DatasetExternalMediaProofsTest {
                         .isEqualTo(original.stream().map(DatasetExternalMediaWindowBatch.Part::windowSha256).toList());
                 assertThat(observed.get()).isEqualTo(expiredBefore + 1);
 
+                // A backing miss that outlives the already-issued grant's authority must
+                // not start a new internal Worker request before checking the original owner.
+                var stageMissRoot = new DatasetMediaRangeCache.Identity(
+                        TENANT, CALLER.principal(), "a".repeat(64), "6".repeat(64));
+                var datasetMissRoot = new DatasetMediaRangeCache.Identity(
+                        TENANT, CALLER.principal(), "a".repeat(64), "7".repeat(64));
+                var deadlineMissRoot = new DatasetMediaRangeCache.Identity(
+                        TENANT, CALLER.principal(), "a".repeat(64), "8".repeat(64));
+                int missBefore = observed.get();
+                assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), () -> {}, stageMissRoot)).hasSize(2);
+                assertThat(observed.get()).isEqualTo(++missBefore);
+                backingDelay.set(() -> {
+                    cacheTicks.addAndGet(java.time.Duration.ofSeconds(30).toNanos());
+                    privileges.rejectAt = privileges.readProfileChecks.get() + 1;
+                    backingDelay.set(() -> {});
+                });
+                try {
+                    assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                            List.of(tail, head), () -> {}, stageMissRoot)).isInstanceOf(AccessDeniedException.class);
+                    assertThat(observed.get()).isEqualTo(missBefore);
+                } finally {
+                    backingDelay.set(() -> {});
+                    privileges.rejectAt = Integer.MAX_VALUE;
+                }
+                assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), () -> {}, stageMissRoot)).hasSize(2);
+                assertThat(observed.get()).isEqualTo(++missBefore);
+
+                assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), currentDataset, datasetMissRoot)).hasSize(2);
+                assertThat(observed.get()).isEqualTo(++missBefore);
+                backingDelay.set(() -> {
+                    cacheTicks.addAndGet(java.time.Duration.ofSeconds(30).toNanos());
+                    revoked.set(true);
+                    backingDelay.set(() -> {});
+                });
+                try {
+                    assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                            List.of(tail, head), currentDataset, datasetMissRoot))
+                            .isInstanceOf(AccessDeniedException.class);
+                    assertThat(observed.get()).isEqualTo(missBefore);
+                } finally {
+                    backingDelay.set(() -> {});
+                    revoked.set(false);
+                }
+                assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), currentDataset, datasetMissRoot)).hasSize(2);
+                assertThat(observed.get()).isEqualTo(++missBefore);
+
+                assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), () -> {}, deadlineMissRoot)).hasSize(2);
+                assertThat(observed.get()).isEqualTo(++missBefore);
+                backingDelay.set(() -> {
+                    cacheTicks.addAndGet(java.time.Duration.ofSeconds(30).toNanos());
+                    grantClock.addAndGet(StageObjectRetention.IO_TIMEOUT.toMillis());
+                    backingDelay.set(() -> {});
+                });
+                try {
+                    assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                            List.of(tail, head), () -> {}, deadlineMissRoot)).isInstanceOf(PangrovaException.class);
+                    assertThat(observed.get()).isEqualTo(missBefore);
+                } finally {
+                    backingDelay.set(() -> {});
+                }
+                assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), () -> {}, deadlineMissRoot)).hasSize(2);
+                assertThat(observed.get()).isEqualTo(++missBefore);
+                assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), () -> {}, deadlineMissRoot)).hasSize(2);
+                assertThat(observed.get()).isEqualTo(missBefore);
+
                 // The exact Worker response remains valid, but a backing store crossing its
                 // cache TTL cannot be indexed. A fresh authorized read goes to the Worker again.
                 var storeExpiredRoot = new DatasetMediaRangeCache.Identity(
