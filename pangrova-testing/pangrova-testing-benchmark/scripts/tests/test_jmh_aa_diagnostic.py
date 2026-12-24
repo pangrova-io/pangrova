@@ -36,6 +36,18 @@ class DiagnosticTest(unittest.TestCase):
         self.assertEqual(DIAG.selected(self.report, self.base, self.candidate, self.schedule), DIAG.ROSTER)
         self.assertEqual([entry[3] for entry in DIAG.ROSTER], [(2, 6), (6, 2), (2, 6)])
 
+    def test_shard_diagnostic_only_keeps_frozen_original_roster(self):
+        self.schedule.update(schema=2, shard=0, shards=6)
+        self.report.update(purpose="diagnostic_only", compared=6,
+                           cases=self.report["cases"][::6])
+        self.assertEqual(DIAG.selected(self.report, self.base, self.candidate, self.schedule), DIAG.ROSTER[:1])
+        self.report.pop("purpose")
+        self.assertEqual(DIAG.selected(self.report, self.base, self.candidate, self.schedule), ())
+        self.report["purpose"] = "diagnostic_only"
+        self.report["cases"][0] = self.schedule["cases"][1] | {"qualification": DIAG.QUALIFICATION}
+        with self.assertRaisesRegex(ValueError, "roster"):
+            DIAG.selected(self.report, self.base, self.candidate, self.schedule)
+
     def test_no_diagnostic_for_green_or_changed_jar(self):
         self.candidate.write_bytes(b"other")
         self.assertEqual(DIAG.selected(self.report, self.base, self.candidate, self.schedule), ())

@@ -1098,12 +1098,16 @@ jobs:
             exit 1
           }
 
-  jmh-benchmarks:
-    name: JMH Micro-Benchmarks
+  jmh-harnesses:
+    name: Build the exact JMH harness pair
     runs-on: ubuntu-latest
-    # JMH packages both revisions on this runner. Only TPC consumes java-build's CLI.
+    # Both original harnesses built once before paired measurement.
     needs: [change-scope, iceberg-sdk]
     if: github.event_name == 'pull_request' && needs.change-scope.outputs.performance == 'true'
+    outputs:
+      artifact-id: ${{ steps.harness-artifact.outputs.artifact-id }}
+      base-sha: ${{ steps.jmh-base.outputs.sha }}
+      java-version: ${{ steps.seal.outputs.java-version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1148,65 +1152,212 @@ jobs:
           (cd jmh-base && mvn "${benchmark_args[@]}")
           mvn "${benchmark_args[@]}"
 
-      - name: Measure the base and candidate on the same runner
+      - name: Seal exact current-run harness pair and all original cases
+        id: seal
         env:
           EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ steps.jmh-base.outputs.sha }}
         run: |
+          set -euo pipefail
           jar=pangrova-testing/pangrova-testing-benchmark/target/pangrova-benchmarks.jar
-          mkdir -p target/jmh
-          printf 'base=%s\ncandidate=%s\nevent_base=%s\nevent_head=%s\n' \
-            "$(git -C jmh-base rev-parse HEAD)" "$GITHUB_SHA" "$EVENT_BASE_SHA" "$EVENT_HEAD_SHA" \
-            > target/jmh/revisions.txt
-          # The same logical CPU, complete cases, four original forks per case.
-          cpu="$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')"
-          printf 'cpu=%s\norder=paired ABBA,BAAB; alternate by frozen case index\n' "$cpu" > target/jmh/sampling.txt
           executables="$RUNNER_TEMP/jmh-executables"
           mkdir -p "$executables"
           canonicalizer=pangrova-testing/pangrova-testing-benchmark/scripts/canonical-jmh-jar.py
-          sha256sum "jmh-base/$jar" "$jar" > target/jmh/raw-harness-sha256.txt
+          sha256sum "jmh-base/$jar" "$jar" > "$executables/raw-harness-sha256.txt"
           python3 "$canonicalizer" "jmh-base/$jar" "$executables/base.jar"
           python3 "$canonicalizer" "$jar" "$executables/candidate.jar"
-          (cd "$executables" && sha256sum base.jar candidate.jar) > target/jmh/harness-sha256.txt
+          (cd "$executables" && sha256sum base.jar candidate.jar) > "$executables/harness-sha256.txt"
           python3 pangrova-testing/pangrova-testing-benchmark/scripts/run-jmh-paired.py \
-            --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
-            --cpu "$cpu" --evidence-dir target/jmh
-          pool=pangrova-testing/pangrova-testing-benchmark/scripts/pool-jmh-sweeps.py
-          python3 "$pool" target/jmh/phase1-base.json target/jmh/phase4-base.json target/jmh/base.json
-          python3 "$pool" target/jmh/phase2-candidate.json target/jmh/phase3-candidate.json target/jmh/candidate.json
+            --prepare-campaign --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
+            --java-home "$JAVA_HOME" --shards 6 --evidence-dir "$executables" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --candidate-sha "$GITHUB_SHA" --base-sha "$BASE_SHA" \
+            --event-base-sha "$EVENT_BASE_SHA" --event-head-sha "$EVENT_HEAD_SHA"
+          java_version="$(sed -n 's/^JAVA_RUNTIME_VERSION="\(.*\)"$/\1/p' "$JAVA_HOME/release")"
+          [[ "$java_version" =~ ^17(\.[0-9]+){2,3}\+[0-9]+$ ]]
+          echo "java-version=$java_version" >> "$GITHUB_OUTPUT"
+      - name: Publish exact current-run canonical harness pair
+        id: harness-artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: jmh-harnesses-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/jmh-executables
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
 
+  jmh-forks:
+    name: JMH paired shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    needs: [jmh-harnesses]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Set up the exact producer JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ needs.jmh-harnesses.outputs.java-version }}
+      - name: Download exact immutable original executable pair
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.jmh-harnesses.outputs.artifact-id }}
+          path: ${{ runner.temp }}/jmh-executables
+          digest-mismatch: error
+      - name: Measure all original slots for this complete case shard on one runner
+        env:
+          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ needs.jmh-harnesses.outputs.base-sha }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          cpu="$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')"
+          executables="$RUNNER_TEMP/jmh-executables"
+          evidence="target/jmh/shard-$SHARD"
+          mkdir -p "$evidence"
+          printf 'cpu=%s\norder=paired ABBA,BAAB; alternate by frozen global case index\n' "$cpu" > "$evidence/sampling.txt"
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["shards"] == 6' "$executables/campaign.json"
+          python3 pangrova-testing/pangrova-testing-benchmark/scripts/run-jmh-paired.py \
+            --campaign-dir "$executables" --shard-index "$SHARD" \
+            --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
+            --cpu "$cpu" --evidence-dir "$evidence" --java-home "$JAVA_HOME" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --candidate-sha "$GITHUB_SHA" --base-sha "$BASE_SHA" \
+            --event-base-sha "$EVENT_BASE_SHA" --event-head-sha "$EVENT_HEAD_SHA"
+      - name: Record actual shard input identity (diagnostic only)
+        if: ${{ !cancelled() }}
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          executables="$RUNNER_TEMP/jmh-executables"
+          evidence="target/jmh/shard-$SHARD"
+          if [[ ! -f "$executables/base.jar" || ! -f "$executables/candidate.jar" || ! -f "$evidence/sampling.txt" ]]; then
+            echo "::notice::JMH input identity unavailable: harness or measurement did not start."
+            exit 0
+          fi
+          cpu="$(sed -n 's/^cpu=//p' "$evidence/sampling.txt")"
+          receipt="$RUNNER_TEMP/jmh-input-identity.json"
+          if timeout 30s python3 pangrova-testing/pangrova-testing-benchmark/scripts/record-jmh-inputs.py \
+              --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
+              --java-home "$JAVA_HOME" --cpu "$cpu" --output "$receipt"; then
+            mv "$receipt" "$evidence/input-identity.json"
+          else
+            echo "::warning::JMH input identity recording failed or timed out; benchmark result is unchanged."
+          fi
+      - name: Record fixed same-executable JMH instability diagnostics (not a qualification)
+        if: ${{ !cancelled() }}
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          executables="$RUNNER_TEMP/jmh-executables"
+          evidence="target/jmh/shard-$SHARD"
+          if [[ ! -s "$evidence/shard-receipt.json" || ! -s "$evidence/input-identity.json" ]]; then
+            echo "::notice::JMH diagnostic inputs unavailable; original evidence remains authoritative."
+            exit 0
+          fi
+          cpu="$(sed -n 's/^cpu=//p' "$evidence/sampling.txt")"
+          if ! python3 pangrova-testing/pangrova-testing-benchmark/scripts/jmh-fork-qualification.py \
+                 "$evidence/base.json" "$evidence/candidate.json" --evidence-dir "$evidence" \
+                 --diagnostic-shard --campaign-dir "$executables" --shard-index "$SHARD" \
+                 > "$evidence/shard-diagnostic-report.json"; then
+            echo "::warning::JMH diagnostic report incomplete; original aggregate gate unchanged."
+            exit 0
+          fi
+          if ! timeout --kill-after=5s 690s python3 pangrova-testing/pangrova-testing-benchmark/scripts/diagnose-jmh-aa.py \
+              --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
+              --report "$evidence/shard-diagnostic-report.json" --schedule "$evidence/paired-schedule.json" \
+              --identity "$evidence/input-identity.json" --cpu "$cpu" --output "$evidence/diagnostic"; then
+            echo "::warning::JMH diagnostic did not complete; original qualification unchanged."
+          fi
+      - name: Upload all original shard evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jmh-shard-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: target/jmh/shard-${{ matrix.shard }}/
+          if-no-files-found: error
+          retention-days: 30
+
+  jmh-benchmarks:
+    name: JMH Micro-Benchmarks
+    runs-on: ubuntu-latest
+    needs: [change-scope, jmh-harnesses, jmh-forks]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.change-scope.outputs.performance == 'true' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Require the original full producer and all measurement shards
+        env:
+          BUILD: ${{ needs.jmh-harnesses.result }}
+          FORKS: ${{ needs.jmh-forks.result }}
+        run: |
+          [[ "$BUILD" == success && "$FORKS" == success ]] || {
+            echo "::error::JMH producer or original measurement shards failed: $BUILD / $FORKS"
+            exit 1
+          }
+      - name: Download exact same-run harnesses
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.jmh-harnesses.outputs.artifact-id }}
+          path: ${{ runner.temp }}/jmh-executables
+          digest-mismatch: error
+      - name: Download complete same-run case evidence
+        uses: actions/download-artifact@v8
+        with:
+          pattern: jmh-shard-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/jmh-shards
+          merge-multiple: false
+          digest-mismatch: error
+      - name: Reconstruct exactly all 36 complete original cases and 144 receipts
+        env:
+          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ needs.jmh-harnesses.outputs.base-sha }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          executables="$RUNNER_TEMP/jmh-executables"
+          mkdir -p target/jmh/shards
+          cp "$executables/"{campaign.json,harness-sha256.txt,base.cases.txt,candidate.cases.txt,raw-harness-sha256.txt} target/jmh/
+          python3 -c 'import json; assert json.load(open("target/jmh/campaign.json"))["shards"] == 6'
+          for i in {0..5}; do
+            mv "$RUNNER_TEMP/jmh-shards/jmh-shard-$GITHUB_RUN_ATTEMPT-$i" "target/jmh/shards/shard-$i"
+          done
+          [[ -z "$(ls -A "$RUNNER_TEMP/jmh-shards")" ]]
+          (cd "$executables" && sha256sum --strict -c harness-sha256.txt)
+          python3 pangrova-testing/pangrova-testing-benchmark/scripts/run-jmh-paired.py \
+            --aggregate-campaign --evidence-dir target/jmh \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --candidate-sha "$GITHUB_SHA" --base-sha "$BASE_SHA" \
+            --event-base-sha "$EVENT_BASE_SHA" --event-head-sha "$EVENT_HEAD_SHA"
       - name: Check for regressions (>10% = fail)
         run: |
           bash pangrova-testing/pangrova-testing-benchmark/scripts/jmh-regression-check.sh \
             target/jmh/candidate.json target/jmh/base.json 0.10 \
             --harnesses "$RUNNER_TEMP/jmh-executables/candidate.jar" \
                         "$RUNNER_TEMP/jmh-executables/base.jar"
-
-      - name: Record post-measurement JMH input identity (diagnostic only)
-        if: ${{ !cancelled() }}
-        run: |
-          executables="$RUNNER_TEMP/jmh-executables"
-          if [[ ! -f "$executables/base.jar" || ! -f "$executables/candidate.jar" || ! -f target/jmh/sampling.txt ]]; then
-            echo "::notice::JMH input identity unavailable: the harness build or measurement did not start."
-            exit 0
-          fi
-          cpu="$(sed -n 's/^cpu=//p' target/jmh/sampling.txt)"
-          receipt="$RUNNER_TEMP/jmh-input-identity.json"
-          if timeout 30s python3 pangrova-testing/pangrova-testing-benchmark/scripts/record-jmh-inputs.py \
-              --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
-              --java-home "$JAVA_HOME" --cpu "$cpu" --output "$receipt"; then
-            mv "$receipt" target/jmh/input-identity.json
-          else
-            echo "::warning::JMH input identity recording failed or timed out; benchmark result is unchanged."
-          fi
-
       - name: Qualify independent JMH forks without changing the 10% comparison
         if: ${{ !cancelled() }}
         run: |
           mkdir -p target/jmh
           status=0
           python3 pangrova-testing/pangrova-testing-benchmark/scripts/jmh-fork-qualification.py \
-            target/jmh/base.json target/jmh/candidate.json --evidence-dir target/jmh \
+            target/jmh/base.json target/jmh/candidate.json --evidence-dir target/jmh --require-campaign \
             > target/jmh/fork-qualification.json 2> target/jmh/fork-qualification-error.txt || status=$?
           if [[ -s target/jmh/fork-qualification.json ]]; then
             python3 -c 'import json; from pathlib import Path; r=json.loads(Path("target/jmh/fork-qualification.json").read_text()); print("JMH:", r["outcome"], "qualification:", r["qualification"], "cases:", r["compared"], "regressions:", r["regressions"], "unqualified:", r["unqualified"], "review required:", r["review_required"])'
@@ -1214,26 +1365,6 @@ jobs:
             cat target/jmh/fork-qualification-error.txt
           fi
           exit "$status"
-
-      - name: Record fixed same-executable JMH instability diagnostics
-        if: ${{ failure() && !cancelled() }}
-        timeout-minutes: 8
-        run: |
-          executables="$RUNNER_TEMP/jmh-executables"
-          if [[ ! -f "$executables/base.jar" || ! -f "$executables/candidate.jar" \
-              || ! -s target/jmh/fork-qualification.json || ! -s target/jmh/paired-schedule.json \
-              || ! -s target/jmh/input-identity.json || ! -s target/jmh/sampling.txt ]]; then
-            echo "::notice::JMH diagnostic inputs unavailable; original failure retained."
-            exit 0
-          fi
-          cpu="$(sed -n 's/^cpu=//p' target/jmh/sampling.txt)"
-          if ! python3 pangrova-testing/pangrova-testing-benchmark/scripts/diagnose-jmh-aa.py \
-              --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
-              --report target/jmh/fork-qualification.json --schedule target/jmh/paired-schedule.json \
-              --identity target/jmh/input-identity.json --cpu "$cpu" --output target/jmh/diagnostic; then
-            echo "::warning::JMH diagnostic did not complete; original failure retained."
-          fi
-
       - name: Upload JMH results
         if: always()
         uses: actions/upload-artifact@v7

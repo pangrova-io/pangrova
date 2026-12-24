@@ -56,20 +56,32 @@ def exact_roster(report, schedule):
     schedule_rows = schedule["cases"]
     report_keys = {case_key(row) for row in report_rows}
     schedule_keys = {case_key(row) for row in schedule_rows}
-    if (len(report_rows) != 36 or len(schedule_rows) != 36 or len(report_keys) != 36
-            or report_keys != schedule_keys
+    if schedule.get("schema") == 2:
+        index, count = schedule.get("shard"), schedule.get("shards")
+        if (type(count) is not int or count < 1 or 36 % count or type(index) is not int
+                or not 0 <= index < count or report.get("purpose") != "diagnostic_only"):
+            raise ValueError("invalid diagnostic-only shard roster")
+        expected_keys = {case_key(row) for i, row in enumerate(schedule_rows) if i % count == index}
+    else:
+        expected_keys = schedule_keys
+    if (len(schedule_rows) != 36 or len(schedule_keys) != 36 or len(report_rows) != len(expected_keys)
+            or len(report_keys) != len(expected_keys) or report_keys != expected_keys
             or sum(row.get("qualification") == QUALIFICATION for row in report_rows) != report.get("unqualified")):
         raise ValueError("original qualification and schedule roster do not match")
-    return report_keys
+    return schedule_keys
 
 
 def selected(report, base, candidate, schedule):
     """Return frozen roster only for the actual failed same-executable case."""
+    schema = schedule.get("schema")
+    count = schedule.get("shards")
+    expected_count = 36 if schema == 1 else (36 // count if type(count) is int and count > 0 and 36 % count == 0 else 0)
     if (report.get("outcome") != QUALIFICATION
             or report.get("byte_identical_jar_sha256") is not True
-            or report.get("compared") != 36
+            or report.get("compared") != expected_count
             or report.get("regressions") != 0
-            or schedule.get("schema") != 1
+            or schema not in (1, 2)
+            or (schema == 2 and report.get("purpose") != "diagnostic_only")
             or schedule.get("jars") != {"base.jar": digest(base), "candidate.jar": digest(candidate)}
             or digest(base) != digest(candidate)):
         return ()
@@ -78,6 +90,10 @@ def selected(report, base, candidate, schedule):
         raise ValueError("fixed diagnostic cases missing from original cohort")
     bad = {case_key(case) for case in report["cases"] if case.get("qualification") == QUALIFICATION}
     keys = {(name, ((param, value),)) for name, param, value, _ in ROSTER}
+    if schema == 2:
+        local_keys = {case_key(row) for row in report["cases"]}
+        local_roster = tuple(item for item in ROSTER if (item[0], ((item[1], item[2]),)) in local_keys)
+        return local_roster if bad & keys else ()
     return ROSTER if bad & keys else ()
 
 

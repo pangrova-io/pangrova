@@ -1241,37 +1241,61 @@ class RuntimeScopeTest(unittest.TestCase):
 
     def test_jmh_compares_real_base_and_candidate_measurements(self):
         workflow = (WORKFLOWS / 'ci.yml').read_text()
-        job = workflow.split('  jmh-benchmarks:\n', 1)[1].split('\n  lint:', 1)[0]
-        self.assertIn('needs: [change-scope, iceberg-sdk]', job)
-        self.assertIn('EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}', job)
-        self.assertIn('EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}', job)
-        self.assertIn('fetch-depth: 0', job)
-        self.assertIn('resolve-jmh-merge-base.sh', job)
-        self.assertIn('ref: ${{ steps.jmh-base.outputs.sha }}', job)
-        self.assertIn('[[ "$(git -C jmh-base rev-parse HEAD)" == "$BASE_SHA" ]]', job)
-        self.assertIn('(cd jmh-base && mvn "${benchmark_args[@]}")', job)
-        self.assertNotIn('-Dmaven.test.skip', job)
-        self.assertIn('-am -DskipTests)', job)
-        self.assertIn('python3 "$canonicalizer" "jmh-base/$jar" "$executables/base.jar"', job)
-        self.assertIn('python3 "$canonicalizer" "$jar" "$executables/candidate.jar"', job)
-        self.assertIn('run-jmh-paired.py', job)
-        self.assertIn('--base "$executables/base.jar" --candidate "$executables/candidate.jar"', job)
-        self.assertIn('--cpu "$cpu" --evidence-dir target/jmh', job)
-        self.assertIn('target/jmh/phase1-base.json target/jmh/phase4-base.json target/jmh/base.json', job)
-        self.assertIn('target/jmh/phase2-candidate.json target/jmh/phase3-candidate.json target/jmh/candidate.json', job)
+        producer = workflow.split('  jmh-harnesses:\n', 1)[1].split('  jmh-forks:\n', 1)[0]
+        shards = workflow.split('  jmh-forks:\n', 1)[1].split('  jmh-benchmarks:\n', 1)[0]
+        aggregate = workflow.split('  jmh-benchmarks:\n', 1)[1].split('  lint:', 1)[0]
+        self.assertIn('needs: [change-scope, iceberg-sdk]', producer)
+        self.assertIn('EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}', producer)
+        self.assertIn('EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}', producer)
+        self.assertIn('fetch-depth: 0', producer)
+        self.assertIn('resolve-jmh-merge-base.sh', producer)
+        self.assertIn('ref: ${{ steps.jmh-base.outputs.sha }}', producer)
+        self.assertIn('[[ "$(git -C jmh-base rev-parse HEAD)" == "$BASE_SHA" ]]', producer)
+        self.assertEqual(producer.count('(cd jmh-base && mvn "${benchmark_args[@]}")'), 1)
+        self.assertEqual(producer.count('          mvn "${benchmark_args[@]}"'), 1)
+        self.assertNotIn('-Dmaven.test.skip', producer)
+        self.assertIn('-am -DskipTests)', producer)
+        self.assertIn('python3 "$canonicalizer" "jmh-base/$jar" "$executables/base.jar"', producer)
+        self.assertIn('python3 "$canonicalizer" "$jar" "$executables/candidate.jar"', producer)
+        self.assertIn('sha256sum "jmh-base/$jar" "$jar"', producer)
+        self.assertIn('--prepare-campaign', producer)
+        self.assertIn('--shards 6', producer)
+        self.assertIn('artifact-id: ${{ steps.harness-artifact.outputs.artifact-id }}', producer)
+        self.assertIn('fail-fast: false', shards)
+        self.assertIn('shard: [0, 1, 2, 3, 4, 5]', shards)
+        self.assertIn('artifact-ids: ${{ needs.jmh-harnesses.outputs.artifact-id }}', shards)
+        self.assertIn('digest-mismatch: error', shards)
+        self.assertIn('--campaign-dir "$executables" --shard-index "$SHARD"', shards)
+        self.assertIn('--base "$executables/base.jar" --candidate "$executables/candidate.jar"', shards)
+        self.assertIn('--cpu "$cpu" --evidence-dir "$evidence" --java-home "$JAVA_HOME"', shards)
+        self.assertIn('--diagnostic-shard', shards)
+        self.assertIn('diagnose-jmh-aa.py', shards)
+        self.assertNotIn('continue-on-error', producer + shards + aggregate)
+        self.assertIn('needs: [change-scope, jmh-harnesses, jmh-forks]', aggregate)
+        self.assertIn('[[ "$BUILD" == success && "$FORKS" == success ]]', aggregate)
+        self.assertIn('for i in {0..5}', aggregate)
+        self.assertIn('--aggregate-campaign --evidence-dir target/jmh', aggregate)
+        for chunk in (producer, shards, aggregate):
+            for arg in ('--run-id "$GITHUB_RUN_ID"', '--run-attempt "$GITHUB_RUN_ATTEMPT"',
+                        '--candidate-sha "$GITHUB_SHA"', '--base-sha "$BASE_SHA"',
+                        '--event-base-sha "$EVENT_BASE_SHA"', '--event-head-sha "$EVENT_HEAD_SHA"'):
+                self.assertIn(arg, chunk)
         paired = (ROOT / 'pangrova-testing/pangrova-testing-benchmark/scripts/run-jmh-paired.py').read_text()
         self.assertIn('CASE_COUNT = 36', paired)
         self.assertIn('"-f", "1", "-wi", "2", "-i", "3", "-t", "1", "-foe", "true"', paired)
         self.assertIn('"-jvmArgsAppend", "-Xms512m -Xmx512m"', paired)
         self.assertIn('record-jmh-resources.py', paired)
         self.assertIn('PHASES = ("phase1-base", "phase2-candidate", "phase3-candidate", "phase4-base")', paired)
-        self.assertIn('target/jmh/candidate.json target/jmh/base.json 0.10', job)
-        self.assertIn('sha256sum "jmh-base/$jar" "$jar"', job)
-        self.assertIn('--harnesses "$RUNNER_TEMP/jmh-executables/candidate.jar"', job)
-        self.assertIn('path: target/jmh/', job)
-        measure = job.split('- name: Measure the base and candidate on the same runner', 1)[1]
-        measure = measure.split('- name: Check for regressions', 1)[0].split('run: |', 1)[1]
-        subprocess.run(['bash', '-n'], input=textwrap.dedent(measure), text=True, check=True)
+        self.assertIn('target/jmh/candidate.json target/jmh/base.json 0.10', aggregate)
+        self.assertIn('--harnesses "$RUNNER_TEMP/jmh-executables/candidate.jar"', aggregate)
+        self.assertIn('--evidence-dir target/jmh --require-campaign', aggregate)
+        self.assertIn('path: target/jmh/', aggregate)
+        for chunk in (producer, shards, aggregate):
+            for step in chunk.split('      - ')[1:]:
+                if '        run: |\n' in step:
+                    script = step.split('        run: |\n', 1)[1]
+                    script = script.split('\n      - ', 1)[0]
+                    subprocess.run(['bash', '-n'], input=textwrap.dedent(script), text=True, check=True)
 
     def test_jmh_base_is_verified_against_the_real_merge_graph(self):
         with tempfile.TemporaryDirectory() as repo:
