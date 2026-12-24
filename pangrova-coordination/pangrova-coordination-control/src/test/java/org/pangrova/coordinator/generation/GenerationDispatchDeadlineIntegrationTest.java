@@ -59,7 +59,7 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
     void closeExecutionProcesses() {
         if (executions != null) executions.close();
     }
-    private static final Instant NOW = Instant.parse("2026-09-30T00:00:00Z");
+    private Instant now;
     private static final String TENANT = "deadline-tenant";
     private static final String SOURCE = "lake.raw.items";
     private static final String SNAPSHOT = "snapshot-1";
@@ -74,8 +74,13 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
 
     @BeforeEach
     void setUp() throws Exception {
-        dataSource = SharedPostgresContainer.migratedDataSource("artifact_dispatch_deadline");
+        initialize(SharedPostgresContainer.migratedDataSource("artifact_dispatch_deadline"));
+    }
+
+    private void initialize(DataSource source) {
+        dataSource = source;
         GenerationAuthorityFixtures.provision(dataSource, TENANT, "alice", SCOPE);
+        now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
         builds = ModelAuthorityFixtures.artifacts().builds(dataSource);
         executions = new org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures(dataSource);
         factory = new GenerationDispatchRequestFactory(
@@ -83,20 +88,31 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
                 new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(),
                 new org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation(
                         ignored -> { throw new AssertionError("Index jobs have their existing pre-claim validator"); },
-                        java.time.Clock.fixed(NOW, java.time.ZoneOffset.UTC), (job, candidates) -> {
+                        java.time.Clock.fixed(now, java.time.ZoneOffset.UTC), (job, candidates) -> {
                             throw new AssertionError("Index fixture has no retained receipt candidates");
                         }));
+    }
+
+    /** Same positive fixture against the caller's already migrated, isolated real PostgreSQL database. */
+    static void verifyRenewalDeadline(DataSource source, long timeoutMillis) {
+        var fixture = new GenerationDispatchDeadlineIntegrationTest();
+        try {
+            fixture.initialize(source);
+            fixture.canonicalDeadlineCannotExceedInitialLeaseEvenAfterDatabaseRenewal(timeoutMillis);
+        } finally {
+            fixture.closeExecutionProcesses();
+        }
     }
 
     @ParameterizedTest
     @ValueSource(longs = {30_000, 600_000})
     void canonicalDeadlineCannotExceedInitialLeaseEvenAfterDatabaseRenewal(long timeoutMillis) {
         var lease = claim(timeoutMillis);
-        var prepared = factory.prepare(lease, NOW);
+        var prepared = factory.prepare(lease, now);
         assertThat(prepared.evidence().lease()).isEqualTo(lease);
         assertThat(prepared.evidence().job().jobId()).isEqualTo(lease.jobId());
         var request = prepared.request().taskRequest();
-        long expected = Math.min(lease.expiresAt().toEpochMilli(), NOW.toEpochMilli() + timeoutMillis);
+        long expected = Math.min(lease.expiresAt().toEpochMilli(), now.toEpochMilli() + timeoutMillis);
         assertThat(request.getDeadlineEpochMs()).isEqualTo(expected);
         assertThat(request.getOperatorBindingsList()).allSatisfy(binding ->
                 assertThat(binding.getExecutionPolicy().getDeadlineEpochMs()).isEqualTo(expected));
@@ -114,9 +130,9 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
                 .isEqualTo(lease.executionAnchor().ownerIncarnation());
         assertThat(request.getAttempt().getExecutionOwner().getFencingToken())
                 .isEqualTo(lease.executionAnchor().fencingToken());
-        var renewedAt = NOW.plusSeconds(10).plusNanos(123);
+        var renewedAt = now.plusSeconds(10).plusNanos(123);
         var confirmedExpiry = builds.renewPage(lease, Duration.ofMinutes(10), renewedAt).orElseThrow();
-        assertThat(confirmedExpiry).isEqualTo(NOW.plusSeconds(10).plus(Duration.ofMinutes(10)));
+        assertThat(confirmedExpiry).isEqualTo(now.plusSeconds(10).plus(Duration.ofMinutes(10)));
         var confirmedLease = lease.withConfirmedExpiry(confirmedExpiry);
         var preparedLease = ModelAuthorityFixtures.artifacts().stages(dataSource)
                 .prepareLeasedPartition(confirmedLease, renewedAt, partition -> partition.lease());
@@ -133,13 +149,13 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
     @Test
     void revocationBlocksNewDispatchAndRenewalOfTheRealFencedPage() throws Exception {
         var lease = claim(Duration.ofMinutes(10).toMillis());
-        factory.prepare(lease, NOW);
+        factory.prepare(lease, now);
         try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
             statement.executeUpdate("DELETE FROM security_grants WHERE privilege='SELECT'");
         }
-        assertThatThrownBy(() -> factory.prepare(lease, NOW.plusSeconds(1)))
+        assertThatThrownBy(() -> factory.prepare(lease, now.plusSeconds(1)))
                 .isInstanceOf(AuthorizationDeniedException.class);
-        assertThatThrownBy(() -> builds.renewPage(lease, INITIAL_LEASE, NOW.plusSeconds(1)))
+        assertThatThrownBy(() -> builds.renewPage(lease, INITIAL_LEASE, now.plusSeconds(1)))
                 .isInstanceOf(AuthorizationDeniedException.class);
     }
 
@@ -149,8 +165,8 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
         try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
             statement.executeUpdate("DELETE FROM security_grants WHERE privilege='SELECT'");
         }
-        assertThat(builds.cancelJob(TENANT, lease.jobId(), "real authorization revoked", NOW.plusSeconds(1))).isTrue();
-        GenerationLeaseRetry.retry(builds, lease, NOW.plusSeconds(20), "Native exit observed", NOW.plusSeconds(2));
+        assertThat(builds.cancelJob(TENANT, lease.jobId(), "real authorization revoked", now.plusSeconds(1))).isTrue();
+        GenerationLeaseRetry.retry(builds, lease, now.plusSeconds(20), "Native exit observed", now.plusSeconds(2));
         assertThat(builds.findJob(TENANT, lease.jobId()).orElseThrow().state()).isEqualTo(GenerationJobState.CANCELLED);
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(
                 "SELECT state,lease_owner FROM artifact_build_pages WHERE tenant_id=? AND job_id=? AND page_id=?")) {
@@ -171,8 +187,8 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
         try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
             statement.executeUpdate("DELETE FROM security_grants WHERE privilege='SELECT'");
         }
-        assertThatThrownBy(() -> GenerationLeaseRetry.retry(builds, lease, NOW.plusSeconds(20),
-                "Native exit observed", NOW.plusSeconds(2))).isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> GenerationLeaseRetry.retry(builds, lease, now.plusSeconds(20),
+                "Native exit observed", now.plusSeconds(2))).isInstanceOf(AuthorizationDeniedException.class);
         assertThat(builds.findJob(TENANT, lease.jobId()).orElseThrow().state()).isEqualTo(GenerationJobState.RUNNING);
     }
 
@@ -186,14 +202,14 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
                 GenerationEmptyPartitionPolicy.FORBID, STAGING, format.getFormatId(), format.getMajorVersion(),
                 format.getMinorVersion(), HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()),
                 format.getWriterBuildId(), "", "deadline-job", 1, 0, GenerationJobState.QUEUED,
-                0, NOW, NOW, NOW);
+                0, now, now, now);
         var pages = List.of(new GenerationPage(job.jobId(), "page-1", 0, 0, 0,
                 GenerationPageKind.SOURCE_MAP, List.of(split()), List.of(), 3));
         var spec = GenerationDispatchSpecFactory.create(job.jobId(),
                 org.pangrova.generation.submission.GenerationStageGraphFactory.forArtifactPages(plan.planBytes(), bindings(plan, dependencies), pages, java.util.List.of()),
                 TENANT, "alice", SCOPE, new GenerationDispatchSpec.ResourceGrant(4096, 1, 4096, timeoutMillis));
         builds.createJob(job, spec, pages);
-        return builds.claimNextPage(TENANT, job.jobId(), executions.takeOwnership(TENANT, job.jobId(), "coordinator-1", 1), 1, INITIAL_LEASE, NOW).orElseThrow();
+        return builds.claimNextPage(TENANT, job.jobId(), executions.takeOwnership(TENANT, job.jobId(), "coordinator-1", 1), 1, INITIAL_LEASE, now).orElseThrow();
     }
 
     private static byte[] bindings(GenerationPlan plan, GenerationDependencySet dependencies) {

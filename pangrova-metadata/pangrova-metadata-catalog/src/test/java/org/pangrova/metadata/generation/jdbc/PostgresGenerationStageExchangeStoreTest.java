@@ -80,6 +80,11 @@ class PostgresGenerationStageExchangeStoreTest {
     private void setUp(javax.sql.DataSource source) throws Exception {
         dataSource = source;
         Flyway.configure().dataSource(dataSource).locations("classpath:db/migration").load().migrate();
+        initialize(source);
+    }
+
+    private void initialize(javax.sql.DataSource source) {
+        dataSource = source;
         builds = GenerationAuthorityFixtures.artifacts().builds(dataSource);
         exchanges = GenerationAuthorityFixtures.artifacts().exchanges(dataSource);
         owners = new GenerationExecutionFixtures(dataSource);
@@ -92,6 +97,103 @@ class PostgresGenerationStageExchangeStoreTest {
                 new GenerationPage(KEY.jobId(), "terminal-0", 0, 0, 1, GenerationPageKind.RELATIONAL_PARTITION,
                         List.of(), List.of(), 3)));
         anchor = owners.takeOwnership(KEY.tenantId(), KEY.jobId(), "process-a", 8);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"PARTITIONS", "WINDOW"})
+    void originalStagePreparationCannotIssueAfterItsLockedOwnerExpires(String mode) throws Exception {
+        verifyPrepareRace(mode);
+    }
+
+    @Test
+    void originalLayoutAndBarrierRollbackWhenPageLockWaitOutlivesOwner() throws Exception {
+        verifyFreezeRace();
+    }
+
+    static void verifyStageRace(DataSource source, String mode) throws Exception {
+        var fixture = new PostgresGenerationStageExchangeStoreTest();
+        fixture.initialize(source);
+        if ("FREEZE".equals(mode)) fixture.verifyFreezeRace();
+        else fixture.verifyPrepareRace(mode);
+    }
+
+    private void verifyPrepareRace(String mode) throws Exception {
+        exchanges.register(KEY, owner(), registration());
+        var stages = GenerationAuthorityFixtures.artifacts().stages(dataSource);
+        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(dataSource);
+        assertThat(anchors.yield(anchor)).isTrue();
+        var shortOwner = anchors.tryAcquire(KEY.executionId(), "delayed-owner", "process", Duration.ofSeconds(5))
+                .orElseThrow();
+        var when = GenerationMutationLockRace.databaseNow(dataSource);
+        var before = snapshot(dataSource);
+        String lock = "SELECT job_id FROM artifact_build_jobs "
+                + "WHERE tenant_id='stage-tenant' AND job_id='stage-job' FOR UPDATE";
+        assertThatThrownBy(() -> GenerationMutationLockRace.blockedPast(dataSource, lock,
+                shortOwner.expiresAt(), () -> prepareRace(stages, mode, shortOwner, when)))
+                .hasCauseInstanceOf(GenerationExecutionOwnerLostException.class);
+        assertThat(snapshot(dataSource)).isEqualTo(before);
+        var replacement = anchors.tryAcquire(KEY.executionId(), "replacement", "process", Duration.ofMinutes(1))
+                .orElseThrow();
+        assertThat(replacement.fencingToken()).isGreaterThan(shortOwner.fencingToken());
+        assertThat(prepareRace(stages, mode, replacement, GenerationMutationLockRace.databaseNow(dataSource)))
+                .hasSize(1);
+    }
+
+    private static List<org.pangrova.generation.api.page.GenerationLease> prepareRace(
+            GenerationStageExecutionStore stages, String mode, ExecutionAnchor owner, Instant when) {
+        if ("PARTITIONS".equals(mode)) {
+            return stages.preparePartitions(List.of(new GenerationStageExecutionStore.PartitionClaim(
+                    KEY, owner, 1, 0, 0, 9, Duration.ofMinutes(1), when)), value -> value.lease());
+        }
+        return stages.prepareWindow(new GenerationStageExecutionStore.PartitionWindow(
+                KEY, owner, 1, 0, 1, 9, Duration.ofMinutes(1), when),
+                (partition, winner) -> { throw new AssertionError("Original partition has not been executed"); },
+                value -> value.lease());
+    }
+
+    private void verifyFreezeRace() throws Exception {
+        var key = new GenerationJobKey(KEY.tenantId(), "delayed-layout");
+        var graph = coalescedGraph();
+        var dispatch = GenerationDispatchSpecFactory.create(key.jobId(), graph, key.tenantId(), spec.principal(),
+                spec.authorizationScope(), new GenerationDispatchSpec.ResourceGrant(4096, 1, 4096, 60_000));
+        var pages = new ArrayList<GenerationPage>();
+        pages.add(new GenerationPage(key.jobId(), "source", 2, 0, 0,
+                GenerationPageKind.RELATIONAL_COMPUTE, List.of(), List.of(), 3));
+        for (int partition = 0; partition < 4; partition++) {
+            pages.add(new GenerationPage(key.jobId(), "middle-" + partition, 1, partition, partition + 1,
+                    GenerationPageKind.RELATIONAL_COMPUTE, List.of(), List.of(), 3));
+        }
+        pages.add(new GenerationPage(key.jobId(), "terminal", 0, 0, 5,
+                GenerationPageKind.RELATIONAL_PARTITION, List.of(), List.of(), 3));
+        builds.createJob(job(key, pages.size()), dispatch, pages);
+        var first = owners.takeOwnership(key.tenantId(), key.jobId(), "range-owner", 8);
+        var firstOwner = GenerationExecutionOwner.from(first);
+        var stages = GenerationAuthorityFixtures.artifacts().stages(dataSource);
+        var input = registration(key, graph, firstOwner, "input", 2, 1, 4);
+        exchanges.register(key, firstOwner, input);
+        var producer = stages.preparePartition(new GenerationStageExecutionStore.PartitionClaim(
+                key, first, 2, 0, 0, 8, Duration.ofMinutes(1), now), value -> value.lease()).orElseThrow();
+        completeRangeProducer(stages, key, firstOwner, producer);
+        exchanges.finalizeExchange(key, firstOwner, proof(input, firstOwner), providerResponse());
+
+        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(dataSource);
+        assertThat(anchors.yield(first)).isTrue();
+        var shortOwner = anchors.tryAcquire(key.executionId(), "delayed-layout-owner", "process",
+                Duration.ofSeconds(5)).orElseThrow();
+        var ranges = List.of(new InputRange(0, 3), new InputRange(3, 4));
+        var before = snapshot(dataSource);
+        // This row blocks the physical page rewrite after the outgoing count was set in the transaction.
+        String lock = "SELECT page_id FROM artifact_build_pages WHERE tenant_id='stage-tenant' "
+                + "AND job_id='delayed-layout' AND page_id='middle-0' FOR UPDATE";
+        assertThatThrownBy(() -> GenerationMutationLockRace.blockedPast(dataSource, lock,
+                shortOwner.expiresAt(), () -> stages.freezeInputRanges(key, shortOwner, 1, ranges)))
+                .hasCauseInstanceOf(GenerationExecutionOwnerLostException.class);
+        assertThat(snapshot(dataSource)).isEqualTo(before);
+        var replacement = anchors.tryAcquire(key.executionId(), "layout-replacement", "process", Duration.ofMinutes(1))
+                .orElseThrow();
+        assertThat(replacement.fencingToken()).isGreaterThan(shortOwner.fencingToken());
+        assertThat(stages.freezeInputRanges(key, replacement, 1, ranges)).containsExactlyElementsOf(ranges);
+        assertThat(builds.findJob(key.tenantId(), key.jobId()).orElseThrow().completedPages()).isEqualTo(3);
     }
 
     @ParameterizedTest(name = "exchange register: primary={0}, rollback={1}")

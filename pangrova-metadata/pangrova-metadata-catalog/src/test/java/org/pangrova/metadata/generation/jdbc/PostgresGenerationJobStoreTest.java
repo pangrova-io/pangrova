@@ -81,6 +81,11 @@ class PostgresGenerationJobStoreTest {
         Flyway.configure().dataSource(dataSource)
                 .locations("classpath:db/migration")
                 .load().migrate();
+        initialize(source);
+    }
+
+    private void initialize(javax.sql.DataSource source) {
+        dataSource = source;
         store = GenerationAuthorityFixtures.artifacts().builds(dataSource);
         submissions = store;
         executions = new org.pangrova.metadata.testinfra.GenerationExecutionFixtures(dataSource);
@@ -89,6 +94,102 @@ class PostgresGenerationJobStoreTest {
         org.pangrova.metadata.testinfra.GenerationAuthorityFixtures.provision(
                 dataSource, "tenant-2", "principal-tenant-2", dispatchSpec("tenant-2").authorizationScope());
         start = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(DelayedMutation.class)
+    void originalMutationRollsBackAfterItsExecutionOwnerExpires(DelayedMutation mutation) throws Exception {
+        verifyMutation(mutation);
+    }
+
+    @Test
+    void pageRenewalDoesNotReviveAnExpiredPageUnderLiveExecutionOwner() throws Exception {
+        verifyPageOnlyExpiry();
+    }
+
+    enum DelayedMutation { CLAIM, RENEW, RETRY, FAIL, PUBLICATION, DEFER }
+
+    static void verifyOwnerRace(javax.sql.DataSource source, Path storage, String mode) throws Exception {
+        var fixture = new PostgresGenerationJobStoreTest();
+        fixture.indexStorage = storage;
+        fixture.initialize(source);
+        if ("PAGE_EXPIRY".equals(mode)) fixture.verifyPageOnlyExpiry();
+        else fixture.verifyMutation(DelayedMutation.valueOf(mode));
+    }
+
+    private void verifyMutation(DelayedMutation mutation) throws Exception {
+        store.createJob(job(1), dispatchSpec(TENANT, pages(1)), pages(1));
+        var key = new GenerationJobKey(TENANT, "job-1");
+        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(dataSource);
+        if (mutation == DelayedMutation.PUBLICATION || mutation == DelayedMutation.DEFER) {
+            var producer = anchors.tryAcquire(key.executionId(), "producer", "process", Duration.ofMinutes(1))
+                    .orElseThrow();
+            var lease = store.claimNextPage(TENANT, key.jobId(), producer, 1, Duration.ofMinutes(1), start)
+                    .orElseThrow();
+            assertThat(completePage(lease, outputs(0), start)).isTrue();
+            assertThat(anchors.yield(producer)).isTrue();
+        }
+        var original = anchors.tryAcquire(key.executionId(), "delayed-owner", "process", Duration.ofSeconds(5))
+                .orElseThrow();
+        var when = GenerationMutationLockRace.databaseNow(dataSource);
+        var lease = mutation == DelayedMutation.CLAIM || mutation == DelayedMutation.PUBLICATION
+                || mutation == DelayedMutation.DEFER ? null
+                : store.claimNextPage(TENANT, key.jobId(), original, 2, Duration.ofSeconds(7), when).orElseThrow();
+        var publication = mutation == DelayedMutation.DEFER
+                ? store.claimReadyForPublication(TENANT, key.jobId(), original, 2, Duration.ofMinutes(1), when)
+                        .orElseThrow() : null;
+        var before = snapshot(dataSource);
+        String lock = mutation == DelayedMutation.CLAIM || mutation == DelayedMutation.PUBLICATION
+                || mutation == DelayedMutation.DEFER
+                ? "SELECT job_id FROM artifact_build_jobs WHERE tenant_id='tenant-1' AND job_id='job-1' FOR UPDATE"
+                : "SELECT page_id FROM artifact_build_pages WHERE tenant_id='tenant-1' AND job_id='job-1' FOR UPDATE";
+        assertThatThrownBy(() -> GenerationMutationLockRace.blockedPast(dataSource, lock, original.expiresAt(),
+                () -> switch (mutation) {
+                    case CLAIM -> store.claimNextPage(TENANT, key.jobId(), original, 2, Duration.ofMinutes(1), when);
+                    case RENEW -> store.renewPage(lease, Duration.ofMinutes(2), when);
+                    case RETRY -> store.retryPage(lease, when.plusSeconds(5), "delayed", when);
+                    case FAIL -> store.failPage(lease, "delayed", when);
+                    case PUBLICATION -> store.claimReadyForPublication(TENANT, key.jobId(), original, 2,
+                            Duration.ofMinutes(1), when);
+                    case DEFER -> store.deferPublication(publication, original.ownerId(), 2, when.plusSeconds(5),
+                            "delayed", when);
+                })).hasCauseInstanceOf(GenerationExecutionOwnerLostException.class);
+        assertThat(snapshot(dataSource)).isEqualTo(before);
+        assertThat(anchors.current(key.executionId())).isEmpty();
+        var replacement = anchors.tryAcquire(key.executionId(), "replacement", "next-process", Duration.ofMinutes(1))
+                .orElseThrow();
+        assertThat(replacement.fencingToken()).isGreaterThan(original.fencingToken());
+        var actual = GenerationMutationLockRace.databaseNow(dataSource);
+        if (mutation == DelayedMutation.PUBLICATION || mutation == DelayedMutation.DEFER) {
+            assertThat(store.claimReadyForPublication(TENANT, key.jobId(), replacement, 3,
+                    Duration.ofMinutes(1), actual)).isPresent();
+        } else {
+            // The original long page claim remains immutable; a later eligible retry may reclaim it.
+            if (lease != null) GenerationMutationLockRace.waitUntilAfter(dataSource, lease.expiresAt());
+            assertThat(store.claimNextPage(TENANT, key.jobId(), replacement, 3,
+                    Duration.ofMinutes(1), GenerationMutationLockRace.databaseNow(dataSource))).isPresent();
+        }
+    }
+
+    private void verifyPageOnlyExpiry() throws Exception {
+        store.createJob(job(1), dispatchSpec(TENANT, pages(1)), pages(1));
+        var key = new GenerationJobKey(TENANT, "job-1");
+        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(dataSource);
+        var original = anchors.tryAcquire(key.executionId(), "live-owner", "process", Duration.ofMinutes(1))
+                .orElseThrow();
+        var pageStart = GenerationMutationLockRace.databaseNow(dataSource);
+        var lease = store.claimNextPage(TENANT, key.jobId(), original, 1, Duration.ofSeconds(3), pageStart)
+                .orElseThrow();
+        var before = snapshot(dataSource);
+        assertThat(GenerationMutationLockRace.blockedPast(dataSource,
+                "SELECT page_id FROM artifact_build_pages WHERE tenant_id='tenant-1' AND job_id='job-1' FOR UPDATE",
+                lease.expiresAt(), () -> store.renewPage(lease, Duration.ofMinutes(1), pageStart))).isEmpty();
+        assertThat(snapshot(dataSource)).isEqualTo(before);
+        assertThat(anchors.current(key.executionId())).contains(original);
+        var renewed = store.claimNextPage(TENANT, key.jobId(), original, 1, Duration.ofMinutes(1),
+                GenerationMutationLockRace.databaseNow(dataSource)).orElseThrow();
+        assertThat(renewed.attemptId()).isEqualTo(1);
+        assertThat(renewed.fencingToken()).isGreaterThan(lease.fencingToken());
     }
 
     @Test

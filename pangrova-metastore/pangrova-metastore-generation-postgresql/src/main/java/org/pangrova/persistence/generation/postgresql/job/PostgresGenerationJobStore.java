@@ -447,8 +447,12 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
             }
             boolean readsSplits = !relational
                     || graph.exchanges().stream().noneMatch(edge -> edge.downstreamStageId() == page.stageId());
-            return PostgresGenerationPageClaim.claim(
+            executionFence.requireAnchor(connection, tenantId, jobId, context.executionAnchor());
+            var claimed = PostgresGenerationPageClaim.claim(
                     connection, page, executionAnchor, ownerEpoch, leaseDuration, now, readsSplits);
+            // An exhausted attempt may fail the page/job even without a returned lease.
+            executionFence.requireAnchor(connection, tenantId, jobId, context.executionAnchor());
+            return claimed;
         });
     }
 
@@ -461,21 +465,48 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
         return inTransaction("renew authorized artifact build page", connection -> {
             transactionAuthority.requireCurrent(connection, lease.tenantId(), lease.jobId());
             executionFence.requireAnchor(connection, lease.tenantId(), lease.jobId(), lease.executionAnchor());
+            var page = findPage(connection, lease.tenantId(), lease.jobId(), lease.pageId(), true).orElse(null);
+            executionFence.requireAnchor(connection, lease.tenantId(), lease.jobId(), lease.executionAnchor());
+            // A volatile predicate in an UPDATE can be evaluated before its row-lock wait.
+            // Sample the database clock after the exact page is locked, not the ingress timestamp.
+            var checkedAt = databaseClock(connection);
+            var nextExpiry = now.plus(leaseDuration);
+            if (!matchesLiveLease(page, lease, now) || !page.leaseExpiresAt().isAfter(checkedAt)
+                    || !nextExpiry.isAfter(checkedAt)) {
+                return Optional.empty();
+            }
+            Optional<Instant> renewed;
             try (PreparedStatement statement = connection.prepareStatement(
                 "UPDATE artifact_build_pages SET lease_expires_at=?, updated_at=? "
                         + "WHERE tenant_id=? AND job_id=? AND page_id=? AND state='LEASED' "
                         + "AND fencing_token=? AND lease_owner=? AND owner_epoch=? "
                         + "AND lease_expires_at>=? RETURNING lease_expires_at")) {
-                setInstant(statement, 1, now.plus(leaseDuration));
+                setInstant(statement, 1, nextExpiry);
                 setInstant(statement, 2, now);
                 bindLeaseIdentity(statement, 3, lease);
                 setInstant(statement, 9, now);
                 try (ResultSet result = statement.executeQuery()) {
                     // Retain PostgreSQL's actual timestamp, not the JVM's requested nanosecond expiry.
-                    return result.next() ? Optional.of(getInstant(result, 1)) : Optional.empty();
+                    renewed = result.next() ? Optional.of(getInstant(result, 1)) : Optional.empty();
                 }
             }
+            if (renewed.isPresent()) {
+                var finalClock = databaseClock(connection);
+                if (!page.leaseExpiresAt().isAfter(finalClock) || !renewed.orElseThrow().isAfter(finalClock)) {
+                    throw new IllegalStateException("artifact page lease expired during renewal");
+                }
+                executionFence.requireAnchor(connection, lease.tenantId(), lease.jobId(), lease.executionAnchor());
+            }
+            return renewed;
         });
+    }
+
+    private static Instant databaseClock(Connection connection) throws SQLException {
+        try (var statement = connection.prepareStatement("SELECT clock_timestamp()");
+                var result = statement.executeQuery()) {
+            if (!result.next()) throw new SQLException("artifact lease database clock returned no row");
+            return getInstant(result, 1);
+        }
     }
 
     @Override
@@ -510,12 +541,16 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
             if (!matchesLiveLease(page, lease, now)) {
                 return false;
             }
+            executionFence.requireAnchor(connection, lease.tenantId(), lease.jobId(), lease.executionAnchor());
             if (PostgresGenerationMultipartJournal.blocksReissue(connection, page)) {
-                return failPageInTransaction(connection, lease,
+                var failed = failPageInTransaction(connection, lease,
                         PostgresGenerationMultipartJournal.RECONCILIATION_REQUIRED, now);
+                executionFence.requireAnchor(connection, lease.tenantId(), lease.jobId(), lease.executionAnchor());
+                return failed;
             }
             if (page.attemptId() + 1 >= page.maxAttempts()) {
                 failPageInTransaction(connection, lease, failureReason, now);
+                executionFence.requireAnchor(connection, lease.tenantId(), lease.jobId(), lease.executionAnchor());
                 return true;
             }
             try (PreparedStatement statement = connection.prepareStatement(
@@ -532,7 +567,11 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
                 statement.setString(6, lease.pageId());
                 statement.setLong(7, lease.fencingToken());
                 statement.setLong(8, lease.ownerEpoch());
-                return statement.executeUpdate() == 1;
+                boolean changed = statement.executeUpdate() == 1;
+                if (changed) {
+                    executionFence.requireAnchor(connection, lease.tenantId(), lease.jobId(), lease.executionAnchor());
+                }
+                return changed;
             }
         });
     }
@@ -545,7 +584,11 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
         return inTransaction("fail artifact build page", connection -> {
             transactionAuthority.requireCurrent(connection, lease.tenantId(), lease.jobId());
             executionFence.requireAnchor(connection, lease.tenantId(), lease.jobId(), lease.executionAnchor());
-            return failPageInTransaction(connection, lease, failureReason, now);
+            var failed = failPageInTransaction(connection, lease, failureReason, now);
+            if (failed) {
+                executionFence.requireAnchor(connection, lease.tenantId(), lease.jobId(), lease.executionAnchor());
+            }
+            return failed;
         });
     }
 
@@ -629,6 +672,7 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
                     && publicationCandidates.hasLiveOwner(connection, tenantId, jobId)) {
                 return Optional.empty();
             }
+            executionFence.requireAnchor(connection, tenantId, jobId, executionAnchor);
             long nextFence = Math.addExact(job.publicationFencingToken(), 1L);
             try (PreparedStatement statement = connection.prepareStatement(
                     "UPDATE artifact_build_jobs SET publication_owner=?, "
@@ -654,7 +698,9 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
                     throw new IllegalStateException("artifact publication fence was lost");
                 }
             }
-            return findJob(connection, tenantId, jobId, false);
+            var claimed = findJob(connection, tenantId, jobId, false);
+            executionFence.requireAnchor(connection, tenantId, jobId, executionAnchor);
+            return claimed;
         });
     }
 
@@ -732,7 +778,11 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
                 statement.setString(6, owner);
                 statement.setLong(7, ownerEpoch);
                 statement.setLong(8, publicationFencingToken);
-                return statement.executeUpdate() == 1;
+                boolean changed = statement.executeUpdate() == 1;
+                if (changed) {
+                    executionFence.requirePublication(connection, tenantId, jobId);
+                }
+                return changed;
             }
         });
     }
