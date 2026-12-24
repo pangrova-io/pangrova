@@ -335,14 +335,17 @@ jobs:
           BUILT_ARTIFACT: ${{ steps.upload.outputs.artifact-id }}
         run: |
           if [[ "$BUILD" == true ]]; then
-            test -n "$BUILT_ARTIFACT"
+            [[ "$BUILT_ARTIFACT" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
             echo "artifact-id=$BUILT_ARTIFACT" >> "$GITHUB_OUTPUT"
             echo "run-id=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
-          else
-            test -n "$LOCKED_ARTIFACT"
-            test -n "$LOCKED_RUN"
+          elif [[ "$BUILD" == false ]]; then
+            [[ "$LOCKED_ARTIFACT" =~ ^[1-9][0-9]*$ && "$LOCKED_RUN" =~ ^[1-9][0-9]*$ ]]
             echo "artifact-id=$LOCKED_ARTIFACT" >> "$GITHUB_OUTPUT"
             echo "run-id=$LOCKED_RUN" >> "$GITHUB_OUTPUT"
+          else
+            echo "Invalid historical artifact selection state" >&2
+            exit 1
+          fi
 
   historical-oss-linked:
     name: Build or reopen pinned historical linked OSS Native
@@ -573,14 +576,17 @@ jobs:
           BUILT_ARTIFACT: ${{ steps.upload.outputs.artifact-id }}
         run: |
           if [[ "$BUILD" == true ]]; then
-            test -n "$BUILT_ARTIFACT"
+            [[ "$BUILT_ARTIFACT" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
             echo "artifact-id=$BUILT_ARTIFACT" >> "$GITHUB_OUTPUT"
             echo "run-id=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
-          else
-            test -n "$LOCKED_ARTIFACT"
-            test -n "$LOCKED_RUN"
+          elif [[ "$BUILD" == false ]]; then
+            [[ "$LOCKED_ARTIFACT" =~ ^[1-9][0-9]*$ && "$LOCKED_RUN" =~ ^[1-9][0-9]*$ ]]
             echo "artifact-id=$LOCKED_ARTIFACT" >> "$GITHUB_OUTPUT"
             echo "run-id=$LOCKED_RUN" >> "$GITHUB_OUTPUT"
+          else
+            echo "Invalid historical artifact selection state" >&2
+            exit 1
+          fi
 
   production-image:
     name: Build canonical Linux production image
@@ -1171,6 +1177,25 @@ jobs:
             cat target/jmh/fork-qualification-error.txt
           fi
           exit "$status"
+
+      - name: Record fixed same-executable JMH instability diagnostics
+        if: ${{ failure() && !cancelled() }}
+        timeout-minutes: 8
+        run: |
+          executables="$RUNNER_TEMP/jmh-executables"
+          if [[ ! -f "$executables/base.jar" || ! -f "$executables/candidate.jar" \
+              || ! -s target/jmh/fork-qualification.json || ! -s target/jmh/paired-schedule.json \
+              || ! -s target/jmh/input-identity.json || ! -s target/jmh/sampling.txt ]]; then
+            echo "::notice::JMH diagnostic inputs unavailable; original failure retained."
+            exit 0
+          fi
+          cpu="$(sed -n 's/^cpu=//p' target/jmh/sampling.txt)"
+          if ! python3 pangrova-testing/pangrova-testing-benchmark/scripts/diagnose-jmh-aa.py \
+              --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
+              --report target/jmh/fork-qualification.json --schedule target/jmh/paired-schedule.json \
+              --identity target/jmh/input-identity.json --cpu "$cpu" --output target/jmh/diagnostic; then
+            echo "::warning::JMH diagnostic did not complete; original failure retained."
+          fi
 
       - name: Upload JMH results
         if: always()
