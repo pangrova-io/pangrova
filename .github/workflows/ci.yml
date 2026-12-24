@@ -1108,6 +1108,7 @@ jobs:
       artifact-id: ${{ steps.harness-artifact.outputs.artifact-id }}
       base-sha: ${{ steps.jmh-base.outputs.sha }}
       java-version: ${{ steps.seal.outputs.java-version }}
+      jdk-artifact-id: ${{ steps.jdk-artifact.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1134,11 +1135,23 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Set up JDK 17
+      - name: Download the exact official Temurin JDK archive without the metadata API
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/jmh-official-jdk.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors --connect-timeout 30 --max-time 600 \
+            'https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz' \
+            -o "$archive"
+          printf '%s  %s\n' 0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4 "$archive" | sha256sum -c -
+
+      - name: Install the pinned JMH producer JDK
         uses: actions/setup-java@v6
         with:
-          java-version: '17'
-          distribution: 'temurin'
+          java-version: '17.0.21.1+2'
+          distribution: jdkfile
+          jdk-file: ${{ runner.temp }}/jmh-official-jdk.tar.gz
+          architecture: x64
           cache: maven
 
       - name: Build JMH harnesses for the base and candidate
@@ -1177,6 +1190,18 @@ jobs:
           java_version="$(sed -n 's/^JAVA_RUNTIME_VERSION="\(.*\)"$/\1/p' "$JAVA_HOME/release")"
           [[ "$java_version" =~ ^17(\.[0-9]+){2,3}\+[0-9]+$ ]]
           echo "java-version=$java_version" >> "$GITHUB_OUTPUT"
+          python3 pangrova-testing/pangrova-testing-benchmark/scripts/seal-jmh-jdk.py seal \
+            --campaign "$executables/campaign.json" --artifact "$RUNNER_TEMP/jmh-producer-jdk" \
+            --java-home "$JAVA_HOME" --pinned-archive "$RUNNER_TEMP/jmh-official-jdk.tar.gz"
+      - name: Publish the actual producer JDK
+        id: jdk-artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: jmh-producer-jdk-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/jmh-producer-jdk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
       - name: Publish exact current-run canonical harness pair
         id: harness-artifact
         uses: actions/upload-artifact@v7
@@ -1190,7 +1215,7 @@ jobs:
   jmh-forks:
     name: JMH paired shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    needs: [jmh-harnesses]
+    needs: [iceberg-sdk, jmh-harnesses]
     strategy:
       fail-fast: false
       matrix:
@@ -1202,17 +1227,33 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - name: Set up the exact producer JDK
-        uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: ${{ needs.jmh-harnesses.outputs.java-version }}
       - name: Download exact immutable original executable pair
         uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.jmh-harnesses.outputs.artifact-id }}
           path: ${{ runner.temp }}/jmh-executables
           digest-mismatch: error
+      - name: Download exact same-run producer JDK
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.jmh-harnesses.outputs.jdk-artifact-id }}
+          path: ${{ runner.temp }}/jmh-producer-jdk
+          digest-mismatch: error
+      - name: Restore and verify the actual producer JDK
+        shell: bash
+        env:
+          EXPECTED_JAVA_VERSION: ${{ needs.jmh-harnesses.outputs.java-version }}
+        run: |
+          set -euo pipefail
+          java_home=$(python3 pangrova-testing/pangrova-testing-benchmark/scripts/seal-jmh-jdk.py restore \
+            --campaign "$RUNNER_TEMP/jmh-executables/campaign.json" --artifact "$RUNNER_TEMP/jmh-producer-jdk" \
+            --java-home "$RUNNER_TEMP/jmh-restored-jdk")
+          java_version="$(sed -n 's/^JAVA_RUNTIME_VERSION="\(.*\)"$/\1/p' "$java_home/release")"
+          [[ "$java_version" == "$EXPECTED_JAVA_VERSION" ]]
+          "$java_home/bin/java" -version
+          echo "JAVA_HOME=$java_home" >> "$GITHUB_ENV"
+          echo "$java_home/bin" >> "$GITHUB_PATH"
+          rm -rf -- "${RUNNER_TEMP:?}/jmh-producer-jdk"
       - name: Measure all original slots for this complete case shard on one runner
         env:
           EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -1292,7 +1333,7 @@ jobs:
   jmh-benchmarks:
     name: JMH Micro-Benchmarks
     runs-on: ubuntu-latest
-    needs: [change-scope, jmh-harnesses, jmh-forks]
+    needs: [change-scope, iceberg-sdk, jmh-harnesses, jmh-forks]
     if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.change-scope.outputs.performance == 'true' }}
     steps:
       - uses: actions/checkout@v7
@@ -1543,7 +1584,7 @@ jobs:
             linux-x86-release-sdk, linux-native, native-build, java-build, native-asan, native-ubsan,
             native-sanitizers, production-image,
             production-regression, historical-production-image, historical-oss-linked,
-            tpch-performance, jmh-benchmarks, python-sdk]
+            tpch-performance, jmh-harnesses, jmh-forks, jmh-benchmarks, python-sdk]
     # Do not keep a superseded main push alive to summarize already-canceled jobs.
     if: ${{ always() && !(cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     steps:
@@ -1599,7 +1640,7 @@ jobs:
           if native == 'true':
               required.update({'native-build', 'native-sanitizers', 'native-asan', 'native-ubsan'})
           if performance == 'true':
-              required.update({'tpch-performance', 'jmh-benchmarks'})
+              required.update({'tpch-performance', 'jmh-harnesses', 'jmh-forks', 'jmh-benchmarks'})
           missing = required - jobs.keys()
           if missing:
               raise SystemExit('Required checks absent: ' + ', '.join(sorted(missing)))

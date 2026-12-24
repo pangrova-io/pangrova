@@ -822,7 +822,7 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertNotIn('continue-on-error', producer)
         self.assertNotIn('actions/upload-artifact@', producer)
         for name in ('linux-native', 'native-build', 'native-asan', 'native-ubsan', 'java-build', 'static-analysis',
-                     'production-image', 'production-regression', 'jmh-benchmarks', 'validation'):
+                     'production-image', 'production-regression', 'jmh-harnesses', 'jmh-forks', 'jmh-benchmarks', 'validation'):
             with self.subTest(name=name):
                 self.assertIn('iceberg-sdk', re.search(r'^    needs: .*', jobs[name], re.MULTILINE)[0])
         self.assertNotIn('restore-iceberg-sdk', workflow)
@@ -1271,7 +1271,15 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('--diagnostic-shard', shards)
         self.assertIn('diagnose-jmh-aa.py', shards)
         self.assertNotIn('continue-on-error', producer + shards + aggregate)
-        self.assertIn('needs: [change-scope, jmh-harnesses, jmh-forks]', aggregate)
+        self.assertIn('needs: [change-scope, iceberg-sdk, jmh-harnesses, jmh-forks]', aggregate)
+        self.assertIn('needs: [iceberg-sdk, jmh-harnesses]', shards)
+        self.assertIn('seal-jmh-jdk.py seal', producer)
+        self.assertIn('distribution: jdkfile', producer)
+        self.assertIn('0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4', producer)
+        self.assertIn('jdk-artifact-id: ${{ steps.jdk-artifact.outputs.artifact-id }}', producer)
+        self.assertIn('artifact-ids: ${{ needs.jmh-harnesses.outputs.jdk-artifact-id }}', shards)
+        self.assertIn('seal-jmh-jdk.py restore', shards)
+        self.assertNotIn('actions/setup-java@', shards)
         self.assertIn('[[ "$BUILD" == success && "$FORKS" == success ]]', aggregate)
         self.assertIn('for i in {0..5}', aggregate)
         self.assertIn('--aggregate-campaign --evidence-dir target/jmh', aggregate)
@@ -1470,7 +1478,7 @@ class WorkflowPolicyTest(unittest.TestCase):
                  'iceberg-sdk', 'static-analysis', 'linux-x86-release-sdk', 'linux-native', 'native-build', 'java-build',
                  'native-sanitizers', 'native-asan', 'native-ubsan',
                  'production-image', 'production-regression', 'historical-production-image', 'historical-oss-linked',
-                 'tpch-performance', 'jmh-benchmarks', 'python-sdk']}
+                 'tpch-performance', 'jmh-harnesses', 'jmh-forks', 'jmh-benchmarks', 'python-sdk']}
         jobs['change-scope']['outputs'] = {'runtime': runtime, 'performance': performance, 'website': website,
                                          'native': runtime if native is None else native,
                                          'lance_sdk': str(not pr).lower() if lance_sdk is None else lance_sdk,
@@ -1502,6 +1510,10 @@ class WorkflowPolicyTest(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertNotEqual(self.result(runtime='true', performance='true', lance_sdk='true', website='true',
                                                 absent=(name,)).returncode, 0)
+        for stage in ('jmh-harnesses', 'jmh-forks', 'jmh-benchmarks'):
+            for result in ('failure', 'cancelled', 'skipped'):
+                self.assertNotEqual(self.result(runtime='true', performance='true',
+                                                overrides={stage: result}).returncode, 0)
         for result in ('failure', 'cancelled', 'skipped', 'unexpected'):
             self.assertNotEqual(self.result(runtime='true', lance_sdk='true',
                                             overrides={'lance-sdk': result}).returncode, 0)
