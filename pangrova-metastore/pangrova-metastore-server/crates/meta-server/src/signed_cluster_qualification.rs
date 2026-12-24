@@ -102,7 +102,11 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
   receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:64*1024,used_count:0,used_bytes:0},
   max_group_records:512,max_group_bytes:16*1024*1024,unreleased_max_log_entries:128,unreleased_max_log_bytes:256*1024*1024,clock:now,
   archive_namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[7;32],key_prefix:"actual/root".into()},
-  min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:16*1024*1024,max_leaf_bytes:8192};
+  min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:8*1024*1024,max_leaf_bytes:8192};
+ // Archive receipts/index have the canonical 8 MiB object cap. The
+ // independent sealed snapshot stream retains its original 16 MiB cap.
+ let mut unsupported=body.clone();unsupported.max_object_bytes=16*1024*1024;
+ assert_eq!(RootGenesisCommand::from_body(&unsupported),Err(meta_protocol::storage_model::CodecError::Bounds));
  let command=RootGenesisCommand::from_body(&body).unwrap();
  let manifest=RootBootstrapManifest{descriptor:descriptor.clone(),initializer_node_id:0,root_genesis_sha256:command.digest().unwrap(),
   unreleased_max_log_entries:body.unreleased_max_log_entries,unreleased_max_log_bytes:body.unreleased_max_log_bytes,
