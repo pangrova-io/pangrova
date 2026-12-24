@@ -138,8 +138,8 @@ class DatasetExternalMediaProofsTest {
                 java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
                         java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
         java.nio.file.Files.write(file, content);
-        var backing = new ReadOnlyReplicaMediaRangeBackend(directory,
-                ReadOnlyReplicaMediaRangeBackend.Profile.LOCAL_REFERENCE);
+        var reader = new VerifiedReplicaRangeReader(directory);
+        DatasetMediaRangeCache.Backend backing = reader::store;
         verifyExactWindow(authority, new DatasetMediaRangeCache(System::nanoTime,
                 DatasetMediaRangeCache.TOTAL_BYTES, DatasetMediaRangeCache.TENANT_BYTES, backing),
                 null, null, null);

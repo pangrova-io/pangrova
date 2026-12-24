@@ -91,8 +91,14 @@ class ReadOnlyReplicaMediaRangeBackendTest {
         assertThat(Files.readAllBytes(replica)).containsExactly(exact.bytes());
     }
 
-    private static ReadOnlyReplicaMediaRangeBackend local(Path root) throws IOException {
-        return new ReadOnlyReplicaMediaRangeBackend(root, ReadOnlyReplicaMediaRangeBackend.Profile.LOCAL_REFERENCE);
+    @Test
+    void deploymentProfilesDoNotIncludeALocalException() {
+        assertThat(ReadOnlyReplicaMediaRangeBackend.Profile.values()).containsExactly(
+                ReadOnlyReplicaMediaRangeBackend.Profile.JUICEFS, ReadOnlyReplicaMediaRangeBackend.Profile.ALLUXIO);
+    }
+
+    private static VerifiedReplicaRangeReader local(Path root) throws IOException {
+        return new VerifiedReplicaRangeReader(root);
     }
 
     private static Path privateDirectory(Path parent) throws IOException {
