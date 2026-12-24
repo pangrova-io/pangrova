@@ -2332,6 +2332,20 @@ artifacts:
       - org.pangrova.persistence.ai.postgresql.feature
     providers:
       {}
+  pangrova-metastore-api:
+    path: pangrova-metastore/pangrova-metastore-api
+    mainPackages:
+      - org.pangrova.metastore.api
+    pomDependencies:
+      pangrova-common: compile
+    imports:
+      main:
+        - pangrova-common
+      test: []
+    exportedPackages:
+      - org.pangrova.metastore.api
+    providers:
+      {}
   pangrova-metastore-catalog-postgresql:
     path: pangrova-metastore/pangrova-metastore-catalog-postgresql
     mainPackages:
@@ -2407,6 +2421,30 @@ artifacts:
       - org.pangrova.persistence.catalog.postgresql.projection
       - org.pangrova.persistence.catalog.postgresql.source
       - org.pangrova.persistence.catalog.postgresql.synchronization
+    providers:
+      {}
+  pangrova-metastore-client:
+    path: pangrova-metastore/pangrova-metastore-client
+    mainPackages:
+      - org.pangrova.metastore.client
+    pomDependencies:
+      pangrova-common: compile
+      pangrova-execution-api: compile
+      pangrova-metastore-api: compile
+      pangrova-protocol: compile
+      pangrova-testing-kit: test
+    imports:
+      main:
+        - pangrova-common
+        - pangrova-execution-api
+        - pangrova-metastore-api
+        - pangrova-protocol
+      test:
+        - pangrova-common
+        - pangrova-metastore-api
+        - pangrova-protocol
+        - pangrova-testing-kit
+    exportedPackages: []
     providers:
       {}
   pangrova-metastore-coordination-api:

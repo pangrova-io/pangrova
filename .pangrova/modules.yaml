@@ -883,6 +883,24 @@ artifacts:
     forbiddenImports: [pangrova-server-coordinator, pangrova-worker, pangrova-planner, pangrova-metastore-generation-postgresql]
     providers: {}
 
+  pangrova-metastore-api:
+    path: pangrova-metastore/pangrova-metastore-api
+    moduleName: org.pangrova.metastore.api
+    packageRoots: [org.pangrova.metastore.api]
+    exports: [org.pangrova.metastore.api]
+    allowedImports: [pangrova-common]
+    forbiddenImports: [pangrova-metastore-client, pangrova-protocol, pangrova-metastore-jdbc-api, pangrova-metastore-jdbc-support, pangrova-metastore-query-postgresql, pangrova-coordination-control, pangrova-worker]
+    providers: {}
+
+  pangrova-metastore-client:
+    path: pangrova-metastore/pangrova-metastore-client
+    moduleName: org.pangrova.metastore.client
+    packageRoots: [org.pangrova.metastore.client]
+    exports: [org.pangrova.metastore.client]
+    allowedImports: [pangrova-common, pangrova-metastore-api, pangrova-execution-api, pangrova-protocol]
+    forbiddenImports: [pangrova-metastore-jdbc-api, pangrova-metastore-jdbc-support, pangrova-metastore-query-postgresql, pangrova-metastore-coordination-postgresql, pangrova-coordination-control, pangrova-worker]
+    providers: {}
+
   pangrova-metastore-query-api:
     path: pangrova-metastore/pangrova-metastore-query-api
     moduleName: org.pangrova.persistence.query.api

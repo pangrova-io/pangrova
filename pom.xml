@@ -183,6 +183,9 @@
 
     <dependencyManagement>
         <dependencies>
+            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-api</artifactId><version>${project.version}</version></dependency>
+            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-client</artifactId><version>${project.version}</version></dependency>
+
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-indexing-api</artifactId><version>${project.version}</version></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-indexing-postgresql</artifactId><version>${project.version}</version></dependency>
 
