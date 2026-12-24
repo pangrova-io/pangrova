@@ -1386,6 +1386,18 @@ fn grant_scope_capacity(batch:meta_storage::BatchLimits,snapshot:SnapshotLimits)
     }
     if result==0{return Err(err("physical selector cannot cover one original scoped snapshot grant"))}Ok(result)
 }
+#[cfg(test)]
+pub(crate) fn qualification_grant_batch_bytes(snapshot:SnapshotLimits,entries:usize,key:usize,value:usize,scopes:usize,ceiling:usize)->io::Result<usize>{
+    // Derive the smallest actual complete selector bound with the production
+    // checker itself: no duplicate physical accounting formula or weaker test
+    // configuration. This is a read-only bounded search, not a data allocation.
+    let covers=|total|meta_storage::BatchLimits::new(entries,key,value,total).ok()
+        .and_then(|b|grant_scope_capacity(b,snapshot).ok()).is_some_and(|n|n>=scopes);
+    if scopes==0||!covers(ceiling){return Err(err("fixture selector cannot cover signed scope roster"))}
+    let(mut lower,mut upper)=(1,ceiling);
+    while lower<upper{let middle=lower+(upper-lower)/2;if covers(middle){upper=middle}else{lower=middle+1}}
+    Ok(lower)
+}
 fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::entry_model::EntryLimits,
     apply:ApplyLimits,snapshot:SnapshotLimits,runtime:SnapshotRuntimeLimits)->io::Result<()>{
     apply.require_physical(batch,entry.membership.max_payload_bytes)?;

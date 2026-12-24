@@ -233,11 +233,14 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  assert!(matches!(wrong.recover_root_administrator(wire::RecoverRootAdministratorRequest{original:Some(original.clone())}).await.unwrap().into_inner().result,Some(Response::Unavailable(_))));
  let mut fresh=client(dir,"recovery-admin",address).await;let mut tampered=original.clone();tampered.detached_signature[0]^=1;
  assert!(matches!(fresh.recover_root_administrator(wire::RecoverRootAdministratorRequest{original:Some(tampered)}).await.unwrap().into_inner().result,Some(Response::Unavailable(_))));
- let Some(Response::Receipt(first))=fresh.recover_root_administrator(wire::RecoverRootAdministratorRequest{original:Some(original.clone())}).await.unwrap().into_inner().result else{panic!("actual original signed emergency did not commit")};
+ let first_result=fresh.recover_root_administrator(wire::RecoverRootAdministratorRequest{original:Some(original.clone())}).await.unwrap().into_inner().result;
+ let Some(Response::Receipt(first))=first_result else{panic!("actual original signed emergency did not commit: {first_result:?}")};
  let receipt=RootEmergencyReceipt::decode(&first.canonical_receipt,RootEmergencyReceipt::MAX_PAYLOAD_BYTES).unwrap();assert_eq!(receipt.new_certificate,recovery_admin);assert_eq!(receipt.previous_certificate,admin_cert);assert_eq!(receipt.intent_sha256,emergency.digest().unwrap());
- let Some(Response::Receipt(replayed))=fresh.recover_root_administrator(wire::RecoverRootAdministratorRequest{original:Some(original.clone())}).await.unwrap().into_inner().result else{panic!("exact original recovery replay unavailable")};
+ let replay_result=fresh.recover_root_administrator(wire::RecoverRootAdministratorRequest{original:Some(original.clone())}).await.unwrap().into_inner().result;
+ let Some(Response::Receipt(replayed))=replay_result else{panic!("exact original recovery replay unavailable: {replay_result:?}")};
  assert_eq!(replayed.canonical_receipt,first.canonical_receipt);
- let at=shift(clock.now().unwrap(),10);let Some(Response::Receipt(resolved))=fresh.resolve_root_administrator_recovery(wire::ResolveRootAdministratorRecoveryRequest{original:Some(original),absolute_deadline:Some(wire::AnchorInstant{epoch_second:Some(at.epoch_second),nano:Some(at.nano)})}).await.unwrap().into_inner().result else{panic!("exact original current administrator receipt unavailable")};
+ let at=shift(clock.now().unwrap(),10);let resolve_result=fresh.resolve_root_administrator_recovery(wire::ResolveRootAdministratorRecoveryRequest{original:Some(original),absolute_deadline:Some(wire::AnchorInstant{epoch_second:Some(at.epoch_second),nano:Some(at.nano)})}).await.unwrap().into_inner().result;
+ let Some(Response::Receipt(resolved))=resolve_result else{panic!("exact original current administrator receipt unavailable: {resolve_result:?}")};
  assert_eq!(resolved.canonical_receipt,first.canonical_receipt);
  let d=ReadDeadline::start(clock.now().unwrap(),shift(clock.now().unwrap(),10)).unwrap();assert!(leader.read_root_recovery_actor(route.clone(),admin_cert,d,clock.clone()).await.is_err());assert!(leader.read_root_recovery_actor(route,recovery_admin,d,clock.clone()).await.is_ok());
  drop(fresh);drop(wrong);drop(leader);serving.shutdown().await.unwrap();

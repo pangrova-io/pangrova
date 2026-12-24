@@ -20,12 +20,27 @@ pub(crate) async fn prepare(raft:&openraft::Raft<MetaConfig,StateMachine>,signed
  if deadline.absolute_deadline()!=intent.absolute_deadline{return Err(ReadFailure::PermissionDenied)}
  let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,cluster,group,applied,now|{
   if now<intent.not_before||now>=intent.absolute_deadline{return Ok(Err(ReadFailure::PermissionDenied))}
-  let command=RootEmergencyCommand{canonical_body:signed.canonical_body,operator_key:signed.operator_key,signature:signed.detached_signature,presented_certificate_sha256:presented,observed_at:now,archive_evidence:None};
+  let mut command=RootEmergencyCommand{canonical_body:signed.canonical_body,operator_key:signed.operator_key,signature:signed.detached_signature,presented_certificate_sha256:presented,observed_at:now,archive_evidence:None};
   if intent.route.scope_id!=ROOT_DIRECTORY_SCOPE||intent.route.group_id!=group||intent.route.cluster_incarnation!=cluster{return Ok(Err(ReadFailure::StaleRoute))}
   // Same canonical deterministic preimages, with no hypothetical applied
   // LogId or write batch. Nonempty cold authority must be explicitly
   // qualified by the original archive owner; no guessed absence.
-  match meta_state_machine::root_emergency_apply::prepare_current_emergency(view,selected.generation,applied,&command,presented,inner.entry_limits.membership,inner.crypto_provider()?)?{
+  use meta_state_machine::root_emergency_apply::{prepare_current_emergency,EmergencyPreflight as Selected};
+  let mut preflight=prepare_current_emergency(view,selected.generation,applied,&command,presented,inner.entry_limits.membership,inner.crypto_provider()?)?;
+  // A genuine hot miss requires canonical nonmembership even when the
+  // selected original archive is empty. The first preflight has already
+  // verified the original pinned operator signature, exact current root,
+  // presented new TLS leaf, membership and clock before reaching this
+  // branch. Reuse that same selected cut and canonical proof parser.
+  // Nonempty archives still need their real immutable provider witness.
+  if matches!(preflight,Selected::ArchiveUnavailable){
+   let(root,limits)=super::root_control_read::archive_cut(inner,view,selected,applied)?;
+   if root.count==0{
+    command.archive_evidence=Some(root.empty_admission_evidence(limits).map_err(err)?);
+    preflight=prepare_current_emergency(view,selected.generation,applied,&command,presented,inner.entry_limits.membership,inner.crypto_provider()?)?;
+   }
+  }
+  match preflight{
    meta_state_machine::root_emergency_apply::EmergencyPreflight::ExactReplay(receipt)=>Ok(Ok(EmergencyPreflight::Known(OriginalEmergencyReceipt{receipt,observed_applied:applied}))),
    meta_state_machine::root_emergency_apply::EmergencyPreflight::ReadyForProposal=>Ok(Ok(EmergencyPreflight::New(command))),
    meta_state_machine::root_emergency_apply::EmergencyPreflight::Rejected(_)=>Ok(Err(ReadFailure::PermissionDenied)),

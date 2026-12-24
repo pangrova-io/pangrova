@@ -696,7 +696,7 @@ pub(crate) mod tests{
   // Explicit local fixture provider owns only the exact immutable refs and
   // bytes. The production private verification + final acknowledgement code
   // above is reused; no fabricated release marker or selector write.
-  let clock=FixtureClock(t(4));let deadline=ReadDeadline::start(t(4),t(20)).unwrap();
+  let clock=FixtureClock(t(4));let deadline=ReadDeadline::start_recovery(t(4),t(20),std::time::Duration::from_secs(60)).unwrap();
   let mut acks=Vec::with_capacity(states.len());
   for (state,p) in states.iter().zip(&places){
    let local_facts=facts_completed(state,p,t(4),member).await.unwrap();
@@ -831,7 +831,7 @@ pub(crate) mod tests{
   let updated=|r|assert!(matches!(r,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Updated{..},..}),"{r:?}");
   let object=|v:&meta_protocol::immutable_root_ref::ImmutableObjectTarget,version:&str|ImmutableObjectRef{provider:v.provider,scope_sha256:v.scope_sha256,object_key:v.object_key.clone(),version_id:version.into(),size_bytes:v.size_bytes,content_sha256:v.content_sha256};
   let retention=|o:&ImmutableObjectRef|FixedRetentionEvidence::from_provider_observation(o,now,required,retained,i64::MAX as u64).unwrap();
-  let clock=FixtureClock(now);let deadline=ReadDeadline::start(now,deadline_at).unwrap();
+  let clock=FixtureClock(now);let deadline=ReadDeadline::start_recovery(now,deadline_at,std::time::Duration::from_secs(60)).unwrap();
   let pending_facts=facts(sm,place,now,member).await.unwrap();assert_eq!(pending_facts.local_grant_identities(place).unwrap().len(),expected_count);let captured=pending_facts.applied.index;
   let (manifest2,content2)={let records=sm.qualification_records().await.unwrap();let membership=sm.applied_state().await.unwrap().1;let mut portable=sm.fixture_snapshot(Some(super::super::snapshot_admin_qualification::id(captured)),membership,records).await.unwrap();let m=portable.snapshot.manifest().to_vec();let mut content=Vec::new();portable.snapshot.read_handle().unwrap().read_to_end(&mut content).unwrap();(m,content)};
   let places=std::iter::once(place.clone()).chain(copies.iter().map(|(p,_)|p.clone())).collect::<Vec<_>>();
@@ -892,7 +892,15 @@ pub(crate) mod tests{
    let r=apply_replicated(&states,entries,next,TypedCommand::SnapshotInstallGrant(GrantSnapshotInstallCommand::new(i,now,1).unwrap())).await;assert!(matches!(r,TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{..},..}),"actual pending maintenance grant {r:?}");next+=1;}
   }
   assert_eq!(db.read(Family::State,&group_recovery_floor_key(g).unwrap()).unwrap().unwrap(),prior_raw);
-  drop(states);let deadline_at=meta_protocol::state_model::plus_millis(now,1000).unwrap();
+  drop(states);
+  // The real multi-voter recovery workflow owns one bounded original deadline,
+  // not the five-second ordinary read gate or a one-second fixture constant.
+  // Preserve every selected wall bound of the original current root owner.
+  let anchor_key=state_model::anchor_key(g,ROOT_DIRECTORY_SCOPE,meta_protocol::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID).unwrap();
+  let(_,anchor)=state_model::AnchorState::decode(&db.read(Family::State,&anchor_key).unwrap().unwrap()).unwrap();
+  assert_eq!(anchor.anchor.fencing_token,root.actor.actor.fencing_token);
+  let deadline_at=meta_protocol::state_model::plus_millis(now,60_000).unwrap().min(anchor.anchor.expires_at).min(role_expiry).min(required);
+  assert!(deadline_at>now);
   let (backup,completed_at,acks,next,manifest,content)=finish_group_backup_fixture(db,sm,place,copies,entries,member,snapshot,root,now,deadline_at,required,retained,root.active_scopes.len(),known_objects).await;
   let states=std::iter::once(&*sm).chain(copies.iter().map(|(_,s)|&**s)).collect::<Vec<_>>();let proof=FloorAdvanceReleaseProof{pending,completed_at,backup:backup.clone(),acks};let mut bad=proof.clone();bad.acks[0].complete_grant_roster_sha256=[99;32];let command=|p|TypedCommand::FloorAdvance(FloorAdvanceCommand::new(root.route.clone(),now,&root.actor,&FloorAdvanceAction::Release(p)).unwrap());
   assert!(matches!(apply_replicated(&states,entries,next,command(bad)).await,TypedResponse::RootRetentionRejected{..}));assert_eq!(db.read(Family::State,&group_recovery_floor_key(g).unwrap()).unwrap().unwrap(),prior_raw);
@@ -1031,12 +1039,12 @@ pub(crate) mod tests{
   let mut store=StoreAdapter::<MetaConfig,_>::open(db.clone(),CanonicalLogCodec::new(entry),limits,permits.clone()).await.unwrap();
   let context=|provider:FixtureRecoveryProvider|GroupRecoveryRuntime{placement:place.clone(),clock:Arc::new(FixtureClock(t(170))),crypto:crypto.clone(),authority:Arc::new(provider),local:root.local.clone(),recovery_timeout:std::time::Duration::from_secs(60)};
   store.arm_live(&sm,LiveHorizon::new(10_000,100).unwrap(),context(lowered)).await.unwrap();
-  let deadline=ReadDeadline::start(t(170),t(180)).unwrap();
+  let deadline=ReadDeadline::start_recovery(t(170),t(180),std::time::Duration::from_secs(60)).unwrap();
   let plan=sm.plan_floor_hydration(deadline).await.unwrap().unwrap();assert!(plan.execute().await.is_err());assert!(sm.get_current_snapshot().await.unwrap().is_none());drop(store);drop(sm);drop(db);
   db=GroupDb::open_existing(&dir,&super::super::physical_identity(&place).unwrap(),batch).unwrap();
   let mut sm=StateMachine::claim(db.clone(),batch,entry,apply,snapshot,runtime,permits.clone(),&place,crypto.clone()).await.unwrap();
   let mut store=StoreAdapter::<MetaConfig,_>::open(db.clone(),CanonicalLogCodec::new(entry),limits,permits).await.unwrap();store.arm_live(&sm,LiveHorizon::new(10_000,100).unwrap(),context(provider)).await.unwrap();
-  let plan=sm.plan_floor_hydration(ReadDeadline::start(t(170),t(180)).unwrap()).await.unwrap().unwrap();let prepared=plan.execute().await.unwrap();sm.publish_floor_hydration(prepared).await.unwrap();
+  let plan=sm.plan_floor_hydration(ReadDeadline::start_recovery(t(170),t(180),std::time::Duration::from_secs(60)).unwrap()).await.unwrap().unwrap();let prepared=plan.execute().await.unwrap();sm.publish_floor_hydration(prepared).await.unwrap();
   assert_eq!(sm.applied_state().await.unwrap().0,Some(last));assert_eq!(sm.get_current_snapshot().await.unwrap().unwrap().meta.last_log_id,Some(crate::codec::log_to_library(root.floor.floor())));
   let historical=store.get_log_state().await.unwrap();assert!(store.purge(crate::codec::log_to_library(root.floor.floor())).await.is_err());let unchanged=store.get_log_state().await.unwrap();assert_eq!(unchanged.last_purged_log_id,historical.last_purged_log_id);assert_eq!(unchanged.last_log_id,historical.last_log_id);
  }
@@ -1068,7 +1076,7 @@ pub(crate) mod tests{
   assert!(crate::codec::log_from_library(&next).at_or_before(root.floor.floor()));
   // Real hydration of the exact original immutable fixture bytes via
   // the ordinary production selection owner; never a synthetic selector.
-  let plan=sm.plan_floor_hydration(ReadDeadline::start(t(4),t(20)).unwrap()).await.unwrap().unwrap();
+  let plan=sm.plan_floor_hydration(ReadDeadline::start_recovery(t(4),t(20),std::time::Duration::from_secs(60)).unwrap()).await.unwrap().unwrap();
   let prepared=plan.execute().await.unwrap();sm.publish_floor_hydration(prepared).await.unwrap();
   let mut outgoing=sm.get_current_snapshot().await.unwrap().unwrap().snapshot.prepare_transfer(snapshot.max_stream_bytes,16).unwrap();
   assert_eq!(outgoing.next_chunk().unwrap().unwrap().0,0);

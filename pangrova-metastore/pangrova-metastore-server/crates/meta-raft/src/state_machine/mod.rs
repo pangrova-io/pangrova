@@ -3,6 +3,8 @@ mod snapshot_lifecycle;
 mod snapshot_install_data;
 pub use snapshot_install_data::{SnapshotAdvertisementSource,SnapshotData,SnapshotArchiveAuthority,SnapshotArchiveSession,SnapshotGrantIdentity};
 pub use snapshot_lifecycle::{StateMachine,SnapshotBuilder,SnapshotRuntimeLimits};
+#[cfg(test)]
+pub(crate) use snapshot_lifecycle::qualification_grant_batch_bytes;
 pub use meta_state_machine::ApplyLimits;
 pub(crate) use snapshot_lifecycle::{physical_identity,StartupStateReader,SnapshotReceiver,SnapshotReceive};
 

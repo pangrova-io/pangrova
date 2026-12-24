@@ -17,10 +17,15 @@ async fn actual_released_root_log_ceiling_and_legacy_overcap_reopen(){
  let temp=tempfile_path();let _cleanup=FixtureDirectory(temp.clone());let dir=GroupDirectory::new(&temp,std::ffi::OsStr::new("db")).unwrap();
  let place=GroupPlacementIdentity{cluster_incarnation:b"root-continuous-log".to_vec(),group_id:b"root".to_vec(),node_id:1,storage_generation:1};
  let member=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
- let features=1|4|8|64|128;let batch=BatchLimits::new(512,4096,3*1024*1024,32*1024*1024).unwrap();
+ let features=1|4|8|64|128;
  let entry=EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership:member,supported_features:features};
  let apply=ApplyLimits{max_anchors:8,max_receipt_bytes:32768,scan_records:16,scan_bytes:4*1024*1024};
  let snapshot=SnapshotLimits{membership:member,supported_features:features,max_manifest_bytes:8192,max_records:512,max_stream_bytes:16*1024*1024,max_key_bytes:2039,max_value_bytes:3*1024*1024};
+ // Root fixture signs two available scopes. Derive the actual selector's
+ // complete bounded compare/mutation bytes from the same production check.
+ let required=crate::state_machine::qualification_grant_batch_bytes(snapshot,512,4096,3*1024*1024,2,128*1024*1024).unwrap();
+ assert!(required>32*1024*1024,"previous fixture must reject exact selector roster");
+ let batch=BatchLimits::new(512,4096,3*1024*1024,required).unwrap();
  let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:4*1024*1024,artifact_files:16,artifact_bytes:64*1024*1024,max_inactive_records:1024,max_inactive_bytes:32*1024*1024,gc_records:16,gc_bytes:4*1024*1024,uniqueness_records:512,uniqueness_bytes:16*1024*1024};
  let limits=StoreLimits{batch,max_entries:128,max_bytes:64*1024*1024,page_entries:64,page_bytes:4*1024*1024,recovery_timeout:Duration::from_secs(60)};
  let permits=Arc::new(Semaphore::new(2));let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());

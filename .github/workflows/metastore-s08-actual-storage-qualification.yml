@@ -181,7 +181,16 @@ jobs:
                 state_machine::native_qualification::actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack \
                 state_machine::native_qualification::actual_colocated_root_admin_issue_grant_and_revoke_prior_authority \
                 state_machine::archive_positive_native_qualification::actual_archive_safety_is_independent_of_replica_local_snapshot_selection \
-                store_adapter::continuous_retention_qualification::actual_released_root_log_ceiling_and_legacy_overcap_reopen; do
+                store_adapter::continuous_retention_qualification::actual_released_root_log_ceiling_and_legacy_overcap_reopen \
+                state_machine::read_index_qualification::actual_three_replica_readindex_same_state_and_partition \
+                state_machine::root_recovery_local::tests::actual_invalidated_recovery_floor_reopens_prior_purged_prefix_without_new_purge \
+                state_machine::root_recovery_local::tests::actual_prior_floor_cold_restart_near_expiry_preserves_original_horizon \
+                state_machine::root_recovery_local::tests::actual_root_backup_selected_original_role_grants_and_one_shot_stage \
+                state_machine::root_recovery_local::tests::actual_source_pending_one_renew_reserved_and_unknown_never_replayed \
+                state_machine::worker_state_native_qualification::actual_worker_lifecycle_common_receipt_conflicts_snapshot_reopen \
+                state_machine::worker_state_native_qualification::worker_watch_native_qualification::actual_watch_complete_list_dense_pages_and_compaction_resync \
+                store_adapter::official_suite::concrete::actual_streamed_snapshot_exact_bytes_and_original_local_selection \
+                store_adapter::official_suite::concrete::actual_unmodified_official_openraft_storage_suite; do
                 diagnostic_name="${test_name##*::}"
                 (cd "$STORE/crates/meta-raft" && timeout 180s "$actual_raft_test" "$test_name" --exact --nocapture --test-threads=1) > "$diagnostic_dir/$diagnostic_name.log" 2>&1
                 diagnostic_status=$?
