@@ -17,6 +17,7 @@ import org.pangrova.table.maintenance.TableControlMaintenanceService;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergCompactionRecoveryRetirement;
+import org.pangrova.persistence.workflow.api.maintenance.IcebergCompactionRecoveryRetirement;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergCompactionSuccessor;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
@@ -85,7 +86,7 @@ class IcebergCompactionSuccessorIntegrationTest {
         assertThat(anchors.yield(previous)).isTrue();
         var claim = anchors.claimExpired(previous.ownerId(), UUID.randomUUID().toString(), TTL, 256).stream()
                 .filter(next -> previous.executionId().equals(next.executionId())).findFirst().orElseThrow();
-        var retirement = new JdbcIcebergCompactionRecoveryRetirement(db);
+        IcebergCompactionRecoveryRetirement retirement = new JdbcIcebergCompactionRecoveryRetirement(db);
         assertThat(retirement.awaitsPublication(claim)).isTrue();
         assertThat(retirement.confirmTerminal(claim)).isFalse();
         var leases = new JdbcDistributedLease(db);

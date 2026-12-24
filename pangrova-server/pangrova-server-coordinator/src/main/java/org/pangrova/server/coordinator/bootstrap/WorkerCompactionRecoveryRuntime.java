@@ -2,18 +2,18 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergCompactionRecoveryRetirement;
+import org.pangrova.persistence.workflow.api.maintenance.IcebergCompactionRecoveryRetirement;
 import org.pangrova.server.coordinator.bootstrap.enums.CompactionVisit;
 
 /** Routes maintenance claims before the ordinary SQL owner can release an apparently idle execution. */
 final class WorkerCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.CompactionRecovery {
     private final HighAvailabilityCoordinationService coordination;
-    private final JdbcIcebergCompactionRecoveryRetirement iceberg;
+    private final IcebergCompactionRecoveryRetirement iceberg;
     private final PaimonCompactionRecoveryRuntime paimon;
     private volatile boolean serving;
 
     WorkerCompactionRecoveryRuntime(HighAvailabilityCoordinationService coordination,
-            JdbcIcebergCompactionRecoveryRetirement iceberg, PaimonCompactionRecoveryRuntime paimon) {
+            IcebergCompactionRecoveryRetirement iceberg, PaimonCompactionRecoveryRuntime paimon) {
         this.coordination = coordination;
         this.iceberg = iceberg;
         this.paimon = paimon;

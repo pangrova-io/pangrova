@@ -1281,7 +1281,7 @@ artifacts:
     moduleName: org.pangrova.persistence.workflow.api
     packageRoots: [org.pangrova.persistence.workflow.api]
     exports: [org.pangrova.persistence.workflow.api]
-    allowedImports: [pangrova-metadata-api, pangrova-common, pangrova-security-api, pangrova-table, pangrova-file, pangrova-metastore-file-api, pangrova-query]
+    allowedImports: [pangrova-metadata-api, pangrova-common, pangrova-security-api, pangrova-table, pangrova-file, pangrova-metastore-file-api, pangrova-query, pangrova-execution-api]
     forbiddenImports: [pangrova-metadata-catalog, pangrova-coordination-control, pangrova-worker, pangrova-server-coordinator, pangrova-planner]
     providers: {}
 

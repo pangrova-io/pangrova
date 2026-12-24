@@ -3292,6 +3292,7 @@ artifacts:
       - org.pangrova.persistence.workflow.api.security
     pomDependencies:
       pangrova-common: compile
+      pangrova-execution-api: compile
       pangrova-file: compile
       pangrova-metadata-api: compile
       pangrova-metastore-file-api: compile
@@ -3301,6 +3302,7 @@ artifacts:
     imports:
       main:
         - pangrova-common
+        - pangrova-execution-api
         - pangrova-file
         - pangrova-metadata-api
         - pangrova-metastore-file-api
