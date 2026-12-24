@@ -1074,6 +1074,39 @@ TEST(ParseTaskConfigTest, RejectsMissingAttemptFenceAndDeadline) {
   EXPECT_THROW(parseTaskConfig(serializeRaw(missing_deadline)), std::runtime_error);
 }
 
+TEST(ParseTaskConfigTest, NamedSchemaPromotionUsesExactTargetIdentity) {
+  auto request = validRequest();
+  auto* split = addFileSplit(request);
+  auto* evolution = split->mutable_file_detail()->mutable_schema_evolution();
+  auto* mapping = evolution->add_column_mappings();
+  mapping->set_source_field_id(3);
+  mapping->set_target_field_id(29);
+  mapping->set_source_name("old_col");
+  mapping->set_target_name("new_col");
+  auto* promotion = evolution->add_type_promotions();
+  promotion->set_field_id(29);
+  promotion->set_source_type("INTEGER");
+  promotion->set_target_type("BIGINT");
+  promotion->set_column_name("new_col");
+
+  auto config = parseTaskConfig(serializeRaw(request));
+  ASSERT_EQ(config.splits.front().type_promotions.size(), 1);
+  EXPECT_EQ(config.splits.front().type_promotions.front().field_id, 29);
+  EXPECT_EQ(config.splits.front().type_promotions.front().column_name, "new_col");
+  auto unnamed = request;
+  unnamed.mutable_splits(0)->mutable_file_detail()->mutable_schema_evolution()
+      ->mutable_type_promotions(0)->clear_column_name();
+  EXPECT_THROW(parseTaskConfig(serializeRaw(unnamed)), std::invalid_argument);
+  auto mismatched = request;
+  mismatched.mutable_splits(0)->mutable_file_detail()->mutable_schema_evolution()
+      ->mutable_type_promotions(0)->set_field_id(3);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(mismatched)), std::invalid_argument);
+  auto duplicate = request;
+  auto* dupe = duplicate.mutable_splits(0)->mutable_file_detail()->mutable_schema_evolution();
+  *dupe->add_type_promotions() = dupe->type_promotions(0);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(duplicate)), std::invalid_argument);
+}
+
 TEST(ParseTaskConfigTest, ParsesGenericDataSplitAndTypedFileDetail) {
   auto request = validRequest();
   auto* split = addFileSplit(request);

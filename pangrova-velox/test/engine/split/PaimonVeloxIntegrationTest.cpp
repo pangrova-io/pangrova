@@ -260,9 +260,10 @@ TEST_F(PaimonVeloxIntegrationTest, SchemaEvolution) {
   split.column_mappings.push_back(
       ColumnMappingConfig{1, 2, "old_col", "new_col"});
   TypePromotionConfig tp;
-  tp.field_id = 1;
+  tp.field_id = 2;
   tp.source_type = "INTEGER";
   tp.target_type = "BIGINT";
+  tp.column_name = "new_col";
   split.type_promotions.push_back(tp);
 
   EXPECT_EQ(split.column_mappings.size(), 1);

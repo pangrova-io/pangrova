@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdexcept>
+#include "engine/split/SchemaEvolutionContract.h"
 #include "engine/merge/MergeReader.h"
 #include "engine/velox/connector/SchemaEvolution.h"
 
@@ -13,6 +14,7 @@ class PhysicalFileSchema final {
       std::vector<split::ColumnMappingConfig> mappings,
       std::vector<split::TypePromotionConfig> promotions)
       : target_(std::move(target)), mappings_(std::move(mappings)), promotions_(std::move(promotions)) {
+    split::requireNamedTypePromotions(promotions_, mappings_);
     std::vector<std::string> physical_names;
     std::vector<facebook::velox::TypePtr> physical_types;
     auto logical_types = target_->children();

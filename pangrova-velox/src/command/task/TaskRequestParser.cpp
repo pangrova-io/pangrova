@@ -48,6 +48,7 @@
 #include "engine/shuffle/ShuffleTransferLimits.h"
 #include "engine/split/PaimonLocalFileUri.h"
 #include "engine/split/SplitConfig.h"
+#include "engine/split/SchemaEvolutionContract.h"
 
 #include "pangrova/protocol/v2/connector.pb.h"
 #include "pangrova/protocol/v2/task.pb.h"
@@ -717,6 +718,7 @@ void parseSchemaEvolution(
     parsed.column_name = promotion.column_name();
     config.type_promotions.push_back(std::move(parsed));
   }
+  split::requireNamedTypePromotions(config.type_promotions, config.column_mappings);
 }
 
 // The common attempt validator enforces the signed range. The first durable attempt is zero.

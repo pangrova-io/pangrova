@@ -336,10 +336,8 @@ public record IcebergSplit(
             var builder = org.pangrova.protocol.v2.TypePromotion.newBuilder()
                     .setFieldId(tp.fieldId())
                     .setSourceType(tp.sourceType())
-                    .setTargetType(tp.targetType());
-            if (!tp.columnName().isEmpty()) {
-                builder.setColumnName(tp.columnName());
-            }
+                    .setTargetType(tp.targetType())
+                    .setColumnName(tp.columnName());
             evoBuilder.addTypePromotions(builder.build());
         }
     }
