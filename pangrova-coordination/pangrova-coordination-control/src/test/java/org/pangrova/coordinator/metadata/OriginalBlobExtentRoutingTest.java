@@ -1,11 +1,31 @@
 package org.pangrova.coordinator.metadata;
 
+import com.google.protobuf.ByteString;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.Checksum;
+import java.util.List;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class OriginalBlobExtentRoutingTest {
+    private static final String INTENT = Sha256Digests.sha256Hex("direct create");
+    private static final String SCOPE = Sha256Digests.sha256Hex("provider scope");
+    private static final ByteString SCHEMA = digest("schema");
+    private static final CatalogExecutionBinding CATALOG = CatalogExecutionBinding.newBuilder()
+            .setCatalogName("lake").setConnectorProvider("lance").setCatalogIncarnationId("incarnation")
+            .setCatalogRevision(3).setConfigurationFingerprint(checksum(digest("configuration"))).build();
+
     @Test
     void legacyEagerMayConvertOnlyBeforeOriginalEnrollment() {
         assertThat(WorkerNativeDatasetControl.selectOriginalBlobExtent(0, false, true, false)).isFalse();
@@ -42,5 +62,49 @@ class OriginalBlobExtentRoutingTest {
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> WorkerNativeDatasetControl.selectOriginalBlobExtent(3, false, true, true))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void signedVersionZeroReservationUsesExactFirstAcceptedRoleAndNeverDowngradesEnrolledCreate() {
+        for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
+            var reservation = reservation(provider);
+            var creation = org.pangrova.protocol.catalog.LanceBlobExtentProfile.genesis(reservation, CATALOG);
+            var signed = new LanceBlobExtentQualification(
+                    "a".repeat(64), "b".repeat(64), LanceBlobExtentQualification.cohort(creation));
+            assertThat(signed.matches(accepted(reservation))).isTrue();
+            assertThat(WorkerNativeDatasetControl.qualifiedOriginalBlobExtent(
+                    reservation, CATALOG, Optional.of(signed))).contains(signed);
+            assertThat(WorkerNativeDatasetControl.qualifiedOriginalBlobExtent(
+                    reservation, CATALOG, Optional.empty())).isEmpty();
+            var other = new LanceBlobExtentQualification("a".repeat(64), "b".repeat(64),
+                    "LANCE:" + provider.name() + ":BLOB_EXTENT_ABI49_V1:" + "c".repeat(64));
+            assertThat(WorkerNativeDatasetControl.qualifiedOriginalBlobExtent(
+                    reservation, CATALOG, Optional.of(other))).isEmpty();
+            assertThatThrownBy(() -> WorkerNativeDatasetControl.selectOriginalBlobExtent(
+                    2, false, true, false)).isInstanceOf(IllegalStateException.class);
+            assertThat(WorkerNativeDatasetControl.selectOriginalBlobExtent(0, false, true, true)).isTrue();
+        }
+    }
+
+    private static SourcePublicationReservation reservation(StorageType provider) {
+        String uri = provider.name().toLowerCase(java.util.Locale.ROOT) + "://bucket/db/t";
+        var base = new SourceTableState(new SourceTableKey("tenant", new SchemaTableName("db", "media")),
+                "table", uri, 9, 1, 0, 0, SCHEMA.toByteArray(), new byte[]{1});
+        return new SourcePublicationReservation(base, "execution", INTENT, "_pangrova/prepared/" + INTENT + ".manifest",
+                Optional.empty(), SCOPE, SourcePublicationReservation.WINNER_CHECKSUM_V3);
+    }
+
+    private static AcceptedSourceSnapshot accepted(SourcePublicationReservation reservation) {
+        return new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "incarnation", 3),
+                "tenant", "table", 9, reservation.base().datasetUri(), 1, reservation.manifestRelativePath(),
+                digest("manifest").toByteArray(), SCHEMA.toByteArray(), 64, "V2", INTENT, 3, SCOPE);
+    }
+
+    private static ByteString digest(String value) {
+        return ByteString.fromHex(Sha256Digests.sha256Hex(value));
+    }
+
+    private static Checksum checksum(ByteString value) {
+        return Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256).setDigest(value).build();
     }
 }

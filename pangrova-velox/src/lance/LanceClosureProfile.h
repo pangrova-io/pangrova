@@ -46,7 +46,7 @@ inline bool legacy(const protocol::v2::LanceBlobAppendBase& value) {
 inline bool legacy(const protocol::v2::LanceBlobStageInputRequest& value) {
   const auto& allocation = value.allocation();
   return value.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_LEGACY &&
-      (!value.has_append_base() || legacy(value.append_base())) &&
+      !value.has_create_reservation() && (!value.has_append_base() || legacy(value.append_base())) &&
       (!allocation.has_retained_media() || legacy(allocation.retained_media().selection())) &&
       (!allocation.has_retained_file() || legacy(allocation.retained_file().source_snapshot()));
 }
@@ -55,7 +55,7 @@ inline bool legacy(const protocol::v2::LanceBlobStageInputRequest& value) {
 // its actual creating-member provenance. Other P2 parents stay closed here.
 inline bool firstExtentMigration(const protocol::v2::LanceBlobStageInputRequest& value) {
   if (value.closure_profile() != protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK ||
-      !value.has_append_base() || value.allocation().has_retained_media() ||
+      !value.has_append_base() || value.has_create_reservation() || value.allocation().has_retained_media() ||
       value.allocation().has_retained_file()) return false;
   auto parent = value.append_base();
   if (parent.legacy_origins_size() == 0 ||
@@ -91,8 +91,21 @@ inline bool successorWitness(const protocol::v2::LanceBlobAppendBase& base,
 
 inline bool extentSuccessor(const protocol::v2::LanceBlobStageInputRequest& value) {
   return value.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
-      value.has_append_base() && successorParent(value.append_base()) &&
+      value.has_append_base() && !value.has_create_reservation() && successorParent(value.append_base()) &&
       !value.allocation().has_retained_media() && !value.allocation().has_retained_file();
+}
+
+inline bool createReservation(const protocol::v2::SourcePublicationReservation& value) {
+  return value.GetReflection()->GetUnknownFields(value).empty() && !value.has_base_snapshot() &&
+      !value.table_id().empty() && value.table_generation() > 0 && !value.tenant_id().empty() &&
+      !value.manifest_relative_path().empty() && value.exact_revision_scope_sha256().size() == 32;
+}
+
+inline bool extentCreate(const protocol::v2::LanceBlobStageInputRequest& value) {
+  return value.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
+      value.has_create_reservation() && createReservation(value.create_reservation()) && !value.has_append_base() &&
+      value.has_allocation() && !value.allocation().has_retained_media() && !value.allocation().has_retained_file() &&
+      value.rows() > 0 && value.rows() <= 4096 && value.winners_size() > 0;
 }
 
 inline bool legacy(const protocol::v2::LanceBlobStageControlRequest& value) {
@@ -118,7 +131,7 @@ inline bool legacy(const protocol::v2::LanceBlobCandidateObserveRequest& value) 
   const auto& selection = value.selection();
   return legacy(value.stage()) && legacy(selection.inventory()) &&
       selection.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_LEGACY &&
-      !selection.has_extent_pack() && (!selection.has_append_base() || legacy(selection.append_base())) &&
+      !selection.has_create_reservation() && !selection.has_extent_pack() && (!selection.has_append_base() || legacy(selection.append_base())) &&
       (!selection.has_retained_media() || legacy(selection.retained_media().selection())) &&
       (!selection.has_retained_file() || legacy(selection.retained_file().source_snapshot()));
 }
@@ -130,7 +143,7 @@ inline bool firstExtentObserver(const protocol::v2::LanceBlobCandidateObserveReq
   if (stage.closure_profile() != protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK ||
       selection.closure_profile() != stage.closure_profile() || inventory.closure_profile() != stage.closure_profile() ||
       stage.has_input() || stage.has_extent_finalize() || stage.has_extent_successor_witness() ||
-      !selection.has_append_base() ||
+      !selection.has_append_base() || selection.has_create_reservation() ||
       !selection.has_extent_pack() || selection.has_segment_manifest() || selection.has_retained_media() ||
       selection.has_retained_file() || !inventory.has_producer_extent_root() ||
       inventory.members_size() < 4 || inventory.members_size() > 259 ||
@@ -151,12 +164,33 @@ inline bool extentSuccessorObserver(const protocol::v2::LanceBlobCandidateObserv
   return stage.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
       selection.closure_profile() == stage.closure_profile() && inventory.closure_profile() == stage.closure_profile() &&
       !stage.has_input() && !stage.has_extent_finalize() && stage.has_extent_successor_witness() &&
-      selection.has_append_base() && successorWitness(base, stage.extent_successor_witness()) &&
+      selection.has_append_base() && !selection.has_create_reservation() && successorWitness(base, stage.extent_successor_witness()) &&
       selection.has_extent_pack() && !selection.has_segment_manifest() && !selection.has_retained_media() &&
       !selection.has_retained_file() && inventory.has_producer_extent_root() &&
       inventory.producer_extent_root().parent_pack_sha256() == base.extent_root().pack_sha256() &&
       inventory.rows() > base.rows() && inventory.rows() <= (1ULL << 32) && inventory.rows() - base.rows() <= 4096 &&
       inventory.members_size() >= 4 && inventory.members_size() <= 259 &&
+      inventory.members(inventory.members_size() - 1).role() == protocol::v2::LanceBlobStageInventory::Member::EXTENT_PACK;
+}
+
+inline bool extentCreateObserver(const protocol::v2::LanceBlobCandidateObserveRequest& value) {
+  const auto& stage = value.stage();
+  const auto& selection = value.selection();
+  const auto& inventory = selection.inventory();
+  const auto& reservation = selection.create_reservation();
+  return stage.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
+      selection.closure_profile() == stage.closure_profile() && inventory.closure_profile() == stage.closure_profile() &&
+      !stage.has_input() && !stage.has_extent_finalize() && !stage.has_extent_successor_witness() &&
+      selection.has_create_reservation() && createReservation(reservation) && !selection.has_append_base() &&
+      reservation.tenant_id() == stage.security().tenant_id() &&
+      reservation.exact_revision_scope_sha256() == stage.exact_revision_scope_sha256() &&
+      selection.has_manifest() && selection.manifest().relative_path() == reservation.manifest_relative_path() &&
+      selection.has_extent_pack() && !selection.has_segment_manifest() && !selection.has_retained_media() &&
+      !selection.has_retained_file() && inventory.has_producer_extent_root() && inventory.version() == 1 &&
+      inventory.producer_extent_root().version() == 1 && inventory.producer_extent_root().rows() == inventory.rows() &&
+      inventory.producer_extent_root().source_scope_sha256().size() == 32 &&
+      inventory.producer_extent_root().parent_pack_sha256().empty() && !inventory.has_producer_segment_seal() &&
+      !inventory.has_producer_tree_seal() && inventory.rows() > 0 && inventory.rows() <= 4096 && inventory.members_size() >= 4 && inventory.members_size() <= 259 &&
       inventory.members(inventory.members_size() - 1).role() == protocol::v2::LanceBlobStageInventory::Member::EXTENT_PACK;
 }
 

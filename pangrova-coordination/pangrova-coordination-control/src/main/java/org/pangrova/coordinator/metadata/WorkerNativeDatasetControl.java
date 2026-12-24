@@ -77,6 +77,7 @@ import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
 import org.pangrova.connector.api.metadata.SourceScalarIndexIntent;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
+import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec;
 import org.pangrova.protocol.source.SourceCleanupCodec;
@@ -3740,12 +3741,19 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         long retainedBytes = 0;
         boolean eagerInput;
         boolean typedBase;
+        boolean creation = reservation.base().version() == 0;
         try {
             var original = WriteOutputBinding.parseFrom(intent.writeOutputBinding()).getLance();
             if (!catalogBinding().equals(original.getCatalog())
                     || !security(session).getTenantId().equals(intent.tenantId())
                     || !reservation.executionId().equals(intent.queryId())
-                    || !reservation.fingerprint().equals(intent.commitFingerprint())) {
+                    || !reservation.fingerprint().equals(intent.commitFingerprint())
+                    || !original.getDatasetUri().equals(reservation.base().datasetUri())
+                    || original.getExpectedReadVersion() != reservation.base().version()
+                    || original.hasBaseSnapshot() != reservation.baseSnapshot().isPresent()
+                    || original.getOperation() != (creation
+                            ? org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
+                            : org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND)) {
                 throw new SecurityException("Private Blob candidate differs from original write intent");
             }
             int baseProfile = original.hasBaseSnapshot() ? original.getBaseSnapshot().getClosureProfileValue() : 0;
@@ -3755,6 +3763,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             typedBase = baseProfile == 2;
             eagerInput = !original.getOriginalInputAllocation().hasRetainedMedia()
                     && !original.getOriginalInputAllocation().hasRetainedFile();
+            if (creation && !eagerInput) {
+                throw new IllegalArgumentException("Original retained input requires its exact APPEND parent");
+            }
             if (original.getOriginalInputAllocation().hasRetainedMedia()) {
                 var retained = original.getOriginalInputAllocation().getRetainedMedia();
                 NativeLanceBlobCodec.requireOriginalInput(retained, original);
@@ -3783,9 +3794,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         // Existing profile one remains its original attempt, even if a release was installed later.
         var stages = (org.pangrova.protocol.catalog.LanceBlobStageAuthority) sourceCatalog;
         int enrollment = stages.originalClosureEnrollment(reservation);
-        var qualified = Objects.requireNonNull(dependencies.blobExtentQualification.get())
-                .filter(value -> reservation.baseSnapshot().isPresent()
-                        && value.matches(reservation.baseSnapshot().orElseThrow()));
+        var qualified = qualifiedOriginalBlobExtent(reservation, catalogBinding(),
+                Objects.requireNonNull(dependencies.blobExtentQualification.get()));
         Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> publication;
         if (selectOriginalBlobExtent(enrollment, typedBase, eagerInput, qualified.isPresent())) {
             publication = prepareQualifiedExtent(session, reservation, grant, dispatch, stages, enrollment, typedBase,
@@ -3794,11 +3804,28 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             publication = dispatch.dispatcher().completePublication(reservation, grant, dispatch.execution(),
                     this::blobStageEndpoint, this::independentObservationTarget, dispatch.current());
         }
-        // Only the existing catalog CAS can establish a committed source. Public
-        // managed Blob CREATE admission remains independently gated.
+        // Only the existing catalog CAS can establish a committed source.
+        // Signed CREATE and retained APPEND share this same original stage authority.
         return publication.isPresent()
                 ? new NativeWritePreparation(NativeWritePreparationOutcome.PREPARED, publication)
                 : new NativeWritePreparation(NativeWritePreparationOutcome.UNKNOWN, Optional.empty());
+    }
+
+    /** Resolve the signed source role without manufacturing an accepted version-zero snapshot. */
+    static Optional<LanceBlobExtentQualification> qualifiedOriginalBlobExtent(
+            SourcePublicationReservation reservation, CatalogExecutionBinding catalog,
+            Optional<LanceBlobExtentQualification> signed) {
+        if (reservation.baseSnapshot().isPresent()) {
+            return signed.filter(role -> role.matches(reservation.baseSnapshot().orElseThrow()));
+        }
+        if (signed.isEmpty() || reservation.receiptProtocol() != SourcePublicationReservation.WINNER_CHECKSUM_V3
+                || !Sha256Digests.isSha256Hex(reservation.exactRevisionScopeSha256())
+                || (!reservation.base().datasetUri().startsWith("s3://")
+                        && !reservation.base().datasetUri().startsWith("oss://"))) {
+            return Optional.empty();
+        }
+        var creation = LanceBlobExtentProfile.genesis(reservation, catalog);
+        return signed.filter(role -> role.matches(creation));
     }
 
     /** Select once from immutable input kind, accepted base profile and original durable enrollment. */
@@ -3862,7 +3889,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             }
         };
         current.run();
-        if (enrollment == 0) stages.enrollOriginalExtentConversion(reservation, grant);
+        if (enrollment == 0) {
+            if (reservation.base().version() == 0) {
+                stages.enrollOriginalExtentCreation(reservation, grant);
+            } else {
+                stages.enrollOriginalExtentConversion(reservation, grant);
+            }
+        }
         var frozenWitness = new java.util.concurrent.atomic.AtomicReference<LanceBlobExtentSuccessorWitness>();
         Supplier<Optional<LanceBlobExtentSuccessorWitness>> witness = () -> {
             if (!typedBase) return Optional.empty();

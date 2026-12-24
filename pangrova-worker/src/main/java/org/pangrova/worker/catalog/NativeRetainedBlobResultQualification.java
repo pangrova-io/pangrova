@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
+import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal.Genesis;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.LanceSourceClosureProfile;
@@ -50,17 +51,26 @@ public final class NativeRetainedBlobResultQualification {
                     : SourceSnapshotCodec.decode(accepted, accepted.getCatalog()));
         }
 
+        /** Direct CREATE uses the same stable signed scope, without an accepted parent. */
+        public void requireStageGenesis(Genesis creation) {
+            requireExactSource(creation.datasetUri(), creation.stableScope().toByteArray());
+        }
+
         private void requireExactSource(org.pangrova.connector.api.metadata.AcceptedSourceSnapshot source) {
+            requireExactSource(source.datasetUri(), LanceBlobExtentProfile.sourceScope(source));
+        }
+
+        private void requireExactSource(String datasetUri, byte[] stableScope) {
             String prefix;
-            if (source.datasetUri().startsWith("oss://")) {
+            if (datasetUri.startsWith("oss://")) {
                 prefix = "LANCE:OSS:";
-            } else if (source.datasetUri().startsWith("s3://")) {
+            } else if (datasetUri.startsWith("s3://")) {
                 prefix = "LANCE:S3:";
             } else {
                 throw new IllegalStateException("Original extent requires its signed object provider");
             }
             String expected = prefix + "BLOB_EXTENT_ABI49_V1:"
-                    + java.util.HexFormat.of().formatHex(LanceBlobExtentProfile.sourceScope(source));
+                    + java.util.HexFormat.of().formatHex(stableScope);
             if (!cohort.equals(expected)) {
                 throw new IllegalStateException("Retained Blob extent differs from its signed Worker source");
             }

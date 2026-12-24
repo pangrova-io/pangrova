@@ -6262,6 +6262,7 @@ file {
     field { name: "input_object_bytes" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "inputObjectBytes" }
     field { name: "append_base" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobAppendBase" json_name: "appendBase" }
     field { name: "closure_profile" number: 11 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceSourceClosureProfile" json_name: "closureProfile" }
+    field { name: "create_reservation" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SourcePublicationReservation" json_name: "createReservation" }
   }
   message_type {
     name: "LanceBlobStageControlRequest"
@@ -6340,6 +6341,7 @@ file {
     field { name: "segment_manifest" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "segmentManifest" }
     field { name: "extent_pack" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "extentPack" }
     field { name: "closure_profile" number: 12 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceSourceClosureProfile" json_name: "closureProfile" }
+    field { name: "create_reservation" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SourcePublicationReservation" json_name: "createReservation" }
   }
   message_type {
     name: "LanceBlobObserverInvocation"

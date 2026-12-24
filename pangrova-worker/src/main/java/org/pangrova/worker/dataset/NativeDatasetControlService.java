@@ -41,6 +41,7 @@ import org.pangrova.protocol.v2.ObserveSchemaMutationResult;
 import org.pangrova.protocol.source.SourceCleanupCodec;
 
 import com.google.protobuf.InvalidProtocolBufferException;
+import com.google.protobuf.ByteString;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.DatasetSchemaFingerprintRequest;
@@ -227,34 +228,32 @@ public final class NativeDatasetControlService implements AutoCloseable {
 
     private static boolean requireLocalExtentStageRole(RuntimeCommand command, Optional<ExtentEnrollment> admitted)
             throws InvalidProtocolBufferException {
-        LanceBlobStageControlRequest stage;
-        org.pangrova.protocol.v2.LanceBlobAppendBase parent = null;
-        switch (command.getCommandType()) {
-            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE, RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
-                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE, RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
-                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_FINALIZE_EXTENT,
-                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT -> {
-                stage = command.getPayload().unpack(LanceBlobStageControlRequest.class);
-                if (stage.hasInput()) parent = stage.getInput().getAppendBase();
+        var origin = extentStageOrigin(command);
+        if (origin == null) return false;
+        var stage = origin.stage();
+        if (stage.getClosureProfileValue() != 2) {
+            if (origin.creation() != null) {
+                throw new IllegalArgumentException("Original Blob CREATE extent cannot downgrade to legacy");
             }
-            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT,
-                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE,
-                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY ->
-                stage = command.getPayload().unpack(LanceBlobStageMemberRequest.class).getStage();
-            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE -> {
-                var request = command.getPayload().unpack(LanceBlobCandidateObserveRequest.class);
-                stage = request.getStage();
-                parent = request.getSelection().getAppendBase();
-            }
-            default -> {
-                return false;
-            }
+            return false;
         }
-        if (stage.getClosureProfileValue() != 2) return false;
         var role = admitted.orElseThrow(() -> new IllegalStateException(
                 "Original typed extent stage requires an independently signed ABI49 Worker"));
-        if (parent != null) {
-            role.requireStageSource(parent.getSnapshot(), parent.getClosureProfileValue() == 2);
+        boolean requiresOrigin =
+                command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE
+                || command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE;
+        if (requiresOrigin ? (origin.parent() == null) == (origin.creation() == null)
+                : origin.parent() != null || origin.creation() != null) {
+            throw new IllegalArgumentException("Original extent stage requires exactly its CREATE or APPEND origin");
+        }
+        if (origin.creation() != null) {
+            var creation = stage.hasInput()
+                    ? org.pangrova.protocol.catalog.LanceBlobExtentProfile.genesis(stage)
+                    : org.pangrova.protocol.catalog.LanceBlobExtentProfile.genesis(
+                            stage, origin.creation(), origin.physicalSchema());
+            role.requireStageGenesis(creation);
+        } else if (origin.parent() != null) {
+            role.requireStageSource(origin.parent().getSnapshot(), origin.parent().getClosureProfileValue() == 2);
         } else {
             String expectedProvider = stage.getDatasetUri().startsWith("oss://") ? "LANCE:OSS:"
                     : stage.getDatasetUri().startsWith("s3://") ? "LANCE:S3:" : "";
@@ -263,6 +262,52 @@ public final class NativeDatasetControlService implements AutoCloseable {
             }
         }
         return true;
+    }
+
+    private record ExtentStageOrigin(LanceBlobStageControlRequest stage,
+            org.pangrova.protocol.v2.LanceBlobAppendBase parent,
+            org.pangrova.protocol.v2.SourcePublicationReservation creation, ByteString physicalSchema) {}
+
+    private static ExtentStageOrigin extentStageOrigin(RuntimeCommand command)
+            throws InvalidProtocolBufferException {
+        LanceBlobStageControlRequest stage;
+        org.pangrova.protocol.v2.LanceBlobAppendBase parent = null;
+        org.pangrova.protocol.v2.SourcePublicationReservation creation = null;
+        ByteString physicalSchema = ByteString.EMPTY;
+        switch (command.getCommandType()) {
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE, RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
+                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE, RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
+                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_FINALIZE_EXTENT,
+                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT -> {
+                stage = command.getPayload().unpack(LanceBlobStageControlRequest.class);
+                if (stage.hasInput()) {
+                    var input = stage.getInput();
+                    if (input.hasAppendBase()) parent = input.getAppendBase();
+                    if (input.hasCreateReservation()) {
+                        creation = input.getCreateReservation();
+                        physicalSchema = input.getAllocation().getDatasetSchemaFenceSha256().getDigest();
+                    }
+                }
+            }
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT,
+                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE,
+                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY ->
+                stage = command.getPayload().unpack(LanceBlobStageMemberRequest.class).getStage();
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE -> {
+                var request = command.getPayload().unpack(LanceBlobCandidateObserveRequest.class);
+                stage = request.getStage();
+                var selection = request.getSelection();
+                if (selection.hasAppendBase()) parent = selection.getAppendBase();
+                if (selection.hasCreateReservation()) {
+                    creation = selection.getCreateReservation();
+                    physicalSchema = selection.getInventory().getPhysicalSchemaSha256();
+                }
+            }
+            default -> {
+                return null;
+            }
+        }
+        return new ExtentStageOrigin(stage, parent, creation, physicalSchema);
     }
 
     /** Acquires admission before buffering a bounded binary request body. */

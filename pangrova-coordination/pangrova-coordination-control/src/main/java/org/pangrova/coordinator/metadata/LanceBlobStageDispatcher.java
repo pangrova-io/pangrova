@@ -14,6 +14,7 @@ import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal;
+import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.v2.LanceSourceClosureProfile;
 import org.pangrova.protocol.catalog.LanceBlobStageRetirement;
@@ -176,8 +177,8 @@ final class LanceBlobStageDispatcher {
     }
 
     /**
-     * Explicit private first conversion. No ordinary caller selects this path; the original independent
-     * typed observer and acceptance authority must still join before any publication becomes visible.
+     * Explicit signed CREATE or retained APPEND. The original independent typed observer
+     * and acceptance authority must still join before any publication becomes visible.
      */
     Optional<ExtentPrepared> prepareExtent(SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected expected, Execution execution, LongFunction<URI> selectWorker,
@@ -190,8 +191,10 @@ final class LanceBlobStageDispatcher {
             Runnable requireCurrent, Supplier<Optional<LanceBlobExtentSuccessorWitness>> witness) {
         requireExtentTenant(reservation, execution, requireCurrent);
         var existing = authority.reopenExtentBlobStage(reservation);
-        var original = authority.originalExtentBlobInputRequest(reservation,
-                existing.map(LanceBlobStageAuthority.StageGrant::expected).orElse(expected)).request();
+        var admitted = authority.originalExtentBlobInputRequest(reservation,
+                existing.map(LanceBlobStageAuthority.StageGrant::expected).orElse(expected));
+        requireExactExtentOrigin(reservation, execution, admitted.origin());
+        var original = admitted.request();
         byte[] digest = original.sha256();
         var parentWitness = existing.isEmpty() ? witness.get() : Optional.<LanceBlobExtentSuccessorWitness>empty();
         var issued = existing.orElseGet(() -> authority.issueExtentBlobStage(reservation, expected,
@@ -316,9 +319,22 @@ final class LanceBlobStageDispatcher {
     private static void requireExtentTenant(SourcePublicationReservation reservation, Execution execution,
             Runnable requireCurrent) {
         requireCurrent.run();
-        if (reservation.base().version() <= 0
-                || !execution.security().getTenantId().equals(reservation.base().key().tenant())) {
-            throw new IllegalArgumentException("Extent first conversion differs from its original APPEND tenant");
+        if (!execution.security().getTenantId().equals(reservation.base().key().tenant())) {
+            throw new IllegalArgumentException("Extent stage differs from its original publication tenant");
+        }
+        if (reservation.base().version() == 0) {
+            LanceBlobExtentProfile.genesis(reservation, execution.catalog());
+        }
+    }
+
+    /** Both typed origins are independently reopened by the same existing write owner. */
+    private static void requireExactExtentOrigin(SourcePublicationReservation reservation, Execution execution,
+            LanceBlobExtentStageSeal.Origin origin) {
+        if (!origin.binds(reservation)
+                || (reservation.base().version() == 0
+                        ? !LanceBlobExtentProfile.genesis(reservation, execution.catalog()).equals(origin)
+                        : !(origin instanceof LanceBlobExtentStageSeal.PriorExtent))) {
+            throw new IllegalStateException("Original extent input differs from its allocated CREATE or APPEND");
         }
     }
 
@@ -458,6 +474,16 @@ final class LanceBlobStageDispatcher {
         if (proof.isEmpty()) return Optional.empty();
         LanceBlobStageRetirement.verify(issued.invocation(), proof.orElseThrow());
         var selection = authority.originalExtentCandidateSelection(reservation);
+        var selected = selection.wireSelection();
+        if (reservation.base().version() == 0) {
+            var creation = LanceBlobExtentProfile.genesis(reservation, execution.catalog());
+            if (!selected.hasCreateReservation() || selected.hasAppendBase()
+                    || !selected.getCreateReservation().equals(creation.reservation())) {
+                throw new IllegalStateException("Original extent observation differs from its CREATE reservation");
+            }
+        } else if (selected.hasCreateReservation() || !selected.hasAppendBase()) {
+            throw new IllegalStateException("Original extent observation differs from its accepted APPEND parent");
+        }
         var stage = extentRequest(reservation, issued, execution);
         witness.get().ifPresent(stage::setExtentSuccessorWitness);
         var candidate = LanceBlobCandidateObserveRequest.newBuilder().setStage(stage)

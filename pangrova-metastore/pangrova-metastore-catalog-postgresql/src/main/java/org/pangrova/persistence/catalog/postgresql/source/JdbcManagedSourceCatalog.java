@@ -5177,8 +5177,23 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override public void enrollOriginalExtentConversion(SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected expected) {
         blobStageTransaction(reservation, c -> {
-            originalExtentInput(c, reservation, expected);
+            var original = originalExtentInput(c, reservation, expected);
+            if (!(original.origin() instanceof LanceBlobExtentStageSeal.PriorExtent)) {
+                throw new IllegalArgumentException("Original extent conversion requires an accepted APPEND parent");
+            }
             JdbcSourceExactClosures.enrollExtent(c, deployment, reservation);
+            return null;
+        });
+    }
+
+    @Override public void enrollOriginalExtentCreation(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected expected) {
+        blobStageTransaction(reservation, c -> {
+            var original = originalExtentInput(c, reservation, expected);
+            if (!(original.origin() instanceof LanceBlobExtentStageSeal.Genesis)) {
+                throw new IllegalArgumentException("Original extent CREATE requires the original empty source");
+            }
+            JdbcSourceExactClosures.enrollExtentCreation(c, deployment, reservation);
             return null;
         });
     }
@@ -5286,7 +5301,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             throw new IllegalStateException("Original extent append witness requires a typed accepted parent");
         }
         var parent = JdbcLanceBlobExtentParents.original(c, reservation);
-        if (!parent.prior().equals(input.prior())
+        if (!parent.prior().equals(input.origin())
                 || !parent.closure().extentPack().root().equals(base.getExtentRoot())) {
             throw new IllegalStateException("Original extent append witness differs from actual accepted root");
         }
@@ -5348,7 +5363,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return blobStageTransaction(reservation, c -> {
             var stage = originalExtentStage(c, reservation);
             var initial = JdbcLanceBlobStages.observeExtentInitial(c, reservation, invocation,
-                    stage.input().prior(), raw);
+                    stage.input().origin(), raw);
             requireExtentRows(reservation, stage, initial.inventory());
             return initial;
         });
@@ -5363,9 +5378,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 requireExtentRows(reservation, stage, inventory);
                 if (inventory.hasProducerExtentRoot()) {
                     JdbcLanceBlobStages.verifiedExtentPrefix(c, reservation, stage.grant().invocation(),
-                            stage.input().prior());
+                            stage.input().origin());
                 } else {
-                    LanceBlobExtentStageSeal.initial(reservation, stage.grant().expected(), stage.input().prior(),
+                    LanceBlobExtentStageSeal.initial(reservation, stage.grant().expected(), stage.input().origin(),
                             inventory.toByteArray());
                 }
             }
@@ -5377,7 +5392,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             SourcePublicationReservation reservation, SourcePrepareInvocation invocation) {
         return blobStageTransaction(reservation, c -> {
             var stage = originalExtentStage(c, reservation);
-            var prefix = JdbcLanceBlobStages.verifiedExtentPrefix(c, reservation, invocation, stage.input().prior());
+            var prefix = JdbcLanceBlobStages.verifiedExtentPrefix(c, reservation, invocation, stage.input().origin());
             requireExtentRows(reservation, stage, prefix.initial().inventory());
             return new LanceBlobStageAuthority.ExtentPrefix(prefix.initial(), prefix.verified(), prefix.terminal());
         });
@@ -5387,7 +5402,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             SourcePrepareInvocation invocation, byte[] raw) {
         return blobStageTransaction(reservation, c -> {
             var stage = originalExtentStage(c, reservation);
-            var terminal = JdbcLanceBlobStages.finalizeExtent(c, reservation, invocation, stage.input().prior(), raw);
+            var terminal = JdbcLanceBlobStages.finalizeExtent(c, reservation, invocation, stage.input().origin(), raw);
             requireExtentRows(reservation, stage, terminal);
             return terminal;
         });
@@ -5397,7 +5412,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             SourcePrepareInvocation invocation, byte[] originalRetirement) {
         return blobStageTransaction(reservation, c -> {
             var stage = originalExtentStage(c, reservation);
-            return JdbcLanceBlobStages.retireExtent(c, reservation, invocation, stage.input().prior(),
+            return JdbcLanceBlobStages.retireExtent(c, reservation, invocation, stage.input().origin(),
                     originalRetirement);
         });
     }

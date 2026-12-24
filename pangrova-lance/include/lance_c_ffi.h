@@ -122,6 +122,9 @@ typedef struct LanceCBlobStageMember {
  * slot, not its release callback after return. Returns NULL on failure. */
 LanceCBlobStage* lance_ffi_blob_stage_create(struct ArrowArrayStream* stream,
     const LanceCBlobStageOptions* options, LanceCBlobStageInfo* info);
+LanceCBlobStage* lance_ffi_blob_stage_create_extent(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const uint8_t* request, size_t request_len,
+    const uint8_t* catalog, size_t catalog_len, const char* dataset_uri, LanceCBlobStageInfo* info);
 LanceCBlobStage* lance_ffi_blob_stage_append(struct ArrowArrayStream* stream,
     const LanceCBlobStageOptions* options, const LanceCStorage* storage,
     const uint8_t* base, size_t base_len, uint64_t deadline, LanceCBlobStageInfo* info);

@@ -10,6 +10,8 @@ import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.protocol.catalog.LanceOriginalInputCohort.RetainedMedia;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
+import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
+import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
 import org.pangrova.protocol.catalog.LanceBlobAppendParent;
 import org.pangrova.protocol.v2.LanceBlobLegacyMemberOrigin;
@@ -59,11 +61,13 @@ final class JdbcLanceOriginalInputs {
     /** First conversion extends the same independently elected bounded legacy cohort, never a different write owner. */
     static LanceBlobStageAuthority.ExtentInput reopenExtent(Connection c, WriteCommitEntry intent,
             SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant) throws SQLException {
-        if (reservation.base().version() <= 0
-                || LanceOriginalInputCohort.retainedMedia(intent.writeOutputBinding()).isPresent()
+        if (LanceOriginalInputCohort.retainedMedia(intent.writeOutputBinding()).isPresent()
                 || LanceOriginalInputCohort.retainedFile(intent.writeOutputBinding(),
                         intent.queryId(), intent.tenantId()).isPresent()) {
             throw new IllegalArgumentException("Extent first conversion requires its original eager APPEND input");
+        }
+        if (reservation.base().version() == 0) {
+            return reopenExtentCreation(c, intent, reservation, grant);
         }
         if (JdbcLanceBlobExtentParents.originalIsExtent(c, reservation)) {
             return reopenExtentSuccessor(c, intent, reservation, grant);
@@ -98,6 +102,43 @@ final class JdbcLanceOriginalInputs {
             throw new IllegalArgumentException("Original extent conversion input exceeds its existing request bound");
         }
         return new LanceBlobStageAuthority.ExtentInput(new InputRequest(request, original.datasetUri()), prior);
+    }
+
+    private static LanceBlobStageAuthority.ExtentInput reopenExtentCreation(Connection c, WriteCommitEntry intent,
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant) throws SQLException {
+        try {
+            var binding = WriteOutputBinding.parseFrom(intent.writeOutputBinding());
+            var lance = binding.getLance();
+            if (!exactGenesisBinding(binding, intent)
+                    || reservation.base().rows() != 0 || reservation.baseSnapshot().isPresent()
+                    || reservation.receiptProtocol() != SourcePublicationReservation.WINNER_CHECKSUM_V3) {
+                throw new IllegalArgumentException("Original extent CREATE requires its elected eager genesis input");
+            }
+            var original = reopen(c, intent, reservation, grant);
+            if (original.appendParent().isPresent() || !original.datasetUri().equals(reservation.base().datasetUri())) {
+                throw new IllegalArgumentException("Original extent CREATE cannot inherit data");
+            }
+            var genesis = LanceBlobExtentProfile.genesis(reservation, lance.getCatalog());
+            var request = original.wireRequest().toBuilder()
+                    .setClosureProfile(LanceSourceClosureProfile.LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK)
+                    .setCreateReservation(genesis.reservation()).build();
+            if (request.getSerializedSize() > 16 * 1024 * 1024) {
+                throw new IllegalArgumentException("Original extent CREATE request exceeds its existing bound");
+            }
+            return new LanceBlobStageAuthority.ExtentInput(new InputRequest(request, original.datasetUri()), genesis);
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original extent CREATE binding", malformed);
+        }
+    }
+
+    private static boolean exactGenesisBinding(WriteOutputBinding binding, WriteCommitEntry intent) {
+        var lance = binding.getLance();
+        return binding.hasLance() && java.util.Arrays.equals(binding.toByteArray(), intent.writeOutputBinding())
+                && binding.getUnknownFields().asMap().isEmpty() && lance.getUnknownFields().asMap().isEmpty()
+                && lance.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
+                && lance.getExpectedReadVersion() == 0 && !lance.hasBaseSnapshot()
+                && lance.hasOriginalInputAllocation() && !lance.hasOriginalInputTask()
+                && !lance.hasOrdinaryFile();
     }
 
     private static LanceBlobStageAuthority.ExtentInput reopenExtentSuccessor(Connection c, WriteCommitEntry intent,

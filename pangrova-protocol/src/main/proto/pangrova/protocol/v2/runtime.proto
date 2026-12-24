@@ -1165,6 +1165,8 @@ message LanceBlobStageInputRequest {
   // Absent for original CREATE; APPEND requires this exact accepted cohort.
   LanceBlobAppendBase append_base = 10;
   LanceSourceClosureProfile closure_profile = 11;
+  // P2 initial CREATE only: exact original version-zero allocation, never an accepted parent.
+  SourcePublicationReservation create_reservation = 12;
 }
 
 // Private control of an already-issued V269 stage. PREPARE alone includes
@@ -1251,6 +1253,8 @@ message LanceBlobCandidateSelection {
   LanceReadObjectReceipt segment_manifest = 10; // Same original elected and independently reopened sidecar.
   LanceReadObjectReceipt extent_pack = 11;
   LanceSourceClosureProfile closure_profile = 12;
+  // Independently reconstructed from the same original P2 CREATE allocation.
+  SourcePublicationReservation create_reservation = 13;
 }
 // The candidate observation has a separate existing source invocation owner.
 message LanceBlobObserverInvocation {

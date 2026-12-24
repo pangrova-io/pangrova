@@ -591,7 +591,7 @@ public final class NativeLanceBlobCodec {
             long lastVersion = request.getSuccessorDependencies() || request.getAncestorsCount() == 0
                     ? current.version()
                     : request.getAncestors(request.getAncestorsCount() - 1).getRoot().getVersion();
-            if (!prior.getUnknownFields().asMap().isEmpty() || prior.getVersion() < 2
+            if (!prior.getUnknownFields().asMap().isEmpty() || prior.getVersion() < 1
                     || prior.getVersion() >= lastVersion
                     || (request.getSuccessorDependencies() && request.getAncestorsList().stream()
                             .anyMatch(ancestor -> ancestor.getRoot().getVersion() == prior.getVersion()))

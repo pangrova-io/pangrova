@@ -92,6 +92,27 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write()
         self.assertEqual(status(), "observed-local")
 
+    def test_direct_extent_create_requires_its_own_two_worker_case(self):
+        feature = "Lance managed Blob direct typed CREATE and successor on S3"
+        _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == feature)
+        self.name = capture.PACKAGE + suite
+        self.path = self.root / f"TEST-{self.name}.xml"
+
+        def status():
+            return next(row["status"] for row in capture.matrix(self.args)["features"]
+                        if row["feature"] == feature)
+
+        self.method = "ordinaryBlobExtentMigrationPreservesExactVersionAndHistoricalRows"
+        self.write()
+        self.assertEqual(status(), "not-run")
+        self.method = method
+        self.write(roles=self.roles[:-1])
+        self.assertEqual(status(), "unverified-topology")
+        self.write(outcome="failure")
+        self.assertEqual(status(), "failed")
+        self.write()
+        self.assertEqual(status(), "observed-local")
+
     def test_extent_successor_requires_its_own_two_worker_case(self):
         feature = "Lance managed Blob extent successive append beyond dense capacity on S3"
         _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == feature)

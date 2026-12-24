@@ -415,6 +415,139 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         exerciseExtentSuccessor(MigratedPostgres.create(), true);
     }
 
+    @Test
+    void originalS3ExtentCreationCommitsThroughOriginalWriteJournal() throws Exception {
+        exerciseExtentCreation(MigratedPostgres.create(), false);
+    }
+
+    @Test
+    void originalOssExtentCreationCommitsThroughOriginalWriteJournal() throws Exception {
+        exerciseExtentCreation(MigratedPostgres.create(), true);
+    }
+
+    @Test
+    void originalExtentCreationMigratesFromPreGenesisAuthority() throws Exception {
+        exerciseExtentCreationUpgrade(org.pangrova.testing.testkit.postgres.SharedPostgres.isolatedDataSource(),
+                false, new String[]{"classpath:db/migration"});
+    }
+
+    @Test
+    void originalExtentCreationLateAckRemainsBoundAfterAbort() throws Exception {
+        exerciseExtentCreationAbort(MigratedPostgres.create(), false);
+    }
+
+    @Test
+    void originalOssExtentCreationMigratesFromPreGenesisAuthority() throws Exception {
+        exerciseExtentCreationUpgrade(org.pangrova.testing.testkit.postgres.SharedPostgres.isolatedDataSource(),
+                true, new String[]{"classpath:db/migration"});
+    }
+
+    @Test
+    void originalOssExtentCreationLateAckRemainsBoundAfterAbort() throws Exception {
+        exerciseExtentCreationAbort(MigratedPostgres.create(), true);
+    }
+
+    static void exerciseExtentCreationUpgrade(DataSource source, boolean oss, String[] migrations) throws Exception {
+        org.flywaydb.core.Flyway.configure().dataSource(source).locations(migrations).target("432").load().migrate();
+        var fixture = fixture(true, oss, source);
+        var reservation = fixture.reservation();
+        var grant = new LanceBlobStageEvidence.Expected(UUID.randomUUID(), 100L, 65536, 2097152);
+        assertThatThrownBy(() -> fixture.authority().enrollOriginalExtentCreation(reservation, grant))
+                .hasRootCauseInstanceOf(java.sql.SQLException.class);
+        assertThat(fixture.authority().originalClosureEnrollment(reservation)).isZero();
+        org.flywaydb.core.Flyway.configure().dataSource(source).locations(migrations).load().migrate();
+        var journal = new JdbcWriteCommitJournal(source);
+        var entry = journal.getEntry(EXECUTION).orElseThrow();
+        var created = completeOriginalExtent(source, fixture.authority(), reservation, fixture.catalog(),
+                fixture.owner(), null, entry.fragments(), entry, journal);
+        assertThat(created.reference().version()).isOne();
+        var successor = exerciseOriginalAppend(source, created, true, true);
+        assertThat(successor.reference().version()).isEqualTo(2);
+        exerciseUnissuedOriginalAppend(source, successor, true);
+    }
+
+    static void exerciseExtentCreationAbort(DataSource source, boolean oss) throws Exception {
+        var fixture = fixture(true, oss, source);
+        var authority = fixture.authority();
+        var reservation = fixture.reservation();
+        var grant = new LanceBlobStageEvidence.Expected(UUID.randomUUID(), 100L, 65536, 2097152);
+        authority.enrollOriginalExtentCreation(reservation, grant);
+        var original = authority.originalExtentBlobInputRequest(reservation, grant);
+        var issued = authority.issueExtentBlobStage(reservation, grant, "https://producer.invalid",
+                original.request().sha256());
+        var initial = extentInitial(reservation, grant, original.origin());
+        authority.observeExtentBlobInitial(reservation, issued.invocation(), initial.toByteArray());
+        authority.startBlobMember(reservation, 0);
+        authority.abort(reservation);
+        assertThat(new JdbcWriteCommitJournal(source).getEntry(EXECUTION).orElseThrow().state())
+                .isEqualTo(WriteCommitState.ABORTED);
+        // The already-issued acknowledgement remains bound to its original
+        // immutable slot even after the head's original CAS no longer holds.
+        try (var c = source.getConnection(); var statement = c.createStatement()) {
+            assertThat(statement.executeUpdate("UPDATE managed_source_heads SET revision=revision+1"))
+                    .isEqualTo(1);
+        }
+        try (var c = source.getConnection(); var query = c.prepareStatement("""
+                SELECT (managed_lance_blob_extent_parent_metrics(p)).*
+                FROM managed_source_publications p WHERE fingerprint=?
+                """)) {
+            query.setString(1, reservation.fingerprint());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getLong("row_count")).isZero();
+                assertThat(row.getLong("data_count")).isZero();
+                assertThat(row.getLong("data_bytes")).isZero();
+            }
+        }
+        try (var c = source.getConnection(); var query = c.prepareStatement("""
+                SELECT require_managed_lance_blob_extent_live_base(p)
+                FROM managed_source_publications p WHERE fingerprint=?
+                """)) {
+            query.setString(1, reservation.fingerprint());
+            assertThatThrownBy(query::executeQuery).isInstanceOf(java.sql.SQLException.class)
+                    .hasMessageContaining("original empty unpublished source head CAS");
+        }
+        var member = initial.getMembers(0);
+        var version = LanceBlobStageMemberCodec.target(reservation.base().datasetUri(),
+                reservation.exactRevisionScopeSha256(), member).acknowledged("fixture-late-genesis-ack");
+        authority.acknowledgeBlobMember(reservation, 0, version);
+        assertThat(authority.confirmBlobMember(reservation, 0, version,
+                HexFormat.of().formatHex(member.getSha256().toByteArray())).receipt().revision()).isEqualTo(version);
+        assertThatThrownBy(() -> authority.startBlobMember(reservation, 1)).isInstanceOf(IllegalStateException.class);
+        try (var c = source.getConnection(); var query = c.prepareStatement("""
+                SELECT managed_lance_blob_extent_rows(0,1), managed_lance_blob_extent_rows(0,4096),
+                    managed_lance_blob_extent_rows(0,4097), managed_lance_blob_extent_rows(0,0),
+                    managed_lance_blob_aborted_extent_pack_proof(?)
+                """)) {
+            query.setString(1, reservation.fingerprint());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getBoolean(1)).isTrue();
+                assertThat(row.getBoolean(2)).isTrue();
+                assertThat(row.getBoolean(3)).isFalse();
+                assertThat(row.getBoolean(4)).isFalse();
+                assertThat(row.getBoolean(5)).isFalse();
+            }
+        }
+        assertThat(authority.reserveCleanup(reservation)).isEmpty();
+    }
+
+    /** Real original reservation and journal; provider and Native responses are synthetic. */
+    static SourceSnapshot exerciseExtentCreation(DataSource source, boolean oss) throws Exception {
+        var fixture = fixture(true, oss, source);
+        var journal = new JdbcWriteCommitJournal(source);
+        var entry = journal.getEntry(EXECUTION).orElseThrow();
+        var created = completeOriginalExtent(source, fixture.authority(), fixture.reservation(), fixture.catalog(),
+                fixture.owner(), null, entry.fragments(), entry, journal);
+        assertThat(created.reference().version()).isOne();
+        assertThat(created.table().rows()).isEqualTo(2);
+        var successor = exerciseOriginalAppend(source, created, true, true);
+        assertThat(successor.reference().version()).isEqualTo(2);
+        assertThat(successor.table().rows()).isEqualTo(4);
+        exerciseUnissuedOriginalAppend(source, successor, true);
+        return successor;
+    }
+
     /** Real original elected task and catalog transaction; native/provider responses are synthetic protocol fixtures. */
     static SourceSnapshot exerciseExtentConversion(DataSource source, boolean oss) throws Exception {
         return exerciseExtentConversion(source, oss, 2);
@@ -461,17 +594,17 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var journal = new JdbcWriteCommitJournal(source);
         journal.recordIntent(entry);
         var reservation = authority.reserve(parent.table(), input.fragments(), entry.commitContext());
-        return completeOriginalExtent(source, authority, reservation, previous.catalog(), owner, parent, input,
+        return completeOriginalExtent(source, authority, reservation, previous.catalog(), owner, parent, input.fragments(),
                 entry, journal);
     }
 
     private static SourceSnapshot completeOriginalExtent(DataSource source, JdbcManagedSourceCatalog authority,
             SourcePublicationReservation reservation, CatalogExecutionBinding catalog, ExecutionAnchor owner,
-            SourceSnapshot parent, OriginalFixture input, WriteCommitEntry entry, JdbcWriteCommitJournal journal)
+            SourceSnapshot parent, List<byte[]> fragments, WriteCommitEntry entry, JdbcWriteCommitJournal journal)
             throws Exception {
         var fixture = new Fixture(source, authority, reservation, catalog, owner);
-        long version = parent.reference().version();
-        long nextRows = Math.addExact(parent.table().rows(), 2);
+        long version = reservation.base().version();
+        long nextRows = Math.addExact(reservation.base().rows(), 2);
         String execution = reservation.executionId();
         var grant = new LanceBlobStageEvidence.Expected(UUID.fromString(version == 1
                 ? "10203040-5060-8080-90a0-b0c0d0e0f002" : "10203040-5060-8080-90a0-b0c0d0e0f004"),
@@ -481,14 +614,31 @@ class JdbcSourceJoinedPreparationIntegrationTest {
             assertThatThrownBy(() -> authority.originalExtentAppendParent(reservation, grant))
                     .isInstanceOf(IllegalStateException.class);
         }
-        authority.enrollOriginalExtentConversion(reservation, grant);
+        if (version == 0) {
+            assertThatThrownBy(() -> authority.enrollOriginalExtentConversion(reservation, grant))
+                    .isInstanceOf(IllegalArgumentException.class);
+            var unissued = authority.originalExtentBlobInputRequest(reservation, grant);
+            assertThatThrownBy(() -> authority.issueExtentBlobStage(reservation, grant, "https://producer.invalid",
+                    unissued.request().sha256())).isInstanceOf(IllegalStateException.class);
+            authority.enrollOriginalExtentCreation(reservation, grant);
+            authority.enrollOriginalExtentCreation(reservation, grant);
+        } else {
+            authority.enrollOriginalExtentConversion(reservation, grant);
+        }
         assertThat(authority.originalClosureEnrollment(reservation)).isEqualTo(2);
         var original = authority.originalExtentBlobInputRequest(reservation, grant);
         assertThat(original.request().rows()).isEqualTo(2);
         assertThat(original.request().wireRequest().getClosureProfileValue()).isEqualTo(2);
-        var prior = original.prior();
+        var prior = original.origin();
+        if (version == 0) {
+            assertThat(prior).isInstanceOf(LanceBlobExtentStageSeal.Genesis.class);
+            assertThat(original.request().wireRequest().hasCreateReservation()).isTrue();
+            assertThat(original.request().wireRequest().hasAppendBase()).isFalse();
+        }
+        boolean typedParent = original.request().wireRequest().hasAppendBase()
+                && original.request().wireRequest().getAppendBase().getClosureProfileValue() == 2;
         LanceBlobExtentSuccessorWitness witness = null;
-        if (version > 1) {
+        if (typedParent) {
             witness = verifyOriginalExtentAppendWitness(source, authority, reservation, grant, catalog);
             var wire = original.request().wireRequest().getAppendBase();
             assertThat(wire.getClosureProfileValue()).isEqualTo(2);
@@ -501,7 +651,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(issued.firstDispatch()).isTrue();
         assertThat(authority.issueExtentBlobStage(reservation, grant, "https://producer.invalid",
                 original.request().sha256()).firstDispatch()).isFalse();
-        if (version > 1) {
+        if (typedParent) {
             assertThat(authority.originalExtentAppendParent(reservation, grant).closure().extentPack().root())
                     .isEqualTo(original.request().wireRequest().getAppendBase().getExtentRoot());
             var wrongGrant = new LanceBlobStageEvidence.Expected(UUID.randomUUID(), grant.timestampNanos(),
@@ -564,7 +714,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .setPhysicalSchemaSha256(terminal.getPhysicalSchemaSha256())
                 .setSemanticSchemaSha256(terminal.getSemanticSchemaSha256()).setRows(terminal.getRows())
                 .addFieldRows(LanceBlobCandidateObserveResult.FieldRows.newBuilder()
-                        .setFieldId(prior.field()).setExtentRoot(terminal.getProducerExtentRoot())).build();
+                        .setFieldId(terminal.getBlobFieldIds(0)).setExtentRoot(terminal.getProducerExtentRoot())).build();
         var wrong = response.toBuilder().setFieldRows(0, response.getFieldRows(0).toBuilder()
                 .setExtentRoot(terminal.getProducerExtentRoot().toBuilder().setMemberRootSha256(extentDigest("wrong"))))
                 .build();
@@ -578,23 +728,23 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var prepared = authority.prepareExtentBlobPublication(reservation);
         assertThat(prepared.rows()).isEqualTo(nextRows);
         assertThat(fixtureHeadNumber(fixture, "visible_version")).isEqualTo(version);
-        var next = new org.pangrova.connector.api.metadata.SourceTableState(parent.table().key(),
-                parent.table().tableId(), parent.table().datasetUri(), parent.table().generation(),
-                parent.table().revision() + 1, version + 1, prepared.rows(), parent.table().schemaSha256(),
-                parent.table().payload());
+        var base = reservation.base();
+        var next = new org.pangrova.connector.api.metadata.SourceTableState(base.key(),
+                base.tableId(), base.datasetUri(), base.generation(), base.revision() + 1,
+                version + 1, prepared.rows(), base.schemaSha256(), base.payload());
         var accepted = authority.accept(reservation, prepared, next);
         var replay = authority.accept(reservation, prepared, next);
         assertThat(SourceSnapshotCodec.encodeExtent(replay.reference(), catalog))
                 .isEqualTo(SourceSnapshotCodec.encodeExtent(accepted.reference(), catalog));
-        var recovered = authority.accepted(parent.table(), input.fragments(), entry.commitContext()).orElseThrow();
+        var recovered = authority.accepted(base, fragments, entry.commitContext()).orElseThrow();
         assertThat(SourceSnapshotCodec.encodeExtent(recovered.reference(), catalog))
                 .isEqualTo(SourceSnapshotCodec.encodeExtent(accepted.reference(), catalog));
         assertThat(fixtureHeadNumber(fixture, "visible_version")).isEqualTo(version + 1);
         assertThat(fixtureHeadNumber(fixture, "row_count")).isEqualTo(nextRows);
         assertThat(journal.getEntry(execution).orElseThrow().state()).isEqualTo(WriteCommitState.COMMITTED);
-        if (version == 1) {
+        if (version > 0 && !typedParent) {
             assertThat(authority.acceptedExactClosure(parent.reference())).isPresent();
-        } else {
+        } else if (typedParent) {
             assertThatThrownBy(() -> authority.acceptedExactClosure(parent.reference()))
                     .isInstanceOf(IllegalStateException.class);
         }
@@ -602,7 +752,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .isInstanceOf(IllegalStateException.class);
         try (var connection = source.getConnection()) {
             connection.setAutoCommit(false);
-            if (version > 1) {
+            if (typedParent) {
                 var old = JdbcLanceBlobExtentParents.accepted(connection, parent.reference()).closure();
                 assertThat(old.extentPack().root().getPackSha256()).isEqualTo(prior.packSha256());
             }
@@ -669,8 +819,10 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                     assertThat(scope.definitionSnapshot().orElseThrow().declaration()).isEqualTo(declaration);
                     return Set.of("fixture-writer");
                 });
-        var catalog = WriteOutputBinding.parseFrom(new JdbcWriteCommitJournal(source)
-                .getEntry(extent ? "fixture-original-extent-append" : EXECUTION).orElseThrow().writeOutputBinding())
+        var entryJournal = new JdbcWriteCommitJournal(source);
+        var catalog = WriteOutputBinding.parseFrom(entryJournal
+                .getEntry(extent ? "fixture-original-extent-append" : EXECUTION)
+                .or(() -> entryJournal.getEntry(EXECUTION)).orElseThrow().writeOutputBinding())
                 .getLance().getCatalog();
         var input = originalFixture(source, owner, catalog, accepted.table().datasetUri(), execution,
                 Optional.of(accepted.reference()), Optional.empty(), extent);
@@ -693,7 +845,8 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(authority.originalClosureEnrollment(reservation)).isZero();
         if (publish) {
             assertThat(extent).isTrue();
-            return completeOriginalExtent(source, authority, reservation, catalog, owner, accepted, input, entry, journal);
+            return completeOriginalExtent(source, authority, reservation, catalog, owner, accepted,
+                    input.fragments(), entry, journal);
         }
         var expected = new LanceBlobStageEvidence.Expected(UUID.fromString("10203040-5060-8080-90a0-b0c0d0e0f003"),
                 101L, 65536, 2097152);
@@ -712,7 +865,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
             assertThat(parent.getReceipts().getObjectsCount()).isZero();
             assertThat(parent.hasExtentRoot()).isTrue();
             assertThat(parent.hasExtentPack()).isTrue();
-            assertThat(original.prior().packSha256()).isEqualTo(parent.getExtentRoot().getPackSha256());
+            assertThat(original.origin().packSha256()).isEqualTo(parent.getExtentRoot().getPackSha256());
             assertThat(authority.reopenExtentBlobStage(reservation)).isEmpty();
         } else {
             var original = authority.originalBlobInputRequest(reservation, expected);
@@ -790,14 +943,15 @@ class JdbcSourceJoinedPreparationIntegrationTest {
             var bad = proofs.get(0).toBuilder().setCreatedVersion(1).setCreatedIntentSha256(ByteString.fromHex(
                     "0".repeat(64))).build();
             assertThatThrownBy(() -> authority.selectOriginalExtentAppendMembers(reservation, grant, List.of(bad)))
-                    .isInstanceOf(IllegalStateException.class);
+                    .isInstanceOf(reference.version() == 1
+                            ? IllegalArgumentException.class : IllegalStateException.class);
         } else {
             assertThatThrownBy(() -> authority.selectOriginalExtentAppendMembers(reservation, grant,
                     List.of(oracle.proof(facts.get(0))))).isInstanceOf(IllegalArgumentException.class);
         }
         var witness = LanceBlobExtentSuccessorWitness.newBuilder().addAllTailProofs(proofs)
                 .addAllTailReceipts(selected.receipts());
-        if (reference.version() > 2) {
+        if (!root.getParentPackSha256().isEmpty()) {
             try (var connection = source.getConnection()) {
                 connection.setAutoCommit(false);
                 String ancestorId;
@@ -826,6 +980,8 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 var resolved = authority.resolveOriginalExtentAppendAncestor(reservation, grant, catalog, need);
                 assertThat(resolved.getPack()).isEqualTo(pack);
                 assertThat(resolved.getRoot()).isEqualTo(closure.extentPack().root());
+                assertThatThrownBy(() -> authority.resolveOriginalExtentAppendAncestor(reservation, grant, catalog,
+                        need.toBuilder().setVersion(0).build())).isInstanceOf(IllegalStateException.class);
                 assertThatThrownBy(() -> authority.resolveOriginalExtentAppendAncestor(reservation, grant, catalog,
                         need.toBuilder().setReceiptSha256(extentDigest("another receipt")).build()))
                         .isInstanceOf(IllegalStateException.class);
@@ -860,15 +1016,17 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     }
 
     private static LanceBlobStageInventory extentInitial(SourcePublicationReservation reservation,
-            LanceBlobStageEvidence.Expected expected, LanceBlobExtentStageSeal.PriorExtent prior) {
+            LanceBlobStageEvidence.Expected expected, LanceBlobExtentStageSeal.Origin prior) {
         var tx = expected.transaction();
         var b = LanceBlobStageInventory.newBuilder().setClosureProfileValue(2)
                 .setPublicationIntentSha256(ByteString.fromHex(reservation.fingerprint()))
                 .setTransactionUuid(ByteString.copyFrom(ByteBuffer.allocate(16)
                         .putLong(tx.getMostSignificantBits()).putLong(tx.getLeastSignificantBits()).array()))
                 .setTimestampNanos(expected.timestampNanos()).setVersion(prior.version() + 1).setRows(prior.rows() + 2)
-                .addBlobFieldIds(prior.field()).setPhysicalSchemaSha256(ByteString.copyFrom(reservation.base().schemaSha256()))
-                .setSemanticSchemaSha256(prior.semanticSchema())
+                .addBlobFieldIds(prior instanceof LanceBlobExtentStageSeal.PriorExtent parent ? parent.field() : 0)
+                .setPhysicalSchemaSha256(ByteString.copyFrom(reservation.base().schemaSha256()))
+                .setSemanticSchemaSha256(prior instanceof LanceBlobExtentStageSeal.PriorExtent parent
+                        ? parent.semanticSchema() : extentDigest("genesis semantic schema"))
                 .setProducerExtentRowRootSha256(extentDigest("row root " + reservation.fingerprint()))
                 .addMembers(extentMember(Member.Role.MANIFEST, reservation.manifestRelativePath(), 3))
                 .addMembers(extentMember(Member.Role.TRANSACTION, "_transactions/" + prior.version() + "-" + tx + ".txn", 2))
@@ -878,12 +1036,15 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     }
 
     private static LanceBlobStageInventory extentTerminal(DataSource source, SourcePublicationReservation reservation,
-            LanceBlobExtentStageSeal.PriorExtent prior, LanceBlobExtentStageSeal.Initial initial,
+            LanceBlobExtentStageSeal.Origin prior, LanceBlobExtentStageSeal.Initial initial,
             List<ExactReceipt> receipts) throws Exception {
         // Actual original durable fixture receipts; we are not claiming a
         // provider read or a real Native pack, only an independent canonical
         // member proof over the same synthetic provider acknowledgments.
-        var facts = new java.util.ArrayList<>(fixturePriorFacts(source, reservation.baseSnapshot().orElseThrow()));
+        var facts = new java.util.ArrayList<Fact>();
+        if (reservation.baseSnapshot().isPresent()) {
+            facts.addAll(fixturePriorFacts(source, reservation.baseSnapshot().orElseThrow()));
+        }
         var data = receipts.get(2);
         facts.add(new Fact(JdbcLanceBlobExtentSelectedMembersIntegrationTest.wire(
                 reservation.base().datasetUri(), data), 3, prior.version() + 1,
@@ -896,7 +1057,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var packSha = extentDigest(packContent);
         var root = LanceBlobExtentRoot.newBuilder().setFormatVersion(1).setVersion(prior.version() + 1)
                 .setRows(initial.inventory().getRows()).setSourceScopeSha256(prior.stableScope()).setPublicationIntentSha256(ByteString.fromHex(reservation.fingerprint()))
-                .setBlobFieldId(prior.field()).setDataObjects(prior.objects() + 1).setDataBytes(prior.bytes() + 123)
+                .setBlobFieldId(initial.inventory().getBlobFieldIds(0)).setDataObjects(prior.objects() + 1).setDataBytes(prior.bytes() + 123)
                 .setRowRootSha256(initial.inventory().getProducerExtentRowRootSha256())
                 .setMemberRootSha256(memberRoot)
                 .setPackIndexSha256(extentDigest("index " + reservation.fingerprint())).setPackIndexBytes(20).setPackBytes(100)

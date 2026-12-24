@@ -193,10 +193,14 @@ protocol::v2::LanceOriginalArrowInputFragment retainedBlobInputFragment(
 LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options,
     const LanceCStorage* parentStorage, std::string_view parentProof, uint64_t deadlineEpochMs,
     std::string_view retainedMediaProof, std::span<LanceCJoinedReadOwner> joinedParent, bool extentMigration,
-    std::optional<std::string_view> extentSuccessor) {
-  extentMigration_ = extentMigration || extentSuccessor.has_value();
-  if (extentMigration && extentSuccessor) throw std::invalid_argument("Blob extent profiles are exclusive");
-  if (extentMigration_ && (parentProof.empty() || !retainedMediaProof.empty())) {
+    std::optional<std::string_view> extentSuccessor, std::optional<std::string_view> extentCreate,
+    std::string_view extentCatalog, const char* extentDatasetUri) {
+  extentMigration_ = extentMigration || extentSuccessor.has_value() || extentCreate.has_value();
+  if (static_cast<int>(extentMigration) + static_cast<int>(extentSuccessor.has_value()) +
+      static_cast<int>(extentCreate.has_value()) > 1) throw std::invalid_argument("Blob extent profiles are exclusive");
+  if (extentCreate && (!parentProof.empty() || parentStorage || !joinedParent.empty() || extentCatalog.empty() ||
+      !extentDatasetUri || !*extentDatasetUri)) throw std::invalid_argument("Extent CREATE requires its original parentless source");
+  if (extentMigration_ && ((!extentCreate && parentProof.empty()) || !retainedMediaProof.empty())) {
     throw std::invalid_argument("Original extent conversion requires a complete legacy parent");
   }
   std::copy_n(options.intent_sha256, intent_.size(), intent_.begin());
@@ -230,7 +234,13 @@ LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const La
     }
   } else if (parentProof.empty()) {
     if (!retainedMediaProof.empty()) throw std::invalid_argument("Retained media requires its original parent");
-    stage_.reset(lance_ffi_blob_stage_create(&input, &options, &info_));
+    if (extentCreate) {
+      stage_.reset(lance_ffi_blob_stage_create_extent(&input, &options,
+          reinterpret_cast<const uint8_t*>(extentCreate->data()), extentCreate->size(),
+          reinterpret_cast<const uint8_t*>(extentCatalog.data()), extentCatalog.size(), extentDatasetUri, &info_));
+    } else {
+      stage_.reset(lance_ffi_blob_stage_create(&input, &options, &info_));
+    }
   } else {
     if (!parentStorage || deadlineEpochMs == 0) {
       throw std::invalid_argument("Managed Blob APPEND requires its original retained parent lease");
@@ -298,7 +308,8 @@ LanceBlobInputSchema LanceBlobStageTransfer::requireElectedInput(
   const auto& allocation = request.allocation();
   if ((!pangrova::lance::closure_profile::legacy(request) &&
        !pangrova::lance::closure_profile::firstExtentMigration(request) &&
-       !pangrova::lance::closure_profile::extentSuccessor(request)) || !pool || request.ByteSizeLong() > kMaxWire || request.publication_intent_sha256().size() != 32 ||
+       !pangrova::lance::closure_profile::extentSuccessor(request) &&
+       !pangrova::lance::closure_profile::extentCreate(request)) || !pool || request.ByteSizeLong() > kMaxWire || request.publication_intent_sha256().size() != 32 ||
       request.transaction_uuid().size() != 16 || request.transaction_uuid() == std::string(16, '\0') ||
       request.timestamp_nanos() == 0 || request.stage_bytes() == 0 ||
       request.stage_bytes() > blob_input::kMaxInputBytes || request.metadata_bytes() < kWindow ||
@@ -532,7 +543,15 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
           closure_profile::firstExtentMigration(request), witness);
     }
   } else {
-    stage = std::make_unique<LanceBlobStageTransfer>(stream, options);
+    if (closure_profile::extentCreate(request)) {
+      const auto inputBytes = request.SerializeAsString();
+      const auto catalogBytes = catalog.SerializeAsString();
+      stage = std::make_unique<LanceBlobStageTransfer>(stream, options, nullptr, std::string_view{},
+          deadlineEpochMs, std::string_view{}, std::span<LanceCJoinedReadOwner>{}, false, std::nullopt,
+          std::optional<std::string_view>(inputBytes), catalogBytes, datasetUri.c_str());
+    } else {
+      stage = std::make_unique<LanceBlobStageTransfer>(stream, options);
+    }
   }
   if (stage->inventory().row_count != totalRows) {
     throw std::runtime_error("Managed Blob SDK stage differs from the original elected row closure");

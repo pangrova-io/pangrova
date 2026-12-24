@@ -78,6 +78,28 @@ final class JdbcSourceExactClosures {
         } else {
             JdbcLanceBlobExtentParents.originalLegacyOrigins(connection, reservation);
         }
+        insertExtentEnrollment(connection, reservation);
+    }
+
+    /** Explicit first CREATE, with no inherited source or accepted parent. */
+    static void enrollExtentCreation(Connection connection, SourceCatalogDeployment deployment,
+            SourcePublicationReservation reservation) throws SQLException {
+        requireTransaction(connection);
+        String inheritance = requireReservation(connection, deployment, reservation);
+        if (!isExtentGenesis(reservation, inheritance)) {
+            throw new IllegalArgumentException("Original extent CREATE requires its empty initial source");
+        }
+        insertExtentEnrollment(connection, reservation);
+    }
+
+    private static boolean isExtentGenesis(SourcePublicationReservation reservation, String inheritance) {
+        return reservation.base().version() == 0 && reservation.base().rows() == 0
+                && reservation.baseSnapshot().isEmpty() && inheritance.isEmpty()
+                && reservation.receiptProtocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3;
+    }
+
+    private static void insertExtentEnrollment(Connection connection, SourcePublicationReservation reservation)
+            throws SQLException {
         if (enrolledExtent(connection, reservation)) return;
         try (var insert = connection.prepareStatement("""
                 INSERT INTO managed_source_exact_closure_intents
@@ -85,7 +107,7 @@ final class JdbcSourceExactClosures {
                 """)) {
             insert.setString(1, reservation.fingerprint());
             insert.setString(2, reservation.exactRevisionScopeSha256());
-            insert.setString(3, reservation.baseSnapshot().orElseThrow().membershipId());
+            insert.setString(3, reservation.baseSnapshot().map(AcceptedSourceSnapshot::membershipId).orElse(null));
             if (insert.executeUpdate() != 1) {
                 throw new IllegalStateException("Original extent enrollment lost its owner");
             }
@@ -125,7 +147,8 @@ final class JdbcSourceExactClosures {
                 if (!row.next()) return false;
                 if (row.getInt("protocol") != 2
                         || !reservation.exactRevisionScopeSha256().equals(row.getString("scope_sha256"))
-                        || !sameMembership(baseMembership(reservation), row.getString("base_membership"))) {
+                        || !sameMembership(baseMembership(reservation),
+                                java.util.Objects.toString(row.getString("base_membership"), ""))) {
                     throw new IllegalArgumentException("Original extent enrollment differs");
                 }
                 return true;
@@ -682,7 +705,8 @@ final class JdbcSourceExactClosures {
         requireTransaction(connection);
         String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
         if (!enrolledExtent(connection, reservation) || !prepared.inheritedMembership().equals(inheritance)
-                || !inheritance.equals(baseMembership(reservation)) || inheritance.isEmpty()) {
+                || !inheritance.equals(baseMembership(reservation))
+                || (inheritance.isEmpty() && !isExtentGenesis(reservation, inheritance))) {
             throw new IllegalStateException("Original extent closure requires its enrolled exact parent");
         }
         JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
@@ -692,6 +716,10 @@ final class JdbcSourceExactClosures {
         var inventory = evidence.inventory();
         var root = inventory.getProducerExtentRoot();
         org.pangrova.protocol.catalog.LanceBlobExtentProfile.requireRoot(root, prepared.candidate());
+        if (isExtentGenesis(reservation, inheritance)
+                && (root.getVersion() != 1 || !root.getParentPackSha256().isEmpty())) {
+            throw new IllegalArgumentException("Original extent CREATE cannot inherit a pack");
+        }
         String packDigest = HexFormat.of().formatHex(root.getPackSha256().toByteArray());
         if (alreadySealed(connection, reservation.fingerprint(), invocation, retirementDigest)) {
             try (var query = connection.prepareStatement("""

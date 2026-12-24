@@ -105,7 +105,13 @@ final class JdbcLanceBlobStages {
             return issued;
         }
         if (protocol == 2) {
-            JdbcSourceExactClosures.enrollExtent(c, deployment, reservation);
+            if (reservation.base().version() == 0) {
+                if (JdbcSourceExactClosures.originalClosureEnrollment(c, reservation) != 2) {
+                    throw new IllegalStateException("Original extent CREATE must enroll before its stage issuance");
+                }
+            } else {
+                JdbcSourceExactClosures.enrollExtent(c, deployment, reservation);
+            }
         } else {
             if (reservation.base().version() > 0) {
                 var intent = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId());
@@ -310,7 +316,7 @@ final class JdbcLanceBlobStages {
 
     /** Initial P2 proof registers only the original prefix; provider versions are not predicted. */
     static LanceBlobExtentStageSeal.Initial observeExtentInitial(Connection c, SourcePublicationReservation reservation,
-            SourcePrepareInvocation invocation, LanceBlobExtentStageSeal.PriorExtent prior, byte[] response)
+            SourcePrepareInvocation invocation, LanceBlobExtentStageSeal.Origin prior, byte[] response)
             throws SQLException {
         var stage = requireExtentStage(c, reservation, invocation);
         var initial = LanceBlobExtentStageSeal.initial(reservation, stage.issued().expected(), prior, response);
@@ -369,7 +375,7 @@ final class JdbcLanceBlobStages {
             Optional<LanceBlobStageInventory> terminal) {}
 
     static ExtentPrefix verifiedExtentPrefix(Connection c, SourcePublicationReservation reservation,
-            SourcePrepareInvocation invocation, LanceBlobExtentStageSeal.PriorExtent prior) throws SQLException {
+            SourcePrepareInvocation invocation, LanceBlobExtentStageSeal.Origin prior) throws SQLException {
         var stage = requireExtentStage(c, reservation, invocation);
         var wire = LanceBlobExtentStageSeal.storedInventory(stage.inventory());
         var initial = wire.hasProducerExtentRoot()
@@ -386,7 +392,7 @@ final class JdbcLanceBlobStages {
 
     /** Freeze the one exact terminal member on the original row and reserve it atomically. */
     static LanceBlobStageInventory finalizeExtent(Connection c, SourcePublicationReservation reservation,
-            SourcePrepareInvocation invocation, LanceBlobExtentStageSeal.PriorExtent prior, byte[] response)
+            SourcePrepareInvocation invocation, LanceBlobExtentStageSeal.Origin prior, byte[] response)
             throws SQLException {
         var stage = requireExtentStage(c, reservation, invocation);
         var prefix = verifiedExtentPrefix(c, reservation, invocation, prior);
@@ -460,7 +466,7 @@ final class JdbcLanceBlobStages {
 
     /** The same original retirement, only after the exact terminal provider receipt joins. */
     static byte[] retireExtent(Connection c, SourcePublicationReservation reservation,
-            SourcePrepareInvocation invocation, LanceBlobExtentStageSeal.PriorExtent prior, byte[] response)
+            SourcePrepareInvocation invocation, LanceBlobExtentStageSeal.Origin prior, byte[] response)
             throws SQLException {
         var stage = read(c, reservation).orElseThrow();
         requireInvocation(stage.issued().invocation(), invocation);
@@ -620,11 +626,16 @@ final class JdbcLanceBlobStages {
         var proof = retirement(c, reservation).orElseThrow();
         var inventory = LanceBlobExtentStageSeal.storedInventory(stage.inventory());
         var initial = LanceBlobExtentStageSeal.recoverInitial(reservation, stage.issued().expected(),
-                input.prior(), stage.inventory());
+                input.origin(), stage.inventory());
         var receipts = verifiedMembers(c, reservation, extentFacts(reservation, inventory),
                 inventory.getMembersCount());
-        LanceBlobExtentStageSeal.finalInventory(reservation, stage.issued().expected(), initial, input.prior(),
+        LanceBlobExtentStageSeal.finalInventory(reservation, stage.issued().expected(), initial, input.origin(),
                 receipts.subList(0, receipts.size() - 1), stage.inventory());
+        if (input.origin() instanceof LanceBlobExtentStageSeal.Genesis) {
+            return LanceBlobCandidateCodec.extentSelection(reservation.base().datasetUri(), inventory,
+                    input.request().wireRequest().getCreateReservation(), stage.issued().expected().metadataBytes(),
+                    proof, receipts);
+        }
         return LanceBlobCandidateCodec.extentSelection(reservation.base().datasetUri(), inventory,
                 input.request().wireRequest().getAppendBase(), stage.issued().expected().metadataBytes(), proof,
                 receipts);

@@ -1133,6 +1133,186 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void ordinaryBlobExtentCreatesFirstTypedVersionAndReopensItsSuccessor(
+            @org.junit.jupiter.api.io.TempDir Path evidence) throws Exception {
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = versionedBucket(objects);
+            try {
+                processes.allowCatalog(CATALOG, "default");
+                processes.enableOrdinaryWriteReceipts();
+                processes.enableBlobExtentFixtureWorkers();
+                processes.startCoordinatorAndFirstWorker();
+                processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                createLanceCatalog(processes, endpoint);
+                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, payload STRUCT(data VARBINARY, uri VARCHAR))"
+                        + " WITH ('lance.blob.managed'='true', 'lance.blob.column.payload'='true')", FLIGHT);
+                var db = processes.metadataDataSource();
+                var report = evidence.resolve("allocated-original-source.json");
+                String cohort = originalGenesisFixtureCohort(db, endpoint, report);
+                processes.enrollBlobExtentFixture(cohort, report);
+                var insert = "INSERT INTO " + SOURCE + " SELECT ";
+                processes.command(insert + "CAST(101 AS BIGINT), ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR))",
+                        FLIGHT);
+                var first = extentFixtureSnapshot(db, 1);
+                assertThat(acceptedVersion(db)).isOne();
+                assertThat(org.pangrova.coordinator.metadata.LanceBlobExtentQualification.cohort(first))
+                        .isEqualTo(cohort);
+                try (var s3 = client(endpoint)) {
+                    requireExactExtentFixtureObjects(db, first.membershipId(), s3, true);
+                    requireExtentIndependentObservation(db, first.membershipId());
+                    var firstRoot = requireDirectGenesisFixture(db, first.membershipId());
+                    requireKeys(processes, " FOR VERSION AS OF 1", 101L);
+                    var media = new byte[96 * 1024];
+                    new java.util.Random(5963L).nextBytes(media);
+                    processes.command(insert + "CAST(205 AS BIGINT), ROW(data => X'"
+                            + java.util.HexFormat.of().formatHex(media) + "', uri => CAST(NULL AS VARCHAR))", FLIGHT);
+                    var next = extentFixtureSnapshot(db, 2);
+                    assertThat(acceptedVersion(db)).isEqualTo(2);
+                    assertThat(org.pangrova.coordinator.metadata.LanceBlobExtentQualification.cohort(next))
+                            .isEqualTo(cohort);
+                    requireExtentFixtureRowCount(db, next.membershipId(), first.membershipId(), 2, true);
+                    requireExactExtentFixtureObjects(db, next.membershipId(), s3, true);
+                    requireExtentIndependentObservation(db, next.membershipId());
+                    assertThat(extentFixtureRoot(db, next.membershipId()).getParentPackSha256())
+                            .isEqualTo(firstRoot.getPackSha256());
+                    processes.enrollOrdinaryWorkers();
+                    requireKeys(processes, " FOR VERSION AS OF 1", 101L);
+                    requireKeys(processes, " FOR VERSION AS OF 2", 101L, 205L);
+                    requireExtentFixtureHistoricalReads(processes, media);
+                    assertThat(processes.reports().forwardingFailures()).isEmpty();
+                }
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Direct extent CREATE diagnostics retained at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    /** Bind the test-only signed role to the real allocated head before any publication or reservation exists. */
+    private static String originalGenesisFixtureCohort(DataSource db, URI endpoint, Path report) throws Exception {
+        try (var c = db.getConnection(); var query = c.prepareStatement("""
+                SELECT h.*,d.revision AS deployment_revision,
+                       d.properties->>'native.storage.s3.endpoint' AS provider_endpoint,
+                       d.properties->>'native.storage.s3.region' AS provider_region,
+                       d.properties->>'native.storage.s3.path-style-access' AS path_style,
+                       d.properties->>'native.storage.s3.tls-enabled' AS tls,
+                       (SELECT count(*) FROM managed_source_publications p
+                        WHERE p.catalog_name=h.catalog_name AND p.catalog_incarnation=h.catalog_incarnation
+                          AND p.tenant_id=h.tenant_id AND p.table_id=h.table_id AND p.generation=h.generation)
+                          AS publications
+                  FROM managed_source_heads h JOIN catalog_definitions d
+                    ON d.name=h.catalog_name AND d.incarnation_id=h.catalog_incarnation AND d.state='ACTIVE'
+                 WHERE h.catalog_name=? AND h.schema_name='default' AND h.table_name='records'
+                """)) {
+            query.setString(1, CATALOG);
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getLong("visible_version")).isZero();
+                assertThat(row.getLong("row_count")).isZero();
+                assertThat(row.getLong("publications")).isZero();
+                assertThat(row.getString("provider_endpoint")).isEqualTo(endpoint.toString());
+                assertThat(row.getString("provider_region")).isEqualTo("us-east-1");
+                assertThat(row.getString("path_style")).isEqualTo("true");
+                assertThat(row.getString("tls")).isEqualTo("false");
+                var location = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                        org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
+                        org.pangrova.common.enums.StorageType.S3, row.getString("dataset_uri"),
+                        row.getString("provider_endpoint"), row.getString("provider_region"), Map.of(),
+                        Map.of("path-style-access", row.getString("path_style")));
+                var hex = java.util.HexFormat.of();
+                var hash = org.pangrova.common.crypto.Sha256Digests.sha256();
+                hash.update("pangrova.lance.managed-blob.stable-source.v1\0".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                for (String field : List.of("catalog_name", "catalog_incarnation")) {
+                    org.pangrova.common.crypto.Sha256Digests.updateUtf8Frame(hash, row.getString(field));
+                }
+                hash.update(ByteBuffer.allocate(Long.BYTES).putLong(row.getLong("deployment_revision")).array());
+                for (String field : List.of("tenant_id", "table_id")) {
+                    org.pangrova.common.crypto.Sha256Digests.updateUtf8Frame(hash, row.getString(field));
+                }
+                hash.update(ByteBuffer.allocate(Long.BYTES).putLong(row.getLong("generation")).array());
+                org.pangrova.common.crypto.Sha256Digests.updateUtf8Frame(hash, row.getString("dataset_uri"));
+                hash.update(row.getBytes("schema_sha256"));
+                hash.update(hex.parseHex(location.revisionScopeSha256()));
+                String cohort = "LANCE:S3:BLOB_EXTENT_ABI49_V1:" + hex.formatHex(hash.digest());
+                JsonMapperFactory.shared().writeValue(report.toFile(), Map.ofEntries(
+                        Map.entry("testOnly", true), Map.entry("visibleVersion", 0),
+                        Map.entry("catalog", row.getString("catalog_name")),
+                        Map.entry("catalogIncarnation", row.getString("catalog_incarnation")),
+                        Map.entry("catalogRevision", row.getLong("deployment_revision")),
+                        Map.entry("tableId", row.getString("table_id")), Map.entry("generation", row.getLong("generation")),
+                        Map.entry("tenant", row.getString("tenant_id")), Map.entry("uri", row.getString("dataset_uri")),
+                        Map.entry("physicalSchemaSha256", hex.formatHex(row.getBytes("schema_sha256"))),
+                        Map.entry("exactProviderScope", location.revisionScopeSha256()), Map.entry("scope", cohort),
+                        Map.entry("note", "Actual allocated original head only; test-only release, not production evidence")));
+                assertThat(row.next()).isFalse();
+                return cohort;
+            }
+        }
+    }
+
+    private static org.pangrova.protocol.v2.LanceBlobExtentRoot requireDirectGenesisFixture(DataSource db,
+            String membership) throws Exception {
+        try (var c = db.getConnection(); var query = c.prepareStatement("""
+                SELECT p.base_version,p.published_version,p.inherited_membership,p.exact_receipt_protocol,p.row_count,
+                       i.protocol,i.base_membership,s.data_count,s.data_bytes,
+                       (SELECT count(*) FROM managed_source_exact_closure_members m
+                        WHERE m.fingerprint=p.fingerprint) AS normalized_members,
+                       (SELECT count(*) FROM managed_lance_blob_stage_members m
+                        WHERE m.fingerprint=p.fingerprint AND m.role IN ('DATA','MEDIA')) AS delta_members,
+                       (SELECT coalesce(sum(m.bytes),0) FROM managed_lance_blob_stage_members m
+                        WHERE m.fingerprint=p.fingerprint AND m.role IN ('DATA','MEDIA')) AS delta_bytes
+                  FROM managed_source_publications p JOIN managed_source_exact_closure_intents i USING(fingerprint)
+                  JOIN managed_source_exact_closure_seals s USING(fingerprint)
+                 WHERE p.fingerprint=? AND p.state='ACCEPTED'
+                """)) {
+            query.setString(1, membership);
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getLong("base_version")).isZero();
+                assertThat(row.getLong("published_version")).isOne();
+                assertThat(row.getString("inherited_membership")).isNull();
+                assertThat(row.getString("base_membership")).isNull();
+                assertThat(row.getInt("exact_receipt_protocol")).isEqualTo(3);
+                assertThat(row.getLong("row_count")).isOne();
+                assertThat(row.getInt("protocol")).isEqualTo(2);
+                assertThat(row.getLong("normalized_members")).isZero();
+                assertThat(row.getLong("data_count")).isEqualTo(row.getLong("delta_members")).isBetween(1L, 256L);
+                assertThat(row.getLong("data_bytes")).isEqualTo(row.getLong("delta_bytes")).isPositive();
+                assertThat(row.next()).isFalse();
+            }
+        }
+        var root = extentFixtureRoot(db, membership);
+        assertThat(root.getVersion()).isOne();
+        assertThat(root.getParentPackSha256()).isEmpty();
+        return root;
+    }
+
+    private static org.pangrova.protocol.v2.LanceBlobExtentRoot extentFixtureRoot(DataSource db,
+            String membership) throws Exception {
+        try (var c = db.getConnection(); var query = c.prepareStatement("""
+                SELECT inventory_bytes,candidate_observation_bytes FROM managed_lance_blob_stages WHERE fingerprint=?
+                """)) {
+            query.setString(1, membership);
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                var inventory = org.pangrova.protocol.v2.LanceBlobStageInventory.parseFrom(row.getBytes(1));
+                var observed = org.pangrova.protocol.v2.LanceBlobCandidateObserveResult.parseFrom(row.getBytes(2));
+                assertThat(inventory.hasProducerExtentRoot()).isTrue();
+                assertThat(observed.getSdkJoined()).isTrue();
+                assertThat(observed.getFieldRowsCount()).isOne();
+                assertThat(observed.getFieldRows(0).getExtentRoot()).isEqualTo(inventory.getProducerExtentRoot());
+                assertThat(row.next()).isFalse();
+                return inventory.getProducerExtentRoot();
+            }
+        }
+    }
+
+    @Test
     void ordinaryBlobExtentMigrationPreservesExactVersionAndHistoricalRows(
             @org.junit.jupiter.api.io.TempDir Path evidence) throws Exception {
         try (var objects = MinioContainer.create().withExposedPorts(9000)

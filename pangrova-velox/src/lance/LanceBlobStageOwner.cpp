@@ -52,6 +52,13 @@ std::string LanceBlobStageOwner::prepare(const LanceBlobStageInvocation& origina
       throw std::invalid_argument("Managed Blob APPEND differs from its original accepted parent");
     }
   }
+  if (request.has_create_reservation()) {
+    const auto& reservation = request.create_reservation();
+    if (request.has_append_base() || reservation.has_base_snapshot() || reservation.tenant_id() != original.tenant ||
+        reservation.exact_revision_scope_sha256() != original.storageScopeSha256) {
+      throw std::invalid_argument("Extent CREATE differs from its original version-zero reservation");
+    }
+  }
   if (request.allocation().has_retained_file()) {
     const auto& file = request.allocation().retained_file();
     if (!original.datasetUri.starts_with("s3://") || !request.has_append_base() ||

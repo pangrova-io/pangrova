@@ -136,16 +136,28 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
         throw new UnsupportedOperationException("Original Blob extent enrollment is unavailable");
     }
 
-    /** Private, explicit first-conversion request. It carries only the original independently reopened parent. */
-    record ExtentInput(LanceOriginalInputCohort.InputRequest request, LanceBlobExtentStageSeal.PriorExtent prior) {
+    /** Separate explicit original CREATE enrollment, never an APPEND conversion. */
+    default void enrollOriginalExtentCreation(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected expected) {
+        throw new UnsupportedOperationException("Original Blob extent CREATE enrollment is unavailable");
+    }
+
+    /** The original elected request and its explicit CREATE or retained APPEND origin. */
+    record ExtentInput(LanceOriginalInputCohort.InputRequest request, LanceBlobExtentStageSeal.Origin origin) {
         public ExtentInput {
             Objects.requireNonNull(request);
-            Objects.requireNonNull(prior);
-            if (request.wireRequest().getClosureProfileValue() != 2
-                    || !request.wireRequest().hasAppendBase()
-                    || request.wireRequest().getAllocation().hasRetainedMedia()
-                    || request.wireRequest().getAllocation().hasRetainedFile()) {
-                throw new IllegalArgumentException("Extent first conversion requires its original eager APPEND input");
+            Objects.requireNonNull(origin);
+            var wire = request.wireRequest();
+            if (wire.getClosureProfileValue() != 2 || !wire.hasAllocation()
+                    || wire.getAllocation().hasRetainedMedia() || wire.getAllocation().hasRetainedFile()
+                    || (origin instanceof LanceBlobExtentStageSeal.Genesis creation
+                            ? !wire.hasCreateReservation() || wire.hasAppendBase()
+                                    || !wire.getCreateReservation().equals(creation.reservation())
+                                    || !request.datasetUri().equals(creation.datasetUri())
+                                    || !wire.getAllocation().getDatasetSchemaFenceSha256().getDigest()
+                                            .equals(creation.physicalSchema())
+                            : !wire.hasAppendBase() || wire.hasCreateReservation())) {
+                throw new IllegalArgumentException("Extent input requires its exact original eager CREATE or APPEND");
             }
         }
     }

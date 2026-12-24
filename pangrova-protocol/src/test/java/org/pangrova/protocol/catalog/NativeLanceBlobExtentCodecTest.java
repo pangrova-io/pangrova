@@ -165,6 +165,42 @@ class NativeLanceBlobExtentCodecTest {
     }
 
     @Test
+    void directGenesisIsAnExactPriorOfVersionTwoInBothProofModes() {
+        for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
+            boolean oss = provider == StorageType.OSS;
+            var genesis = fixture(provider, 1, 4096);
+            var current = fixture(provider, 2, 4096);
+            var ref = packReference(current).toBuilder()
+                    .setRoot(current.selection().getExtentRoot().toBuilder()
+                            .setParentPackSha256(genesis.selection().getExtentRoot().getPackSha256())).build();
+            var need = LanceBlobExtentPriorNeed.newBuilder().setVersion(1).setOffset(64).setLength(12)
+                    .setReceiptSha256(ProtocolChecksums.sha256(genesis.selection().getExtentPack().toByteArray()).getDigest())
+                    .setPageSha256(digest("genesis page bytes")).build();
+            for (boolean successor : List.of(false, true)) {
+                var request = proofRequest(current).toBuilder().setCurrent(ref);
+                if (successor) request.clearRelativePath().setSuccessorDependencies(true);
+                var initial = request.build();
+                var result = LanceBlobExtentProofResult.newBuilder().setSdkJoined(true).setPrior(need)
+                        .setRequestSha256(ProtocolChecksums.sha256(initial.toByteArray()).getDigest());
+                NativeLanceBlobCodec.requireExtentProofResult(initial, result.build(), oss);
+                for (var invalid : List.of(need.toBuilder().setVersion(0).build(),
+                        need.toBuilder().setVersion(2).build(), need.toBuilder().clearReceiptSha256().build(),
+                        need.toBuilder().clearPageSha256().build(), need.toBuilder().setLength(65537).build())) {
+                    assertThatThrownBy(() -> NativeLanceBlobCodec.requireExtentProofResult(initial,
+                            result.clone().setPrior(invalid).build(), oss)).isInstanceOf(IllegalArgumentException.class);
+                }
+                var joined = request.addAncestors(packReference(genesis)).build();
+                NativeLanceBlobCodec.requireExtentProofRequest(joined, oss);
+                var repeated = result.setRequestSha256(ProtocolChecksums.sha256(joined.toByteArray()).getDigest()).build();
+                assertThatThrownBy(() -> NativeLanceBlobCodec.requireExtentProofResult(joined, repeated, oss))
+                        .isInstanceOf(IllegalArgumentException.class);
+                NativeLanceBlobCodec.requireExtentProofResult(joined, result.clearPrior()
+                        .setDependenciesComplete(successor).setAbsent(!successor).build(), oss);
+            }
+        }
+    }
+
+    @Test
     void successorDependenciesUseDistinctHistoricalPacksRatherThanSingleDescendingPath() {
         var f = fixture(StorageType.S3, 5, 4096);
         var older = fixture(StorageType.S3, 2, 4096);
@@ -464,7 +500,7 @@ class NativeLanceBlobExtentCodecTest {
         assertThat(LanceBlobMemberProofVerifier.commitment(stable, version, HexFormat.of().parseHex(intent),
                 2, 200, mediaProof, 100, mediaWire)).isEqualTo(memberRoot);
         String packContent = "pack " + version;
-        var root = LanceBlobExtentRoot.newBuilder().setFormatVersion(1).setVersion(version).setRows(8193)
+        var root = LanceBlobExtentRoot.newBuilder().setFormatVersion(1).setVersion(version).setRows(version == 1 ? 257 : 8193)
                 .setSourceScopeSha256(ByteString.copyFrom(stable)).setPublicationIntentSha256(ByteString.fromHex(intent))
                 .setDataObjects(2).setDataBytes(200).setBlobFieldId(0).setRowRootSha256(digest("rows " + version))
                 .setMemberRootSha256(ByteString.copyFrom(memberRoot)).setPackIndexSha256(digest("index " + version))

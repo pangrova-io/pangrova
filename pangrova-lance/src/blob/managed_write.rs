@@ -557,7 +557,7 @@ impl ManagedBlobParent {
             original: &ManagedBlobExtentParentExpectation<'_>) -> Result<Self> {
         let bytes = receipts.values().try_fold(0u64, |sum, object| sum.checked_add(object.size()))
             .ok_or_else(|| invalid("Typed Blob parent selected receipt size overflow"))?;
-        if original.version < 2 || original.rows == 0 || original.rows >= 1u64 << 32
+        if original.version == 0 || original.rows == 0 || original.rows >= 1u64 << 32
             || original.field_id < 0 || receipts.len() > 512 || bytes > MAX_STAGE_BYTES
             || original.metadata_budget < CHUNK as u64 || original.metadata_budget > 8 * 1024 * 1024
             || (original.rows % 256 == 0) != receipts.is_empty()
@@ -686,6 +686,19 @@ pub(crate) async fn prepare_managed_blob_append_resolved(
     }
     prepare_managed_blob_fields(spill, input, input_budget, stage_budget, metadata_budget,
         intent_id, transaction_id, timestamp_nanos, Some(parent), Some(media), false).await
+}
+
+/// Direct typed CREATE shares the same original official SDK transaction and bounded spool.
+pub(crate) async fn prepare_managed_blob_extent_create(
+    spill: &FsPath, input: Box<dyn RecordBatchReader + Send>,
+    input_budget: usize, stage_budget: u64, metadata_budget: u64,
+    intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128,
+) -> Result<PreparedManagedBlob> {
+    if managed_schema_fields(&input.schema())?.len() != 1 || metadata_budget < 1024 * 1024 {
+        return Err(invalid("Blob extent CREATE requires original singleton and reserved pack budget"));
+    }
+    prepare_managed_blob_fields(spill, input, input_budget, stage_budget, metadata_budget,
+        intent_id, transaction_id, timestamp_nanos, None, None, true).await
 }
 
 /// First conversion deliberately reuses the whole original bounded APPEND and
@@ -1209,8 +1222,8 @@ pub(crate) async fn observe_managed_blob_candidate_profile(
     receipts: HashMap<(Option<u32>, Path), ExactObject>, original: &ManagedBlobCandidateExpectation<'_>,
     parent: Option<&ManagedBlobParent>, capture_extent: bool,
 ) -> Result<ObservedManagedBlobCandidate> {
-    if capture_extent && (parent.is_none() || original.blob_field_ids.len() != 1) {
-        return Err(invalid("Blob extent conversion must retain its original singleton parent"));
+    if capture_extent && (original.blob_field_ids.len() != 1 || (parent.is_none() && original.external.is_some())) {
+        return Err(invalid("Blob extent observation requires its original singleton and no parentless external media"));
     }
     let typed_successor = parent.is_some_and(|prior| prior.extent);
     if typed_successor && (!capture_extent || original.external.is_some()) {

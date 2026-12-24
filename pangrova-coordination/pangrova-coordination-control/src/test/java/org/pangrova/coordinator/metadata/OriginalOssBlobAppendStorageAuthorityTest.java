@@ -88,21 +88,23 @@ class OriginalOssBlobAppendStorageAuthorityTest {
     @Test
     void originalTypedAppendUsesSamePrivateAllocationAndParentOnBothProviders() {
         for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
-            var fixture = extentFixture(provider);
-            var authority = OriginalArrowInputStorageAuthority.resolve(fixture.descriptor(), fixture.task());
-            var binding = lance(fixture.task());
-            String root = binding.getDatasetUri() + "/" + NativeWriteBinder.attemptPrefix(
-                    binding.getAllocationStagingPrefix(), fixture.task().getAttempt()) + "/original-arrow";
-            var expected = ObjectLocation.forRoot(ArtifactStorageAuthorityContract.REVISION_PROFILE,
-                    provider, root, ENDPOINT, fixture.region(), Map.of(), fixture.options());
-            assertThat(authority.getRootUri()).isEqualTo(root);
-            assertThat(authority.getRequireS3Version()).isEqualTo(provider == StorageType.S3);
-            assertThat(authority.getExactRevisionScopeSha256())
-                    .isEqualTo(ByteString.fromHex(expected.revisionScopeSha256()));
-            var issued = OriginalArrowInputTaskPlan.bind(fixture.task(), binding.getOriginalInputAllocation(), authority);
-            assertThat(lance(issued).getBaseSnapshot()).isEqualTo(binding.getBaseSnapshot());
-            assertThat(OriginalArrowInputTaskPlan.require(issued).getObjectUrisList())
-                    .containsExactly(root + "/segment-0.arrow", root + "/segment-1.arrow");
+            for (long version : List.of(1L, 2L)) {
+                var fixture = extentFixture(provider, version);
+                var authority = OriginalArrowInputStorageAuthority.resolve(fixture.descriptor(), fixture.task());
+                var binding = lance(fixture.task());
+                String root = binding.getDatasetUri() + "/" + NativeWriteBinder.attemptPrefix(
+                        binding.getAllocationStagingPrefix(), fixture.task().getAttempt()) + "/original-arrow";
+                var expected = ObjectLocation.forRoot(ArtifactStorageAuthorityContract.REVISION_PROFILE,
+                        provider, root, ENDPOINT, fixture.region(), Map.of(), fixture.options());
+                assertThat(authority.getRootUri()).isEqualTo(root);
+                assertThat(authority.getRequireS3Version()).isEqualTo(provider == StorageType.S3);
+                assertThat(authority.getExactRevisionScopeSha256())
+                        .isEqualTo(ByteString.fromHex(expected.revisionScopeSha256()));
+                var issued = OriginalArrowInputTaskPlan.bind(fixture.task(), binding.getOriginalInputAllocation(), authority);
+                assertThat(lance(issued).getBaseSnapshot()).isEqualTo(binding.getBaseSnapshot());
+                assertThat(OriginalArrowInputTaskPlan.require(issued).getObjectUrisList())
+                        .containsExactly(root + "/segment-0.arrow", root + "/segment-1.arrow");
+            }
         }
     }
 
@@ -141,6 +143,10 @@ class OriginalOssBlobAppendStorageAuthorityTest {
             Map<String, String> options) {}
 
     private static ExtentFixture extentFixture(StorageType provider) {
+        return extentFixture(provider, 2);
+    }
+
+    private static ExtentFixture extentFixture(StorageType provider, long version) {
         String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
         String dataset = scheme + "://warehouse/db/media.lance";
         String region = provider == StorageType.OSS ? "cn-hangzhou" : "test-region";
@@ -151,7 +157,7 @@ class OriginalOssBlobAppendStorageAuthorityTest {
         if (provider == StorageType.OSS) properties.put(prefix + "sse-type", "AES256");
         var descriptor = new CatalogDescriptor("catalog", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
                 properties, "", Set.of("tenant"), "incarnation", 3);
-        var task = task(descriptor, dataset, NativeWriteOperation.APPEND, 2);
+        var task = task(descriptor, dataset, NativeWriteOperation.APPEND, version);
         var binding = lance(task);
         var options = provider == StorageType.OSS ? CatalogStorageRoutingContract.ordinaryOssWriteOptions(properties)
                 : Map.of("path-style-access", "true");
@@ -161,7 +167,7 @@ class OriginalOssBlobAppendStorageAuthorityTest {
         String membership = "ab".repeat(32);
         var accepted = new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(
                 new org.pangrova.connector.api.metadata.SourceCatalogDeployment("catalog", "incarnation", 3),
-                "tenant", "table-id", 1, dataset, 2, "_pangrova/prepared/" + membership + ".manifest",
+                "tenant", "table-id", 1, dataset, version, "_pangrova/prepared/" + membership + ".manifest",
                 hash, hash, 7, "V2", membership, 3, route.revisionScopeSha256());
         return new ExtentFixture(descriptor, bind(task, binding.toBuilder()
                 .setBaseSnapshot(SourceSnapshotCodec.encodeExtent(accepted, binding.getCatalog())).build()),

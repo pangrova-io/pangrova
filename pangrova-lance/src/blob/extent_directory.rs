@@ -138,7 +138,9 @@ pub(super) struct Identity {
 }
 impl Identity {
     fn valid(&self) -> bool {
-        self.field <= i32::MAX as u32 && self.version >= 2 && self.rows > 0 && self.rows <= MAX_ROWS
+        self.field <= i32::MAX as u32 && self.version >= 1
+            && (self.version != 1 || (self.parent_pack.is_none() && self.rows <= 4096
+                && self.members <= 256 && self.member_bytes <= 256 * 1024 * 1024)) && self.rows > 0 && self.rows <= MAX_ROWS
             && self.members > 0 && self.members <= MAX_MEMBERS && self.member_bytes > 0
     }
 }
@@ -462,9 +464,9 @@ pub(super) fn build(identity:Identity,peaks:Vec<Peak>,row_node:u16,member_link:&
 mod tests {
     use super::*;
     use super::super::{hierarchical_extent::Child,member_page::Plan,member_root::Member,segment_tree_seal::SegmentTreeSeal};
-    fn fixture() -> (Identity,Vec<Peak>,Link,Vec<Payload>) {
+    fn fixture_at(version:u64) -> (Identity,Vec<Peak>,Link,Vec<Payload>) {
         let scope=digest(b"ordinary synthetic original scope");let intent=digest(b"current accepted intent");
-        let field=7;let version=2;let rows=2;
+        let field=7;let rows=2;
         let mut row=SegmentTreeSeal::new(field,rows).unwrap();row.push(None).unwrap();row.push(None).unwrap();
         let row_root=row.finish().unwrap().digest();
         let mut h=Sha256::new();h.update(b"pangrova.lance.managed-blob.segment.v3\0");
@@ -491,6 +493,23 @@ mod tests {
             payloads.push(Payload{kind:Kind::MemberPage,id:i as u16,first:0,rows:0,proof:digest(&bytes),bytes});
         }
         (identity,peaks,link,payloads)
+    }
+    fn fixture()->(Identity,Vec<Peak>,Link,Vec<Payload>){fixture_at(2)}
+    #[test]
+    fn direct_version_one_pack_only_has_current_members_and_no_parent() {
+        let (id,peaks,link,payloads)=fixture_at(1);
+        let (pack,seal)=build(id.clone(),peaks.clone(),0,&link,&payloads,vec![],|_|false,|_|false).unwrap();
+        let directory=Directory::verify(&pack[..seal.index_bytes as usize],&seal).unwrap();
+        assert_eq!(directory.identity.version,1);assert!(directory.identity.parent_pack.is_none());
+        assert!(directory.prior.is_empty());assert_eq!(directory.identity.members,1);
+        let mut wrong=id.clone();wrong.parent_pack=Some(digest(b"invented prior"));
+        assert!(build(wrong,peaks.clone(),0,&link,&payloads,vec![],|_|false,|_|false).is_none());
+        let mut wrong=id.clone();wrong.rows=4097;assert!(!wrong.valid());
+        assert!(build(wrong,peaks.clone(),0,&link,&payloads,vec![],|_|false,|_|false).is_none());
+        let mut wrong=id.clone();wrong.members=257;assert!(!wrong.valid());
+        let mut wrong=id.clone();wrong.member_bytes=256*1024*1024+1;assert!(!wrong.valid());
+        let mut wrong=id;wrong.version=0;
+        assert!(build(wrong,peaks,0,&link,&payloads,vec![],|_|false,|_|false).is_none());
     }
     #[test]
     fn both_roots_exact_index_ranges_and_aggregate_limit() {

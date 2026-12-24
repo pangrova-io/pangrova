@@ -355,7 +355,8 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStage(
                 ? pangrova::lance::closure_profile::extentSuccessor(request.input()) &&
                     pangrova::lance::closure_profile::successorWitness(request.input().append_base(),
                         request.extent_successor_witness())
-                : pangrova::lance::closure_profile::firstExtentMigration(request.input()))) &&
+                : (pangrova::lance::closure_profile::firstExtentMigration(request.input()) ||
+                   pangrova::lance::closure_profile::extentCreate(request.input())))) &&
             (prepare || !request.has_extent_successor_witness()) &&
             request.GetReflection()->GetUnknownFields(request).empty()
         : !finalize && pangrova::lance::closure_profile::legacy(request);
@@ -587,7 +588,8 @@ proto::RuntimeCommandResponse NativeDatasetControl::observeBlobCandidate(const p
     const auto request = unpack<proto::LanceBlobCandidateObserveRequest>(command);
     if (!pangrova::lance::closure_profile::legacy(request) &&
         !pangrova::lance::closure_profile::firstExtentObserver(request) &&
-        !pangrova::lance::closure_profile::extentSuccessorObserver(request)) {
+        !pangrova::lance::closure_profile::extentSuccessorObserver(request) &&
+        !pangrova::lance::closure_profile::extentCreateObserver(request)) {
       throw std::invalid_argument("Extent-pack candidate requires a qualified original observer");
     }
     const auto& stage = request.stage();

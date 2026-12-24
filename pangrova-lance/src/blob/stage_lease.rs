@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use prost::Message;
 use crate::canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef,LanceBlobExtentFinalizeInput,LanceBlobStageInventory,
     lance_blob_stage_inventory::Member as WireMember};
-use super::extent_stage::{ExtentDraft,FirstExtent,LegacyExtentPrior,SuccessorExtent,inventory_digest,verified_prefix_digest};
+use super::extent_stage::{ExtentDraft,FirstExtent,CreateExtentAuthority,LegacyExtentPrior,SuccessorExtent,inventory_digest,verified_prefix_digest};
 use super::extent_pack_read::AcceptedPack;
 use tokio::runtime::Runtime;
 
@@ -122,6 +122,13 @@ impl LanceCBlobStage {
     pub(crate) fn new_extent(runtime:Arc<Runtime>,prepared:PreparedManagedBlob,prior:LegacyExtentPrior,
             intent:[u8;32],transaction:[u8;16],timestamp:u64,metadata_budget:u64)->Result<Self,String>{
         let draft=ExtentDraft::First(FirstExtent::new(prior,&prepared,intent)?);
+        Self::new_extent_draft(runtime,prepared,draft,intent,transaction,timestamp,metadata_budget)
+    }
+
+    pub(crate) fn new_extent_create(runtime:Arc<Runtime>,prepared:PreparedManagedBlob,
+            authority:CreateExtentAuthority,intent:[u8;32],transaction:[u8;16],timestamp:u64,
+            metadata_budget:u64)->Result<Self,String>{
+        let draft=ExtentDraft::First(FirstExtent::create(authority,&prepared,intent)?);
         Self::new_extent_draft(runtime,prepared,draft,intent,transaction,timestamp,metadata_budget)
     }
 

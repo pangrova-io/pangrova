@@ -73,7 +73,7 @@ final class JdbcLanceBlobPublication {
         byte[] digest = SourceObjectPage.digest(objects);
         var prepared = new PreparedSourcePublication(reference, observed.observation().getRows(), objects.size(),
                 digest,
-                reservation.baseSnapshot().orElseThrow().membershipId());
+                reservation.baseSnapshot().map(AcceptedSourceSnapshot::membershipId).orElse(""));
         JdbcSourceObjectRegistrar.register(connection, deployment, reservation, prepared,
                 new SourceObjectPage(0, "", objects, digest, true));
         JdbcSourceExactClosures.adoptExtentBlobClosure(connection, reservation, prepared, stage.invocation(), observed);

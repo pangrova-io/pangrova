@@ -552,9 +552,11 @@ fn original_tree_root(base: &LanceBlobAppendBase) -> Result<Option<(u32, [u8; 32
 fn require_extent_candidate_request(request:&LanceBlobCandidateObserveRequest)->Result<bool,String>{
     let stage=request.stage.as_ref().ok_or("Missing original candidate stage")?;
     let selection=request.selection.as_ref().ok_or("Missing original candidate selection")?;
-    if selection.closure_profile==0 { if stage.extent_successor_witness.is_some(){return Err("Legacy candidate carries typed successor witness".into())} require_legacy_candidate_request(request)?; return Ok(false); }
+    if selection.closure_profile==0 { if stage.extent_successor_witness.is_some()||selection.create_reservation.is_some(){return Err("Legacy candidate carries typed successor witness".into())} require_legacy_candidate_request(request)?; return Ok(false); }
     let inventory=selection.inventory.as_ref().ok_or("Missing original extent inventory")?;
-    let base=selection.append_base.as_ref().ok_or("Missing original extent parent")?;
+    let base=selection.append_base.as_ref();
+    let create=selection.create_reservation.as_ref();
+    if base.is_some()==create.is_some(){return Err("Original extent requires exactly one CREATE or APPEND authority".into())}
     if stage.closure_profile!=2 || selection.closure_profile!=2 || stage.extent_finalize.is_some()
         || selection.extent_pack.is_none() || selection.segment_manifest.is_some()
         || selection.retained_file.is_some() || selection.retained_media.is_some()
@@ -563,14 +565,21 @@ fn require_extent_candidate_request(request:&LanceBlobCandidateObserveRequest)->
         return Err("Invalid original first extent conversion observer".into());
     }
     let successor=stage.extent_successor_witness.as_ref();
+    let mut create_scope=None;
     if let Some(witness)=successor{
+        let base=base.ok_or("Missing original typed successor parent")?;
         successor_receipts(base,witness)?;
         if inventory.rows<=base.rows || inventory.rows-base.rows>4096 {
             return Err("Typed successor row delta exceeds original bound".into())
         }
-    }else{
+    }else if let Some(base)=base{
         crate::blob::extent_stage::LegacyExtentPrior::from_base(base)?;
         if inventory.rows>4096{return Err("First conversion exceeds frozen legacy rows".into())}
+    }else{
+        create_scope=Some(create_extent_authority(stage,selection)?.stable_scope());
+        if inventory.version!=1||inventory.rows==0||inventory.rows>4096 {
+            return Err("Direct extent CREATE requires version one and bounded actual rows".into())
+        }
     }
     crate::blob::extent_stage::recover_initial(inventory)?;
     let root=inventory.producer_extent_root.as_ref().ok_or("Missing producer extent root")?;
@@ -584,12 +593,30 @@ fn require_extent_candidate_request(request:&LanceBlobCandidateObserveRequest)->
         || root.version!=inventory.version || root.rows!=inventory.rows
         || inventory.blob_field_ids.as_slice()!=root.blob_field_id.as_slice()
         || root.row_root_sha256!=inventory.producer_extent_row_root_sha256
+        || create_scope.is_some_and(|scope|root.source_scope_sha256!=scope)
         || if successor.is_some(){
-            base.extent_root.as_ref().is_none_or(|parent|root.parent_pack_sha256!=parent.pack_sha256)
+            base.and_then(|value|value.extent_root.as_ref()).is_none_or(|parent|root.parent_pack_sha256!=parent.pack_sha256)
         }else{!root.parent_pack_sha256.is_empty()} {
         return Err("Original extent terminal descriptor differs from exact producer root".into());
     }
     Ok(true)
+}
+
+fn create_extent_authority(stage:&crate::canonical::pangrova::protocol::v2::LanceBlobStageControlRequest,
+        selection:&crate::canonical::pangrova::protocol::v2::LanceBlobCandidateSelection)
+        ->Result<crate::blob::extent_stage::CreateExtentAuthority,String>{
+    let inventory=selection.inventory.as_ref().ok_or("Missing original extent CREATE inventory")?;
+    let reservation=selection.create_reservation.as_ref().ok_or("Missing original extent CREATE reservation")?;
+    let catalog=stage.catalog.as_ref().ok_or("Missing original extent CREATE catalog")?;
+    let security=stage.security.as_ref().ok_or("Missing original extent CREATE security")?;
+    if selection.append_base.is_some()||stage.extent_successor_witness.is_some()||stage.input.is_some()
+        ||selection.manifest.as_ref().is_none_or(|manifest|manifest.relative_path!=reservation.manifest_relative_path){
+        return Err("Original extent CREATE cannot supply a parent or producer input".into())
+    }
+    crate::blob::extent_stage::CreateExtentAuthority::new(catalog,&security.tenant_id,&stage.dataset_uri,
+        &stage.exact_revision_scope_sha256,reservation,
+        inventory.physical_schema_sha256.as_slice().try_into().map_err(|_|"Invalid original CREATE physical schema")?,
+        inventory.publication_intent_sha256.as_slice().try_into().map_err(|_|"Invalid original CREATE intent")?)
 }
 
 async fn read_extent_pack(object:&ExactObject)->Result<Vec<u8>,String>{
@@ -608,12 +635,13 @@ async fn read_extent_pack(object:&ExactObject)->Result<Vec<u8>,String>{
 }
 
 fn observed_extent_field(observation:&ObservedManagedBlobCandidate,
+        stage:&crate::canonical::pangrova::protocol::v2::LanceBlobStageControlRequest,
         selection:&crate::canonical::pangrova::protocol::v2::LanceBlobCandidateSelection,
         pack:&[u8],successor:Option<ExtentPacks>)->Result<Vec<crate::canonical::pangrova::protocol::v2::lance_blob_candidate_observe_result::FieldRows>,String>{
     use crate::blob::extent_stage::{FirstExtent,SuccessorExtent,LegacyExtentPrior,recover_initial,verified_prefix_digest};
     use crate::canonical::pangrova::protocol::v2::{LanceBlobExtentFinalizeInput,lance_blob_stage_inventory::member::Role};
     let inventory=selection.inventory.as_ref().ok_or("Missing original extent inventory")?;
-    let base=selection.append_base.as_ref().ok_or("Missing extent parent")?;
+    let base=selection.append_base.as_ref();
     let field=*inventory.blob_field_ids.first().ok_or("Missing extent field")?;
     let intent=inventory.publication_intent_sha256.as_slice().try_into().map_err(|_|"Invalid original extent intent")?;
     let initial=recover_initial(inventory)?;
@@ -636,16 +664,20 @@ fn observed_extent_field(observation:&ObservedManagedBlobCandidate,
     }
     let (independently_built,root)=if let Some((prior,ancestors))=successor{
         let facts=observation.extent_successor().map_err(|e|e.to_string())?;
-        let mut builder=SuccessorExtent::from_observed(base.snapshot.as_ref().unwrap().clone(),prior,ancestors,
+        let mut builder=SuccessorExtent::from_observed(base.and_then(|value|value.snapshot.as_ref()).ok_or("Missing typed extent parent")?.clone(),prior,ancestors,
             intent,observation.manifest.version,observation.manifest.next_row_id,facts.old_tail.clone(),facts.suffix.clone())?;
         builder.preflight(&initial,selection.metadata_budget_bytes)?;
         builder.final_pack(&initial,&input)?
     }else{
-        let prior=LegacyExtentPrior::from_base(base)?;
         let facts=observation.extent_rows(field).map_err(|e|e.to_string())?;
         let row_root=observation.tree_root(field).map_err(|e|e.to_string())?.1;
-        let mut first=FirstExtent::from_observed(prior,intent,observation.manifest.version,
-            observation.manifest.next_row_id,row_root,facts)?;
+        let mut first=if let Some(base)=base{
+            FirstExtent::from_observed(LegacyExtentPrior::from_base(base)?,intent,observation.manifest.version,
+                observation.manifest.next_row_id,row_root,facts)?
+        }else{
+            FirstExtent::from_created(create_extent_authority(stage,selection)?,field,intent,observation.manifest.version,
+                observation.manifest.next_row_id,row_root,facts)?
+        };
         first.preflight(&initial,selection.metadata_budget_bytes)?;
         first.final_pack(&initial,&input)?
     };
@@ -662,7 +694,7 @@ fn require_legacy_candidate_request(request: &LanceBlobCandidateObserveRequest) 
     let selection = request.selection.as_ref().ok_or("Missing original candidate selection")?;
     let inventory = selection.inventory.as_ref().ok_or("Missing original candidate inventory")?;
     if stage.closure_profile != 0 || stage.extent_finalize.is_some() || stage.extent_successor_witness.is_some()
-        || selection.closure_profile != 0 || selection.extent_pack.is_some()
+        || selection.closure_profile != 0 || selection.extent_pack.is_some() || selection.create_reservation.is_some()
         || inventory.closure_profile != 0 || inventory.producer_extent_root.is_some()
         || !inventory.producer_extent_row_root_sha256.is_empty()
         || !inventory.original_initial_inventory_sha256.is_empty()
@@ -1282,7 +1314,7 @@ async fn run_candidate(
             physical_schema_sha256: crate::read::physical_file::physical_shape_digest(&schema)
                 .map_err(|error| error.to_string())?.to_vec(),
             semantic_schema_sha256: SemanticSchemaIdentityV3::from_arrow(&schema).digest().to_vec(),
-            field_rows: if let Some(pack)=extent_pack.as_ref(){observed_extent_field(&observation,selection,pack,packs)?}else{observed_field_rows(&observation, inventory)?},
+            field_rows: if let Some(pack)=extent_pack.as_ref(){observed_extent_field(&observation,stage,selection,pack,packs)?}else{observed_field_rows(&observation, inventory)?},
             rows: observation.manifest.next_row_id, sdk_joined: true,
             original_observer: request.original_observer.clone(), closure_profile: if extent {2}else{0},
         })
@@ -1294,7 +1326,7 @@ async fn run_candidate(
 
 // Independent private OSS observer accepts only the original version-one CREATE.
 fn validate_initial_oss_candidate(request: &LanceBlobCandidateObserveRequest) -> Result<(), String> {
-    require_legacy_candidate_request(request)?;
+    let extent=require_extent_candidate_request(request)?;
     const MIB: u64 = 1024 * 1024;
     let observer = request.original_observer.as_ref().ok_or("Missing original independent Blob observer")?;
     let worker = observer.target_worker.as_ref().ok_or("Missing original registered observer process")?;
@@ -1329,11 +1361,11 @@ fn validate_initial_oss_candidate(request: &LanceBlobCandidateObserveRequest) ->
         || selection.metadata_budget_bytes < 64 * 1024 || selection.metadata_budget_bytes > 8 * MIB
         || selection.data_and_media.is_empty() || selection.data_and_media.len() > 256
         || inventory.members.len() != selection.data_and_media.len() + 2
-            + usize::from(selection.segment_manifest.is_some())
+            + usize::from(selection.segment_manifest.is_some()) + usize::from(extent)
     {
         return Err("Invalid bounded original managed Blob candidate selection".into());
     }
-    require_tree_profile(inventory, selection.append_base.as_ref(), selection.segment_manifest.is_some())?;
+    if !extent {require_tree_profile(inventory, selection.append_base.as_ref(), selection.segment_manifest.is_some())?;}
     Ok(())
 }
 
@@ -1416,6 +1448,7 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
     let extent=require_extent_candidate_request(request)?;
     use crate::canonical::pangrova::protocol::v2::lance_blob_stage_inventory::member::Role;
     const MIB: u64 = 1024 * 1024;
+    let stage = request.stage.as_ref().ok_or("Missing original Blob invocation")?;
     let selection = request.selection.as_ref().ok_or("Missing original Blob candidate selection")?;
     let inventory = selection.inventory.as_ref().ok_or("Missing original SDK sealed inventory")?;
     let sha = |value: &[u8]| -> Result<[u8; 32], String> {
@@ -1556,7 +1589,7 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
         physical_schema_sha256: crate::read::physical_file::physical_shape_digest(&schema)
             .map_err(|error| error.to_string())?.to_vec(),
         semantic_schema_sha256: SemanticSchemaIdentityV3::from_arrow(&schema).digest().to_vec(),
-        field_rows: if let Some(pack)=extent_pack.as_ref(){observed_extent_field(&observation,selection,pack,packs)?}else{observed_field_rows(&observation, inventory)?},
+        field_rows: if let Some(pack)=extent_pack.as_ref(){observed_extent_field(&observation,stage,selection,pack,packs)?}else{observed_field_rows(&observation, inventory)?},
         rows: observation.manifest.next_row_id, sdk_joined: true,
         original_observer: request.original_observer.clone(), closure_profile: if extent {2}else{0},
     })
@@ -2202,11 +2235,12 @@ pub unsafe extern "C" fn lance_ffi_oss_blob_observe_candidate_from_joined(
             selection.transaction.as_ref().ok_or("Missing original transaction")?];
         receipts.extend(selection.data_and_media.iter());
         if let Some(receipt) = selection.segment_manifest.as_ref() { receipts.push(receipt); }
+        if let Some(receipt) = selection.extent_pack.as_ref() { receipts.push(receipt); }
         let task = Arc::new(JoinedReadTask::default());
         let result = complete_command(stage.deadline_epoch_ms, async {
             let result = async {
                 let source = unsafe { NativeJoinedBlobSource::take_root(&stage.dataset_uri,
-                    &stage.exact_revision_scope_sha256, &receipts, slots, task.clone(), 258 + usize::from(selection.segment_manifest.is_some())) }?;
+                    &stage.exact_revision_scope_sha256, &receipts, slots, task.clone(), 258 + usize::from(selection.segment_manifest.is_some()) + usize::from(selection.extent_pack.is_some())) }?;
                 observe_initial_oss_candidate(&source, &request).await
             }.await;
             task.close().await.map_err(|error| error.to_string())?;

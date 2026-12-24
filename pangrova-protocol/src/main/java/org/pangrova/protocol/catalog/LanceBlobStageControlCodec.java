@@ -107,15 +107,21 @@ public final class LanceBlobStageControlCodec {
         }
         if (prepare) {
             var input = stage.getInput();
-            var parent = LanceBlobExtentProfile.requireExtentInput(input, stage.getCatalog(), stage.getDatasetUri(),
-                    HexFormat.of().formatHex(stage.getExactRevisionScopeSha256().toByteArray()));
             if (!stage.getPublicationIntentSha256().equals(input.getPublicationIntentSha256())
-                    || !stage.getRequestSha256().equals(ProtocolChecksums.sha256(input.toByteArray()).getDigest())
-                    || !parent.snapshot().tenant().equals(stage.getSecurity().getTenantId())
-                    || !parent.permitsDelta(input.getRows())) {
-                throw new IllegalArgumentException("Extent stage differs from the original bounded APPEND parent");
+                    || !stage.getRequestSha256().equals(ProtocolChecksums.sha256(input.toByteArray()).getDigest())) {
+                throw new IllegalArgumentException("Extent stage differs from its originally issued input");
             }
-            requireExtentSuccessorWitness(stage, input.getAppendBase(), parent);
+            if (input.hasCreateReservation()) {
+                LanceBlobExtentProfile.genesis(stage);
+            } else {
+                var parent = LanceBlobExtentProfile.requireExtentInput(input, stage.getCatalog(), stage.getDatasetUri(),
+                        HexFormat.of().formatHex(stage.getExactRevisionScopeSha256().toByteArray()));
+                if (!parent.snapshot().tenant().equals(stage.getSecurity().getTenantId())
+                        || !parent.permitsDelta(input.getRows())) {
+                    throw new IllegalArgumentException("Extent stage differs from the original bounded APPEND parent");
+                }
+                requireExtentSuccessorWitness(stage, input.getAppendBase(), parent);
+            }
         }
     }
 

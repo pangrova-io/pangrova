@@ -26,6 +26,8 @@ impl AcceptedPack {
         let canonical=hash(&receipt.encode_to_vec());
         let (bytes,physical)=super::extent_stage::exact_receipt(source,receipt)?;
         if source.closure_profile!=2||source.version!=root.version||source.membership_id!=hex_digest(&intent)
+            ||root.version==0||(root.version==1&&(!root.parent_pack_sha256.is_empty()||root.rows>4096
+                ||root.data_objects>256||root.data_bytes>256*1024*1024))
             ||root.format_version!=1||root.source_scope_sha256!=scope||root.rows==0||root.rows>1u64<<32
             ||root.data_objects==0||root.data_objects>2_097_152||root.data_bytes==0
             ||root.pack_bytes==0||root.pack_bytes>1024*1024||root.pack_index_bytes==0
@@ -101,7 +103,9 @@ pub(crate) fn require_member(source:&AcceptedSourceSnapshotRef,root:&LanceBlobEx
     let intent=digest(&root.publication_intent_sha256)?;
     let (size,_)=super::extent_stage::exact_receipt(source,receipt)?;
     if source.closure_profile!=2||source.version!=root.version||source.membership_id!=hex_digest(&intent)
-        ||root.format_version!=1||root.source_scope_sha256!=scope||root.rows==0||root.rows>1u64<<32
+        ||root.version==0||(root.version==1&&(!root.parent_pack_sha256.is_empty()||root.rows>4096
+                ||root.data_objects>256||root.data_bytes>256*1024*1024))
+            ||root.format_version!=1||root.source_scope_sha256!=scope||root.rows==0||root.rows>1u64<<32
         ||root.data_objects==0||root.data_objects>2_097_152||root.data_bytes==0
         ||root.blob_field_id.is_none_or(|x|x<0)||root.pack_bytes==0||root.pack_bytes>1024*1024
         ||root.pack_index_bytes==0||root.pack_index_bytes>64*1024||root.pack_index_bytes>=root.pack_bytes
@@ -305,7 +309,7 @@ impl SuccessorDiscovery<'_>{
     }
     fn row_prior(&mut self,owner:&AcceptedPack,prior:&PriorRow)->Option<Peak>{
         let id=&owner.directory.identity;
-        if prior.version<2||prior.version>=id.version||prior.receipt==owner.receipt{return None}
+        if prior.version==0||prior.version>=id.version||prior.receipt==owner.receipt{return None}
         let matching=self.ancestors.iter().position(|p|p.receipt==prior.receipt&&p.directory.identity.version==prior.version);
         let Some(index)=matching else{
             if self.ancestors.iter().any(|p|p.receipt==prior.receipt||p.directory.identity.version==prior.version){return None}
@@ -415,7 +419,7 @@ impl AcceptedPack{
         }
         let mut visited=std::collections::BTreeSet::new();
         while let Some((origin_version,origin_parent,prior))=queue.pop_front(){
-            if prior.version<2||!visited.insert((prior.receipt,prior.version,prior.page,prior.slot))||visited.len()>4096{
+            if prior.version==0||!visited.insert((prior.receipt,prior.version,prior.page,prior.slot))||visited.len()>4096{
                 return Err("Original successor member ancestry repeats or exceeds its bound".into())
             }
             if let Some(pack)=ancestors.iter().find(|p|p.receipt==prior.receipt&&p.directory.identity.version==prior.version){

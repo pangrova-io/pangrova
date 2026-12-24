@@ -234,7 +234,8 @@ std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateO
   (void)request; (void)canonicalRequest; (void)localStorage;
   throw std::invalid_argument("Original OSS Blob candidate requires the linked V4 owner");
 #else
-  if (!pangrova::lance::closure_profile::legacy(request)) {
+  if (!pangrova::lance::closure_profile::legacy(request) &&
+      !pangrova::lance::closure_profile::extentCreateObserver(request)) {
     throw std::invalid_argument("Extent-pack candidate requires its qualified original OSS observer");
   }
   const auto& stage = request.stage();
@@ -266,6 +267,7 @@ std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateO
   std::vector<const pb::LanceReadObjectReceipt*> members{&selection.manifest(), &selection.transaction()};
   for (const auto& member : selection.data_and_media()) members.push_back(&member);
   if (selection.has_segment_manifest()) members.push_back(&selection.segment_manifest());
+  if (selection.has_extent_pack()) members.push_back(&selection.extent_pack());
   const auto root = stage.dataset_uri();
   ResponseBuffer buffer;
   try {
@@ -277,7 +279,7 @@ std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateO
           auto reader = session->openVersion(root + "/" + receipt.relative_path(), revision.version_id(),
               revision.size_bytes(), encryption);
           return std::make_unique<BoundedCallVersionReader>(std::move(reader), calls);
-        });
+        }, pangrova::lance::closure_profile::extentCreateObserver(request));
     auto slots = owners.slots();
     const auto status = lance_ffi_oss_blob_observe_candidate_from_joined(
         reinterpret_cast<const uint8_t*>(canonicalRequest.data()), canonicalRequest.size(),

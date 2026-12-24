@@ -6,11 +6,11 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, LanceBlobAppendBase,
+    canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, CatalogExecutionBinding, SourcePublicationReservation, LanceBlobAppendBase,
         LanceBlobExtentFinalizeInput, LanceBlobExtentRoot, LanceBlobStageInventory, LanceReadObjectReceipt,
         lance_blob_stage_inventory::member::Role},
     blob::retained_source::digest32,
-    table::managed_reference::{blob_extent_scope, ordinary_provider, require_legacy_receipts, require_legacy_snapshot},
+    table::managed_reference::{blob_extent_scope, blob_extent_source_scope, ordinary_provider, require_legacy_receipts, require_legacy_snapshot},
     ffi::source_version::valid_version,
     write::write_identity::hex_digest,
 };
@@ -84,19 +84,44 @@ impl LegacyExtentPrior {
     }
 }
 
+/// Real version-zero allocation; unlike an accepted snapshot it has no manifest receipt or membership.
+#[derive(Clone)]
+pub(crate) struct CreateExtentAuthority {
+    uri: String,
+    exact_scope: Vec<u8>,
+    scope: [u8;32],
+    schema: [u8;32],
+}
+impl CreateExtentAuthority {
+    pub(crate) fn new(catalog:&CatalogExecutionBinding,tenant:&str,uri:&str,exact_scope:&[u8],
+            reservation:&SourcePublicationReservation,schema:[u8;32],intent:[u8;32])->Result<Self,String>{
+        if uri.contains('%') || reservation.base_snapshot.is_some() || reservation.tenant_id!=tenant
+            || reservation.exact_revision_scope_sha256!=exact_scope
+            || reservation.manifest_relative_path!=format!("_pangrova/prepared/{}.manifest",hex_digest(&intent)) {
+            return Err("Original extent CREATE requires its exact version-zero reservation".into());
+        }
+        Ok(Self{uri:uri.into(),exact_scope:exact_scope.to_vec(),scope:blob_extent_source_scope(catalog,tenant,
+            &reservation.table_id,reservation.table_generation,uri,&schema,exact_scope)?,schema})
+    }
+    pub(crate) fn stable_scope(&self)->[u8;32]{self.scope}
+}
+
 pub(super) fn exact_receipt(source: &AcceptedSourceSnapshotRef, receipt: &LanceReadObjectReceipt)
         -> Result<(u64,[u8;32]),String> {
-    let provider=ordinary_provider(&source.dataset_uri)?;
+    exact_receipt_at(&source.dataset_uri,&source.exact_revision_scope_sha256,receipt)
+}
+fn exact_receipt_at(uri:&str,scope:&[u8],receipt:&LanceReadObjectReceipt)->Result<(u64,[u8;32]),String>{
+    let provider=ordinary_provider(uri)?;
     let revision=receipt.revision.as_ref().ok_or("Original extent receipt lacks an exact revision")?;
-    let uri=url::Url::parse(&source.dataset_uri).map_err(|e|e.to_string())?;
-    if source.dataset_uri.contains('%') {return Err("Noncanonical original extent root".into())}
+    if uri.contains('%') {return Err("Noncanonical original extent root".into())}
+    let uri=url::Url::parse(uri).map_err(|e|e.to_string())?;
     let key=uri.path().strip_prefix('/').ok_or("Original extent root has no key")?;
     let root=Path::parse(key).map_err(|e|e.to_string())?;
     let relative=Path::parse(&receipt.relative_path).map_err(|e|e.to_string())?;
     let target=Path::from_iter(root.parts().chain(relative.parts()));
     let size=revision.size_bytes.ok_or("Original extent receipt lacks size")?;
     if root.as_ref()!=key || relative.as_ref().is_empty() || relative.as_ref()!=receipt.relative_path
-        || revision.provider!=provider as i32 || revision.scope_sha256!=source.exact_revision_scope_sha256
+        || revision.provider!=provider as i32 || revision.scope_sha256!=scope
         || revision.object_key!=target.as_ref() || !valid_version(&revision.version_id)
         || size==0 || size>MAX_MEMBER {
         return Err("Original extent receipt differs from exact provider scope/key/version".into());
@@ -104,9 +129,19 @@ pub(super) fn exact_receipt(source: &AcceptedSourceSnapshotRef, receipt: &LanceR
     Ok((size,digest32(receipt.content_sha256.as_ref())?))
 }
 
+enum FirstExtentOrigin { Legacy(LegacyExtentPrior), Create(CreateExtentAuthority) }
+impl FirstExtentOrigin {
+    fn scope(&self)->[u8;32]{match self{Self::Legacy(v)=>v.scope,Self::Create(v)=>v.scope}}
+    fn version(&self)->Result<u64,String>{match self{Self::Legacy(v)=>v.source.version.checked_add(1)
+        .ok_or_else(||"Extent version overflow".into()),Self::Create(_)=>Ok(1)}}
+    fn receipt_source(&self)->(&str,&[u8]){match self{Self::Legacy(v)=>(&v.source.dataset_uri,&v.source.exact_revision_scope_sha256),
+        Self::Create(v)=>(&v.uri,&v.exact_scope)}}
+}
+
 /// Canonical original prefix facts are fixed before any provider PUT.
 pub(crate) struct FirstExtent {
-    prior: LegacyExtentPrior,
+    origin: FirstExtentOrigin,
+    field: i32,
     intent: [u8;32],
     version: u64,
     rows: u64,
@@ -130,14 +165,33 @@ impl FirstExtent {
 
     pub(crate) fn from_observed(prior:LegacyExtentPrior,intent:[u8;32],version:u64,rows:u64,
             row_root:[u8;32],facts:Vec<Option<(u64,[u8;32])>>)->Result<Self,String>{
-        if version!=prior.source.version.checked_add(1).ok_or("Extent version overflow")?
-            || rows==0 || rows>4096 || facts.len() as u64!=rows {
+        let field=prior.field;
+        Self::from_origin(FirstExtentOrigin::Legacy(prior),field,intent,version,rows,row_root,facts)
+    }
+
+    pub(crate) fn create(authority:CreateExtentAuthority,prepared:&PreparedManagedBlob,intent:[u8;32])
+            ->Result<Self,String>{
+        let field=prepared.qualified_blob_field_id()?;
+        if prepared.physical_schema_sha256!=authority.schema {
+            return Err("Original extent CREATE physical schema differs from its reservation".into());
+        }
+        let facts=prepared.extent_rows(field).map_err(|e|e.to_string())?;
+        let row_root=prepared.tree_root(field).map_err(|e|e.to_string())?.1;
+        Self::from_created(authority,field,intent,prepared.manifest.version,prepared.manifest.next_row_id,row_root,facts)
+    }
+    pub(crate) fn from_created(authority:CreateExtentAuthority,field:i32,intent:[u8;32],version:u64,rows:u64,
+            row_root:[u8;32],facts:Vec<Option<(u64,[u8;32])>>)->Result<Self,String>{
+        Self::from_origin(FirstExtentOrigin::Create(authority),field,intent,version,rows,row_root,facts)
+    }
+    fn from_origin(origin:FirstExtentOrigin,field:i32,intent:[u8;32],version:u64,rows:u64,
+            row_root:[u8;32],facts:Vec<Option<(u64,[u8;32])>>)->Result<Self,String>{
+        if version!=origin.version()? || field<0 || rows==0 || rows>4096 || facts.len() as u64!=rows {
             return Err("Original extent observed row roster differs".into());
         }
         let leaves=facts.chunks(256).enumerate().map(|(index,chunk)|RowLeaf{
-            scope:prior.scope,field:prior.field as u32,version,first:(index*256) as u64,facts:chunk.to_vec()
+            scope:origin.scope(),field:field as u32,version,first:(index*256) as u64,facts:chunk.to_vec()
         }).collect();
-        Ok(Self{prior,intent,version,rows,row_root,leaves,preflight:None})
+        Ok(Self{origin,field,intent,version,rows,row_root,leaves,preflight:None})
     }
 
     pub(crate) fn row_root(&self)->[u8;32]{self.row_root}
@@ -150,7 +204,7 @@ impl FirstExtent {
         if metadata.checked_add(MAX_PACK as u64).is_none_or(|v|v>metadata_budget){
             return Err("Original extent metadata cannot reserve the entire bounded pack".into());
         }
-        let members=current_members(&self.prior.source,self.version,self.rows,self.intent,self.row_root,inventory,None)?;
+        let members=current_members_at(self.origin.receipt_source(),self.version,self.rows,self.intent,self.row_root,inventory,None)?;
         let (_,seal)=self.build(&members)?;
         self.preflight=Some((seal.index_bytes,seal.object_bytes));
         Ok(())
@@ -161,7 +215,7 @@ impl FirstExtent {
         if verified.initial_inventory_sha256!=hash(&inventory.encode_to_vec()){
             return Err("Original extent initial inventory digest differs".into());
         }
-        let members=current_members(&self.prior.source,self.version,self.rows,self.intent,self.row_root,inventory,Some(verified))?;
+        let members=current_members_at(self.origin.receipt_source(),self.version,self.rows,self.intent,self.row_root,inventory,Some(verified))?;
         let (bytes,seal)=self.build(&members)?;
         if self.preflight!=Some((seal.index_bytes,seal.object_bytes)){
             return Err("Original actual receipt pack exceeds or differs from its pre-PUT shape".into());
@@ -170,20 +224,26 @@ impl FirstExtent {
     }
 
     fn build(&self,current:&[Member])->Result<(Vec<u8>,directory::Seal),String>{
-        let mut member_bytes=self.prior.total_bytes;
-        let mut member_count=self.prior.members.len() as u64;
-        let (mut plan,mut member_link)=Plan::from_verified_legacy(self.prior.scope,self.version,self.intent,
-            MAX_PACK,&self.prior.members).ok_or("Original legacy exact member pack cannot fit")?;
+        let (mut plan,mut link,mut member_count,mut member_bytes)=match &self.origin {
+            FirstExtentOrigin::Legacy(prior)=>{
+                let (plan,link)=Plan::from_verified_legacy(prior.scope,self.version,self.intent,MAX_PACK,&prior.members)
+                    .ok_or("Original legacy exact member pack cannot fit")?;
+                (plan,Some(link),prior.members.len() as u64,prior.total_bytes)
+            },
+            FirstExtentOrigin::Create(authority)=>(Plan::new(authority.scope,self.version,self.intent,MAX_PACK)
+                .ok_or("Original empty extent plan cannot fit")?,None,0,0),
+        };
         for member in current{
-            member_link=plan.insert(Some(member_link),member,&[]).ok_or("Original extent delta cannot fit")?;
+            link=Some(plan.insert(link,member,&[]).ok_or("Original extent delta cannot fit")?);
             member_count=member_count.checked_add(1).ok_or("Extent member count overflow")?;
             member_bytes=member_bytes.checked_add(member.size).ok_or("Extent member byte overflow")?;
         }
+        let member_link=link.ok_or("Missing original extent member root")?;
         let (compact_pages,compact_link)=plan.finalize(&member_link).ok_or("Original extent compact page root differs")?;
-        let member_root=member_root::commitment_for(self.prior.scope,self.version,self.intent,member_count,
+        let member_root=member_root::commitment_for(self.origin.scope(),self.version,self.intent,member_count,
             member_bytes,member_link.root_digest().ok_or("Invalid original extent member root")?)
             .ok_or("Invalid original extent root commitment")?;
-        let identity=Identity{scope:self.prior.scope,intent:self.intent,field:self.prior.field as u32,
+        let identity=Identity{scope:self.origin.scope(),intent:self.intent,field:self.field as u32,
             version:self.version,rows:self.rows,members:member_count,member_bytes,row_root:self.row_root,
             member_root,parent_pack:None};
         let mut payloads=Vec::new();let mut children=Vec::new();let mut leaf_peaks=Vec::new();
@@ -341,6 +401,10 @@ impl ExtentDraft {
 /// Original same prefix receipt-to-member conversion for first and successor profiles.
 fn current_members(source:&AcceptedSourceSnapshotRef,version:u64,rows:u64,intent:[u8;32],row_root:[u8;32],inventory:&LanceBlobStageInventory,verified:Option<&LanceBlobExtentFinalizeInput>)
         -> Result<Vec<Member>,String>{
+    current_members_at((&source.dataset_uri,&source.exact_revision_scope_sha256),version,rows,intent,row_root,inventory,verified)
+}
+fn current_members_at((uri,scope):(&str,&[u8]),version:u64,rows:u64,intent:[u8;32],row_root:[u8;32],inventory:&LanceBlobStageInventory,verified:Option<&LanceBlobExtentFinalizeInput>)
+        -> Result<Vec<Member>,String>{
     if inventory.closure_profile!=2 || inventory.version!=version || inventory.rows!=rows
         || inventory.publication_intent_sha256!=intent
         || inventory.producer_extent_row_root_sha256!=row_root || inventory.producer_extent_root.is_some()
@@ -351,7 +415,7 @@ fn current_members(source:&AcceptedSourceSnapshotRef,version:u64,rows:u64,intent
     for (ordinal,fact) in inventory.members.iter().enumerate(){
         let receipt=if let Some(verified)=verified{
             let receipt=&verified.verified_prefix[ordinal];
-            let (size,digest)=exact_receipt(source,receipt)?;
+            let (size,digest)=exact_receipt_at(uri,scope,receipt)?;
             if receipt.relative_path!=fact.relative_path || size!=fact.size_bytes || digest.as_slice()!=fact.sha256{
                 return Err("Original verified extent receipt differs from its frozen ordinal".into());
             }
@@ -505,6 +569,48 @@ mod successor_stage_tests {
         stage.preflight(&inventory,(MAX_PACK+128) as u64).unwrap();
         let (bytes,root)=stage.final_pack(&inventory,&verified(&old,&inventory)).unwrap();
         (bytes,root,source(2,[2;32],2))
+    }
+
+    #[test]
+    fn direct_create_pack_has_no_parent_and_reopens_as_first_typed_version() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async{
+            let parent=source(1,[1;32],2); let catalog=parent.catalog.as_ref().unwrap();
+            let reservation=SourcePublicationReservation{table_id:parent.table_id.clone(),table_generation:parent.table_generation,
+                tenant_id:parent.tenant_id.clone(),manifest_relative_path:parent.manifest_relative_path.clone(),
+                exact_revision_scope_sha256:parent.exact_revision_scope_sha256.clone(),base_snapshot:None};
+            let schema=hash(b"schema");
+            let create=||CreateExtentAuthority::new(catalog,&parent.tenant_id,&parent.dataset_uri,
+                &parent.exact_revision_scope_sha256,&reservation,schema,[1;32]);
+            let authority=create().unwrap();let scope=blob_extent_scope(&parent).unwrap();assert_eq!(authority.scope,scope);
+            assert_eq!(hex_digest(&scope),"3826240f978a0b1ae0eb426101f1940c0d44c7e141a1b0629d554980eb042910");
+            let mut fake=reservation.clone();fake.base_snapshot=Some(parent.clone());
+            assert!(CreateExtentAuthority::new(catalog,&parent.tenant_id,&parent.dataset_uri,
+                &parent.exact_revision_scope_sha256,&fake,schema,[1;32]).is_err());
+            assert!(CreateExtentAuthority::new(catalog,"other",&parent.dataset_uri,
+                &parent.exact_revision_scope_sha256,&reservation,schema,[1;32]).is_err());
+            assert!(CreateExtentAuthority::new(catalog,&parent.tenant_id,&parent.dataset_uri,
+                &[0;32],&reservation,schema,[1;32]).is_err());
+            assert!(CreateExtentAuthority::new(catalog,&parent.tenant_id,&parent.dataset_uri,
+                &parent.exact_revision_scope_sha256,&reservation,schema,[9;32]).is_err());
+            let rows=256;let row_root=oracle(scope,1,rows);
+            assert!(FirstExtent::from_created(create().unwrap(),7,[1;32],2,rows,row_root,(0..rows).map(fact).collect()).is_err());
+            let mut draft=FirstExtent::from_created(authority,7,[1;32],1,rows,row_root,(0..rows).map(fact).collect()).unwrap();
+            let inventory=prefix(1,[1;32],rows,row_root);
+            assert!(draft.preflight(&inventory,64).is_err());draft.preflight(&inventory,(MAX_PACK+128) as u64).unwrap();
+            let proof=verified(&parent,&inventory);let mut foreign=proof.clone();foreign.verified_prefix[2].revision.as_mut().unwrap().scope_sha256=[0;32].to_vec();
+            assert!(draft.final_pack(&inventory,&foreign).is_err());
+            let (bytes,root)=draft.final_pack(&inventory,&proof).unwrap();
+            assert_eq!(root.version,1);assert!(root.parent_pack_sha256.is_empty());assert_eq!(root.data_objects,1);assert_eq!(root.data_bytes,32);
+            let accepted=reopen(&parent,&root,&bytes).await;
+            assert!(accepted.directory().prior.is_empty());assert!(accepted.next_successor_prior(&[]).unwrap().is_none());
+            let mut next=SuccessorExtent::from_observed(parent.clone(),accepted,vec![],[2;32],2,257,vec![],vec![fact(256)]).unwrap();
+            let inventory=prefix(2,[2;32],257,next.row_root());next.preflight(&inventory,(MAX_PACK+128) as u64).unwrap();
+            let (next_bytes,next_root)=next.final_pack(&inventory,&verified(&parent,&inventory)).unwrap();
+            assert_eq!(next_root.parent_pack_sha256,root.pack_sha256);assert_eq!(next_root.row_root_sha256,oracle(scope,2,257));
+            let next=reopen(&source(2,[2;32],2),&next_root,&next_bytes).await;
+            let missing=next.next_successor_prior(&[]).unwrap().unwrap();assert_eq!(missing.version,1);
+            let ancestor=reopen(&parent,&root,&bytes).await;assert!(next.next_successor_prior(&[ancestor]).unwrap().is_none());
+        });
     }
 
     #[test]

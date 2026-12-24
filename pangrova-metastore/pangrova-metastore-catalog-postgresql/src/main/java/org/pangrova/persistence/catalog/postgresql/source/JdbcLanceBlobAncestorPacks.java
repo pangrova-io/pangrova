@@ -31,7 +31,7 @@ final class JdbcLanceBlobAncestorPacks {
             String pageSha256) {
         PriorPackRange {
             Objects.requireNonNull(originalIntent);
-            if (version < 2 || (!originalIntent.isEmpty() && !Sha256Digests.isSha256Hex(originalIntent))
+            if (version < 1 || (!originalIntent.isEmpty() && !Sha256Digests.isSha256Hex(originalIntent))
                     || !Sha256Digests.isSha256Hex(receiptSha256) || !Sha256Digests.isSha256Hex(pageSha256)
                     || offset < 0 || length <= 0 || length > MAX_PAGE_BYTES) {
                 throw invalid();

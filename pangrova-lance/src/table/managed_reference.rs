@@ -62,19 +62,30 @@ pub(crate) fn ordinary_provider(uri: &str)
 /// provider receipt scope and a source identity are deliberately not interchangeable.
 #[cfg(feature = "official-candidate")]
 pub(crate) fn blob_extent_scope(reference: &AcceptedSourceSnapshotRef) -> Result<[u8; 32], String> {
-    use sha2::{Digest, Sha256};
-    ordinary_provider(&reference.dataset_uri)?;
     let catalog = reference.catalog.as_ref().ok_or("Missing original extent catalog")?;
-    if reference.accepted_origin_catalog_revision == 0
-        || reference.accepted_origin_catalog_revision != catalog.catalog_revision
-        || reference.exact_revision_scope_sha256.len() != 32 || reference.table_generation == 0
-        || reference.catalog.as_ref().is_none_or(|c| c.catalog_name.is_empty() || c.catalog_incarnation_id.is_empty())
-        || reference.tenant_id.is_empty() || reference.table_id.is_empty() {
+    if reference.accepted_origin_catalog_revision != catalog.catalog_revision {
         return Err("Extent source differs from its current original exact deployment".into());
     }
     let schema = reference.physical_schema_sha256.as_ref().ok_or("Missing original extent schema")?;
-    if schema.algorithm != Algorithm::Sha256 as i32 || schema.digest.len() != 32 {
+    if schema.algorithm != Algorithm::Sha256 as i32 {
         return Err("Invalid original extent schema identity".into());
+    }
+    blob_extent_source_scope(catalog, &reference.tenant_id, &reference.table_id, reference.table_generation,
+        &reference.dataset_uri, &schema.digest, &reference.exact_revision_scope_sha256)
+}
+
+/// The same exact stable source identity before first publication and after acceptance.
+/// A CREATE uses only its real version-zero reservation, never an invented snapshot.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn blob_extent_source_scope(catalog: &crate::canonical::pangrova::protocol::v2::CatalogExecutionBinding,
+        tenant: &str, table_id: &str, generation: u64, uri: &str, schema: &[u8], exact_scope: &[u8])
+        -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    ordinary_provider(uri)?;
+    if catalog.catalog_revision == 0 || exact_scope.len() != 32 || generation == 0
+        || catalog.catalog_name.is_empty() || catalog.catalog_incarnation_id.is_empty()
+        || tenant.is_empty() || table_id.is_empty() || schema.len() != 32 {
+        return Err("Extent source differs from its current original exact deployment".into());
     }
     let mut proof = Sha256::new();
     proof.update(b"pangrova.lance.managed-blob.stable-source.v1\0");
@@ -83,11 +94,11 @@ pub(crate) fn blob_extent_scope(reference: &AcceptedSourceSnapshotRef) -> Result
         proof.update(len.to_be_bytes()); proof.update(value.as_bytes()); Ok(())
     }
     framed(&mut proof, &catalog.catalog_name)?; framed(&mut proof, &catalog.catalog_incarnation_id)?;
-    proof.update(reference.accepted_origin_catalog_revision.to_be_bytes());
-    framed(&mut proof, &reference.tenant_id)?; framed(&mut proof, &reference.table_id)?;
-    proof.update(reference.table_generation.to_be_bytes());
-    framed(&mut proof, &reference.dataset_uri)?;
-    proof.update(&schema.digest); proof.update(&reference.exact_revision_scope_sha256);
+    proof.update(catalog.catalog_revision.to_be_bytes());
+    framed(&mut proof, tenant)?; framed(&mut proof, table_id)?;
+    proof.update(generation.to_be_bytes());
+    framed(&mut proof, uri)?;
+    proof.update(schema); proof.update(exact_scope);
     Ok(proof.finalize().into())
 }
 

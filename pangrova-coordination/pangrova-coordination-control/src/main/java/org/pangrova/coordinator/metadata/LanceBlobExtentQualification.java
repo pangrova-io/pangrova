@@ -7,6 +7,7 @@ import org.pangrova.coordinator.exception.NativeDatasetWorkerUnavailableExceptio
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
+import org.pangrova.protocol.catalog.LanceBlobExtentStageSeal.Genesis;
 import org.pangrova.scheduler.api.enums.HealthState;
 
 import java.util.HexFormat;
@@ -37,22 +38,35 @@ public record LanceBlobExtentQualification(String acceptanceSha256, String inven
     /** Exact stable typed source scope, including provider and ABI profile. */
     public static String cohort(AcceptedSourceSnapshot source) {
         Objects.requireNonNull(source);
+        return cohort(source.datasetUri(), LanceBlobExtentProfile.sourceScope(source));
+    }
+
+    /** The allocated version-zero source shares the first accepted version's signed scope. */
+    static String cohort(Genesis creation) {
+        Objects.requireNonNull(creation);
+        return cohort(creation.datasetUri(), creation.stableScope().toByteArray());
+    }
+
+    private static String cohort(String datasetUri, byte[] stableScope) {
         String provider;
-        if (source.datasetUri().startsWith("s3://")) {
+        if (datasetUri.startsWith("s3://")) {
             provider = "S3";
-        } else if (source.datasetUri().startsWith("oss://")) {
+        } else if (datasetUri.startsWith("oss://")) {
             provider = "OSS";
         } else {
             throw new IllegalArgumentException("Original Blob extent requires versioned remote storage");
         }
-        return "LANCE:" + provider + ":BLOB_EXTENT_ABI49_V1:"
-                + HexFormat.of().formatHex(LanceBlobExtentProfile.sourceScope(source));
+        return "LANCE:" + provider + ":BLOB_EXTENT_ABI49_V1:" + HexFormat.of().formatHex(stableScope);
     }
 
     public boolean matches(AcceptedSourceSnapshot source) {
         return source.exactRevisionScopeSha256().length() == 64
                 && (source.datasetUri().startsWith("s3://") || source.datasetUri().startsWith("oss://"))
                 && cohort.equals(cohort(source));
+    }
+
+    boolean matches(Genesis creation) {
+        return cohort.equals(cohort(creation));
     }
 
     /** Bind the already persisted original transaction UUID to one actual elected Worker incarnation. */

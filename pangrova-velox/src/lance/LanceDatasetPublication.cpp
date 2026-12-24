@@ -1517,7 +1517,8 @@ proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandi
     const proto::LanceBlobCandidateObserveRequest& request, const std::string& storageBinding) {
   validateKnownFields(request);
   const bool successor = pangrova::lance::closure_profile::extentSuccessorObserver(request);
-  const bool extent = successor || pangrova::lance::closure_profile::firstExtentObserver(request);
+  const bool extent = successor || pangrova::lance::closure_profile::firstExtentObserver(request) ||
+      pangrova::lance::closure_profile::extentCreateObserver(request);
   require(pangrova::lance::closure_profile::legacy(request) || extent,
       "Extent-pack candidate requires its qualified original observer");
   const auto& stage = request.stage();

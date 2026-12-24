@@ -115,7 +115,7 @@ public final class OriginalArrowInputStorageAuthority {
         if (!output.getUnknownFields().asMap().isEmpty() || !allocation.getUnknownFields().asMap().isEmpty()
                 || output.hasOrdinaryFile() || allocation.hasRetainedMedia() || allocation.hasRetainedFile()
                 || output.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
-                || output.getExpectedReadVersion() < 2) {
+                || output.getExpectedReadVersion() < 1) {
             throw new IllegalArgumentException("Original typed Blob input requires its exact eager APPEND");
         }
         var accepted = SourceSnapshotCodec.decodeExtent(output.getBaseSnapshot(), output.getCatalog());

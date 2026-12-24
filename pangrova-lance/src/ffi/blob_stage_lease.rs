@@ -9,12 +9,12 @@ use prost::Message;
 
 use crate::{
     blob::stage_lease::{LanceCBlobStage, TRANSFER_WINDOW},
-    blob::extent_stage::LegacyExtentPrior,
-    canonical::pangrova::protocol::v2::{LanceBlobAppendBase, LanceBlobExtentSuccessorWitness, OriginalArrowRetainedMediaInput},
+    blob::extent_stage::{CreateExtentAuthority,LegacyExtentPrior},
+    canonical::pangrova::protocol::v2::{CatalogExecutionBinding,LanceBlobStageInputRequest,LanceBlobAppendBase, LanceBlobExtentSuccessorWitness, OriginalArrowRetainedMediaInput},
     blob::managed_write::{prepare_managed_blob_append, prepare_managed_blob_append_resolved, prepare_managed_blob_create,
-        managed_blob_input_schema, PreparedManagedBlob, prepare_managed_blob_extent_migration,prepare_managed_blob_extent_successor},
+        managed_blob_input_schema, PreparedManagedBlob, prepare_managed_blob_extent_create,prepare_managed_blob_extent_migration,prepare_managed_blob_extent_successor},
     ffi::blob::{reopen_blob_append_parent, reopen_oss_blob_append_parent, reopen_s3_extent_parent,reopen_oss_extent_parent,successor_receipts,resolve_retained_append_input, resolve_oss_retained_append_input},
-    blob::retained_source::joined_source,
+    blob::retained_source::{digest32,joined_source},
     ffi::storage::{LanceCStorage,LanceCBuffer,into_c_buffer},
     storage::joined_owner::{JoinedReadTask, native_owner::LanceCJoinedReadOwner},
     table::managed_reference::remaining_commit_time,
@@ -104,6 +104,56 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_create(
             Uuid::from_bytes(options.transaction_uuid), u128::from(options.timestamp_nanos),
         )).map_err(|e| e.to_string())?;
         stage_result(runtime, prepared, info)
+    })
+}
+
+/// Additive direct P2 CREATE on the original already-issued owner. No parent or provider read.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_create_extent(
+    stream:*mut FFI_ArrowArrayStream,options:*const LanceCBlobStageOptions,
+    request:*const u8,request_len:usize,catalog:*const u8,catalog_len:usize,
+    dataset_uri:*const c_char,info:*mut LanceCBlobStageInfo,
+)->*mut LanceCBlobStage {
+    ffi(ptr::null_mut(),||{
+        if stream.is_null(){return Err("Missing managed Blob Arrow stream".into())}
+        let moved=unsafe{FFI_ArrowArrayStream::from_raw(stream)};
+        let options=unsafe{options.as_ref()}.ok_or("Missing managed Blob stage options")?;
+        if info.is_null()||request.is_null()||request_len==0||request_len>16*1024*1024
+            ||catalog.is_null()||catalog_len==0||catalog_len>64*1024{
+            return Err("Missing bounded original extent CREATE input".into())
+        }
+        let raw=unsafe{slice::from_raw_parts(request,request_len)};
+        let input=LanceBlobStageInputRequest::decode(raw).map_err(|e|e.to_string())?;
+        let catalog_raw=unsafe{slice::from_raw_parts(catalog,catalog_len)};
+        let catalog=CatalogExecutionBinding::decode(catalog_raw).map_err(|e|e.to_string())?;
+        let allocation=input.allocation.as_ref().ok_or("Missing original extent CREATE allocation")?;
+        let reservation=input.create_reservation.as_ref().ok_or("Missing original extent CREATE reservation")?;
+        if input.encode_to_vec()!=raw||catalog.encode_to_vec()!=catalog_raw||input.closure_profile!=2
+            ||input.append_base.is_some()||allocation.retained_media.is_some()||allocation.retained_file.is_some()
+            ||input.publication_intent_sha256!=options.intent_sha256||input.transaction_uuid!=options.transaction_uuid
+            ||input.timestamp_nanos!=options.timestamp_nanos||input.stage_bytes!=options.stage_bytes
+            ||input.metadata_bytes!=options.metadata_bytes||allocation.maximum_total_bytes!=options.input_bytes
+            ||input.rows==0||input.rows>4096||input.rows>allocation.maximum_rows
+            ||input.winners.is_empty()||input.winners.len()>allocation.maximum_objects as usize
+            ||input.input_object_bytes==0||input.input_object_bytes>allocation.maximum_total_bytes {
+            return Err("Original extent CREATE differs from its exact elected input".into())
+        }
+        let schema=digest32(allocation.dataset_schema_fence_sha256.as_ref())?;
+        let uri=parse_required_string(dataset_uri,"dataset_uri",4096)?;
+        let authority=CreateExtentAuthority::new(&catalog,&reservation.tenant_id,&uri,
+            &reservation.exact_revision_scope_sha256,reservation,schema,options.intent_sha256)?;
+        let directory=parse_required_string(options.spill_directory,"spill_directory",4096)?;
+        let reader=ArrowArrayStreamReader::try_new(moved).map_err(|e|e.to_string())?;
+        let runtime=runtime()?;
+        let prepared=runtime.block_on(prepare_managed_blob_extent_create(Path::new(&directory),Box::new(reader),
+            usize::try_from(options.input_bytes).map_err(|e|e.to_string())?,options.stage_bytes,options.metadata_bytes,
+            &hex_digest(&options.intent_sha256),Uuid::from_bytes(options.transaction_uuid),u128::from(options.timestamp_nanos)))
+            .map_err(|e|e.to_string())?;
+        if prepared.manifest.version!=1||prepared.manifest.next_row_id!=input.rows{
+            return Err("Original extent CREATE differs from its exact elected row closure".into())
+        }
+        stage_result_value(LanceCBlobStage::new_extent_create(runtime,prepared,authority,options.intent_sha256,
+            options.transaction_uuid,options.timestamp_nanos,options.metadata_bytes)?,info)
     })
 }
 
@@ -573,6 +623,55 @@ mod tests {
         fn drop(&mut self) {
             unsafe { lance_ffi_blob_stage_close(self.0) }
         }
+    }
+
+    #[test]
+    fn direct_extent_create_uses_original_stream_and_only_actual_verified_prefix() {
+        use crate::canonical::pangrova::protocol::v2::{Checksum,checksum::Algorithm,SourcePublicationReservation,
+            OriginalArrowInputAllocation,LanceOriginalArrowInputFragment,LanceBlobStageInventory,LanceBlobExtentFinalizeInput,
+            LanceReadObjectReceipt,ExactObjectRevisionRef,exact_object_revision_ref::Provider};
+        let source=crate::blob::managed_write::tests::ordinary_media(false);
+        let (_,physical)=managed_blob_input_schema(&source.schema(), &["payload".into()]).unwrap();
+        let mut stream=FFI_ArrowArrayStream::new(source);
+        let parent=std::env::temp_dir().join(format!("lance-blob-extent-create-{}",Uuid::new_v4()));
+        std::fs::create_dir(&parent).unwrap();let directory=CString::new(parent.to_str().unwrap()).unwrap();
+        let options=LanceCBlobStageOptions{spill_directory:directory.as_ptr(),intent_sha256:[0x77;32],
+            transaction_uuid:*Uuid::new_v4().as_bytes(),timestamp_nanos:123_456,input_bytes:16<<20,stage_bytes:32<<20,
+            metadata_bytes:8<<20};
+        let catalog=CatalogExecutionBinding{catalog_name:"lake".into(),catalog_incarnation_id:"incarnation".into(),
+            catalog_revision:3,..Default::default()};
+        let scope=[0x42;32];let uri=CString::new("s3://bucket/db/t").unwrap();
+        let request=LanceBlobStageInputRequest{publication_intent_sha256:options.intent_sha256.to_vec(),
+            transaction_uuid:options.transaction_uuid.to_vec(),timestamp_nanos:options.timestamp_nanos,
+            stage_bytes:options.stage_bytes,metadata_bytes:options.metadata_bytes,rows:4,input_object_bytes:4<<20,
+            allocation:Some(OriginalArrowInputAllocation{dataset_schema_fence_sha256:Some(Checksum{
+                algorithm:Algorithm::Sha256 as i32,digest:physical.to_vec()}),maximum_rows:4,maximum_objects:1,
+                maximum_total_bytes:options.input_bytes,..Default::default()}),winners:vec![LanceOriginalArrowInputFragment::default()],
+            closure_profile:2,create_reservation:Some(SourcePublicationReservation{table_id:"table".into(),table_generation:9,
+                tenant_id:"tenant".into(),manifest_relative_path:format!("_pangrova/prepared/{}.manifest","77".repeat(32)),
+                exact_revision_scope_sha256:scope.to_vec(),base_snapshot:None}),..Default::default()};
+        // This is a private FFI fixture on actual Arrow bytes, not a worker authorization or provider fixture.
+        let raw=request.encode_to_vec();let catalog_raw=catalog.encode_to_vec();let mut info=MaybeUninit::uninit();
+        let stage=Stage(unsafe{lance_ffi_blob_stage_create_extent(&mut stream,&options,raw.as_ptr(),raw.len(),
+            catalog_raw.as_ptr(),catalog_raw.len(),uri.as_ptr(),info.as_mut_ptr())});
+        if stage.0.is_null(){let err=crate::ffi::reader::lance_ffi_last_error();assert!(!err.is_null());
+            panic!("{}",unsafe{CStr::from_ptr(err)}.to_string_lossy())}
+        drop(stream);let info=unsafe{info.assume_init()};assert_eq!((info.version,info.row_count),(1,4));
+        let initial_raw=unsafe{&*stage.0}.extent_inventory(false).unwrap();
+        let initial=LanceBlobStageInventory::decode(initial_raw.as_slice()).unwrap();
+        assert!(initial.producer_extent_root.is_none());assert_eq!(initial.closure_profile,2);
+        let proof=LanceBlobExtentFinalizeInput{initial_inventory_sha256:Sha256::digest(&initial_raw).to_vec(),
+            verified_prefix:initial.members.iter().enumerate().map(|(i,m)|LanceReadObjectReceipt{
+                relative_path:m.relative_path.clone(),revision:Some(ExactObjectRevisionRef{provider:Provider::S3 as i32,
+                    scope_sha256:scope.to_vec(),object_key:format!("db/t/{}",m.relative_path),version_id:format!("fixture-{i}"),
+                    size_bytes:Some(m.size_bytes)}),content_sha256:Some(Checksum{algorithm:Algorithm::Sha256 as i32,
+                        digest:m.sha256.clone()})}).collect()};
+        let proof_raw=proof.encode_to_vec();let terminal=unsafe{&mut *stage.0}.finalize_extent(&proof_raw).unwrap();
+        assert_eq!(unsafe{&mut *stage.0}.finalize_extent(&proof_raw).unwrap(),terminal);
+        let final_inventory=LanceBlobStageInventory::decode(terminal.as_slice()).unwrap();let root=final_inventory.producer_extent_root.unwrap();
+        assert_eq!(root.version,1);assert!(root.parent_pack_sha256.is_empty());
+        assert_eq!(final_inventory.members.len(),initial.members.len()+1);
+        assert_eq!(unsafe{lance_ffi_blob_stage_retire(stage.0)},0);drop(stage);std::fs::remove_dir(parent).unwrap();
     }
 
     #[test]

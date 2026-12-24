@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.LanceBlobExtentFinalizeInput;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.v2.LanceBlobStageControlRequest;
@@ -31,9 +32,42 @@ public final class LanceBlobExtentStageSeal {
 
     private LanceBlobExtentStageSeal() {}
 
+    /** Exactly one original CREATE reservation or independently established retained APPEND parent. */
+    public sealed interface Origin permits Genesis, PriorExtent {
+        ByteString stableScope();
+        long version();
+        long rows();
+        long objects();
+        long bytes();
+        ByteString packSha256();
+        boolean binds(SourcePublicationReservation reservation);
+    }
+
+    /** A genuine version-zero original CREATE reservation, never an accepted snapshot. */
+    public record Genesis(CatalogExecutionBinding catalog,
+            org.pangrova.protocol.v2.SourcePublicationReservation reservation,
+            String datasetUri, ByteString physicalSchema) implements Origin {
+        public Genesis {
+            LanceBlobExtentProfile.requireGenesisFields(catalog, reservation, datasetUri, physicalSchema);
+        }
+        @Override public ByteString stableScope() {
+            return ByteString.copyFrom(LanceBlobExtentProfile.sourceScope(this));
+        }
+        @Override public long version() { return 0; }
+        @Override public long rows() { return 0; }
+        @Override public long objects() { return 0; }
+        @Override public long bytes() { return 0; }
+        @Override public ByteString packSha256() { return ByteString.EMPTY; }
+        @Override public boolean binds(SourcePublicationReservation owner) {
+            return datasetUri.equals(owner.base().datasetUri())
+                    && physicalSchema.equals(ByteString.copyFrom(owner.base().schemaSha256()))
+                    && reservation.equals(LanceBlobExtentProfile.createReservation(owner));
+        }
+    }
+
     /** Original independently established retained extent totals, not inferred from a caller's new root. */
     public record PriorExtent(String membershipId, ByteString stableScope, long version, long rows, int field,
-            ByteString semanticSchema, long objects, long bytes, ByteString packSha256) {
+            ByteString semanticSchema, long objects, long bytes, ByteString packSha256) implements Origin {
         public PriorExtent {
             if (!Sha256Digests.isSha256Hex(membershipId) || stableScope == null || stableScope.size() != 32
                     || version <= 0 || rows <= 0 || field < 0 || semanticSchema == null || semanticSchema.size() != 32
@@ -43,7 +77,8 @@ public final class LanceBlobExtentStageSeal {
             }
         }
 
-        private boolean binds(SourcePublicationReservation reservation) {
+        @Override public boolean binds(SourcePublicationReservation reservation) {
+            if (reservation.baseSnapshot().isEmpty()) return false;
             var parent = reservation.baseSnapshot().orElseThrow();
             return membershipId.equals(parent.membershipId()) && version == parent.version()
                     && rows == reservation.base().rows() && stableScope.equals(ByteString.copyFrom(
@@ -55,16 +90,16 @@ public final class LanceBlobExtentStageSeal {
     public static final class Initial {
         private final LanceBlobStageInventory inventory;
         private final ByteString rawSha256;
-        private final PriorExtent prior;
+        private final Origin origin;
         private final long dataObjects;
         private final long dataBytes;
         private final long metadataBytes;
 
-        private Initial(LanceBlobStageInventory inventory, ByteString rawSha256, PriorExtent prior,
+        private Initial(LanceBlobStageInventory inventory, ByteString rawSha256, Origin origin,
                 long dataObjects, long dataBytes, long metadataBytes) {
             this.inventory = inventory;
             this.rawSha256 = rawSha256;
-            this.prior = prior;
+            this.origin = origin;
             this.dataObjects = dataObjects;
             this.dataBytes = dataBytes;
             this.metadataBytes = metadataBytes;
@@ -79,16 +114,16 @@ public final class LanceBlobExtentStageSeal {
 
     /** Validate initial output without inventing any provider revision or future pack identity. */
     public static Initial initial(SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,
-            PriorExtent prior, byte[] raw) {
+            Origin origin, byte[] raw) {
         var value = parse(raw);
-        if (prior == null || !prior.binds(reservation) || raw.length > MAX_WIRE - INITIAL_HEADROOM
+        if (origin == null || !origin.binds(reservation) || raw.length > MAX_WIRE - INITIAL_HEADROOM
                 || !initialShape(value)
                 || !initialIdentity(reservation, expected, value)
-                || value.getBlobFieldIds(0) != prior.field()
-                        || !value.getSemanticSchemaSha256().equals(prior.semanticSchema())) {
+                || (origin instanceof PriorExtent prior && (value.getBlobFieldIds(0) != prior.field()
+                        || !value.getSemanticSchemaSha256().equals(prior.semanticSchema())))) {
             throw invalid();
         }
-        return verifyPrefix(reservation, expected, value, prior, raw);
+        return verifyPrefix(reservation, expected, value, origin, raw);
     }
 
     private static boolean initialShape(LanceBlobStageInventory value) {
@@ -104,25 +139,25 @@ public final class LanceBlobExtentStageSeal {
 
     private static boolean initialIdentity(SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected expected, LanceBlobStageInventory value) {
-        var parent = reservation.baseSnapshot().orElseThrow();
         var tx = ByteBuffer.allocate(16).putLong(expected.transaction().getMostSignificantBits())
                 .putLong(expected.transaction().getLeastSignificantBits()).array();
         return reservation.receiptProtocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3
                 && Sha256Digests.isSha256Hex(reservation.exactRevisionScopeSha256())
-                && parent.exactRevisionScopeSha256().equals(reservation.exactRevisionScopeSha256())
+                && reservation.baseSnapshot().map(parent -> parent.exactRevisionScopeSha256()
+                        .equals(reservation.exactRevisionScopeSha256())).orElse(reservation.base().version() == 0)
                 && value.getPublicationIntentSha256().equals(
                         ByteString.copyFrom(HEX.parseHex(reservation.fingerprint())))
                 && value.getTransactionUuid().equals(ByteString.copyFrom(tx))
                 && value.getTimestampNanos() == expected.timestampNanos()
-                && value.getVersion() == Math.addExact(parent.version(), 1)
+                && value.getVersion() == Math.addExact(reservation.base().version(), 1)
                 && value.getRows() > reservation.base().rows()
                 && value.getRows() - reservation.base().rows() <= MAX_DELTA_ROWS
                 && value.getRows() <= MAX_TOTAL_ROWS
-                && value.getPhysicalSchemaSha256().equals(ByteString.copyFrom(parent.schemaSha256()));
+                && value.getPhysicalSchemaSha256().equals(ByteString.copyFrom(reservation.base().schemaSha256()));
     }
 
     private static Initial verifyPrefix(SourcePublicationReservation reservation,
-            LanceBlobStageEvidence.Expected expected, LanceBlobStageInventory value, PriorExtent prior, byte[] raw) {
+            LanceBlobStageEvidence.Expected expected, LanceBlobStageInventory value, Origin origin, byte[] raw) {
         long dataBytes = 0;
         long dataObjects = 0;
         long metadata = 0;
@@ -170,7 +205,7 @@ public final class LanceBlobExtentStageSeal {
                 || !memberDigest(value.getMembersList(), false).equals(value.getInventorySha256())) {
             throw invalid();
         }
-        return new Initial(value, digest(raw), prior, dataObjects, dataBytes, metadata);
+        return new Initial(value, digest(raw), origin, dataObjects, dataBytes, metadata);
     }
 
     /** Freeze the canonical receipt request from the already VERIFIED original owner rows, in ordinal order. */
@@ -178,7 +213,7 @@ public final class LanceBlobExtentStageSeal {
             List<CatalogObjectMembership.ExactReceipt> verified) {
         var scope = new CatalogObjectMembership.Scope(reservation.exactRevisionScopeSha256(),
                 reservation.base().datasetUri());
-        if (!initial.prior.binds(reservation) || !initial.inventory().getPublicationIntentSha256().equals(
+        if (!initial.origin.binds(reservation) || !initial.inventory().getPublicationIntentSha256().equals(
                 ByteString.copyFrom(HEX.parseHex(reservation.fingerprint())))
                 || verified.size() != initial.inventory().getMembersCount()) throw invalid();
         var result = LanceBlobExtentFinalizeInput.newBuilder().setInitialInventorySha256(initial.rawSha256());
@@ -222,8 +257,8 @@ public final class LanceBlobExtentStageSeal {
 
     /** Recover the exact original initial phase from a persisted terminal envelope, without another provider call. */
     public static Initial recoverInitial(SourcePublicationReservation reservation,
-            LanceBlobStageEvidence.Expected expected, PriorExtent prior, byte[] finalRaw) {
-        return initial(reservation, expected, prior, exactInitialPrefix(parse(finalRaw)).toByteArray());
+            LanceBlobStageEvidence.Expected expected, Origin origin, byte[] finalRaw) {
+        return initial(reservation, expected, origin, exactInitialPrefix(parse(finalRaw)).toByteArray());
     }
 
     /** Reconstruct the exact original raw prefix for both durable recovery and independent observer framing. */
@@ -287,27 +322,31 @@ public final class LanceBlobExtentStageSeal {
 
     /** Verify the exact one-time terminal pack addition; every earlier receipt and ordinal is unchanged. */
     public static LanceBlobStageInventory finalInventory(SourcePublicationReservation reservation,
-            LanceBlobStageEvidence.Expected expected, Initial initial, PriorExtent prior,
+            LanceBlobStageEvidence.Expected expected, Initial initial, Origin origin,
             List<CatalogObjectMembership.ExactReceipt> verified, byte[] finalRaw) {
         var finalValue = parse(finalRaw);
         var preceding = initial.inventory();
-        var rebound = initial(reservation, expected, prior, preceding.toByteArray());
-        if (!initial.prior.equals(prior) || !initial.rawSha256().equals(rebound.rawSha256())
+        var rebound = initial(reservation, expected, origin, preceding.toByteArray());
+        if (!initial.origin.equals(origin) || !initial.rawSha256().equals(rebound.rawSha256())
                 || finalValue.getMembersCount() != preceding.getMembersCount() + 1
                 || !finalValue.hasProducerExtentRoot()) throw invalid();
         var pack = finalValue.getMembers(finalValue.getMembersCount() - 1);
         var root = finalValue.getProducerExtentRoot();
-        LanceBlobExtentProfile.requireSuccessorRoot(root, reservation.baseSnapshot().orElseThrow(),
-                reservation.fingerprint());
+        if (origin instanceof Genesis genesis) {
+            LanceBlobExtentProfile.requireGenesisRoot(root, genesis);
+        } else {
+            LanceBlobExtentProfile.requireSuccessorRoot(root, reservation.baseSnapshot().orElseThrow(),
+                    reservation.fingerprint());
+        }
         if (pack.getRole() != Member.Role.EXTENT_PACK || !pack.getUnknownFields().asMap().isEmpty()
                 || !pack.getRelativePath().equals("_pangrova/blob-extents/" + reservation.fingerprint()
                         + "/" + HEX.formatHex(root.getPackSha256().toByteArray()) + ".bin")
                 || pack.getSizeBytes() != root.getPackBytes() || !pack.getSha256().equals(root.getPackSha256())
                 || root.getRows() != preceding.getRows() || root.getBlobFieldId() != preceding.getBlobFieldIds(0)
                 || !root.getRowRootSha256().equals(preceding.getProducerExtentRowRootSha256())
-                || !root.getParentPackSha256().equals(prior.packSha256())
-                || root.getDataObjects() != Math.addExact(prior.objects(), initial.dataObjects())
-                || root.getDataBytes() != Math.addExact(prior.bytes(), initial.dataBytes())
+                || !root.getParentPackSha256().equals(origin.packSha256())
+                || root.getDataObjects() != Math.addExact(origin.objects(), initial.dataObjects())
+                || root.getDataBytes() != Math.addExact(origin.bytes(), initial.dataBytes())
                 || Math.addExact(initial.metadataBytes(), pack.getSizeBytes()) > expected.metadataBytes()) {
             throw invalid();
         }

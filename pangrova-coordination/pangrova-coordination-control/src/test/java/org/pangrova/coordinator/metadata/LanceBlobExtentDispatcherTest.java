@@ -141,13 +141,108 @@ class LanceBlobExtentDispatcherTest {
                         .setCreatedIntentSha256(ByteString.fromHex(snapshot.membershipId()))).build();
     }
 
+    @Test
+    void directGenesisRequiresIndependentObservationWithoutFabricatedParent() throws Exception {
+        exerciseObserver("positive", true);
+        exerciseObserver("lost", true);
+        exerciseObserver("wrong", true);
+    }
+
+    @Test
+    void directGenesisUsesOneOriginalProducerPrepareAndNoSyntheticParent() throws Exception {
+        var reservation = creationReservation();
+        var origin = LanceBlobExtentProfile.genesis(reservation, catalog());
+        var wire = org.pangrova.protocol.v2.LanceBlobStageInputRequest.newBuilder()
+                .setClosureProfileValue(2).setCreateReservation(origin.reservation())
+                .setPublicationIntentSha256(ByteString.fromHex(NEXT))
+                .setTransactionUuid(ByteString.fromHex("102030405060708090a0b0c0d0e0f001"))
+                .setTimestampNanos(GRANT.timestampNanos()).setStageBytes(GRANT.stageBytes())
+                .setMetadataBytes(GRANT.metadataBytes()).setRows(1).setInputObjectBytes(16)
+                .setAllocation(org.pangrova.protocol.v2.OriginalArrowInputAllocation.newBuilder()
+                        .setMaximumRows(4096).setDatasetSchemaFenceSha256(
+                                ProtocolChecksums.sha256("schema".getBytes(StandardCharsets.UTF_8)))).build();
+        var original = new org.pangrova.protocol.catalog.LanceOriginalInputCohort.InputRequest(
+                wire, reservation.base().datasetUri());
+        var initial = LanceBlobExtentStageSeal.initial(reservation, GRANT, origin, initialWire(true).toByteArray());
+        var calls = new AtomicInteger();
+        var issued = new AtomicReference<StageGrant>();
+        var durable = new AtomicReference<LanceBlobStageInventory>();
+        var producer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var endpoint = endpoint(producer);
+        var authority = (LanceBlobStageAuthority) java.lang.reflect.Proxy.newProxyInstance(
+                LanceBlobStageAuthority.class.getClassLoader(), new Class<?>[]{LanceBlobStageAuthority.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "reopenExtentBlobStage" -> Optional.ofNullable(issued.get());
+                    case "originalExtentBlobInputRequest" -> new LanceBlobStageAuthority.ExtentInput(original, origin);
+                    case "issueExtentBlobStage" -> {
+                        assertThat(arguments[2]).isEqualTo(endpoint.toString());
+                        assertThat((byte[]) arguments[3]).isEqualTo(original.sha256());
+                        var invocation = new SourcePrepareInvocation(reservation.executionId(),
+                                reservation.fingerprint(), "34".repeat(16), 0, "", endpoint.toString(),
+                                original.sha256());
+                        var grant = new StageGrant(invocation, GRANT, true);
+                        assertThat(issued.compareAndSet(null, grant)).isTrue();
+                        yield grant;
+                    }
+                    case "reopenExtentBlobInventory" -> Optional.ofNullable(durable.get());
+                    case "observeExtentBlobInitial" -> {
+                        var observed = LanceBlobExtentStageSeal.initial(reservation, GRANT, origin,
+                                (byte[]) arguments[2]);
+                        assertThat(durable.compareAndSet(null, observed.inventory())).isTrue();
+                        yield observed;
+                    }
+                    default -> throw new AssertionError("Unexpected original owner call " + method.getName());
+                });
+        producer.createContext("/v1/native-dataset/control", exchange -> {
+            try (exchange) {
+                var command = RuntimeCommand.parseFrom(exchange.getRequestBody().readAllBytes());
+                assertThat(command.getCommandType()).isEqualTo(
+                        RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE);
+                var request = command.getPayload().unpack(LanceBlobStageControlRequest.class);
+                LanceBlobStageControlCodec.requireRequest(command.getCommandType(), request);
+                assertThat(request.getInput()).isEqualTo(wire);
+                assertThat(request.getInput().hasAppendBase()).isFalse();
+                assertThat(request.hasExtentSuccessorWitness()).isFalse();
+                calls.incrementAndGet();
+                reply(exchange, LanceBlobStageControlResult.newBuilder()
+                        .setState(LanceBlobStageControlResult.State.PRESENT)
+                        .setInvocationId(request.getInvocationId()).setRequestSha256(request.getRequestSha256())
+                        .setInventory(initial.inventory()).build());
+            }
+        });
+        producer.start();
+        try (var client = new NativeDatasetControlClient("fixture-internal-credential")) {
+            var dispatcher = new LanceBlobStageDispatcher(authority, client);
+            var execution = new LanceBlobStageDispatcher.Execution(catalog(),
+                    SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("writer").build(),
+                    ExecutionOwnerIdentity.newBuilder().setOwnerId("owner").setOwnerIncarnation("incarnation")
+                            .setFencingToken(1).build(), 1, System.currentTimeMillis() + 30_000);
+            assertThat(dispatcher.prepareExtent(reservation, GRANT, execution, bytes -> endpoint, () -> {}))
+                    .isPresent();
+            assertThat(dispatcher.prepareExtent(reservation, GRANT, execution, bytes -> {
+                throw new AssertionError("Already issued original producer must not be selected twice");
+            }, () -> {})).isPresent();
+            assertThat(calls.get()).isEqualTo(1);
+        } finally {
+            producer.stop(0);
+        }
+    }
+
     private static void exerciseObserver(String mode) throws Exception {
-        var reservation = reservation();
-        var parent = reservation.baseSnapshot().orElseThrow();
-        var prior = new LanceBlobExtentStageSeal.PriorExtent(parent.membershipId(),
-                ByteString.copyFrom(LanceBlobExtentProfile.sourceScope(parent)), parent.version(),
-                reservation.base().rows(), 0, digest("semantic"), 1, 20, ByteString.EMPTY);
-        var initial = LanceBlobExtentStageSeal.initial(reservation, GRANT, prior, initialWire().toByteArray());
+        exerciseObserver(mode, false);
+    }
+
+    private static void exerciseObserver(String mode, boolean creation) throws Exception {
+        var reservation = creation ? creationReservation() : reservation();
+        var parent = reservation.baseSnapshot();
+        LanceBlobExtentStageSeal.Origin origin = creation
+                ? LanceBlobExtentProfile.genesis(reservation, catalog())
+                : new LanceBlobExtentStageSeal.PriorExtent(parent.orElseThrow().membershipId(),
+                        ByteString.copyFrom(LanceBlobExtentProfile.sourceScope(parent.orElseThrow())),
+                        parent.orElseThrow().version(), reservation.base().rows(), 0,
+                        digest("semantic"), 1, 20, ByteString.EMPTY);
+        var initial = LanceBlobExtentStageSeal.initial(reservation, GRANT, origin,
+                initialWire(creation).toByteArray());
         var verified = new ArrayList<ExactReceipt>();
         for (var member : initial.inventory().getMembersList()) {
             verified.add(receipt(reservation, member, "original-" + verified.size()));
@@ -167,13 +262,14 @@ class LanceBlobExtentDispatcherTest {
         var observation = new AtomicReference<LanceBlobCandidateObserveResult>();
         var prepared = new AtomicInteger();
         var manifest = verified.get(0);
-        var snapshot = new AcceptedSourceSnapshot(parent.deployment(), parent.tenant(), parent.tableId(),
-                parent.generation(), parent.datasetUri(), terminal.getVersion(),
+        var snapshot = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "incarnation", 3),
+                "tenant", reservation.base().tableId(), reservation.base().generation(),
+                reservation.base().datasetUri(), terminal.getVersion(),
                 terminal.getMembers(0).getRelativePath(), HexFormat.of().parseHex(manifest.sha256()),
-                parent.schemaSha256(), manifest.revision().sizeBytes(), "V2", reservation.fingerprint(),
-                parent.acceptedOriginRevision(), SCOPE);
+                reservation.base().schemaSha256(), manifest.revision().sizeBytes(), "V2", reservation.fingerprint(),
+                3, SCOPE);
         var candidate = new PreparedSourcePublication(snapshot, terminal.getRows(), terminal.getMembersCount(),
-                digest("fixture prepared receipts").toByteArray(), parent.membershipId());
+                digest("fixture prepared receipts").toByteArray(), parent.map(AcceptedSourceSnapshot::membershipId).orElse(""));
         var authority = (LanceBlobStageAuthority) java.lang.reflect.Proxy.newProxyInstance(
                 LanceBlobStageAuthority.class.getClassLoader(), new Class<?>[]{LanceBlobStageAuthority.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
@@ -194,9 +290,12 @@ class LanceBlobExtentDispatcherTest {
                     }
                     case "reopenExtentBlobCandidateObserver" -> Optional.ofNullable(observerGrant.get());
                     case "reopenExtentBlobCandidate" -> Optional.ofNullable(observation.get());
-                    case "originalExtentCandidateSelection" -> LanceBlobCandidateCodec.extentSelection(
-                            reservation.base().datasetUri(), terminal, legacyParent(reservation), 65536, proof.get(),
-                            verified);
+                    case "originalExtentCandidateSelection" -> creation
+                            ? LanceBlobCandidateCodec.extentSelection(reservation.base().datasetUri(), terminal,
+                                    ((LanceBlobExtentStageSeal.Genesis) origin).reservation(),
+                                    65536, proof.get(), verified)
+                            : LanceBlobCandidateCodec.extentSelection(reservation.base().datasetUri(), terminal,
+                                    legacyParent(reservation), 65536, proof.get(), verified);
                     case "issueExtentBlobCandidateObserver" -> {
                         assertThat(proof.get()).isNotNull();
                         assertThat(arguments[2]).isEqualTo(observerUri.toString());
@@ -253,6 +352,8 @@ class LanceBlobExtentDispatcherTest {
                         RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE);
                 var request = command.getPayload().unpack(LanceBlobCandidateObserveRequest.class);
                 LanceBlobCandidateCodec.requireRequest(request);
+                assertThat(request.getSelection().hasCreateReservation()).isEqualTo(creation);
+                assertThat(request.getSelection().hasAppendBase()).isEqualTo(!creation);
                 assertThat(request.getOriginalObserver().getInvocationId())
                         .isEqualTo(observerGrant.get().invocation().invocationId());
                 assertThat(request.getSelection().getRetirementResponseSha256())
@@ -524,26 +625,40 @@ class LanceBlobExtentDispatcherTest {
                 Optional.of(parent), SCOPE, SourcePublicationReservation.WINNER_CHECKSUM_V3);
     }
 
+    private static SourcePublicationReservation creationReservation() {
+        var state = new SourceTableState(new SourceTableKey("tenant", new SchemaTableName("db", "media")),
+                "table", "s3://bucket/db/t", 9, 1, 0, 0, digest("schema").toByteArray(), new byte[]{1});
+        return new SourcePublicationReservation(state, "execution", NEXT, "_pangrova/prepared/" + NEXT + ".manifest",
+                Optional.empty(), SCOPE, SourcePublicationReservation.WINNER_CHECKSUM_V3);
+    }
+
     private static LanceBlobStageInventory initialWire() {
+        return initialWire(false);
+    }
+
+    private static LanceBlobStageInventory initialWire(boolean creation) {
         var wire = LanceBlobStageInventory.newBuilder().setClosureProfileValue(2)
                 .setPublicationIntentSha256(ByteString.fromHex(NEXT))
                 .setTransactionUuid(ByteString.fromHex("102030405060708090a0b0c0d0e0f001"))
-                .setTimestampNanos(GRANT.timestampNanos()).setVersion(2).setRows(4).addBlobFieldIds(0)
+                .setTimestampNanos(GRANT.timestampNanos()).setVersion(creation ? 1 : 2).setRows(creation ? 1 : 4).addBlobFieldIds(0)
                 .setPhysicalSchemaSha256(digest("schema")).setSemanticSchemaSha256(digest("semantic"))
                 .setProducerExtentRowRootSha256(digest("new rows")).setTotalBytes(20)
                 .addMembers(member(LanceBlobStageInventory.Member.Role.MANIFEST,
                         "_pangrova/prepared/" + NEXT + ".manifest", 4))
-                .addMembers(member(LanceBlobStageInventory.Member.Role.TRANSACTION, "_transactions/1-" + TX + ".txn", 6))
+                .addMembers(member(LanceBlobStageInventory.Member.Role.TRANSACTION, "_transactions/" + (creation ? 0 : 1) + "-" + TX + ".txn", 6))
                 .addMembers(member(LanceBlobStageInventory.Member.Role.DATA, "data/part.lance", 10));
         return wire.setInventorySha256(memberDigest(wire.getMembersList(), false)).build();
     }
 
     private static LanceBlobStageInventory terminal(SourcePublicationReservation reservation,
             LanceBlobExtentStageSeal.Initial initial, List<ExactReceipt> verified) {
-        var root = LanceBlobExtentRoot.newBuilder().setFormatVersion(1).setVersion(2).setRows(4)
-                .setSourceScopeSha256(ByteString.copyFrom(LanceBlobExtentProfile.sourceScope(
-                        reservation.baseSnapshot().orElseThrow()))).setPublicationIntentSha256(ByteString.fromHex(NEXT))
-                .setBlobFieldId(0).setDataObjects(2).setDataBytes(30).setRowRootSha256(digest("new rows"))
+        boolean creation = reservation.baseSnapshot().isEmpty();
+        var scope = creation ? LanceBlobExtentProfile.genesis(reservation, catalog()).stableScope()
+                : ByteString.copyFrom(LanceBlobExtentProfile.sourceScope(reservation.baseSnapshot().orElseThrow()));
+        var root = LanceBlobExtentRoot.newBuilder().setFormatVersion(1)
+                .setVersion(initial.inventory().getVersion()).setRows(initial.inventory().getRows())
+                .setSourceScopeSha256(scope).setPublicationIntentSha256(ByteString.fromHex(NEXT))
+                .setBlobFieldId(0).setDataObjects(creation ? 1 : 2).setDataBytes(creation ? 10 : 30).setRowRootSha256(digest("new rows"))
                 .setMemberRootSha256(digest("members")).setPackIndexSha256(digest("index"))
                 .setPackIndexBytes(530).setPackBytes(4096).setPackSha256(digest("pack")).build();
         var wire = initial.inventory().toBuilder()
