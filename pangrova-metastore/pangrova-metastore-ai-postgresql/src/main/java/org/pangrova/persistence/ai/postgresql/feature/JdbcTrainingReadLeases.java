@@ -202,7 +202,9 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
             if (request.derivedReadBinding().isPresent()) throw derivedReadDenied();
             return;
         }
-        JdbcDatasetMediaApprovalChain.requireSupportedDelivery(connection, key);
+        if (request.derivedReadBinding().isEmpty()) {
+            JdbcDatasetMediaApprovalChain.requireSupportedDelivery(connection, key);
+        }
         if (closingProbe) {
             // Target first, preserving the original prepare/activate/close order.
             require(connection, key, true);

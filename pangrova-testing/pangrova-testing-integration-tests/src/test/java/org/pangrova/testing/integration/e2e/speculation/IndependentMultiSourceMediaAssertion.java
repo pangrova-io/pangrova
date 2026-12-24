@@ -158,6 +158,126 @@ final class IndependentMultiSourceMediaAssertion {
         processes.verifyInstalledPagedMultiSourceMedia("read", manifest, root, expectedRows);
         processes.restartQueryCoordinator();
         processes.verifyInstalledPagedMultiSourceMedia("read", manifest, root, expectedRows);
+        verifyPagedDerived(processes, storage, profile, path, manifest, root, horizon, members.get(8));
+    }
+
+    /**
+     * Positive candidate for the original ordinary one-level paged derived contract.
+     * It uses the same real three-source published input, a distinct retained target
+     * table and independent Stage objects. No alternate route may satisfy this test.
+     */
+    private static void verifyPagedDerived(IndependentLocalProcesses processes, IndependentStageStorage storage,
+            org.pangrova.file.api.profile.StorageProfileRevision profile, String sourcePath,
+            String sourceManifest, String sourceRoot, Instant horizon,
+            DatasetExternalMediaManifest.DeclaredMember inputMember) throws Exception {
+        var mapper = JsonMapperFactory.shared();
+        var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+        var db = processes.metadataDataSource();
+        var grants = new JdbcGrantStore(db);
+        String table = "spec_catalog.default.derived_labels";
+        processes.command("CREATE TABLE " + table + " (id BIGINT)", FLIGHT);
+        processes.command("INSERT INTO " + table + " VALUES (42)", FLIGHT);
+        long snapshot;
+        try (var c = processes.openJdbc(); var query = c.createStatement();
+                var rows = query.executeQuery("SELECT snapshot_id FROM " + table + "$refs WHERE name='main'")) {
+            assertThat(rows.next()).isTrue();
+            snapshot = rows.getLong(1);
+            assertThat(rows.next()).isFalse();
+        }
+        processes.command("CREATE EXTERNAL STAGE spec_catalog.default.derived_landing URL = '"
+                + storage.stageLocation() + "/derived' STORAGE_PROFILE = '" + IndependentStageStorage.PROFILE
+                + "'", FLIGHT);
+        for (String role : List.of("spec_process_operator", "spec_target_insert")) {
+            grants.addGrant(PrivilegeGrant.of(role, Privilege.USAGE_STAGE,
+                    "STAGE", "spec_catalog", "default", "derived_landing", null));
+        }
+        var outputStage = new JdbcFileSpaceRegistry(db).find(FileSpaceType.STAGE,
+                "spec_catalog", "default", "derived_landing").orElseThrow();
+        var outputMembers = new java.util.ArrayList<DatasetExternalMediaManifest.DeclaredMember>();
+        for (int i = 0; i < 9; i++) {
+            String id = "derived-%02d".formatted(i);
+            outputMembers.add(IndependentDerivedStageMediaE2ETest.retainedAt(storage, outputStage, profile,
+                    horizon.plusSeconds(60), id, ".json",
+                    ("transformed-" + id).getBytes(java.nio.charset.StandardCharsets.UTF_8), "input/derived"));
+        }
+        var left = new DatasetMediaPageDeclaration.Page(0,
+                new DatasetExternalMediaManifest.Declaration(outputMembers.subList(0, 8)), List.of());
+        var right = new DatasetMediaPageDeclaration.Page(1,
+                new DatasetExternalMediaManifest.Declaration(outputMembers.subList(8, 9)), List.of());
+        var header = new DatasetMediaPageDeclaration.Header(DatasetMediaPageDeclaration.FORMAT, 9,
+                DatasetMediaPageDeclaration.combine(
+                        DatasetMediaPageDeclaration.leafSha256(0, 8, left.canonicalWire()),
+                        DatasetMediaPageDeclaration.leafSha256(1, 1, right.canonicalWire())));
+        var target = mapper.createObjectNode().put("manifestSha256", sourceManifest)
+                .put("mediaRootSha256", sourceRoot).put("memberId", inputMember.memberId())
+                .put("offset", inputMember.offset()).put("length", inputMember.length())
+                .put("taxonomySha256", "8".repeat(64));
+        var annotation = java.util.UUID.randomUUID();
+        var submitted = java.util.UUID.randomUUID();
+        var approved = java.util.UUID.randomUUID();
+        String digest = org.pangrova.common.crypto.Sha256Digests.sha256Hex("approved-transform");
+        var submit = IndependentDerivedStageMediaE2ETest.command(annotation, submitted, null, "SUBMIT", digest, target);
+        var request = java.net.http.HttpRequest.newBuilder(java.net.URI.create(
+                "http://127.0.0.1:" + processes.coordinatorPort() + sourcePath + "/external-media/annotation-events"))
+                .timeout(Duration.ofSeconds(30))
+                .header("Authorization", processes.insertedFixtureAuthentication().authorizationHeader())
+                .header("Content-Type", "application/json")
+                .POST(java.net.http.HttpRequest.BodyPublishers.ofString(submit.toString())).build();
+        var response = java.net.http.HttpClient.newHttpClient().send(
+                request, java.net.http.HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+        api.json("POST", sourcePath + "/external-media/annotation-events",
+                IndependentDerivedStageMediaE2ETest.command(annotation, approved, submitted, "APPROVE", digest, target));
+
+        String name = "spec_catalog.default.paged_derived_multi_media";
+        String path = "/v1/training-datasets/spec_catalog/default/paged_derived_multi_media/versions/1";
+        var definition = mapper.createObjectNode().put("source_query", "SELECT id FROM " + table)
+                .put("retention_until_epoch_ms", horizon.toEpochMilli()).put("read_strategy", "SNAPSHOT");
+        definition.putObject("source_snapshots").put(table, Long.toString(snapshot));
+        definition.putObject("schema").put("id", "BIGINT");
+        definition.putArray("lineage").add(table);
+        definition.set("external_media", mapper.valueToTree(header));
+        var recipe = definition.putObject("external_media_derivation").put("programVersion", "labels-v1")
+                .put("programSha256", "1".repeat(64)).put("parametersSha256", "2".repeat(64))
+                .putNull("modelSha256").putNull("supersedes")
+                .put("outputSchemaSha256", api.get(sourcePath).required("schemaSha256").asText());
+        recipe.set("outputDeclaration", mapper.valueToTree(header));
+        recipe.putObject("original").put("catalog", "spec_catalog").put("schema", "default")
+                .put("dataset", "paged_multi_external_media").put("version", 1).put("manifestSha256", sourceManifest)
+                .put("mediaRootSha256", sourceRoot);
+        recipe.putArray("annotationApprovals").addObject().put("annotationId", annotation.toString())
+                .put("eventId", approved.toString()).put("annotationSha256", digest);
+
+        // This uses the original ordinary SQL and installed SDK. The formal
+        // Native/Flight qualification must execute this exact independent output.
+        processes.query("CREATE TRAINING DATASET " + name + " VERSION 1 AS '"
+                + definition.toString().replace("'", "''") + "'", FLIGHT);
+        processes.verifyInstalledDerivedStageMedia("multi_paged_publish", mapper.writeValueAsString(header),
+                mapper.writeValueAsString(List.of(left.declaration(), right.declaration())), "", "");
+        String manifest = api.get(path).required("manifestSha256").asText();
+        String root = api.get(path + "/external-media?manifestSha256=" + manifest).required("mediaRootSha256").asText();
+        assertThat(root).isNotEqualTo(sourceRoot);
+        processes.command("INSERT INTO " + table + " VALUES (99)", FLIGHT);
+        processes.verifyInstalledDerivedStageMedia("multi_paged_read", Long.toString(snapshot), "", manifest, root);
+        IndependentDerivedStageMediaE2ETest.requireBoundFlight(processes, api, path, manifest, List.of(42L));
+        processes.restartQueryCoordinator();
+        api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+        processes.verifyInstalledDerivedStageMedia("multi_paged_read", Long.toString(snapshot), "", manifest, root);
+        IndependentDerivedStageMediaE2ETest.requireBoundFlight(processes, api, path, manifest, List.of(42L));
+        var opened = api.json("POST", path + "/open-snapshot", mapper.createObjectNode().put("manifestSha256", manifest));
+        String readId = opened.required("readId").asText();
+        String subject = org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority.subjectSha256(
+                processes.authenticatedFixtureActor());
+        IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, readId, subject, "ACTIVE");
+        api.json("POST", sourcePath + "/external-media/annotation-events",
+                IndependentDerivedStageMediaE2ETest.command(annotation, java.util.UUID.randomUUID(), approved,
+                        "WITHDRAW", digest, target));
+        org.awaitility.Awaitility.await("withdrawal drains the exact original derived reader")
+                .atMost(Duration.ofSeconds(60)).untilAsserted(() ->
+                        IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, readId, subject, "DRAINED"));
+        int beforeDenied = storage.retainedMediaRequests();
+        processes.verifyInstalledDerivedStageMedia("multi_paged_deny", Long.toString(snapshot), "", manifest, root);
+        assertThat(storage.retainedMediaRequests()).isEqualTo(beforeDenied);
     }
 
     private static DatasetMediaPageDeclaration.Page pagedDeclaration(

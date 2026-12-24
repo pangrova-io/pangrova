@@ -1269,10 +1269,18 @@ the exact original declaration header in `outputDeclaration`, not an inline
 object; publication checks the admitted output pages, bounded current source
 and predecessor authority, ancestor approval, and the independently verified
 original quality receipt when declared. These exact owner and resume contracts
-are tested internally. Public create, publication and delivery of paged
-derivations remain disabled until delivery independently rechecks current Stage
-authority for every original ancestor. Existing inline derivations retain their
-original behavior. Paged Native generated producers are not admitted.
+are tested internally. The ordinary one-level public candidate accepts only a
+raw paged multi-source original and an independent singleton Iceberg output.
+It checks every original source owner, complete current Stage ancestry and the
+existing approval chain before publication; subsequent reads bind the exact
+authenticated subject, authorization revision and generation to the existing
+read lease, and bounded media requests recheck the same witness before and
+after delivery. Recursive/superseding, managed, Native-generated, other output
+formats and specialized Blob/tensor/physical delivery remain outside this
+qualification. Existing inline derivations retain their original behavior.
+The original real PostgreSQL transition tests and formal MinIO/Worker/Flight
+fixture source compile are verified; deployed Native/Flight acceptance remains
+required.
 
 The private generated-input witness is an explicit signed deployment, separate
 from both the generated-value producer and its ordinary overlay reader. A

@@ -1281,6 +1281,31 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
+    public void requireCurrentPublishedDerivedMediaAuthority(Key key,
+            org.pangrova.security.api.identity.UserIdentity subject, DatasetDerivedMediaAuthority expected,
+            Instant now) {
+        transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requireShared(connection, key);
+            requireUnexpired(version, now);
+            var intent = version.intent().orElseThrow();
+            if (!intent.principal().equals(subject.principal())) {
+                throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                        "Derived Dataset reader differs from its original owner");
+            }
+            authorize(connection, key, intent);
+            JdbcDatasetMediaApprovalChain.lockRows(connection, key);
+            try {
+                JdbcDatasetDerivedMediaAuthority.requireReadAncestry(connection, key, version,
+                        DatasetDerivedMediaAuthority.subjectSha256(subject), expected, now);
+            } catch (JdbcDatasetDerivedMediaAuthority.AuthorityUnavailable denied) {
+                throw new org.pangrova.security.api.exception.AuthorizationDeniedException(denied.getMessage());
+            }
+            return null;
+        });
+    }
+
+    @Override
     public Version markSnapshotPublishedWithDerivedMedia(Key key, SnapshotPublication publication, Intent intent,
             DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
             DatasetDerivedMediaAuthority derivedWitness, Instant now) {

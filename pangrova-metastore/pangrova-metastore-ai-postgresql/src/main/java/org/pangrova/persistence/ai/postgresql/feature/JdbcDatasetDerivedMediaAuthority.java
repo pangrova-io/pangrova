@@ -208,6 +208,7 @@ final class JdbcDatasetDerivedMediaAuthority {
     static DatasetDerivedMediaAuthority requireReadBinding(Connection connection, Key target, Version version,
             DatasetDerivedMediaAuthority.ReadBinding expected, Instant now) throws SQLException {
         if (version.state() != TrainingDatasetState.PUBLISHED || expected == null
+                || version.pinState() != TrainingDatasetPinState.PINNED
                 || version.definition().publicSnapshotVector()) throw unavailable();
         var roster = roster(connection, target, version, now);
         if (roster.input().header() == null
@@ -222,7 +223,30 @@ final class JdbcDatasetDerivedMediaAuthority {
                 version.readManifestSha256().orElseThrow(), now)) {
             throw unavailable();
         }
+        requireOrdinaryPagedDelivery(connection, target, version, roster, current);
         return current;
+    }
+
+    /**
+     * Paged derived delivery is limited to an ordinary independent output and a raw,
+     * unmanaged paged multi-source input. The original accepted Iceberg output cannot
+     * carry managed FILE custody: every original page proof and seal rejects such custody
+     * unless its accepted output is Lance. Reuse that immutable root invariant.
+     */
+    private static void requireOrdinaryPagedDelivery(Connection connection, Key target, Version version,
+            Roster roster, DatasetDerivedMediaAuthority current) throws SQLException {
+        var definition = CanonicalJsonMapper.readValueUnchecked(
+                JdbcDatasetDefinitions.requireLogical(connection, target).definitionJson(), JsonNode.class);
+        var recipe = definition.required("external_media_derivation");
+        if (!recipe.has("outputDeclaration")) return;
+        if (roster.predecessor() != null || recipe.has("nativeGeneratedValue")
+                || roster.input().originalSourceOwners().isEmpty()
+                || current.managedInputPage() >= 0
+                || !DatasetMediaPageDeclaration.isPaged(definition.get("external_media"))
+                || !"ICEBERG".equals(version.definition().source().format())
+                || version.definition().publicSnapshotVector()) {
+            throw unavailable();
+        }
     }
 
     private static void requireComplete(Connection connection, Roster roster, DatasetDerivedMediaAuthority current)

@@ -6,6 +6,10 @@ import org.junit.jupiter.api.Tag;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
+import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority;
+import org.pangrova.common.client.result.ResultEndpoint;
+import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.ai.control.feature.DatasetDefinitionJson;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -53,6 +57,15 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
 
     @Test
     void approvedDerivedMediaAndItsSqlRowsReopenThenDenyWithdrawnLineage() throws Exception {
+        verifyApprovedDerivedMedia(false);
+    }
+
+    @Test
+    void pagedSingletonOriginalBindsCurrentDerivedReadAuthorityToNativeFlight() throws Exception {
+        verifyApprovedDerivedMedia(true);
+    }
+
+    private static void verifyApprovedDerivedMedia(boolean pagedSource) throws Exception {
         try (var storage = IndependentStageStorage.retainedMedia();
                 var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             processes.enableRetainedExternalMediaQualification();
@@ -96,7 +109,17 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
             var raw = retained(storage, stage, profile, horizon.plusSeconds(60), "raw", "raw-labels");
             var derived = retained(storage, stage, profile, horizon.plusSeconds(60), "corrected", "corrected-labels");
             var sourceDef = definition(table, snapshot, horizon, raw);
-            publish(processes, "raw_media", sourceDef);
+            if (pagedSource) {
+                var members = new ArrayList<DatasetExternalMediaManifest.DeclaredMember>();
+                for (int i = 0; i < 8; i++) {
+                    String id = "clip-%02d".formatted(i);
+                    members.add(retained(storage, stage, profile, horizon.plusSeconds(60), id, "original-" + id));
+                }
+                members.add(raw);
+                publishPagedOriginal(processes, sourceDef, members);
+            } else {
+                publish(processes, "raw_media", sourceDef);
+            }
             var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
             String srcPath = BASE + "raw_media/versions/1";
             String sourceManifest = api.get(srcPath).required("manifestSha256").asText();
@@ -132,18 +155,118 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                     .put("eventId", approved.toString()).put("annotationSha256", digest);
             publish(processes, "derived_media", derivedDef);
             String outPath = BASE + "derived_media/versions/1";
+            if (pagedSource) {
+                // The original bounded publication checks one source page per request.
+                for (int attempt = 0; attempt < 3 && !"PUBLISHED".equals(
+                        api.get(outPath).required("state").asText()); attempt++) {
+                    processes.query("ALTER TRAINING DATASET spec_catalog.default.derived_media PUBLISH VERSION 1",
+                            FLIGHT);
+                }
+                assertThat(api.get(outPath).required("state").asText()).isEqualTo("PUBLISHED");
+            }
             String outManifest = api.get(outPath).required("manifestSha256").asText();
             String outRoot = api.get(outPath + "/external-media?manifestSha256=" + outManifest)
                     .required("mediaRootSha256").asText();
             processes.command("INSERT INTO " + table + " VALUES (9)", FLIGHT);
-            processes.verifyInstalledDerivedStageMedia("read", sourceManifest, sourceRoot, outManifest, outRoot);
+            String prefix = pagedSource ? "paged_" : "";
+            processes.verifyInstalledDerivedStageMedia(prefix + "read", sourceManifest, sourceRoot, outManifest, outRoot);
+            if (pagedSource) {
+                requireBoundFlight(processes, api, outPath, outManifest, List.of(7L));
+                processes.restartQueryCoordinator();
+                api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+                processes.verifyInstalledDerivedStageMedia(
+                        prefix + "read", sourceManifest, sourceRoot, outManifest, outRoot);
+                requireBoundFlight(processes, api, outPath, outManifest, List.of(7L));
+            }
+            String activeRead = null;
+            if (pagedSource) {
+                var openRequest = JsonMapperFactory.shared().createObjectNode().put("manifestSha256", outManifest);
+                var opened = api.json("POST", outPath + "/open-snapshot", openRequest);
+                activeRead = opened.required("readId").asText();
+                requireBoundReadRow(processes, activeRead,
+                        DatasetDerivedMediaAuthority.subjectSha256(processes.authenticatedFixtureActor()), "ACTIVE");
+            }
             api.json("POST", srcPath + "/external-media/annotation-events",
                     command(annotation, UUID.randomUUID(), approved, "WITHDRAW", digest, target));
+            if (activeRead != null) {
+                String revokedRead = activeRead;
+                String subject = DatasetDerivedMediaAuthority.subjectSha256(processes.authenticatedFixtureActor());
+                Awaitility.await("withdrawal drains the exact already opened derived read")
+                        .atMost(Duration.ofSeconds(60))
+                        .untilAsserted(() -> requireBoundReadRow(processes, revokedRead, subject, "DRAINED"));
+            }
             int beforeDenied = storage.retainedMediaRequests();
-            processes.verifyInstalledDerivedStageMedia("deny", sourceManifest, sourceRoot, outManifest, outRoot);
+            processes.verifyInstalledDerivedStageMedia(prefix + "deny", sourceManifest, sourceRoot, outManifest, outRoot);
             assertThat(storage.retainedMediaRequests()).isEqualTo(beforeDenied);
-            processes.verifyInstalledDerivedStageMedia("raw", sourceManifest, sourceRoot, outManifest, outRoot);
+            processes.verifyInstalledDerivedStageMedia(prefix + "raw", sourceManifest, sourceRoot, outManifest, outRoot);
             storage.requireRetainedMediaTraffic();
+        }
+    }
+
+    private static void publishPagedOriginal(IndependentLocalProcesses processes, ObjectNode definition,
+            List<DatasetExternalMediaManifest.DeclaredMember> members) throws Exception {
+        var left = new DatasetMediaPageDeclaration.Page(0,
+                new DatasetExternalMediaManifest.Declaration(members.subList(0, 8)), List.of());
+        var right = new DatasetMediaPageDeclaration.Page(1,
+                new DatasetExternalMediaManifest.Declaration(members.subList(8, 9)), List.of());
+        var header = new DatasetMediaPageDeclaration.Header(DatasetMediaPageDeclaration.FORMAT, 9,
+                DatasetMediaPageDeclaration.combine(
+                        DatasetMediaPageDeclaration.leafSha256(0, 8, left.canonicalWire()),
+                        DatasetMediaPageDeclaration.leafSha256(1, 1, right.canonicalWire())));
+        var mapper = JsonMapperFactory.shared();
+        definition.set("external_media", mapper.valueToTree(header));
+        processes.query("CREATE TRAINING DATASET spec_catalog.default.raw_media VERSION 1 AS '"
+                + definition.toString().replace("'", "''") + "'", FLIGHT);
+        processes.verifyInstalledDerivedStageMedia("paged_publish", mapper.writeValueAsString(header),
+                mapper.writeValueAsString(List.of(left.declaration(), right.declaration())), "", "");
+    }
+
+    static void requireBoundFlight(IndependentLocalProcesses processes,
+            IndependentDatasetSnapshotE2ETest.Api api, String path, String manifest, List<Long> expectedRows)
+            throws Exception {
+        var request = JsonMapperFactory.shared().createObjectNode().put("manifestSha256", manifest);
+        var opened = api.json("POST", path + "/open-snapshot", request);
+        assertThat(opened.required("manifestSha256").asText()).isEqualTo(manifest);
+        String readId = opened.required("readId").asText();
+        var endpoint = JsonMapperFactory.shared().treeToValue(opened.required("resultEndpoint"), ResultEndpoint.class);
+        assertThat(endpoint.protocol()).isEqualTo(FLIGHT.value());
+        String subject = DatasetDerivedMediaAuthority.subjectSha256(processes.authenticatedFixtureActor());
+        requireBoundReadRow(processes, readId, subject, "ACTIVE");
+        var rows = new ArrayList<Long>();
+        try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build();
+                var stream = client.openResult(endpoint, opened.required("admissionDeadlineEpochMs").asLong())) {
+            while (stream.next()) rows.add(((Number) stream.value(0)).longValue());
+        }
+        assertThat(rows).containsExactlyElementsOf(expectedRows);
+        Awaitility.await("derived snapshot Flight reaches terminal success").atMost(Duration.ofSeconds(30))
+                .untilAsserted(() -> assertThat(processes.status(readId).state()).isEqualTo("FINISHED"));
+        assertThat(api.request("DELETE", "/v1/training-datasets/reads/" + readId, null).statusCode()).isEqualTo(204);
+        Awaitility.await("original derived read truly drains").atMost(Duration.ofSeconds(60))
+                .untilAsserted(() -> requireBoundReadRow(processes, readId, subject, "DRAINED"));
+    }
+
+    static void requireBoundReadRow(IndependentLocalProcesses processes, String readId, String subject,
+            String expectedState) throws Exception {
+        try (var c = processes.metadataDataSource().getConnection(); var q = c.prepareStatement("""
+                SELECT r.state,r.derived_subject_sha256,r.derived_authorization_revision,
+                    r.derived_authorization_generation,r.owner_fence,l.derived_media_authority_revision,
+                    l.derived_media_authority_generation,EXISTS(SELECT 1 FROM execution_anchor a
+                        WHERE a.execution_id=r.read_id) AS anchor_live
+                FROM training_dataset_read_leases r JOIN training_dataset_lifecycle l
+                USING(tenant_id,catalog_name,schema_name,dataset_name,version)
+                WHERE r.read_id=? AND r.read_purpose='PUBLIC'
+                """)) {
+            q.setString(1, readId);
+            try (var rows = q.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo(expectedState);
+                assertThat(rows.getString(2)).isEqualTo(subject);
+                assertThat(rows.getLong(3)).isPositive().isEqualTo(rows.getLong(6));
+                assertThat(rows.getLong(4)).isPositive().isEqualTo(rows.getLong(7));
+                assertThat(rows.getLong(5)).isPositive();
+                if ("DRAINED".equals(expectedState)) assertThat(rows.getBoolean(8)).isFalse();
+                assertThat(rows.next()).isFalse();
+            }
         }
     }
 
@@ -584,7 +707,7 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
         return bytes;
     }
 
-    private static ObjectNode command(UUID annotation, UUID event, UUID prior, String action, String digest,
+    static ObjectNode command(UUID annotation, UUID event, UUID prior, String action, String digest,
             JsonNode target) {
         var value = JsonMapperFactory.create().createObjectNode().put("annotationId", annotation.toString())
                 .put("eventId", event.toString()).put("action", action).put("annotationSha256", digest);
@@ -628,8 +751,15 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
             org.pangrova.file.api.space.FileSpace stage,
             org.pangrova.file.api.profile.StorageProfileRevision profile, Instant through, String member,
             String suffix, byte[] bytes) {
+        return retainedAt(storage, stage, profile, through, member, suffix, bytes, "input");
+    }
+
+    static DatasetExternalMediaManifest.DeclaredMember retainedAt(IndependentStageStorage storage,
+            org.pangrova.file.api.space.FileSpace stage,
+            org.pangrova.file.api.profile.StorageProfileRevision profile, Instant through, String member,
+            String suffix, byte[] bytes, String prefix) {
         String path = member + suffix;
-        var location = new ObjectLocation(storage.sourceProfile(), "input");
+        var location = new ObjectLocation(storage.sourceProfile(), prefix);
         var uploaded = storage.objects().putObject(r -> r.bucket(storage.sourceBucket()).key(location.key(path)),
                 RequestBody.fromBytes(bytes));
         storage.objects().putObjectRetention(r -> r.bucket(storage.sourceBucket()).key(location.key(path))

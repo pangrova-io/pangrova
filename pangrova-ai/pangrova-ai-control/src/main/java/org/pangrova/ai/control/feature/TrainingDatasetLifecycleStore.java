@@ -692,6 +692,13 @@ public interface TrainingDatasetLifecycleStore {
         throw new UnsupportedOperationException("Derived media authority is unavailable");
     }
 
+    /** Recheck the exact complete ancestry of the original authenticated reader. */
+    default void requireCurrentPublishedDerivedMediaAuthority(Key key,
+            org.pangrova.security.api.identity.UserIdentity subject, DatasetDerivedMediaAuthority expected,
+            Instant now) {
+        throw new UnsupportedOperationException("Derived media authority is unavailable");
+    }
+
     /** Publish bounded output only after every paged original input was checked at the same authorization epoch. */
     default Version markSnapshotPublishedWithDerivedMedia(Key key, SnapshotPublication publication, Intent intent,
             DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,

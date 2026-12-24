@@ -1917,25 +1917,42 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         assertThatThrownBy(() -> store.requireDerivedSnapshotAncestryQualification(
                 staleOwner, target.intent(), subject, proof, now))
                 .isInstanceOf(org.pangrova.query.api.exception.ExecutionOwnerLostException.class);
+        store.requireCurrentPublishedDerivedMediaAuthority(target.key(), subject, proof, now);
+        var bound = request.withDerivedReadBinding(proof);
+        assertThat(store.prepareDerivedSnapshotRead(bound, target.intent(), subject, proof, now).request())
+                .isEqualTo(bound);
+        assertThat(store.activateRead(bound, now)).isTrue();
+        assertThat(store.requireCurrentSnapshotRead(bound, now).state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.ACTIVE);
         try (var c = db.getConnection(); var statement = c.createStatement()) {
             statement.executeUpdate("INSERT INTO pangrova_roles(role_name) VALUES('derived_read_scope_changed')");
         }
-        assertThatThrownBy(() -> store.requireDerivedSnapshotAncestryQualification(
-                request, target.intent(), subject, proof, now))
+        assertThatThrownBy(() -> store.requireCurrentPublishedDerivedMediaAuthority(target.key(), subject, proof, now))
                 .hasMessageContaining("current paged source authorities");
+        assertThatThrownBy(() -> store.requireCurrentSnapshotRead(bound, now))
+                .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+        assertThat(store.requestCloseIfAuthorizationRevoked(bound, now).orElseThrow().state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.CLOSING);
+        assertThat(store.reconcileSnapshotRead(bound, now)).isFalse();
+        assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isTrue();
+        assertThat(store.reconcileSnapshotRead(bound, now)).isTrue();
+
         var fresh = completeDerivedWitness(store, target, store.beginDerivedMediaAuthority(
                 target.key(), target.intent(), DatasetDerivedMediaAuthority.subjectSha256(subject), now));
         assertThat(fresh.generation()).isGreaterThan(proof.generation());
-        store.requireDerivedSnapshotAncestryQualification(request, target.intent(), subject, fresh, now);
+        var freshBound = prepareBoundDerivedRead(store, anchors, target.key(), request.manifestSha256(),
+                target.intent(), subject, fresh, "derived-reader-fresh", now);
+        store.requireCurrentPublishedDerivedMediaAuthority(target.key(), subject, fresh, now);
         var withdrawn = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), approved.annotationId(),
                 approved.eventId(), DatasetExternalMediaAnnotation.Action.WITHDRAW,
                 approved.target(), approved.annotationSha256());
         store.appendExternalMediaAnnotation(sourceKey, withdrawn, "reviewer", now);
-        assertThatThrownBy(() -> store.requireDerivedSnapshotAncestryQualification(
-                request, target.intent(), subject, fresh, now))
-                .hasMessageContaining("current paged source authorities");
-        assertThat(store.findReadByExecution(request.readId())).isEmpty();
-        assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isTrue();
+        assertThatThrownBy(() -> store.requireCurrentPublishedDerivedMediaAuthority(
+                target.key(), subject, fresh, now)).hasMessageContaining("current paged source authorities");
+        assertThat(store.requestCloseIfAuthorizationRevoked(freshBound.request(), now).orElseThrow().state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.CLOSING);
+        assertThat(anchors.releaseLocallyDrainedQuery(freshBound.anchor())).isTrue();
+        assertThat(store.reconcileSnapshotRead(freshBound.request(), now)).isTrue();
     }
 
     private static DatasetDerivedMediaAuthority completeDerivedWitness(JdbcTrainingDatasetLifecycleStore store,

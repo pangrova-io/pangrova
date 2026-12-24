@@ -367,6 +367,14 @@ public final class TrainingDatasetStatementService {
 
     Optional<DatasetDerivedMediaAuthority> currentDerivedReadAuthority(SnapshotRead read, QuerySession session,
             Runnable requireOwner) {
+        if (read.derivedAuthority().isPresent()) {
+            var expected = read.derivedAuthority().orElseThrow();
+            requireOwner.run();
+            lifecycle.requireCurrentPublishedDerivedMediaAuthority(read.version().definition().key(),
+                    session.userIdentity(), expected, clock.instant());
+            requireOwner.run();
+            return Optional.of(expected);
+        }
         if (read.logical() == null) return Optional.empty();
         var document = CanonicalJsonMapper.readValueUnchecked(
                 read.logical().definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
@@ -382,8 +390,8 @@ public final class TrainingDatasetStatementService {
         if (originalDocument.has("external_media_derivation")) {
             throw invalid("A recursive paged original requires its complete current Stage ancestry qualification");
         }
-        // No new public paged-output path is admitted. One bounded original page per retry
-        // keeps the existing publication owner and its durable generation, not a new read ledger.
+        // The original inline path retains one bounded source page per retry.
+        // A qualified paged output above reuses the exact early-read witness instead.
         var witness = advanceDerivedMediaInput(read.version().definition().key(), read.intent(), session,
                 definition.retentionUntil(), recipe.orElseThrow(), requireOwner).orElseThrow();
         if (!witness.complete()) {
@@ -636,9 +644,6 @@ public final class TrainingDatasetStatementService {
         }
         var externalMedia = TrainingDatasetDefinitionValidator.externalMedia(definition);
         boolean pagedMedia = TrainingDatasetDefinitionValidator.pagedExternalMedia(definition).isPresent();
-        if (pagedMedia && TrainingDatasetDefinitionValidator.externalMediaDerivation(definition).isPresent()) {
-            throw invalid("Paged derived Dataset publication is not qualified for public access");
-        }
         if ((externalMedia.isPresent() || pagedMedia)
                 && (mode != DatasetCreationMode.PUBLIC || externalMediaProofs.isEmpty())) {
             throw invalid("External Dataset media is unavailable without its authorized proof role");
@@ -663,6 +668,11 @@ public final class TrainingDatasetStatementService {
             Runnable checkOwner) {
         var id = key.id();
         checkOwner.run();
+        if (TrainingDatasetDefinitionValidator.externalMediaDerivation(definition)
+                .filter(DatasetExternalMediaDerivation::pagedOutput).isPresent()) {
+            if (mode != DatasetCreationMode.PUBLIC) throw invalid("Paged derived Dataset requires its public owner");
+            requireOrdinaryPagedDerivation(key, session, definition);
+        }
         if (mode.metadataQualification() && definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT) {
             throw invalid("Dataset qualification requires a snapshot definition");
         }
@@ -718,6 +728,11 @@ public final class TrainingDatasetStatementService {
                     members.stream().map(DatasetSourceHold::source).toList());
         }
         var primary = members.get(0);
+        if (TrainingDatasetDefinitionValidator.externalMediaDerivation(definition)
+                .filter(DatasetExternalMediaDerivation::pagedOutput).isPresent()
+                && !ConnectorFormat.ICEBERG.formatName().equals(primary.source().format())) {
+            throw invalid("Ordinary paged derived publication requires its independent Iceberg output");
+        }
         var candidate = new TrainingDatasetVersion(id, key.version(), principal(session),
                 definition.sourceSnapshots(), Map.of(), null, compiled.planBytes(),
                 Sha256Digests.sha256Hex(compiled.planBytes()), FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
@@ -842,9 +857,6 @@ public final class TrainingDatasetStatementService {
         var candidate = requireOwner(key, session);
         var document = org.pangrova.common.json.CanonicalJsonMapper.readValueUnchecked(
                 candidate.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
-        if (isUnqualifiedPagedDerivation(document)) {
-            throw invalid("Paged derived Dataset publication is not qualified for public access");
-        }
         Version version = requireVersion(key);
         var stored = authorizePublicSources(version, candidate, session);
         if (version.definition().publicMaterializedVector(stored.size())
@@ -859,6 +871,13 @@ public final class TrainingDatasetStatementService {
     private Version publishVersion(Key key, TrainingDatasetVersion candidate, Version version,
             List<SourceHoldStatus> stored, QuerySession session, Runnable checkOwner) {
         checkOwner.run();
+        if (hasPagedDerivation(CanonicalJsonMapper.readValueUnchecked(candidate.definitionJson(),
+                com.fasterxml.jackson.databind.JsonNode.class))) {
+            requireOrdinaryPagedDerivation(key, session, validator.validatePublic(candidate.definitionJson(), false));
+            if (!ConnectorFormat.ICEBERG.formatName().equals(version.definition().source().format())) {
+                throw invalid("Ordinary paged derived publication requires its independent Iceberg output");
+            }
+        }
         requireSourceDeployment(version);
         boolean oss = isPublicOssBlobPublication(version, stored);
         if (!oss && version.definition().strategy() == TrainingDatasetReadStrategy.SNAPSHOT
@@ -1112,6 +1131,11 @@ public final class TrainingDatasetStatementService {
 
     private static void requirePagedSourceAssociation(TrainingDatasetDefinitionValidator.Definition definition,
             DatasetExternalMediaManifest.Declaration declaration) {
+        if (TrainingDatasetDefinitionValidator.externalMediaDerivation(definition)
+                .filter(DatasetExternalMediaDerivation::pagedOutput).isPresent()
+                && !declaration.managedPublications().isEmpty()) {
+            throw invalid("Managed output custody is not qualified for ordinary paged derived delivery");
+        }
         org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.requirePage(
                 TrainingDatasetDefinitionValidator.multiExternalMedia(definition)
                         ? definition.sourceSnapshots().keySet() : java.util.Set.of(), declaration);
@@ -1245,12 +1269,67 @@ public final class TrainingDatasetStatementService {
         }
     }
 
+    /** Only the original raw multi-source paged ancestry and an independent singleton output. */
+    private DatasetExternalMediaDerivation requireOrdinaryPagedDerivation(Key target, QuerySession session,
+            TrainingDatasetDefinitionValidator.Definition definition) {
+        var recipe = TrainingDatasetDefinitionValidator.externalMediaDerivation(definition).orElseThrow();
+        if (!recipe.pagedOutput() || recipe.supersedes() != null || recipe.nativeGeneratedValue() != null
+                || definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT || definition.sources().size() != 1
+                || tensorDefinition(definition.canonicalJson())) {
+            throw invalid("Paged derived Dataset requires its ordinary independent singleton output");
+        }
+        var logical = requireOwner(recipe.requireOriginalInput(target), session);
+        var original = CanonicalJsonMapper.readValueUnchecked(logical.definitionJson(),
+                com.fasterxml.jackson.databind.JsonNode.class);
+        if (original.has("external_media_derivation")
+                || !DatasetMediaPageDeclaration.isPaged(original.get("external_media"))
+                || !org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.multi(original)) {
+            throw invalid("Paged derived Dataset requires its original raw multi-source paged ancestry");
+        }
+        return recipe;
+    }
+
+    private Optional<DatasetDerivedMediaAuthority> qualifyOrdinaryPagedDerivedRead(Key key, Version version,
+            TrainingDatasetVersion logical, QuerySession caller) {
+        if (!ConnectorFormat.ICEBERG.formatName().equals(version.definition().source().format())) {
+            throw invalid("Ordinary paged derived delivery requires its independent Iceberg output");
+        }
+        if (!lifecycle.externalMediaApprovalChainAvailable(key, version.readManifestSha256().orElseThrow(),
+                clock.instant())) {
+            throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                    "Derived Dataset access requires its original retained media lineage and approvals");
+        }
+        var definition = validator.validatePublic(logical.definitionJson(), false);
+        var recipe = requireOrdinaryPagedDerivation(key, caller, definition);
+        var owner = caller.queryAuthority().orElseThrow();
+        try (var operation = owner.enterOperation()) {
+            Runnable current = () -> {
+                if (owner.isClosed()) throw invalid("Paged derived Dataset lost its original query owner");
+            };
+            var witness = advanceDerivedMediaInput(key, version.intent().orElseThrow(), caller,
+                    definition.retentionUntil(), recipe, current).orElseThrow();
+            if (!witness.complete()) {
+                throw invalid("Original derived read Stage authority recheck is incomplete; retry the same read");
+            }
+            current.run();
+            lifecycle.requireCurrentPublishedDerivedMediaAuthority(key, caller.userIdentity(), witness,
+                    clock.instant());
+            current.run();
+            return Optional.of(witness);
+        }
+    }
+
     private DerivedMediaInputs inspectDerivedMediaInput(Key target, QuerySession session, Instant outputHorizon,
             DatasetExternalMediaDerivation recipe) {
         var input = recipe.original();
         var inputKey = recipe.requireOriginalInput(target);
         var original = externalMediaAuthority(inputKey, session, input.manifestSha256());
-        original.requireSingletonDerivation();
+        if (!recipe.pagedOutput()) {
+            original.requireSingletonDerivation();
+        } else if (original.paged() == null || original.sourceOwners().isEmpty()
+                || recipe.supersedes() != null || recipe.nativeGeneratedValue() != null) {
+            throw invalid("Paged derived Dataset requires its raw multi-source original");
+        }
         if (original.retainThrough().isBefore(outputHorizon)) {
             throw invalid("Derived media retention cannot outlive its exact required original input");
         }
@@ -1294,6 +1373,9 @@ public final class TrainingDatasetStatementService {
         var reference = input ? recipe.original() : recipe.supersedes();
         var authority = input ? inputs.input() : inputs.predecessor();
         var page = originalMediaPage(sourceKey, authority, cursor.ordinal(), reference.mediaRootSha256());
+        if (recipe.pagedOutput() && !page.declaration().managedPublications().isEmpty()) {
+            throw invalid("Managed original custody is not qualified for ordinary paged derived delivery");
+        }
         requireExternalMediaRole().requireCurrentStages(session.userIdentity(), target.id().tenantId(),
                 page.declaration().members());
         // The exact managed input custody is independently rechecked in the durable authority acknowledgement.
@@ -1317,7 +1399,7 @@ public final class TrainingDatasetStatementService {
     private void requireDerivedReadAvailable(Key key, String manifest, TrainingDatasetVersion logical) {
         var document = org.pangrova.common.json.CanonicalJsonMapper.readValueUnchecked(
                 logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
-        if (isUnqualifiedPagedDerivation(document)) {
+        if (hasPagedDerivation(document)) {
             throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
                     "Paged derived Dataset delivery requires its current original Stage ancestry qualification");
         }
@@ -1328,7 +1410,7 @@ public final class TrainingDatasetStatementService {
         }
     }
 
-    private static boolean isUnqualifiedPagedDerivation(com.fasterxml.jackson.databind.JsonNode document) {
+    private static boolean hasPagedDerivation(com.fasterxml.jackson.databind.JsonNode document) {
         return document.path("external_media_derivation").has("outputDeclaration");
     }
 
@@ -1355,7 +1437,7 @@ public final class TrainingDatasetStatementService {
                 TrainingDatasetDefinitionValidator.multiExternalMedia(definition), association,
                 read.validateOwner());
         return new ExternalMediaAuthority(read.logical().definitionSha256(), through, declaration, paged,
-                association, owners);
+                association, owners, read.derivedAuthority().map(DatasetDerivedMediaAuthority.ReadBinding::of));
     }
 
     static void requireMultiMediaPermissions(TrainingDatasetDefinitionValidator.Definition definition,
@@ -1406,7 +1488,15 @@ public final class TrainingDatasetStatementService {
 
     record ExternalMediaAuthority(String definitionSha256, Instant retainThrough,
             DatasetExternalMediaManifest.Declaration declaration, DatasetMediaPageDeclaration.Header paged,
-            Map<String, String> sourceAssociation, Map<String, DatasetSourceHold> sourceOwners) {
+            Map<String, String> sourceAssociation, Map<String, DatasetSourceHold> sourceOwners,
+            Optional<DatasetDerivedMediaAuthority.ReadBinding> derivedReadBinding) {
+        ExternalMediaAuthority(String definitionSha256, Instant retainThrough,
+                DatasetExternalMediaManifest.Declaration declaration, DatasetMediaPageDeclaration.Header paged,
+                Map<String, String> sourceAssociation, Map<String, DatasetSourceHold> sourceOwners) {
+            this(definitionSha256, retainThrough, declaration, paged, sourceAssociation, sourceOwners,
+                    Optional.empty());
+        }
+
         ExternalMediaAuthority(String definitionSha256, Instant retainThrough,
                 DatasetExternalMediaManifest.Declaration declaration) {
             this(definitionSha256, retainThrough, declaration, null, Map.of(), Map.of());
@@ -1476,6 +1566,11 @@ public final class TrainingDatasetStatementService {
                 () -> invalid("Dataset version has no original paged media declaration"));
         page.require(header);
         requirePagedSourceAssociation(definition, page.declaration());
+        if (TrainingDatasetDefinitionValidator.externalMediaDerivation(definition)
+                .filter(DatasetExternalMediaDerivation::pagedOutput).isPresent()
+                && !page.declaration().managedPublications().isEmpty()) {
+            throw invalid("Managed output custody is not qualified for ordinary paged derived delivery");
+        }
         requireCurrent.run();
         requireExternalMediaRole().requireCurrentStages(session.userIdentity(), key.id().tenantId(),
                 page.declaration().members());
@@ -2881,7 +2976,13 @@ public final class TrainingDatasetStatementService {
     /** Server-authored ordinary snapshot read, not an ordered split/range cursor. */
     record SnapshotRead(Version version, QuerySession session, String sql, Intent intent, AuthorizedRelation relation,
             List<SourceHoldStatus> members, Consumer<DatasetSourceHold> validateOwner,
-            TrainingDatasetVersion logical) {
+            TrainingDatasetVersion logical, Optional<DatasetDerivedMediaAuthority> derivedAuthority) {
+        SnapshotRead(Version version, QuerySession session, String sql, Intent intent, AuthorizedRelation relation,
+                List<SourceHoldStatus> members, Consumer<DatasetSourceHold> validateOwner,
+                TrainingDatasetVersion logical) {
+            this(version, session, sql, intent, relation, members, validateOwner, logical, Optional.empty());
+        }
+
         SnapshotRead(Version version, QuerySession session, String sql, Intent intent, AuthorizedRelation relation,
                 List<SourceHoldStatus> members, Consumer<DatasetSourceHold> validateOwner) {
             this(version, session, sql, intent, relation, members, validateOwner, null);
@@ -2918,6 +3019,9 @@ public final class TrainingDatasetStatementService {
                 ? publicOssBlobSnapshotRead(key, caller, manifestSha256)
                 : snapshotRead(key, caller, manifestSha256))
                 .orElseGet(() -> heldPhysicalSnapshotRead(key, caller, manifestSha256));
+        if (read.derivedAuthority().isPresent()) {
+            throw invalid("Ordinary paged derived authority does not qualify specialized Blob delivery");
+        }
         admission.ifPresent(value -> value.authorize().accept(read));
         var hold = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
         var source = TrainingDatasetSourceRetention.name(hold.source());
@@ -2976,8 +3080,17 @@ public final class TrainingDatasetStatementService {
                         .filter(value -> Sha256Digests.equalSha256(value, manifestSha256)).isEmpty()) {
             throw invalid("Dataset snapshot publication is not readable");
         }
+        Optional<DatasetDerivedMediaAuthority> derivedAuthority = Optional.empty();
         if (deliveringData) {
-            requireDerivedReadAvailable(key, manifestSha256, candidate);
+            if (hasPagedDerivation(CanonicalJsonMapper.readValueUnchecked(candidate.definitionJson(),
+                    com.fasterxml.jackson.databind.JsonNode.class))) {
+                if (privatePhysical || reopenHeldOss) {
+                    throw invalid("Ordinary paged derived authority does not qualify specialized physical delivery");
+                }
+                derivedAuthority = qualifyOrdinaryPagedDerivedRead(key, version, candidate, caller);
+            } else {
+                requireDerivedReadAvailable(key, manifestSha256, candidate);
+            }
         }
         var source = version.definition().source();
         boolean heldOss = reopenHeldOss && members.size() == 1
@@ -3017,17 +3130,28 @@ public final class TrainingDatasetStatementService {
             throw invalid("Dataset snapshot manifest or policy identity changed");
         }
         if (deliveringData) {
-            requireDerivedReadAvailable(key, manifestSha256, candidate);
+            requireExactDerivedRead(key, manifestSha256, candidate, caller, derivedAuthority);
             requireNativeGeneratedReceipt(key, caller, compiled.definition(), compiled.relation(), compiled.contexts(),
                     () -> members.forEach(member -> validateOwner.accept(member.hold())));
         }
         var fence = DatasetRetainedSourceAuthority.pinnedFence(version, candidate, members, compiled.relation(),
                 validateOwner);
         if (deliveringData) {
-            requireDerivedReadAvailable(key, manifestSha256, candidate);
+            requireExactDerivedRead(key, manifestSha256, candidate, caller, derivedAuthority);
         }
         return new SnapshotRead(version, compiled.selectedSession().withSnapshotReadFence(fence),
-                compiled.definition().query(), intent, compiled.relation(), members, validateOwner, candidate);
+                compiled.definition().query(), intent, compiled.relation(), members, validateOwner, candidate,
+                derivedAuthority);
+    }
+
+    private void requireExactDerivedRead(Key key, String manifest, TrainingDatasetVersion logical, QuerySession caller,
+            Optional<DatasetDerivedMediaAuthority> expected) {
+        if (expected.isEmpty()) {
+            requireDerivedReadAvailable(key, manifest, logical);
+        } else {
+            lifecycle.requireCurrentPublishedDerivedMediaAuthority(key, caller.userIdentity(), expected.orElseThrow(),
+                    clock.instant());
+        }
     }
 
     private SnapshotRead declaredPartitionSnapshotRead(Key key, QuerySession caller, String manifestSha256,
@@ -3191,6 +3315,9 @@ public final class TrainingDatasetStatementService {
             Optional<String> expectedPlanSha256, Consumer<SnapshotRead> requireCohort, boolean privatePhysical) {
         try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
             var read = snapshotRead(key, caller, manifestSha256, privatePhysical, privatePhysical);
+            if (read.derivedAuthority().isPresent()) {
+                throw invalid("Ordinary paged derived authority does not qualify physical manifest delivery");
+            }
             requireCohort.accept(read);
             if (caller.queryAuthority().orElseThrow().isClosed()) {
                 throw invalid("Dataset physical metadata query closed during compilation");

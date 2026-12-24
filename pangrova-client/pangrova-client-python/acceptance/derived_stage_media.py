@@ -1,30 +1,91 @@
 """Installed SDK witness for original retained Stage bytes and ordinary protected snapshot Flight."""
+import json
 import os
 import sys
 from hashlib import sha256
 from pangrova import Client
 from pangrova.dataset_client import get_snapshot_dataset_manifest, open_snapshot_dataset
 from pangrova.dataset_external_media import (
-    discover_external_media, read_external_media_window, read_external_media_windows,
+    discover_external_media, iter_external_media_selections, read_external_media_window, read_external_media_windows,
     ExternalMediaWindowRequest, ExternalMediaManifest, ExternalMediaMember,
 )
+from pangrova.dataset_media_declaration import append_media_declaration, build_media_declaration, publish_paged_media
 from pangrova.errors import RequestError
 
 mode, raw_digest, raw_root, derived_digest, derived_root = sys.argv[1:]
+paged = mode.startswith("paged_")
+operation = mode.removeprefix("paged_")
 with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
             username=os.environ["PANGROVA_USERNAME"], password=os.environ["PANGROVA_PASSWORD"],
             flight_ca_file=os.environ["PANGROVA_FLIGHT_CA"],
             flight_certificate_file=os.environ["PANGROVA_FLIGHT_CERT"],
             flight_key_file=os.environ["PANGROVA_FLIGHT_KEY"]) as client:
+    if mode in ("paged_publish", "multi_paged_publish"):
+        published_name = "raw_media" if mode == "paged_publish" else "paged_derived_multi_media"
+        header = json.loads(raw_digest)
+        declarations = json.loads(raw_root)
+        with build_media_declaration(declarations) as original:
+            assert original.header == header
+            for ordinal, declaration, siblings in original.pages():
+                assert append_media_declaration(client, "spec_catalog", "default", published_name, 1,
+                                                header, ordinal, declaration, siblings) == header
+        progress = publish_paged_media(client, "spec_catalog", "default", published_name, 1, header)
+        assert progress["state"] == "PUBLISHED"
+        assert progress["verifiedPages"] == 2 and progress["authorityCheckedPages"] == 2
+        print("Stage derived SQL/Flight and media mode=" + mode)
+        sys.exit(0)
+
+    if mode in ("multi_paged_read", "multi_paged_deny"):
+        from pangrova.dataset import DatasetSourceVersion
+        dataset = get_snapshot_dataset_manifest(client, "spec_catalog", "default", "paged_derived_multi_media", 1)
+        assert dataset.manifest_sha256 == derived_digest
+        assert dataset.source_versions == (DatasetSourceVersion(
+            "spec_catalog.default.derived_labels", "ICEBERG", raw_digest),)
+        expected_ids = [f"derived-{i:02d}" for i in range(9)]
+        if mode == "multi_paged_deny":
+            expected = b"transformed-derived-00"
+            stale = ExternalMediaManifest(dataset, derived_root, (
+                ExternalMediaMember("derived-00", 0, len(expected), sha256(expected).hexdigest()),
+            ), "dataset-proof-external-s3-v2", 9)
+            for action in (
+                lambda: discover_external_media(client, dataset),
+                lambda: read_external_media_window(client, stale, "derived-00", offset=0, length=1),
+                lambda: open_snapshot_dataset(client, dataset),
+            ):
+                try:
+                    action()
+                except RequestError as denied:
+                    assert denied.status == 403
+                else:
+                    raise AssertionError("withdrawn paged-derived access succeeded")
+        else:
+            seen = []
+            for page in iter_external_media_selections(client, dataset):
+                assert page.media_root_sha256 == derived_root and page.member_count == 9
+                for member in page.members:
+                    assert member.source_id is None
+                    expected = ("transformed-" + member.member_id).encode()
+                    assert read_external_media_window(client, page, member.member_id,
+                                                      offset=member.offset, length=member.length) == expected
+                    seen.append(member.member_id)
+            assert seen == expected_ids
+            rows = []
+            with open_snapshot_dataset(client, dataset) as stream:
+                for batch in stream:
+                    rows.extend(batch.column(0).to_pylist())
+            assert rows == [42], rows
+        print("Stage derived SQL/Flight and media mode=" + mode)
+        sys.exit(0)
+
     for name, digest, root, expected in (
         ("raw_media", raw_digest, raw_root, b"raw-labels"),
         ("derived_media", derived_digest, derived_root, b"corrected-labels"),
     ):
-        if (mode == "deny" and name != "derived_media") or (mode == "raw" and name != "raw_media"):
+        if (operation == "deny" and name != "derived_media") or (operation == "raw" and name != "raw_media"):
             continue
         dataset = get_snapshot_dataset_manifest(client, "spec_catalog", "default", name, 1)
         assert dataset.manifest_sha256 == digest
-        if mode == "deny" and name == "derived_media":
+        if operation == "deny" and name == "derived_media":
             stale = ExternalMediaManifest(dataset, root, (
                 ExternalMediaMember("corrected", 0, len(expected), sha256(expected).hexdigest()),
             ))
@@ -48,15 +109,32 @@ with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
             except RequestError as denied:
                 assert denied.status == 403
             continue
-        media = discover_external_media(client, dataset)
-        assert media.media_root_sha256 == root
-        (member,) = media.members
-        assert read_external_media_window(client, media, member.member_id,
-                                          offset=member.offset, length=member.length) == expected
-        assert read_external_media_windows(client, media, member.member_id, (
-            ExternalMediaWindowRequest("tail", member.offset + 4, member.length - 4),
-            ExternalMediaWindowRequest("head", member.offset, 4),
-        )) == (expected[4:], expected[:4])
+        if paged and name == "raw_media":
+            seen = []
+            assert len(dataset.source_versions) == 1
+            for page in iter_external_media_selections(client, dataset):
+                assert page.media_root_sha256 == root and page.member_count == 9
+                for member in page.members:
+                    assert member.source_id is None
+                    value = expected if member.member_id == "raw" else ("original-" + member.member_id).encode()
+                    assert read_external_media_window(client, page, member.member_id,
+                                                      offset=member.offset, length=member.length) == value
+                    assert read_external_media_windows(client, page, member.member_id, (
+                        ExternalMediaWindowRequest("tail", member.offset + 4, member.length - 4),
+                        ExternalMediaWindowRequest("head", member.offset, 4),
+                    )) == (value[4:], value[:4])
+                    seen.append(member.member_id)
+            assert seen == [f"clip-{i:02d}" for i in range(8)] + ["raw"]
+        else:
+            media = discover_external_media(client, dataset)
+            assert media.media_root_sha256 == root
+            (member,) = media.members
+            assert read_external_media_window(client, media, member.member_id,
+                                              offset=member.offset, length=member.length) == expected
+            assert read_external_media_windows(client, media, member.member_id, (
+                ExternalMediaWindowRequest("tail", member.offset + 4, member.length - 4),
+                ExternalMediaWindowRequest("head", member.offset, 4),
+            )) == (expected[4:], expected[:4])
         rows = []
         with open_snapshot_dataset(client, dataset) as stream:
             for batch in stream:
