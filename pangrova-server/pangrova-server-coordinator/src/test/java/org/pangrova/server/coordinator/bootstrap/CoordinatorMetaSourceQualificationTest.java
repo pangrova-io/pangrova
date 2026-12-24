@@ -82,6 +82,40 @@ class CoordinatorMetaSourceQualificationTest {
         }
     }
 
+    @Test
+    void independentlyVerifiedCatalogProviderIsNotAFrameRole(@TempDir Path root) throws Exception {
+        var golden = new CoordinatorMetaCatalogConfigQualification.CatalogConfigProviderPolicy(
+                StorageType.S3, "44".repeat(32), "private/catalog-config");
+        assertThat(golden.commitment()).isEqualTo(
+                "9f0967a7dde3d615adef75d8ec2263d669a0a06b1571592f48da0330a3e8583e");
+
+        for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
+            Path dir = Files.createDirectory(root.resolve(provider.name()));
+            String scheme = provider == StorageType.S3 ? "s3" : "oss";
+            var location = location(provider, scheme, "private/catalog-config");
+            var policy = CoordinatorMetaCatalogConfigQualification.CatalogConfigProviderPolicy
+                    .fromConfiguredLocation(location);
+            var release = new TrustedReleaseEvidence.Release("e".repeat(40), "fixture", "linux-x86_64", "49", "1");
+            var fixture = new Fixture(dir, release);
+            var proof = fixture.signed("config-role", TrustedReleaseRole.META_CATALOG_CONFIG_PROVIDER,
+                    "META_CATALOG_CONFIG_V17:" + policy.commitment());
+            var verified = CoordinatorMetaCatalogConfigQualification.current(
+                    proof.key(), proof.manifest(), fixture.coordinator, location);
+            assertThat(verified.policy()).isEqualTo(policy);
+            assertThat(verified.signedBody()).containsExactly(proof.body());
+            assertThat(verified.signature()).containsExactly(proof.signature());
+            assertThat(verified.signerKey()).containsExactly(proof.rawKey());
+            var wrong = fixture.signed("frame-role", TrustedReleaseRole.META_SOURCE_FRAME_PROVIDER,
+                    "META_SOURCE_FRAME_V17:" + "aa".repeat(32) + ":" + "bb".repeat(32));
+            assertThatThrownBy(() -> CoordinatorMetaCatalogConfigQualification.current(
+                    wrong.key(), wrong.manifest(), fixture.coordinator, location))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> CoordinatorMetaCatalogConfigQualification.current(
+                    proof.key(), proof.manifest(), fixture.coordinator, location(provider, scheme, "foreign/config")))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
     private static AcceptedSourceSnapshot source(String tenant, String scheme) {
         String id = "a".repeat(64);
         return new AcceptedSourceSnapshot(new SourceCatalogDeployment("lance", "catalog-incarnation", 1),

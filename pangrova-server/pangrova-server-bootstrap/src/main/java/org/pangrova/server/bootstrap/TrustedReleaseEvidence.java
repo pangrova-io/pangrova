@@ -96,7 +96,7 @@ public final class TrustedReleaseEvidence {
                         OSS_RETAINED_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT,
                         DATASET_PUBLIC_LANCE_OSS_BLOB_READ, DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT,
                         LANCE_GENERATED_SOURCE, ICEBERG_OSS_GENERATED_SOURCE, LANCE_BLOB_EXTENT_PACK,
-                        META_SOURCE_FRAME_PROVIDER,
+                        META_SOURCE_FRAME_PROVIDER, META_CATALOG_CONFIG_PROVIDER,
                         LANCE_EXTERNAL_REGISTRATION,
                         LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION, FILE_FROZEN_STAGE_READ,
                         FILE_RETAINED_STAGE_QUERY_READ, FILE_STAGE_DISPLACED_RETIREMENT,
@@ -179,6 +179,11 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.META_SOURCE_FRAME_PROVIDER && cohorts.stream().anyMatch(
                     cohort -> !cohort.matches("META_SOURCE_FRAME_V17:[0-9a-f]{64}:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Meta source frame role requires its exact source/provider policy");
+            }
+            if (role == TrustedReleaseRole.META_CATALOG_CONFIG_PROVIDER && cohorts.stream().anyMatch(
+                    cohort -> !cohort.matches("META_CATALOG_CONFIG_V17:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException(
+                        "Meta catalog config role requires its exact private provider policy");
             }
             if (role == TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("LANCE:OSS:SELECTED_PARTITION_V1:[0-9a-f]{64}"))) {
@@ -433,7 +438,8 @@ public final class TrustedReleaseEvidence {
 
         private void requireSourceRoleProof() {
             if ((acceptance.role() != TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK
-                    && acceptance.role() != TrustedReleaseRole.META_SOURCE_FRAME_PROVIDER)
+                    && acceptance.role() != TrustedReleaseRole.META_SOURCE_FRAME_PROVIDER
+                    && acceptance.role() != TrustedReleaseRole.META_CATALOG_CONFIG_PROVIDER)
                     || sourceRoleSignature.length != 64 || sourceRoleSignerPublicKey.length != 32) {
                 throw new IllegalStateException("No exact independently verified Meta source-role signature");
             }
@@ -616,7 +622,8 @@ public final class TrustedReleaseEvidence {
                 throw new GeneralSecurityException("Independent role acceptance does not match observed evidence");
             }
             if (acceptance.role() == TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK
-                    || acceptance.role() == TrustedReleaseRole.META_SOURCE_FRAME_PROVIDER) {
+                    || acceptance.role() == TrustedReleaseRole.META_SOURCE_FRAME_PROVIDER
+                    || acceptance.role() == TrustedReleaseRole.META_CATALOG_CONFIG_PROVIDER) {
                 return new VerifiedRole(acceptance, observed, Optional.empty(), Optional.empty(),
                         new byte[0], detachedSignature, rawEd25519PublicKey(trustedAcceptanceKey));
             }
