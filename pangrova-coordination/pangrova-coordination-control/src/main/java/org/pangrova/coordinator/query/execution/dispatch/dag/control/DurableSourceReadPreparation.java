@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.control;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 
 import org.pangrova.common.api.annotation.Internal;
@@ -166,9 +168,33 @@ public final class DurableSourceReadPreparation {
         nativeIndexPlacement.install(tenant, enrolled);
     }
 
+    private volatile IcebergOssGeneratedSourceQualification icebergOssGeneratedSource;
+
+    public synchronized void installIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification installed) {
+        if (icebergOssGeneratedSource != null) throw new IllegalStateException("Generated source already set");
+        icebergOssGeneratedSource = Objects.requireNonNull(installed);
+    }
+
+    private boolean originalGeneratedSourceMatches(org.pangrova.protocol.v2.TaskRequest request,
+            org.pangrova.coordinator.worker.WorkerInfo candidate) {
+        if (request.getTaskKind() != TaskKind.TASK_KIND_BACKGROUND_BUILD || request.getSplitsList().stream()
+                .noneMatch(ExactSourceReadContract::isManagedOssParquetRead)) {
+            return true;
+        }
+        var installed = icebergOssGeneratedSource;
+        if (installed == null || candidate.workerExecutionIdentity() == null
+                || !installed.matches(candidate.workerId(), candidate.capabilityInventory().toByteArray())) {
+            return false;
+        }
+        installed.requireLocalOutput(request);
+        return true;
+    }
+
+    /** Select the same registered Worker with its separate exact artifact/source proof. */
     public boolean artifactOutputWorkerMatches(String tenant, org.pangrova.protocol.v2.TaskRequest request,
             org.pangrova.coordinator.worker.WorkerInfo candidate) {
-        return nativeIndexPlacement.matches(tenant, request, candidate)
+        return originalGeneratedSourceMatches(request, candidate)
+                && nativeIndexPlacement.matches(tenant, request, candidate)
                 && generatedPlacement.matches(tenant, request, candidate)
                 && generatedReads.matches(tenant, request.getOperatorBindingsList(), candidate);
     }

@@ -157,4 +157,19 @@ class GenerationStageGraphTest {
                 GenerationStageTemplate.of(terminal ? new byte[] {3} : new byte[0], List.of(), List.of()),
                 terminal ? List.of() : List.of("lake.raw.events", "lake.raw.accounts"), List.of("id"), terminal);
     }
+    @Test
+    void originalArtifactSourceMapBudgetIsPersistedWithoutChangingHistoricalUnreservedGraphs() {
+        var source = stage(0, 1, GenerationPageKind.SOURCE_MAP, true);
+        var prior = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
+                GenerationGraphPurpose.ARTIFACT_GENERATION, List.of(source), List.of(), List.of());
+        var bounded = new GenerationStageGraph(prior.formatVersion(), prior.purpose(),
+                List.of(source.withExactSourceReadBytesPerTask(2048)), prior.exchanges(), prior.modelSnapshots());
+        assertThat(GenerationStageGraphCodec.decode(GenerationStageGraphCodec.encode(bounded),
+                GenerationStageGraphCodec.sha256(bounded)).requireStage(0).exactSourceReadBytesPerTask())
+                .isEqualTo(2048);
+        assertThat(GenerationStageGraphCodec.sha256(prior)).isNotEqualTo(GenerationStageGraphCodec.sha256(bounded));
+        assertThat(new String(GenerationStageGraphCodec.encode(prior), java.nio.charset.StandardCharsets.UTF_8))
+                .doesNotContain("exactSourceReadBytesPerTask");
+    }
+
 }

@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.ai.embedding;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.coordinator.generation.source.GeneratedValueSourceEvidence;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.planner.constants.GeneratedColumnSourceEncoding;
@@ -226,6 +228,24 @@ public final class DurableGeneratedValueBuildService {
      * construction, and the immutable sidecar format.
      */
     public void requireExecutable(GeneratedColumnSet definitions, UserIdentity user) {
+        requireExecutable(definitions, user, false);
+    }
+
+    /** The current tenant-visible source format is checked before committing writes with generated maintenance. */
+    public void requireExecutableForTable(QualifiedTableName table, GeneratedColumnSet definitions, UserIdentity user) {
+        var descriptor = catalogs.getCatalog(table.catalog()).getDescriptor();
+        var oss = descriptor.properties().getOrDefault("warehouse", "").startsWith("oss://");
+        if (oss) {
+            var deployment = RetainedCatalogDeployment.open(catalogs, table.catalog(), tenantId(user));
+            if (!"iceberg".equals(deployment.descriptor().provider())
+                    || icebergOssGeneratedSource == null) {
+                throw new IllegalArgumentException("No independently qualified local generated Iceberg OSS source");
+            }
+        }
+        requireExecutable(definitions, user, oss);
+    }
+
+    private void requireExecutable(GeneratedColumnSet definitions, UserIdentity user, boolean oss) {
         GeneratedColumnMetadataCodec.validate(definitions);
         for (GeneratedColumnDefinition definition : definitions.getDefinitionsList()) {
             validateDefinitionCapability(definition);
@@ -242,7 +262,11 @@ public final class DurableGeneratedValueBuildService {
                     .setOutputArtifact(ArtifactWriteBinding.newBuilder()
                             .setFormat(BuiltInCapabilityCatalog.generatedValuesArtifactFormat()))
                     .build();
-            ensureExecutableTogether(model, sink, tenantId(user));
+            if (oss) {
+                requireOriginalOssWorker(model, sink, tenantId(user));
+            } else {
+                ensureExecutableTogether(model, sink, tenantId(user));
+            }
         }
     }
 
@@ -319,6 +343,47 @@ public final class DurableGeneratedValueBuildService {
         }
     }
 
+    private volatile IcebergOssGeneratedSourceQualification icebergOssGeneratedSource;
+
+    public synchronized void installIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification installed) {
+        if (icebergOssGeneratedSource != null) throw new IllegalStateException("Original generated source already set");
+        icebergOssGeneratedSource = Objects.requireNonNull(installed);
+    }
+
+    private long originalOssReadBytes(List<GenerationSplit> splits, OperatorBinding model, OperatorBinding sink,
+            String tenant) {
+        long maximum = 0;
+        int exact = 0;
+        for (var member : splits) {
+            try {
+                var split = org.pangrova.protocol.v2.DataSplit.parseFrom(member.canonicalSplitBytes());
+                if (org.pangrova.protocol.source.ExactSourceReadContract.isManagedOssParquetRead(split)) {
+                    maximum = Math.max(maximum, IcebergOssGeneratedSourceQualification.originalBytes(split));
+                    exact++;
+                }
+            } catch (com.google.protobuf.InvalidProtocolBufferException invalid) {
+                throw new IllegalArgumentException("Malformed original generated source split", invalid);
+            }
+        }
+        if (maximum == 0) return 0;
+        if (exact != splits.size() || sink.getOutputArtifact().hasStorageAuthority()) {
+            throw new IllegalArgumentException("Generated OSS source cannot mix other source/output owners");
+        }
+        requireOriginalOssWorker(model, sink, tenant);
+        return maximum;
+    }
+
+    private void requireOriginalOssWorker(OperatorBinding model, OperatorBinding sink, String tenant) {
+        var role = icebergOssGeneratedSource;
+        if (role == null || workerSelector.selectMatching(tenant, candidate ->
+                        candidate.workerExecutionIdentity() != null
+                        && role.matches(candidate.workerId(), candidate.capabilityInventory().toByteArray())
+                        && WorkerCapabilityMatcher.supports(candidate.capabilityInventory(), List.of(model, sink)))
+                        == null) {
+            throw new IllegalArgumentException("No signed Worker for original local Iceberg OSS generation");
+        }
+    }
+
     private PreparedDefinition prepareDefinition(
             GeneratedColumnDefinition definition,
             QualifiedTableName table,
@@ -340,11 +405,21 @@ public final class DurableGeneratedValueBuildService {
         String generation = generation(
                 definition, sourceSnapshot, model.getModel().getModel().toByteArray(),
                 principal(user), authorizationScope);
+        boolean originalOssSource = source.location().startsWith("oss://");
+        if (originalOssSource) {
+            if (!"iceberg".equalsIgnoreCase(source.format()) || icebergOssGeneratedSource == null) {
+                throw new IllegalArgumentException(
+                        "Only original qualified managed Iceberg OSS generation is supported");
+            }
+            generation = icebergOssGeneratedSource.generationIdentity(generation);
+        }
         String tenantScope = Sha256Digests.sha256Hex(tenantId).substring(0, 32);
         String jobId = "generated-values-build:tenant-" + tenantScope + ":" + artifactId
                 + ":generation:" + generation;
-        String stagingUri = baseArtifactUri + "/v2/tenants/" + tenantScope + "/artifacts/"
-                + artifactId + "/generation-" + generation;
+        String stagingUri = originalOssSource
+                ? icebergOssGeneratedSource.stagingRoot(tenantId, artifactId, generation)
+                : baseArtifactUri + "/v2/tenants/" + tenantScope + "/artifacts/" + artifactId
+                        + "/generation-" + generation;
         var identity = new GeneratedValueBuildRequests.Identity(tenantId, sourceId, artifactId, generation,
                 jobId, stagingUri, sourceSnapshot);
         var dependencies = GenerationDependencySet.nativeSourceSnapshot(sourceId, sourceSnapshot, source.proof());
@@ -362,7 +437,11 @@ public final class DurableGeneratedValueBuildService {
             writeBytes = enrolled.writeBytes();
         }
         var sink = GeneratedValueBuildRequests.sink(plan, output, writeBytes);
-        ensureExecutableTogether(model, sink, tenantId);
+        if (originalOssSource) {
+            requireOriginalOssWorker(model, sink, tenantId);
+        } else {
+            ensureExecutableTogether(model, sink, tenantId);
+        }
         Instant now = Instant.now();
         var snapshot = new GeneratedValueSnapshotPin.Reservation(tenantId, artifactId, generation, sourceId,
                 sourceSnapshot, source, new GenerationSubmissionAuthority(tenantId, principal(user),
@@ -385,7 +464,13 @@ public final class DurableGeneratedValueBuildService {
                 .addBindings(prepared.model())
                 .addBindings(prepared.sink())
                 .build();
-        GenerationDispatchSpec dispatch = dispatch(identity, plan, bindingSet, pages, user, authorizationScope);
+        long originalReadBytes = originalOssReadBytes(splits, prepared.model(), prepared.sink(), identity.tenant());
+        boolean originalOss = !splits.isEmpty() && prepared.snapshot().source().location().startsWith("oss://");
+        if ((originalReadBytes > 0) != originalOss) {
+            throw new IllegalArgumentException("Original generated source differs from its frozen provider");
+        }
+        GenerationDispatchSpec dispatch = dispatch(identity, plan, bindingSet, pages, user, authorizationScope,
+                originalReadBytes);
         return new GeneratedValueBuildSubmission(job, dispatch, pages, prepared.descriptor(), prepared.snapshot());
     }
 
@@ -395,15 +480,22 @@ public final class DurableGeneratedValueBuildService {
 
     private static GenerationDispatchSpec dispatch(GeneratedValueBuildRequests.Identity identity,
             GenerationPlan plan, OperatorBindingSet bindings, List<GenerationPage> pages,
-            UserIdentity user, DeferredAuthorizationScope authorizationScope) {
+            UserIdentity user, DeferredAuthorizationScope authorizationScope, long originalReadBytes) {
         var models = authorizationScope.definitionSnapshot().map(DeferredAuthorizationScope.DefinitionSnapshot::models)
                 .orElseThrow(() -> new IllegalArgumentException(
                             "Generated durable stage requires observed model authority"));
         var template = GenerationStageTemplateCodec.freeze(
                 new BoundExecutionPlan(plan.planBytes(), bindings.getBindingsList()), models);
+        var graph = GenerationStageGraphFactory.forArtifactPages(plan.planBytes(), template.bindingBytes(), pages,
+                models);
+        if (originalReadBytes > 0) {
+            graph = new org.pangrova.generation.api.graph.GenerationStageGraph(graph.formatVersion(),
+                    graph.purpose(), graph.stages().stream().map(stage ->
+                            stage.withExactSourceReadBytesPerTask(originalReadBytes)).toList(),
+                    graph.exchanges(), graph.modelSnapshots());
+        }
         return GenerationDispatchSpecFactory.create(
-                identity.jobId(),
-                GenerationStageGraphFactory.forArtifactPages(plan.planBytes(), template.bindingBytes(), pages, models),
+                identity.jobId(), graph,
                 identity.tenant(),
                 principal(user),
                 authorizationScope,

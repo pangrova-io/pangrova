@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 
@@ -150,6 +152,7 @@ public final class CoordinatorBootstrap {
     private volatile CoordinatorGeneratedAnnModelDeployment generatedAnnModel;
     private CoordinatorBlobExtentDeployment blobExtent;
     private volatile CoordinatorNativeIndexReadDeployment generatedAnnIndexReader;
+    private IcebergOssGeneratedSourceQualification icebergOssGeneratedSource;
     private CoordinatorGeneratedValuesReadDeployment generatedValuesRead;
     private CoordinatorGeneratedValuesOutputDeployment generatedValuesOutput;
     private HttpBootstrap http;
@@ -358,6 +361,7 @@ public final class CoordinatorBootstrap {
         if (generatedOutput != null) query.configureGeneratedValuesOutput(generatedOutput);
         var generatedRead = snapshotGeneratedValuesRead();
         if (generatedRead != null) query.configureGeneratedValuesRead(generatedRead.enrollment());
+        if (icebergOssGeneratedSource != null) query.configureIcebergOssGeneratedSource(icebergOssGeneratedSource);
         query.start(processStore == null ? null : processStore.identity());
         var witnessRole = snapshotGeneratedInputWitnessRole();
         if (witnessRole != null) query.installGeneratedInputWitness(witnessRole);
@@ -1505,6 +1509,16 @@ public final class CoordinatorBootstrap {
         }
         config.requireAuthenticatedTenancy();
         nativeIndexOutput = java.util.Objects.requireNonNull(installed);
+    }
+
+    synchronized void configureIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification installed) {
+        if (icebergOssGeneratedSource != null || !lifecycle.canConfigureStartup() || !config.role().isQuery()
+                || !config.metadataEnabled() || !config.indexingEnabled() || !config.tenantEnabled()
+                || config.shuffleTlsConfig() == null) {
+            throw new IllegalArgumentException("Generated OSS source requires authenticated durable indexing");
+        }
+        config.requireAuthenticatedTenancy();
+        icebergOssGeneratedSource = java.util.Objects.requireNonNull(installed);
     }
 
     /** Independent generated ordinary reader for both original query and durable artifact dispatch. */

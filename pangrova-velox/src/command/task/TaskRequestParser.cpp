@@ -813,11 +813,14 @@ bool qualifiedManagedOssParquetRead(const proto::TaskRequest& request, std::stri
   }
   const auto& grant = request.resource_grant();
   const bool typedExport = request.task_kind() == proto::TASK_KIND_BACKGROUND_EXPORT;
+  const bool generatedSource = request.task_kind() == proto::TASK_KIND_BACKGROUND_BUILD;
   if (bindings.size() != (typedExport ? 2 : 1) || request.splits().empty() || admission.size() != 32 ||
-      (!typedExport && request.task_kind() != proto::TASK_KIND_READ) || request.execution_options().has_write() ||
+      (!typedExport && !generatedSource && request.task_kind() != proto::TASK_KIND_READ) ||
+      request.execution_options().has_write() ||
       request.has_copy_source_staging_command_sha256() || request.has_worker_local_copy_input() ||
       request.has_cdc_ingest() || request.has_compaction_stage() || request.has_worker_local_retained_file() ||
-      !request.source_manifest_sha256().empty() || (!typedExport && !request.operator_bindings().empty()) ||
+      !request.source_manifest_sha256().empty() ||
+      (!typedExport && !generatedSource && !request.operator_bindings().empty()) ||
       grant.native_memory_bytes() <= 0 || grant.object_store_read_bytes() <= 0) {
     throw std::invalid_argument("Managed OSS Parquet requires its original sealed task and grant");
   }
@@ -828,6 +831,46 @@ bool qualifiedManagedOssParquetRead(const proto::TaskRequest& request, std::stri
     throw std::invalid_argument("Managed OSS Parquet source role differs from its original catalog");
   }
   const auto& local = *source;
+  if (generatedSource) {
+    const proto::OperatorBinding* model = nullptr;
+    const proto::OperatorBinding* sink = nullptr;
+    if (request.splits_size() != 1 || request.operator_bindings_size() != 2 ||
+        request.execution_options().has_shuffle() || request.execution_options().direct_result_output() ||
+        !request.exchange_inputs().empty()) {
+      throw std::invalid_argument("Generated OSS source requires the original local source-map task");
+    }
+    uint64_t remaining = grant.object_store_read_bytes();
+    for (const auto& op : request.operator_bindings()) {
+      if (op.artifacts_size() != 0 || op.resources().object_store_read_bytes() > remaining) {
+        throw std::invalid_argument("Generated OSS source exceeds its original binding budget");
+      }
+      remaining -= op.resources().object_store_read_bytes();
+      if (op.has_model() && !op.has_output_artifact() && pangrova::capability::isAiEmbedding(op.capability())) {
+        model = &op;
+      } else if (!op.has_model() && op.has_output_artifact() &&
+                 pangrova::capability::isGeneratedValuesArtifactBuild(op.capability())) {
+        sink = &op;
+      }
+    }
+    if (model == nullptr || sink == nullptr || !first.has_exact_source_revision() ||
+        !first.exact_source_revision().has_size_bytes() || first.exact_source_revision().size_bytes() == 0 ||
+        first.exact_source_revision().size_bytes() > remaining || remaining > 1024ULL * 1024 * 1024) {
+      throw std::invalid_argument("Generated OSS source has no exact bounded original model/source-map sink");
+    }
+    const auto& output = sink->output_artifact();
+    const auto& uri = output.staging_uri();
+    const bool localPath = (uri.starts_with("/") && !uri.starts_with("//")) || uri.starts_with("file:///");
+    if (!localPath || output.has_storage_authority() || output.artifact_type() != "GENERATED_COLUMN_VALUES" ||
+        output.work_kind() != proto::ARTIFACT_WORK_KIND_SOURCE_MAP ||
+        output.execution_kind() != proto::ARTIFACT_EXECUTION_KIND_BUILD ||
+        output.source_id() != first.source_id() || output.source_snapshot() != first.source_snapshot() ||
+        output.publication_fencing_token() != request.attempt().fencing_token() ||
+        sink->resources().object_store_write_bytes() == 0 ||
+        output.format().SerializeAsString() != pangrova::capability::generatedValuesArtifactFormat().SerializeAsString() ||
+        output.row_locator().SerializeAsString() != pangrova::capability::physicalRowLocatorContract().SerializeAsString()) {
+      throw std::invalid_argument("Generated OSS source cannot substitute a remote or unrelated output authority");
+    }
+  }
   if (typedExport) {
     auto* sink = retained::retainedTerminalSink(request);
     if (!retainedTerminalExport(request) || sink == nullptr || request.operator_bindings_size() != 1 ||
@@ -874,7 +917,8 @@ bool qualifiedManagedOssParquetRead(const proto::TaskRequest& request, std::stri
     const bool append = split.has_paimon_exact_table_root() && detail.has_paimon() &&
         detail.paimon().read_mode() == proto::PAIMON_READ_MODE_APPEND && !detail.paimon().needs_merge() &&
         !detail.paimon().deletion_vectors_enabled() && detail.paimon().primary_keys().empty();
-    if (iceberg == append || (typedExport && (!iceberg || !detail.index_eval_hints().empty())) ||
+    if (iceberg == append || ((typedExport || generatedSource) &&
+        (!iceberg || !detail.index_eval_hints().empty())) ||
         detail.file_format() != proto::FILE_FORMAT_PARQUET || detail.has_system_table() ||
         split.has_external_iceberg_read() || split.has_external_paimon_read() || split.has_lance_exact_table_root() ||
         split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_OSS ||
@@ -1131,7 +1175,8 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
   // The ordinary DWIO path opens current keys and caches by path. It cannot
   // honor an exact provider revision, even if the file length still matches.
   if (pangrova::split::requiresExactSourceReader(split) &&
-      ((request.task_kind() != proto::TASK_KIND_READ && !retainedExportStage(request)) ||
+      ((request.task_kind() != proto::TASK_KIND_READ && !retainedExportStage(request) &&
+        !(managedOssParquetRead && request.task_kind() == proto::TASK_KIND_BACKGROUND_BUILD)) ||
        !(split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) ||
        (split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 &&
            !managedOssParquetRead && !split.has_external_paimon_read() &&

@@ -283,4 +283,75 @@ class RetainedExportReadLayoutTest {
                 GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, "s3://bucket/exports", "format", 1, 0,
                 "b".repeat(64), "writer", "", "job", 2, 0, GenerationJobState.RUNNING, 0, NOW, NOW, NOW);
     }
+    @Test
+    void originalGeneratedMapRequiresExactIcebergOssWholeObjectAndBoundLocalModelOutput() {
+        String root = "oss://source/warehouse/items";
+        long bytes = 200;
+        var sourceCatalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake")
+                .setCatalogRevision(1).setCatalogIncarnationId("source-deployment").setConnectorProvider("iceberg")
+                .setConfigurationFingerprint(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[32]));
+        var blank = org.pangrova.protocol.source.DataSplitProtoCodec.buildFileSplit(
+                new org.pangrova.protocol.source.DataSplitProtoCodec.FileSplitInput(
+                        "iceberg", SOURCE, "1", root + "/data.parquet", root + "/data.parquet", 0, bytes,
+                        java.util.Map.of(), FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                                .setIceberg(org.pangrova.protocol.v2.IcebergSplitDetail.newBuilder()
+                                        .setSnapshotId(1).setDataFileSizeBytes(bytes).setReadMode(
+                                                org.pangrova.protocol.v2.IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT))
+                                .build())).toBuilder().setCatalog(sourceCatalog).build();
+        var revision = new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.OSS,
+                "b".repeat(64), "warehouse/items/data.parquet", "original-version", bytes);
+        var exact = org.pangrova.protocol.source.ExactSourceReadContract.attachIceberg(blank, revision, root);
+        var model = OperatorBinding.newBuilder().setPlanNodeId("embedding")
+                .setCapability(org.pangrova.protocol.capability.BuiltInCapabilityCatalog.aiEmbeddingPlanRef())
+                .setModel(org.pangrova.protocol.v2.ModelBinding.newBuilder())
+                .setResources(org.pangrova.protocol.v2.OperatorResourceRequirement.newBuilder()
+                        .setObjectStoreReadBytes(25)).build();
+        var sink = OperatorBinding.newBuilder().setPlanNodeId("source-map")
+                .setCapability(org.pangrova.protocol.capability.BuiltInCapabilityCatalog.generatedValuesArtifactBuildPlanRef())
+                .setOutputArtifact(ArtifactWriteBinding.newBuilder()
+                        .setArtifactType(GenerationOutputTypeIds.GENERATED_COLUMN_VALUES)
+                        .setFormat(org.pangrova.protocol.capability.BuiltInCapabilityCatalog.generatedValuesArtifactFormat())
+                        .setRowLocator(org.pangrova.protocol.capability.BuiltInCapabilityCatalog.physicalRowLocatorContract())
+                        .setSourceId(SOURCE).setSourceSnapshot("1").setPublicationFencingToken(1)
+                        .setWorkKind(ArtifactWorkKind.ARTIFACT_WORK_KIND_SOURCE_MAP)
+                        .setExecutionKind(ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_BUILD)
+                        .setStagingUri("/tmp/original-generated-artifact"))
+                .setResources(org.pangrova.protocol.v2.OperatorResourceRequirement.newBuilder()
+                        .setObjectStoreWriteBytes(100)).build();
+        var task = TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_BACKGROUND_BUILD)
+                .addSplits(exact).addOperatorBindings(model).addOperatorBindings(sink);
+        task.getAttemptBuilder().setFencingToken(1);
+        task.getSecurityBuilder().setTenantId("tenant").setPrincipal("trainer");
+        task.getResourceGrantBuilder().setObjectStoreReadBytes(bytes + 25).setNativeMemoryBytes(1024)
+                .setObjectStoreWriteBytes(100);
+        org.pangrova.protocol.catalog.CanonicalTaskRequests.requireTaskReadersSupported(task.build());
+        var role = new org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification(
+                "worker", "a".repeat(64), "/tmp/local-artifacts");
+        String artifactId = "generated-values-" + "a".repeat(64);
+        String generation = "b".repeat(64);
+        var localSink = sink.toBuilder().setOutputArtifact(sink.getOutputArtifact().toBuilder()
+                .setArtifactId(artifactId).setGeneration(generation)
+                .setStagingUri(role.stagingRoot("tenant", artifactId, generation))).build();
+        task.setOperatorBindings(1, localSink);
+        role.requireLocalOutput(task.build());
+        var wrongRoot = new org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification(
+                "worker", "a".repeat(64), "/tmp/other-artifacts");
+        assertThatThrownBy(() -> wrongRoot.requireLocalOutput(task.build()))
+                .hasMessageContaining("Iceberg OSS generated source");
+        task.getResourceGrantBuilder().setObjectStoreReadBytes(bytes + 24);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.CanonicalTaskRequests.requireTaskReadersSupported(
+                task.build())).hasMessageContaining("Iceberg OSS generated source");
+        task.getResourceGrantBuilder().setObjectStoreReadBytes(bytes + 25);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.CanonicalTaskRequests.requireTaskReadersSupported(
+                task.clone().addSplits(exact).build())).hasMessageContaining("Iceberg OSS generated source");
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.CanonicalTaskRequests.requireTaskReadersSupported(
+                task.clone().setOperatorBindings(1, sink.toBuilder().setOutputArtifact(
+                        sink.getOutputArtifact().toBuilder().setSourceSnapshot("2"))).build()))
+                .hasMessageContaining("Iceberg OSS generated source");
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.CanonicalTaskRequests.requireTaskReadersSupported(
+                task.clone().setOperatorBindings(1, sink.toBuilder().setOutputArtifact(
+                        sink.getOutputArtifact().toBuilder().setStagingUri("s3://bucket/output"))).build()))
+                .hasMessageContaining("Iceberg OSS generated source");
+    }
+
 }

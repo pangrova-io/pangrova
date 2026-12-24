@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
@@ -89,12 +91,20 @@ final class QueryMaterializationFactory {
         generatedReader = java.util.Objects.requireNonNull(installed);
     }
 
+    private IcebergOssGeneratedSourceQualification icebergOssGeneratedSource;
+
+    void configureIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification installed) {
+        if (icebergOssGeneratedSource != null) throw new IllegalStateException("Generated source already set");
+        icebergOssGeneratedSource = java.util.Objects.requireNonNull(installed);
+    }
+
     GeneratedValueMaterializationCoordinator createGeneratedValue(CatalogRegistry catalog) {
         IndexingBootstrap indexing = dependencies.moduleBootstrap() == null
                 ? null : dependencies.moduleBootstrap().getIndexingBootstrap();
         if (catalog == null || dependencies.metadataDataSource() == null
                 || dependencies.artifactBuildStore() == null || indexing == null) {
-            if (generatedValuesOutput != null || dependencies.synchronousGeneratedWrites().isPresent()) {
+            if (generatedValuesOutput != null || icebergOssGeneratedSource != null
+                    || dependencies.synchronousGeneratedWrites().isPresent()) {
                 throw new IllegalStateException("Qualified synchronous generated writes require the durable owner");
             }
             LOG.info("event=generated_value_materialization_inactive "
@@ -107,6 +117,7 @@ final class QueryMaterializationFactory {
                 new SnapshotGenerationSplitPlanner(catalog), workerSelector(),
                 dependencies.config().baseIndexPath(), catalog, new OtelExecutionTraceContextFactory());
         if (generatedValuesOutput != null) service.installVersionedOutput(generatedValuesOutput);
+        if (icebergOssGeneratedSource != null) service.installIcebergOssGeneratedSource(icebergOssGeneratedSource);
         var coordinator = new GeneratedValueMaterializationCoordinator(catalog, service,
                 dependencies.metadataDataSource(), new JdbcWriteCommitJournal(
                         dependencies.metadataDataSource()), dependencies.modelAuthority(),

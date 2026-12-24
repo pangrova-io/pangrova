@@ -743,6 +743,10 @@ public final class CanonicalTaskRequests {
     public static void requireTaskReadersSupported(TaskRequest request) {
         PaimonAcceptedSnapshotReadContract.requireTask(request);
         if (request.getSplitsList().stream().anyMatch(ExactSourceReadContract::isManagedOssParquetRead)) {
+            if (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_BUILD) {
+                IcebergOssGeneratedSourceQualification.requireTask(request);
+                return;
+            }
             if (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT) {
                 requireTypedManagedOssExport(request);
                 return;

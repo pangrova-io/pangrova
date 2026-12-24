@@ -40,6 +40,9 @@ public final class WorkerNativeStorageTasks {
             org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner owner) {
         if (catalogs == null || owner == null) throw new IllegalStateException("No managed OSS read owner");
         boolean typed = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT;
+        if (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_BUILD) {
+            catalogs.requireIcebergOssGeneratedSource().requireLocalOutput(request);
+        }
         if (typed) {
             if (catalogs.typedOssTarget().filter(TypedOssTargetRole::icebergOssSource).isEmpty()) {
                 throw new SecurityException("Typed Iceberg OSS export lacks its signed provider-pair Worker");

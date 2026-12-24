@@ -112,6 +112,8 @@ public final class PangrovaCoordinatorMain {
                     .ifPresent(bootstrap::configureGeneratedAnnModel);
             CoordinatorBlobExtentDeployment.load(args, coordinatorArtifact)
                     .ifPresent(bootstrap::configureBlobExtent);
+            VerifiedRoleDeployment.icebergOssGeneratedSource(args, coordinatorArtifact, java.util.Optional.empty())
+                    .ifPresent(bootstrap::configureIcebergOssGeneratedSource);
             CoordinatorGeneratedValuesReadDeployment.load(args, coordinatorArtifact)
                     .ifPresent(bootstrap::configureGeneratedValuesRead);
             CoordinatorNativeIndexReadDeployment.load(args,

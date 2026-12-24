@@ -1,5 +1,7 @@
 package org.pangrova.server.bootstrap;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.protocol.catalog.enums.OriginalSdkWriter;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.server.bootstrap.enums.ExternalMetadataReleaseCohort;
@@ -91,7 +93,7 @@ public final class TrustedReleaseEvidence {
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
                         OSS_RETAINED_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT,
                         DATASET_PUBLIC_LANCE_OSS_BLOB_READ, DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT,
-                        LANCE_GENERATED_SOURCE, LANCE_BLOB_EXTENT_PACK,
+                        LANCE_GENERATED_SOURCE, ICEBERG_OSS_GENERATED_SOURCE, LANCE_BLOB_EXTENT_PACK,
                         LANCE_EXTERNAL_REGISTRATION,
                         LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION, FILE_FROZEN_STAGE_READ,
                         FILE_RETAINED_STAGE_QUERY_READ, FILE_STAGE_DISPLACED_RETIREMENT,
@@ -133,6 +135,10 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.OFFICIAL_INDEX_RETAINED_CREATE_PAIR
                     && cohorts.stream().anyMatch(cohort -> !OfficialIndexJointRelease.validCohort(cohort))) {
                 throw new IllegalArgumentException("Expected the exact joint retained official CREATE cohort");
+            }
+            if (role == TrustedReleaseRole.ICEBERG_OSS_GENERATED_SOURCE && cohorts.stream().anyMatch(
+                    cohort -> !IcebergOssGeneratedSourceQualification.validCohort(cohort))) {
+                throw new IllegalArgumentException("Expected independent Iceberg OSS local generated source cohort");
             }
             if (role == TrustedReleaseRole.GENERATED_VALUES_VERSIONED_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("GENERATED_VALUES:VERSIONED_READ_V1:[0-9a-f]{64}"))) {

@@ -1,5 +1,7 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.protocol.catalog.enums.OriginalSdkWriter;
 import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -214,6 +216,29 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     }
 
     Optional<TypedOssTargetRole> typedOssTarget() { return typedOssTarget; }
+
+    private volatile IcebergOssGeneratedSourceQualification icebergOssGeneratedSource;
+
+    /** Install only the independently verified original source role before admitting any task. */
+    @Internal
+    public synchronized void installIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification qualification) {
+        if (trainingArtifactQualification || icebergOssGeneratedSource != null || !taskBindings.isEmpty()) {
+            throw new IllegalStateException("Original generated source must be installed at authenticated startup");
+        }
+        icebergOssGeneratedSource = java.util.Objects.requireNonNull(qualification);
+    }
+
+    @Internal
+    public void requireIcebergOssGeneratedSourceInventory(String workerId, String inventory) {
+        if (icebergOssGeneratedSource != null) icebergOssGeneratedSource.requireInventory(workerId, inventory);
+    }
+
+    IcebergOssGeneratedSourceQualification requireIcebergOssGeneratedSource() {
+        if (icebergOssGeneratedSource == null) {
+            throw new SecurityException("No independently qualified original Iceberg OSS generated source");
+        }
+        return icebergOssGeneratedSource;
+    }
 
     boolean trainingArtifactQualification() {
         return trainingArtifactQualification;

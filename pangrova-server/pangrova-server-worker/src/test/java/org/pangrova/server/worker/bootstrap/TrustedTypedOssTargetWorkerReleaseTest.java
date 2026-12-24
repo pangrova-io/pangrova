@@ -64,4 +64,19 @@ class TrustedTypedOssTargetWorkerReleaseTest {
     private static String digest(Path path) throws java.io.IOException {
         return Sha256Digests.sha256Hex(Files.readAllBytes(path));
     }
+    @Test
+    void standaloneGeneratedSourceArgumentsDoNotActivateUnrelatedDatasetRole(@TempDir Path root) throws Exception {
+        var args = new String[]{"--iceberg-oss-generated-source-trust-key", root.resolve("key").toString(),
+                "--iceberg-oss-generated-source-release", root.resolve("manifest").toString(),
+                "--iceberg-oss-generated-source-coordinator-artifact", root.resolve("coordinator").toString(),
+                "--iceberg-oss-generated-source-local-root", root.resolve("artifacts").toString()};
+        var roles = WorkerDatasetReleaseDeployment.loadForStartup(args,
+                () -> { throw new AssertionError("Unrelated Dataset startup cannot prepare this role"); });
+        assertThat(roles.typedMaterialized()).isEmpty();
+        assertThat(roles.lanceSelected()).isEmpty();
+        assertThatThrownBy(() -> WorkerDatasetReleaseDeployment.loadForStartup(
+                new String[]{"--dataset-coordinator-artifact", root.resolve("coordinator").toString()}, () -> {}))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
 }

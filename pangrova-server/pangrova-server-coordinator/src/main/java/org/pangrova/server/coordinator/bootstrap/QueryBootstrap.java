@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.coordinator.indexing.ddl.OfficialIndexPublicationExecutor;
@@ -194,6 +196,15 @@ final class QueryBootstrap {
         }
         generatedValuesRead = java.util.Objects.requireNonNull(installed);
     }
+    private IcebergOssGeneratedSourceQualification icebergOssGeneratedSource;
+
+    void configureIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification installed) {
+        if (icebergOssGeneratedSource != null || artifactBuildDispatcher != null) {
+            throw new IllegalStateException("Original OSS generated source already configured");
+        }
+        icebergOssGeneratedSource = java.util.Objects.requireNonNull(installed);
+    }
+
     private CoordinatorGeneratedValuesOutputDeployment generatedValuesOutput;
 
     void configureGeneratedValuesOutput(CoordinatorGeneratedValuesOutputDeployment installed) {
@@ -710,6 +721,9 @@ final class QueryBootstrap {
             materializationFactory.configureGeneratedValuesOutput(generatedValuesOutput.enrollment());
         }
         if (generatedValuesRead != null) materializationFactory.configureGeneratedValuesRead(generatedValuesRead);
+        if (icebergOssGeneratedSource != null) {
+            materializationFactory.configureIcebergOssGeneratedSource(icebergOssGeneratedSource);
+        }
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog);
         var generatedValueReads = materializationFactory.createGeneratedValueReads(
                 this::validateArtifactSnapshot, catalog);
@@ -921,6 +935,9 @@ final class QueryBootstrap {
             artifactBuildDispatcher.installGeneratedValuesWorker(generatedValuesOutput.enrollment());
         }
         if (generatedValuesRead != null) artifactBuildDispatcher.installGeneratedValuesReader(generatedValuesRead);
+        if (icebergOssGeneratedSource != null) {
+            artifactBuildDispatcher.installIcebergOssGeneratedSource(icebergOssGeneratedSource);
+        }
         artifactPoll = schedulerExecutor().scheduleWithFixedDelay(() -> {
             try {
                 artifactBuildDispatcher.pollOnce();

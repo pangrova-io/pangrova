@@ -1,5 +1,7 @@
 package org.pangrova.server.bootstrap;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -185,6 +187,40 @@ public final class VerifiedRoleDeployment {
             throws IOException, GeneralSecurityException {
         var role = TrustedReleaseRole.NATIVE_INDEX_EXACT_RETIREMENT;
         return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
+    }
+
+    /** Optional original generated source acceptance, verified against real packaged artifacts on both roles. */
+    public static Optional<IcebergOssGeneratedSourceQualification> icebergOssGeneratedSource(
+            String[] args, Path coordinator, Optional<Path> runningWorker)
+            throws IOException, GeneralSecurityException {
+        var key = argument(args, "--iceberg-oss-generated-source-trust-key");
+        var manifest = argument(args, "--iceberg-oss-generated-source-release");
+        var localRoot = argument(args, "--iceberg-oss-generated-source-local-root");
+        if (key.isEmpty() && manifest.isEmpty() && localRoot.isEmpty()) return Optional.empty();
+        if (key.isEmpty() || manifest.isEmpty() || localRoot.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Generated OSS source requires signed manifest, trust key and local root");
+        }
+        var role = TrustedReleaseRole.ICEBERG_OSS_GENERATED_SOURCE;
+        var proof = verify(key.orElseThrow(), manifest.orElseThrow(), coordinator, runningWorker,
+                Set.of(role)).get(role);
+        return Optional.of(IcebergOssGeneratedSourceQualification.fromCohort(
+                proof.acceptance().cohorts().iterator().next(), proof.observedArtifacts().inventorySha256(),
+                localRoot.orElseThrow().toString()));
+    }
+
+    /** Standalone Worker role uses its own Coordinator artifact, not the unrelated Dataset manifest. */
+    public static Optional<IcebergOssGeneratedSourceQualification> icebergOssGeneratedSourceWorker(
+            String[] args, Path runningWorker) throws IOException, GeneralSecurityException {
+        var coordinator = argument(args, "--iceberg-oss-generated-source-coordinator-artifact");
+        boolean requested = argument(args, "--iceberg-oss-generated-source-trust-key").isPresent()
+                || argument(args, "--iceberg-oss-generated-source-release").isPresent()
+                || argument(args, "--iceberg-oss-generated-source-local-root").isPresent();
+        if (!requested && coordinator.isEmpty()) return Optional.empty();
+        if (!requested || coordinator.isEmpty()) {
+            throw new IllegalArgumentException("Generated OSS source requires its independent Coordinator artifact");
+        }
+        return icebergOssGeneratedSource(args, coordinator.orElseThrow(), Optional.of(runningWorker));
     }
 
     /** Verify the independent ordinary generated-value reader against the actual packaged role artifacts. */

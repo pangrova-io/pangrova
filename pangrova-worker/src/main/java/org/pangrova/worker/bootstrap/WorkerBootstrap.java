@@ -1,5 +1,7 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
@@ -211,6 +213,18 @@ public final class WorkerBootstrap {
                 throw new IllegalStateException("Retained OSS Dataset read requires the original catalog and mTLS");
             }
             refs.installOriginalOssSelectedQualification(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Independent local generated source cannot activate another read/write role. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification role) {
+        lifecycle.beginConfiguration();
+        try {
+            requireNativeIndexHost();
+            ((WorkerCatalogRuntime) refs.catalogResourceResolver()).installIcebergOssGeneratedSource(role);
         } finally {
             lifecycle.configured();
         }
@@ -574,6 +588,7 @@ public final class WorkerBootstrap {
         if (refs.catalogResourceResolver() instanceof WorkerCatalogRuntime catalogs) {
             catalogs.requireSdkWriteInventory(refs.nativeCapabilityInventory());
             catalogs.requireTypedOssTargetInventory(config.workerId(), refs.nativeCapabilityInventory());
+            catalogs.requireIcebergOssGeneratedSourceInventory(config.workerId(), refs.nativeCapabilityInventory());
         }
         refs.requireOfficialIndexInventory();
         WorkerResourceBootstrap.startNativeMetrics(refs, observability);

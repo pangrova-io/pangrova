@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.generation;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.coordinator.scheduler.placement.TaskMemoryGrant;
 import org.pangrova.coordinator.enums.ScheduledTaskState;
 import org.pangrova.coordinator.generation.runtime.GenerationDispatchFailure;
@@ -97,6 +99,10 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
     }
 
     /** Enroll the independent generated read Worker in the existing candidate and lease path. */
+    public void installIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification installed) {
+        sourceReads.installIcebergOssGeneratedSource(installed);
+    }
+
     public void installGeneratedValuesReader(
             org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment enrollment) {
         sourceReads.installGeneratedValuesReader(enrollment);
