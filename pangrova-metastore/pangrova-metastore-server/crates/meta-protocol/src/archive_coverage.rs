@@ -4,22 +4,22 @@
 //! provider retention/immutable bytes must be verified for every reachable
 //! page and receipt object. Interrupted scans yield only progress, not coverage.
 use super::*;
-use crate::authenticated_index::{subtree_prefix,sibling_prefix};
+use crate::authenticated_index::sibling_prefix;
 use super::super::safety::FixedRetentionEvidence;
 
-pub trait OriginalCoverageReader:ArchivePageReader{
+pub trait OriginalCoverageReader:OriginalIndexReader{
  /// The original authorized provider actor must use exact immutable revision
  /// fixed COMPLIANCE API, with actual I/O budget and current role check.
  fn fixed_retention(&mut self,object:&ImmutableObjectRef,required:InstantValue)->Result<FixedRetentionEvidence,CodecError>;
 }
 #[derive(Clone,Debug,Eq,PartialEq)]struct Pending{node:NodeRef,prefix:Hash}
 #[derive(Clone,Debug)]pub struct CoverageCursor{
- root_commitment:Hash,scope:Vec<u8>,expected_count:u64,required:InstantValue,
+ root_commitment:Hash,transfer_commitment:Hash,scope:Vec<u8>,expected_count:u64,required:InstantValue,
  pending:Vec<Pending>,seen:u64,minimum:Option<InstantValue>,
 }
 #[derive(Clone,Copy,Debug)]pub struct CoverageBudget{pub max_pages:usize,pub max_page_bytes:u64,pub max_retention_calls:usize,pub max_logical_receipt_bytes:u64}
 #[derive(Clone,Copy,Debug,Default)]pub struct CoverageUsage{pub pages_read:usize,pub page_bytes:u64,pub retention_calls:usize,pub logical_receipt_bytes:u64}
-#[derive(Clone,Debug)]pub struct VerifiedCoverage{expected_root:Hash,exact_count:u64,minimum:InstantValue,required:InstantValue}
+#[derive(Clone,Debug)]pub struct VerifiedCoverage{expected_root:Hash,expected_transfer:Hash,exact_count:u64,minimum:InstantValue,required:InstantValue}
 impl VerifiedCoverage{
  pub fn expected_root(&self)->Hash{self.expected_root}
  pub fn exact_count(&self)->u64{self.exact_count}
@@ -28,24 +28,33 @@ impl VerifiedCoverage{
  /// object. It changes the exact current root commitment, invalidating old
  /// admission evidence. The one original actor must commit this CAS with
  /// the actual verified retention/hold/backup barrier; no separate pointer.
- pub fn candidate_root(&self,current:&ArchiveRoot,limits:ArchiveLimits)->Result<ArchiveRoot,CodecError>{
-  if current.commitment(limits)?!=self.expected_root||current.count!=self.exact_count||current.count==0||self.minimum<self.required||current.min_retained_through.is_none_or(|prior|self.minimum<prior){return Err(CodecError::Inconsistent)}
+ pub fn candidate_root(&self,current:&ArchiveRoot,transfer:&ArchiveTransferState,limits:ArchiveLimits)->Result<ArchiveRoot,CodecError>{
+  if coverage_transfer(current,transfer,limits)?!=self.expected_transfer||current.commitment(limits)?!=self.expected_root||current.count!=self.exact_count||current.count==0||self.minimum<self.required||current.min_retained_through.is_none_or(|prior|self.minimum<prior){return Err(CodecError::Inconsistent)}
   let mut next=current.clone();next.min_retained_through=Some(self.minimum);next.commitment(limits)?;Ok(next)
  }
 }
 #[derive(Clone,Debug)]pub enum CoverageStep{More{cursor:CoverageCursor,usage:CoverageUsage},Complete{coverage:VerifiedCoverage,usage:CoverageUsage}}
+// Exact stable selected transfer state (not a lease or caller authority).
+// Coverage cannot be carried across a new/UNKNOWN transfer, a provider route
+// change, highwater change or a changed original scope.
+fn coverage_transfer(root:&ArchiveRoot,transfer:&ArchiveTransferState,limits:ArchiveLimits)->Result<Hash,CodecError>{
+ if transfer.active.is_some()||transfer.scope_id!=root.scope_id||transfer.highwater<root.count{return Err(CodecError::Inconsistent)}
+ if let Some(index)=&root.index{transfer.namespace.require_index_ref(&transfer.cluster_incarnation,&transfer.scope_id,transfer.prior_committed_sequence()?,&index.object,limits.max_object_bytes)?;}
+ Ok(sha(&transfer.encode(0,limits.max_object_bytes)?))
+}
 impl CoverageCursor{
- pub fn begin(root:&ArchiveRoot,required:InstantValue,limits:ArchiveLimits)->Result<Self,CodecError>{
-  required.validate()?;let root_commitment=root.commitment(limits)?;
+ pub fn begin(root:&ArchiveRoot,transfer:&ArchiveTransferState,required:InstantValue,limits:ArchiveLimits)->Result<Self,CodecError>{
+  required.validate()?;let root_commitment=root.commitment(limits)?;let transfer_commitment=coverage_transfer(root,transfer,limits)?;
   let pending=match &root.index{None=>Vec::new(),Some(index)=>vec![Pending{node:NodeRef{object:index.object.clone(),height:DEPTH as u16,tree_sha256:root.tree_sha256},prefix:[0;32]}]};
   if root.count==0{return Err(CodecError::Inconsistent)} // explicit empty root needs no external coverage renewal
-  Ok(Self{root_commitment,scope:root.scope_id.clone(),expected_count:root.count,required,pending,seen:0,minimum:None})
+  Ok(Self{root_commitment,transfer_commitment,scope:root.scope_id.clone(),expected_count:root.count,required,pending,seen:0,minimum:None})
  }
  /// Canonical bounded external checkpoint bytes. Current Meta may persist
  /// one immutable exact checkpoint object reference, not one row per leaf.
  /// Restoration requires the original actor's exact *selected* durable
  /// checkpoint reference and independently verified immutable object bytes.
- pub fn checkpoint_bytes(&self,limits:ArchiveLimits)->Result<Vec<u8>,CodecError>{
+ pub fn checkpoint_bytes(&self,transfer:&ArchiveTransferState,limits:ArchiveLimits)->Result<Vec<u8>,CodecError>{
+  if transfer.active.is_some()||transfer.scope_id!=self.scope||sha(&transfer.encode(0,limits.max_object_bytes)?)!=self.transfer_commitment{return Err(CodecError::Inconsistent)}
   // The DFS stack contains one pending sibling at each distinct remaining
   // height; its canonical prefixes are pairwise disjoint and lower stack
   // entries precede smaller subtrees. A malformed cursor cannot overlap or
@@ -57,26 +66,26 @@ impl CoverageCursor{
     }))||self.seen.checked_add(self.pending.len() as u64).is_none_or(|n|n>self.expected_count)
     ||(self.pending.is_empty()!=(self.seen==self.expected_count)){return Err(CodecError::Inconsistent)}
   if self.pending.len()>DEPTH+1||self.seen>self.expected_count||self.expected_count==0||self.required.validate().is_err()||((self.seen==0)!=self.minimum.is_none()){return Err(CodecError::Inconsistent)}
-  let mut p=b"PANGROVA-ARCHIVE-COVERAGE-CHECKPOINT-V1\0".to_vec();p.extend(self.root_commitment);framed(&mut p,&self.scope)?;p.extend(self.expected_count.to_be_bytes());self.required.append(&mut p);p.extend(self.seen.to_be_bytes());
+  let mut p=b"PANGROVA-ARCHIVE-COVERAGE-CHECKPOINT-V1\0".to_vec();p.extend(self.root_commitment);p.extend(self.transfer_commitment);framed(&mut p,&self.scope)?;p.extend(self.expected_count.to_be_bytes());self.required.append(&mut p);p.extend(self.seen.to_be_bytes());
   match self.minimum{None=>p.push(0),Some(t)=>{t.validate()?;if t<self.required{return Err(CodecError::Inconsistent)}p.push(1);t.append(&mut p);}}
-  p.extend(u16::try_from(self.pending.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());for pending in &self.pending{pending.node.append(&mut p,usize::from(pending.node.height),limits)?;p.extend(pending.prefix);}
+  p.extend(u16::try_from(self.pending.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());for pending in &self.pending{pending.node.append(&mut p,&ArchiveDomain{scope:&self.scope,limits,transfer:Some(transfer)},usize::from(pending.node.height))?;p.extend(pending.prefix);}
   if p.len()>2*MAX_PAGE_BYTES{return Err(CodecError::Bounds)}Ok(p)
  }
  /// Physical exact checkpoint verification only. No receipt of arbitrary
  /// bytes may certify work: caller must hold the original selected checkpoint
  /// ref and root from its authenticated durable retention actor.
- pub fn restore_selected_checkpoint(current:&ArchiveRoot,object:&ImmutableObjectRef,bytes:&[u8],limits:ArchiveLimits)->Result<Self,CodecError>{
+ pub fn restore_selected_checkpoint(current:&ArchiveRoot,transfer:&ArchiveTransferState,object:&ImmutableObjectRef,bytes:&[u8],limits:ArchiveLimits)->Result<Self,CodecError>{
   const MAGIC:&[u8]=b"PANGROVA-ARCHIVE-COVERAGE-CHECKPOINT-V1\0";
   object.validate(limits.max_object_bytes)?;if object.size_bytes as u64!=bytes.len() as u64||sha(bytes)!=object.content_sha256||bytes.len()>2*MAX_PAGE_BYTES||!bytes.starts_with(MAGIC){return Err(CodecError::Checksum)}let mut r=Cursor::new(&bytes[MAGIC.len()..]);
-  let root_commitment=hash(&mut r)?;let scope=read_frame(&mut r,MAX_OP_ID)?;let expected_count=r.u64()?;let required=InstantValue::read(&mut r)?;let seen=r.u64()?;let minimum=match r.u8()?{0=>None,1=>Some(InstantValue::read(&mut r)?),_=>return Err(CodecError::NonCanonical)};
+  let root_commitment=hash(&mut r)?;let transfer_commitment=hash(&mut r)?;let scope=read_frame(&mut r,MAX_OP_ID)?;let expected_count=r.u64()?;let required=InstantValue::read(&mut r)?;let seen=r.u64()?;let minimum=match r.u8()?{0=>None,1=>Some(InstantValue::read(&mut r)?),_=>return Err(CodecError::NonCanonical)};
   let count=usize::from(r.u16()?);if count>DEPTH+1{return Err(CodecError::Bounds)}let mut pending=Vec::with_capacity(count);
-  for _ in 0..count{let object=ImmutableObjectRef::read(&mut r,limits.max_object_bytes)?;let height=r.u16()?;if usize::from(height)>DEPTH{return Err(CodecError::Bounds)}let node=NodeRef{object,height,tree_sha256:hash(&mut r)?};let mut check=Vec::new();node.append(&mut check,usize::from(height),limits)?;let prefix=hash(&mut r)?;for bit in DEPTH-usize::from(height)..DEPTH{if prefix[bit/8]&(0x80>>(bit%8))!=0{return Err(CodecError::NonCanonical)}}pending.push(Pending{node,prefix});}
-  r.finish()?;let cursor=Self{root_commitment,scope,expected_count,required,pending,seen,minimum};
+  for _ in 0..count{let node=NodeRef::read_any_height(&mut r,&ArchiveDomain{scope:&scope,limits,transfer:Some(transfer)})?;let height=node.height;let prefix=hash(&mut r)?;for bit in DEPTH-usize::from(height)..DEPTH{if prefix[bit/8]&(0x80>>(bit%8))!=0{return Err(CodecError::NonCanonical)}}pending.push(Pending{node,prefix});}
+  r.finish()?;let cursor=Self{root_commitment,transfer_commitment,scope,expected_count,required,pending,seen,minimum};
   if cursor.seen==0{
    let index=current.index.as_ref().ok_or(CodecError::Inconsistent)?;
    if cursor.pending.len()!=1||cursor.pending[0].node.object!=index.object||cursor.pending[0].node.height!=DEPTH as u16||cursor.pending[0].node.tree_sha256!=current.tree_sha256||cursor.pending[0].prefix!=[0;32]{return Err(CodecError::Inconsistent)}
   }
-  if cursor.root_commitment!=current.commitment(limits)?||cursor.scope!=current.scope_id||cursor.expected_count!=current.count||cursor.checkpoint_bytes(limits)?!=bytes{return Err(CodecError::Inconsistent)}Ok(cursor)
+  if cursor.transfer_commitment!=coverage_transfer(current,transfer,limits)?||cursor.root_commitment!=current.commitment(limits)?||cursor.scope!=current.scope_id||cursor.expected_count!=current.count||cursor.checkpoint_bytes(transfer,limits)?!=bytes{return Err(CodecError::Inconsistent)}Ok(cursor)
  }
  fn charge(bytes:u64,max:u64,used:&mut u64)->Result<(),CodecError>{*used=used.checked_add(bytes).ok_or(CodecError::Bounds)?;if *used>max{return Err(CodecError::Bounds)}Ok(())}
  fn observe(&mut self,object:&ImmutableObjectRef,reader:&mut impl OriginalCoverageReader,clock:InstantValue,limits:ArchiveLimits)->Result<(),CodecError>{
@@ -87,8 +96,8 @@ impl CoverageCursor{
  /// original actor must retain the exact previous checkpoint; arbitrary
  /// client material cannot construct or skip cursor work. Returns complete
  /// only after all binary subtrees are exhausted and exact leaf count matches.
- pub fn step(&self,current:&ArchiveRoot,reader:&mut impl OriginalCoverageReader,clock:InstantValue,limits:ArchiveLimits,budget:CoverageBudget)->Result<CoverageStep,CodecError>{
-  if self.root_commitment!=current.commitment(limits)?||self.scope!=current.scope_id||self.expected_count!=current.count||self.required<=clock||budget.max_pages==0||budget.max_page_bytes==0||budget.max_retention_calls<2||budget.max_logical_receipt_bytes==0{return Err(CodecError::Inconsistent)}
+ pub fn step(&self,current:&ArchiveRoot,transfer:&ArchiveTransferState,reader:&mut impl OriginalCoverageReader,clock:InstantValue,limits:ArchiveLimits,budget:CoverageBudget)->Result<CoverageStep,CodecError>{
+  if self.transfer_commitment!=coverage_transfer(current,transfer,limits)?||self.root_commitment!=current.commitment(limits)?||self.scope!=current.scope_id||self.expected_count!=current.count||self.required<=clock||budget.max_pages==0||budget.max_page_bytes==0||budget.max_retention_calls<2||budget.max_logical_receipt_bytes==0{return Err(CodecError::Inconsistent)}
   let mut work=self.clone();let mut usage=CoverageUsage::default();
   while usage.pages_read<budget.max_pages&&usage.retention_calls.checked_add(2).is_some_and(|n|n<=budget.max_retention_calls){
    let Some(pending)=work.pending.last().cloned() else{break};let h=usize::from(pending.node.height);
@@ -96,26 +105,26 @@ impl CoverageCursor{
    let page_size=pending.node.object.size_bytes as u64;
    // Never open a provider page before it fits this remaining admitted budget.
    if usage.page_bytes.checked_add(page_size).is_none_or(|n|n>budget.max_page_bytes){if usage.pages_read==0{return Err(CodecError::Bounds)}break;}
-   Self::charge(page_size,budget.max_page_bytes,&mut usage.page_bytes)?;usage.pages_read+=1;let bytes=reader.read_original(&pending.node.object)?;
-   if bytes.len() as u64!=page_size||sha(&bytes)!=pending.node.object.content_sha256{return Err(CodecError::Checksum)}
-   let page=ArchivePage::decode(&bytes,limits)?;if page.leaf.scope_id!=work.scope{return Err(CodecError::Inconsistent)}
-   let key=page.key()?;let roots=page.roots(limits)?;
-   if roots[h]!=pending.node.tree_sha256||subtree_prefix(key,h).map_err(|_|CodecError::Inconsistent)?!=pending.prefix{return Err(CodecError::Inconsistent)}
+   Self::charge(page_size,budget.max_page_bytes,&mut usage.page_bytes)?;usage.pages_read+=1;
+   let domain=ArchiveDomain{scope:&work.scope,limits,transfer:Some(transfer)};
+   let page=physical::read_verified_subtree(&domain,&pending.node,Some(pending.prefix),reader,page_size)?;
+   let key=page.key();let leaf=ArchiveLeaf::decode(page.body().ok_or(CodecError::Inconsistent)?,limits)?;
+   transfer.namespace.require_receipt_ref(&transfer.cluster_incarnation,&transfer.scope_id,transfer.prior_committed_sequence()?,&leaf.object,limits.max_object_bytes)?;
    // Reading retention assertions does not read whole receipt bytes; charge
    // exact admitted original logical receipt length for each reachable leaf
    // conservatively and include it in the caller's explicit bounded budget.
-   let receipt_size=u64::try_from(page.leaf.object.size_bytes).map_err(|_|CodecError::Bounds)?;
+   let receipt_size=u64::try_from(leaf.object.size_bytes).map_err(|_|CodecError::Bounds)?;
    if usage.logical_receipt_bytes.checked_add(receipt_size).is_none_or(|n|n>budget.max_logical_receipt_bytes){if usage.retention_calls==0{return Err(CodecError::Bounds)}break;}
    Self::charge(receipt_size,budget.max_logical_receipt_bytes,&mut usage.logical_receipt_bytes)?;
-   work.observe(&pending.node.object,reader,clock,limits)?;usage.retention_calls+=1;work.observe(&page.leaf.object,reader,clock,limits)?;usage.retention_calls+=1;
+   work.observe(&pending.node.object,reader,clock,limits)?;usage.retention_calls+=1;work.observe(&leaf.object,reader,clock,limits)?;usage.retention_calls+=1;
    work.pending.pop();work.seen=work.seen.checked_add(1).ok_or(CodecError::Bounds)?;if work.seen>work.expected_count{return Err(CodecError::Inconsistent)}
    // Largest first, smallest processed first. Binary pending frontier is
    // bounded by DEPTH+1; disjoint sibling prefixes exclude duplicate paths.
-   for i in (0..h).rev(){if let Some(node)=&page.siblings[i]{work.pending.push(Pending{node:node.clone(),prefix:sibling_prefix(key,i).map_err(|_|CodecError::Inconsistent)?});}}
+   for i in (0..h).rev(){if let Some(node)=page.sibling(i){work.pending.push(Pending{node:node.clone(),prefix:sibling_prefix(key,i).map_err(|_|CodecError::Inconsistent)?});}}
    if work.pending.len()>DEPTH+1{return Err(CodecError::Inconsistent)}
   }
   if !work.pending.is_empty(){return Ok(CoverageStep::More{cursor:work,usage})}
   let minimum=work.minimum.ok_or(CodecError::Inconsistent)?;if work.seen!=work.expected_count||minimum<work.required{return Err(CodecError::Inconsistent)}
-  Ok(CoverageStep::Complete{coverage:VerifiedCoverage{expected_root:work.root_commitment,exact_count:work.seen,minimum,required:work.required},usage})
+  Ok(CoverageStep::Complete{coverage:VerifiedCoverage{expected_root:work.root_commitment,expected_transfer:work.transfer_commitment,exact_count:work.seen,minimum,required:work.required},usage})
  }
 }

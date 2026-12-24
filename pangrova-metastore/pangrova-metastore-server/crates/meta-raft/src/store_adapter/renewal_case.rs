@@ -137,7 +137,7 @@ mod tests {
     fn actual_canonical_seed_and_independent_application_workload_oracle() {
         let case=RenewalCase::new(b"fixture-cluster",b"fixture-group");
         let limits=SnapshotLimits{membership:MembershipLimits{max_configs:4,max_voters_per_config:8,max_nodes:8,max_endpoint_bytes:256,max_payload_bytes:4096},
-            supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE,max_manifest_bytes:65536,max_records:32,max_stream_bytes:1024*1024,max_key_bytes:2048,max_value_bytes:131072};
+            supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,max_manifest_bytes:65536,max_records:32,max_stream_bytes:1024*1024,max_key_bytes:2048,max_value_bytes:131072};
         let (manifest,bytes)=case.seed_snapshot(limits).unwrap();
         assert_eq!(manifest.content.records,9);
         let mut restored=Vec::new();

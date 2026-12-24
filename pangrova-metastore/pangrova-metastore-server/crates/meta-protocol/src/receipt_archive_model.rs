@@ -40,13 +40,13 @@ fn valid_limits(limits:ArchiveLimits)->Result<(),CodecError>{
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 #[repr(u8)]
-pub enum ReceiptKind{RenewOwned=1,Worker=2}
+pub enum ReceiptKind{RenewOwned=1,Worker=2,RootActor=3}
 impl ReceiptKind{
     fn of(receipt:&OperationReceipt)->Self{
-        match receipt{OperationReceipt::Renewal(_)=>Self::RenewOwned,OperationReceipt::Worker(_)=>Self::Worker}
+        match receipt{OperationReceipt::Renewal(_)=>Self::RenewOwned,OperationReceipt::Worker(_)=>Self::Worker,OperationReceipt::RootActor(_)=>Self::RootActor}
     }
     fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
-        match r.u8()?{1=>Ok(Self::RenewOwned),2=>Ok(Self::Worker),_=>Err(CodecError::Kind)}
+        match r.u8()?{1=>Ok(Self::RenewOwned),2=>Ok(Self::Worker),3=>Ok(Self::RootActor),_=>Err(CodecError::Kind)}
     }
 }
 
@@ -69,6 +69,7 @@ pub struct ArchiveLeaf{
 impl ArchiveLeaf{
     pub fn encode(&self,limits:ArchiveLimits)->Result<Vec<u8>,CodecError>{
         valid_limits(limits)?;opaque(&self.scope_id)?;opaque(&self.operation_id)?;
+        if self.kind==ReceiptKind::RootActor&&self.scope_id!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}
         if self.kind==ReceiptKind::Worker{crate::worker_model::require_worker_registry_scope(&self.scope_id)?;}
         self.absolute_deadline.validate()?;
         self.object.validate(limits.max_object_bytes)?;
@@ -183,6 +184,7 @@ pub enum LookupDecision{Unavailable,ProvenNonmembership,Historical(ArchiveLeaf),
 /// No proof means unavailable, not absent. Changed root never reuses evidence.
 pub fn lookup(root:&ArchiveRoot,scope:&[u8],operation:&[u8],kind:ReceiptKind,intent_sha256:Hash,
     proof:Option<&ArchiveLookupProof>,limits:ArchiveLimits)->Result<LookupDecision,CodecError>{
+    if kind==ReceiptKind::RootActor&&scope!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}
     if kind==ReceiptKind::Worker{crate::worker_model::require_worker_registry_scope(scope)?;}
     let expected=root.commitment(limits)?;
     if root.scope_id!=scope{return Err(CodecError::Inconsistent)}
@@ -365,3 +367,6 @@ pub mod safety;
 
 #[path="archive_backup_proof.rs"]
 pub mod backup_proof;
+
+#[path="archive_snapshot_proof.rs"]
+pub mod snapshot_proof;

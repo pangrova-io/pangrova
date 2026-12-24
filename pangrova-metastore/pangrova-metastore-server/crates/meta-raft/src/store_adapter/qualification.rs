@@ -324,4 +324,48 @@ mod concrete {
         assert!(invalid.check_healthy().is_err());
     }
 
+    /// Controlled physical marker fixture only: this does not claim signed
+    /// bootstrap or root application qualification. The actual same storage
+    /// owner must enforce count/byte caps atomically and verify reopen.
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn actual_unreleased_root_hard_log_caps_and_exact_reopen(){
+        use meta_protocol::root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY};
+        let fixture=Fixture::new();let codec=CanonicalLogCodec::new(entry_limits());let bounds=limits();
+        let ids=[id(1,0,0),id(1,0,1),id(1,0,2)];
+        let charge=|i:usize|u64::try_from(8+codec.encode_entry(&EntryOf::<MetaConfig>::new_blank(ids[i])).unwrap().len()).unwrap();
+        let first_two=charge(0)+charge(1);let permits=Arc::new(Semaphore::new(2));
+        for (name,max_count,max_bytes) in [("root-byte-cap",3,first_two),("root-count-cap",2,first_two+charge(2))]{
+            let (directory,identity)=fixture.group(name);
+            let db=GroupDb::create_new(&directory,&identity,bounds.batch).unwrap();
+            let marker=RootGenesisCommitment{signed_manifest_sha256:[1;32],root_genesis_sha256:[2;32],initial_membership_sha256:[3;32],
+                unreleased_max_log_entries:max_count,unreleased_max_log_bytes:max_bytes,committed_at:None,ready:None,retention_released:None};
+            let mut provision=AtomicBatch::new(bounds.batch);provision.compare(Family::HardState,ROOT_GENESIS_KEY,None).unwrap();
+            provision.put(Family::HardState,ROOT_GENESIS_KEY,&marker.encode().unwrap()).unwrap();
+            db.commit(provision).unwrap();
+            let mut store=StoreAdapter::<MetaConfig,_>::open(db.clone(),codec,bounds,permits.clone()).await.unwrap();
+            append(&mut store,&ids[..2]).await.unwrap();
+            assert_eq!(store.startup_reader().unreleased_root_capacity().await.unwrap(),Some((2,first_two,max_count,max_bytes)));
+            // Exact repeated entries do not double-charge bytes.
+            append(&mut store,&ids[..2]).await.unwrap();
+            let (tx,rx)=MetaConfig::oneshot::<io::Result<()>>();
+            assert!(store.append([EntryOf::<MetaConfig>::new_blank(ids[2])],IOFlushed::signal(tx)).await.is_err());
+            assert!(rx.await.unwrap().is_err());
+            assert_ids(&mut store,&ids[..2]).await.unwrap();
+            assert!(store.purge(ids[0]).await.is_err());
+            store.truncate_after(Some(ids[0])).await.unwrap();
+            assert_eq!(store.startup_reader().unreleased_root_capacity().await.unwrap(),Some((1,charge(0),max_count,max_bytes)));
+            append(&mut store,&ids[1..2]).await.unwrap();
+            drop(store);drop(db);
+            let db=GroupDb::open_existing(&directory,&identity,bounds.batch).unwrap();
+            let mut reopened=StoreAdapter::<MetaConfig,_>::open(db.clone(),codec,bounds,permits.clone()).await.unwrap();
+            assert_eq!(reopened.startup_reader().unreleased_root_capacity().await.unwrap(),Some((2,first_two,max_count,max_bytes)));
+            assert_ids(&mut reopened,&ids[..2]).await.unwrap();
+            let (tx,rx)=MetaConfig::oneshot::<io::Result<()>>();
+            assert!(reopened.append([EntryOf::<MetaConfig>::new_blank(ids[2])],IOFlushed::signal(tx)).await.is_err());
+            assert!(rx.await.unwrap().is_err());
+            assert_ids(&mut reopened,&ids[..2]).await.unwrap();
+            drop(reopened);drop(db);
+        }
+    }
+
 }

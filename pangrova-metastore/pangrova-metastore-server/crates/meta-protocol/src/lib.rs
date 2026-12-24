@@ -17,3 +17,14 @@ pub mod authenticated_index;
 pub mod receipt_archive_model;
 pub mod immutable_root_ref;
 pub mod watch_model;
+
+pub mod root_actor_command;
+
+pub mod root_genesis;
+
+pub mod immutable_index_pages;
+pub mod snapshot_install_grant;
+pub mod snapshot_admin_role;
+
+pub mod bootstrap_model;
+#[cfg(all(test,feature="bootstrap-signature"))] mod bootstrap_signature_qualification;

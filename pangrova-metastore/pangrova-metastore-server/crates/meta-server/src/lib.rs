@@ -3,3 +3,7 @@
 mod config_model;
 pub mod config;
 pub mod runtime;
+
+pub mod bootstrap_input;
+
+pub mod current_root_authority;

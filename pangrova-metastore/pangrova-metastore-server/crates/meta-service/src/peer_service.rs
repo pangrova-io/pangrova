@@ -2,12 +2,12 @@
 //! No caller-provided actor, plaintext fallback, generic KV or JSON encoding.
 use meta_protocol::{rpc as wire,state_model::GroupPlacementIdentity};
 use meta_raft::{codec::{MetaConfig,decode_entry,decode_stored_membership},
-    node::{PeerIngress,PeerTransportLimits,RunningGroup},peer::{PeerAuthorizer,VerifiedPeer}};
+    node::{PeerIngress,PeerTransportLimits,RunningGroup},state_machine::SnapshotArchiveAuthority,peer::{PeerAuthorizer,VerifiedPeer}};
 use openraft::{LogId,impls::{Vote,leader_id_adv::LeaderId},
     raft::{AppendEntriesRequest,AppendError,AppendResult,VoteRequest,VoteResponse,SnapshotResponse},
     type_config::alias::{LogIdOf,VoteOf,SnapshotMetaOf}};
 use sha2::{Digest,Sha256};
-use std::{collections::BTreeMap,future::Future,io,time::Duration,sync::Arc};
+use std::{collections::BTreeMap,future::Future,io,time::Duration,sync::{Arc,RwLock}};
 use tonic::{Request,Response,Status,Streaming,transport::{Certificate,Identity,Server,ServerTlsConfig}};
 use tokio::{net::TcpListener,sync::{Semaphore,OwnedSemaphorePermit}};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -52,7 +52,7 @@ impl ClaimedRoute{
 /// A TLS-only context. The certificate identity is derived from the actual
 /// Tonic TLS transport extension, not metadata or the request payload.
 pub struct TlsPeerContext{leaf:[u8;32],claim:ClaimedRoute}
-fn certificate<T>(req:&Request<T>)->Result<[u8;32],Status>{
+pub(crate) fn certificate<T>(req:&Request<T>)->Result<[u8;32],Status>{
     let certs=req.peer_certs().ok_or_else(||Status::unauthenticated("mutual TLS required"))?;
     if certs.is_empty()||certs.len()>8{return Err(Status::unauthenticated("invalid mutual TLS certificate chain"))}
     let leaf=certs[0].as_ref();
@@ -102,32 +102,46 @@ struct GroupPeer<R>{placement:GroupPlacementIdentity,ingress:PeerIngress<TlsPeer
 /// A single dedicated listener hosts the exact one/many local Raft owners.
 /// The route is selected only from pre-enrolled actual local placement; every
 /// RPC still resolves authenticated current committed peer authority.
-pub struct PeerService<R>{groups:BTreeMap<Vec<u8>,GroupPeer<R>>,wire_max:usize,timeout:Duration,admission:Arc<Semaphore>,max_per_connection:usize}
+pub struct PeerService<R>{groups:Arc<RwLock<BTreeMap<Vec<u8>,Arc<GroupPeer<R>>>>>,wire_max:usize,timeout:Duration,admission:Arc<Semaphore>,max_per_connection:usize}
+/// Bounded process-local routing index only. Registration does NOT grant
+/// peer authority: every method still checks the independently committed
+/// resolver and the actual group-owned limits. Same actual Arc is retained.
+pub struct PeerGroupRegistration<R>{
+    groups:Arc<RwLock<BTreeMap<Vec<u8>,Arc<GroupPeer<R>>>>>,cluster:Vec<u8>,resolver:Arc<R>,
+    archive_authority:Arc<dyn SnapshotArchiveAuthority>,max_groups:usize,
+}
+impl<R:CommittedPeerResolver> PeerGroupRegistration<R>{
+    pub fn register(&self,group:Arc<RunningGroup>)->io::Result<()>{
+        let placement=group.placement().clone();
+        placement.encode().map_err(|e|io::Error::other(e.to_string()))?;
+        if placement.cluster_incarnation!=self.cluster{return Err(io::Error::other("peer listener cannot mix cluster incarnations"))}
+        let ingress=group.bind_peer_authority(TlsPeerAuthority{resolver:self.resolver.clone()},self.archive_authority.clone());
+        let limits=ingress.transport_limits()?;
+        if limits.grpc_message_bytes>wire::canonical_codec::MAX_WIRE_BYTES{return Err(io::Error::other("peer configured message bound exceeds canonical wire hard cap"))}
+        let mut map=self.groups.write().map_err(|_|io::Error::other("peer routing index poisoned"))?;
+        if map.len()>=self.max_groups||map.contains_key(&placement.group_id){return Err(io::Error::other("duplicate actual local group or host group capacity"))}
+        map.insert(placement.group_id.clone(),Arc::new(GroupPeer{placement,ingress,limits}));Ok(())
+    }
+}
 impl<R:CommittedPeerResolver> PeerService<R>{
-    pub fn new(groups:Vec<Arc<RunningGroup>>,resolver:Arc<R>,max_groups:usize,timeout:Duration,
-        admission:Arc<Semaphore>,max_per_connection:usize)->io::Result<Self>{
+    pub fn new(groups:Vec<Arc<RunningGroup>>,resolver:Arc<R>,archive_authority:Arc<dyn SnapshotArchiveAuthority>,max_groups:usize,timeout:Duration,
+        admission:Arc<Semaphore>,max_per_connection:usize)->io::Result<(Self,PeerGroupRegistration<R>)>{
         if groups.is_empty()||groups.len()>max_groups||timeout.is_zero()||max_per_connection==0||admission.is_closed(){
             return Err(io::Error::other("positive bounded peer host/group admission required"))
         }
         let cluster=groups[0].placement().cluster_incarnation.clone();
-        let mut map=BTreeMap::new();let mut wire_max=0;
-        for group in groups{
-            let placement=group.placement().clone();
-            placement.encode().map_err(|e|io::Error::other(e.to_string()))?;
-            if placement.cluster_incarnation!=cluster{return Err(io::Error::other("peer listener cannot mix cluster incarnations"))}
-            let ingress=group.bind_peer_authority(TlsPeerAuthority{resolver:resolver.clone()});let limits=ingress.transport_limits()?;
-            if limits.grpc_message_bytes>wire::canonical_codec::MAX_WIRE_BYTES{return Err(io::Error::other("peer configured message bound exceeds canonical wire hard cap"))}
-            wire_max=wire_max.max(limits.grpc_message_bytes);
-            if map.insert(placement.group_id.clone(),GroupPeer{placement,ingress,limits}).is_some(){
-                return Err(io::Error::other("duplicate actual local group owner on peer listener"))
-            }
-        }
-        Ok(Self{groups:map,wire_max,timeout,admission,max_per_connection})
+        let index=Arc::new(RwLock::new(BTreeMap::new()));
+        let registration=PeerGroupRegistration{groups:index.clone(),cluster,resolver,archive_authority,max_groups};
+        for group in groups{registration.register(group)?}
+        // Fixed canonical cap is already included in actual host-wide
+        // reservation. Every group-specific smaller limit is still checked.
+        Ok((Self{groups:index,wire_max:wire::canonical_codec::MAX_WIRE_BYTES,timeout,admission,max_per_connection},registration))
     }
-    fn group(&self,claim:&ClaimedRoute)->Result<&GroupPeer<R>,Status>{
-        let Some(slot)=self.groups.get(&claim.target.group_id) else{return Err(Status::permission_denied("peer authority denied"))};
+    fn group(&self,claim:&ClaimedRoute)->Result<Arc<GroupPeer<R>>,Status>{
+        let map=self.groups.read().map_err(|_|Status::unavailable("peer routing index unavailable"))?;
+        let Some(slot)=map.get(&claim.target.group_id) else{return Err(Status::permission_denied("peer authority denied"))};
         if slot.placement!=claim.target{return Err(Status::permission_denied("peer authority denied"))}
-        Ok(slot)
+        Ok(slot.clone())
     }
     fn acquire(&self)->Result<OwnedSemaphorePermit,Status>{
         self.admission.clone().try_acquire_owned().map_err(|_|Status::resource_exhausted("peer admission capacity"))
@@ -158,6 +172,28 @@ impl<R:CommittedPeerResolver> PeerService<R>{
         let request=AppendEntriesRequest{vote:vote(required(req.vote,"vote presence")?)?,
             prev_log_id:optional_id(req.previous_log_id)?,entries,leader_commit:optional_id(req.leader_commit)?};
         Ok(encode_append_response(slot.ingress.append(&context,request).await.map_err(peer_error)?))
+    }
+    async fn genesis_applied_request(&self,request:Request<wire::PeerRootGenesisAppliedRequest>)->Result<wire::PeerRootGenesisAppliedAck,Status>{
+        let leaf=certificate(&request)?;let req=request.into_inner();
+        let route=required(req.route,"peer root route presence")?;
+        let context=TlsPeerContext{leaf,claim:ClaimedRoute::decode(route.clone())?};
+        let hash=|v:Vec<u8>|->Result<[u8;32],Status>{v.try_into().map_err(|_|invalid("root genesis exact SHA-256 length"))};
+        let signed=hash(req.signed_manifest_sha256)?;let genesis=hash(req.root_genesis_sha256)?;let membership=hash(req.initial_membership_sha256)?;
+        let genesis_id=meta_raft::codec::log_from_library(&id(required(req.genesis_committed_at,"root committed genesis presence")?)?);
+        let slot=self.group(&context.claim)?;
+        let (ack,initial)=slot.ingress.root_genesis_applied(&context,signed,genesis,membership,genesis_id).await.map_err(peer_error)?;
+        if ack.node_id!=context.claim.target.node_id||ack.storage_generation!=context.claim.target.storage_generation{return Err(Status::permission_denied("root responder placement differs"))}
+        Ok(wire::PeerRootGenesisAppliedAck{
+            reversed_route:Some(wire::PeerRoute{cluster_incarnation:route.cluster_incarnation,group_id:route.group_id,
+                sender_node_id:route.target_node_id,target_node_id:route.sender_node_id,sender_storage_generation:route.target_storage_generation,
+                target_storage_generation:route.sender_storage_generation,membership_revision:route.membership_revision}),
+            process_incarnation:ack.process_incarnation,peer_certificate_sha256:ack.peer_certificate_sha256.to_vec(),
+            initial_membership_log_id:Some(encode_id(meta_raft::codec::log_to_library(initial))),
+            genesis_committed_at:Some(encode_id(meta_raft::codec::log_to_library(ack.genesis_applied))),
+            applied:Some(encode_id(meta_raft::codec::log_to_library(ack.local_applied))),
+            signed_manifest_sha256:ack.signed_manifest_sha256.to_vec(),root_genesis_sha256:ack.root_genesis_sha256.to_vec(),
+            initial_membership_sha256:ack.initial_membership_sha256.to_vec(),
+        })
     }
     async fn snapshot_request(&self,request:Request<Streaming<wire::PeerSnapshotFrame>>)->Result<wire::PeerSnapshotResponse,Status>{
         let leaf=certificate(&request)?;let mut stream=request.into_inner();
@@ -213,6 +249,10 @@ impl<R:CommittedPeerResolver> wire::meta_peer_service_server::MetaPeerService fo
     async fn append_entries(&self,req:Request<wire::PeerAppendRequest>)->Result<Response<wire::PeerAppendResponse>,Status>{
         let _permit=self.acquire()?;
         tokio::time::timeout(self.timeout,self.append_request(req)).await.map_err(|_|Status::deadline_exceeded("peer deadline"))?.map(Response::new)
+    }
+    async fn read_root_genesis_applied(&self,req:Request<wire::PeerRootGenesisAppliedRequest>)->Result<Response<wire::PeerRootGenesisAppliedAck>,Status>{
+        let _permit=self.acquire()?;
+        tokio::time::timeout(self.timeout,self.genesis_applied_request(req)).await.map_err(|_|Status::deadline_exceeded("peer root genesis deadline"))?.map(Response::new)
     }
     async fn install_snapshot(&self,req:Request<Streaming<wire::PeerSnapshotFrame>>)->Result<Response<wire::PeerSnapshotResponse>,Status>{
         let _permit=self.acquire()?;

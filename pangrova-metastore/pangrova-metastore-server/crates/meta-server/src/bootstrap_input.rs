@@ -1,0 +1,32 @@
+//! Local operator-only signed root bootstrap input. No network fallback,
+//! no JSON genesis body and no inferred signing key from peer certificates.
+use crate::config_model::read_local;
+use meta_protocol::{bootstrap_model::{VerifiedRootBootstrap,MAX_SIGNED_ROOT_BOOTSTRAP_BYTES},command_model::InstantValue,root_genesis::{RootGenesisBody,RootGenesisCommand}};
+use rustls::crypto::CryptoProvider;
+use std::{io,path::Path,sync::Arc};
+
+pub struct VerifiedBootstrapInput{
+    pub verified:Arc<VerifiedRootBootstrap>,pub command:RootGenesisCommand,
+}
+fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
+impl VerifiedBootstrapInput{
+    /// Only the trusted local deployment supplies the independently pinned
+    /// operator key hash. The signed manifest and canonical command are
+    /// validated against exactly that key before opening any durable group.
+    pub fn load(manifest_file:&Path,genesis_file:&Path,operator_public_key_file:&Path,
+        trusted_operator_sha256:[u8;32],provider:&CryptoProvider,now:InstantValue,max_genesis_bytes:usize)->io::Result<Self>{
+        if max_genesis_bytes==0||max_genesis_bytes>MAX_SIGNED_ROOT_BOOTSTRAP_BYTES{
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,"root genesis local input bound invalid"))
+        }
+        let key:[u8;32]=read_local(operator_public_key_file,32,false)?.try_into()
+            .map_err(|_|io::Error::new(io::ErrorKind::InvalidInput,"operator raw Ed25519 key length"))?;
+        let signed=read_local(manifest_file,MAX_SIGNED_ROOT_BOOTSTRAP_BYTES,false)?;
+        let verified=VerifiedRootBootstrap::verify(&signed,&key,trusted_operator_sha256,provider,now).map_err(err)?;
+        let bytes=read_local(genesis_file,max_genesis_bytes,false)?;
+        let body=RootGenesisBody::decode(&bytes).map_err(err)?;
+        let command=RootGenesisCommand::from_body(&body).map_err(err)?;
+        if command.canonical_body!=bytes||command.digest().map_err(err)?!=verified.manifest().root_genesis_sha256||
+            body.group!=verified.manifest().descriptor||body.unreleased_max_log_entries!=verified.manifest().unreleased_max_log_entries||body.unreleased_max_log_bytes!=verified.manifest().unreleased_max_log_bytes{return Err(io::Error::other("root genesis differs from operator signed manifest"))}
+        Ok(Self{verified:Arc::new(verified),command})
+    }
+}

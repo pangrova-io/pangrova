@@ -87,6 +87,22 @@ impl Inner {
             return self.corrupt("applied LogId gap, regression or duplicate index");
         }
         let mut batch=AtomicBatch::new(self.limits);
+        let root_genesis_marker=view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(ioerr)?;
+        if let Some(raw)=&root_genesis_marker{
+            let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(raw).map_err(ioerr)?;
+            if marker.committed_at.is_none(){
+                if id.index()==0{
+                    let EntryPayload::Membership(m)=&entry.payload else{return self.corrupt("signed root genesis initial entry is not membership")};
+                    let expected=stored_from_library(&StoredMembershipOf::<MetaConfig>::new(Some(id.clone()),m.clone()));
+                    if marker.require_initial_membership(&expected,self.entry_limits.membership).is_err(){return self.corrupt("signed root initial membership mismatch")}
+                }else if !matches!(&entry.payload,EntryPayload::Blank|EntryPayload::Normal(meta_protocol::command_model::TypedCommand::RootGenesis(_))){
+                    return self.corrupt("uninitialized signed root cannot apply other business or membership command")
+                }
+            }else if marker.ready.is_none()&&!matches!(&entry.payload,EntryPayload::Blank|EntryPayload::Normal(meta_protocol::command_model::TypedCommand::RootGenesis(_)|meta_protocol::command_model::TypedCommand::RootGenesisReady(_))){
+                return self.corrupt("initial root cannot change membership or serve business before all signed voters applied genesis")
+            }else if marker.retention_released.is_none()&&matches!(&entry.payload,EntryPayload::Membership(_)){return self.corrupt("initial root cannot change membership before exact recovery retention release")}
+        }
+
         batch.compare(Family::HardState,ACTIVE_GENERATION_KEY,Some(&selected.selector_raw)).map_err(ioerr)?;
         batch.compare(Family::HardState,LAST_APPLIED_KEY,selected.applied_raw.as_deref()).map_err(ioerr)?;
         batch.compare(Family::HardState,APPLIED_MEMBERSHIP_KEY,Some(&selected.membership_raw)).map_err(ioerr)?;
@@ -98,6 +114,10 @@ impl Inner {
         // route/owner/receipt state and stages canonical mutations in this batch.
         let response=match &entry.payload {
             EntryPayload::Blank|EntryPayload::Membership(_)=>TypedResponse::ControlApplied{applied_revision:id.index()},
+            EntryPayload::Normal(meta_protocol::command_model::TypedCommand::RootGenesis(command))=>meta_state_machine::root_genesis_apply::stage(
+                &view,selected.generation,command,log_from_library(&id),&stored_from_library(&selected.applied.1),&mut batch,self.apply_limits,self.snapshot_limits)?,
+            EntryPayload::Normal(meta_protocol::command_model::TypedCommand::RootGenesisReady(command))=>meta_state_machine::root_genesis_apply::stage_ready(
+                &view,selected.generation,command,log_from_library(&id),selected.applied.0.as_ref().map(log_from_library),&stored_from_library(&selected.applied.1),&mut batch,self.snapshot_limits)?,
             EntryPayload::Normal(command)=>meta_state_machine::stage(
                 &view,selected.generation,command,log_from_library(&id),selected.applied.0.as_ref().map(log_from_library),
                 &mut batch,self.apply_limits,self.snapshot_limits)?,

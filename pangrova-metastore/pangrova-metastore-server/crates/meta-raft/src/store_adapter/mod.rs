@@ -2,6 +2,7 @@
 //! The canonical typed codec and actual lifecycle owner must be supplied by the Meta workspace.
 mod bounds;
 mod order;
+pub(crate) mod retention;
 mod store;
 mod startup;
 pub use startup::StartupRelation;

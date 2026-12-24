@@ -157,9 +157,9 @@ mod concrete {
         Config {
             log:StoreLimits{batch:BatchLimits::new(512,4096,3*1024*1024,32*1024*1024).unwrap(),
                 max_entries:128,max_bytes:8*1024*1024,page_entries:2,page_bytes:3*1024*1024,recovery_timeout:Duration::from_secs(60)},
-            entry:EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE},
+            entry:EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT},
             apply:ApplyLimits{max_anchors:16,max_receipt_bytes:32768,scan_records:17,scan_bytes:1024*1024},
-            snapshot:SnapshotLimits{membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE,max_manifest_bytes:65536,
+            snapshot:SnapshotLimits{membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,max_manifest_bytes:65536,
                 max_records:128,max_stream_bytes:2*1024*1024,max_key_bytes:2048,max_value_bytes:131072},
             runtime:SnapshotRuntimeLimits{stage_records:16,stage_bytes:2*1024*1024,artifact_files:32,artifact_bytes:32*1024*1024,
                 max_inactive_records:512,max_inactive_bytes:8*1024*1024,gc_records:16,gc_bytes:2*1024*1024,
@@ -273,45 +273,47 @@ mod concrete {
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn actual_streamed_snapshot_exact_bytes_and_original_local_selection(){
-        use crate::state_machine::SnapshotTransferSource;
-        let c=config();let permits=Arc::new(Semaphore::new(2));let factory_permits=permits.clone();
-        let builder=NativeSuiteBuilder::new(CanonicalLogCodec::new(c.entry),c.log,permits,
-            move|fresh|create(fresh,c,factory_permits.clone())).unwrap();
+        use crate::state_machine::{SnapshotGrantIdentity,snapshot_install_qualification::FixtureSnapshotAuthority,snapshot_admin_qualification as admin};
+        use meta_protocol::{receipt_archive_model::transfer::ArchiveActor,state_model::{self},storage_model::PersistedLogId,root_directory_model::FEATURE_ROOT_DIRECTORY};
+        use openraft::RaftSnapshotBuilder;
+        let mut c=config();c.entry.supported_features|=FEATURE_ROOT_DIRECTORY;c.snapshot.supported_features=c.entry.supported_features;
+        c.snapshot.max_records=256;c.snapshot.max_stream_bytes=4*1024*1024;c.runtime.max_inactive_records=512;c.runtime.max_inactive_bytes=8*1024*1024;c.runtime.uniqueness_records=512;c.runtime.uniqueness_bytes=4*1024*1024;c.runtime.artifact_bytes=16*1024*1024;
+        let permits=Arc::new(Semaphore::new(2));let factory_permits=permits.clone();
+        let builder=NativeSuiteBuilder::new(CanonicalLogCodec::new(c.entry),c.log,permits,move|fresh|create(fresh,c,factory_permits.clone())).unwrap();
         let(cluster,group)=builder.fixture_scope();let case=RenewalCase::new(cluster,group);
         let(_leader_guard,_leader_log,mut leader)=builder.build().await.unwrap();
         let(_target_guard,_target_log,mut target)=builder.build().await.unwrap();
-        let id=LogId::new(LeaderId{term:0,node_id:0},0);
-        let seed=leader.fixture_snapshot(Some(id),Default::default(),case.seed_records().unwrap()).await.unwrap();
-        leader.install_snapshot(&seed.meta,seed.snapshot).await.unwrap();
-        let receiver=target.snapshot_receiver(16).await.unwrap();
-        let foreign=leader.snapshot_receiver(16).await.unwrap();
-        assert!(!receiver.same_owner(&foreign));
-        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let meta=snapshot.meta;
-        let mut source=SnapshotTransferSource::prepare(snapshot.snapshot,c.snapshot.max_stream_bytes,16).unwrap();
-        assert!(source.artifact_bytes()>16);
-        let manifest=source.manifest().to_vec();let bytes=source.artifact_bytes();let digest=source.artifact_sha256();
-        assert!(receiver.begin(&meta,manifest.clone(),bytes+1,digest).await.is_err());
-        let broken=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();
-        let (_,chunk)=source.next_chunk().unwrap().unwrap();
-        assert!(broken.chunk(1,chunk.clone()).await.is_err());
-        assert_eq!(target.applied_state().await.unwrap().0,None);
-        // Raw wrong hash cannot be treated as the canonical domain digest
-        // or as a complete valid artifact. Physical stage remains unselected.
-        let mut wrong=digest;wrong[0]^=1;
-        let mut receive=receiver.begin(&meta,manifest.clone(),bytes,wrong).await.unwrap();
-        receive=receive.chunk(0,chunk).await.unwrap();
-        while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
-        assert!(receive.finish().await.err().unwrap().to_string().contains("raw artifact digest mismatch"));
-        assert_eq!(target.applied_state().await.unwrap().0,None);
-        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();
-        let mut source=SnapshotTransferSource::prepare(snapshot.snapshot,c.snapshot.max_stream_bytes,16).unwrap();
-        let mut receive=receiver.begin(&meta,manifest,bytes,digest).await.unwrap();
-        while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
-        let owned=receive.finish().await.unwrap();
-        target.install_snapshot(&meta,owned).await.unwrap();
-        assert_eq!(target.applied_state().await.unwrap().0,Some(id));
-        assert_eq!(leader.qualification_records().await.unwrap(),target.qualification_records().await.unwrap());
-        assert_eq!(target.get_current_snapshot().await.unwrap().unwrap().meta,meta);
+        let records=case.seed_records().unwrap();
+        let (route,anchor)={let mut route=None;let mut anchor=None;for(f,k,v)in &records{let rec=state_model::validate_relative_record(*f==meta_protocol::snapshot_model::SnapshotFamily::Auxiliary,k,v,32768,16).unwrap();match rec.value{state_model::RelativeValue::Route{binding,..}=>route=Some(binding),state_model::RelativeValue::Anchor(a)=>anchor=Some(a),_=>()}}(route.unwrap(),anchor.unwrap())};
+        let actor=ArchiveActor{execution_id:anchor.anchor.execution_id.clone(),owner_id:anchor.anchor.owner_id.clone(),owner_incarnation:anchor.anchor.owner_incarnation.clone(),fencing_token:anchor.anchor.fencing_token};
+        let destination=target.qualification_placement();let source_place=leader.qualification_placement();
+        let seed=admin::seed(records,&[source_place.clone(),destination.clone()],route,actor,10,admin::t(1000),admin::t(1011)).unwrap();
+        let permit_seed=leader.fixture_snapshot(Some(admin::id(10)),seed.membership.clone(),seed.records.clone()).await.unwrap();leader.install_snapshot(&permit_seed.meta,permit_seed.snapshot).await.unwrap();
+        let(identities,prior)=admin::issue(&leader,&seed.routes,&destination,11,admin::t(1001),admin::t(1010),20).await;
+        let prior_id=admin::id(prior);let id=admin::id(prior+1);
+        let blank=EntryOf::<MetaConfig>{log_id:id,payload:openraft::entry::EntryPayload::Blank};leader.apply(futures_util::stream::iter([Ok((blank,None))])).await.unwrap();
+        let mut built=leader.get_snapshot_builder().await;built.build_snapshot().await.unwrap();drop(built);
+        let peer=crate::peer::VerifiedPeer{placement:source_place,process_incarnation:b"fixture-peer".to_vec(),role:crate::peer::PeerRole::Voter,membership_log_id:PersistedLogId{term:1,node_id:1,index:3}};
+        let authority=Arc::new(FixtureSnapshotAuthority{target:destination.clone(),identities:identities.clone(),clock:admin::t(1002),expire_on_sample:None});
+        let receiver=target.snapshot_receiver(16).await.unwrap();let foreign=leader.snapshot_receiver(16).await.unwrap();assert!(!receiver.same_owner(&foreign));
+        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let meta=snapshot.meta.clone();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,16).unwrap();let manifest=source.manifest().to_vec();let bytes=source.artifact_bytes();let digest=source.artifact_sha256();
+        let mut missing=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){missing=missing.chunk(offset,chunk).await.unwrap();}
+        let owned=missing.finish(destination.clone(),peer.clone(),authority.clone()).await.unwrap();assert!(target.install_snapshot(&meta,owned).await.unwrap_err().to_string().contains("existing co-located grant authority"));assert_eq!(target.applied_state().await.unwrap().0,None);
+        let permit_seed=target.fixture_snapshot(Some(admin::id(10)),seed.membership,seed.records).await.unwrap();target.install_snapshot(&permit_seed.meta,permit_seed.snapshot).await.unwrap();
+        let(genuine,target_prior)=admin::issue(&target,&seed.routes,&destination,11,admin::t(1001),admin::t(1010),20).await;assert_eq!(target_prior,prior);assert_eq!(genuine,identities);
+        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,16).unwrap();
+        assert!(receiver.begin(&meta,manifest.clone(),bytes+1,digest).await.is_err());let broken=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();let(_,chunk)=source.next_chunk().unwrap().unwrap();assert!(broken.chunk(1,chunk.clone()).await.is_err());
+        let mut wrong=digest;wrong[0]^=1;let mut receive=receiver.begin(&meta,manifest.clone(),bytes,wrong).await.unwrap();receive=receive.chunk(0,chunk).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
+        assert!(receive.finish(destination.clone(),peer.clone(),authority.clone()).await.err().unwrap().to_string().contains("raw artifact digest mismatch"));assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));
+        let mut stale=identities.clone();stale[0]=SnapshotGrantIdentity{sha256:[9;32],..stale[0].clone()};
+        for(scope_grants,clock,expire,reason)in[(stale,admin::t(1002),None,"grant preimage changed"),(identities.clone(),admin::t(1010),None,"Inconsistent"),(identities.clone(),admin::t(1002),Some((3,admin::t(1010))),"expired before physical selector commit")]{
+            let auth=Arc::new(FixtureSnapshotAuthority{target:destination.clone(),identities:scope_grants,clock,expire_on_sample:expire});
+            let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,16).unwrap();let mut receive=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
+            let owned=receive.finish(destination.clone(),peer.clone(),auth).await.unwrap();let denial=target.install_snapshot(&meta,owned).await.unwrap_err();assert!(denial.to_string().contains(reason),"{denial}");assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));
+        }
+        let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,16).unwrap();let mut receive=receiver.begin(&meta,manifest,bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
+        let owned=receive.finish(destination,peer,authority).await.unwrap();target.install_snapshot(&meta,owned).await.unwrap();
+        assert_eq!(target.applied_state().await.unwrap().0,Some(id));assert_eq!(leader.qualification_records().await.unwrap(),target.qualification_records().await.unwrap());assert_eq!(target.get_current_snapshot().await.unwrap().unwrap().meta,meta);
     }
 
     impl ApplicationCase<StateMachine> for RenewalCase {

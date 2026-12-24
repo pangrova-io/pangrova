@@ -67,7 +67,7 @@ pub(crate) fn gate_normal(view:&ReadView<'_>,generation:u64,previous:Option<u64>
  let (route,activation,scope,operation,kind,digest,evidence,deadline)=match command{
   TypedCommand::RenewOwned(c)=>{c.validate().map_err(ioerr)?;if c.observed_at.nano%1000!=0{return Err(err("untrusted non-microsecond accepted renewal time"))}(&c.route,c.activation_version,&c.intent.scope_id,&c.intent.operation_id,ReceiptKind::RenewOwned,c.intent_sha256,c.archive_evidence.as_ref(),c.intent.absolute_deadline)},
   TypedCommand::Worker(c)=>{c.validate().map_err(ioerr)?;(&c.route,c.activation_version,&c.intent.scope_id,&c.intent.operation_id,ReceiptKind::Worker,c.intent_sha256,c.archive_evidence.as_ref(),c.intent.absolute_deadline)},
-  TypedCommand::ArchiveControl(_)=>return Err(err("archive control must use its own typed action stage")),
+  TypedCommand::ArchiveControl(_)|TypedCommand::RootActor(_)|TypedCommand::RootGenesis(_)|TypedCommand::RootGenesisReady(_)|TypedCommand::SnapshotInstallGrant(_)|TypedCommand::SnapshotArchiveAdminRole(_)=>return Err(err("control must use its own typed action stage")),
  };
  let route_key=state_model::route_key(generation,scope).map_err(ioerr)?;let Some(raw)=view.read(Family::State,&route_key).map_err(ioerr)? else{return Ok(None)};
  let (route_rev,current,current_activation)=state_model::decode_route(&raw).map_err(ioerr)?;let previous=previous.ok_or_else(||err("current archive scope before explicit applied baseline"))?;prior(route_rev,previous)?;

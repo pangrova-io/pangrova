@@ -721,6 +721,7 @@ dependencies = [
  "prost",
  "prost-build",
  "prost-types",
+ "rustls",
  "serde",
  "sha2",
  "tonic",

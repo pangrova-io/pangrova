@@ -2,8 +2,8 @@
 //! lease is neither the singleton control lease nor an ExecutionAnchor fence.
 //! Pure transitions consume trusted current samples and exact actor/owner
 //! evidence from the eventual single system group, not a database fallback.
-use crate::command_model::{InstantValue,MetaScopeRoute,text,framed};
-use crate::storage_model::CodecError;
+use crate::command_model::{InstantValue,MetaScopeRoute,text,framed,opaque,read_text,read_frame};
+use crate::storage_model::{CodecError,Cursor,Kind,encode,decode};
 use sha2::{Digest,Sha256};
 use serde::{Serialize,Deserialize};
 
@@ -164,6 +164,143 @@ pub fn check_actor(current:&CoordinatorMember,actor:&VerifiedCoordinatorActor,me
   CoordinatorPurpose::SingletonControl=>current.lifecycle==CoordinatorLifecycle::Ready&&current.invalidation_qualified&&project_snapshot(current,control,now)?.role==ControlRole::Leader,
  };if !allowed{return Err(CodecError::Inconsistent)}Ok(())
 }
+
+/// Domain bit and sole singleton-registry canonical record format. The root
+/// authorizer must supply the actual enrolled certificate, never caller bytes.
+pub const FEATURE_COORDINATOR:u64=4;
+pub const MAX_COORDINATOR_RECORD_PAYLOAD:usize=16384;
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct CoordinatorEnrollment{
+ pub cluster_incarnation:Vec<u8>, pub authority_epoch:u64,
+ pub enrollment_revision:u64, pub certificate_sha256:[u8;32],
+}
+impl CoordinatorEnrollment{
+ fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+  opaque(&self.cluster_incarnation)?;
+  if self.authority_epoch==0||self.enrollment_revision==0||self.certificate_sha256==[0;32]{return Err(CodecError::Bounds)}
+  framed(p,&self.cluster_incarnation)?;p.extend(self.authority_epoch.to_be_bytes());p.extend(self.enrollment_revision.to_be_bytes());p.extend(self.certificate_sha256);Ok(())
+ }
+ fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+  let v=Self{cluster_incarnation:read_frame(r,128)?,authority_epoch:r.u64()?,enrollment_revision:r.u64()?,certificate_sha256:r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?};v.append(&mut Vec::new())?;Ok(v)
+ }
+ pub fn require_current_credential(&self,route:&MetaScopeRoute,observed_certificate_sha256:[u8;32])->Result<(),CodecError>{
+  route.validate()?;self.append(&mut Vec::new())?;
+  if route.scope_id!=COORDINATOR_REGISTRY_SCOPE||route.cluster_incarnation!=self.cluster_incarnation||route.authority_epoch!=self.authority_epoch||observed_certificate_sha256!=self.certificate_sha256{return Err(CodecError::Inconsistent)}Ok(())
+ }
+}
+fn append_identity(v:&CoordinatorIdentity,p:&mut Vec<u8>)->Result<(),CodecError>{v.validate()?;framed(p,v.coordinator_id.as_bytes())?;framed(p,v.incarnation.as_bytes())}
+fn read_identity(r:&mut Cursor<'_>)->Result<CoordinatorIdentity,CodecError>{let v=CoordinatorIdentity{coordinator_id:read_text(r)?,incarnation:read_text(r)?};v.validate()?;Ok(v)}
+fn append_fence(v:&CoordinatorFence,p:&mut Vec<u8>)->Result<(),CodecError>{v.validate()?;append_identity(&v.identity,p)?;p.extend(v.generation.to_be_bytes());p.extend(v.token.to_be_bytes());Ok(())}
+fn read_fence(r:&mut Cursor<'_>)->Result<CoordinatorFence,CodecError>{let v=CoordinatorFence{identity:read_identity(r)?,generation:r.u64()?,token:r.u64()? as i64};v.validate()?;Ok(v)}
+fn bool_byte(r:&mut Cursor<'_>)->Result<bool,CodecError>{match r.u8()?{0=>Ok(false),1=>Ok(true),_=>Err(CodecError::NonCanonical)}}
+fn append_registration(v:&CoordinatorRegistration,p:&mut Vec<u8>)->Result<(),CodecError>{
+ v.digest()?;append_identity(&v.identity,p)?;framed(p,v.host.as_bytes())?;p.extend(v.http_port.to_be_bytes());
+ match &v.capabilities{None=>p.push(0),Some(c)=>{p.push(1);framed(p,c.as_bytes())?;}}Ok(())
+}
+fn read_registration(r:&mut Cursor<'_>)->Result<CoordinatorRegistration,CodecError>{
+ let v=CoordinatorRegistration{identity:read_identity(r)?,host:read_text(r)?,http_port:r.u16()?,capabilities:if bool_byte(r)?{Some(read_text(r)?)}else{None}};v.digest()?;Ok(v)
+}
+fn append_member(v:&CoordinatorMember,p:&mut Vec<u8>)->Result<(),CodecError>{
+ v.validate()?;append_registration(&v.registration,p)?;append_fence(&v.fence,p)?;
+ p.push(match v.lifecycle{CoordinatorLifecycle::Registered=>1,CoordinatorLifecycle::Ready=>2,CoordinatorLifecycle::Draining=>3,CoordinatorLifecycle::Retired=>4});
+ p.extend(v.registered_at_ms.to_be_bytes());p.extend(v.last_heartbeat_ms.to_be_bytes());v.expires_at.append(p);p.extend(v.version.to_be_bytes());p.extend(v.registration_revision.to_be_bytes());
+ match v.invalidation_watermark{None=>p.push(0),Some(w)=>{p.push(1);p.extend(w.to_be_bytes());}}
+ p.push(u8::from(v.invalidation_qualified));Ok(())
+}
+fn read_member(r:&mut Cursor<'_>)->Result<CoordinatorMember,CodecError>{
+ let registration=read_registration(r)?;let fence=read_fence(r)?;let lifecycle=match r.u8()?{1=>CoordinatorLifecycle::Registered,2=>CoordinatorLifecycle::Ready,3=>CoordinatorLifecycle::Draining,4=>CoordinatorLifecycle::Retired,_=>return Err(CodecError::NonCanonical)};
+ let v=CoordinatorMember{registration,fence,lifecycle,registered_at_ms:r.u64()? as i64,last_heartbeat_ms:r.u64()? as i64,expires_at:InstantValue::read(r)?,version:r.u64()? as i64,registration_revision:r.u64()?,invalidation_watermark:if bool_byte(r)?{Some(r.u64()? as i64)}else{None},invalidation_qualified:bool_byte(r)?};v.validate()?;Ok(v)
+}
+/// One persisted coordinator row; no second registry or credential cache.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct CoordinatorMembershipCell{pub member:CoordinatorMember,pub enrollment:CoordinatorEnrollment}
+impl CoordinatorMembershipCell{
+ pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{
+  if revision==0||self.member.registration_revision>revision||millis(self.member.expires_at)?<=self.member.last_heartbeat_ms{return Err(CodecError::Inconsistent)}
+  let mut p=Vec::new();append_member(&self.member,&mut p)?;self.enrollment.append(&mut p)?;
+  encode(Kind::CoordinatorMember,revision,FEATURE_COORDINATOR,&p,MAX_COORDINATOR_RECORD_PAYLOAD)
+ }
+ pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{
+  let(revision,features,p)=decode(Kind::CoordinatorMember,bytes,FEATURE_COORDINATOR,MAX_COORDINATOR_RECORD_PAYLOAD)?;
+  if features!=FEATURE_COORDINATOR{return Err(CodecError::Feature)}
+  let mut r=Cursor::new(p);let cell=Self{member:read_member(&mut r)?,enrollment:CoordinatorEnrollment::read(&mut r)?};r.finish()?;
+  if cell.encode(revision)?!=bytes{return Err(CodecError::NonCanonical)}Ok((revision,cell))
+ }
+ pub fn require_clock_floor(&self,floor:InstantValue)->Result<(),CodecError>{
+  self.member.validate()?;if millis(floor)?<self.member.last_heartbeat_ms{return Err(CodecError::Inconsistent)}Ok(())
+ }
+}
+/// Retired process identity remains a durable high-water tombstone. It is
+/// not evidence of physical work drain.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct RetiredCoordinatorIdentity{pub fence:CoordinatorFence,pub certificate_sha256:[u8;32],pub retired_revision:u64}
+impl RetiredCoordinatorIdentity{
+ pub fn encode(&self)->Result<Vec<u8>,CodecError>{if self.retired_revision==0||self.certificate_sha256==[0;32]{return Err(CodecError::Bounds)}let mut p=Vec::new();append_fence(&self.fence,&mut p)?;p.extend(self.certificate_sha256);p.extend(self.retired_revision.to_be_bytes());encode(Kind::CoordinatorRetiredIdentity,self.retired_revision,FEATURE_COORDINATOR,&p,1024)}
+ pub fn decode(bytes:&[u8])->Result<Self,CodecError>{let(rev,features,p)=decode(Kind::CoordinatorRetiredIdentity,bytes,FEATURE_COORDINATOR,1024)?;if features!=FEATURE_COORDINATOR{return Err(CodecError::Feature)}let mut r=Cursor::new(p);let v=Self{fence:read_fence(&mut r)?,certificate_sha256:r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,retired_revision:r.u64()?};r.finish()?;if v.retired_revision!=rev||v.encode()?!=bytes{return Err(CodecError::NonCanonical)}Ok(v)}
+}
+pub fn member_key(generation:u64,coordinator_id:&str)->Result<Vec<u8>,CodecError>{
+ valid_text(coordinator_id,128)?;let mut k=crate::state_model::generation_prefix(generation)?;k.extend([17,1]);framed(&mut k,COORDINATOR_REGISTRY_SCOPE)?;framed(&mut k,coordinator_id.as_bytes())?;Ok(k)
+}
+pub fn retired_key(generation:u64,identity:&CoordinatorIdentity)->Result<Vec<u8>,CodecError>{
+ identity.validate()?;let mut k=crate::state_model::generation_prefix(generation)?;k.extend([18,1]);framed(&mut k,COORDINATOR_REGISTRY_SCOPE)?;append_identity(identity,&mut k)?;Ok(k)
+}
+
+/// Exact credential-to-process index within the same singleton registry.
+/// Retired fingerprints remain non-reusable; no age-based cleanup.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct CoordinatorCredentialIndex{pub certificate_sha256:[u8;32],pub fence:CoordinatorFence,pub retired:bool}
+impl CoordinatorCredentialIndex{
+ pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{if self.certificate_sha256==[0;32]||revision==0{return Err(CodecError::Bounds)}let mut p=self.certificate_sha256.to_vec();append_fence(&self.fence,&mut p)?;p.push(u8::from(self.retired));encode(Kind::CoordinatorCredentialIndex,revision,FEATURE_COORDINATOR,&p,1024)}
+ pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{let(rev,features,p)=decode(Kind::CoordinatorCredentialIndex,bytes,FEATURE_COORDINATOR,1024)?;if features!=FEATURE_COORDINATOR{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let value=Self{certificate_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,fence:read_fence(&mut c)?,retired:bool_byte(&mut c)?};c.finish()?;if value.encode(rev)?!=bytes{return Err(CodecError::NonCanonical)}Ok((rev,value))}
+ pub fn require_current(&self,cell:&CoordinatorMembershipCell,route:&MetaScopeRoute,observed:[u8;32])->Result<(),CodecError>{
+  cell.enrollment.require_current_credential(route,observed)?;
+  if self.retired||self.certificate_sha256!=observed||self.fence!=cell.member.fence||cell.member.lifecycle==CoordinatorLifecycle::Retired{return Err(CodecError::Inconsistent)}Ok(())
+ }
+}
+pub fn credential_key(generation:u64,certificate_sha256:[u8;32])->Result<Vec<u8>,CodecError>{
+ if certificate_sha256==[0;32]{return Err(CodecError::Bounds)}
+ let mut k=crate::state_model::generation_prefix(generation)?;k.extend([20,1]);framed(&mut k,COORDINATOR_REGISTRY_SCOPE)?;framed(&mut k,&certificate_sha256)?;Ok(k)
+}
+
+/// Committed deterministic limits and exact physical occupancy for the one
+/// registry scope. Voter-local bounds qualify capability, not outcomes.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct CoordinatorRegistryBudget{
+ pub max_lease_ms:i64,pub max_members:u64,pub max_retired:u64,pub max_credentials:u64,pub max_bytes:u64,
+ pub members:u64,pub retired:u64,pub credentials:u64,pub bytes:u64,
+}
+impl CoordinatorRegistryBudget{
+ pub fn validate(&self)->Result<(),CodecError>{
+  if self.max_lease_ms<=0||[self.max_members,self.max_retired,self.max_credentials,self.max_bytes].contains(&0)||self.members>self.max_members||self.retired>self.max_retired||self.credentials>self.max_credentials||self.bytes>self.max_bytes||self.credentials<self.members||self.credentials<self.retired||self.credentials>self.members.checked_add(self.retired).ok_or(CodecError::Bounds)?||((self.members==0&&self.retired==0&&self.credentials==0)!=(self.bytes==0)){return Err(CodecError::Inconsistent)}Ok(())
+ }
+ pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{
+  self.validate()?;if revision==0&&self.bytes!=0{return Err(CodecError::Inconsistent)}
+  let mut p=Vec::with_capacity(72);for value in [self.max_lease_ms as u64,self.max_members,self.max_retired,self.max_credentials,self.max_bytes,self.members,self.retired,self.credentials,self.bytes]{p.extend(value.to_be_bytes())}
+  encode(Kind::CoordinatorRegistryBudget,revision,FEATURE_COORDINATOR,&p,72)
+ }
+ pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{
+  let(rev,features,p)=decode(Kind::CoordinatorRegistryBudget,bytes,FEATURE_COORDINATOR,72)?;if features!=FEATURE_COORDINATOR{return Err(CodecError::Feature)}
+  let mut c=Cursor::new(p);let value=Self{max_lease_ms:c.u64()? as i64,max_members:c.u64()?,max_retired:c.u64()?,max_credentials:c.u64()?,max_bytes:c.u64()?,members:c.u64()?,retired:c.u64()?,credentials:c.u64()?,bytes:c.u64()?};c.finish()?;if value.encode(rev)?!=bytes{return Err(CodecError::NonCanonical)}Ok((rev,value))
+ }
+}
+pub fn registry_budget_key(generation:u64)->Result<Vec<u8>,CodecError>{
+ let mut k=crate::state_model::generation_prefix(generation)?;k.extend([19,1]);framed(&mut k,COORDINATOR_REGISTRY_SCOPE)?;Ok(k)
+}
+#[derive(Debug,Eq,PartialEq)]
+pub enum CoordinatorRelativeValue{Member(CoordinatorMembershipCell),Retired(RetiredCoordinatorIdentity),Budget(CoordinatorRegistryBudget),Credential(CoordinatorCredentialIndex)}
+#[derive(Debug,Eq,PartialEq)]
+pub struct CoordinatorRelativeRecord{pub revision:u64,pub scope_id:Vec<u8>,pub value:CoordinatorRelativeValue}
+pub fn validate_coordinator_relative_record(auxiliary:bool,k:&[u8],bytes:&[u8])->Result<CoordinatorRelativeRecord,CodecError>{
+ let mut r=Cursor::new(k);let kind=r.u8()?;if r.u8()?!=1{return Err(CodecError::Schema)}
+ let scope=read_frame(&mut r,128)?;if scope!=COORDINATOR_REGISTRY_SCOPE{return Err(CodecError::Inconsistent)}
+ match(kind,auxiliary){
+  (17,false)=>{let id=read_text(&mut r)?;r.finish()?;let(rev,cell)=CoordinatorMembershipCell::decode(bytes)?;if cell.member.fence.identity.coordinator_id!=id{return Err(CodecError::Inconsistent)}Ok(CoordinatorRelativeRecord{revision:rev,scope_id:scope,value:CoordinatorRelativeValue::Member(cell)})},
+  (18,true)=>{let id=read_identity(&mut r)?;r.finish()?;let v=RetiredCoordinatorIdentity::decode(bytes)?;if v.fence.identity!=id{return Err(CodecError::Inconsistent)}Ok(CoordinatorRelativeRecord{revision:v.retired_revision,scope_id:scope,value:CoordinatorRelativeValue::Retired(v)})},
+  (19,false)=>{r.finish()?;let(rev,v)=CoordinatorRegistryBudget::decode(bytes)?;Ok(CoordinatorRelativeRecord{revision:rev,scope_id:scope,value:CoordinatorRelativeValue::Budget(v)})},
+  (20,true)=>{let hash=read_frame(&mut r,32)?;r.finish()?;let(rev,v)=CoordinatorCredentialIndex::decode(bytes)?;if hash!=v.certificate_sha256{return Err(CodecError::Inconsistent)}Ok(CoordinatorRelativeRecord{revision:rev,scope_id:scope,value:CoordinatorRelativeValue::Credential(v)})},
+  _=>Err(CodecError::Kind)
+ }
+}
 #[cfg(test)]
 mod tests{
  use super::*;
@@ -241,6 +378,41 @@ mod tests{
   let fresh=VerifiedInvalidationBaseline{registration_revision:8,baseline_applied_revision:8,..old};
   let current=mark_ready(&restored,&restored.fence,t(5),&fresh).unwrap();
   assert!(current.invalidation_qualified);assert_eq!(renew(&current,&current.fence,t(6),30_000,policy()).unwrap().registration_revision,8);
+ }
+
+ #[test]fn actual_persisted_coordinator_cell_scope_credential_and_clock(){
+  let member=ready("a","i1");let cell=CoordinatorMembershipCell{member:member.clone(),enrollment:CoordinatorEnrollment{cluster_incarnation:b"cluster".to_vec(),authority_epoch:9,enrollment_revision:5,certificate_sha256:[3;32]}};
+  let bytes=cell.encode(8).unwrap();assert_eq!(CoordinatorMembershipCell::decode(&bytes).unwrap(),(8,cell.clone()));
+  assert!(cell.enrollment.require_current_credential(&route(COORDINATOR_REGISTRY_SCOPE),[3;32]).is_ok());
+  assert!(cell.enrollment.require_current_credential(&route(COORDINATOR_REGISTRY_SCOPE),[4;32]).is_err());
+  let bad=MetaScopeRoute{cluster_incarnation:b"other".to_vec(),..route(COORDINATOR_REGISTRY_SCOPE)};
+  assert!(cell.enrollment.require_current_credential(&bad,[3;32]).is_err());
+  assert!(cell.require_clock_floor(t(2)).is_ok());assert!(cell.require_clock_floor(t(0)).is_err());assert!(cell.encode(0).is_err());
+  let key=member_key(1,"a").unwrap();assert_eq!(validate_coordinator_relative_record(false,&key[9..],&bytes).unwrap().revision,8);
+  let wrong=member_key(1,"other").unwrap();assert!(validate_coordinator_relative_record(false,&wrong[9..],&bytes).is_err());
+  let mut tampered=bytes.clone();tampered[30]^=1;assert!(CoordinatorMembershipCell::decode(&tampered).is_err());
+  let retired=RetiredCoordinatorIdentity{fence:member.fence.clone(),certificate_sha256:[3;32],retired_revision:9};let tombstone=retired.encode().unwrap();
+  let key=retired_key(1,&member.fence.identity).unwrap();assert_eq!(validate_coordinator_relative_record(true,&key[9..],&tombstone).unwrap().revision,9);
+  assert!(validate_coordinator_relative_record(false,&key[9..],&tombstone).is_err());
+ }
+
+ #[test]fn actual_credential_index_exact_current_and_retired_nonreuse(){
+  let member=ready("a","i1");let cell=CoordinatorMembershipCell{member:member.clone(),enrollment:CoordinatorEnrollment{cluster_incarnation:b"cluster".to_vec(),authority_epoch:9,enrollment_revision:5,certificate_sha256:[3;32]}};
+  let index=CoordinatorCredentialIndex{certificate_sha256:[3;32],fence:member.fence,retired:false};
+  let bytes=index.encode(8).unwrap();assert_eq!(CoordinatorCredentialIndex::decode(&bytes).unwrap(),(8,index.clone()));
+  let k=credential_key(1,[3;32]).unwrap();assert_eq!(validate_coordinator_relative_record(true,&k[9..],&bytes).unwrap().revision,8);
+  assert!(index.require_current(&cell,&route(COORDINATOR_REGISTRY_SCOPE),[3;32]).is_ok());
+  assert!(CoordinatorCredentialIndex{retired:true,..index.clone()}.require_current(&cell,&route(COORDINATOR_REGISTRY_SCOPE),[3;32]).is_err());
+  assert!(index.require_current(&cell,&route(COORDINATOR_REGISTRY_SCOPE),[4;32]).is_err());
+ }
+
+ #[test]fn deterministic_coordinator_budget_explicit_empty_and_exact_occupancy(){
+  let b=CoordinatorRegistryBudget{max_lease_ms:60_000,max_members:32,max_retired:64,max_credentials:96,max_bytes:1_000_000,members:0,retired:0,credentials:0,bytes:0};
+  let empty=b.encode(0).unwrap();let key=registry_budget_key(1).unwrap();
+  assert!(matches!(validate_coordinator_relative_record(false,&key[9..],&empty).unwrap().value,CoordinatorRelativeValue::Budget(v) if v==b));
+  let occupied=CoordinatorRegistryBudget{members:1,credentials:1,bytes:1000,..b.clone()};
+  assert!(occupied.encode(0).is_err());assert_eq!(CoordinatorRegistryBudget::decode(&occupied.encode(3).unwrap()).unwrap().1,occupied);
+  assert!(CoordinatorRegistryBudget{credentials:0,..occupied}.encode(3).is_err());
  }
 
 }

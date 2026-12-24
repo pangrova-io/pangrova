@@ -1,71 +1,28 @@
 //! Qualification only: actual OpenRaft ReadIndex and the same native state
 //! machine. Transport is in-process loopback between three actual Raft nodes;
 //! this is not deployed peer transport or production actor authorization.
-use super::{StateMachine,SnapshotData,ApplyLimits,SnapshotRuntimeLimits,read_deadline::{ReadDeadline,DeadlineFailure}};
-use crate::{codec::{MetaConfig,log_from_library},store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec}};
+use super::{StateMachine,SnapshotData,ApplyLimits,SnapshotRuntimeLimits,read_deadline::ReadDeadline,current_anchor_read::{ReadRequest,ReadFailure,ReadOutcome,read_current_anchor,TrustedReadClock}};
+use crate::{codec::{MetaConfig},store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec}};
 use meta_protocol::{command_model::{MetaScopeRoute,InstantValue,AnchorReceipt,RenewOwnedIntent,RenewOwnedCommand,TypedCommand,TypedResponse,FEATURE_RENEW_OWNED},entry_model::EntryLimits,snapshot_model::{SnapshotFamily,SnapshotLimits},state_model::{self,AnchorState,OwnerIndex,ReceiptBudget,GroupPlacementIdentity},storage_model::{MembershipLimits}};
-use meta_storage::{BatchLimits,Family,GroupDirectory};
-use openraft::{Raft,ReadPolicy,RaftNetworkFactory,RaftNetworkV2,OptionalSend,Config,LogId,StoredMembership,impls::{BasicNode,Membership,leader_id_adv::LeaderId},storage::{RaftStateMachine,RaftLogStorage},network::RPCOption,raft::{AppendEntriesRequest,AppendResult,VoteRequest,VoteResponse,SnapshotResponse},errors::{RPCError,Unreachable,StreamingError,ReplicationClosed,RaftError,LinearizableReadError},type_config::alias::{VoteOf,SnapshotOf}};
+use meta_storage::{BatchLimits,GroupDirectory};
+use openraft::{Raft,ReadPolicy,RaftNetworkFactory,RaftNetworkV2,OptionalSend,Config,LogId,StoredMembership,impls::{BasicNode,Membership,leader_id_adv::LeaderId},storage::{RaftStateMachine,RaftLogStorage,IOFlushed},entry::RaftEntry,type_config::TypeConfigExt,network::RPCOption,raft::{AppendEntriesRequest,AppendResult,VoteRequest,VoteResponse,SnapshotResponse},errors::{RPCError,Unreachable,StreamingError,ReplicationClosed},type_config::alias::{VoteOf,SnapshotOf,EntryOf}};
 use std::{collections::{BTreeMap,BTreeSet},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}},future::Future,io,path::PathBuf,time::{Duration,SystemTime,UNIX_EPOCH}};
 use tokio::sync::Semaphore;
 type Node=Raft<MetaConfig,StateMachine>;
 fn error(v:impl std::fmt::Display)->io::Error{io::Error::other(v.to_string())}
 fn now()->io::Result<InstantValue>{let d=SystemTime::now().duration_since(UNIX_EPOCH).map_err(error)?;Ok(InstantValue{epoch_second:i64::try_from(d.as_secs()).map_err(error)?,nano:d.subsec_micros()*1000})}
 fn shift(t:InstantValue,secs:i64)->InstantValue{InstantValue{epoch_second:t.epoch_second.checked_add(secs).unwrap(),nano:t.nano}}
-#[derive(Clone)]struct ReadRequest{route:MetaScopeRoute,execution_id:String,absolute_deadline:InstantValue,minimum_applied_revision:Option<u64>}
-#[derive(Debug,Eq,PartialEq)]enum ReadFailure{PermissionDenied,StaleRoute,DeadlineExceeded,NoQuorum,Unavailable}
-#[derive(Debug,Eq,PartialEq)]enum ReadOutcome{Observation{route:MetaScopeRoute,execution_id:String,applied_revision:u64,observed_at:InstantValue,live:Option<AnchorReceipt>},Unavailable(ReadFailure)}
 // Only the qualification fixture creates this capability. Actual server must
 // authenticate the original system actor and scope, not trust a caller field.
 struct FixtureGrant{scope_id:Vec<u8>}
-fn publish_checked(outcome:ReadOutcome,deadline:ReadDeadline)->ReadOutcome{
- let Ok(final_sample)=now()else{return ReadOutcome::Unavailable(ReadFailure::Unavailable)};
- let observed=match &outcome{ReadOutcome::Observation{observed_at,..}=>Some(*observed_at),_=>None};
- match deadline.check(final_sample,observed){Ok(())=>outcome,Err(DeadlineFailure::Exceeded)=>ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded),Err(DeadlineFailure::ClockRegressed)=>ReadOutcome::Unavailable(ReadFailure::Unavailable)}
-}
+struct FixtureClock;
+impl TrustedReadClock for FixtureClock{fn now(&self)->io::Result<InstantValue>{now()}}
 async fn read_current(raft:&Node,request:ReadRequest,grant:Option<&FixtureGrant>,barriers:&AtomicUsize)->ReadOutcome{
  let Some(g)=grant else{return ReadOutcome::Unavailable(ReadFailure::PermissionDenied)};
  if g.scope_id!=request.route.scope_id{return ReadOutcome::Unavailable(ReadFailure::PermissionDenied)}
  let Ok(start)=now()else{return ReadOutcome::Unavailable(ReadFailure::Unavailable)};
- if start>=request.absolute_deadline{return ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded)}
- // Finite qualification bound; actual service uses its original absolute deadline.
- let Ok(deadline)=ReadDeadline::start(start,request.absolute_deadline)else{return ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded)};let cap=deadline.end;let bound=cap.saturating_duration_since(tokio::time::Instant::now());
- barriers.fetch_add(1,Ordering::SeqCst);
- let barrier=match tokio::time::timeout_at(cap,raft.ensure_linearizable(openraft::LinearizerOption::from(ReadPolicy::ReadIndex).with_wait_timeout(bound.min(Duration::from_millis(250))))).await{
-  Ok(Ok(v))=>log_from_library(v.log_id()),Ok(Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(_))))=>return publish_checked(ReadOutcome::Unavailable(ReadFailure::NoQuorum),deadline),Ok(Err(_))=>return publish_checked(ReadOutcome::Unavailable(ReadFailure::Unavailable),deadline),Err(_)=>return ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded)};
- let gate=publish_checked(ReadOutcome::Unavailable(ReadFailure::NoQuorum),deadline);if gate!=ReadOutcome::Unavailable(ReadFailure::NoQuorum){return gate}
- let result=tokio::time::timeout_at(cap,raft.with_state_machine(move|sm|Box::pin(async move{
-  let core=sm.read_qualification_core();
-  core.run(move|inner|{
-   inner.db.check_healthy().map_err(error)?;
-   let view=inner.db.read_view().map_err(error)?;let selected=inner.selected(&view)?;
-   let Some(applied)=selected.applied.0.as_ref().map(log_from_library)else{return Ok(ReadOutcome::Unavailable(ReadFailure::Unavailable))};
-   // Exact producing leader and inclusive barrier; do not use cached metrics.
-   if applied.term!=barrier.term||applied.node_id!=barrier.node_id||applied.index<barrier.index
-       ||request.minimum_applied_revision.is_some_and(|v|applied.index<v)||applied.index==0{return Ok(ReadOutcome::Unavailable(ReadFailure::Unavailable))}
-   let scope=&request.route.scope_id;let generation=selected.generation;
-   let Some(route)=view.read(Family::State,&state_model::route_key(generation,scope).map_err(error)?).map_err(error)? else{return Ok(ReadOutcome::Unavailable(ReadFailure::StaleRoute))};
-   let (rev,binding,_activation)=state_model::decode_route(&route).map_err(|e|{inner.db.quarantine();error(e)})?;
-   if rev>applied.index{return inner.corrupt("read route beyond applied boundary")}
-   if binding!=request.route{return Ok(ReadOutcome::Unavailable(ReadFailure::StaleRoute))}
-   let Some(clock)=view.read(Family::State,&state_model::clock_key(generation,scope).map_err(error)?).map_err(error)?else{return inner.corrupt("read original route missing committed clock")};
-   let(clock_rev,floor)=state_model::decode_clock(&clock).map_err(|e|{inner.db.quarantine();error(e)})?;
-   if clock_rev>applied.index{return inner.corrupt("read clock exceeds applied boundary")}
-   let observed=now()?;
-   if observed<floor||observed<start{return Ok(ReadOutcome::Unavailable(ReadFailure::Unavailable))}
-   if observed>=request.absolute_deadline{return Ok(ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded))}
-   let bytes=view.read(Family::State,&state_model::anchor_key(generation,scope,&request.execution_id).map_err(error)?).map_err(error)?;
-   let live=if let Some(bytes)=bytes{
-    let (rev,a)=AnchorState::decode(&bytes).map_err(|e|{inner.db.quarantine();error(e)})?;
-    if rev>applied.index||a.anchor.execution_id!=request.execution_id{return inner.corrupt("read anchor mismatches exact identity or revision")}
-    if a.anchor.acquired_at>observed{return Ok(ReadOutcome::Unavailable(ReadFailure::Unavailable))}
-    if a.anchor.expires_at>observed{Some(a.anchor)}else{None}
-   }else{None};
-   inner.db.check_healthy().map_err(error)?;
-   Ok(ReadOutcome::Observation{route:binding,execution_id:request.execution_id,applied_revision:applied.index,observed_at:observed,live})
-  }).await
- }))).await;
- let outcome=match result{Ok(Ok(Ok(v)))=>v,Err(_)=>ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded),_=>ReadOutcome::Unavailable(ReadFailure::Unavailable)};publish_checked(outcome,deadline)
+ let Ok(deadline)=ReadDeadline::start(start,request.absolute_deadline)else{return ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded)};
+ barriers.fetch_add(1,Ordering::SeqCst);read_current_anchor(raft,request,deadline,Arc::new(FixtureClock)).await
 }
 type FixtureIngress=crate::node::PeerIngress<FixturePeerAuthority>;
 #[derive(Clone)]
@@ -108,7 +65,7 @@ impl RaftNetworkV2<MetaConfig> for Peer{
  }
  async fn full_snapshot(&mut self,vote:VoteOf<MetaConfig>,snapshot:SnapshotOf<MetaConfig,Self::SnapshotData>,_:impl Future<Output=ReplicationClosed>+OptionalSend+'static,_:RPCOption)->Result<SnapshotResponse<MetaConfig>,StreamingError<MetaConfig>>{
   let target=self.target().map_err(StreamingError::Unreachable)?;
-  let mut source=super::SnapshotTransferSource::prepare(snapshot.snapshot,2*1024*1024,65536).map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))?;
+  let mut source=snapshot.snapshot.prepare_transfer(2*1024*1024,65536).map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))?;
   let mut receive=target.begin_snapshot(&self.net.local,vote,snapshot.meta,source.manifest().to_vec(),source.artifact_bytes(),source.artifact_sha256())
       .await.map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))?;
   while let Some((offset,chunk))=source.next_chunk().map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))?{
@@ -137,27 +94,98 @@ fn initial_records(route:&MetaScopeRoute,t:InstantValue)->Vec<(SnapshotFamily,Ve
  r.sort_by(|a,b|(a.0,a.1.as_slice()).cmp(&(b.0,b.1.as_slice())));
  for(_,key,_)in &mut r{*key=state_model::split_generation_key(key).unwrap().1.to_vec()}r
 }
+
+fn authority_records(route:&MetaScopeRoute,t:InstantValue)->Vec<(SnapshotFamily,Vec<u8>,Vec<u8>)>{
+ use meta_protocol::{coordinator_model as cm,root_directory_model as rd,storage_model::PersistedLogId};
+ let g=1;let mut r=Vec::new();
+ let mut local_routes=Vec::new();
+ for scope in [rd::ROOT_DIRECTORY_SCOPE,cm::COORDINATOR_REGISTRY_SCOPE]{
+  let mut b=route.clone();b.scope_id=scope.to_vec();
+  let budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0};
+  r.extend([(SnapshotFamily::State,state_model::route_key(g,scope).unwrap(),state_model::encode_route(&b,1,1).unwrap()),(SnapshotFamily::State,state_model::clock_key(g,scope).unwrap(),state_model::encode_clock(shift(t,-5),1).unwrap()),(SnapshotFamily::State,state_model::receipt_budget_key(g,scope).unwrap(),budget.encode(1).unwrap())]);
+  r.extend(super::archive_fixture::records(&b,shift(t,-5),&budget,1));local_routes.push(b);
+ }
+ let start=r.len();
+ let desc=rd::GroupDescriptor{cluster_incarnation:route.cluster_incarnation.clone(),group_id:route.group_id.clone(),replica_nodes:(0..3u64).map(|n|rd::ReplicaNode{placement:GroupPlacementIdentity{cluster_incarnation:route.cluster_incarnation.clone(),group_id:route.group_id.clone(),node_id:n,storage_generation:1},voter:true,failure_domain:format!("zone-{n}"),peer_endpoint:format!("local-fixture-{n}"),peer_certificate_sha256:[(n+1) as u8;32],process_incarnation:format!("fixture-process-{n}").into_bytes()}).collect(),voter_configs:vec![vec![0,1,2]],membership_log_id:PersistedLogId{term:0,node_id:0,index:0},minimum_distinct_voter_domains:3,capability_set:FEATURE_RENEW_OWNED|cm::FEATURE_COORDINATOR|rd::FEATURE_ROOT_DIRECTORY|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|128};
+ r.push((SnapshotFamily::State,rd::group_key(g,&route.group_id).unwrap(),desc.encode(1).unwrap()));
+ for b in local_routes.iter().chain(std::iter::once(route)){
+  let covering=if b.scope_id==rd::ROOT_DIRECTORY_SCOPE||b.scope_id==cm::COORDINATOR_REGISTRY_SCOPE{rd::CoverageRange::SingletonSystem}else{rd::CoverageRange::Bounded{lower:b"a".to_vec(),upper:b"z".to_vec()}};
+  let row=rd::ScopeRoute{cluster_incarnation:b.cluster_incarnation.clone(),stable_scope_id:b.scope_id.clone(),parent_id:None,coverage:covering,home_group_id:b.group_id.clone(),owner_epoch:b.owner_epoch,directory_revision:b.directory_revision,authority_epoch:b.authority_epoch,state:rd::RouteState::Active,transfer_id:None};
+  r.push((SnapshotFamily::State,rd::scope_key(g,&b.scope_id).unwrap(),row.encode().unwrap()));
+ }
+ for (cert,id,active) in [([11;32],"current-coordinator",true),([12;32],"terminal-coordinator",true),([13;32],"revoked-coordinator",false)]{
+  let actor=rd::RootActorEnrollment{cluster_incarnation:route.cluster_incarnation.clone(),certificate_sha256:cert,role:rd::RootActorRole::Coordinator,logical_id:id.into(),process_incarnation:"instance".into(),worker_admission_domain_id:None,root_authority_epoch:1,registry_authority_epoch:1,active,allowed_scopes:vec![route.scope_id.clone()]};
+  r.push((SnapshotFamily::State,rd::actor_enrollment_key(g,cert).unwrap(),actor.encode(1).unwrap()));
+  let index=rd::RootActorProcess::for_actor(&actor).unwrap();r.push((SnapshotFamily::State,index.key(g).unwrap(),index.encode(1).unwrap()));
+ }
+ let admin=rd::RootActorEnrollment{cluster_incarnation:route.cluster_incarnation.clone(),certificate_sha256:[15;32],role:rd::RootActorRole::Administrator,logical_id:"fixture-admin".into(),process_incarnation:"fixture-admin-inc".into(),worker_admission_domain_id:None,root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![rd::ROOT_DIRECTORY_SCOPE.to_vec()]};
+ r.push((SnapshotFamily::State,rd::actor_enrollment_key(g,admin.certificate_sha256).unwrap(),admin.encode(1).unwrap()));let index=rd::RootActorProcess::for_actor(&admin).unwrap();r.push((SnapshotFamily::State,index.key(g).unwrap(),index.encode(1).unwrap()));
+ let bytes=r[start..].iter().map(|x|(x.1.len()+x.2.len()) as u64).sum();
+ let db=rd::DirectoryBudget{max_groups:3,max_scopes:8,max_transfers:8,max_actors:8,max_bytes:128*1024,groups:1,scopes:3,transfers:0,actors:4,bytes};
+ r.push((SnapshotFamily::State,rd::directory_budget_key(g).unwrap(),db.encode(1).unwrap()));
+ // Explicit fixture history seeds the canonical snapshot only. It does not
+ // qualify the independent signed fresh-node Genesis/Ready transport.
+ let initial=meta_protocol::root_genesis::RootGenesisBody{group:desc.clone(),admin,directory_budget:rd::DirectoryBudget{groups:0,scopes:0,transfers:0,actors:0,bytes:0,..db.clone()},receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0},max_group_records:128,max_group_bytes:2*1024*1024,unreleased_max_log_entries:128,unreleased_max_log_bytes:8*1024*1024,clock:shift(t,-5),archive_namespace:meta_protocol::receipt_archive_model::transfer::ArchiveNamespace{provider:meta_protocol::immutable_root_ref::ObjectProvider::S3,scope_sha256:[7;32],key_prefix:"fixture/archive".into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192};
+ let genesis=PersistedLogId{term:0,node_id:0,index:1};let release=PersistedLogId{term:0,node_id:0,index:2};
+ let membership=meta_protocol::storage_model::PersistedStoredMembership{log_id:Some(desc.membership_log_id),membership:meta_protocol::storage_model::PersistedMembership{configs:desc.voter_configs.clone(),nodes:desc.replica_nodes.iter().map(|n|(n.placement.node_id,n.peer_endpoint.clone())).collect()}};
+ let limits=MembershipLimits{max_configs:4,max_voters_per_config:16,max_nodes:32,max_endpoint_bytes:256,max_payload_bytes:4096};
+ let marker=meta_protocol::root_genesis::RootGenesisCommitment{signed_manifest_sha256:[23;32],root_genesis_sha256:initial.digest().unwrap(),initial_membership_sha256:<[u8;32]>::from(<sha2::Sha256 as sha2::Digest>::digest(membership.encode(limits).unwrap())),unreleased_max_log_entries:initial.unreleased_max_log_entries,unreleased_max_log_bytes:initial.unreleased_max_log_bytes,committed_at:Some(genesis),ready:None,retention_released:None};
+ let proof=meta_protocol::root_genesis::RootGenesisReadyProof{acks:desc.replica_nodes.iter().map(|n|meta_protocol::root_genesis::RootGenesisAppliedAck{node_id:n.placement.node_id,storage_generation:n.placement.storage_generation,process_incarnation:n.process_incarnation.clone(),peer_certificate_sha256:n.peer_certificate_sha256,signed_manifest_sha256:marker.signed_manifest_sha256,root_genesis_sha256:marker.root_genesis_sha256,initial_membership_sha256:marker.initial_membership_sha256,genesis_applied:genesis,local_applied:genesis}).collect()};
+ let history=meta_protocol::root_genesis::RootGenesisHistory{marker:meta_protocol::root_genesis::RootGenesisCommitment{ready:Some(meta_protocol::root_genesis::RootGenesisReadyMark{proof_sha256:proof.digest().unwrap(),ready_at:release}),..marker},canonical_genesis:initial.canonical_bytes().unwrap(),canonical_ready:Some(proof.canonical_bytes().unwrap()),canonical_release:None};
+ r.push((SnapshotFamily::State,meta_protocol::root_genesis::root_genesis_history_key(g).unwrap(),history.encode().unwrap()));
+ let start=r.len();
+ let millis=|time:InstantValue|time.epoch_second*1000+i64::from(time.nano/1_000_000);
+ for (cert,id,terminal) in [([11;32],"current-coordinator",false),([12;32],"terminal-coordinator",true)]{
+  let identity=cm::CoordinatorIdentity{coordinator_id:id.into(),incarnation:"instance".into()};let fence=cm::CoordinatorFence{identity:identity.clone(),generation:1,token:1};
+  let cell=cm::CoordinatorMembershipCell{member:cm::CoordinatorMember{registration:cm::CoordinatorRegistration{identity:identity.clone(),host:"localhost".into(),http_port:8080,capabilities:None},fence:fence.clone(),lifecycle:if terminal{cm::CoordinatorLifecycle::Retired}else{cm::CoordinatorLifecycle::Ready},registered_at_ms:millis(shift(t,-10)),last_heartbeat_ms:millis(shift(t,-6)),expires_at:shift(t,60),version:1,registration_revision:1,invalidation_watermark:Some(1),invalidation_qualified:true},enrollment:cm::CoordinatorEnrollment{cluster_incarnation:route.cluster_incarnation.clone(),authority_epoch:1,enrollment_revision:1,certificate_sha256:cert}};
+  r.push((SnapshotFamily::State,cm::member_key(g,id).unwrap(),cell.encode(1).unwrap()));
+  let c=cm::CoordinatorCredentialIndex{certificate_sha256:cert,fence:fence.clone(),retired:terminal};
+  r.push((SnapshotFamily::Auxiliary,cm::credential_key(g,cert).unwrap(),c.encode(1).unwrap()));
+  if terminal{let tomb=cm::RetiredCoordinatorIdentity{fence,certificate_sha256:cert,retired_revision:1};r.push((SnapshotFamily::Auxiliary,cm::retired_key(g,&identity).unwrap(),tomb.encode().unwrap()));}
+ }
+ let bytes=r[start..].iter().map(|x|(x.1.len()+x.2.len()) as u64).sum();
+ let cb=cm::CoordinatorRegistryBudget{max_lease_ms:120000,max_members:4,max_retired:4,max_credentials:8,max_bytes:65536,members:2,retired:1,credentials:2,bytes};
+ r.push((SnapshotFamily::State,cm::registry_budget_key(g).unwrap(),cb.encode(1).unwrap()));
+ for(_,key,_)in &mut r{*key=state_model::split_generation_key(key).unwrap().1.to_vec()}r
+}
 async fn make_node(root:&Root,node:u64,nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureIngress>>>>,blocked:Arc<AtomicBool>,authority:FixturePeerAuthority,route:&MetaScopeRoute,t:InstantValue,members:&Membership<u64,BasicNode>)->Arc<FixtureIngress>{
  let dir=root.0.join(format!("node-{node}"));private(&dir);let directory=GroupDirectory::new(&dir,std::ffi::OsStr::new("data")).unwrap();
  let placement=GroupPlacementIdentity{cluster_incarnation:route.cluster_incarnation.clone(),group_id:route.group_id.clone(),node_id:node,storage_generation:1};
  let membership=MembershipLimits{max_configs:4,max_voters_per_config:16,max_nodes:32,max_endpoint_bytes:256,max_payload_bytes:4096};
  let batch=BatchLimits::new(512,4096,3*1024*1024,32*1024*1024).unwrap();
- let entry=EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE};
+ let entry=EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::coordinator_model::FEATURE_COORDINATOR|meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY};
  let apply=ApplyLimits{max_anchors:16,max_receipt_bytes:32768,scan_records:17,scan_bytes:1024*1024};
- let snapshot=SnapshotLimits{membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE,max_manifest_bytes:65536,max_records:128,max_stream_bytes:2*1024*1024,max_key_bytes:2048,max_value_bytes:131072};
+ let snapshot=SnapshotLimits{membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::coordinator_model::FEATURE_COORDINATOR|meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY,max_manifest_bytes:65536,max_records:128,max_stream_bytes:2*1024*1024,max_key_bytes:2048,max_value_bytes:131072};
  let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:2*1024*1024,artifact_files:32,artifact_bytes:32*1024*1024,max_inactive_records:512,max_inactive_bytes:8*1024*1024,gc_records:16,gc_bytes:2*1024*1024,uniqueness_records:128,uniqueness_bytes:2*1024*1024};
  let permits=Arc::new(Semaphore::new(4));let(db,mut state)=StateMachine::create_new(&directory,&placement,batch,entry,apply,snapshot,runtime,permits.clone()).await.unwrap();
  // Exact verified recovery checkpoint common to these actual replicas. No raw state writes.
  let id=LogId::new(LeaderId{term:0,node_id:0},0);let m=StoredMembership::new(Some(id),members.clone());
- let seed=state.fixture_snapshot(Some(id),m,initial_records(route,t)).await.unwrap();state.install_snapshot(&seed.meta,seed.snapshot).await.unwrap();
+ let id=LogId::new(LeaderId{term:0,node_id:0},2);let mut records=initial_records(route,t);records.extend(authority_records(route,t));records.sort_by(|a,b|(a.0,a.1.as_slice()).cmp(&(b.0,b.1.as_slice())));let history_key=meta_protocol::root_genesis::root_genesis_history_key(1).unwrap();
+ let history=records.iter().find(|(family,key,_)|*family==SnapshotFamily::State&&key.as_slice()==&history_key[9..])
+    .map(|(_,_,bytes)|meta_protocol::root_genesis::RootGenesisHistory::decode(bytes).unwrap()).expect("same exact controlled root history");
+ let seed=state.fixture_snapshot(Some(id),m.clone(),records).await.unwrap();state.install_snapshot(&seed.meta,seed.snapshot).await.unwrap();
  let log_limits=StoreLimits{batch,max_entries:128,max_bytes:8*1024*1024,page_entries:2,page_bytes:3*1024*1024,recovery_timeout:Duration::from_secs(60)};
  let codec=CanonicalLogCodec::new(entry);let mut logs=StoreAdapter::<MetaConfig,_>::open(db,codec,log_limits,permits).await.unwrap();
- // Restore exact log boundary of the same verified snapshot.
- logs.purge(id).await.unwrap();logs.save_committed(Some(id)).await.unwrap();
+ // Controlled root history is Ready but not retention-released. Preserve
+ // exact physical entries 0..2 from that same canonical fixture. Purging
+ // here would violate the actual root recovery retention barrier.
+ let initial=history.marker.committed_at.expect("controlled genesis log id");
+ let ready=history.marker.ready.as_ref().expect("controlled Ready log id").ready_at;
+ let genesis=meta_protocol::root_genesis::RootGenesisCommand{canonical_body:history.canonical_genesis};
+ let readiness=meta_protocol::root_genesis::RootGenesisReadyCommand{canonical_proof:history.canonical_ready.expect("controlled Ready proof")};
+ let entries=[EntryOf::<MetaConfig>::new_membership(m.log_id().clone().unwrap(),members.clone()),
+    EntryOf::<MetaConfig>::new_normal(crate::codec::log_to_library(initial),TypedCommand::RootGenesis(genesis)),
+    EntryOf::<MetaConfig>::new_normal(crate::codec::log_to_library(ready),TypedCommand::RootGenesisReady(readiness))];
+ let (tx,rx)=MetaConfig::oneshot::<io::Result<()>>();
+ logs.append(entries,IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();
+ logs.save_committed(Some(id)).await.unwrap();
+ assert!(logs.purge(id).await.is_err());
  let config=Arc::new(Config{cluster_name:"v17-readindex-qualification".into(),max_payload_entries:2,max_append_entries:Some(2),snapshot_max_chunk_size:65536,heartbeat_interval:50,election_timeout_min:150,election_timeout_max:300,..Default::default()}.validate().unwrap());
  let horizon=crate::live_horizon::LiveHorizon::new(1024,1024).unwrap();
  let local=authority.voters.get(&node).unwrap().clone();
- Arc::new(crate::node::PreparedGroup::prepare_owned(&placement,config,|guard,_|Ok(InProcess{nodes,blocked,local,guard}),logs,state,horizon).await.unwrap().run().bind_peer_authority(authority))
+ let expected=crate::codec::stored_from_library(&m);
+ Arc::new(crate::node::PreparedGroup::prepare_owned(&placement,config,|guard,_|Ok(InProcess{nodes,blocked,local,guard}),logs,state,horizon).await.unwrap()
+    .authorize_existing(&expected).unwrap().run().bind_peer_authority(authority,Arc::new(super::snapshot_install_qualification::DenySnapshotAuthority)))
 }
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 async fn actual_three_replica_readindex_same_state_and_partition(){
@@ -184,6 +212,13 @@ async fn actual_three_replica_readindex_same_state_and_partition(){
  let leader=tokio::time::timeout(Duration::from_secs(15),async{loop{for node in &copies{if let Ok(Ok(_))=tokio::time::timeout(Duration::from_millis(300),node.ensure_linearizable(ReadPolicy::ReadIndex)).await{return node.clone()}}tokio::time::sleep(Duration::from_millis(50)).await;}}).await.expect("actual elected leader and fresh quorum");
  let grant=FixtureGrant{scope_id:route.scope_id.clone()};let calls=AtomicUsize::new(0);
  let req=|id:&str|ReadRequest{route:route.clone(),execution_id:id.into(),absolute_deadline:shift(now().unwrap(),5),minimum_applied_revision:Some(1)};
+ // Actual same-co-located root, registry and target apply state. The same
+ // read path performs each fresh quorum barrier, not the test-only grant.
+ let auth=|id:&str,cert:[u8;32]|super::authority_read::read_authorized_current_anchor(&leader,&leader,&leader,req(id),cert,Arc::new(FixtureClock));
+ assert!(matches!(auth("live",[11;32]).await,ReadOutcome::Observation{live:Some(ref a),..} if a.fencing_token==7));
+ assert!(matches!(auth("absent",[11;32]).await,ReadOutcome::Observation{live:None,..}));
+ for cert in [[12;32],[13;32],[14;32]]{assert_eq!(auth("live",cert).await,ReadOutcome::Unavailable(ReadFailure::PermissionDenied));}
+
  assert_eq!(read_current(&leader,req("live"),None,&calls).await,ReadOutcome::Unavailable(ReadFailure::PermissionDenied));
  let wrong=FixtureGrant{scope_id:b"other".to_vec()};assert_eq!(read_current(&leader,req("live"),Some(&wrong),&calls).await,ReadOutcome::Unavailable(ReadFailure::PermissionDenied));assert_eq!(calls.load(Ordering::SeqCst),0);
  let live=read_current(&leader,req("live"),Some(&grant),&calls).await;assert!(matches!(live,ReadOutcome::Observation{live:Some(ref a),..} if a.fencing_token==7&&a.execution_id=="live"));
@@ -200,7 +235,7 @@ async fn actual_three_replica_readindex_same_state_and_partition(){
  let mut stale=req("live");stale.route.owner_epoch+=1;assert_eq!(read_current(&leader,stale,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::StaleRoute));
  let mut future=req("live");future.minimum_applied_revision=Some(u64::MAX);assert_eq!(read_current(&leader,future,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::Unavailable));
  let mut expired=req("live");expired.absolute_deadline=shift(now().unwrap(),-1);assert_eq!(read_current(&leader,expired,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded));
- blocked.store(true,Ordering::SeqCst);let mut partition=req("live");partition.absolute_deadline=shift(now().unwrap(),1);
+ blocked.store(true,Ordering::SeqCst);assert!(matches!(auth("live",[11;32]).await,ReadOutcome::Unavailable(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));let mut partition=req("live");partition.absolute_deadline=shift(now().unwrap(),1);
  assert!(matches!(read_current(&leader,partition,Some(&grant),&calls).await,ReadOutcome::Unavailable(ReadFailure::NoQuorum|ReadFailure::Unavailable|ReadFailure::DeadlineExceeded)));
  for node in &running{node.shutdown().await.unwrap();}nodes.lock().unwrap().clear();drop(leader);drop(copies);
 }

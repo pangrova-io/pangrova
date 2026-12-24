@@ -3,7 +3,7 @@
 //! budget and hot receipt. No network or provider credentials in Apply.
 use super::*;
 use super::index_pages::{OriginalPath,verify_page_insert};
-use super::{safety::ArchiveSafetyBarrier,transfer::ArchiveActor};
+use super::{safety::ArchiveSafetyBarrier,transfer::ArchiveAuthority};
 use crate::state_model::ReceiptBudget;
 /// First terminal-only issuer scans the complete committed hot roster.
 /// Provisioning must never admit a scope too large for this operation.
@@ -113,7 +113,7 @@ impl ArchiveAdmissionProof{
 
 /// Actual durable barrier, not the mathematical clock, is the authoritative
 /// safe watermark. Timing bounds only constrain already verified evidence.
-pub fn advance_verified_watermark(current:&ArchiveRetentionPolicy,barrier:&ArchiveSafetyBarrier,actor:&ArchiveActor,root:&ArchiveRoot,budget:&ReceiptBudget,route_sha256:Hash,cluster:&[u8],group:&[u8],applied:crate::storage_model::PersistedLogId,clock:InstantValue)->Result<ArchiveRetentionPolicy,CodecError>{
+pub fn advance_verified_watermark(current:&ArchiveRetentionPolicy,barrier:&ArchiveSafetyBarrier,actor:&ArchiveAuthority,root:&ArchiveRoot,budget:&ReceiptBudget,route_sha256:Hash,cluster:&[u8],group:&[u8],applied:crate::storage_model::PersistedLogId,clock:InstantValue)->Result<ArchiveRetentionPolicy,CodecError>{
  let v=barrier.require_current(actor,root,current,route_sha256,cluster,group,applied,clock,current.limits(budget)?)?;
  let mut next=current.clone();next.safe_through_revision=v.safe_through_revision;next.safe_before=v.safe_before;next.payload()?;Ok(next)
 }
@@ -144,10 +144,12 @@ pub enum AdmissionDecision{ExactReplay(OperationReceipt),Conflict,NotAdmittedUna
 pub fn resolve_admission(root:&ArchiveRoot,scope:&[u8],operation:&[u8],kind:ReceiptKind,intent_sha256:Hash,
     hot_receipt:Option<&[u8]>,archive:Option<&ArchiveAdmissionProof>,limits:ArchiveLimits)->Result<AdmissionDecision,CodecError>{
  if root.scope_id!=scope{return Err(CodecError::Inconsistent)}root.commitment(limits)?;
+ if kind==ReceiptKind::RootActor&&scope!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}
  if kind==ReceiptKind::Worker{crate::worker_model::require_worker_registry_scope(scope)?;}
  if let Some(bytes)=hot_receipt{
   let receipt=decode_operation_receipt(bytes,limits.max_receipt_payload,limits.max_roster_anchors)?;
   if receipt.operation_id()?!=operation||receipt.encode(limits.max_receipt_payload)?!=bytes{return Err(CodecError::Inconsistent)}
+  if matches!(&receipt,OperationReceipt::RootActor(_))&&scope!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}
   if let OperationReceipt::Worker(_)=receipt{crate::worker_model::require_worker_registry_scope(scope)?;}
   if receipt.intent_sha256()?!=intent_sha256{return Ok(AdmissionDecision::Conflict)}
   if ReceiptKind::of(&receipt)!=kind{return Err(CodecError::Inconsistent)}return Ok(AdmissionDecision::ExactReplay(receipt));
@@ -164,7 +166,7 @@ pub fn resolve_admission(root:&ArchiveRoot,scope:&[u8],operation:&[u8],kind:Rece
 }
 
 pub struct RetirementInput<'a>{
- pub root:&'a ArchiveRoot,pub policy:&'a ArchiveRetentionPolicy,pub budget:&'a ReceiptBudget,pub barrier:&'a ArchiveSafetyBarrier,pub actor:&'a ArchiveActor,pub route_sha256:Hash,pub cluster:&'a[u8],pub group:&'a[u8],pub coverage:ArchiveInsertCoverage,
+ pub root:&'a ArchiveRoot,pub policy:&'a ArchiveRetentionPolicy,pub budget:&'a ReceiptBudget,pub barrier:&'a ArchiveSafetyBarrier,pub actor:&'a ArchiveAuthority,pub route_sha256:Hash,pub cluster:&'a[u8],pub group:&'a[u8],pub coverage:ArchiveInsertCoverage,
  pub current_applied:crate::storage_model::PersistedLogId,pub committed_clock:InstantValue,pub old_path:&'a OriginalPath,pub leaf:&'a ArchiveLeaf,
  pub exact_hot_receipt:&'a[u8],pub verified_receipt_chunk:&'a[u8],pub new_index_object:ImmutableObjectRef,pub verified_index_page:&'a[u8],
 }
@@ -184,7 +186,7 @@ pub fn plan_terminal_retirement(input:RetirementInput<'_>,revision:u64)->Result<
   ||policy.safe_through_revision>current_applied.index||policy.safe_before>committed_clock||leaf.applied_revision>policy.safe_through_revision
   ||leaf.absolute_deadline>=policy.safe_before{return Err(CodecError::Inconsistent)}
  let actual=leaf.verify_receipt_bytes(exact_hot_receipt,limits)?;
- match actual{OperationReceipt::Renewal(_)|OperationReceipt::Worker(_)=>()}
+ match actual{OperationReceipt::Renewal(_)|OperationReceipt::Worker(_)=>(),OperationReceipt::RootActor(_)=>return Err(CodecError::Inconsistent)}
  // Pure exact byte parity with the physically verified original chunk.
  // A leaf/range digest alone cannot prove the actual original provider body.
  let size=u64::try_from(verified_receipt_chunk.len()).map_err(|_|CodecError::Bounds)?;
@@ -202,25 +204,27 @@ mod tests{
  use super::*;
  use crate::command_model::{TypedResponse,RenewalRejection};
  use crate::state_model::PersistedRenewalReceipt;
- use super::super::index_pages::{ArchivePageReader,PathReadLimits,read_path,prepare_page,MAX_PAGE_BYTES};
+ use super::super::index_pages::{read_path,prepare_page};
+ use crate::immutable_index_pages::{OriginalIndexReader,PathReadLimits,MAX_PAGE_BYTES};
  const SCOPE:&[u8]=b"scope";const OP:&[u8]=b"operation";
  fn time(n:i64)->InstantValue{InstantValue{epoch_second:n,nano:0}}
  fn object(key:&str,bytes:&[u8])->ImmutableObjectRef{ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[1;32],object_key:key.into(),version_id:"exact-v1".into(),size_bytes:bytes.len() as i64,content_sha256:sha(bytes)}}
- struct NoProvider;impl ArchivePageReader for NoProvider{fn read_original(&mut self,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{panic!("explicit empty archive should not access provider")}}
- struct OnePage(ImmutableObjectRef,Vec<u8>);impl ArchivePageReader for OnePage{fn read_original(&mut self,object:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{if object!=&self.0{return Err(CodecError::Inconsistent)}Ok(self.1.clone())}}
- struct Fixture{root:ArchiveRoot,policy:ArchiveRetentionPolicy,budget:ReceiptBudget,barrier:ArchiveSafetyBarrier,actor:ArchiveActor,leaf:ArchiveLeaf,raw:Vec<u8>,chunk:Vec<u8>,old_path:OriginalPath,page:Vec<u8>,index:ImmutableObjectRef}
+ fn transfer(highwater:u64)->super::super::transfer::ArchiveTransferState{super::super::transfer::ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:SCOPE.to_vec(),namespace:super::super::transfer::ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive".into()},highwater,active:None}}
+ struct NoProvider;impl OriginalIndexReader for NoProvider{fn read_original(&mut self,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{panic!("explicit empty archive should not access provider")}}
+ struct OnePage(ImmutableObjectRef,Vec<u8>);impl OriginalIndexReader for OnePage{fn read_original(&mut self,object:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{if object!=&self.0{return Err(CodecError::Inconsistent)}Ok(self.1.clone())}}
+ struct Fixture{root:ArchiveRoot,policy:ArchiveRetentionPolicy,budget:ReceiptBudget,barrier:ArchiveSafetyBarrier,actor:ArchiveAuthority,leaf:ArchiveLeaf,raw:Vec<u8>,chunk:Vec<u8>,old_path:OriginalPath,page:Vec<u8>,index:ImmutableObjectRef}
  impl Fixture{
   fn new()->Self{
    let root=ArchiveRoot::empty(SCOPE.to_vec()).unwrap();let policy=ArchiveRetentionPolicy{scope_id:SCOPE.to_vec(),safe_through_revision:8,safe_before:time(101),max_object_bytes:1024*1024,max_leaf_bytes:8192,min_hot_replay_millis:1000,min_archive_protection_millis:60000};
    let receipt=OperationReceipt::Renewal(PersistedRenewalReceipt{response:TypedResponse::Rejected{operation_id:OP.to_vec(),intent_sha256:[3;32],applied_revision:8,reason:RenewalRejection::Capacity},absolute_deadline:time(100)});
    let raw=receipt.encode(32768).unwrap();let budget=ReceiptBudget{max_roster_anchors:16,max_receipt_payload:32768,max_count:2,max_bytes:1024*1024,used_count:1,used_bytes:operation_receipt_storage_bytes(SCOPE,&receipt,32768).unwrap()};
    let mut chunk=b"prefix".to_vec();chunk.extend(&raw);chunk.extend(b"suffix");
-   let leaf=ArchiveLeaf{scope_id:SCOPE.to_vec(),operation_id:OP.to_vec(),kind:ReceiptKind::RenewOwned,intent_sha256:[3;32],absolute_deadline:time(100),applied_revision:8,object:object("archive/chunk",&chunk),offset:6,length:raw.len() as u64,receipt_sha256:sha(&raw)};
-   let limits=policy.limits(&budget).unwrap();let old_path=read_path(&root,SCOPE,OP,&mut NoProvider,limits,PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();
-   let page=prepare_page(&root,&old_path,&leaf,limits).unwrap();let index=object("archive/index",&page);
-   let actor=ArchiveActor{execution_id:"archive".into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:1};
+   let leaf=ArchiveLeaf{scope_id:SCOPE.to_vec(),operation_id:OP.to_vec(),kind:ReceiptKind::RenewOwned,intent_sha256:[3;32],absolute_deadline:time(100),applied_revision:8,object:object(&transfer(0).namespace.key(b"cluster",SCOPE,1,super::super::transfer::SlotKind::Receipt).unwrap(),&chunk),offset:6,length:raw.len() as u64,receipt_sha256:sha(&raw)};
+   let limits=policy.limits(&budget).unwrap();let old_path=read_path(&root,&transfer(0),SCOPE,OP,&mut NoProvider,limits,PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();
+   let page=prepare_page(&root,&old_path,&leaf,limits).unwrap();let index=object(&transfer(0).namespace.key(b"cluster",SCOPE,1,super::super::transfer::SlotKind::Index).unwrap(),&page);
+   let actor=ArchiveAuthority{actor:super::super::transfer::ArchiveActor{execution_id:"archive".into(),owner_id:"owner".into(),owner_incarnation:"inc".into(),fencing_token:1},credential_sha256:[7;32],scoped_role_sha256:[8;32]};
    let backup=super::super::backup_proof::fixture_backup(b"cluster",b"group",8,time(100),time(200));
-   let commitment=root.commitment(limits).unwrap();let barrier=ArchiveSafetyBarrier{scope_id:SCOPE.to_vec(),epoch:1,verified:Some(super::super::safety::VerifiedRetentionBarrier{actor:actor.clone(),issued_at:crate::storage_model::PersistedLogId{term:1,node_id:1,index:8},route_sha256:[8;32],hot_roster_count:1,hot_roster_bytes:budget.used_bytes,original_verified_root:commitment,current_covered_root:commitment,safe_through_revision:8,safe_before:time(101),required_archive_through:time(200),backup,hold_epoch:1,hold_root_sha256:[1;32],drain_frontier_sha256:[2;32],unknown_frontier_sha256:[3;32]})};
+   let commitment=root.commitment(limits).unwrap();let barrier=ArchiveSafetyBarrier{scope_id:SCOPE.to_vec(),epoch:1,verified:Some(super::super::safety::VerifiedRetentionBarrier{actor:actor.clone(),issued_at:crate::storage_model::PersistedLogId{term:1,node_id:1,index:8},route_sha256:[8;32],hot_roster_count:1,hot_roster_bytes:budget.used_bytes,original_verified_root:commitment,current_covered_root:commitment,safe_through_revision:8,safe_before:time(101),required_archive_through:time(200),backup,hold_epoch:1,hold_root_sha256:[1;32],drain_frontier_sha256:[2;32],unknown_frontier_sha256:[3;32],recovery:None})};
    Self{root,policy,budget,barrier,actor,leaf,raw,chunk,old_path,page,index}
   }
   fn input(&self)->RetirementInput<'_>{let mut coverage=fixture_coverage(&self.leaf.object,&self.index,self.policy.limits(&self.budget).unwrap());coverage.observed_clock=time(102);RetirementInput{root:&self.root,policy:&self.policy,budget:&self.budget,barrier:&self.barrier,actor:&self.actor,route_sha256:[8;32],cluster:b"cluster",group:b"group",coverage,current_applied:crate::storage_model::PersistedLogId{term:1,node_id:1,index:9},committed_clock:time(102),old_path:&self.old_path,leaf:&self.leaf,exact_hot_receipt:&self.raw,verified_receipt_chunk:&self.chunk,new_index_object:self.index.clone(),verified_index_page:&self.page}}
@@ -228,7 +232,7 @@ mod tests{
  #[test]fn exact_terminal_retire_decrements_only_hot_counter_and_original_archived_replay(){
   let f=Fixture::new();let plan=plan_terminal_retirement(f.input(),10).unwrap();assert_eq!(plan.root.next.count,1);assert_eq!(plan.next_budget.used_count,0);assert_eq!(plan.next_budget.used_bytes,0);assert_eq!(plan.next_budget.max_count,f.budget.max_count);assert_eq!(plan.root.next.min_retained_through,Some(time(300)));let carried=f.barrier.carry_after_verified_insert(&f.root,&plan.root.next,f.policy.limits(&f.budget).unwrap()).unwrap();assert_eq!(carried.verified.unwrap().original_verified_root,f.root.commitment(f.policy.limits(&f.budget).unwrap()).unwrap());
   let limits=f.policy.limits(&f.budget).unwrap();let mut reader=OnePage(f.index.clone(),f.page.clone());
-  let path=read_path(&plan.root.next,SCOPE,OP,&mut reader,limits,PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();
+  let path=read_path(&plan.root.next,&transfer(1),SCOPE,OP,&mut reader,limits,PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();
   let receipt=decode_operation_receipt(&f.raw,32768,16).unwrap();let mut proof=ArchiveAdmissionProof{membership:path.proof().unwrap(),archived_receipt_bytes:Some(f.raw.clone())};
   let canonical=proof.encode(limits).unwrap();let decoded=ArchiveAdmissionProof::decode(&canonical,limits).unwrap();assert_eq!(decoded.encode(limits).unwrap(),canonical);
   let mut trailing=canonical.clone();trailing.push(0);assert!(ArchiveAdmissionProof::decode(&trailing,limits).is_err());

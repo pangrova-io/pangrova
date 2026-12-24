@@ -5,18 +5,20 @@ use meta_protocol::command_model::InstantValue;
 use std::time::Duration;
 use tokio::time::Instant;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum DeadlineFailure{Exceeded,ClockRegressed}
+pub enum DeadlineFailure{Exceeded,ClockRegressed}
 #[derive(Clone,Copy,Debug)]
-pub(crate) struct ReadDeadline{pub(crate) start_wall:InstantValue,pub(crate) absolute:InstantValue,pub(crate) end:Instant}
+pub struct ReadDeadline{pub(crate) start_wall:InstantValue,pub(crate) absolute:InstantValue,pub(crate) end:Instant}
 impl ReadDeadline{
- pub(crate) fn start(start_wall:InstantValue,absolute:InstantValue)->Result<Self,DeadlineFailure>{
+ pub fn start(start_wall:InstantValue,absolute:InstantValue)->Result<Self,DeadlineFailure>{
+  if start_wall.validate().is_err()||absolute.validate().is_err(){return Err(DeadlineFailure::ClockRegressed)}
   let n=(i128::from(absolute.epoch_second)-i128::from(start_wall.epoch_second))*1_000_000_000+i128::from(absolute.nano)-i128::from(start_wall.nano);
   if n<=0{return Err(DeadlineFailure::Exceeded)}
   let bound=Duration::from_nanos(n.min(5_000_000_000) as u64);
   let end=Instant::now().checked_add(bound).ok_or(DeadlineFailure::Exceeded)?;
   Ok(Self{start_wall,absolute,end})
  }
- pub(crate) fn check(self,wall:InstantValue,observed:Option<InstantValue>)->Result<(),DeadlineFailure>{
+ pub fn check(self,wall:InstantValue,observed:Option<InstantValue>)->Result<(),DeadlineFailure>{
+  if wall.validate().is_err(){return Err(DeadlineFailure::ClockRegressed)}
   if Instant::now()>=self.end||wall>=self.absolute{return Err(DeadlineFailure::Exceeded)}
   if wall<self.start_wall||observed.is_some_and(|t|wall<t){return Err(DeadlineFailure::ClockRegressed)}Ok(())
  }

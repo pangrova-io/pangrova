@@ -65,6 +65,15 @@ MANDATORY=(
     "config_model::tests::actual_exact_operator_json_and_strict_rejections",
     "config_model::tests::actual_local_file_bound_permissions_and_symlink",
     "config::tests::actual_host_config_validates_group_roster_limits_without_creating_storage",
+    "bootstrap_model::tests::actual_canonical_root_bootstrap_binds_full_genesis",
+    "bootstrap_signature_qualification::actual_signed_root_bootstrap_nonzero_initializer_and_rejections",
+    "root_genesis::tests::signed_root_body_and_pending_commitment_are_exact",
+    "root_actor_command::tests::root_actor_change_scope_digest_and_receipt_are_single_contract",
+    "store_adapter::retention::tests::exact_hard_cap_and_reserved_half",
+    "qualification::concrete::actual_unreleased_root_hard_log_caps_and_exact_reopen",
+    "state_machine::authority_read::tests::final_actor_expiry_never_publishes_live_or_known_absence",
+    "state_machine::native_qualification::actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack",
+    "state_machine::native_qualification::actual_colocated_root_admin_issue_grant_and_revoke_prior_authority",
 )
 OFFICIAL_STORAGE="official_suite::concrete::actual_unmodified_official_openraft_storage_suite"
 

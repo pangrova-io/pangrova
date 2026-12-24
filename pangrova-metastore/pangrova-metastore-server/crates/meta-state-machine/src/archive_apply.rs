@@ -7,7 +7,7 @@ use meta_storage::{AtomicBatch,Family,ReadView};
 use meta_protocol::{
  command_model::{MetaScopeRoute,InstantValue},
  immutable_root_ref::ImmutableObjectRef,
- receipt_archive_model::{ArchiveRoot,ArchiveLeaf,ArchiveInsertCoverage,index_pages::OriginalPath,safety::ArchiveSafetyBarrier,retention::{ArchiveRetentionPolicy,RetirementInput,RetirementPlan,plan_terminal_retirement},transfer::{ArchiveActor,ArchiveTransferState}},
+ receipt_archive_model::{ArchiveRoot,ArchiveLeaf,ArchiveInsertCoverage,index_pages::OriginalPath,safety::ArchiveSafetyBarrier,retention::{ArchiveRetentionPolicy,RetirementInput,RetirementPlan,plan_terminal_retirement},transfer::{ArchiveAuthority,ArchiveTransferState}},
  storage_model::PersistedLogId,
  state_model::{self,AnchorState,ReceiptBudget,decode_operation_receipt,operation_receipt_storage_bytes},
 };
@@ -21,7 +21,7 @@ fn prior(revision:u64,previous:u64)->io::Result<()>{if revision>previous{return 
 /// The actual original actor must verify transfer/hold and sign/propose exactly
 /// these facts through the sole canonical command model before activation.
 pub struct VerifiedRetirement<'a>{
- pub route:&'a MetaScopeRoute,pub activation_version:u64,pub observed_at:InstantValue,pub actor:&'a ArchiveActor,pub transfer_sequence:u64,pub expected_root:[u8;32],pub expected_policy_sha256:[u8;32],
+ pub route:&'a MetaScopeRoute,pub activation_version:u64,pub observed_at:InstantValue,pub actor:&'a ArchiveAuthority,pub transfer_sequence:u64,pub expected_root:[u8;32],pub expected_policy_sha256:[u8;32],
  pub old_path:&'a OriginalPath,pub leaf:&'a ArchiveLeaf,pub new_index_object:ImmutableObjectRef,
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
@@ -37,7 +37,7 @@ fn need(view:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{
 /// selected durable state is a hard error. Nothing commits here: exact outer
 /// ApplyCore selector/progress/membership CAS must commit all staged changes.
 pub fn stage_terminal_retirement(view:&ReadView<'_>,generation:u64,previous_id:PersistedLogId,applied:PersistedLogId,
- command:VerifiedRetirement<'_>,batch:&mut AtomicBatch)->io::Result<StagedRetirement>{
+ command:VerifiedRetirement<'_>,batch:&mut AtomicBatch,membership_limits:meta_protocol::storage_model::MembershipLimits)->io::Result<StagedRetirement>{
  use RetirementRejection::*;let previous=previous_id.index;let revision=applied.index;
  if previous.checked_add(1)!=Some(revision)||!previous_id.at_or_before(applied){return Err(err("retirement must share exact contiguous committed apply"))}
  if command.route.validate().is_err()||command.activation_version==0||command.route.scope_id!=command.leaf.scope_id{return Ok(StagedRetirement::NotAdmitted(InvalidProof))}
@@ -65,24 +65,29 @@ pub fn stage_terminal_retirement(view:&ReadView<'_>,generation:u64,previous_id:P
  let Some(receipt_raw)=view.read(Family::Auxiliary,&receipt_key).map_err(ioerr)? else{return Ok(StagedRetirement::NotAdmitted(HotReceiptUnknown))};
  let actual=decode_operation_receipt(&receipt_raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;
  prior(actual.applied_revision().map_err(ioerr)?,previous)?;
+ if matches!(&actual,meta_protocol::state_model::OperationReceipt::RootActor(_)){return Ok(StagedRetirement::NotAdmitted(RetentionNotSafe))}
  if actual.operation_id().map_err(ioerr)?!=command.leaf.operation_id||actual.encode(limits.max_receipt_payload).map_err(ioerr)?!=receipt_raw{return Err(err("hot receipt canonical key/body mismatch"))}
  let actual_bytes=operation_receipt_storage_bytes(scope,&actual,limits.max_receipt_payload).map_err(ioerr)?;
  if actual_bytes!=u64::try_from(receipt_key.len().checked_add(receipt_raw.len()).ok_or_else(||err("hot receipt byte overflow"))?).map_err(ioerr)?||budget.used_count==0||budget.used_bytes<actual_bytes{return Err(err("hot receipt committed occupancy mismatch"))}
  if actual.applied_revision().map_err(ioerr)?>policy.safe_through_revision||actual.absolute_deadline().map_err(ioerr)?>=policy.safe_before{return Ok(StagedRetirement::NotAdmitted(RetentionNotSafe))}
- let anchor_key=state_model::anchor_key(generation,scope,&command.actor.execution_id).map_err(ioerr)?;
+ let anchor_key=state_model::anchor_key(generation,scope,&command.actor.actor.execution_id).map_err(ioerr)?;
  let Some(anchor_raw)=view.read(Family::State,&anchor_key).map_err(ioerr)? else{return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))};
  let (anchor_rev,anchor)=AnchorState::decode(&anchor_raw).map_err(ioerr)?;prior(anchor_rev,previous)?;
- if anchor.anchor.execution_id!=command.actor.execution_id{return Err(err("archive actor anchor key mismatch"))}
+ if anchor.anchor.execution_id!=command.actor.actor.execution_id{return Err(err("archive actor anchor key mismatch"))}
  let transfer_key=state_model::archive_transfer_key(generation,scope).map_err(ioerr)?;let transfer_raw=need(view,Family::State,&transfer_key)?;
  let (transfer_rev,transfer)=ArchiveTransferState::decode(&transfer_raw,limits.max_object_bytes).map_err(ioerr)?;prior(transfer_rev,previous)?;
  if transfer.scope_id!=*scope||transfer.cluster_incarnation!=route.cluster_incarnation{return Err(err("archive transfer current scope/cluster mismatch"))}
  if transfer.active.as_ref().is_none_or(|a|a.sequence!=command.transfer_sequence){return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))}
+ let mut admin_preimages=super::AdminPreimages::default();
+ let Some((_,role_sha,_))=super::require_current_admin(view,generation,&route,&command.actor.actor,&anchor,command.actor.credential_sha256,meta_protocol::snapshot_admin_role::RETENTION,previous_id,membership_limits,stored_clock,clock,&mut admin_preimages)? else{return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))};
+ if role_sha!=command.actor.scoped_role_sha256{return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))}
  let safety_key=state_model::archive_safety_key(generation,scope).map_err(ioerr)?;let safety_raw=need(view,Family::State,&safety_key)?;
  let (safety_rev,safety)=ArchiveSafetyBarrier::decode(&safety_raw,limits.max_object_bytes).map_err(ioerr)?;prior(safety_rev,previous)?;
  let verified=match safety.require_current(command.actor,&root,&policy,sha(&route_raw),&route.cluster_incarnation,&route.group_id,previous_id,clock,limits){Ok(v)=>v,Err(_)=>return Ok(StagedRetirement::NotAdmitted(RetentionNotSafe))};
  let active=transfer.active.as_ref().ok_or_else(||err("missing active exact transfer"))?;
  let coverage=match (active.receipt.retention(),active.index.as_ref().and_then(|v|v.retention().ok())){(Ok(chunk),Some(index))=>ArchiveInsertCoverage{chunk:chunk.clone(),index:index.clone(),required:verified.required_archive_through,observed_clock:clock},_=>return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))};
  let cleared=match transfer.finish_verified(command.actor,&anchor,clock,&root,command.leaf,&command.new_index_object,limits){Ok(v)=>v,Err(_)=>return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))};
+ if command.old_path.require_original_namespace(&transfer,limits).is_err(){return Ok(StagedRetirement::NotAdmitted(InvalidProof))}
  let canonical_page=match meta_protocol::receipt_archive_model::index_pages::prepare_page(&root,command.old_path,command.leaf,limits){Ok(v)=>v,Err(_)=>return Ok(StagedRetirement::NotAdmitted(InvalidProof))};
  // Both original provider readbacks are already durably VERIFIED. Recreate
  // their expected bytes from actual selected hot receipt and canonical path
@@ -96,6 +101,7 @@ pub fn stage_terminal_retirement(view:&ReadView<'_>,generation:u64,previous_id:P
   (Family::State,&root_key,&root_raw),(Family::State,&budget_key,&budget_raw),(Family::State,&anchor_key,&anchor_raw),(Family::State,&transfer_key,&transfer_raw),(Family::State,&safety_key,&safety_raw),(Family::Auxiliary,&receipt_key,&receipt_raw)]{
   batch.compare(family,key,Some(raw)).map_err(ioerr)?;
  }
+ admin_preimages.stage(batch)?;
  batch.put(Family::State,&root_key,&next_root).map_err(ioerr)?;
  batch.put(Family::State,&budget_key,&next_budget).map_err(ioerr)?;
  batch.put(Family::State,&transfer_key,&next_transfer).map_err(ioerr)?;

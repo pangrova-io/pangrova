@@ -1,0 +1,252 @@
+//! Prepublication check for one incoming canonical snapshot: every exact hot
+//! operation is absent from its selected immutable archive root. The physical
+//! original authorized reader is used outside deterministic Raft Apply. A
+//! result is process-local proof bound to exact manifest/content, not a grant,
+//! wire assertion, second receipt authority or replacement for full retention.
+use super::*;
+use super::{index_pages::read_path,retention::ArchiveRetentionPolicy,transfer::ArchiveTransferState};
+use crate::immutable_index_pages::{OriginalIndexReader,PathReadLimits,MAX_PAGE_BYTES};
+use crate::{command_model::MetaScopeRoute,snapshot_model::{SnapshotFamily,SnapshotLimits,SnapshotManifest,read_snapshot},state_model::{self,ReceiptBudget,RelativeValue},storage_model::PersistedLogId};
+use std::{collections::BTreeMap,io::{self,Read,Seek,SeekFrom}};
+fn err(e:impl std::fmt::Display)->io::Error{io::Error::new(io::ErrorKind::InvalidData,e.to_string())}
+fn invalid(s:&'static str)->io::Error{err(s)}
+/// Implemented only by the existing authenticated original provider owner.
+/// The caller must verify current scope permission and original immutable
+/// namespace for every read, including deadline/authorization after I/O.
+pub trait AuthorizedSnapshotArchiveReader:OriginalIndexReader{
+ fn require_current_scope(&mut self,route:&MetaScopeRoute,root:&ArchiveRoot,manifest_sha256:Hash,applied:PersistedLogId)->Result<(),CodecError>;
+}
+#[derive(Clone,Copy,Debug)]
+pub struct SnapshotArchiveBudget{pub max_scopes:usize,pub max_hot_records:u64,pub max_hot_bytes:u64,pub max_page_reads:u64,pub max_page_bytes:u64}
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct ArchiveProofUsage{pub scopes:u64,pub hot_records:u64,pub hot_bytes:u64,pub page_reads:u64,pub page_bytes:u64}
+#[derive(Debug)]
+pub struct VerifiedSnapshotArchive{manifest_sha256:Hash,manifest:SnapshotManifest,scope_roster_sha256:Hash,usage:ArchiveProofUsage,activation_scopes:Vec<(MetaScopeRoute,ArchiveRoot)>}
+impl VerifiedSnapshotArchive{
+ /// Binder for the one selected generation's actual activation transaction.
+ /// Exact content digest and full applied identity are in this manifest.
+ /// Never serialize/restore this process-local verification as client proof.
+ fn require_manifest(&self,raw:&[u8],limits:SnapshotLimits)->Result<(),CodecError>{
+  if sha(raw)!=self.manifest_sha256||SnapshotManifest::decode(raw,limits)?!=self.manifest{return Err(CodecError::Inconsistent)}Ok(())
+ }
+ /// Consume exactly once immediately before the actual selector transaction.
+ /// The sole owner additionally fences the original current authorization
+ /// revision in that transaction; successful role observation is no grant.
+ pub fn consume_for_selector(self,raw:&[u8],limits:SnapshotLimits,provider:&mut impl AuthorizedSnapshotArchiveReader)->Result<ArchiveProofUsage,CodecError>{
+  self.require_manifest(raw,limits)?;
+  for(route,root) in &self.activation_scopes{provider.require_current_scope(route,root,self.manifest_sha256,self.manifest.last_applied.ok_or(CodecError::Inconsistent)?)?;}
+  Ok(self.usage)
+ }
+ /// Exact ordered current role-grant roster, not a caller-selected subset.
+ pub fn require_route_roster<'a>(&self,routes:impl IntoIterator<Item=&'a MetaScopeRoute>)->Result<(),CodecError>{
+  if !self.activation_scopes.iter().map(|(route,_)|route).eq(routes){return Err(CodecError::Inconsistent)}Ok(())
+ }
+ pub fn scope_roster_sha256(&self)->Hash{self.scope_roster_sha256}
+ pub fn usage(&self)->ArchiveProofUsage{self.usage}
+}
+#[derive(Default)]
+struct Scope{route:Option<MetaScopeRoute>,budget:Option<ReceiptBudget>,policy:Option<ArchiveRetentionPolicy>,root:Option<ArchiveRoot>,transfer:Option<ArchiveTransferState>,count:u64,bytes:u64}
+fn assign<T>(dst:&mut Option<T>,v:T)->io::Result<()>{if dst.replace(v).is_some(){return Err(invalid("duplicate archive scope fact"))}Ok(())}
+fn get<'a>(map:&'a mut BTreeMap<Vec<u8>,Scope>,scope:&[u8],limit:usize)->io::Result<&'a mut Scope>{
+ if !map.contains_key(scope)&&map.len()>=limit{return Err(invalid("snapshot archive scope capacity"))}
+ Ok(map.entry(scope.to_vec()).or_default())
+}
+fn record(f:SnapshotFamily,k:&[u8],v:&[u8],applied:Option<PersistedLogId>,max_receipt:usize,max_anchors:usize)->Result<state_model::ValidatedRelativeRecord,CodecError>{
+ let r=state_model::validate_relative_record(f==SnapshotFamily::Auxiliary,k,v,max_receipt,max_anchors)?;
+ if applied.is_none_or(|id|r.revision>id.index){return Err(CodecError::Inconsistent)}Ok(r)
+}
+struct ChargedReader<'a,R>{inner:&'a mut R,budget:SnapshotArchiveBudget,usage:&'a mut ArchiveProofUsage}
+impl<R:OriginalIndexReader> OriginalIndexReader for ChargedReader<'_,R>{
+ fn read_original(&mut self,o:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{
+  let bytes=u64::try_from(o.size_bytes).map_err(|_|CodecError::Bounds)?;
+  let reads=self.usage.page_reads.checked_add(1).ok_or(CodecError::Bounds)?;
+  let total=self.usage.page_bytes.checked_add(bytes).ok_or(CodecError::Bounds)?;
+  if reads>self.budget.max_page_reads||total>self.budget.max_page_bytes{return Err(CodecError::Bounds)}
+  self.usage.page_reads=reads;self.usage.page_bytes=total;
+  self.inner.read_original(o)
+ }
+}
+/// Two bounded passes over the same seekable incoming content. First validate
+/// the exact full manifest and canonical stream, then authorize every exact
+/// scope root and prove all current hot operations absent. Revalidate the
+/// full stream in the proof pass, so changed content cannot authorize a
+/// selector update. No provider I/O before first exact manifest validation.
+pub const MAX_HOT_PROOF_ROWS:u64=65_536; // At most 2 MiB of exact per-row digests.
+fn hot_row_digest(k:&[u8],v:&[u8])->Hash{let mut d=Sha256::new();d.update(b"PANGROVA-SNAPSHOT-HOT-ROW-V1\0");d.update((k.len() as u64).to_be_bytes());d.update(k);d.update((v.len() as u64).to_be_bytes());d.update(v);d.finalize().into()}
+pub fn verify_hot_archive_disjoint<R:Read+Seek,P:AuthorizedSnapshotArchiveReader>(source:&mut R,manifest_bytes:&[u8],cluster:&[u8],group:&[u8],snapshot_limits:SnapshotLimits,max_receipt:usize,max_anchors:usize,budget:SnapshotArchiveBudget,provider:&mut P)->io::Result<VerifiedSnapshotArchive>{
+ if budget.max_scopes==0||budget.max_scopes>4096||budget.max_hot_records==0||budget.max_hot_records>snapshot_limits.max_records||budget.max_hot_records>MAX_HOT_PROOF_ROWS||budget.max_hot_bytes==0||budget.max_hot_bytes>snapshot_limits.max_stream_bytes||budget.max_page_reads==0||budget.max_page_bytes==0{return Err(invalid("invalid global snapshot archive proof budget"))}
+ let manifest=SnapshotManifest::decode(manifest_bytes,snapshot_limits).map_err(err)?;
+ manifest.require_scope(cluster,group).map_err(err)?;
+ let manifest_sha256=sha(manifest_bytes);let last=manifest.last_applied;
+ let validator=|f,k:&[u8],v:&[u8]|record(f,k,v,last,max_receipt,max_anchors).map(|r|r.required_features);
+ let mut map=BTreeMap::new();
+ let mut hot_row_hashes=Vec::new();
+ let mut usage=ArchiveProofUsage::default();
+ source.seek(SeekFrom::Start(0))?;
+ read_snapshot(&mut *source,&manifest,cluster,group,snapshot_limits,validator,|f,k,v|{
+  let rec=record(f,k,v,last,max_receipt,max_anchors).map_err(err)?;
+  let scope=get(&mut map,&rec.scope_id,budget.max_scopes)?;
+  match rec.value{
+   RelativeValue::Route{binding,..}=>{if binding.cluster_incarnation!=cluster||binding.group_id!=group{return Err(invalid("snapshot archive route scope mismatch"))}assign(&mut scope.route,binding)?;},
+   RelativeValue::ReceiptBudget(v)=>assign(&mut scope.budget,v)?,
+   RelativeValue::ArchiveRoot(v)=>assign(&mut scope.root,v)?,
+   RelativeValue::ArchiveRetention(v)=>assign(&mut scope.policy,v)?,
+   RelativeValue::ArchiveTransfer(v)=>assign(&mut scope.transfer,v)?,
+   RelativeValue::Receipt(receipt)=>{
+    let receipt_budget=scope.budget.as_ref().ok_or_else(||invalid("hot receipt lacks original committed budget"))?;
+    let actual=state_model::decode_operation_receipt(v,receipt_budget.max_receipt_payload as usize,receipt_budget.max_roster_anchors as usize).map_err(err)?;
+    if receipt!=actual{return Err(invalid("hot receipt differs under committed budget"))}
+    let size=state_model::operation_receipt_storage_bytes(&rec.scope_id,&receipt,receipt_budget.max_receipt_payload as usize).map_err(err)?;
+    let key=state_model::receipt_key(1,&rec.scope_id,receipt.operation_id().map_err(err)?).map_err(err)?;
+    if key.get(9..)!=Some(k)||size!=u64::try_from(k.len().checked_add(v.len()).and_then(|n|n.checked_add(9)).ok_or_else(||invalid("hot receipt byte overflow"))?).map_err(err)?{return Err(invalid("hot receipt exact stored identity differs"))}
+    scope.count=scope.count.checked_add(1).ok_or_else(||invalid("hot receipt count overflow"))?;
+    scope.bytes=scope.bytes.checked_add(size).ok_or_else(||invalid("hot receipt bytes overflow"))?;
+    usage.hot_records=usage.hot_records.checked_add(1).ok_or_else(||invalid("global hot receipt count overflow"))?;
+    usage.hot_bytes=usage.hot_bytes.checked_add(size).ok_or_else(||invalid("global hot receipt byte overflow"))?;
+    if usage.hot_records>budget.max_hot_records||usage.hot_bytes>budget.max_hot_bytes||scope.count>receipt_budget.used_count||scope.bytes>receipt_budget.used_bytes{return Err(invalid("snapshot archive proof hot roster capacity"))}
+    hot_row_hashes.push(hot_row_digest(k,v));
+   },_=>()
+  }Ok(())
+ })?;
+ let mut digest=Sha256::new();digest.update(b"PANGROVA-SNAPSHOT-ARCHIVE-SCOPE-ROSTER-V1\0");digest.update(manifest_sha256);
+ for(id,scope)in &map{
+  let route=scope.route.as_ref().ok_or_else(||invalid("snapshot archive scope missing original route"))?;
+  let current=scope.budget.as_ref().ok_or_else(||invalid("snapshot archive scope missing original budget"))?;
+  let policy=scope.policy.as_ref().ok_or_else(||invalid("snapshot archive scope missing original policy"))?;
+  let root=scope.root.as_ref().ok_or_else(||invalid("snapshot archive scope missing original root"))?;
+  let transfer=scope.transfer.as_ref().ok_or_else(||invalid("snapshot archive scope missing original transfer"))?;
+  let limits=policy.limits(current).map_err(err)?;
+  if root.scope_id!=*id||policy.scope_id!=*id||transfer.scope_id!=*id||transfer.cluster_incarnation!=cluster||scope.count!=current.used_count||scope.bytes!=current.used_bytes{return Err(invalid("snapshot archive scope or complete hot roster mismatch"))}
+  if let Some(index)=&root.index{transfer.namespace.require_index_ref(cluster,id,transfer.prior_committed_sequence().map_err(err)?,&index.object,limits.max_object_bytes).map_err(err)?;}
+  let commitment=root.commitment(limits).map_err(err)?;
+  if transfer.active.as_ref().is_some_and(|a|a.root_commitment!=commitment){return Err(invalid("snapshot current archive transfer differs from root"))}
+  provider.require_current_scope(route,root,manifest_sha256,last.ok_or_else(||invalid("scope has no full applied boundary"))?).map_err(err)?;
+  digest.update((id.len() as u64).to_be_bytes());digest.update(id);digest.update(commitment);digest.update(scope.count.to_be_bytes());digest.update(scope.bytes.to_be_bytes());
+ }
+ usage.scopes=u64::try_from(map.len()).map_err(err)?;
+ source.seek(SeekFrom::Start(0))?;
+ let mut checked=0u64;
+ read_snapshot(&mut *source,&manifest,cluster,group,snapshot_limits,validator,|f,k,v|{
+  let rec=record(f,k,v,last,max_receipt,max_anchors).map_err(err)?;
+  let RelativeValue::Receipt(receipt)=rec.value else{return Ok(())};
+  let expected=hot_row_hashes.get(usize::try_from(checked).map_err(err)?).ok_or_else(||invalid("hot receipt roster changed before original I/O"))?;
+  if *expected!=hot_row_digest(k,v){return Err(invalid("hot receipt exact bytes changed before original I/O"))}
+  let scope=map.get(&rec.scope_id).ok_or_else(||invalid("hot receipt scope changed during snapshot proof"))?;
+  let root=scope.root.as_ref().ok_or_else(||invalid("hot receipt root missing"))?;
+  let transfer=scope.transfer.as_ref().ok_or_else(||invalid("hot receipt transfer missing"))?;
+  let limits=scope.policy.as_ref().ok_or_else(||invalid("hot receipt policy missing"))?.limits(scope.budget.as_ref().ok_or_else(||invalid("hot receipt budget missing"))?).map_err(err)?;
+  let operation=receipt.operation_id().map_err(err)?;
+  let mut reader=ChargedReader{inner:provider,budget,usage:&mut usage};
+  let path=read_path(root,transfer,&rec.scope_id,operation,&mut reader,limits,PathReadLimits{max_page_reads:crate::authenticated_index::DEPTH+1,max_total_bytes:(crate::authenticated_index::DEPTH as u64+1)*MAX_PAGE_BYTES as u64}).map_err(err)?;
+  let proof=path.proof().map_err(err)?;
+  if lookup(root,&rec.scope_id,operation,ReceiptKind::of(&receipt),receipt.intent_sha256().map_err(err)?,Some(&proof),limits).map_err(err)?!=LookupDecision::ProvenNonmembership{return Err(invalid("snapshot hot operation already exists in immutable archive"))}
+  checked=checked.checked_add(1).ok_or_else(||invalid("checked hot roster overflow"))?;
+  Ok(())
+ })?;
+ if checked!=usage.hot_records{return Err(invalid("snapshot hot roster changed during archive proof"))}
+ // Revalidate the original role after all external reads, before handing a
+ // process-local certificate to the same actual selector owner.
+ for scope in map.values(){provider.require_current_scope(scope.route.as_ref().ok_or_else(||invalid("archive route absent"))?,scope.root.as_ref().ok_or_else(||invalid("archive root absent"))?,manifest_sha256,last.ok_or_else(||invalid("scope has no applied boundary"))?).map_err(err)?;}
+ let activation_scopes=map.into_values().map(|s|Ok((s.route.ok_or_else(||invalid("archive route absent"))?,s.root.ok_or_else(||invalid("archive root absent"))?))).collect::<io::Result<Vec<_>>>()?;
+ Ok(VerifiedSnapshotArchive{manifest_sha256,manifest,scope_roster_sha256:digest.finalize().into(),usage,activation_scopes})
+}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use crate::{command_model::{RenewalRejection,TypedResponse},snapshot_model::SnapshotWriter,storage_model::{MembershipLimits,PersistedMembership,PersistedStoredMembership},state_model::PersistedRenewalReceipt,immutable_root_ref::ObjectProvider};
+ use super::super::{index_pages::{prepare_page,verify_page_insert},retention::ArchiveGenesis,transfer::{ArchiveNamespace,SlotKind}};
+ fn t(s:i64)->InstantValue{InstantValue{epoch_second:s,nano:0}}
+ const SCOPE:&[u8]=b"scope";
+ const CLUSTER:&[u8]=b"cluster";
+ const GROUP:&[u8]=b"group";
+ fn route()->MetaScopeRoute{MetaScopeRoute{cluster_incarnation:CLUSTER.to_vec(),group_id:GROUP.to_vec(),scope_id:SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1}}
+ fn snapshot_limits()->SnapshotLimits{SnapshotLimits{membership:MembershipLimits{max_configs:2,max_voters_per_config:4,max_nodes:4,max_endpoint_bytes:128,max_payload_bytes:4096},supported_features:1|8,max_manifest_bytes:8192,max_records:64,max_stream_bytes:4*1024*1024,max_key_bytes:2048,max_value_bytes:131072}}
+ fn proof_budget()->SnapshotArchiveBudget{SnapshotArchiveBudget{max_scopes:2,max_hot_records:8,max_hot_bytes:65536,max_page_reads:16,max_page_bytes:2*1024*1024}}
+ fn receipt(op:&[u8])->OperationReceipt{OperationReceipt::Renewal(PersistedRenewalReceipt{response:TypedResponse::Rejected{operation_id:op.to_vec(),intent_sha256:[3;32],applied_revision:1,reason:RenewalRejection::Capacity},absolute_deadline:t(20)})}
+ fn object(path:String,bytes:&[u8])->ImmutableObjectRef{ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[7;32],object_key:path,version_id:"original-exact-fixture".to_owned(),size_bytes:bytes.len() as i64,content_sha256:sha(bytes)}}
+ #[derive(Default)]
+ struct Reader{pages:BTreeMap<String,(ImmutableObjectRef,Vec<u8>)>,reads:u64,checks:u64,deny_after:Option<u64>}
+ impl OriginalIndexReader for Reader{fn read_original(&mut self,o:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{self.reads+=1;let(expected,bytes)=self.pages.get(&o.object_key).ok_or(CodecError::Inconsistent)?;if expected!=o{return Err(CodecError::Inconsistent)}Ok(bytes.clone())}}
+ impl AuthorizedSnapshotArchiveReader for Reader{fn require_current_scope(&mut self,r:&MetaScopeRoute,root:&ArchiveRoot,_manifest:Hash,applied:PersistedLogId)->Result<(),CodecError>{self.checks+=1;if self.deny_after.is_some_and(|n|self.checks>n)||*r!=route()||root.scope_id!=SCOPE||applied!=(PersistedLogId{term:1,node_id:1,index:8}){return Err(CodecError::Inconsistent)}Ok(())}}
+ fn fixture(hot:&[&[u8]],archived:bool,foreign_namespace:bool)->(Vec<u8>,Vec<u8>,Reader){
+  let mut reader=Reader::default();
+  let ns=ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[7;32],key_prefix:"fixture/archive".to_owned()};
+  let mut genesis=ArchiveGenesis::new(CLUSTER.to_vec(),SCOPE.to_vec(),ns.clone(),t(100),1000,60000,1024*1024,8192).unwrap();
+  let mut budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:65536,used_count:0,used_bytes:0};
+  let lim=genesis.retention.limits(&budget).unwrap();
+  if archived{
+   let receipt=receipt(b"archived");let raw=receipt.encode(lim.max_receipt_payload).unwrap();
+   let chunk=object(ns.key(CLUSTER,SCOPE,1,SlotKind::Receipt).unwrap(),&raw);
+   let leaf=ArchiveLeaf{scope_id:SCOPE.to_vec(),operation_id:b"archived".to_vec(),kind:ReceiptKind::RenewOwned,intent_sha256:[3;32],absolute_deadline:t(20),applied_revision:1,object:chunk,offset:0,length:raw.len() as u64,receipt_sha256:sha(&raw)};
+   let path=read_path(&genesis.root,&genesis.transfer,SCOPE,b"archived",&mut reader,lim,PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();
+   let page=prepare_page(&genesis.root,&path,&leaf,lim).unwrap();
+   let index=object(ns.key(CLUSTER,SCOPE,1,SlotKind::Index).unwrap(),&page);
+   genesis.root=verify_page_insert(&genesis.root,&path,&leaf,&raw,index.clone(),&page,fixture_coverage(&leaf.object,&index,lim),lim).unwrap().next;
+   reader.pages.insert(index.object_key.clone(),(index,page));
+   genesis.transfer.highwater=1;
+   if foreign_namespace{genesis.transfer.namespace.scope_sha256=[8;32];}
+  }
+  reader.reads=0;
+  let mut rows=Vec::new();
+  for op in hot{
+   let v=receipt(op);
+   budget=budget.admit_encoded_bytes(state_model::operation_receipt_storage_bytes(SCOPE,&v,budget.max_receipt_payload as usize).unwrap()).unwrap().unwrap();
+   rows.push((SnapshotFamily::Auxiliary,state_model::receipt_key(1,SCOPE,op).unwrap(),v.encode(budget.max_receipt_payload as usize).unwrap()));
+  }
+  for(k,v)in [
+   (state_model::route_key(1,SCOPE).unwrap(),state_model::encode_route(&route(),1,1).unwrap()),
+   (state_model::receipt_budget_key(1,SCOPE).unwrap(),budget.encode(8).unwrap()),
+   (state_model::clock_key(1,SCOPE).unwrap(),state_model::encode_clock(t(100),1).unwrap()),
+   (state_model::archive_root_key(1,SCOPE).unwrap(),genesis.root.encode(8,lim).unwrap()),
+   (state_model::archive_retention_key(1,SCOPE).unwrap(),genesis.retention.encode(8).unwrap()),
+   (state_model::archive_transfer_key(1,SCOPE).unwrap(),genesis.transfer.encode(8,lim.max_object_bytes).unwrap()),
+   (state_model::archive_safety_key(1,SCOPE).unwrap(),genesis.barrier.encode(8,lim.max_object_bytes).unwrap()),
+  ]{rows.push((SnapshotFamily::State,k,v));}
+  rows.sort_by(|a,b|(a.0,&a.1).cmp(&(b.0,&b.1)));
+  let limits=snapshot_limits();
+  let mut writer=SnapshotWriter::new(Vec::new(),limits);
+  for(f,k,v)in rows{writer.push(f,&k[9..],&v,&mut |f,k,v|state_model::validate_relative_record(f==SnapshotFamily::Auxiliary,k,v,32768,8).map(|r|r.required_features)).unwrap();}
+  let(content,metadata)=writer.finish().unwrap();
+  let manifest=SnapshotManifest{cluster_incarnation:CLUSTER.to_vec(),group_id:GROUP.to_vec(),last_applied:Some(PersistedLogId{term:1,node_id:1,index:8}),membership:PersistedStoredMembership{log_id:None,membership:PersistedMembership{configs:vec![],nodes:vec![]}},content:metadata};
+  (manifest.encode(limits).unwrap(),content,reader)
+ }
+ fn verify(manifest:&[u8],content:&[u8],reader:&mut Reader,budget:SnapshotArchiveBudget)->io::Result<VerifiedSnapshotArchive>{
+  verify_hot_archive_disjoint(&mut io::Cursor::new(content),manifest,CLUSTER,GROUP,snapshot_limits(),32768,8,budget,reader)
+ }
+ #[test]fn exact_hot_roster_disjoint_and_manifest_binding(){
+  let(m,c,mut p)=fixture(&[b"live-a",b"live-b"],true,false);
+  let proof=verify(&m,&c,&mut p,proof_budget()).unwrap();
+  assert_eq!(proof.usage().hot_records,2);assert_eq!(proof.usage().scopes,1);assert_eq!(proof.usage().page_reads,2);assert_eq!(p.reads,2);assert_eq!(p.checks,2);
+  proof.require_manifest(&m,snapshot_limits()).unwrap();
+  let mut changed=SnapshotManifest::decode(&m,snapshot_limits()).unwrap();changed.last_applied.as_mut().unwrap().node_id=2;
+  assert!(proof.require_manifest(&changed.encode(snapshot_limits()).unwrap(),snapshot_limits()).is_err());
+  assert_eq!(proof.consume_for_selector(&m,snapshot_limits(),&mut p).unwrap().hot_records,2);assert_eq!(p.checks,3);
+  let(m,c,mut p)=fixture(&[b"live"],false,false);let proof=verify(&m,&c,&mut p,proof_budget()).unwrap();assert_eq!(proof.usage().page_reads,0);assert_eq!(p.reads,0);
+ }
+ #[test]fn duplicate_known_archived_op_never_activates(){
+  let(m,c,mut p)=fixture(&[b"archived"],true,false);
+  let error=verify(&m,&c,&mut p,proof_budget()).unwrap_err();
+  assert!(error.to_string().contains("already exists"));assert_eq!(p.reads,1);
+ }
+ #[test]fn global_budget_missing_provider_bad_namespace_and_changed_stream_fail_before_publication(){
+  let(m,c,mut p)=fixture(&[b"live-a",b"live-b"],true,false);
+  let error=verify(&m,&c,&mut p,SnapshotArchiveBudget{max_page_reads:1,..proof_budget()}).unwrap_err();assert!(error.to_string().contains("Bounds"));assert_eq!(p.reads,1);
+  let(m,c,mut p)=fixture(&[b"live"],true,false);p.pages.clear();assert!(verify(&m,&c,&mut p,proof_budget()).is_err());assert_eq!(p.reads,1);
+  let(m,c,mut p)=fixture(&[b"live"],true,true);assert!(verify(&m,&c,&mut p,proof_budget()).is_err());assert_eq!(p.reads,0);assert_eq!(p.checks,0);
+  let(m,mut c,mut p)=fixture(&[b"live"],true,false);c[0]^=1;assert!(verify(&m,&c,&mut p,proof_budget()).is_err());assert_eq!(p.reads,0);assert_eq!(p.checks,0);
+  let(m,c,mut p)=fixture(&[b"live"],true,false);p.deny_after=Some(1);assert!(verify(&m,&c,&mut p,proof_budget()).is_err());assert_eq!(p.reads,1);assert_eq!(p.checks,2);
+ }
+ #[test]fn second_pass_replaced_hot_identity_never_opens_provider_and_selector_rechecks_role(){
+  struct Mutable{first:Vec<u8>,next:Vec<u8>,pass:u8,cursor:io::Cursor<Vec<u8>>}
+  impl Read for Mutable{fn read(&mut self,b:&mut[u8])->io::Result<usize>{self.cursor.read(b)}}
+  impl Seek for Mutable{fn seek(&mut self,pos:SeekFrom)->io::Result<u64>{self.pass+=1;self.cursor=io::Cursor::new(if self.pass==1{self.first.clone()}else{self.next.clone()});self.cursor.seek(pos)}}
+  let(m,c,mut p)=fixture(&[b"live-a"],true,false);let(_,different,_)=fixture(&[b"live-b"],true,false);
+  let mut input=Mutable{first:c,next:different,pass:0,cursor:io::Cursor::new(Vec::new())};
+  let error=verify_hot_archive_disjoint(&mut input,&m,CLUSTER,GROUP,snapshot_limits(),32768,8,proof_budget(),&mut p).unwrap_err();
+  assert!(error.to_string().contains("exact bytes changed before original I/O"));assert_eq!(p.reads,0);
+  let(m,c,mut p)=fixture(&[b"live-a"],true,false);p.deny_after=Some(2);
+  let proof=verify(&m,&c,&mut p,proof_budget()).unwrap();assert!(proof.consume_for_selector(&m,snapshot_limits(),&mut p).is_err());assert_eq!(p.checks,3);
+ }
+
+}

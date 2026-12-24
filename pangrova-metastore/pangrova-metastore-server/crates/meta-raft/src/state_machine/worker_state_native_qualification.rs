@@ -41,9 +41,8 @@ impl Fixture{
   let route=MetaScopeRoute{cluster_incarnation:placement.cluster_incarnation.clone(),group_id:placement.group_id.clone(),
    scope_id:worker_model::WORKER_REGISTRY_SCOPE.to_vec(),owner_epoch:1,directory_revision:1,authority_epoch:1};
   let membership=MembershipLimits{max_configs:4,max_voters_per_config:10,max_nodes:20,max_endpoint_bytes:128,max_payload_bytes:4096};
-  let supported_features=FEATURE_RENEW_OWNED|FEATURE_WORKER_REGISTRY|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::watch_model::FEATURE_WATCH_JOURNAL;
-  // The physical value quota must include the canonical entry envelope,
-  // not just the payload cap. Preserve the production admission check.
+  let supported_features=FEATURE_RENEW_OWNED|FEATURE_WORKER_REGISTRY|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT|meta_protocol::watch_model::FEATURE_WATCH_JOURNAL;
+  // The physical value quota includes the original canonical entry envelope.
   let entry=EntryLimits{max_entry_payload_bytes:6*1024*1024,max_command_bytes:5*1024*1024,membership,supported_features};
   let encoded_entry=entry.max_encoded_entry_bytes().unwrap();
   let batch=BatchLimits::new(256,2048,encoded_entry,64*1024*1024).unwrap();
@@ -98,7 +97,7 @@ impl Fixture{
   let e=EntryOf::<MetaConfig>{log_id:Self::log_id(index),payload:EntryPayload::Normal(c)};
   // Actual identical inner apply_one returns only after durable committed
   // GroupDb batch. This explicit test helper does not implement a second path.
-  let result=sm.read_qualification_core().qualification_apply_one(e).await.unwrap();
+  let result=sm.current_read_core().qualification_apply_one(e).await.unwrap();
   assert_eq!(sm.applied_state().await.unwrap().0,Some(Self::log_id(index)));result
  }
  fn generation(db:&GroupDb)->u64{state_model::decode_active_generation(&db.read(Family::HardState,ACTIVE_GENERATION_KEY).unwrap().unwrap()).unwrap()}

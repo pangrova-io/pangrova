@@ -77,10 +77,13 @@ pub fn stage(view:&ReadView<'_>,generation:u64,command:&TypedCommand,
     applied:PersistedLogId,previous_id:Option<PersistedLogId>,batch:&mut AtomicBatch,limits:ApplyLimits,snapshot_limits:meta_protocol::snapshot_model::SnapshotLimits)->io::Result<TypedResponse>{
     let revision=applied.index;let previous=previous_id.map(|v|v.index);
     limits.validate()?;
+    if let TypedCommand::RootActor(c)=command{return super::root_actor_apply::stage_root_actor(view,generation,previous,revision,c,batch);}
+    if let TypedCommand::SnapshotInstallGrant(c)=command{return super::snapshot_admin_apply::stage_grant(view,generation,previous_id,applied,c,batch,snapshot_limits.membership);}
+    if let TypedCommand::SnapshotArchiveAdminRole(c)=command{return super::snapshot_admin_apply::stage_role(view,generation,previous_id,applied,c,batch,snapshot_limits.membership);}
     if let TypedCommand::ArchiveControl(c)=command{return super::archive_control_apply::stage_archive_control(view,generation,previous_id,applied,c,batch,limits,snapshot_limits);}
     if let Some(response)=super::archive_admission_apply::gate_normal(view,generation,previous,revision,command,batch)?{return Ok(response)}
     match command {
-        TypedCommand::ArchiveControl(_)=>return Err(err("archive control unexpectedly entered normal planner")),
+        TypedCommand::ArchiveControl(_)|TypedCommand::RootActor(_)|TypedCommand::RootGenesis(_)|TypedCommand::RootGenesisReady(_)|TypedCommand::SnapshotInstallGrant(_)|TypedCommand::SnapshotArchiveAdminRole(_)=>return Err(err("control unexpectedly entered normal planner")),
         TypedCommand::Worker(cmd)=>super::worker_apply::stage_worker(view,generation,cmd,applied,previous_id,batch,
             super::worker_apply::WorkerApplyLimits{max_receipt_payload:limits.max_receipt_bytes}).map(TypedResponse::Worker),
         TypedCommand::RenewOwned(cmd)=>{
@@ -120,7 +123,7 @@ pub fn stage(view:&ReadView<'_>,generation:u64,command:&TypedCommand,
             if let Some(r)=&operation {
                 prior(r.applied_revision().map_err(ioerr)?,previous)?;
                 if r.operation_id().map_err(ioerr)?!=cmd.intent.operation_id.as_slice(){return Err(err("shared receipt key mismatch"))}
-                if let OperationReceipt::Worker(_)=r{
+                if matches!(r,OperationReceipt::Worker(_)|OperationReceipt::RootActor(_)){
                     if r.intent_sha256().map_err(ioerr)?==cmd.intent_sha256{return Err(err("shared receipt type differs for exact intent"))}
                     return Ok(TypedResponse::Rejected{operation_id:cmd.intent.operation_id.clone(),intent_sha256:cmd.intent_sha256,
                         applied_revision:revision,reason:RenewalRejection::Conflict});

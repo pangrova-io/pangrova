@@ -13,3 +13,10 @@ mod archive_apply;
 mod archive_control_apply;
 mod watch_stage;
 pub use archive_admission_apply::{decide_selected,OperationIdentity};
+
+mod root_actor_apply;
+
+pub mod root_genesis_apply;
+
+mod snapshot_admin_apply;
+pub use snapshot_admin_apply::{require_current_admin,AdminPreimages};

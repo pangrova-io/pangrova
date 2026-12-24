@@ -5,7 +5,7 @@
 use crate::{peer_service::{id,optional_id,vote,encode_id,encode_vote},peer_tls::PinnedPeerVerifier};
 use meta_protocol::{rpc as wire,state_model::GroupPlacementIdentity,storage_model::PersistedLogId};
 use meta_raft::{codec::{MetaConfig,encode_entry,stored_from_library},peer::{PeerFrameGuard,PeerRole},
-    node::PeerTransportLimits,state_machine::{SnapshotData,SnapshotTransferSource}};
+    node::PeerTransportLimits,state_machine::SnapshotData};
 use openraft::{RaftNetworkFactory,RaftNetworkV2,OptionalSend,entry::RaftEntry,
     impls::BasicNode,network::RPCOption,
     raft::{AppendEntriesRequest,AppendResult,AppendError,ConflictHint,VoteRequest,VoteResponse,SnapshotResponse},
@@ -21,6 +21,22 @@ use tokio_stream::wrappers::ReceiverStream;
 pub struct PeerEndpoint{
     pub local:GroupPlacementIdentity,pub remote:GroupPlacementIdentity,pub membership_log_id:PersistedLogId,pub remote_role:PeerRole,
     pub https_uri:String,pub dns_name:String,pub server_leaf_sha256:[u8;32],
+}
+/// One exact transport endpoint conversion for both the signed initial
+/// roster and actual current committed group descriptor. The caller holds
+/// original placement/process authority; this helper never mints it.
+pub fn descriptor_endpoint(descriptor:&meta_protocol::root_directory_model::GroupDescriptor,local:&GroupPlacementIdentity,target:u64)->io::Result<PeerEndpoint>{
+    descriptor.validate().map_err(|_|unavailable())?;
+    if target==local.node_id||descriptor.cluster_incarnation!=local.cluster_incarnation||descriptor.group_id!=local.group_id||
+        !descriptor.replica_nodes.iter().any(|n|&n.placement==local){return Err(unavailable())}
+    let peer=descriptor.replica_nodes.iter().find(|n|n.placement.node_id==target).ok_or_else(unavailable)?;
+    let endpoint=Endpoint::from_shared(peer.peer_endpoint.clone()).map_err(|_|unavailable())?;
+    let uri=endpoint.uri();
+    if uri.scheme_str()!=Some("https")||uri.path()!="/"||uri.query().is_some()||
+        uri.authority().is_none_or(|a|a.as_str().contains('@')){return Err(unavailable())}
+    let dns_name=uri.host().filter(|v|!v.is_empty()).ok_or_else(unavailable)?.to_owned();
+    Ok(PeerEndpoint{local:local.clone(),remote:peer.placement.clone(),membership_log_id:descriptor.membership_log_id,
+        remote_role:if peer.voter{PeerRole::Voter}else{PeerRole::Learner},https_uri:peer.peer_endpoint.clone(),dns_name,server_leaf_sha256:peer.peer_certificate_sha256})
 }
 /// Return only current trusted committed directory assignment, never an
 /// unverified redirect. Availability of local exact revision is required.
@@ -65,7 +81,45 @@ fn wire_route(e:&PeerEndpoint)->wire::PeerRoute{
         sender_storage_generation:Some(e.local.storage_generation),target_storage_generation:Some(e.remote.storage_generation),
         membership_revision:Some(e.membership_log_id.index)}
 }
+impl<R> Clone for PeerNetworkFactory<R>{
+    fn clone(&self)->Self{Self{settings:self.settings.clone()}}
+}
 impl<R:PeerEndpointResolver> PeerNetworkFactory<R>{
+    /// Exact same trusted directory/connection verifier as Raft transport.
+    /// A root bootstrap collector does not construct a second TLS policy.
+    pub async fn collect_root_genesis_applied(&self,remote:&meta_protocol::root_directory_model::ReplicaNode,
+        expected_membership:meta_protocol::storage_model::PersistedLogId,signed:[u8;32],genesis:[u8;32],membership:[u8;32],
+        genesis_id:meta_protocol::storage_model::PersistedLogId,end:Instant)
+        ->io::Result<meta_protocol::root_genesis::RootGenesisAppliedAck>{
+        if !remote.voter||remote.placement.node_id==self.settings.local.node_id{return Err(unavailable())}
+        let mut connection=PeerConnection{settings:self.settings.clone(),target:remote.placement.node_id,membership_address:remote.peer_endpoint.clone(),channel:None};
+        tokio::time::timeout_at(end,async{
+            let (endpoint,mut client)=connection.client().await?;
+            if endpoint.remote!=remote.placement||endpoint.remote_role!=PeerRole::Voter||endpoint.membership_log_id!=expected_membership||
+                endpoint.server_leaf_sha256!=remote.peer_certificate_sha256{return Err(unavailable())}
+            let route=wire_route(&endpoint);
+            let mut req=tonic::Request::new(wire::PeerRootGenesisAppliedRequest{route:Some(route.clone()),
+                signed_manifest_sha256:signed.to_vec(),root_genesis_sha256:genesis.to_vec(),initial_membership_sha256:membership.to_vec(),
+                genesis_committed_at:Some(crate::peer_service::encode_id(meta_raft::codec::log_to_library(genesis_id)))});
+            req.set_timeout(remaining(end)?);
+            let ack=client.read_root_genesis_applied(req).await.map_err(|_|unavailable())?.into_inner();
+            connection.require_current(&endpoint).await?;remaining(end)?;
+            let reverse=wire::PeerRoute{cluster_incarnation:route.cluster_incarnation,group_id:route.group_id,
+                sender_node_id:route.target_node_id,target_node_id:route.sender_node_id,sender_storage_generation:route.target_storage_generation,
+                target_storage_generation:route.sender_storage_generation,membership_revision:route.membership_revision};
+            let decode_id=|v:Option<wire::RaftLogId>|->io::Result<meta_protocol::storage_model::PersistedLogId>{
+                Ok(meta_raft::codec::log_from_library(&crate::peer_service::id(required(v)?).map_err(|_|unavailable())?))
+            };
+            if ack.reversed_route!=Some(reverse)||ack.process_incarnation!=remote.process_incarnation||ack.peer_certificate_sha256!=remote.peer_certificate_sha256||
+                ack.signed_manifest_sha256!=signed||ack.root_genesis_sha256!=genesis||ack.initial_membership_sha256!=membership||
+                decode_id(ack.initial_membership_log_id)?!=expected_membership||decode_id(ack.genesis_committed_at)?!=genesis_id{return Err(unavailable())}
+            let applied=decode_id(ack.applied)?;
+            if !genesis_id.at_or_before(applied){return Err(unavailable())}
+            Ok(meta_protocol::root_genesis::RootGenesisAppliedAck{node_id:remote.placement.node_id,storage_generation:remote.placement.storage_generation,
+                process_incarnation:remote.process_incarnation.clone(),peer_certificate_sha256:remote.peer_certificate_sha256,
+                signed_manifest_sha256:signed,root_genesis_sha256:genesis,initial_membership_sha256:membership,genesis_applied:genesis_id,local_applied:applied})
+        }).await.map_err(|_|unavailable())?
+    }
     pub fn new(local:GroupPlacementIdentity,resolver:R,roots:Arc<RootCertStore>,provider:Arc<CryptoProvider>,
         identity:Identity,guard:PeerFrameGuard,limits:PeerTransportLimits,connect_timeout:Duration,permits:Arc<Semaphore>)->io::Result<Self>{
         local.encode().map_err(|_|unavailable())?;
@@ -163,7 +217,7 @@ impl<R:PeerEndpointResolver> PeerConnection<R>{
         let permit=self.settings.permits.clone().acquire_owned().await.map_err(stream_error)?;
         let meta=snapshot.meta;
         let mut source=tokio::task::spawn_blocking(move||{let _permit=permit;
-            SnapshotTransferSource::prepare(snapshot.snapshot,limits.snapshot.max_stream_bytes,limits.max_chunk_bytes)
+            snapshot.snapshot.prepare_transfer(limits.snapshot.max_stream_bytes,limits.max_chunk_bytes)
         }).await.map_err(stream_error)?.map_err(stream_error)?;
         let header=wire::PeerSnapshotHeader{route:Some(wire_route(&endpoint)),vote:Some(encode_vote(leader)),last_log_id:meta.last_log_id.map(encode_id),
             canonical_stored_membership:stored_from_library(&meta.last_membership).encode(limits.snapshot.membership).map_err(stream_error)?,

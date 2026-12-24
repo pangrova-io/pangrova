@@ -43,7 +43,7 @@ struct Inner<C: RaftTypeConfig, K> {
     db: GroupDb, codec: K, limits: StoreLimits, permits: Arc<Semaphore>,
     // One ordered local storage submission gate. The sequence invalidates buffered
     // replication pages after destructive changes; it is not a persisted Raft epoch.
-    live:OnceLock<crate::live_horizon::LiveHorizon>, gate: Mutex<u64>, delivery_epoch: AtomicU64, writer: Arc<tokio::sync::Mutex<()>>, _type: PhantomData<C>,
+    live:OnceLock<crate::live_horizon::LiveHorizon>, gate: Mutex<u64>, delivery_epoch: AtomicU64, retained_root_bytes:AtomicU64, writer: Arc<tokio::sync::Mutex<()>>, _type: PhantomData<C>,
 }
 pub struct StoreAdapter<C: RaftTypeConfig,K>(Arc<Inner<C,K>>);
 /// Reader handles have no mutation trait or public access to the write owner.
@@ -98,10 +98,47 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
         }
         Ok(m)
     }
+    fn unreleased_root(&self,v:&ReadView<'_>)->io::Result<Option<meta_protocol::root_genesis::RootGenesisCommitment>>{
+        let Some(raw)=v.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(ioerr)?else{return Ok(None)};
+        let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw)
+            .map_err(|_|{self.db.quarantine();err("invalid durable root retention commitment")})?;
+        Ok(marker.retention_released.is_none().then_some(marker))
+    }
+    fn root_count(&self,m:&Meta<C>)->io::Result<u64>{
+        if m.purged.is_some()||m.first.as_ref().is_some_and(|f|f.index()!=0){
+            return self.corrupt("unreleased root lost original log prefix")
+        }
+        m.last.as_ref().map_or(Ok(0),|l|l.index().checked_add(1).ok_or_else(||err("root retained count overflow")))
+    }
+    fn root_capacity(&self,marker:&meta_protocol::root_genesis::RootGenesisCommitment,count:u64,bytes:u64)->io::Result<()>{
+        super::retention::require_hard(count,bytes,marker.unreleased_max_log_entries,marker.unreleased_max_log_bytes)
+    }
+    fn retained_range_bytes(&self,v:&ReadView<'_>,start:u64,tail:u64)->io::Result<u64>{
+        let started=Instant::now();let end=self.end_key(tail);let key=self.key(start);
+        let mut cursor=v.log_cursor(ScanStart::Inclusive(&key),Some(&end)).map_err(ioerr)?;
+        let mut next=Some(start);let mut bytes=0u64;
+        loop{
+            if started.elapsed()>=self.limits.recovery_timeout{return Err(err("root truncate exact byte scan deadline"))}
+            let page=cursor.next_page(self.limits.page_entries,self.limits.page_bytes).map_err(ioerr)?;
+            for row in page.records{
+                let Some(index)=next else{return self.corrupt("root truncate range overflow")};
+                if index>tail||row.key!=self.key(index){return self.corrupt("root truncate range missing or malformed")}
+                self.decode_entry(&row.value,index)?;
+                let charge=u64::try_from(row.key.len().checked_add(row.value.len()).ok_or_else(||err("root retained row byte overflow"))?).map_err(ioerr)?;
+                bytes=bytes.checked_add(charge).ok_or_else(||err("root retained byte overflow"))?;
+                next=index.checked_add(1);
+            }
+            if !page.has_more{
+                if next!=tail.checked_add(1){return self.corrupt("root truncate range incomplete")}
+                return Ok(bytes)
+            }
+        }
+    }
     fn verify_recovery(&self)->io::Result<()> {
         let started=Instant::now();
         let v=self.db.read_view().map_err(ioerr)?;
         let m=self.meta(&v)?;
+        let root=self.unreleased_root(&v)?;let mut root_bytes=0u64;
         if let (Some(f),Some(l))=(&m.first,&m.last) {
             let mut next=Some(f.index());
             let mut previous=m.purged.clone();
@@ -112,6 +149,10 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
                 for row in page.records {
                     let Some(i)=next else {return self.corrupt("extra durable entry beyond maximum index");};
                     if i>l.index() || row.key!=self.key(i) {return self.corrupt("hole or malformed key during recovery");}
+                    if root.is_some(){
+                        let charge=u64::try_from(row.key.len().checked_add(row.value.len()).ok_or_else(||err("root retained row byte overflow"))?).map_err(ioerr)?;
+                        root_bytes=root_bytes.checked_add(charge).ok_or_else(||err("root retained byte overflow"))?;
+                    }
                     let id=self.decode_entry(&row.value,i)?.log_id();
                     if previous.as_ref().is_some_and(|old|!follows(old,&id)){return self.corrupt("descending advanced LogId during recovery");}
                     previous=Some(id);
@@ -136,6 +177,10 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
             // A snapshot may legitimately put committed outside the retained
             // interval. Cross-check against the actual state-machine checkpoint
             // and wait_for_recovery in the lifecycle owner, not this log adapter.
+        }
+        if let Some(marker)=root{
+            self.root_capacity(&marker,self.root_count(&m)?,root_bytes)?;
+            self.retained_root_bytes.store(root_bytes,Ordering::Release);
         }
         self.vote()?;
         if started.elapsed()>=self.limits.recovery_timeout {return self.corrupt("durable log recovery scan timed out");}
@@ -219,7 +264,7 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> StoreAdapter<C,K> {
             codec.max_encoded_vote_bytes()?,markers.map(|m|codec.marker_key(m)),codec.log_key(0).len(),
             codec.log_end().len(),limits.max_entries,limits.max_bytes,limits.page_entries,limits.page_bytes).map_err(ioerr)?;
         db.claim_log_owner().map_err(ioerr)?;
-        let this=Self(Arc::new(Inner{db,codec,limits,permits,live:OnceLock::new(),gate:Mutex::new(0),delivery_epoch:AtomicU64::new(0),writer:Arc::new(tokio::sync::Mutex::new(())),_type:PhantomData}));
+        let this=Self(Arc::new(Inner{db,codec,limits,permits,live:OnceLock::new(),gate:Mutex::new(0),delivery_epoch:AtomicU64::new(0),retained_root_bytes:AtomicU64::new(0),writer:Arc::new(tokio::sync::Mutex::new(())),_type:PhantomData}));
         if let Err(e)=this.run(|s,_|s.verify_recovery()).await {this.0.db.quarantine();return Err(e);}
 
         Ok(this)
@@ -264,6 +309,50 @@ impl StoreAdapter<crate::codec::MetaConfig,super::CanonicalLogCodec> {
     }
 }
 impl StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
+    /// Recover an uncertain original bootstrap control proposal only from
+    /// the real retained typed log and applied marker. A current leader
+    /// may not submit a second Genesis/Ready while the original remains
+    /// unresolved, even if a later collector has a different Ack roster.
+    pub(crate) async fn require_no_unresolved_root_control(&self,command:&meta_protocol::command_model::TypedCommand)->io::Result<()>{
+        use meta_protocol::command_model::TypedCommand;
+        let genesis=matches!(command,TypedCommand::RootGenesis(_));
+        if !genesis&&!matches!(command,TypedCommand::RootGenesisReady(_)){return Ok(())}
+        self.0.run(move|s,_|{
+            use openraft::entry::EntryPayload;
+            let view=s.db.read_view().map_err(ioerr)?;
+            let Some(marker)=s.unreleased_root(&view)?else{return Err(err("root bootstrap original retention marker unavailable"))};
+            if (genesis&&marker.committed_at.is_some())||(!genesis&&marker.ready.is_some()){
+                return Err(err("original root bootstrap control already applied; inspect durable marker"))
+            }
+            let m=s.meta(&view)?;s.root_count(&m)?;
+            let mut cursor=view.log_cursor(ScanStart::Beginning,None).map_err(ioerr)?;let started=Instant::now();
+            loop{
+                if started.elapsed()>=s.limits.recovery_timeout{return Err(err("original root control lookup deadline"))}
+                let page=cursor.next_page(s.limits.page_entries,s.limits.page_bytes).map_err(ioerr)?;
+                for row in page.records{
+                    let index=u64::from_be_bytes(row.key.as_slice().try_into().map_err(|_|err("root control retained key malformed"))?);
+                    let entry=s.decode_entry(&row.value,index)?;
+                    let same=match entry.payload{
+                        EntryPayload::Normal(TypedCommand::RootGenesis(_))=>genesis,
+                        EntryPayload::Normal(TypedCommand::RootGenesisReady(_))=>!genesis,
+                        _=>false,
+                    };
+                    if same{return Err(err("original root bootstrap control retained with unresolved outcome; observe marker, do not reissue"))}
+                }
+                if !page.has_more{return Ok(())}
+            }
+        }).await
+    }
+    pub(crate) async fn unreleased_root_capacity(&self)->io::Result<Option<(u64,u64,u64,u64)>>{
+        self.0.run(|s,_|{
+            let view=s.db.read_view().map_err(ioerr)?;
+            let Some(marker)=s.unreleased_root(&view)?else{return Ok(None)};
+            let meta=s.meta(&view)?;let used=s.root_count(&meta)?;
+            let bytes=s.retained_root_bytes.load(Ordering::Acquire);
+            s.root_capacity(&marker,used,bytes)?;
+            Ok(Some((used,bytes,marker.unreleased_max_log_entries,marker.unreleased_max_log_bytes)))
+        }).await
+    }
     pub(crate) async fn verify_startup_state(&self,state:&crate::state_machine::StartupStateReader)
         ->io::Result<super::StartupRelation>{
         let applied=state.applied_for(self.0.0.db.clone()).await?;
@@ -436,6 +525,10 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
                 let _guard=s.gate.lock().map_err(|_|{s.db.quarantine();err("log submission gate poisoned")})?;
                 let v=s.db.read_view().map_err(ioerr)?;
                 let mut m=s.meta(&v)?;let mut b=s.batch();
+                let root=s.unreleased_root(&v)?;
+                let mut root_bytes=s.retained_root_bytes.load(Ordering::Acquire);
+                if let Some(marker)=&root{s.root_capacity(marker,s.root_count(&m)?,root_bytes)?;}
+
                 let mut previous:Option<LogIdOf<C>>=None;
                 for (id,bytes) in records {
                     let i=id.index();
@@ -451,6 +544,13 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
                         continue;
                     }
                     if let Some(l)=m.last.as_ref().or(m.purged.as_ref()) {if !follows(l,&id){return Err(err("append would create a log hole or descending advanced LogId"));}}
+                    if let Some(marker)=&root{
+                        let count=i.checked_add(1).ok_or_else(||err("root retained count overflow"))?;
+                        if m.first.is_none()&&i!=0{return s.corrupt("unreleased root initial log must begin at index zero")}
+                        let charge=u64::try_from(bytes.len().checked_add(8).ok_or_else(||err("root retained row byte overflow"))?).map_err(ioerr)?;
+                        root_bytes=root_bytes.checked_add(charge).ok_or_else(||err("root retained bytes overflow"))?;
+                        s.root_capacity(marker,count,root_bytes)?;
+                    }
                     b.put(Family::RaftLog,&s.key(i),&bytes).map_err(ioerr)?;
                     if m.first.is_none(){m.first=Some(id.clone());}
                     m.last=Some(id);
@@ -458,7 +558,9 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
                 if previous.is_none(){return Ok(());}
                 s.set_id(&mut b,Marker::First,m.first.as_ref())?;
                 s.set_id(&mut b,Marker::Last,m.last.as_ref())?;
-                s.commit(b)
+                s.commit(b)?;
+                if root.is_some(){s.retained_root_bytes.store(root_bytes,Ordering::Release);}
+                Ok(())
             })();
             callback.io_completed(result.as_ref().map(|_|()).map_err(ioerr));
             result
@@ -480,6 +582,11 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
             }
             let first=m.first.as_ref().expect("anchor validated").index();
             let start=last.as_ref().and_then(|l|l.index().checked_add(1)).unwrap_or(0).max(first);
+            let root=s.unreleased_root(&v)?;
+            let remaining_root_bytes=if root.is_some(){
+                let removed=s.retained_range_bytes(&v,start,tail.index())?;
+                Some(s.retained_root_bytes.load(Ordering::Acquire).checked_sub(removed).ok_or_else(||err("root retained byte accounting underflow"))?)
+            }else{None};
             if start<=first {m.first=None;m.last=None;}
             else {
                 let e=s.read_entry(&v,start-1)?.log_id();
@@ -488,13 +595,19 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
             }
             let mut b=s.batch();b.delete_log_range(&s.key(start),&s.end_key(u64::MAX)).map_err(ioerr)?;
             s.set_id(&mut b,Marker::First,m.first.as_ref())?;s.set_id(&mut b,Marker::Last,m.last.as_ref())?;
-            s.fencing_commit(epoch,b)
+            s.fencing_commit(epoch,b)?;
+            if let Some(bytes)=remaining_root_bytes{s.retained_root_bytes.store(bytes,Ordering::Release);}
+            Ok(())
         }).await
     }
     async fn purge(&mut self,id:LogIdOf<C>)->io::Result<()> {
         self.run_write(move|s,epoch|{
             s.live_id(&id)?;
             let v=s.db.read_view().map_err(ioerr)?;let mut m=s.meta(&v)?;
+            if let Some(raw)=v.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(ioerr)?{
+                let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(ioerr)?;
+                if marker.retention_released.is_none(){return Err(err("initial root all-voter genesis retention barrier"))}
+            }
             if let Some(p)=&m.purged {if id.index()<p.index(){return Err(err("purge moves backwards"));}if id.index()==p.index(){return if id==*p {Ok(())}else{Err(err("purge boundary log id mismatch"))};}if id<=*p{return Err(err("purge moves backwards in advanced LogId order"));}}
             if let (Some(f),Some(l))=(&m.first,&m.last) {
                 if id.index()>=f.index() && id.index()<=l.index() && s.read_entry(&v,id.index())?.log_id()!=id {return Err(err("purge boundary log id mismatch"));}
