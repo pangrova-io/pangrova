@@ -68,8 +68,15 @@ final class JdbcSourceExactClosures {
     static void enrollExtent(Connection connection, SourceCatalogDeployment deployment,
             SourcePublicationReservation reservation) throws SQLException {
         requireTransaction(connection);
-        requireReservation(connection, deployment, reservation);
-        JdbcLanceBlobExtentParents.originalLegacyOrigins(connection, reservation);
+        String inheritance = requireReservation(connection, deployment, reservation);
+        if (inheritance.isEmpty() || !sameMembership(inheritance, baseMembership(reservation))) {
+            throw new IllegalArgumentException("Original extent enrollment requires its exact APPEND ancestry");
+        }
+        if (JdbcLanceBlobExtentParents.originalIsExtent(connection, reservation)) {
+            JdbcLanceBlobExtentParents.original(connection, reservation);
+        } else {
+            JdbcLanceBlobExtentParents.originalLegacyOrigins(connection, reservation);
+        }
         if (enrolledExtent(connection, reservation)) return;
         try (var insert = connection.prepareStatement("""
                 INSERT INTO managed_source_exact_closure_intents

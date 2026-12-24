@@ -40,6 +40,17 @@ final class LanceManagedBlobDeclaration {
                 remaining, 8 * MIB, 16 * MIB, 16);
     }
 
+    /** Only a separately qualified original typed owner may use a bounded delta, never a larger batch. */
+    static org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits extentSqlLimits(long acceptedRows) {
+        long remaining = Math.min(org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_ROWS,
+                (1L << 32) - acceptedRows);
+        if (acceptedRows <= 0 || remaining <= 0) {
+            throw new IllegalArgumentException("Managed Blob extent reached its original total row budget");
+        }
+        return new org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits(
+                remaining, 8 * MIB, 16 * MIB, 16);
+    }
+
     static boolean declared(Map<String, String> properties) {
         return properties.keySet().stream().anyMatch(key -> key.startsWith("lance.blob."));
     }

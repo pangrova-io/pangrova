@@ -93,10 +93,20 @@ final class NativeOutputAllocationValidation {
             throw mismatch();
         }
         var accepted = handle.acceptedWriteBaseSnapshot();
+        if (handle.acceptedWriteBaseExtent() && (accepted.isEmpty() || !binding.hasOriginalInputAllocation()
+                || binding.hasOrdinaryFile()
+                || binding.getOperation() != org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                || binding.getOriginalInputAllocation().hasRetainedMedia()
+                || binding.getOriginalInputAllocation().hasRetainedFile())) {
+            throw mismatch();
+        }
         if (binding.hasBaseSnapshot() != accepted.isPresent()
                 || (accepted.isPresent()
-                        && !org.pangrova.protocol.source.SourceSnapshotCodec.encode(
+                        && !(handle.acceptedWriteBaseExtent()
+                                ? org.pangrova.protocol.source.SourceSnapshotCodec.encodeExtent(
                                         accepted.orElseThrow(), binding.getCatalog())
+                                : org.pangrova.protocol.source.SourceSnapshotCodec.encode(
+                                        accepted.orElseThrow(), binding.getCatalog()))
                                 .equals(binding.getBaseSnapshot()))) {
             throw mismatch();
         }

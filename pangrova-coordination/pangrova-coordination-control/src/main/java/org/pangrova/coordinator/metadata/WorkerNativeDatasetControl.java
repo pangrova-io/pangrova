@@ -3710,6 +3710,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     .setManifestRelativePath(reservation.manifestRelativePath())
                     .setExactRevisionScopeSha256(ByteString.copyFrom(
                             java.util.HexFormat.of().parseHex(reservation.exactRevisionScopeSha256())));
+            if (binding.getLance().hasBaseSnapshot()
+                    && binding.getLance().getBaseSnapshot().getClosureProfileValue() != 0) {
+                throw new IllegalArgumentException("Typed extent must use its original Blob stage preparation");
+            }
             reservation.baseSnapshot().ifPresent(base -> allocation.setBaseSnapshot(
                     org.pangrova.protocol.source.SourceSnapshotCodec.encode(base, binding.getLance().getCatalog())));
             var request = PrepareDistributedWriteRequest.newBuilder().setSecurity(security).setOutputBinding(binding)
@@ -3789,8 +3793,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var acceptedBase = output.acceptedWriteBaseSnapshot();
             if ((base > 0) != acceptedBase.isPresent()
                     || binding.getLance().hasBaseSnapshot() != acceptedBase.isPresent()
-                    || (acceptedBase.isPresent() && !org.pangrova.protocol.source.SourceSnapshotCodec.encode(
-                            acceptedBase.orElseThrow(), binding.getLance().getCatalog())
+                    || (acceptedBase.isPresent() && !(output.acceptedWriteBaseExtent()
+                            ? org.pangrova.protocol.source.SourceSnapshotCodec.encodeExtent(
+                                    acceptedBase.orElseThrow(), binding.getLance().getCatalog())
+                            : org.pangrova.protocol.source.SourceSnapshotCodec.encode(
+                                    acceptedBase.orElseThrow(), binding.getLance().getCatalog()))
                             .equals(binding.getLance().getBaseSnapshot()))) {
                 throw new IllegalArgumentException("Native output accepted base differs from durable intent");
             }

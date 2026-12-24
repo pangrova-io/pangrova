@@ -69,6 +69,8 @@ class JdbcLanceBlobExtentSuccessorParentIntegrationTest {
                 assertThat(probe.statements()).hasSize(5).noneMatch(sql -> sql.contains("closure_members"));
                 assertThatThrownBy(() -> JdbcLanceBlobExtentParents.originalIsExtent(c, secondReservation))
                         .isInstanceOf(IllegalStateException.class);
+                assertThatThrownBy(() -> JdbcSourceExactClosures.enrollExtent(c, second.deployment(), secondReservation))
+                        .isInstanceOf(IllegalStateException.class);
                 assertThatThrownBy(() -> JdbcLanceBlobExtentParents.originalLegacyOrigins(c, thirdReservation))
                         .isInstanceOf(IllegalStateException.class);
             } finally {
@@ -82,7 +84,16 @@ class JdbcLanceBlobExtentSuccessorParentIntegrationTest {
         var candidate = JdbcLanceBlobExtentClosureMigrationTest.reserve(c, base.membershipId(), intent,
                 execution, delta);
         var reservation = JdbcLanceBlobExtentClosureMigrationTest.legacyReservation(c, base, intent, execution);
-        JdbcLanceBlobExtentClosureMigrationTest.enroll(c, candidate, 2);
+        c.setAutoCommit(false);
+        try {
+            JdbcSourceExactClosures.enrollExtent(c, base.deployment(), reservation);
+            assertThat(JdbcSourceExactClosures.originalClosureEnrollment(c, reservation)).isEqualTo(2);
+            JdbcSourceExactClosures.enrollExtent(c, base.deployment(), reservation);
+            c.commit();
+        } finally {
+            c.rollback();
+            c.setAutoCommit(true);
+        }
         JdbcLanceBlobExtentClosureMigrationTest.prepareTyped(c, candidate, reservation, prior,
                 ByteString.fromHex(Sha256Digests.sha256Hex("synthetic member root " + intent)),
                 Sha256Digests.sha256Hex("synthetic pack " + intent));

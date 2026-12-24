@@ -111,13 +111,32 @@ final class LanceCatalogStore {
         if (!(authority instanceof LanceSourceDefinitions.Blob original)) {
             throw new IllegalStateException("Private initial OSS Blob definition owner is unavailable");
         }
-        var append = original.loadOriginalOssBlobAppendDefinition(scope);
-        var table = append.map(value -> decode(value.table())).orElseGet(() ->
+        // The production original exact owner distinguishes the typed positive definition explicitly.
+        // Older connector implementations without that capability keep their original legacy contract;
+        // a failure of a present typed owner is never caught or interpreted as absence.
+        var append = authority instanceof org.pangrova.protocol.catalog.SourceExactClosureAuthority exact
+                ? exact.currentOriginalBlobAppendBase(scope).map(value -> value.snapshot().table())
+                : original.loadOriginalOssBlobAppendDefinition(scope).map(SourceSnapshot::table);
+        var table = append.map(LanceCatalogStore::decode).orElseGet(() ->
                 original.loadInitialOssBlobDefinition(scope).map(LanceCatalogStore::decode).orElse(null));
         if (table != null) {
             LanceManagedBlobDeclaration.qualifiedWriteColumns(table.properties(), table.columns());
         }
         return table;
+    }
+
+    /** One current accepted original Blob owner, explicit profile for either remote provider. */
+    org.pangrova.protocol.catalog.SourceExactClosureAuthority.OriginalBlobAppendBase originalBlobAppendBase(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, LanceTableHandle table) {
+        requireCatalog(scope.table().catalog());
+        if (!(authority instanceof org.pangrova.protocol.catalog.SourceExactClosureAuthority exact)) {
+            throw new IllegalStateException("Original Blob APPEND profile owner is unavailable");
+        }
+        var base = exact.originalBlobAppendBase(scope, state(table));
+        if (!table.equals(decode(base.snapshot().table()))) {
+            throw new IllegalStateException("Original Blob APPEND profile differs from the exact selected table");
+        }
+        return base;
     }
 
     Snapshot originalOssBlobAppendDefinition(org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,

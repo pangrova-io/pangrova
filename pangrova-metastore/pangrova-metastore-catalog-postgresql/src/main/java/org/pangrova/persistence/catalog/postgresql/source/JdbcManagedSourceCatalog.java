@@ -5633,6 +5633,73 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override public OriginalBlobAppendBase originalBlobAppendBase(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceTableState selected) {
+        if (!initialOssDefinitionKey(scope).equals(selected.key())) {
+            throw new SecurityException("Original Blob APPEND profile belongs to another target");
+        }
+        return currentOriginalBlobAppendBase(scope, Optional.of(selected)).orElseThrow();
+    }
+
+    @Override public Optional<OriginalBlobAppendBase> currentOriginalBlobAppendBase(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
+        return currentOriginalBlobAppendBase(scope, Optional.empty());
+    }
+
+    private Optional<OriginalBlobAppendBase> currentOriginalBlobAppendBase(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
+            Optional<SourceTableState> selected) {
+        var key = initialOssDefinitionKey(scope);
+        var owner = currentOwner.apply(scope.executionId());
+        if (owner == null || !owner.executionId().equals(scope.executionId())) {
+            throw new SecurityException("Original Blob APPEND profile differs from its current Query owner");
+        }
+        return transaction(c -> {
+            requireExecutionOwner(c, owner);
+            guard.requireCatalog(c, key.tenant());
+            var current = head(c, key, true);
+            if (selected.isPresent()) {
+                requireBase(current, selected.orElseThrow());
+                if (current.rows() != selected.orElseThrow().rows()) {
+                    throw new IllegalStateException("Original Blob APPEND selection rows changed");
+                }
+            } else if (current == null || current.version() == 0) {
+                requireExecutionOwner(c, owner);
+                return Optional.empty();
+            }
+            if (current.version() <= 0 || current.rows() <= 0) {
+                throw new IllegalStateException("Original Blob APPEND profile differs from its current head");
+            }
+            var snapshot = retainedSnapshot(c, current);
+            requireBase(snapshot.table(), current);
+            var reference = snapshot.reference();
+            if (snapshot.table().rows() != current.rows()) {
+                throw new IllegalStateException("Original Blob APPEND rows differ from its accepted source");
+            }
+            if (reference.datasetUri().startsWith("oss://")) {
+                requireOriginalOssBlobRoute(c, reference);
+            } else {
+                requireSnapshotScope(c, snapshot);
+            }
+            var profile = JdbcLanceBlobExtentParents.acceptedIsExtent(c, reference)
+                    ? AcceptedSourceClosure.Profile.EXTENT_PACK : AcceptedSourceClosure.Profile.LEGACY;
+            if (profile == AcceptedSourceClosure.Profile.EXTENT_PACK) {
+                var parent = JdbcLanceBlobExtentParents.accepted(c, reference);
+                if (parent.prior().rows() != current.rows()) {
+                    throw new IllegalStateException("Original typed APPEND profile changed");
+                }
+            } else {
+                var closure = JdbcSourceExactClosures.accepted(c, reference).orElseThrow();
+                closure.requireLegacy();
+                if (JdbcLanceBlobStages.acceptedField(c, reference).rows() != current.rows()) {
+                    throw new IllegalStateException("Original legacy APPEND profile changed");
+                }
+            }
+            requireExecutionOwner(c, owner);
+            return Optional.of(new OriginalBlobAppendBase(snapshot, profile));
+        });
+    }
+
     @Override public ExtentReadSnapshot pinOriginalExtent(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity) {
         return originalExtentRead(scope, identity, RetainedSourceSnapshotOperation.PIN, (c, held, parent) ->

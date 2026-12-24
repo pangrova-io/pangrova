@@ -105,6 +105,35 @@ public interface SourceExactClosureAuthority extends AcceptedSourceClosure.Looku
     }
 
     /** Pin only the exact typed extent using the original Query Blob owner. No implicit legacy fallback. */
+    record OriginalBlobAppendBase(SourceSnapshot snapshot, AcceptedSourceClosure.Profile profile) {
+        public OriginalBlobAppendBase {
+            Objects.requireNonNull(snapshot);
+            Objects.requireNonNull(profile);
+            var table = snapshot.table();
+            var reference = snapshot.reference();
+            if (table.version() <= 0 || table.rows() <= 0 || table.version() != reference.version()
+                    || !table.tableId().equals(reference.tableId()) || table.generation() != reference.generation()
+                    || !table.datasetUri().equals(reference.datasetUri())
+                    || !table.key().tenant().equals(reference.tenant())
+                    || !java.util.Arrays.equals(table.schemaSha256(), reference.schemaSha256())) {
+                throw new IllegalArgumentException("Original Blob APPEND metadata differs from its accepted source");
+            }
+        }
+    }
+
+    /** Metadata discovery of the original current positive definition; absent only for no positive source. */
+    default java.util.Optional<OriginalBlobAppendBase> currentOriginalBlobAppendBase(
+            OriginalInputDefinitionScope scope) {
+        throw new UnsupportedOperationException("Original Blob APPEND profile is not qualified");
+    }
+
+    /** Explicit current profile from the same original Query/source owner; absence is not legacy. */
+    default OriginalBlobAppendBase originalBlobAppendBase(OriginalInputDefinitionScope scope,
+            org.pangrova.connector.api.metadata.SourceTableState expected) {
+        throw new UnsupportedOperationException("Original Blob APPEND profile is not qualified");
+    }
+
+    /** Pin only the exact typed extent using the original Query Blob owner. No implicit legacy fallback. */
     default ExtentReadSnapshot pinOriginalExtent(OriginalInputDefinitionScope scope, SourceRetentionIdentity identity) {
         throw new UnsupportedOperationException("Original typed extent read is not qualified");
     }

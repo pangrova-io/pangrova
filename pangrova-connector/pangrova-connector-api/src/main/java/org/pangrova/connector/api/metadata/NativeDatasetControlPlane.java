@@ -40,6 +40,11 @@ public interface NativeDatasetControlPlane {
         throw new UnsupportedOperationException("Realtime event initialization is not qualified");
     }
 
+    /** Typed accepted Blob APPEND is qualified only by its actual original Native owner and Worker cohort. */
+    default boolean supportsOriginalBlobExtentAppend(ConnectorSession session, AcceptedSourceSnapshot accepted) {
+        return false;
+    }
+
     /** Original versioned OSS replacement is independent of existing ordinary INSERT capability. */
     default boolean supportsOriginalOrdinaryOssOverwrite(ConnectorSession session, AcceptedSourceSnapshot accepted) {
         return false;

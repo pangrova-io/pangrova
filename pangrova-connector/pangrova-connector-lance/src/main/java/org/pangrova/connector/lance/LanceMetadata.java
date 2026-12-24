@@ -548,40 +548,73 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
                 limits.maximumTotalBytes(), limits.maximumObjects());
     }
 
+    /** Ordinary SQL planning uses the original typed metadata owner, not a version-derived cap. */
+    @Override public Optional<org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits> sqlOriginalInputLimits(
+            ConnectorSession session, ConnectorTableHandle table) {
+        var requested = requireTable(session, table);
+        if (requested.version() <= 0 || !requested.datasetUri().startsWith("s3://")
+                || !LanceManagedBlobDeclaration.declared(requested.properties())) {
+            return requested.sqlOriginalInputLimits();
+        }
+        var base = originalBlobAppendBase(session, requested);
+        return Optional.of(originalBlobLimits(session, requested, base));
+    }
+
+    private org.pangrova.protocol.catalog.SourceExactClosureAuthority.OriginalBlobAppendBase originalBlobAppendBase(
+            ConnectorSession session, LanceTableHandle requested) {
+        var owner = session.getQueryAuthority().orElseThrow();
+        if (owner.isClosed()) throw new IllegalStateException("Original Blob APPEND query owner is closed");
+        var scope = requested.datasetUri().startsWith("oss://")
+                ? LanceOriginalInputDefinitions.require(session, requested.catalog(), requested.tenantId(),
+                        requested.table())
+                : new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(owner.queryId(),
+                        requested.tenantId(), new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                                requested.catalog(), requested.table().schema(), requested.table().table()));
+        return store.get().originalBlobAppendBase(scope, requested);
+    }
+
+    private org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits originalBlobLimits(
+            ConnectorSession session, LanceTableHandle requested,
+            org.pangrova.protocol.catalog.SourceExactClosureAuthority.OriginalBlobAppendBase base) {
+        if (base.profile() == org.pangrova.protocol.catalog.AcceptedSourceClosure.Profile.EXTENT_PACK) {
+            if (!nativeControl().supportsOriginalBlobExtentAppend(session, base.snapshot().reference())) {
+                throw new UnsupportedOperationException("Original typed Blob APPEND is not independently qualified");
+            }
+            return LanceManagedBlobDeclaration.extentSqlLimits(requested.rowCount());
+        }
+        return LanceManagedBlobDeclaration.sqlLimits(requested.rowCount());
+    }
+
     @Override public ConnectorOutputTableHandle beginOriginalInputInsert(ConnectorSession session,
             ConnectorTableHandle table, org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits limits) {
         var requested = requireTable(session, table);
         boolean oss = requested.datasetUri().startsWith("oss://");
-        var originalScope = oss ? LanceOriginalInputDefinitions.require(session,
-                requested.catalog(), requested.tenantId(), requested.table()) : null;
-        var current = oss ? store.get().loadOriginalOssBlobDefinition(originalScope)
-                : store.get().load(requested.catalog(), requested.tenantId(), requested.table());
-        NativeWriteOperation operation;
+        LanceTableHandle current;
+        LanceOutputHandle output;
+        boolean extent = false;
         if (requested.version() == 0) {
+            var originalScope = oss ? LanceOriginalInputDefinitions.require(session,
+                    requested.catalog(), requested.tenantId(), requested.table()) : null;
+            current = oss ? store.get().loadOriginalOssBlobDefinition(originalScope)
+                    : store.get().load(requested.catalog(), requested.tenantId(), requested.table());
             LanceSnapshotResolver.requireExactEmptyDefinition(current, requested);
-            operation = NativeWriteOperation.CREATE;
+            output = newOutput(current, NativeWriteOperation.CREATE, "INSERT", false);
         } else {
-            // The private original-input route may append only to its current
-            // exact managed definition. Original V289 proof is independently
-            // reopened by the source publication owner before SDK preparation.
-            if (current == null || (!current.datasetUri().startsWith("s3://") && !oss)
-                    || !java.security.MessageDigest.isEqual(LanceCatalogStore.state(current).payload(),
-                            LanceCatalogStore.state(requested).payload())
-                    || current.rowCount() >= org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_ROWS
-                    || limits.maximumRows() > org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_ROWS
-                            - current.rowCount()) {
+            var base = originalBlobAppendBase(session, requested);
+            current = requested;
+            var admitted = originalBlobLimits(session, current, base);
+            if (limits.maximumRows() > admitted.maximumRows()) {
                 throw new IllegalArgumentException("Managed Blob APPEND requires its bounded current definition");
             }
-            operation = NativeWriteOperation.APPEND;
+            extent = base.profile() == org.pangrova.protocol.catalog.AcceptedSourceClosure.Profile.EXTENT_PACK;
+            output = new LanceOutputHandle(current, newAllocation(current, NativeWriteOperation.APPEND),
+                    "INSERT", base.snapshot().reference());
         }
         var declared = LanceManagedBlobDeclaration.qualifiedWriteColumns(current.properties(), current.columns());
         var observed = nativeControl().managedBlobInputSchema(session,
                 current.columns().stream().map(LanceColumn::metadata).toList(), declared);
-        var output = oss && operation == NativeWriteOperation.APPEND
-                ? newOriginalOssBlobAppendOutput(current, originalScope)
-                : newOutput(current, operation, "INSERT", false);
         return output.withOriginalInput(LanceManagedBlobDeclaration.allocate(output, observed, limits.maximumRows(),
-                limits.maximumObjectBytes(), limits.maximumTotalBytes(), limits.maximumObjects()));
+                limits.maximumObjectBytes(), limits.maximumTotalBytes(), limits.maximumObjects()), extent);
     }
 
     /** Freeze the official physical schema before creating a managed original-input definition. */
@@ -1339,16 +1372,6 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
             return new LanceOutputHandle(table, allocation, "OVERWRITE", base.snapshot().reference(), null,
                     base.manifest().revision(), LanceOutputHandle.newOrdinaryLimits());
         }
-    }
-
-    private LanceOutputHandle newOriginalOssBlobAppendOutput(LanceTableHandle table,
-            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
-        var parent = store.get().originalOssBlobAppendDefinition(scope, table);
-        String writeId = UUID.randomUUID().toString();
-        var allocation = new NativeWriteAllocation(table.datasetUri(), NativeWriteOperation.APPEND,
-                table.version(), table.schemaFence(), writeId, "_pangrova/write-staging/" + writeId,
-                UUID.randomUUID().toString(), table.columns().stream().map(LanceColumn::name).toList());
-        return new LanceOutputHandle(table, allocation, "INSERT", parent.reference());
     }
 
     private LanceOutputHandle newOutput(LanceTableHandle table, NativeWriteOperation operation, String mode,

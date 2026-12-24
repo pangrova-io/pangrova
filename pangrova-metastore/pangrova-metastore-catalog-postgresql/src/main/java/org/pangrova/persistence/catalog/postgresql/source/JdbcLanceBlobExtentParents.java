@@ -127,7 +127,12 @@ final class JdbcLanceBlobExtentParents {
 
     /** Classify the original accepted base under its current head lock; never infer a profile from a failure. */
     static boolean originalIsExtent(Connection c, SourcePublicationReservation reservation) throws SQLException {
-        var reference = requireCurrentBase(c, reservation);
+        return acceptedIsExtent(c, requireCurrentBase(c, reservation));
+    }
+
+    /** Same exact accepted profile classification; callers independently hold the current source owner. */
+    static boolean acceptedIsExtent(Connection c, AcceptedSourceSnapshot reference) throws SQLException {
+        requireTransaction(c);
         try (var query = c.prepareStatement("""
                 SELECT i.protocol FROM managed_source_publications p
                 JOIN managed_source_exact_closure_intents i USING(fingerprint)
