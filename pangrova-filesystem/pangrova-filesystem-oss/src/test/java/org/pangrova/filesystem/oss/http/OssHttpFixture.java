@@ -113,6 +113,7 @@ final class OssHttpFixture implements AutoCloseable {
     volatile Runnable onVersioning;
     volatile PutEvidence lastPut;
     volatile BodyBlock bodyBlock;
+    volatile BodyBlock rangeBodyBlock;
     volatile BodyBlock headerBlock;
     volatile String headerBlockPath;
     volatile BodyBlock controlBlock;
@@ -152,6 +153,7 @@ final class OssHttpFixture implements AutoCloseable {
 
     void reset() {
         if (bodyBlock != null) bodyBlock.close();
+        if (rangeBodyBlock != null) rangeBodyBlock.close();
         if (headerBlock != null) headerBlock.close();
         if (controlBlock != null) controlBlock.close();
         if (retentionHeadBlock != null) retentionHeadBlock.close();
@@ -223,6 +225,7 @@ final class OssHttpFixture implements AutoCloseable {
         onVersioning = null;
         lastPut = null;
         bodyBlock = null;
+        rangeBodyBlock = null;
         headerBlock = null;
         headerBlockPath = null;
         controlBlock = null;
@@ -343,6 +346,8 @@ final class OssHttpFixture implements AutoCloseable {
                 exchange.getResponseHeaders().set("Content-Range",
                         "bytes " + start + "-" + end + "/" + object.length());
                 exchange.sendResponseHeaders(forgedRangeStatus ? 200 : 206, slice.length);
+                BodyBlock blockedRange = rangeBodyBlock;
+                if (blockedRange != null) blockedRange.awaitRelease();
                 exchange.getResponseBody().write(slice);
                 return;
             }
@@ -770,6 +775,7 @@ final class OssHttpFixture implements AutoCloseable {
     @Override
     public void close() throws Exception {
         if (bodyBlock != null) bodyBlock.close();
+        if (rangeBodyBlock != null) rangeBodyBlock.close();
         if (headerBlock != null) headerBlock.close();
         if (controlBlock != null) controlBlock.close();
         if (retentionHeadBlock != null) retentionHeadBlock.close();

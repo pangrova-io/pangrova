@@ -240,6 +240,42 @@ class S3ExpectedOwnerTlsTest {
     }
 
     @Test
+    void boundedAcknowledgedMetadataReadPrechargesAndNeverReentersPut() throws Exception {
+        var cancellation = new java.util.concurrent.ScheduledThreadPoolExecutor(1);
+        try (var fixture = new Fixture(directory); var client = fixture.client()) {
+            var location = fixture.location;
+            var storage = S3ObjectStoreAccessor.forScopedClient(client, location.profile());
+            var budget = java.time.Duration.ofSeconds(5);
+            var target = location.exactTarget("object", DATA.length);
+            assertThatThrownBy(() -> org.pangrova.filesystem.api.object.ReservedObjectTransfer.putOriginal(
+                    storage, location, "object", target, input(), null, java.time.Duration.ZERO))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(fixture.calls).isEmpty();
+            var original = org.pangrova.filesystem.api.object.ReservedObjectTransfer.putOriginal(
+                    storage, location, "object", target, input(), null, budget);
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT");
+            var charged = new java.util.concurrent.atomic.AtomicLong();
+            String sha = Sha256Digests.sha256Hex(DATA);
+            assertThat(ExactObjectRangeTransfer.readVerifiedReserved(storage, location, original, sha,
+                    DATA.length, charged::addAndGet, () -> budget, cancellation, () -> {})).isEqualTo(DATA);
+            assertThat(charged.get()).isEqualTo(DATA.length);
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE");
+            assertThatThrownBy(() -> ExactObjectRangeTransfer.readVerifiedReserved(storage, location, original,
+                    sha, DATA.length, ignored -> { throw new IllegalStateException("budget denied"); },
+                    () -> budget, cancellation, () -> {})).isInstanceOf(IllegalStateException.class);
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE");
+            assertThatThrownBy(() -> ExactObjectRangeTransfer.readVerifiedReserved(storage, location, original,
+                    Sha256Digests.sha256Hex(new byte[]{1}), DATA.length, charged::addAndGet,
+                    () -> budget, cancellation, () -> {})).isInstanceOf(IOException.class);
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE", "HEAD", "RANGE");
+            assertThat(fixture.uploads).hasSize(1);
+            fixture.verifyOwner();
+        } finally {
+            cancellation.shutdownNow();
+        }
+    }
+
+    @Test
     void normalObjectOperationsPreserveTheDeclaredBucketOwner() throws Exception {
         try (var fixture = new Fixture(directory);
                 var client = fixture.client()) {
