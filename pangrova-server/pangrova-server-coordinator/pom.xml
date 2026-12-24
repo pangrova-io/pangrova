@@ -53,6 +53,7 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-indexing-postgresql</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-indexing-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-catalog-postgresql</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-client</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-jdbc-support</artifactId></dependency>
 
 

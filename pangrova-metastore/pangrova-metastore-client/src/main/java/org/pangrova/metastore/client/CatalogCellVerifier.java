@@ -1,0 +1,273 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.protocol.meta.v1.CoordinatorCatalogRecord;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+
+/** Strict single current Meta catalog envelope parser. This verifies a selected
+ * immutable descriptor observation, not catalog permission or provider readback.
+ */
+@Internal
+public final class CatalogCellVerifier {
+    private static final int SOURCE_CATALOG_KIND = 50;
+    private static final int SOURCE_CATALOG_RELATIVE_TAG = 38;
+    private static final long SOURCE_FEATURE = 256;
+    private static final int MAX_PAYLOAD_BYTES = 64 * 1024;
+    private static final int MAX_TEXT_BYTES = 2048;
+    private static final int MAX_TENANTS = 4096;
+    private static final long MAX_CONFIG_BYTES = 4 * 1024 * 1024L;
+    private static final int HEADER_BYTES = 24;
+    private static final int HASH_BYTES = 32;
+    private static final byte[] ENVELOPE_DOMAIN = ascii("PANGROVA-META-STORAGE-V1\0");
+    private static final byte[] DESCRIPTOR_DOMAIN = ascii("PANGROVA-META-CURRENT-CATALOG-DESCRIPTOR-V17\0");
+    private static final byte[] SCOPE = ascii("system/security-source-publication/v1");
+
+    private CatalogCellVerifier() {}
+
+    public enum CatalogType { INTERNAL, CONNECTOR, FEDERATION }
+
+    public enum CatalogState { CREATING, ACTIVE, DEGRADED, SUSPENDED, DROPPING }
+
+    public enum CatalogUse { SERVING, PRIVATE_RETAINED_METADATA }
+
+    public enum CatalogRouting { OUTSIDE_STANDARD_ROUTING, VALIDATE_ONLY, REQUIRE_STANDARD_BINDING }
+
+    public record CatalogStorageContract(String provider, int revision, CatalogRouting s3,
+            CatalogRouting oss, CatalogRouting other) {}
+
+    /** Only produced after strict exact wire verification; no public constructor. */
+    public static final class VerifiedCurrentCatalog {
+        private final long recordRevision;
+        private final String name;
+        private final String provider;
+        private final String incarnation;
+        private final CatalogType type;
+        private final CatalogState state;
+        private final CatalogUse use;
+        private final long descriptorRevision;
+        private final List<String> tenants;
+        private final Optional<CatalogStorageContract> storage;
+        private final ObjectRef config;
+        private final String configurationFingerprintSha256;
+        private final String verifiedDescriptorReceiptSha256;
+        private final ByteString commitment;
+        private final ByteString relativeCurrentKey;
+
+        private VerifiedCurrentCatalog(long recordRevision, String name, String provider, String incarnation,
+                CatalogType type, CatalogState state, CatalogUse use, long descriptorRevision, List<String> tenants,
+                Optional<CatalogStorageContract> storage,
+                ObjectRef config, String fingerprint, String receipt, ByteString commitment, ByteString key) {
+            this.recordRevision = recordRevision;
+            this.name = name;
+            this.provider = provider;
+            this.incarnation = incarnation;
+            this.type = type;
+            this.state = state;
+            this.use = use;
+            this.descriptorRevision = descriptorRevision;
+            this.tenants = List.copyOf(tenants);
+            this.storage = storage;
+            this.config = config;
+            this.configurationFingerprintSha256 = fingerprint;
+            this.verifiedDescriptorReceiptSha256 = receipt;
+            this.commitment = commitment;
+            this.relativeCurrentKey = key;
+        }
+
+        public long recordRevision() { return recordRevision; }
+        public String name() { return name; }
+        public String provider() { return provider; }
+        public String incarnation() { return incarnation; }
+        public CatalogType type() { return type; }
+        public CatalogState state() { return state; }
+        public CatalogUse use() { return use; }
+        public long descriptorRevision() { return descriptorRevision; }
+        public List<String> tenants() { return tenants; }
+        public Optional<CatalogStorageContract> storage() { return storage; }
+        public ObjectRef config() { return config; }
+        public String configurationFingerprintSha256() { return configurationFingerprintSha256; }
+        public String verifiedDescriptorReceiptSha256() { return verifiedDescriptorReceiptSha256; }
+        public ByteString commitment() { return commitment; }
+        public ByteString relativeCurrentKey() { return relativeCurrentKey; }
+    }
+
+    /** Check the complete current typed envelope and all exact wire identity fields. */
+    public static VerifiedCurrentCatalog verify(CoordinatorCatalogRecord wire) {
+        ByteString raw = wire.getCanonicalCatalogCell();
+        if (!wire.hasDescriptorRevision() || wire.getDescriptorRevision() <= 0
+                || raw.size() < HEADER_BYTES + HASH_BYTES
+                || raw.size() > MAX_PAYLOAD_BYTES + HEADER_BYTES + HASH_BYTES) {
+            throw invalid();
+        }
+        try {
+            var envelope = readEnvelope(raw, SOURCE_CATALOG_KIND, SOURCE_FEATURE, MAX_PAYLOAD_BYTES);
+            byte[] payload = envelope.payload();
+            if (payload.length <= 1 || payload[0] != 1) throw invalid();
+            byte[] commitment = digest(DESCRIPTOR_DOMAIN, Arrays.copyOfRange(payload, 1, payload.length));
+            if (!MessageDigest.isEqual(wire.getDescriptorSha256().toByteArray(), commitment)) throw invalid();
+            return descriptor(payload, envelope.revision(), ByteString.copyFrom(commitment), wire);
+        } catch (IOException | IllegalArgumentException malformed) {
+            throw invalid();
+        }
+    }
+
+    /** Shared private canonical envelope validation, not a generic storage authority. */
+    record VerifiedCatalogEnvelope(long revision, byte[] payload) {}
+
+    static VerifiedCatalogEnvelope readEnvelope(ByteString raw, int kind, long features, int maximumPayload)
+            throws IOException {
+        if (raw.size() < HEADER_BYTES + HASH_BYTES || raw.size() > maximumPayload + HEADER_BYTES + HASH_BYTES) {
+            throw invalid();
+        }
+        byte[] bytes = raw.toByteArray();
+        try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            if (in.readUnsignedShort() != kind || in.readUnsignedShort() != 0 || in.readLong() != features) {
+                throw invalid();
+            }
+            long recordRevision = in.readLong();
+            int payloadLength = in.readInt();
+            if (recordRevision == 0 || payloadLength <= 1 || payloadLength > maximumPayload
+                    || payloadLength != bytes.length - HEADER_BYTES - HASH_BYTES) throw invalid();
+            byte[] payload = exact(in, payloadLength);
+            byte[] checksum = exact(in, HASH_BYTES);
+            if (in.read() != -1 || !MessageDigest.isEqual(checksum,
+                    digest(ENVELOPE_DOMAIN, Arrays.copyOf(bytes, bytes.length - HASH_BYTES)))) {
+                throw invalid();
+            }
+            return new VerifiedCatalogEnvelope(recordRevision, payload);
+        }
+    }
+
+    private static VerifiedCurrentCatalog descriptor(byte[] payload, long recordRevision, ByteString commitment,
+            CoordinatorCatalogRecord wire) throws IOException {
+        try (var in = new DataInputStream(new ByteArrayInputStream(payload, 1, payload.length - 1))) {
+            String name = text(in);
+            String provider = text(in);
+            String incarnation = text(in);
+            CatalogType type = tag(in, CatalogType.values());
+            CatalogState state = tag(in, CatalogState.values());
+            CatalogUse use = tag(in, CatalogUse.values());
+            long revision = in.readLong();
+            if (!name.equals(wire.getCatalogName()) || !incarnation.equals(wire.getCatalogIncarnation())
+                    || revision != wire.getDescriptorRevision() || revision <= 0
+                    || (use == CatalogUse.PRIVATE_RETAINED_METADATA
+                        && (type != CatalogType.CONNECTOR || !provider.equals("paimon")))) {
+                throw invalid();
+            }
+            List<String> tenants = tenants(in);
+            Optional<CatalogStorageContract> storage = storage(in, type, provider);
+            ObjectRef config = ImmutableRootRefCodec.readObject(in);
+            config.requireLimit(MAX_CONFIG_BYTES);
+            String fingerprint = hash(in);
+            String receipt = hash(in);
+            if (in.read() != -1) throw invalid();
+            return new VerifiedCurrentCatalog(recordRevision, name, provider, incarnation, type, state, use, revision,
+                    tenants, storage, config, fingerprint, receipt, commitment, key(name));
+        }
+    }
+
+    private static List<String> tenants(DataInputStream in) throws IOException {
+        int count = in.readUnsignedShort();
+        if (count > MAX_TENANTS) throw invalid();
+        var tenants = new ArrayList<String>(count);
+        byte[] previous = null;
+        for (int i = 0; i < count; i++) {
+            String tenant = text(in);
+            byte[] current = tenant.getBytes(StandardCharsets.UTF_8);
+            if (previous != null && Arrays.compareUnsigned(previous, current) >= 0) throw invalid();
+            tenants.add(tenant);
+            previous = current;
+        }
+        return List.copyOf(tenants);
+    }
+
+    private static Optional<CatalogStorageContract> storage(DataInputStream in, CatalogType type,
+            String provider) throws IOException {
+        int present = in.readUnsignedByte();
+        if (present == 0) return Optional.empty();
+        if (present != 1 || type != CatalogType.CONNECTOR || !text(in).equals(provider)) throw invalid();
+        int revision = in.readInt();
+        if (revision <= 0) throw invalid();
+        return Optional.of(new CatalogStorageContract(provider, revision, tag(in, CatalogRouting.values()),
+                tag(in, CatalogRouting.values()), tag(in, CatalogRouting.values())));
+    }
+
+    private static <T> T tag(DataInputStream in, T[] values) throws IOException {
+        int ordinal = in.readUnsignedByte();
+        if (ordinal <= 0 || ordinal > values.length) throw invalid();
+        return values[ordinal - 1];
+    }
+
+    static String text(DataInputStream in) throws IOException {
+        int length = in.readUnsignedShort();
+        if (length == 0 || length > MAX_TEXT_BYTES) throw invalid();
+        byte[] bytes = exact(in, length);
+        String value = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
+        if (value.isBlank() || value.indexOf(0) >= 0 || !Arrays.equals(value.getBytes(StandardCharsets.UTF_8), bytes)) {
+            throw invalid();
+        }
+        return value;
+    }
+
+    private static String hash(DataInputStream in) throws IOException {
+        String value = HexFormat.of().formatHex(exact(in, HASH_BYTES));
+        if (value.matches("0{64}")) throw invalid();
+        return value;
+    }
+
+    private static ByteString key(String name) throws IOException {
+        try (var bytes = new ByteArrayOutputStream(); var out = new DataOutputStream(bytes)) {
+            out.writeByte(SOURCE_CATALOG_RELATIVE_TAG);
+            out.writeByte(1);
+            frame(out, SCOPE);
+            frame(out, new byte[]{1});
+            frame(out, name.getBytes(StandardCharsets.UTF_8));
+            return ByteString.copyFrom(bytes.toByteArray());
+        }
+    }
+
+    private static void frame(DataOutputStream out, byte[] bytes) throws IOException {
+        out.writeShort(bytes.length);
+        out.write(bytes);
+    }
+
+    static byte[] exact(DataInputStream in, int n) throws IOException {
+        byte[] bytes = in.readNBytes(n);
+        if (bytes.length != n) throw invalid();
+        return bytes;
+    }
+
+    private static byte[] digest(byte[] domain, byte[] bytes) {
+        try {
+            var sha = MessageDigest.getInstance("SHA-256");
+            sha.update(domain);
+            return sha.digest(bytes);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    private static byte[] ascii(String value) { return value.getBytes(StandardCharsets.US_ASCII); }
+
+    private static IllegalArgumentException invalid() {
+        return new IllegalArgumentException("Invalid exact current Meta catalog descriptor");
+    }
+}
