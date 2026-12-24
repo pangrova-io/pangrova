@@ -12,7 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / '.pangrova/scripts/stage-historical-production-runtime.sh'
-PRIOR = 'c45fc83a43efd22dd7f4dcdeb48ade33f9196d55'
+PRIOR = '191eb71a6e4e6a9e85d73a989c9982d01d0dec9b'
 IMAGE = 'sha256:' + 'a' * 64
 
 

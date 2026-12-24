@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "sourceCommit": "191eb71a6e4e6a9e85d73a989c9982d01d0dec9b",
+  "productionImage": {
+    "runId": 51617888847,
+    "artifactId": 17783528905,
+    "artifactName": "historical-production-image-191eb71a6e4e6a9e85d73a989c9982d01d0dec9b-1",
+    "digest": "sha256:03e13c818f4fa1944ad89cff3b09470aac41484c938f4e7a60b68b5c4ce04652"
+  },
+  "ossLinked": {
+    "runId": 51617888847,
+    "artifactId": 17792063875,
+    "artifactName": "historical-oss-linked-191eb71a6e4e6a9e85d73a989c9982d01d0dec9b-1",
+    "digest": "sha256:768016f44ea64f1b57f93a24ae1e8555406f1967c000df4cf45e66759b00a5d9"
+  }
+}

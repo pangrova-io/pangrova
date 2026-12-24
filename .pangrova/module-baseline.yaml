@@ -1848,6 +1848,7 @@ artifacts:
       pangrova-indexing-api: compile
       pangrova-indexing-codec: compile
       pangrova-indexing-strategies-builtin: test
+      pangrova-metadata-api: test
       pangrova-metadata-catalog: test
       pangrova-metastore-generation-api: test
       pangrova-metastore-generation-postgresql: test

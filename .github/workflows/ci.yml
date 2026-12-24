@@ -268,7 +268,7 @@ jobs:
       artifact-id: ${{ steps.identity.outputs.artifact-id }}
       run-id: ${{ steps.identity.outputs.run-id }}
     env:
-      HISTORICAL_SOURCE: c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+      HISTORICAL_SOURCE: 191eb71a6e4e6a9e85d73a989c9982d01d0dec9b
       CCACHE_COMPILERCHECK: content
     steps:
       - uses: actions/checkout@v7
@@ -282,7 +282,7 @@ jobs:
       - uses: actions/checkout@v7
         if: steps.lock.outputs.build == 'true'
         with:
-          ref: c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+          ref: 191eb71a6e4e6a9e85d73a989c9982d01d0dec9b
           persist-credentials: false
       - uses: docker/setup-buildx-action@v4
         if: steps.lock.outputs.build == 'true'
@@ -335,14 +335,17 @@ jobs:
           BUILT_ARTIFACT: ${{ steps.upload.outputs.artifact-id }}
         run: |
           if [[ "$BUILD" == true ]]; then
-            test -n "$BUILT_ARTIFACT"
+            [[ "$BUILT_ARTIFACT" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
             echo "artifact-id=$BUILT_ARTIFACT" >> "$GITHUB_OUTPUT"
             echo "run-id=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
-          else
-            test -n "$LOCKED_ARTIFACT"
-            test -n "$LOCKED_RUN"
+          elif [[ "$BUILD" == false ]]; then
+            [[ "$LOCKED_ARTIFACT" =~ ^[1-9][0-9]*$ && "$LOCKED_RUN" =~ ^[1-9][0-9]*$ ]]
             echo "artifact-id=$LOCKED_ARTIFACT" >> "$GITHUB_OUTPUT"
             echo "run-id=$LOCKED_RUN" >> "$GITHUB_OUTPUT"
+          else
+            echo "Invalid historical artifact selection state" >&2
+            exit 1
+          fi
 
   historical-oss-linked:
     name: Build or reopen pinned historical linked OSS Native
@@ -357,7 +360,7 @@ jobs:
       artifact-id: ${{ steps.identity.outputs.artifact-id }}
       run-id: ${{ steps.identity.outputs.run-id }}
     env:
-      HISTORICAL_SOURCE: c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+      HISTORICAL_SOURCE: 191eb71a6e4e6a9e85d73a989c9982d01d0dec9b
       CCACHE_COMPILERCHECK: content
     steps:
       - uses: actions/checkout@v7
@@ -371,7 +374,7 @@ jobs:
       - uses: actions/checkout@v7
         if: steps.lock.outputs.build == 'true'
         with:
-          ref: c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+          ref: 191eb71a6e4e6a9e85d73a989c9982d01d0dec9b
           persist-credentials: false
       - name: Set up Native fixture JDK
         if: steps.lock.outputs.build == 'true'
@@ -425,7 +428,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
-          key: pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+          key: pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-191eb71a6e4e6a9e85d73a989c9982d01d0dec9b
           restore-keys: |
             pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-
             pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-baseline-
@@ -573,14 +576,17 @@ jobs:
           BUILT_ARTIFACT: ${{ steps.upload.outputs.artifact-id }}
         run: |
           if [[ "$BUILD" == true ]]; then
-            test -n "$BUILT_ARTIFACT"
+            [[ "$BUILT_ARTIFACT" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
             echo "artifact-id=$BUILT_ARTIFACT" >> "$GITHUB_OUTPUT"
             echo "run-id=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
-          else
-            test -n "$LOCKED_ARTIFACT"
-            test -n "$LOCKED_RUN"
+          elif [[ "$BUILD" == false ]]; then
+            [[ "$LOCKED_ARTIFACT" =~ ^[1-9][0-9]*$ && "$LOCKED_RUN" =~ ^[1-9][0-9]*$ ]]
             echo "artifact-id=$LOCKED_ARTIFACT" >> "$GITHUB_OUTPUT"
             echo "run-id=$LOCKED_RUN" >> "$GITHUB_OUTPUT"
+          else
+            echo "Invalid historical artifact selection state" >&2
+            exit 1
+          fi
 
   production-image:
     name: Build canonical Linux production image
@@ -736,13 +742,13 @@ jobs:
           digest-mismatch: error
       - uses: actions/checkout@v7
         with:
-          ref: c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+          ref: 191eb71a6e4e6a9e85d73a989c9982d01d0dec9b
           path: .historical-runtime-source
           persist-credentials: false
       - name: Verify and stage historical runtime separately
         run: |
           set -euo pipefail
-          source_commit=c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+          source_commit=191eb71a6e4e6a9e85d73a989c9982d01d0dec9b
           prior="$GITHUB_WORKSPACE/.historical-runtime-source"
           image_archive="$RUNNER_TEMP/historical-production-image"
           linked="$RUNNER_TEMP/historical-oss-linked"
@@ -1171,6 +1177,25 @@ jobs:
             cat target/jmh/fork-qualification-error.txt
           fi
           exit "$status"
+
+      - name: Record fixed same-executable JMH instability diagnostics
+        if: ${{ failure() && !cancelled() }}
+        timeout-minutes: 8
+        run: |
+          executables="$RUNNER_TEMP/jmh-executables"
+          if [[ ! -f "$executables/base.jar" || ! -f "$executables/candidate.jar" \
+              || ! -s target/jmh/fork-qualification.json || ! -s target/jmh/paired-schedule.json \
+              || ! -s target/jmh/input-identity.json || ! -s target/jmh/sampling.txt ]]; then
+            echo "::notice::JMH diagnostic inputs unavailable; original failure retained."
+            exit 0
+          fi
+          cpu="$(sed -n 's/^cpu=//p' target/jmh/sampling.txt)"
+          if ! python3 pangrova-testing/pangrova-testing-benchmark/scripts/diagnose-jmh-aa.py \
+              --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
+              --report target/jmh/fork-qualification.json --schedule target/jmh/paired-schedule.json \
+              --identity target/jmh/input-identity.json --cpu "$cpu" --output target/jmh/diagnostic; then
+            echo "::warning::JMH diagnostic did not complete; original failure retained."
+          fi
 
       - name: Upload JMH results
         if: always()
