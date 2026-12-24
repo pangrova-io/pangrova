@@ -12,7 +12,15 @@ prost/prost-build 0.14.6. Java construction uses the original
 CapabilityInventoryCodec.encode(ActualNativeCatalogue.inventory()) and
 actual WorkerRegistrationRequest, WorkerExecutionIdentity,
 WorkerShuffleDeployment, StagePreparationCapability and metadata
-validation. No invented inventory. The Rust fixture uses exact same
+validation. No invented inventory. The current original v2 Native handshake descriptor
+SHA256 is f2c3a8c15e062f0d6cb82aaf8d9a5753040f11fe358a0773b4d90546ddf0ed1d,
+including the exact R07 CREATE reservation fields and R09 retained media
+payload proof. The Java fixture asserts this local identity before generation.
+A stale generated Runtime class produced historical descriptor 31323c2d…
+(without the two CREATE reservation fields); those historical compact vector
+hashes correctly failed against the current fixture. The refreshed compact
+hashes preserve all 49 names, semantic outcomes and byte lengths; current
+reciprocal generation passes the same unchanged hash gate. The Rust fixture uses exact same
 synthetic actual Java-generated inventory bytes by equality, not a general
 Rust semantic capability decoder. No actual endpoint host DNS check is
 claimed by this test. Transport metadata cap in companion is a conservative

@@ -12,7 +12,17 @@ import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
 public final class WorkerWireOracle {
     static final long GENERATION=Long.MIN_VALUE+3, REVISION=Long.MIN_VALUE+10, TOKEN=Long.MAX_VALUE;
     static final String DOMAIN="00000000-0000-0000-0000-000000000001", INC="00000000-0000-0000-0000-000000000002";
-    static String inventory=CapabilityInventoryCodec.encode(ActualNativeCatalogue.inventory());
+    static String inventory=exactCurrentInventory();
+    static String exactCurrentInventory(){
+        var value=ActualNativeCatalogue.inventory();
+        byte[] canonical=org.pangrova.protocol.descriptor.CanonicalProtocolDescriptors.sha256();
+        String actual=java.util.HexFormat.of().formatHex(canonical);
+        if(!actual.equals("f2c3a8c15e062f0d6cb82aaf8d9a5753040f11fe358a0773b4d90546ddf0ed1d")
+                || !value.getProtocol().getDescriptorSetSha256().equals(com.google.protobuf.ByteString.copyFrom(canonical))){
+            throw new AssertionError("Current original Worker capability descriptor mismatch");
+        }
+        return CapabilityInventoryCodec.encode(value);
+    }
     static void require(boolean ok){if(!ok)throw new IllegalArgumentException("fixture mismatch");}
     static void text(String value,int cap){require(!value.isBlank()&&value.getBytes(StandardCharsets.UTF_8).length<=cap);}
     static void uuid(String value){require(UUID.fromString(value).toString().equals(value));}
