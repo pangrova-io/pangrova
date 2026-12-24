@@ -250,6 +250,17 @@ public final class VerifiedRoleDeployment {
         }
     }
 
+    /** Independently accepted immutable Meta source frame provider, never the Native DATA role. */
+    public static VerifiedRole verifiedMetaSourceFrameProvider(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.META_SOURCE_FRAME_PROVIDER;
+        var proof = verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
+        if (proof == null) {
+            throw new GeneralSecurityException("Missing independently signed Meta source provider policy");
+        }
+        return proof;
+    }
+
     /** Re-read the currently deployed independent measurement authority; absence or replacement is not cached. */
     public static VerifiedRole verifiedGeneratedAnnModel(Path key, Path manifest, Path coordinator)
             throws IOException, GeneralSecurityException {
