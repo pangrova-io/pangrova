@@ -3,7 +3,7 @@
 //! Nonconsensus physical checks use the same injected trusted host clock.
 use std::{io,sync::Arc};
 use meta_protocol::{group_recovery_floor::{GroupRecoveryFloor,group_recovery_floor_key},root_genesis::{self,RootGenesisCommitment,RootGenesisHistory,RootGenesisBody},
- root_scope_model::{ScopeRecoveryPending,scope_recovery_pending_key},state_model::{self,GroupPlacementIdentity},
+ root_scope_model::scope_recovery_pending_key,floor_advance::GroupRecoveryPending,state_model::{self,GroupPlacementIdentity},
  storage_model::{PersistedLogId,PersistedStoredMembership,MembershipLimits},command_model::InstantValue};
 use meta_storage::{ReadView,Family,AtomicBatch};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
@@ -28,7 +28,7 @@ pub(crate) enum Gate{
 }
 pub(crate) struct FloorCut{
     pub(crate) floor:GroupRecoveryFloor,
-    pub(crate) pending:Option<ScopeRecoveryPending>,
+    pub(crate) pending:Option<GroupRecoveryPending>,
     selector:Vec<u8>,key:Vec<u8>,raw:Vec<u8>,membership_raw:Vec<u8>,target_marker_raw:Option<Vec<u8>>,
 }
 impl FloorCut{
@@ -41,7 +41,7 @@ impl FloorCut{
     }
     pub(crate) fn permits_purge(&self,target:PersistedLogId)->io::Result<bool>{
         if let Some(p)=&self.pending{
-            if !self.floor.floor().at_or_before(p.created)||self.floor.floor().index>=p.created.index{
+            if !self.floor.floor().at_or_before(p.created())||self.floor.floor().index>=p.created().index{
                 return Err(err("scope recovery pending must follow previous proven recovery floor"))
             }
         }
@@ -117,13 +117,31 @@ pub(crate) fn selected(v:&ReadView<'_>,placement:Option<&GroupPlacementIdentity>
         }
     }
     let pending=read(v,Family::State,&scope_recovery_pending_key(generation).map_err(err)?)?
-        .map(|r|ScopeRecoveryPending::decode(&r).map_err(err)).transpose()?;
+        .map(|r|GroupRecoveryPending::decode(&r).map_err(err)).transpose()?;
     if let Some(p)=&pending{
-        if p.route.cluster_incarnation!=floor.cluster_incarnation||p.route.group_id!=floor.group_id||p.membership!=floor.membership||
-          !p.created.at_or_before(applied)||!floor.floor().at_or_before(p.created)||floor.floor().index>=p.created.index{
-            return Err(err("scope recovery pending and prior verified floor inconsistent"))
+        let(created,route,member)=match p{
+            GroupRecoveryPending::ScopeProvision(p)=>(p.created,&p.route,p.membership),
+            GroupRecoveryPending::FloorAdvance(p)=>{
+                if p.prior.require_selected(&floor,&raw).is_err(){
+                    // Real revocation may invalidate the exact prior floor
+                    // after Begin. Keep the stale pending attempt held, not
+                    // corrupt or newly qualified; the only tolerated delta
+                    // is that exact later invalidation full LogId.
+                    let Some(invalidated)=floor.invalidated_at else{return Err(err("floor advance pending prior proof differs"))};
+                    if !p.created.at_or_before(invalidated)||p.created.index>=invalidated.index{return Err(err("floor advance pending prior invalidation chronology differs"))}
+                    let mut historical=floor.clone();historical.invalidated_at=None;
+                    let original=historical.encode().map_err(err)?;
+                    p.prior.require_selected(&historical,&original).map_err(err)?;
+                }
+                (p.created,&p.route,p.membership)
+            },
+        };
+        if route.cluster_incarnation!=floor.cluster_incarnation||route.group_id!=floor.group_id||membership.log_id!=Some(member)||
+            !created.at_or_before(applied)||!floor.floor().at_or_before(created)||floor.floor().index>=created.index{
+            return Err(err("pending recovery and exact prior verified physical floor inconsistent"))
         }
     }
+
     let cut=FloorCut{floor,pending,selector,key,raw,membership_raw,target_marker_raw};
     Ok(if current_membership{Gate::Proven(cut)}else{Gate::Historical(cut)})
 }

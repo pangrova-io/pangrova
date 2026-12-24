@@ -1,7 +1,7 @@
 //! ReadIndex preparation and exact receipt resolution for the original
 //! root-admin pending source bootstrap. No public read of business state.
 use std::{io,sync::Arc};
-use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},source_bootstrap_command::SourceBootstrapIntent,source_bootstrap_import::{SourceBootstrapAction,SourceBootstrapImportProgress,source_bootstrap_import_progress_key},source_scope_policy::{SourceScopePolicy,source_scope_policy_key},source_qualification_model::{InstallCatalogConfigQualification,catalog_config_qualification_key},source_transport_model::SourceTransportActor,source_publication_model::{SourceAuthorityReceipt,SourceAuthorityCommand,SourceIntent,SourceOutcome},root_directory_model::{self,RootActorRole,RouteState,SECURITY_SOURCE_PUBLICATION_SCOPE},root_scope_model::{ScopeRecoveryPending,scope_recovery_pending_key},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,ArchiveLimits,retention::{ArchiveAdmissionEvidence,ArchiveRetentionPolicy}}};
+use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},source_bootstrap_command::SourceBootstrapIntent,source_bootstrap_import::{SourceBootstrapAction,SourceBootstrapImportProgress,source_bootstrap_import_progress_key},source_scope_policy::{SourceScopePolicy,source_scope_policy_key},source_qualification_model::{InstallCatalogConfigQualification,catalog_config_qualification_key},source_transport_model::SourceTransportActor,source_publication_model::{SourceAuthorityReceipt,SourceAuthorityCommand,SourceIntent,SourceOutcome},root_directory_model::{self,RootActorRole,RouteState,SECURITY_SOURCE_PUBLICATION_SCOPE},root_scope_model::{scope_recovery_pending_key},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,ArchiveLimits,retention::{ArchiveAdmissionEvidence,ArchiveRetentionPolicy}}};
 use meta_storage::{ReadView,Family};
 use super::{StateMachine,apply_core::{Inner,Selected},root_control_read::{load_root_actor,CurrentRootActor},authority_read::{decode_scope,decode_group},current_anchor_read::{with_verified_view,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 type ActualRaft=openraft::Raft<crate::codec::MetaConfig,StateMachine>;
@@ -18,7 +18,7 @@ fn select(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group
  if &route!=target_route||route.group_id!=group||route.cluster_incarnation!=cluster{return Ok(Err(ReadFailure::StaleRoute))}
  if directory.state==RouteState::Provisioning{
   let Some(raw)=view.read(Family::State,&scope_recovery_pending_key(g).map_err(err)?).map_err(err)?else{return inner.corrupt("source pending route missing exact recovery witness")};
-  let pending=ScopeRecoveryPending::decode(&raw).map_err(err)?;
+  let meta_protocol::floor_advance::GroupRecoveryPending::ScopeProvision(pending)=meta_protocol::floor_advance::GroupRecoveryPending::decode(&raw).map_err(err)? else{return inner.corrupt("scope provisioning route lacks exact selected scope recovery kind")};
   let Some(descriptor)=decode_group(inner,view,selected,group,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
   let Some(group_raw)=view.read(Family::State,&root_directory_model::group_key(g,group).map_err(err)?).map_err(err)?else{return inner.corrupt("source pending group missing exact selected descriptor")};
   if pending.require_route(&directory,&descriptor,&group_raw,applied).is_err(){return Ok(Err(ReadFailure::StaleRoute))}
@@ -51,7 +51,7 @@ pub(crate) async fn prepare(root:&ActualRaft,root_route:MetaScopeRoute,intent:So
   // malformed signed input or consume a reserved page/phase slot.
   if root.count!=0{return Ok(Err(ReadFailure::Unavailable))}
   let Some(raw)=view.read(Family::State,&scope_recovery_pending_key(g).map_err(err)?).map_err(err)?else{return inner.corrupt("source pending witness disappeared")};
-  let pending=ScopeRecoveryPending::decode(&raw).map_err(err)?;
+  let meta_protocol::floor_advance::GroupRecoveryPending::ScopeProvision(pending)=meta_protocol::floor_advance::GroupRecoveryPending::decode(&raw).map_err(err)? else{return inner.corrupt("scope provisioning route lacks exact selected scope recovery kind")};
   let Some(raw)=view.read(Family::State,&source_scope_policy_key(g).map_err(err)?).map_err(err)?else{return inner.corrupt("source pending policy disappeared")};
   let(pr,policy)=SourceScopePolicy::decode(&raw).map_err(err)?;
   let Some(raw)=view.read(Family::State,&catalog_config_qualification_key(g).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};

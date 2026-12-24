@@ -447,6 +447,7 @@ message RootSnapshotRoleChange {
     RootSnapshotRecoveryRoleIssue issue_recovery = 4;
     RootSnapshotScopedArchiveRoleIssue issue_scoped_archive = 6;
     RootSnapshotScopedArchiveRevoke revoke_scoped_archive = 7;
+    RootSnapshotFloorRoleIssue issue_floor_advance = 8;
   }
   ReadRoute target_route = 5;
 }
@@ -472,6 +473,7 @@ message RootSnapshotGrantChange {
     RootSnapshotRecoveryGrantIssue issue_recovery = 7;
     RootSnapshotScopedArchiveGrantIssue issue_scoped_archive = 9;
     RootSnapshotScopedArchiveRevoke revoke_scoped_archive = 10;
+    RootSnapshotFloorGrantIssue issue_floor_advance = 11;
   }
   ReadRoute target_route = 8;
 }
@@ -683,6 +685,63 @@ message MetaBackupVerifyResponse {
   AnchorInstant observed_at = 3;
   AnchorInstant retained_through = 4;
 }
+enum MetaBackupCapturedReadUse {
+  META_BACKUP_CAPTURED_READ_USE_UNSPECIFIED = 0;
+  META_BACKUP_CAPTURED_READ_USE_RANGE = 1;
+  META_BACKUP_CAPTURED_READ_USE_FIXED_RETENTION = 2;
+}
+enum MetaBackupArchiveSlotKind {
+  META_BACKUP_ARCHIVE_SLOT_KIND_UNSPECIFIED = 0;
+  META_BACKUP_ARCHIVE_SLOT_KIND_RECEIPT = 1;
+  META_BACKUP_ARCHIVE_SLOT_KIND_INDEX = 2;
+}
+message MetaBackupCapturedWitness {
+  ReadRoute scope_route = 1;
+  // Bounded canonical original rooted page prefix, verified independently
+  // against the exact selected captured scope and immutable target.
+  reserved 2; // whole original canonical witness is carried only in ordered frames
+  MetaBackupCapturedReadUse usage = 3;
+}
+message MetaBackupKnownCustody {
+  ReadRoute scope_route = 1;
+  optional uint64 transfer_sequence = 2;
+  MetaBackupArchiveSlotKind slot = 3;
+  MetaBackupCapturedReadUse usage = 4;
+}
+// Captured proof has precisely one ordered stream. The provider and
+// reverse current root independently consume the entire canonical witness
+// before authorizing actual original object I/O. No full witness echo.
+message MetaBackupCapturedReadHeader {
+  MetaBackupReadClaim claim = 1;
+  optional uint64 witness_bytes = 2;
+  bytes witness_sha256 = 3;
+}
+message MetaBackupCapturedAuthorityHeader {
+  MetaBackupAuthorityRequest request = 1;
+  optional uint64 witness_bytes = 2;
+  bytes witness_sha256 = 3;
+}
+message MetaBackupWitnessChunk {
+  optional uint64 offset = 1;
+  bytes data = 2;
+}
+message MetaBackupCapturedReadFrame {
+  oneof value {
+    MetaBackupCapturedReadHeader header = 1;
+    MetaBackupWitnessChunk chunk = 2;
+  }
+}
+message MetaBackupCapturedAuthorityFrame {
+  oneof value {
+    MetaBackupCapturedAuthorityHeader header = 1;
+    MetaBackupWitnessChunk chunk = 2;
+  }
+}
+message MetaBackupCapturedAuthorityObservation {
+  MetaBackupAuthorityObservation observation = 1;
+  optional uint64 witness_bytes = 2;
+  bytes witness_sha256 = 3;
+}
 message MetaBackupReadClaim {
   ReadRoute route = 1;
   // Exact current recovery session/manifest and committed provider object
@@ -693,6 +752,13 @@ message MetaBackupReadClaim {
   optional uint64 offset = 5;
   optional uint64 length = 6;
   AnchorInstant required_through = 7;
+  // Absent ONLY for the exact original backup manifest/content. Captured
+  // members use the distinct bounded method; FixedRetention is offset=0,
+  // length=0, exact provider stat only, no data payload.
+  oneof captured_archive_member {
+    MetaBackupCapturedWitness captured_witness = 8;
+    MetaBackupKnownCustody captured_custody = 9;
+  }
 }
 message MetaBackupReadEnd {
   optional uint64 next_offset = 1;
@@ -753,6 +819,7 @@ message MetaBackupAdmitPutResponse {
 }
 service MetaBackupOperationAuthorityService {
   rpc ReadCurrentBackupAuthority(MetaBackupAuthorityRequest) returns (MetaBackupAuthorityObservation);
+  rpc ReadCurrentCapturedBackupAuthority(stream MetaBackupCapturedAuthorityFrame) returns (MetaBackupCapturedAuthorityObservation);
   rpc AdmitBackupPut(MetaBackupAdmitPutRequest) returns (MetaBackupAdmitPutResponse);
 }
 service MetaBackupProviderService {
@@ -763,6 +830,7 @@ service MetaBackupProviderService {
   // Root persists exact original ACK before permitting this read-only call.
   rpc VerifyReservedBackup(MetaBackupVerifyRequest) returns (MetaBackupVerifyResponse);
   rpc ReadExactBackupRange(MetaBackupReadClaim) returns (stream MetaBackupReadFrame);
+  rpc ReadCapturedArchiveRange(stream MetaBackupCapturedReadFrame) returns (stream MetaBackupReadFrame);
 }
 
 
@@ -1293,9 +1361,22 @@ message ReadRootSnapshotSlotRequest {
     RootSnapshotRoleSlot role = 4;
     RootSnapshotTarget grant = 5;
   }
-  RootScopeRecoveryAttempt expected_attempt = 6;
+  oneof expected_pending {
+    RootScopeRecoveryAttempt expected_attempt = 6;
+    RootFloorAdvanceAttempt expected_floor_advance = 7;
+  }
 }
 message RootSnapshotOrdinaryVersion {}
+message RootSnapshotRootOrdinaryVersion {}
+message RootFloorAdvanceAttempt { RaftLogId created = 1; bytes pending_sha256 = 2; }
+message RootSnapshotFloorRoleIssue { RootFloorAdvanceAttempt attempt = 1; RootRecoveryActorFence anchor = 2; AnchorInstant expires_at = 3; }
+message RootSnapshotFloorGrantIssue { RootFloorAdvanceAttempt attempt = 1; RaftLogId maximum_target = 2; AnchorInstant expires_at = 3; }
+message RootSnapshotQualifiedAdvanceVersion {
+  RootFloorAdvanceAttempt attempt = 1;
+  RaftLogId floor = 2;
+  RaftLogId activated = 3;
+  bytes proof_sha256 = 4;
+}
 message RootSnapshotQualifiedVersion {
   RootScopeRecoveryAttempt attempt = 1;
   RaftLogId floor = 2;
@@ -1320,6 +1401,9 @@ message RootSnapshotSlotVersion {
     RootScopeRecoveryAttempt pending = 8;
     RootSnapshotQualifiedVersion qualified = 9;
     RootScopedArchiveAuthority scoped_ordinary = 12;
+    RootSnapshotRootOrdinaryVersion root_ordinary = 13;
+    RootFloorAdvanceAttempt pending_advance = 14;
+    RootSnapshotQualifiedAdvanceVersion qualified_advance = 15;
   }
   oneof details {
     RootSnapshotRoleVersion role = 10;

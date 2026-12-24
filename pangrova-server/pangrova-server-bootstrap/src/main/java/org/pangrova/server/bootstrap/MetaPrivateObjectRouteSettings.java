@@ -29,7 +29,18 @@ public final class MetaPrivateObjectRouteSettings {
 
     /** Parse only the explicitly selected role namespace into the original canonical ObjectLocation. */
     public static ObjectLocation read(PangrovaConfiguration config, Purpose purpose) {
-        String prefix = Objects.requireNonNull(purpose).prefix;
+        return read(config, Objects.requireNonNull(purpose).prefix);
+    }
+
+    /** Only a declared bounded captured alias selects this explicit private route, never request URI data. */
+    public static ObjectLocation readCapturedBackup(PangrovaConfiguration config, String alias) {
+        if (alias == null || !alias.matches("[a-z0-9][a-z0-9-]{0,62}")) {
+            throw new IllegalArgumentException("Invalid captured backup route alias");
+        }
+        return read(config, "meta.backup-provider.captured." + alias + ".storage.");
+    }
+
+    private static ObjectLocation read(PangrovaConfiguration config, String prefix) {
         StorageType type = StorageType.valueOf(required(config, prefix + "provider"));
         if (type != StorageType.S3 && type != StorageType.OSS) {
             throw new IllegalArgumentException("Private Meta object route requires exact versioned S3 or OSS");

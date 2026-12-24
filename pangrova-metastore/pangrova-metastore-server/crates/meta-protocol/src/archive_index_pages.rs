@@ -89,6 +89,38 @@ pub struct OriginalReadWitness{pub root_commitment:Hash,pub ancestors:Vec<ReadAn
 pub enum OriginalReadUse{Range{offset:u64,length:u64},FixedRetention}
 enum ResolvedArchiveRead{Page(NodeRef,Hash),Receipt(ArchiveLeaf)}
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct OriginalReadEdge{pub object:ImmutableObjectRef,pub next:ReadNext,pub offset:u64,pub length:u64}
+ /// Read a sealed exact portable witness from bounded spool. Only one
+ /// original ancestor page is resident at a time; the same parser validates
+ /// raw immutable version, parent prefix and strictly decreasing height.
+ pub trait WitnessProofSource:Send+Sync{
+  fn len(&self)->u64;
+  fn is_empty(&self)->bool{self.len()==0}
+  fn sha256(&self)->Hash;
+  fn open_reader(&self)->Result<Box<dyn std::io::Read+Send>,CodecError>;
+ }
+ pub trait WitnessProofBuilder:Send{
+  fn append(&mut self,bytes:&[u8],next:ReadNext)->Result<(),CodecError>;
+  fn source(&self)->Result<Box<dyn WitnessProofSource>,CodecError>;
+ }
+  pub fn write_witness_header(root:Hash,count:usize,out:&mut impl std::io::Write)->Result<(),CodecError>{
+  if root==[0;32]||count>DEPTH+1{return Err(CodecError::Bounds)}
+  out.write_all(&root).map_err(|_|CodecError::Inconsistent)?;out.write_all(&u16::try_from(count).map_err(|_|CodecError::Bounds)?.to_be_bytes()).map_err(|_|CodecError::Inconsistent)
+ }
+ pub fn write_witness_ancestor(bytes:&[u8],next:&ReadNext,out:&mut impl std::io::Write)->Result<u64,CodecError>{
+  if bytes.is_empty()||bytes.len()>MAX_PAGE_BYTES{return Err(CodecError::Bounds)}
+  let tag=match next{ReadNext::Sibling(h) if usize::from(*h)<DEPTH=>1u8,ReadNext::Sibling(_)=>return Err(CodecError::Bounds),ReadNext::Receipt=>2u8};
+  out.write_all(&u32::try_from(bytes.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes()).map_err(|_|CodecError::Inconsistent)?;out.write_all(bytes).map_err(|_|CodecError::Inconsistent)?;out.write_all(&[tag]).map_err(|_|CodecError::Inconsistent)?;
+  if let ReadNext::Sibling(h)=next{out.write_all(&h.to_be_bytes()).map_err(|_|CodecError::Inconsistent)?}
+  Ok(bytes.len()as u64+if tag==1{7}else{5})
+ }
+struct WitnessSealReader<'a,R:?Sized>{inner:&'a mut R,remaining:u64,digest:Sha256}
+ impl<R:std::io::Read+?Sized> WitnessSealReader<'_,R>{
+  fn take(&mut self,bytes:&mut[u8])->Result<(),CodecError>{let len=bytes.len()as u64;self.remaining=self.remaining.checked_sub(len).ok_or(CodecError::Truncated)?;self.inner.read_exact(bytes).map_err(|_|CodecError::Truncated)?;self.digest.update(bytes);Ok(())}
+  fn byte(&mut self)->Result<u8,CodecError>{let mut b=[0;1];self.take(&mut b)?;Ok(b[0])}
+  fn short(&mut self)->Result<u16,CodecError>{let mut b=[0;2];self.take(&mut b)?;Ok(u16::from_be_bytes(b))}
+  fn int(&mut self)->Result<u32,CodecError>{let mut b=[0;4];self.take(&mut b)?;Ok(u32::from_be_bytes(b))}
+  fn finish(self,expected:Hash)->Result<(),CodecError>{if self.remaining!=0||<[u8;32]>::from(self.digest.finalize())!=expected{return Err(CodecError::Checksum)}let mut trailing=[0u8;1];if self.inner.read(&mut trailing).map_err(|_|CodecError::Truncated)?!=0{return Err(CodecError::NonCanonical)}Ok(())}
+ }
 impl OriginalReadWitness{
  fn check_bounds(limits:PathReadLimits)->Result<(),CodecError>{
   if limits.max_page_reads==0||limits.max_page_reads>DEPTH+1||limits.max_total_bytes==0||limits.max_total_bytes>(DEPTH as u64+1)*MAX_PAGE_BYTES as u64{return Err(CodecError::Bounds)}Ok(())
@@ -106,8 +138,8 @@ impl OriginalReadWitness{
  pub fn encode(&self,limits:PathReadLimits)->Result<Vec<u8>,CodecError>{
   let bytes=self.bytes_bound(limits)?;
   let mut out=Vec::with_capacity(usize::try_from(bytes).map_err(|_|CodecError::Bounds)?.checked_add(34+7*self.ancestors.len()).ok_or(CodecError::Bounds)?);
-  out.extend(self.root_commitment);out.extend(u16::try_from(self.ancestors.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());
-  for a in &self.ancestors{out.extend(u32::try_from(a.bytes.len()).map_err(|_|CodecError::Bounds)?.to_be_bytes());out.extend(&a.bytes);match a.next{ReadNext::Sibling(h)=>{if usize::from(h)>=DEPTH{return Err(CodecError::Bounds)}out.push(1);out.extend(h.to_be_bytes())},ReadNext::Receipt=>out.push(2)}}
+  write_witness_header(self.root_commitment,self.ancestors.len(),&mut out)?;
+  for a in &self.ancestors{write_witness_ancestor(&a.bytes,&a.next,&mut out)?;}
   Ok(out)
  }
  pub fn decode(raw:&[u8],limits:PathReadLimits)->Result<Self,CodecError>{
@@ -124,18 +156,46 @@ impl OriginalReadWitness{
  /// Strict no-I/O proof against the exact current root/namespace selected by
  /// the already-authorized host. Receipt reads are limited to the original
  /// exact leaf range; page reads use the entire original authenticated page.
+ fn follow(domain:&ArchiveDomain<'_>,current:&NodeRef,prefix:Hash,bytes:&[u8],next:ReadNext,admitted:u64)->Result<ResolvedArchiveRead,CodecError>{
+  let verified=physical::verify_subtree_bytes(domain,current,Some(prefix),bytes,admitted)?;
+  match next{ReadNext::Sibling(h)=>{let h=usize::from(h);if h>=usize::from(current.height){return Err(CodecError::Inconsistent)}Ok(ResolvedArchiveRead::Page(verified.sibling(h).ok_or(CodecError::Inconsistent)?.clone(),verified.sibling_prefix(h)?))},ReadNext::Receipt=>Ok(ResolvedArchiveRead::Receipt(ArchiveLeaf::decode(verified.body().ok_or(CodecError::Inconsistent)?,domain.limits)?))}
+ }
+ fn require_resolved_target(resolved:ResolvedArchiveRead,target:&ImmutableObjectRef,usage:OriginalReadUse,limits:ArchiveLimits)->Result<(),CodecError>{
+  target.validate(limits.max_object_bytes)?;let (original,offset,length)=match resolved{ResolvedArchiveRead::Page(n,_)=>(n.object.clone(),0,n.object.size_bytes as u64),ResolvedArchiveRead::Receipt(leaf)=>(leaf.object,leaf.offset,leaf.length)};
+  if &original!=target||matches!(usage,OriginalReadUse::Range{offset:o,length:l} if (o,l)!=(offset,length)){return Err(CodecError::Inconsistent)}Ok(())
+ }
+ pub fn maximum_stream_bytes(budget:PathReadLimits)->Result<u64,CodecError>{Self::check_bounds(budget)?;budget.max_total_bytes.checked_add(34+7*budget.max_page_reads as u64).ok_or(CodecError::Bounds)}
+ #[allow(clippy::too_many_arguments)]
+ pub fn require_target_stream<R:std::io::Read+?Sized>(source:&mut R,exact_len:u64,expected_sha256:Hash,root:&ArchiveRoot,transfer:&ArchiveTransferState,target:&ImmutableObjectRef,usage:OriginalReadUse,limits:ArchiveLimits,budget:PathReadLimits)->Result<(),CodecError>{
+  if exact_len<34||exact_len>Self::maximum_stream_bytes(budget)?||expected_sha256==[0;32]{return Err(CodecError::Bounds)}
+  let mut read=WitnessSealReader{inner:source,remaining:exact_len,digest:Sha256::new()};let mut commitment=[0;32];read.take(&mut commitment)?;
+  if root.require_original_transfer(transfer,limits)?!=commitment{return Err(CodecError::Inconsistent)}
+  let count=usize::from(read.short()?);if count>budget.max_page_reads{return Err(CodecError::Bounds)}
+  let domain=ArchiveDomain{scope:&root.scope_id,limits,transfer:Some(transfer)};let mut resolved=ResolvedArchiveRead::Page(node(root).ok_or(CodecError::Inconsistent)?,[0;32]);let mut total=0u64;
+  for i in 0..count{
+   let len=usize::try_from(read.int()?).map_err(|_|CodecError::Bounds)?;total=total.checked_add(len as u64).ok_or(CodecError::Bounds)?;
+   let ResolvedArchiveRead::Page(n,prefix)=resolved else{return Err(CodecError::NonCanonical)};
+   if len==0||len>MAX_PAGE_BYTES||total>budget.max_total_bytes||len as u64!=n.object.size_bytes as u64{return Err(CodecError::Bounds)}
+   let mut page=vec![0;len];read.take(&mut page)?;
+   let next=match read.byte()?{1=>{let h=read.short()?;if usize::from(h)>=DEPTH{return Err(CodecError::Bounds)}ReadNext::Sibling(h)},2 if i+1==count=>ReadNext::Receipt,_=>return Err(CodecError::NonCanonical)};
+   resolved=Self::follow(&domain,&n,prefix,&page,next,budget.max_total_bytes)?;
+  }
+  read.finish(expected_sha256)?;Self::require_resolved_target(resolved,target,usage,limits)
+ }
+ pub fn require_source(source:&dyn WitnessProofSource,root:&ArchiveRoot,transfer:&ArchiveTransferState,target:&ImmutableObjectRef,usage:OriginalReadUse,limits:ArchiveLimits,budget:PathReadLimits)->Result<(),CodecError>{
+  let len=source.len();let hash=source.sha256();if len<34||len>Self::maximum_stream_bytes(budget)?{return Err(CodecError::Bounds)}
+  Self::require_target_stream(source.open_reader()?.as_mut(),len,hash,root,transfer,target,usage,limits,budget)
+ }
  fn resolve_target(&self,root:&ArchiveRoot,transfer:&ArchiveTransferState,limits:ArchiveLimits,budget:PathReadLimits)->Result<ResolvedArchiveRead,CodecError>{
   self.bytes_bound(budget)?;
   if root.require_original_transfer(transfer,limits)?!=self.root_commitment{return Err(CodecError::Inconsistent)}
   let domain=ArchiveDomain{scope:&root.scope_id,limits,transfer:Some(transfer)};let mut current=node(root).ok_or(CodecError::Inconsistent)?;let mut prefix=[0;32];
   for a in &self.ancestors{
-   let verified=physical::verify_subtree_bytes(&domain,&current,Some(prefix),&a.bytes,budget.max_total_bytes)?;
-   match a.next{ReadNext::Sibling(h)=>{let h=usize::from(h);if h>=usize::from(current.height){return Err(CodecError::Inconsistent)}current=verified.sibling(h).ok_or(CodecError::Inconsistent)?.clone();prefix=verified.sibling_prefix(h)?;},ReadNext::Receipt=>{let leaf=ArchiveLeaf::decode(verified.body().ok_or(CodecError::Inconsistent)?,limits)?;return Ok(ResolvedArchiveRead::Receipt(leaf));}}
+   match Self::follow(&domain,&current,prefix,&a.bytes,a.next.clone(),budget.max_total_bytes)?{ResolvedArchiveRead::Page(n,p)=>{current=n;prefix=p},resolved@ResolvedArchiveRead::Receipt(_)=>return Ok(resolved)}
   }domain.require_object(&current.object)?;Ok(ResolvedArchiveRead::Page(current,prefix))
  }
  pub fn require_target(&self,root:&ArchiveRoot,transfer:&ArchiveTransferState,target:&ImmutableObjectRef,usage:OriginalReadUse,limits:ArchiveLimits,budget:PathReadLimits)->Result<(),CodecError>{
-  target.validate(limits.max_object_bytes)?;let (original,offset,length)=match self.resolve_target(root,transfer,limits,budget)?{ResolvedArchiveRead::Page(n,_)=>(n.object.clone(),0,n.object.size_bytes as u64),ResolvedArchiveRead::Receipt(leaf)=>(leaf.object,leaf.offset,leaf.length)};
-  if &original!=target||matches!(usage,OriginalReadUse::Range{offset:o,length:l} if (o,l)!=(offset,length)){return Err(CodecError::Inconsistent)}Ok(())
+  Self::require_resolved_target(self.resolve_target(root,transfer,limits,budget)?,target,usage,limits)
  }
  /// Derive only candidate proof edges from a just-read exact page. The client
  /// may keep bounded parent links/raw bytes as untrusted proof material; the
@@ -155,56 +215,54 @@ impl OriginalReadWitness{
 /// and reselect the exact archive root/namespace before each provider read.
 /// The portable witness is only reachability evidence; never authority.
 pub trait WitnessedArchiveReader {
- fn read_exact(&mut self,object:&ImmutableObjectRef,usage:OriginalReadUse,witness:&OriginalReadWitness)->Result<Vec<u8>,CodecError>;
+ fn new_witness(&mut self,root_commitment:Hash,budget:PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>;
+ fn read_exact(&mut self,object:&ImmutableObjectRef,usage:OriginalReadUse,witness:&dyn WitnessProofSource)->Result<Vec<u8>,CodecError>;
 }
 struct WitnessTraversal<'a,R>{
  root:&'a ArchiveRoot,transfer:&'a ArchiveTransferState,limits:ArchiveLimits,budget:PathReadLimits,
- provider:&'a mut R,witness:OriginalReadWitness,last:Option<(NodeRef,Vec<u8>)>,
+ provider:&'a mut R,witness:Box<dyn WitnessProofBuilder>,last:Option<(NodeRef,Hash,Vec<u8>)>,
  pages:usize,charged:u64,
 }
 impl<'a,R:WitnessedArchiveReader> WitnessTraversal<'a,R>{
- fn new(root:&'a ArchiveRoot,transfer:&'a ArchiveTransferState,limits:ArchiveLimits,budget:PathReadLimits,provider:&'a mut R)->Result<Self,CodecError>{
-  OriginalReadWitness::check_bounds(budget)?;
-  Ok(Self{root,transfer,limits,budget,provider,witness:OriginalReadWitness{root_commitment:root.commitment(limits)?,ancestors:Vec::new()},last:None,pages:0,charged:0})
- }
- fn append_last(&mut self,object:&ImmutableObjectRef,next:ReadNext,offset:u64,length:u64)->Result<(),CodecError>{
-  let (node,bytes)=self.last.take().ok_or(CodecError::Inconsistent)?;
-  // At most DEPTH siblings in one original page. Keep only the one selected
-  // edge (not a cloned ancestor chain for every sibling). Height is explicit,
-  // so identical immutable objects reused at distinct subtree heights cannot
-  // select the wrong physical proof.
-  let edges=self.witness.discover_edges(self.root,self.transfer,&node.object,&bytes,self.limits,self.budget)?;
-  let mut matches=edges.iter().filter(|e|e.object==*object&&e.next==next&&e.offset==offset&&e.length==length);
-  if matches.next().is_none()||matches.next().is_some(){return Err(CodecError::Inconsistent)}
-  self.witness.ancestors.push(ReadAncestor{bytes,next});
-  self.witness.require_target(self.root,self.transfer,object,OriginalReadUse::Range{offset,length},self.limits,self.budget)
+ fn new(root:&'a ArchiveRoot,transfer:&'a ArchiveTransferState,limits:ArchiveLimits,budget:PathReadLimits,provider:&'a mut R)->Result<Self,CodecError>{OriginalReadWitness::check_bounds(budget)?;let witness=provider.new_witness(root.commitment(limits)?,budget)?;Ok(Self{root,transfer,limits,budget,provider,witness,last:None,pages:0,charged:0})}
+ fn append_last(&mut self,next:ReadNext)->Result<ResolvedArchiveRead,CodecError>{
+  let(node,prefix,bytes)=self.last.take().ok_or(CodecError::Inconsistent)?;
+  let domain=ArchiveDomain{scope:&self.root.scope_id,limits:self.limits,transfer:Some(self.transfer)};
+  let resolved=OriginalReadWitness::follow(&domain,&node,prefix,&bytes,next.clone(),self.budget.max_total_bytes)?;
+  self.witness.append(&bytes,next)?;Ok(resolved)
  }
  fn read_leaf(&mut self,leaf:&ArchiveLeaf)->Result<Vec<u8>,CodecError>{
-  self.append_last(&leaf.object,ReadNext::Receipt,leaf.offset,leaf.length)?;
-  // The original canonical leaf bounds the receipt bytes before I/O.
-  leaf.encode(self.limits)?;
-  let bytes=self.provider.read_exact(&leaf.object,OriginalReadUse::Range{offset:leaf.offset,length:leaf.length},&self.witness)?;
+  let resolved=self.append_last(ReadNext::Receipt)?;let usage=OriginalReadUse::Range{offset:leaf.offset,length:leaf.length};
+  OriginalReadWitness::require_resolved_target(resolved,&leaf.object,usage,self.limits)?;leaf.encode(self.limits)?;
+  let source=self.witness.source()?;OriginalReadWitness::require_source(source.as_ref(),self.root,self.transfer,&leaf.object,usage,self.limits,self.budget)?;
+  let bytes=self.provider.read_exact(&leaf.object,usage,source.as_ref())?;
   leaf.verify_receipt_bytes(&bytes,self.limits)?;Ok(bytes)
  }
 }
 impl<R:WitnessedArchiveReader> OriginalIndexReader for WitnessTraversal<'_,R>{
- fn read_original(&mut self,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{
-  // No bare object lookup in this current-authority adapter.
-  Err(CodecError::Inconsistent)
- }
- fn read_subtree(&mut self,node:&NodeRef,expected_prefix:Option<Hash>)->Result<Vec<u8>,CodecError>{
-  let length=u64::try_from(node.object.size_bytes).map_err(|_|CodecError::Bounds)?;
-  let pages=self.pages.checked_add(1).ok_or(CodecError::Bounds)?;
-  let charged=self.charged.checked_add(length).ok_or(CodecError::Bounds)?;
+ fn read_original(&mut self,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{Err(CodecError::Inconsistent)}
+ fn read_subtree(&mut self,n:&NodeRef,expected_prefix:Option<Hash>)->Result<Vec<u8>,CodecError>{
+  let length=u64::try_from(n.object.size_bytes).map_err(|_|CodecError::Bounds)?;let pages=self.pages.checked_add(1).ok_or(CodecError::Bounds)?;let charged=self.charged.checked_add(length).ok_or(CodecError::Bounds)?;
   if pages>self.budget.max_page_reads||charged>self.budget.max_total_bytes{return Err(CodecError::Bounds)}
-  if pages==1{if self.last.is_some()||!self.witness.ancestors.is_empty(){return Err(CodecError::Inconsistent)}}
-  else{self.append_last(&node.object,ReadNext::Sibling(node.height),0,length)?;}
-  let ResolvedArchiveRead::Page(selected,prefix)=self.witness.resolve_target(self.root,self.transfer,self.limits,self.budget)?else{return Err(CodecError::Inconsistent)};
-  if selected!=*node||expected_prefix.is_some_and(|p|p!=prefix){return Err(CodecError::Inconsistent)}
-  let bytes=self.provider.read_exact(&node.object,OriginalReadUse::Range{offset:0,length},&self.witness)?;
-  let _verified=physical::verify_subtree_bytes(&ArchiveDomain{scope:&self.root.scope_id,limits:self.limits,transfer:Some(self.transfer)},node,expected_prefix,&bytes,length)?;
-  self.pages=pages;self.charged=charged;self.last=Some((node.clone(),bytes.clone()));Ok(bytes)
+  let resolved=if pages==1{if self.last.is_some(){return Err(CodecError::Inconsistent)}ResolvedArchiveRead::Page(node(self.root).ok_or(CodecError::Inconsistent)?,[0;32])}else{self.append_last(ReadNext::Sibling(n.height))?};
+  let ResolvedArchiveRead::Page(selected,prefix)=resolved else{return Err(CodecError::Inconsistent)};
+  if selected!=*n||expected_prefix.is_some_and(|p|p!=prefix){return Err(CodecError::Inconsistent)}
+  let usage=OriginalReadUse::Range{offset:0,length};let source=self.witness.source()?;OriginalReadWitness::require_source(source.as_ref(),self.root,self.transfer,&n.object,usage,self.limits,self.budget)?;
+  let bytes=self.provider.read_exact(&n.object,usage,source.as_ref())?;physical::verify_subtree_bytes(&ArchiveDomain{scope:&self.root.scope_id,limits:self.limits,transfer:Some(self.transfer)},n,Some(prefix),&bytes,length)?;
+  self.pages=pages;self.charged=charged;self.last=Some((n.clone(),prefix,bytes.clone()));Ok(bytes)
  }
+}
+// Test-only exact in-memory fixture builder. Production must provide the
+// sealed bounded spool through the actual authenticated provider session.
+#[cfg(test)]pub(crate) struct FixtureWitnessBuilder{witness:OriginalReadWitness,budget:PathReadLimits}
+#[cfg(test)]impl FixtureWitnessBuilder{pub(crate) fn new(root_commitment:Hash,budget:PathReadLimits)->Box<dyn WitnessProofBuilder>{Box::new(Self{witness:OriginalReadWitness{root_commitment,ancestors:Vec::new()},budget})}}
+#[cfg(test)]impl WitnessProofBuilder for FixtureWitnessBuilder{
+ fn append(&mut self,bytes:&[u8],next:ReadNext)->Result<(),CodecError>{self.witness.ancestors.push(ReadAncestor{bytes:bytes.to_vec(),next});self.witness.bytes_bound(self.budget)?;Ok(())}
+ fn source(&self)->Result<Box<dyn WitnessProofSource>,CodecError>{Ok(Box::new(FixtureWitnessSource(self.witness.encode(self.budget)?)))}
+}
+#[cfg(test)]struct FixtureWitnessSource(Vec<u8>);
+#[cfg(test)]impl WitnessProofSource for FixtureWitnessSource{
+ fn len(&self)->u64{self.0.len() as u64}fn sha256(&self)->Hash{sha(&self.0)}fn open_reader(&self)->Result<Box<dyn std::io::Read+Send>,CodecError>{Ok(Box::new(std::io::Cursor::new(self.0.clone())))}
 }
 /// Same original immutable path parser for terminal receipt retirement or
 /// replay. Caller must have selected the actual current scope with ReadIndex
@@ -282,20 +340,21 @@ mod tests{
  }
  #[test]fn full_reachable_retention_exact_multi_step_and_missing_original_denies(){
   use coverage::{CoverageBudget,CoverageCursor,CoverageStep,OriginalCoverageReader};
-  struct Retained{fixture:Fixture,fail_receipt:bool,retention_calls:usize}
+  struct Retained{fixture:Fixture,receipts:BTreeMap<String,Vec<u8>>,fail_receipt:bool,retention_calls:usize}
   impl OriginalIndexReader for Retained{fn read_original(&mut self,o:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{self.fixture.read_original(o)}}
-  impl OriginalCoverageReader for Retained{fn fixed_retention(&mut self,o:&ImmutableObjectRef,required:InstantValue)->Result<super::super::safety::FixedRetentionEvidence,CodecError>{
+  impl WitnessedArchiveReader for Retained{fn new_witness(&mut self,r:Hash,b:PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{Ok(FixtureWitnessBuilder::new(r,b))}fn read_exact(&mut self,o:&ImmutableObjectRef,usage:OriginalReadUse,_:&dyn WitnessProofSource)->Result<Vec<u8>,CodecError>{if !matches!(usage,OriginalReadUse::Range{offset:0,length} if length==o.size_bytes as u64){return Err(CodecError::Inconsistent)}if let Some(v)=self.receipts.get(&o.object_key){if sha(v)!=o.content_sha256{return Err(CodecError::Checksum)}Ok(v.clone())}else{self.read_original(o)}}}
+  impl OriginalCoverageReader for Retained{fn fixed_retention_witnessed(&mut self,o:&ImmutableObjectRef,required:InstantValue,_:&dyn WitnessProofSource)->Result<super::super::safety::FixedRetentionEvidence,CodecError>{
    self.retention_calls+=1;if self.fail_receipt&&o.object_key.ends_with("/receipt"){return Err(CodecError::Inconsistent)}
    let retained=if o.object_key==key(1,super::super::transfer::SlotKind::Index){InstantValue{epoch_second:400,nano:0}}else{InstantValue{epoch_second:500,nano:0}};
    super::super::safety::FixedRetentionEvidence::from_provider_observation(o,InstantValue{epoch_second:210,nano:0},required,retained,limits().max_object_bytes)
-  }}
+  }fn read_known_custody(&mut self,_:&super::super::captured_roster::CapturedArchiveScope,_:u64,_:super::super::transfer::SlotKind,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{Err(CodecError::Inconsistent)}fn fixed_retention_known_custody(&mut self,_:&super::super::captured_roster::CapturedArchiveScope,_:u64,_:super::super::transfer::SlotKind,_:&ImmutableObjectRef,_:InstantValue)->Result<super::super::safety::FixedRetentionEvidence,CodecError>{Err(CodecError::Inconsistent)}}
   let mut fixture=Fixture::default();let mut root=ArchiveRoot::empty(crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
   for i in 0..16{root=insert(&root,&mut fixture,format!("cover-{i}").as_bytes(),i);}
   assert_eq!(root.min_retained_through,Some(InstantValue{epoch_second:300,nano:0}));
-  let mut reader=Retained{fixture,fail_receipt:false,retention_calls:0};let required=InstantValue{epoch_second:350,nano:0};let now=InstantValue{epoch_second:210,nano:0};
+  let receipts=(0..16).map(|i|{let(l,raw)=leaf(format!("cover-{i}").as_bytes(),i+1);(l.object.object_key,raw)}).collect();let mut reader=Retained{fixture,receipts,fail_receipt:false,retention_calls:0};let required=InstantValue{epoch_second:350,nano:0};let now=InstantValue{epoch_second:210,nano:0};
   let transfer=ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:crate::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),namespace:namespace(),highwater:16,active:crate::receipt_archive_model::transfer::ArchiveActiveTransfer::Idle};
-  let mut cursor=CoverageCursor::begin(&root,&transfer,required,limits()).unwrap();let budget=CoverageBudget{max_pages:2,max_page_bytes:2*MAX_PAGE_BYTES as u64,max_retention_calls:4,max_logical_receipt_bytes:2*MAX_PAGE_BYTES as u64};let mut steps=0;
-  loop{steps+=1;match cursor.step(&root,&transfer,&mut reader,now,limits(),budget,&mut||Ok(now)).unwrap(){CoverageStep::More{cursor:next,usage}=>{assert!(usage.pages_read<=2&&usage.retention_calls<=4);let checkpoint=next.checkpoint_bytes(&transfer,limits()).unwrap();let reference=object("archive/checkpoint",&checkpoint);cursor=CoverageCursor::restore_selected_checkpoint(&root,&transfer,&reference,&checkpoint,limits()).unwrap();},CoverageStep::Complete{coverage,usage}=>{assert!(usage.pages_read<=2&&usage.retention_calls<=4);assert_eq!(coverage.exact_count(),16);assert_eq!(coverage.minimum(),InstantValue{epoch_second:400,nano:0});assert_eq!(coverage.expected_root(),root.commitment(limits()).unwrap());let renewed=coverage.candidate_root(&root,&transfer,limits()).unwrap();assert_eq!(renewed.tree_sha256,root.tree_sha256);assert_eq!(renewed.version,root.version);assert_ne!(renewed.commitment(limits()).unwrap(),root.commitment(limits()).unwrap());break;}}}
+  let mut cursor=CoverageCursor::begin(&root,&transfer,required,limits()).unwrap();let budget=CoverageBudget{max_pages:DEPTH+1,max_page_bytes:(DEPTH as u64+1)*MAX_PAGE_BYTES as u64,max_retention_calls:4,max_logical_receipt_bytes:2*MAX_PAGE_BYTES as u64};let mut steps=0;
+  loop{steps+=1;match cursor.step(&root,&transfer,&mut reader,now,limits(),budget,&mut||Ok(now)).unwrap(){CoverageStep::More{cursor:next,usage}=>{assert!(usage.pages_read<=DEPTH+1&&usage.retention_calls<=4);let checkpoint=next.checkpoint_bytes(&transfer,limits()).unwrap();let reference=object("archive/checkpoint",&checkpoint);cursor=CoverageCursor::restore_selected_checkpoint(&root,&transfer,&reference,&checkpoint,limits()).unwrap();},CoverageStep::Complete{coverage,usage}=>{assert!(usage.pages_read<=DEPTH+1&&usage.retention_calls<=4);assert_eq!(coverage.exact_count(),16);assert_eq!(coverage.minimum(),InstantValue{epoch_second:400,nano:0});assert_eq!(coverage.expected_root(),root.commitment(limits()).unwrap());let renewed=coverage.candidate_root(&root,&transfer,limits()).unwrap();assert_eq!(renewed.tree_sha256,root.tree_sha256);assert_eq!(renewed.version,root.version);assert_ne!(renewed.commitment(limits()).unwrap(),root.commitment(limits()).unwrap());break;}}}
   assert!(steps>=8);assert_eq!(reader.retention_calls,32);
   let mut changed=transfer.clone();changed.highwater+=1;let prior_reads=reader.fixture.reads;
   assert!(cursor.step(&root,&changed,&mut reader,now,limits(),budget,&mut||Ok(now)).is_err());assert_eq!(reader.fixture.reads,prior_reads);
@@ -311,15 +370,27 @@ mod tests{
   let transfer=transfer(8);let node=node(&root).unwrap();let raw=fixture.read_original(&node.object).unwrap();let bounds=PathReadLimits{max_page_reads:DEPTH+1,max_total_bytes:2*1024*1024};let direct=OriginalReadWitness{root_commitment:root.commitment(limits()).unwrap(),ancestors:vec![]};
   let edges=direct.discover_edges(&root,&transfer,&node.object,&raw,limits(),bounds).unwrap();assert!(edges.iter().any(|e|e.next==ReadNext::Receipt));
   for edge in edges{let proof=OriginalReadWitness{root_commitment:direct.root_commitment,ancestors:vec![ReadAncestor{bytes:raw.clone(),next:edge.next.clone()}]};proof.require_target(&root,&transfer,&edge.object,OriginalReadUse::Range{offset:edge.offset,length:edge.length},limits(),bounds).unwrap();let mut wrong=edge.object.clone();wrong.version_id="different".into();assert!(proof.require_target(&root,&transfer,&wrong,OriginalReadUse::FixedRetention,limits(),bounds).is_err());}
+  // Stream the same canonical physical proof over tiny fragments; never
+  // request/materialize the complete ancestor stream.
+  struct Fragments{bytes:std::io::Cursor<Vec<u8>>,max_request:usize}
+  impl std::io::Read for Fragments{fn read(&mut self,out:&mut[u8])->std::io::Result<usize>{self.max_request=self.max_request.max(out.len());let n=out.len().min(7);std::io::Read::read(&mut self.bytes,&mut out[..n])}}
+  let edge=direct.discover_edges(&root,&transfer,&node.object,&raw,limits(),bounds).unwrap().into_iter().find(|e|e.next==ReadNext::Receipt).unwrap();
+  let proof=OriginalReadWitness{root_commitment:direct.root_commitment,ancestors:vec![ReadAncestor{bytes:raw.clone(),next:edge.next}]};let canonical=proof.encode(bounds).unwrap();let expected=sha(&canonical);let usage=OriginalReadUse::Range{offset:edge.offset,length:edge.length};
+  let mut stream=Fragments{bytes:std::io::Cursor::new(canonical.clone()),max_request:0};OriginalReadWitness::require_target_stream(&mut stream,canonical.len()as u64,expected,&root,&transfer,&edge.object,usage,limits(),bounds).unwrap();assert!(stream.max_request<=MAX_PAGE_BYTES);
+  let mut trailing=canonical.clone();trailing.push(0);assert!(OriginalReadWitness::require_target_stream(&mut trailing.as_slice(),canonical.len()as u64,expected,&root,&transfer,&edge.object,usage,limits(),bounds).is_err());
+  assert!(OriginalReadWitness::require_target_stream(&mut &canonical[..canonical.len()-1],canonical.len() as u64,expected,&root,&transfer,&edge.object,usage,limits(),bounds).is_err());
+  let mut altered=canonical.clone();altered[38]^=1;assert!(OriginalReadWitness::require_target_stream(&mut altered.as_slice(),altered.len()as u64,sha(&altered),&root,&transfer,&edge.object,usage,limits(),bounds).is_err());
+  assert!(OriginalReadWitness::require_target_stream(&mut canonical.as_slice(),canonical.len()as u64,[99;32],&root,&transfer,&edge.object,usage,limits(),bounds).is_err());
   let mut corrupt=raw;corrupt[0]^=1;assert!(direct.discover_edges(&root,&transfer,&node.object,&corrupt,limits(),bounds).is_err());
  }
 
  #[test]fn witnessed_actual_multi_page_hot_miss_receipt_range_and_fail_closed(){
   struct Provider<'a>{root:&'a ArchiveRoot,transfer:&'a ArchiveTransferState,objects:&'a BTreeMap<String,(ImmutableObjectRef,Vec<u8>)>,pages:usize,receipts:usize,corrupt_receipt:bool,deny:bool}
   impl WitnessedArchiveReader for Provider<'_>{
-   fn read_exact(&mut self,object:&ImmutableObjectRef,usage:OriginalReadUse,witness:&OriginalReadWitness)->Result<Vec<u8>,CodecError>{
+   fn new_witness(&mut self,r:Hash,b:PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{Ok(FixtureWitnessBuilder::new(r,b))}
+   fn read_exact(&mut self,object:&ImmutableObjectRef,usage:OriginalReadUse,witness:&dyn WitnessProofSource)->Result<Vec<u8>,CodecError>{
     if self.deny{return Err(CodecError::Inconsistent)}
-    witness.require_target(self.root,self.transfer,object,usage,limits(),reads())?;
+    OriginalReadWitness::require_source(witness,self.root,self.transfer,object,usage,limits(),reads())?;
     let OriginalReadUse::Range{offset,length}=usage else{return Err(CodecError::Inconsistent)};
     let(exact,bytes)=self.objects.get(&object.object_key).ok_or(CodecError::Inconsistent)?;
     if exact!=object||sha(bytes)!=object.content_sha256{return Err(CodecError::Checksum)}

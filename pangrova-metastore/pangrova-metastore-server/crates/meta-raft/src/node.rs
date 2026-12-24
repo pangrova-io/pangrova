@@ -146,10 +146,12 @@ impl PreparedGroup{
         meta_state_machine::root_genesis_apply::preflight(genesis_command,settings.apply,settings.snapshot,settings.log.batch)?;
         settings.horizon.check(verified.manifest().unreleased_max_log_entries.checked_sub(1).ok_or_else(||err("zero signed root log limit"))?,0)?;
         let max=u64::try_from(settings.entry.max_encoded_entry_bytes().map_err(err)?).map_err(err)?.checked_add(8).ok_or_else(||err("signed root log entry bound overflow"))?;
-        let known_control=18u64.checked_add(u64::try_from(verified.manifest().descriptor.replica_nodes.len()).map_err(err)?).ok_or_else(||err("root required control roster overflow"))?;
+        let voters=u64::try_from(verified.manifest().descriptor.replica_nodes.len()).map_err(err)?;
+        let known_control=18u64.checked_add(voters).ok_or_else(||err("root required control roster overflow"))?
+            .max(crate::store_adapter::retention::repair_control_entries(1,voters,0)?);
         if verified.manifest().unreleased_max_log_entries/2<known_control||
             verified.manifest().unreleased_max_log_bytes/2<max.checked_mul(known_control).ok_or_else(||err("root control reserve overflow"))?{
-            return Err(err("signed root log cap cannot reserve actual complete initial membership/election/Genesis/Ready/provider/grants/backup/retention chain"))
+            return Err(err("signed root log cap cannot reserve actual complete initial and continual recovery control chain"))
         }
         let expected=verified.manifest().expected_membership(settings.entry.membership).map_err(err)?;
         let (db,state)=StateMachine::create_new_root(directory,placement,settings.log.batch,settings.entry,settings.apply,
@@ -183,10 +185,12 @@ impl PreparedGroup{
         meta_state_machine::root_genesis_apply::preflight(genesis_command,settings.apply,settings.snapshot,settings.log.batch)?;
         settings.horizon.check(verified.manifest().unreleased_max_log_entries.checked_sub(1).ok_or_else(||err("zero signed root log limit"))?,0)?;
         let max=u64::try_from(settings.entry.max_encoded_entry_bytes().map_err(err)?).map_err(err)?.checked_add(8).ok_or_else(||err("signed root log entry bound overflow"))?;
-        let known_control=18u64.checked_add(u64::try_from(verified.manifest().descriptor.replica_nodes.len()).map_err(err)?).ok_or_else(||err("root required control roster overflow"))?;
+        let voters=u64::try_from(verified.manifest().descriptor.replica_nodes.len()).map_err(err)?;
+        let known_control=18u64.checked_add(voters).ok_or_else(||err("root required control roster overflow"))?
+            .max(crate::store_adapter::retention::repair_control_entries(1,voters,0)?);
         if verified.manifest().unreleased_max_log_entries/2<known_control||
             verified.manifest().unreleased_max_log_bytes/2<max.checked_mul(known_control).ok_or_else(||err("root control reserve overflow"))?{
-            return Err(err("signed root log cap cannot reserve actual complete initial membership/election/Genesis/Ready/provider/grants/backup/retention chain"))
+            return Err(err("signed root log cap cannot reserve actual complete initial and continual recovery control chain"))
         }
         let expected=verified.manifest().expected_membership(settings.entry.membership).map_err(err)?;
         let membership_sha256:[u8;32]=Sha256::digest(expected.encode(settings.entry.membership).map_err(err)?).into();
@@ -688,7 +692,7 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
 
 mod root_backup_provider;
 pub use root_backup_provider::BackupPutAdmission;
-pub use crate::state_machine::root_backup_read::{BackupAuthorityClaim,BackupAuthorityObservation,BackupSlotClaim,BackupStartedClaim,BackupVerifyClaim,BackupRangeClaim};
+pub use crate::state_machine::root_backup_read::{BackupAuthorityClaim,BackupAuthorityObservation,BackupSlotClaim,BackupStartedClaim,BackupVerifyClaim,BackupRangeClaim,BackupRangeSelection,CapturedWitnessPreflight};
 
 mod root_recovery_collector;
 mod root_control;

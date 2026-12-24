@@ -22,6 +22,8 @@ class MetaBackupProviderSettingsTest {
         var valid = MetaBackupProviderSettings.from(PangrovaConfiguration.fromYaml(settings));
         assertEquals(digest, valid.location().revisionScopeSha256());
         assertEquals(1024, valid.maxObjectBytes());
+        assertEquals(269485865, valid.maxCapturedWitnessBytes());
+        assertTrue(valid.capturedLocations().isEmpty());
         assertTrue(valid.toString().contains("redacted"));
         assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
                 changed(settings, "meta.backup-provider.storage.scope-sha256", "00".repeat(32))));
@@ -38,6 +40,66 @@ class MetaBackupProviderSettingsTest {
         MetaBackupProviderSettings.requirePrivateFile(secret);
         Files.setPosixFilePermissions(secret, PosixFilePermissions.fromString("rw-r--r--"));
         assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.requirePrivateFile(secret));
+    }
+
+    @Test void capturedWitnessBudgetDoesNotRaiseOriginalObjectCap(@TempDir Path directory) throws Exception {
+        var values = input(directory);
+        values.put("meta.backup-provider.storage.scope-sha256",
+                MetaBackupProviderSettings.inspectScope(PangrovaConfiguration.fromYaml(values)));
+        values.put("meta.backup-provider.max-object-bytes", "8388608");
+        values.put("meta.backup-provider.max-captured-witness-bytes", "269485865");
+        values.put("meta.backup-provider.max-spool-bytes", "538971730");
+        var valid = MetaBackupProviderSettings.from(PangrovaConfiguration.fromYaml(values));
+        assertEquals(8388608, valid.maxObjectBytes());
+        assertEquals(269485865, valid.maxCapturedWitnessBytes());
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(values, "meta.backup-provider.max-spool-bytes", "538971729")));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(values, "meta.backup-provider.max-captured-witness-bytes", "269485866")));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(values, "meta.backup-provider.max-captured-witness-bytes", "269485864")));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(values, "meta.backup-provider.max-object-bytes", Long.toString(Long.MAX_VALUE))));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(values, "meta.backup-provider.max-operations", "129")));
+    }
+
+    @Test void capturedRoutesRequireExplicitUniqueExactReadScopes(@TempDir Path directory) throws Exception {
+        var values = input(directory);
+        String primary = MetaBackupProviderSettings.inspectScope(PangrovaConfiguration.fromYaml(values));
+        values.put("meta.backup-provider.storage.scope-sha256", primary);
+        var missing = new HashMap<>(values);
+        missing.remove("meta.backup-provider.captured-scopes");
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                PangrovaConfiguration.fromYaml(missing)));
+        String aliasPrefix = "meta.backup-provider.captured.archive.storage.";
+        String originalPrefix = "meta.backup-provider.storage.";
+        new HashMap<>(values).forEach((key, value) -> {
+            if (key.startsWith(originalPrefix)) {
+                values.put(aliasPrefix + key.substring(originalPrefix.length()), value);
+            }
+        });
+        values.put("meta.backup-provider.captured-scopes", "archive");
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                PangrovaConfiguration.fromYaml(values))); // same exact primary is not an additional route
+        values.put(aliasPrefix + "scope-name", "archive-provider");
+        values.put(aliasPrefix + "root-uri", "s3://bucket/root/archive");
+        String captured = org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.readCapturedBackup(
+                PangrovaConfiguration.fromYaml(values), "archive").revisionScopeSha256();
+        assertEquals(Map.of("archive", captured),
+                MetaBackupProviderSettings.inspectCapturedScopes(PangrovaConfiguration.fromYaml(values)));
+        values.put(aliasPrefix + "scope-sha256", captured);
+        var result = MetaBackupProviderSettings.from(PangrovaConfiguration.fromYaml(values));
+        assertEquals(1, result.capturedLocations().size());
+        assertEquals(captured, result.capturedLocations().get(0).revisionScopeSha256());
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(values, "meta.backup-provider.captured-scopes", "archive,archive")));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(values, aliasPrefix + "scope-sha256", primary)));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(values, "meta.backup-provider.captured-scopes", "../archive")));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.inspectCapturedScopes(
+                changed(values, "meta.backup-provider.captured-scopes", "a".repeat(8193))));
     }
 
     private static PangrovaConfiguration changed(Map<String, String> values, String key, String replacement) {
@@ -69,8 +131,10 @@ class MetaBackupProviderSettingsTest {
                 Map.entry("meta.backup-provider.bind-host", "localhost"), Map.entry("meta.backup-provider.port", "9877"),
                 Map.entry("meta.backup-provider.max-operations", "2"),
                 Map.entry("meta.backup-provider.max-object-bytes", "1024"),
-                Map.entry("meta.backup-provider.max-spool-bytes", "2048"),
+                Map.entry("meta.backup-provider.max-spool-bytes", "538971730"),
+                Map.entry("meta.backup-provider.max-captured-witness-bytes", "269485865"),
                 Map.entry("meta.backup-provider.max-call-ms", "5000"),
+                Map.entry("meta.backup-provider.captured-scopes", ""),
                 Map.entry("meta.backup-provider.storage.provider", "S3"),
                 Map.entry("meta.backup-provider.storage.scope-name", "exact-provider"),
                 Map.entry("meta.backup-provider.storage.root-uri", "s3://bucket/root"),

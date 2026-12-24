@@ -27,13 +27,24 @@ final class MetaBackupObjectProvider implements AutoCloseable {
     private final ObjectStoreAccessor accessor;
     private final ObjectLocation location;
     private final long maxObjectBytes;
+    private final boolean writeScope;
     private final ScheduledExecutorService cancellation;
 
     static MetaBackupObjectProvider open(ObjectLocation location, long maxObjectBytes,
             ScheduledExecutorService cancellation) {
+        return open(location, maxObjectBytes, cancellation, true);
+    }
+
+    static MetaBackupObjectProvider openReadOnly(ObjectLocation location, long maxObjectBytes,
+            ScheduledExecutorService cancellation) {
+        return open(location, maxObjectBytes, cancellation, false);
+    }
+
+    private static MetaBackupObjectProvider open(ObjectLocation location, long maxObjectBytes,
+            ScheduledExecutorService cancellation, boolean writeScope) {
         var provider = ObjectStoreProviders.openExplicit(location.profile());
         try {
-            return new MetaBackupObjectProvider(provider, location, maxObjectBytes, cancellation);
+            return new MetaBackupObjectProvider(provider, location, maxObjectBytes, cancellation, writeScope);
         } catch (RuntimeException | Error failure) {
             org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, provider);
             throw failure;
@@ -42,6 +53,11 @@ final class MetaBackupObjectProvider implements AutoCloseable {
 
     MetaBackupObjectProvider(ObjectStoreAccessorProvider provider, ObjectLocation location,
             long maxObjectBytes, ScheduledExecutorService cancellation) {
+        this(provider, location, maxObjectBytes, cancellation, true);
+    }
+
+    MetaBackupObjectProvider(ObjectStoreAccessorProvider provider, ObjectLocation location,
+            long maxObjectBytes, ScheduledExecutorService cancellation, boolean writeScope) {
         this.provider = Objects.requireNonNull(provider);
         this.location = Objects.requireNonNull(location);
         this.cancellation = Objects.requireNonNull(cancellation);
@@ -50,8 +66,9 @@ final class MetaBackupObjectProvider implements AutoCloseable {
             throw new IllegalArgumentException("Invalid explicit backup object provider configuration");
         }
         this.maxObjectBytes = maxObjectBytes;
+        this.writeScope = writeScope;
         accessor = provider.accessor(location.profile());
-        if (!accessor.supportsExactVersionReads() || !accessor.supportsReservedPut(location)) {
+        if (!accessor.supportsExactVersionReads() || writeScope && !accessor.supportsReservedPut(location)) {
             throw new IllegalArgumentException("Provider does not implement exact reserved immutable object transfer");
         }
     }
@@ -59,6 +76,9 @@ final class MetaBackupObjectProvider implements AutoCloseable {
     /** Pure local target validation, no provider I/O or reservation authority. */
     void preflight(ExactObjectRevision.Target target) {
         Objects.requireNonNull(target);
+        if (!writeScope) {
+            throw new IllegalStateException("Captured archive accessor cannot reserve or write an object");
+        }
         if (target.sizeBytes() > maxObjectBytes || target.sizeBytes() <= 0
                 || target.provider() != accessor.storageType()
                 || !Sha256Digests.equalSha256(target.scopeSha256(), location.revisionScopeSha256())) {
@@ -107,12 +127,45 @@ final class MetaBackupObjectProvider implements AutoCloseable {
         return new Verification(observed, Instant.now(), retained);
     }
 
+    String routeScopeSha256() { return location.revisionScopeSha256(); }
+    org.pangrova.common.enums.StorageType routeProvider() { return accessor.storageType(); }
+    boolean readOnly() { return !writeScope; }
+
+    void preflightRead(ExactObjectRevision receipt) {
+        if (writeScope) {
+            preflight(target(receipt));
+            return;
+        }
+        if (receipt.sizeBytes() <= 0 || receipt.sizeBytes() > maxObjectBytes) {
+            throw new IllegalArgumentException("Captured revision exceeds its configured bound");
+        }
+        location.requireRevisionPath(accessor.storageType(), receipt);
+    }
+
+    /** Fixed-retention-only observation: exact SDK version stat/COMPLIANCE, no payload GET. */
+    Verification fixedRetention(ExactObjectRevision receipt, Instant requiredThrough, MetaCallDeadline deadline)
+            throws IOException {
+        preflightRead(receipt);
+        accessor.statReservedRevision(location, receipt, duration(deadline));
+        Instant retained = accessor.requireImmutableRetentionThrough(location, receipt, requiredThrough,
+                duration(deadline));
+        deadline.requireLive();
+        if (retained.isBefore(requiredThrough)) {
+            throw new IOException("Original fixed retention not satisfied");
+        }
+        return new Verification(java.util.HexFormat.of().formatHex(Sha256Digests.sha256().digest()),
+                Instant.now(), retained);
+    }
+
     /** A bounded exact historical stream: provider must independently prove current immutable retention. */
     Verification readRetained(ExactObjectRevision receipt, long offset, long length, Instant requiredThrough,
             MetaCallDeadline deadline, java.util.function.Consumer<InputStream> opened, ChunkConsumer consumer)
             throws IOException {
-        preflight(target(receipt));
+        preflightRead(receipt);
         requireRange(receipt, offset, length);
+        if (!writeScope) {
+            accessor.statReservedRevision(location, receipt, duration(deadline));
+        }
         Instant retained = accessor.requireImmutableRetentionThrough(location, receipt, requiredThrough,
                 duration(deadline));
         if (retained.isBefore(requiredThrough)) throw new IOException("Original fixed retention not satisfied");

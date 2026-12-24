@@ -130,7 +130,18 @@ impl OperatorConfig{
         if provider_tls.certificate==tls.certificate||provider_tls.key==tls.key||provider_tls.certificate==user_listener.tls.certificate||provider_tls.key==user_listener.tls.key{
             return Err(invalid("separate actual original backup admin TLS credential required"))
         }
-        let backup_provider=crate::root_provider_assembly::ProviderConfig{https:p.https_uri,dns:p.dns_name,certificate:cert,admin:provider_tls};
+        if p.max_captured_witness_bytes!=meta_service::witness_spool::MAX_CANONICAL_WITNESS_BYTES{return Err(invalid("root host must support full legal canonical captured witness"))}
+        let simultaneous=u64::try_from(host.provider_io_workers.checked_add(user_listener.provider_control_requests).ok_or_else(||invalid("captured witness worker count overflow"))?).map_err(other)?;
+        let required_spool=simultaneous.checked_mul(p.max_captured_witness_bytes).ok_or_else(||invalid("captured witness aggregate quota overflow"))?;
+        // Both local builders and independent reverse verifiers can use the
+        // same selected scope. Reserving their complete actual concurrency
+        // prevents outgoing proofs from consuming their own reverse quota.
+        if required_spool>p.captured_witness_scope_bytes||required_spool>p.captured_witness_spool_bytes{return Err(invalid("captured witness spool cannot cover actual concurrent outbound and reverse proof owners"))}
+        let spool=meta_service::witness_spool::WitnessSpoolPool::new(&self.storage_root,p.max_captured_witness_bytes,p.captured_witness_spool_bytes,p.captured_witness_scope_bytes)?;
+        // Disk proof quota is independent of in-memory incremental page
+        // parser resources; charge actual current reverse worker concurrency.
+        buffered=buffered.checked_add(user_listener.provider_control_requests.checked_mul(4*1024*1024).ok_or_else(||invalid("captured witness parser memory overflow"))?).ok_or_else(||invalid("host captured witness parser memory overflow"))?;
+        let backup_provider=crate::root_provider_assembly::ProviderConfig{https:p.https_uri,dns:p.dns_name,certificate:cert,admin:provider_tls,spool};
         ValidatedAuthority::Root{user_listener:Some(user_listener),backup_provider:Some(backup_provider)}
 
             },
@@ -233,6 +244,16 @@ mod tests{
         let valid=validate(&fixture).unwrap();
         assert_eq!(valid.groups.len(),1);assert_eq!(valid.groups[0].placement.node_id,0);
         assert!(!root.join("group-zero").exists()); // never create on config validation
+        let maximum=meta_service::witness_spool::MAX_CANONICAL_WITNESS_BYTES;
+        let mut under=fixture.clone();under["authority"]["backup_provider"]["max_captured_witness_bytes"]=serde_json::json!(maximum-1);
+        assert!(validate(&under).err().unwrap().to_string().contains("full legal canonical"));
+        for field in ["captured_witness_scope_bytes","captured_witness_spool_bytes"]{
+            let mut insufficient=fixture.clone();insufficient["authority"]["backup_provider"][field]=serde_json::json!(4*maximum-1);
+            assert!(validate(&insufficient).err().unwrap().to_string().contains("actual concurrent outbound and reverse"));
+        }
+        let mut overflow=fixture.clone();overflow["authority"]["backup_provider"]["captured_witness_spool_bytes"]=serde_json::json!(u64::MAX);
+        assert!(validate(&overflow).is_err());
+        assert!(fs::read_dir(&root).unwrap().all(|entry|!entry.unwrap().file_name().to_string_lossy().starts_with(".pangrova-witness-")));
         let mut remote=fixture.clone();
         remote["authority"]=serde_json::json!({"kind":"remote","operator_signer_sha256_hex":"22".repeat(32),"root_seeds":[{
             "group_id_hex":"726f6f74","node_id":1,"storage_generation":1,"process_incarnation_hex":"726f6f742d31",

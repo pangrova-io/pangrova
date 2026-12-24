@@ -8,6 +8,7 @@ import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.server.bootstrap.MetaClientDeployment;
 import org.pangrova.server.bootstrap.MetaEnrollmentReadiness;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
@@ -37,6 +38,8 @@ public final class PangrovaMetaBackupProviderMain {
         var config = ServerConfigurationLoader.load(args, "meta-backup-provider.yml");
         if (java.util.Arrays.asList(args).contains("--print-storage-scope")) {
             LOG.info("event=meta_backup_storage_scope scopeSha256={}", MetaBackupProviderSettings.inspectScope(config));
+            MetaBackupProviderSettings.inspectCapturedScopes(config).forEach((alias, digest) ->
+                    LOG.info("event=meta_backup_captured_scope alias={} scopeSha256={}", alias, digest));
             return;
         }
         var settings = MetaBackupProviderSettings.from(config);
@@ -60,6 +63,7 @@ public final class PangrovaMetaBackupProviderMain {
         private ScheduledThreadPoolExecutor cancellation;
         private MetaClientDeployment meta;
         private MetaBackupObjectProvider provider;
+        private CapturedBackupReadRoutes captured;
         private Server server;
         private boolean closed;
 
@@ -93,13 +97,16 @@ public final class PangrovaMetaBackupProviderMain {
             cancellation = new ScheduledThreadPoolExecutor(cap);
             cancellation.setRemoveOnCancelPolicy(true);
             provider = MetaBackupObjectProvider.open(settings.location(), settings.maxObjectBytes(), cancellation);
-            var service = new MetaBackupProviderService(provider, authority, providerLeaf, settings.stagingDirectory(),
-                    settings.callCap(), cap, operations, cancellation);
+            captured = CapturedBackupReadRoutes.open(provider, settings.capturedLocations(),
+                    settings.maxObjectBytes(), cancellation);
+            var service = new MetaBackupProviderService(provider, captured, authority, providerLeaf,
+                    settings.stagingDirectory(),
+                    settings.callCap(), cap, settings.maxCapturedWitnessBytes(), operations, cancellation);
             var tls = GrpcSslContexts.forServer(settings.meta().certificateChain().toFile(),
                     settings.meta().privateKey().toFile()).trustManager(settings.meta().rootCa().toFile())
                     .clientAuth(ClientAuth.REQUIRE).build();
             server = NettyServerBuilder.forAddress(new InetSocketAddress(settings.bindHost(), settings.port()))
-                    .sslContext(tls).executor(rpc).maxInboundMessageSize(MetaBackupProviderService.FRAME_BYTES)
+                    .sslContext(tls).executor(rpc).maxInboundMessageSize(MetaBackupProviderService.MAX_INBOUND_BYTES)
                     .addService(ServerInterceptors.intercept(service.bind(), new MetaBackupPeer())).build().start();
         }
 
@@ -124,9 +131,9 @@ public final class PangrovaMetaBackupProviderMain {
                 }
                 join(operations);
                 join(rpc);
-                if (provider != null) provider.close();
-                join(cancellation);
-                if (meta != null) meta.close();
+                ResourceCloser.closeAll(null, () -> { if (captured != null) captured.close(); },
+                        () -> { if (provider != null) provider.close(); }, () -> join(cancellation),
+                        () -> { if (meta != null) meta.close(); });
             });
             closed = true;
         }

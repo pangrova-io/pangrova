@@ -3,7 +3,7 @@
 //! the actual state-machine implementation.
 use super::{SnapshotArchiveAuthority,SnapshotArchiveSession,SnapshotGrantIdentity};
 use crate::peer::VerifiedPeer;
-use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},immutable_index_pages::OriginalIndexReader,immutable_root_ref::ImmutableObjectRef,receipt_archive_model::{ArchiveRoot,snapshot_proof::AuthorizedSnapshotArchiveReader},snapshot_model::SnapshotManifest,state_model::GroupPlacementIdentity,storage_model::{CodecError,PersistedLogId}};
+use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},receipt_archive_model::index_pages::{WitnessedArchiveReader,OriginalReadUse,WitnessProofBuilder,WitnessProofSource},immutable_root_ref::ImmutableObjectRef,receipt_archive_model::{ArchiveRoot,snapshot_proof::AuthorizedSnapshotArchiveReader},snapshot_model::SnapshotManifest,state_model::GroupPlacementIdentity,storage_model::{CodecError,PersistedLogId}};
 use std::{io,sync::{Arc,Mutex,OnceLock}};
 fn provider_fixture_permits()->Arc<tokio::sync::Semaphore>{static POOL:OnceLock<Arc<tokio::sync::Semaphore>>=OnceLock::new();POOL.get_or_init(||Arc::new(tokio::sync::Semaphore::new(2))).clone()}
 pub(crate) struct DenySnapshotAuthority;
@@ -33,7 +33,7 @@ impl SnapshotArchiveAuthority for FixtureSnapshotAuthority{
   Ok(Box::new(FixtureSession{identities:self.identities.clone(),clock:Arc::new(FixtureLocalClock{clock:self.clock,expire_on_sample:self.expire_on_sample,samples:Mutex::new(0)})}))
  }
 }
-impl OriginalIndexReader for FixtureSession{fn read_original(&mut self,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{Err(CodecError::Inconsistent)}}
+impl WitnessedArchiveReader for FixtureSession{fn new_witness(&mut self,_:[u8;32],_:meta_protocol::immutable_index_pages::PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{Err(CodecError::Inconsistent)}fn read_exact(&mut self,_:&ImmutableObjectRef,_:OriginalReadUse,_:&dyn WitnessProofSource)->Result<Vec<u8>,CodecError>{Err(CodecError::Inconsistent)}}
 impl AuthorizedSnapshotArchiveReader for FixtureSession{
  fn require_current_scope(&mut self,route:&MetaScopeRoute,root:&ArchiveRoot,_:[u8;32],_:PersistedLogId)->Result<(),CodecError>{
   if !self.identities.iter().any(|i|i.route==*route)||root.scope_id!=route.scope_id||root.count!=0{return Err(CodecError::Inconsistent)}Ok(())

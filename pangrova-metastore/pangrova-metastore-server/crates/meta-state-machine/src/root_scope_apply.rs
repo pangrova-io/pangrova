@@ -127,7 +127,7 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous_id:Option<meta_protocol::storage_
  let new=ScopeRoute{cluster_incarnation:route.cluster_incarnation.clone(),stable_scope_id:scope.to_vec(),parent_id:None,coverage:CoverageRange::SingletonSystem,home_group_id:route.group_id.clone(),owner_epoch:1,directory_revision:revision,authority_epoch:1,state:RouteState::Provisioning,transfer_id:None};
  let created_route=new.binding().map_err(err)?;
  let pending=ScopeRecoveryPending{route:created_route.clone(),created:applied,membership:group.membership_log_id,group_descriptor_sha256:Sha256::digest(&group_raw).into()};
- let pending_value=pending.encode().map_err(err)?;
+ let pending_value=meta_protocol::floor_advance::GroupRecoveryPending::ScopeProvision(pending.clone()).encode().map_err(err)?;
  if pending_value.len()>snapshot.max_value_bytes||pending_key.len().saturating_sub(9)>snapshot.max_key_bytes{return Err(err("local physical snapshot cannot cover group recovery barrier"))}
  let scope_key=root_directory_model::scope_key(g,scope).map_err(err)?;
  let existing=view.read(Family::State,&scope_key).map_err(err)?;batch.compare(Family::State,&scope_key,existing.as_deref()).map_err(err)?;

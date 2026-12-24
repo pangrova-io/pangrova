@@ -28,7 +28,7 @@ pub enum RootBackupRecoveryStatus{
  Idle,
  Active(super::RootBackupPlan),
  Completed{completed:meta_protocol::receipt_archive_model::root_backup::CompletedRootBackup,route:meta_protocol::command_model::MetaScopeRoute,
-     group:meta_protocol::root_directory_model::GroupDescriptor,ready:meta_protocol::storage_model::PersistedLogId,expires:meta_protocol::command_model::InstantValue,pending:Option<meta_protocol::root_scope_model::ScopeRecoveryPending>},
+     group:meta_protocol::root_directory_model::GroupDescriptor,ready:meta_protocol::storage_model::PersistedLogId,expires:meta_protocol::command_model::InstantValue,pending:Option<meta_protocol::floor_advance::GroupRecoveryPending>,owner:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority},
  Released(meta_protocol::storage_model::PersistedLogId),
 }
 pub(crate) async fn recovery_status(raft:&Raft<MetaConfig,StateMachine>,placement:GroupPlacementIdentity,credential:[u8;32],
@@ -38,7 +38,7 @@ pub(crate) async fn recovery_status(raft:&Raft<MetaConfig,StateMachine>,placemen
  let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,_,_,applied,now|{
   let need=|family,key:&[u8]|view.read(family,key).map_err(io::Error::other)?.ok_or_else(||io::Error::other("original root backup status state absent"));
   let marker=RootGenesisCommitment::decode(&need(Family::HardState,ROOT_GENESIS_KEY)?).map_err(io::Error::other)?;
-  let pending=view.read(Family::State,&meta_protocol::root_scope_model::scope_recovery_pending_key(selected.generation).map_err(io::Error::other)?).map_err(io::Error::other)?.map(|raw|meta_protocol::root_scope_model::ScopeRecoveryPending::decode(&raw).map_err(io::Error::other)).transpose()?;
+  let pending=view.read(Family::State,&meta_protocol::root_scope_model::scope_recovery_pending_key(selected.generation).map_err(io::Error::other)?).map_err(io::Error::other)?.map(|raw|meta_protocol::floor_advance::GroupRecoveryPending::decode(&raw).map_err(io::Error::other)).transpose()?;
   let floor=if let Some(release)=&marker.retention_released{
    if !release.released_at.at_or_before(applied){return inner.corrupt("root release beyond actual applied state")}
    let floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&need(Family::State,&meta_protocol::group_recovery_floor::group_recovery_floor_key(selected.generation).map_err(io::Error::other)?)?).map_err(io::Error::other)?;
@@ -59,12 +59,13 @@ pub(crate) async fn recovery_status(raft:&Raft<MetaConfig,StateMachine>,placemen
    use meta_protocol::receipt_archive_model::root_backup::BackupPurpose;
    let current=match (&completed.purpose,&pending,&floor){
     (BackupPurpose::InitialRoot,None,None)=>true,
-    (BackupPurpose::ScopeRecovery(p),Some(actual),Some(_))=>p.pending_scope_id==actual.route.scope_id&&p.pending_created==actual.created,
+    (BackupPurpose::ScopeRecovery(p),Some(meta_protocol::floor_advance::GroupRecoveryPending::ScopeProvision(actual)),Some(_))=>p.pending_scope_id==actual.route.scope_id&&p.pending_created==actual.created,
+    (BackupPurpose::FloorAdvance(p),Some(meta_protocol::floor_advance::GroupRecoveryPending::FloorAdvance(actual)),Some(_))=>p.created==actual.created&&p.prior==actual.prior,
     _=>false,
    };
    if current{
     let f=super::root_recovery_local::read_root_backup_authority(inner,view,selected,&placement,credential,now,limits.membership,completed.proof.applied(),None)?;
-    return Ok(Ok(RootBackupRecoveryStatus::Completed{completed,route:f.route,group:f.group,ready,expires:f.expires_at,pending}))
+    return Ok(Ok(RootBackupRecoveryStatus::Completed{completed,route:f.route,group:f.group,ready,expires:f.expires_at,pending,owner:meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{actor:f.actor,credential_sha256:credential,scoped_role_sha256:f.role_sha256}}))
    }
    if floor.as_ref().is_none_or(|f|f.backup!=completed.proof){return inner.corrupt("completed backup is neither current pending purpose nor exact prior proven floor")}
   }

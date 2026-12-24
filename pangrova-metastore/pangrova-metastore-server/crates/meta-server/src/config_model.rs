@@ -72,6 +72,7 @@ pub(crate) struct UserListenerFiles{
 pub(crate) struct BackupProviderFiles{
  pub(crate) https_uri:String,pub(crate) dns_name:String,pub(crate) certificate_sha256_hex:String,
  pub(crate) ca_pem:PathBuf,pub(crate) admin_certificate_pem:PathBuf,pub(crate) admin_private_key_pem:PathBuf,
+ pub(crate) max_captured_witness_bytes:u64,pub(crate) captured_witness_spool_bytes:u64,pub(crate) captured_witness_scope_bytes:u64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -164,7 +165,7 @@ pub(crate) mod tests {
             "admission":{"max_connections":4,"worker_list_sessions":4,"worker_scan_bytes":8388608,"catalog_sessions":2,
               "catalog_capture_records":512,"catalog_capture_bytes":8388608,"catalog_total_bytes":100663296,"catalog_workflow_millis":60000,
               "source_requests":2,"source_bootstrap_requests":1,"group_provision_requests":1}});
-        fixture["authority"]["backup_provider"]=serde_json::json!({"https_uri":"https://localhost:9404","dns_name":"localhost","certificate_sha256_hex":"11".repeat(32),"ca_pem":"/owned/provider-ca.pem","admin_certificate_pem":"/owned/admin-cert.pem","admin_private_key_pem":"/owned/admin-key.pem"});
+        fixture["authority"]["backup_provider"]=serde_json::json!({"https_uri":"https://localhost:9404","dns_name":"localhost","certificate_sha256_hex":"11".repeat(32),"ca_pem":"/owned/provider-ca.pem","admin_certificate_pem":"/owned/admin-cert.pem","admin_private_key_pem":"/owned/admin-key.pem","max_captured_witness_bytes":269485865,"captured_witness_spool_bytes":1077943460,"captured_witness_scope_bytes":1077943460});
         fixture
     }
     #[test]fn actual_exact_operator_json_and_strict_rejections(){

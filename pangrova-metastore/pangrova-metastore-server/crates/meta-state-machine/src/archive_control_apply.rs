@@ -8,6 +8,18 @@ use sha2::{Digest,Sha256};
 use super::archive_apply::{VerifiedRetirement,StagedRetirement,RetirementRejection,stage_terminal_retirement};
 fn err(s:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
 fn ioerr(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
+ #[allow(clippy::too_many_arguments)]
+fn current_maintenance_admin(view:&ReadView<'_>,generation:u64,target:&meta_protocol::command_model::MetaScopeRoute,actor:&meta_protocol::receipt_archive_model::transfer::ArchiveAuthority,anchor:&AnchorState,previous:PersistedLogId,clock:meta_protocol::command_model::InstantValue,limits:SnapshotLimits,pre:&mut super::AdminPreimages)->io::Result<Option<(meta_protocol::snapshot_admin_role::SnapshotArchiveAdminRole,[u8;32],meta_protocol::snapshot_admin_role::RootAdminFacts)>>{
+ use meta_protocol::{root_directory_model::{self,ROOT_DIRECTORY_SCOPE,ScopeRoute},scope_recovery_release::{scope_recovery_qualified_key,ScopeRecoveryQualified}};
+ let key=state_model::route_key(generation,ROOT_DIRECTORY_SCOPE).map_err(ioerr)?;let raw=need(view,Family::State,&key)?;let(rev,root,_)=state_model::decode_route(&raw).map_err(ioerr)?;prior(rev,previous.index)?;
+ let ck=state_model::clock_key(generation,ROOT_DIRECTORY_SCOPE).map_err(ioerr)?;let cr=need(view,Family::State,&ck)?;let(rev,floor)=state_model::decode_clock(&cr).map_err(ioerr)?;prior(rev,previous.index)?;if clock<floor{return Ok(None)}
+ let Some((role,hash,facts))=super::require_current_admin(view,generation,&root,&actor.actor,anchor,actor.credential_sha256,meta_protocol::snapshot_admin_role::RETENTION|meta_protocol::snapshot_admin_role::INSTALL,previous,limits.membership,floor,clock,pre)?else{return Ok(None)};
+ if actor.scoped_role_sha256!=hash{return Ok(None)}
+ let tk=root_directory_model::scope_key(generation,&target.scope_id).map_err(ioerr)?;let tr=need(view,Family::State,&tk)?;let d=ScopeRoute::decode(&tr).map_err(ioerr)?;
+ let qk=scope_recovery_qualified_key(generation,&target.scope_id).map_err(ioerr)?;let qr=need(view,Family::State,&qk)?;let q=ScopeRecoveryQualified::decode(&qr).map_err(ioerr)?;
+ if target.scope_id==ROOT_DIRECTORY_SCOPE||d.binding().map_err(ioerr)?!=*target||!d.permits_ordinary(target).map_err(ioerr)?||q.require_route(&d,previous).is_err()||root.group_id!=target.group_id||root.cluster_incarnation!=target.cluster_incarnation{return Ok(None)}
+ pre.add(key,Some(raw))?;pre.add(ck,Some(cr))?;pre.add(tk,Some(tr))?;pre.add(qk,Some(qr))?;Ok(Some((role,hash,facts)))
+}
 fn sha(bytes:&[u8])->[u8;32]{Sha256::digest(bytes).into()}
 fn prior(revision:u64,previous:u64)->io::Result<()>{if revision>previous{return Err(err("archive control current value exceeds original applied boundary"))}Ok(())}
 fn need(view:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{view.read(family,key).map_err(ioerr)?.ok_or_else(||err("provisioned archive scope missing exact control state"))}
@@ -62,7 +74,7 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
  let admin=if !original_ack{
   let a=anchor.as_ref().ok_or_else(||err("archive current scoped admin actor missing"))?;
   let caps=if matches!(&action,ArchiveAction::RootBackup(_)){meta_protocol::snapshot_admin_role::RETENTION|meta_protocol::snapshot_admin_role::INSTALL}else{meta_protocol::snapshot_admin_role::RETENTION};
-  let selected_admin=if scope.as_slice()==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE{super::require_current_admin(view,generation,&route,&actor.actor,a,actor.credential_sha256,caps,previous_id,snapshot_limits.membership,stored_clock,clock,&mut admin_preimages)?}else{super::require_current_scoped_admin(view,generation,&route,&actor.actor,a,actor.credential_sha256,caps,previous_id,snapshot_limits.membership,stored_clock,clock,&mut admin_preimages,false)?};let Some((role,role_sha,facts))=selected_admin else{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))};
+  let selected_admin=if scope.as_slice()==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE{super::require_current_admin(view,generation,&route,&actor.actor,a,actor.credential_sha256,caps,previous_id,snapshot_limits.membership,stored_clock,clock,&mut admin_preimages)?}else if matches!(&action,ArchiveAction::ClaimRecovery{..}){current_maintenance_admin(view,generation,&route,&actor,a,previous_id,clock,snapshot_limits,&mut admin_preimages)?}else{super::require_current_scoped_admin(view,generation,&route,&actor.actor,a,actor.credential_sha256,caps,previous_id,snapshot_limits.membership,stored_clock,clock,&mut admin_preimages,false)?};let Some((role,role_sha,facts))=selected_admin else{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))};
   if role_sha!=actor.scoped_role_sha256{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}
   Some((role,facts))
  }else{None};
@@ -81,7 +93,14 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
  // This background command never scans other scopes or truncates a roster.
  if let Some(backup)=match &action{ArchiveAction::IssueSafetyBarrier{backup}|ArchiveAction::RebindRecoveryBarrier{backup,..}=>Some(backup),_=>None}{
   if !meta_protocol::receipt_archive_model::safety::terminal_archive_scope(scope)||budget.used_count>MAX_TERMINAL_HOT_RECEIPTS||budget.used_bytes>MAX_TERMINAL_HOT_BYTES{return Ok(deny(revision,sequence,RetentionNotSafe))}
-  let Some(selected)=view.read(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY).map_err(ioerr)? else{return Ok(deny(revision,sequence,RetentionNotSafe))};
+  let floor_key=meta_protocol::group_recovery_floor::group_recovery_floor_key(generation).map_err(ioerr)?;
+  let Some(floor_raw)=view.read(Family::State,&floor_key).map_err(ioerr)?else{return Ok(deny(revision,sequence,RetentionNotSafe))};
+  let floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&floor_raw).map_err(ioerr)?;floor.require_applied(previous_id).map_err(ioerr)?;
+  let Ok(captured)=floor.captured_archive.scope(scope)else{return Ok(deny(revision,sequence,RetentionNotSafe))};
+  // Only consensus-committed exact same immutable all-voter qualified
+  // floor, never the local Raft snapshot selector (which can differ per
+  // replica). The shared recovery horizon gate already fences this raw cell.
+  if floor.backup!=*backup||captured.route!=route||captured.root!=root||captured.transfer!=transfer||captured.policy_raw_sha256!=sha(&policy_raw)||captured.root_raw_sha256!=sha(&root_raw)||captured.transfer_raw_sha256!=sha(&transfer_raw){return Ok(deny(revision,sequence,RetentionNotSafe))}
   let until=backup.required_horizon();let backup_id=backup.applied();
   // Explicit active recovery, never ordinary issuer with active exception.
   // Exact previous committed barrier and fenced current holder. Unknown
@@ -99,7 +118,11 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
     let original=decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;
     if meta_protocol::receipt_archive_model::safety::classify_terminal_receipt(scope,&original).map_err(ioerr)?!=meta_protocol::receipt_archive_model::safety::TerminalReceiptClass::EligibleTerminal||original.operation_id().map_err(ioerr)?!=active.operation_id||original.applied_revision().map_err(ioerr)?>policy.safe_through_revision||original.absolute_deadline().map_err(ioerr)?>=policy.safe_before{return Ok(deny(revision,sequence,RetentionNotSafe))}
     let a=anchor.as_ref().ok_or_else(||err("archive recovery missing current anchor"))?;
-    let next=match transfer.rebind_recovery(&actor,&old.actor,a,clock,stored_clock,*s,&root,&raw,until,receipt.as_ref(),index.as_ref(),limits){Ok(v)=>v,Err(_)=>return Ok(deny(revision,sequence,UnknownHeld))};
+    let selected_transfer=if active.actor==actor{transfer.clone()}else{
+     if current_maintenance_admin(view,generation,&route,&active.actor,a,previous_id,clock,snapshot_limits,&mut admin_preimages)?.is_none(){return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}
+     match transfer.handoff_recovery_role(&active.actor,&actor,a,clock,limits.max_object_bytes){Ok(v)=>v,Err(_)=>return Ok(deny(revision,sequence,UnknownHeld))}
+    };
+    let next=match selected_transfer.rebind_recovery(&actor,&old.actor,a,clock,stored_clock,*s,&root,&raw,until,receipt.as_ref(),index.as_ref(),limits){Ok(v)=>v,Err(_)=>return Ok(deny(revision,sequence,UnknownHeld))};
     let raw_next=next.encode(revision,limits.max_object_bytes).map_err(ioerr)?;
     recovery_binding=Some(ArchiveRecoveryBarrierIdentity{sequence:*s,prior_actor:old.actor.clone(),prior_barrier_sha256:*prior_barrier_sha256,prior_transfer_revision:transfer_rev,prior_transfer_sha256:sha(&transfer_raw),rebound_transfer_sha256:sha(&raw_next)});
     recovered_hot=Some((key,raw));rebound=Some(raw_next);
@@ -107,7 +130,7 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
    _=>return Err(err("nonissuer entered explicit archive safety planner")),
   }
   if !backup_id.at_or_before(previous_id)||backup_id.index==0||backup_id.index<policy.safe_through_revision
-   ||backup.require_selected_manifest(&selected,snapshot_limits).is_err()
+   ||floor.retained_through<until
    ||until<policy.required_archive_horizon(clock).map_err(ioerr)?
    ||backup.require(&route.cluster_incarnation,&route.group_id,backup_id.index,until,clock).is_err()
    ||root.min_retained_through.is_some_and(|m|m<until){return Ok(deny(revision,sequence,RetentionNotSafe))}
@@ -129,7 +152,6 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
   for(key,old)in [(&route_key,&route_raw),(&clock_key,&clock_raw),(&budget_key,&budget_raw),(&policy_key,&policy_raw),(&root_key,&root_raw),(&transfer_key,&transfer_raw),(&safety_key,&safety_raw)]{batch.compare(Family::State,key,Some(old)).map_err(ioerr)?;}
   batch.compare(Family::State,&anchor_key,anchor_raw.as_deref()).map_err(ioerr)?;
   admin_preimages.stage(batch)?;
-  batch.compare(Family::HardState,state_model::SNAPSHOT_SELECTION_KEY,Some(&selected)).map_err(ioerr)?;
   if let Some((key,raw))=&recovered_hot{batch.compare(Family::Auxiliary,key,Some(raw)).map_err(ioerr)?;}
   if let Some(new_transfer)=&rebound{batch.put(Family::State,&transfer_key,new_transfer).map_err(ioerr)?;}
   batch.put(Family::State,&safety_key,&raw).map_err(ioerr)?;

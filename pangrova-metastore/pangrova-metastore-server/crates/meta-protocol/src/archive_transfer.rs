@@ -152,6 +152,17 @@ impl ArchiveTransferState{
   actor.require_current(anchor,clock)?;let mut n=self.checked(max)?;let a=n.active.receipt_mut().ok_or(CodecError::Inconsistent)?;
   if actor.actor.execution_id!=a.actor.actor.execution_id||actor.actor.fencing_token<=a.actor.actor.fencing_token{return Err(CodecError::Inconsistent)}a.actor=actor;n.checked(max)
  }
+ /// Explicit custody handoff to the newly qualified scoped role, with
+ /// the same exact higher-fence actor and certificate. Actual Apply must
+ /// independently authorize the original root maintenance holder, the
+ /// current scoped role, and the new whole-voter recovery floor.
+ pub fn handoff_recovery_role(&self,maintenance:&ArchiveAuthority,scoped:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,max:u64)->Result<Self,CodecError>{
+  maintenance.require_current(anchor,clock)?;scoped.require_current(anchor,clock)?;
+  if maintenance.actor!=scoped.actor||maintenance.credential_sha256!=scoped.credential_sha256||maintenance.scoped_role_sha256==scoped.scoped_role_sha256{return Err(CodecError::Inconsistent)}
+  let mut out=self.checked(max)?;let a=out.active.receipt_mut().ok_or(CodecError::Inconsistent)?;
+  if a.actor!=*maintenance||[Some(&a.receipt),a.index.as_ref()].into_iter().flatten().any(|s|matches!(s.phase,SlotPhase::Started(_))){return Err(CodecError::Inconsistent)}
+  a.actor=scoped.clone();out.checked(max)
+ }
  /// New authority may rebind only a held sequence whose exact original
  /// provider outcomes are all known (or not STARTED). A VERIFIED slot must
  /// be rechecked against the new horizon; original ACK/starter never changes.
@@ -234,12 +245,29 @@ mod tests{
   let state=state.confirm(&b,&bb,time(14),SlotKind::Index,&page_object,sha(&page),retained(&page_object,14),time(200),limits().max_object_bytes).unwrap();let encoded=state.encode(14,limits().max_object_bytes).unwrap();assert_eq!(ArchiveTransferState::decode(&encoded,limits().max_object_bytes).unwrap(),(14,state.clone()));
   let finished=state.finish_verified(&b,&bb,time(14),&root,&leaf,&page_object,limits()).unwrap();assert!(finished.active.is_idle());assert_eq!(finished.highwater,1);assert_ne!(finished.next_key(SlotKind::Receipt).unwrap(),chunk_target.object_key);
  }
+ #[test]fn captured_recovery_custody_never_infers_unknown_start(){
+  use super::super::{captured_roster::{CapturedArchiveScope,CapturedArchiveMode},index_pages::OriginalReadUse};
+  let(state,root,raw)=initial();let a=actor(1);let aa=anchor(&a,1000);
+  let target=target(&state,SlotKind::Receipt,&raw);let object=ack(&target,"exact-v1");
+  let reserved=state.begin(a.clone(),&aa,time(2),&root,&raw,target,limits()).unwrap();
+  let capture=|transfer:ArchiveTransferState|CapturedArchiveScope{route:crate::command_model::MetaScopeRoute{cluster_incarnation:transfer.cluster_incarnation.clone(),group_id:b"group".to_vec(),scope_id:transfer.scope_id.clone(),owner_epoch:1,directory_revision:1,authority_epoch:1},root:root.clone(),transfer,limits:limits(),mode:CapturedArchiveMode::KnownReceiptCustody,route_raw_sha256:[1;32],root_raw_sha256:[2;32],transfer_raw_sha256:[3;32],budget_raw_sha256:[4;32],policy_raw_sha256:[5;32]};
+  assert!(capture(reserved.clone()).known_custody_objects().unwrap().is_empty());
+  let started=reserved.start(&a,&aa,time(3),SlotKind::Receipt,limits().max_object_bytes).unwrap();assert!(capture(started.clone()).known_custody_objects().is_err());
+  let acked=started.acknowledge(&a,SlotKind::Receipt,object.clone(),limits().max_object_bytes).unwrap();let selected=capture(acked.clone());
+  assert_eq!(selected.known_custody_objects().unwrap(),vec![(SlotKind::Receipt,object.clone())]);
+  let proof=retained(&object,4);assert_eq!(selected.verify_custody_readback(1,SlotKind::Receipt,&object,&raw,&proof,time(200),time(4)).unwrap(),time(300));
+  assert!(selected.verify_custody_readback(1,SlotKind::Receipt,&object,&raw[..raw.len()-1],&proof,time(200),time(4)).is_err());
+  assert!(selected.verify_custody_readback(1,SlotKind::Receipt,&object,&raw,&proof,time(301),time(4)).is_err());
+  assert!(selected.require_custody_target(2,SlotKind::Receipt,&object,OriginalReadUse::FixedRetention).is_err());
+  let mut foreign=object.clone();foreign.version_id="other".into();assert!(selected.require_custody_target(1,SlotKind::Receipt,&foreign,OriginalReadUse::FixedRetention).is_err());
+  let confirmed=acked.confirm(&a,&aa,time(5),SlotKind::Receipt,&object,sha(&raw),retained(&object,5),time(200),limits().max_object_bytes).unwrap();assert!(capture(confirmed).verify_custody_readback(1,SlotKind::Receipt,&object,&raw,&proof,time(200),time(5)).is_err());
+ }
  #[test]fn explicit_recovery_requires_original_ack_current_higher_fence_and_fresh_exact_retention(){
   let(state,root,raw)=initial();let a=actor(1);let aa=anchor(&a,10);let b=actor(2);let bb=anchor(&b,1000);
   let target=target(&state,SlotKind::Receipt,&raw);let chunk=ack(&target,"v1");
   let state=state.begin(a.clone(),&aa,time(2),&root,&raw,target,limits()).unwrap();
   let state=state.start(&a,&aa,time(3),SlotKind::Receipt,limits().max_object_bytes).unwrap();
-  let held=state.claim_recovery(b.clone(),&bb,time(11),limits().max_object_bytes).unwrap();
+  let held=state.claim_recovery(b.clone(),&bb,time(11),limits().max_object_bytes).unwrap();let mut scoped=b.clone();scoped.scoped_role_sha256=[19;32];assert!(held.handoff_recovery_role(&b,&scoped,&bb,time(11),limits().max_object_bytes).is_err());
   let rebind=|state:&ArchiveTransferState,prior:&ArchiveAuthority,evidence:Option<&RecoveryVerifiedEvidence>|state.rebind_recovery(&b,prior,&bb,time(13),time(12),1,&root,&raw,time(220),evidence,None,limits());
   assert!(rebind(&held,&a,None).is_err());
   assert!(held.start(&b,&bb,time(12),SlotKind::Receipt,limits().max_object_bytes).is_err());

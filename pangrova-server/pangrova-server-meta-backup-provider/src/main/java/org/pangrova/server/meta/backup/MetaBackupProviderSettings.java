@@ -12,12 +12,23 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 
 /** Explicit local trusted profile and service bounds; no provider credential enters the wire. */
 record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId, Path processState,
         Path readinessDirectory, Path stagingDirectory, String bindHost, int port, ObjectLocation location,
-        int maxOperations, long maxObjectBytes, Duration callCap) {
+        int maxOperations, long maxObjectBytes, long maxCapturedWitnessBytes, Duration callCap,
+        List<ObjectLocation> capturedLocations) {
+    MetaBackupProviderSettings {
+        capturedLocations = List.copyOf(capturedLocations);
+    }
     private static final int MAX_PORT = 65_535;
+
+    private record ConfiguredScope(org.pangrova.common.enums.StorageType provider, String sha256) {}
 
     static MetaBackupProviderSettings from(PangrovaConfiguration config) throws java.io.IOException {
         var meta = MetaDeploymentSettings.from(config);
@@ -38,9 +49,13 @@ record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId,
         int operations = positiveInt(config, "meta.backup-provider.max-operations");
         if (operations > 128) throw new IllegalArgumentException("Backup provider concurrency exceeds local cap");
         long maxBytes = positiveLong(config, "meta.backup-provider.max-object-bytes");
+        long witnessBytes = positiveLong(config, "meta.backup-provider.max-captured-witness-bytes");
         long spoolQuota = positiveLong(config, "meta.backup-provider.max-spool-bytes");
-        if (Math.multiplyExact(operations, maxBytes) > spoolQuota
-                || maxBytes > 5L * 1024 * 1024 * 1024) {
+        if (witnessBytes != org.pangrova.metastore.client.MetaBackupAuthorityClient.MAX_CAPTURED_WITNESS_BYTES) {
+            throw new IllegalArgumentException("Provider must reserve full canonical captured witness capacity");
+        }
+        if (maxBytes > 5L * 1024 * 1024 * 1024
+                || Math.multiplyExact(operations, Math.max(maxBytes, witnessBytes)) > spoolQuota) {
             throw new IllegalArgumentException("Backup provider cannot guarantee its bounded single-PUT spool");
         }
         long callMillis = positiveLong(config, "meta.backup-provider.max-call-ms");
@@ -51,13 +66,63 @@ record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId,
             throw new IllegalArgumentException("Configured backup object scope differs from the exact original route");
         }
         return new MetaBackupProviderSettings(meta, role, processState, readiness, staging,
-                required(config, "meta.backup-provider.bind-host"), port, location, operations, maxBytes,
-                Duration.ofMillis(callMillis));
+                required(config, "meta.backup-provider.bind-host"), port, location, operations, maxBytes, witnessBytes,
+                Duration.ofMillis(callMillis), capturedLocations(config, location));
+    }
+
+    private static List<String> capturedAliases(PangrovaConfiguration config) {
+        String declaration = optional(config, "meta.backup-provider.captured-scopes");
+        if (declaration == null) {
+            throw new IllegalArgumentException("Missing explicit captured scope declaration");
+        }
+        if (declaration.isEmpty()) {
+            return List.of();
+        }
+        if (declaration.length() > 128 * 64) {
+            throw new IllegalArgumentException("Captured route declaration exceeds bound");
+        }
+        String[] aliases = declaration.split(",", -1);
+        if (aliases.length > 128) {
+            throw new IllegalArgumentException("Too many explicitly configured captured scopes");
+        }
+        var names = new HashSet<String>();
+        for (String alias : aliases) {
+            if (!alias.matches("[a-z0-9][a-z0-9-]{0,62}") || !names.add(alias)) {
+                throw new IllegalArgumentException("Invalid or duplicate captured route alias");
+            }
+        }
+        return List.of(aliases);
+    }
+
+    private static List<ObjectLocation> capturedLocations(PangrovaConfiguration config, ObjectLocation primary) {
+        var aliases = capturedAliases(config);
+        var scopes = new HashSet<ConfiguredScope>();
+        scopes.add(new ConfiguredScope(primary.profile().type(), primary.revisionScopeSha256()));
+        var locations = new ArrayList<ObjectLocation>(aliases.size());
+        for (String alias : aliases) {
+            var location = MetaPrivateObjectRouteSettings.readCapturedBackup(config, alias);
+            String declared = required(config, "meta.backup-provider.captured." + alias + ".storage.scope-sha256");
+            String actual = location.revisionScopeSha256();
+            if (!Sha256Digests.equalSha256(declared, actual)
+                    || !scopes.add(new ConfiguredScope(location.profile().type(), actual))) {
+                throw new IllegalArgumentException("Captured route scope differs or duplicates configured route");
+            }
+            locations.add(location);
+        }
+        return List.copyOf(locations);
     }
 
     /** Read-only operator diagnostic using the same original canonical provider scope hash. */
     static String inspectScope(PangrovaConfiguration config) {
         return location(config).revisionScopeSha256();
+    }
+
+    static Map<String, String> inspectCapturedScopes(PangrovaConfiguration config) {
+        var result = new TreeMap<String, String>();
+        for (String alias : capturedAliases(config)) {
+            result.put(alias, MetaPrivateObjectRouteSettings.readCapturedBackup(config, alias).revisionScopeSha256());
+        }
+        return Map.copyOf(result);
     }
 
     static void requirePrivateFile(Path path) throws java.io.IOException {

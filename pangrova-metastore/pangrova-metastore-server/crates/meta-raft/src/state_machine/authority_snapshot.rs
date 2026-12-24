@@ -66,7 +66,7 @@ pub(super) fn closure(view:&ReadView<'_>,g:u64,m:&SnapshotManifest,rec:&Validate
     let floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&raw).map_err(err)?;floor.require_applied(applied).map_err(err)?;
     let proof=meta_protocol::root_genesis::RootGenesisRetentionProof::decode(history.canonical_release.as_deref().ok_or_else(||err("released root lacks exact original proof"))?).map_err(err)?;
     if floor.cluster_incarnation!=m.cluster_incarnation||floor.group_id!=m.group_id||!released.released_at.at_or_before(floor.recorded_at){return Err(err("root recoverable floor differs from original release lineage"))}
-    match &floor.qualification_scope{None=>if floor.recorded_at!=released.released_at||floor.proof_sha256!=released.proof_sha256||floor.backup!=proof.backup||floor.retained_through!=proof.backup.minimum_retained_through().min(proof.acks.iter().map(|a|a.retained_through).min().ok_or_else(||err("empty root ACK roster"))?)||floor.membership!=original.group.membership_log_id{return Err(err("root initial recovery floor differs from original proof"))},Some(id)=>{if floor.recorded_at.index<=released.released_at.index||floor.floor().index<=proof.backup.applied().index{return Err(err("scope recovery floor did not advance"))}let q=meta_protocol::scope_recovery_release::ScopeRecoveryQualified::decode(&get(view,Family::State,meta_protocol::scope_recovery_release::scope_recovery_qualified_key(g,id).map_err(err)?)?).map_err(err)?;floor.require_qualification(&q).map_err(err)?;q.require_route(&scope(view,g,m,id)?,applied).map_err(err)?;}}
+    match (&floor.qualification_scope,&floor.advanced_from){(None,None)=>if floor.recorded_at!=released.released_at||floor.proof_sha256!=released.proof_sha256||floor.backup!=proof.backup||floor.retained_through!=proof.backup.minimum_retained_through().min(proof.acks.iter().map(|a|a.retained_through).min().ok_or_else(||err("empty root ACK roster"))?)||floor.membership!=original.group.membership_log_id{return Err(err("root initial recovery floor differs from original proof"))},(Some(id),None)=>{if floor.recorded_at.index<=released.released_at.index||floor.floor().index<=proof.backup.applied().index{return Err(err("scope recovery floor did not advance"))}let q=meta_protocol::scope_recovery_release::ScopeRecoveryQualified::decode(&get(view,Family::State,meta_protocol::scope_recovery_release::scope_recovery_qualified_key(g,id).map_err(err)?)?).map_err(err)?;floor.require_qualification(&q).map_err(err)?;q.require_route(&scope(view,g,m,id)?,applied).map_err(err)?;},(None,Some(origin))=>{if !released.released_at.at_or_before(origin.prior.recorded_at)||!proof.backup.applied().at_or_before(origin.prior.floor)||origin.prior.floor.index>=floor.floor().index{return Err(err("maintenance floor differs from original root lineage"))}},_=>return Err(err("ambiguous recovery floor lineage"))}
 
    },
    _=>return Err(err("root release marker and original recovery floor cardinality differ")),
@@ -121,7 +121,7 @@ pub(super) fn closure(view:&ReadView<'_>,g:u64,m:&SnapshotManifest,rec:&Validate
      if local!=v.binding().map_err(err)?{return Err(err("directory scope differs from original local physical route"))}
     }
     if v.state==root_directory_model::RouteState::Provisioning{
-     let pending=meta_protocol::root_scope_model::ScopeRecoveryPending::decode(&get(view,Family::State,meta_protocol::root_scope_model::scope_recovery_pending_key(g).map_err(err)?)?).map_err(err)?;
+     let meta_protocol::floor_advance::GroupRecoveryPending::ScopeProvision(pending)=meta_protocol::floor_advance::GroupRecoveryPending::decode(&get(view,Family::State,meta_protocol::root_scope_model::scope_recovery_pending_key(g).map_err(err)?)?).map_err(err)? else{return Err(err("provisioning scope requires its exact pending kind"))};
      let group_raw=get(view,Family::State,root_directory_model::group_key(g,&v.home_group_id).map_err(err)?)?;let(_,descriptor)=GroupDescriptor::decode(&group_raw).map_err(err)?;
      pending.require_route(v,&descriptor,&group_raw,m.last_applied.ok_or_else(||err("scope recovery missing applied boundary"))?).map_err(err)?;
     }
@@ -172,6 +172,15 @@ pub(super) fn closure(view:&ReadView<'_>,g:u64,m:&SnapshotManifest,rec:&Validate
     let(rev,descriptor)=GroupDescriptor::decode(&raw).map_err(err)?;checked_rev(rev,m)?;
     p.require_route(&current,&descriptor,&raw,m.last_applied.ok_or_else(||err("scope pending exact applied absent"))?).map_err(err)?;
    },
+   DirectoryRelativeValue::FloorAdvancePending(p)=>{
+    let applied=m.last_applied.ok_or_else(||err("floor maintenance pending exact applied absent"))?;
+    let root=scope(view,g,m,ROOT_DIRECTORY_SCOPE)?;
+    let floor_raw=get(view,Family::State,meta_protocol::group_recovery_floor::group_recovery_floor_key(g).map_err(err)?)?;
+    let floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&floor_raw).map_err(err)?;
+    floor.require_applied(applied).map_err(err)?;
+    p.prior.require_held_lineage(&floor,&floor_raw,p.created).map_err(err)?;
+    if !p.created.at_or_before(applied)||p.route!=root.binding().map_err(err)?||!root.permits_ordinary(&p.route).map_err(err)?{return Err(err("floor maintenance pending root lineage differs"))}
+   },
    DirectoryRelativeValue::ScopeRecoveryQualified(q)=>q.require_route(&scope(view,g,m,&q.route.scope_id)?,m.last_applied.ok_or_else(||err("scope qualified lacks applied boundary"))?).map_err(err)?,
    DirectoryRelativeValue::GroupRecoveryFloor(floor)=>floor.require_applied(m.last_applied.ok_or_else(||err("group recovery floor lacks applied boundary"))?).map_err(err)?,
    DirectoryRelativeValue::GroupProvision(w)=>{
@@ -219,7 +228,7 @@ impl Accounting{
   }}
   let (used,which)=match value{
     RelativeValue::Coordinator(v)=>(&mut self.ca[..],match &v.value{CoordinatorRelativeValue::Member(_)=>0,CoordinatorRelativeValue::Retired(_)=>1,CoordinatorRelativeValue::Credential(_)=>2,CoordinatorRelativeValue::Budget(_)=>return Ok(false)}),
-    RelativeValue::Directory(v)=>(&mut self.da[..],match &v.value{DirectoryRelativeValue::Group(_)=>0,DirectoryRelativeValue::GroupProvision(_)=>return Err(err("group witness accounting branch")),DirectoryRelativeValue::Scope(_)=>1,DirectoryRelativeValue::Transfer(_)=>2,DirectoryRelativeValue::Actor(_)=>3,DirectoryRelativeValue::ActorProcess(_)=>return Err(err("root actor process counter path")),DirectoryRelativeValue::Budget(_)|DirectoryRelativeValue::GenesisHistory(_)|DirectoryRelativeValue::GroupCapacity(_)|DirectoryRelativeValue::ScopeRecoveryPending(_)|DirectoryRelativeValue::GroupRecoveryFloor(_)|DirectoryRelativeValue::ScopeRecoveryQualified(_)=>return Ok(false)}),
+    RelativeValue::Directory(v)=>(&mut self.da[..],match &v.value{DirectoryRelativeValue::Group(_)=>0,DirectoryRelativeValue::GroupProvision(_)=>return Err(err("group witness accounting branch")),DirectoryRelativeValue::Scope(_)=>1,DirectoryRelativeValue::Transfer(_)=>2,DirectoryRelativeValue::Actor(_)=>3,DirectoryRelativeValue::ActorProcess(_)=>return Err(err("root actor process counter path")),DirectoryRelativeValue::Budget(_)|DirectoryRelativeValue::GenesisHistory(_)|DirectoryRelativeValue::GroupCapacity(_)|DirectoryRelativeValue::ScopeRecoveryPending(_)|DirectoryRelativeValue::FloorAdvancePending(_)|DirectoryRelativeValue::GroupRecoveryFloor(_)|DirectoryRelativeValue::ScopeRecoveryQualified(_)=>return Ok(false)}),
     _=>return Ok(false),
   };
   used[which]=used[which].checked_add(1).ok_or_else(||err("authority count overflow"))?;

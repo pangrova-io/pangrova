@@ -84,6 +84,7 @@ pub fn stage_terminal_retirement(view:&ReadView<'_>,generation:u64,previous_id:P
  if role_sha!=command.actor.scoped_role_sha256{return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))}
  let safety_key=state_model::archive_safety_key(generation,scope).map_err(ioerr)?;let safety_raw=need(view,Family::State,&safety_key)?;
  let (safety_rev,safety)=ArchiveSafetyBarrier::decode(&safety_raw,limits.max_object_bytes).map_err(ioerr)?;prior(safety_rev,previous)?;
+ if !super::recovery_horizon::require_current(view,generation,previous_id,&route,clock,membership_limits,batch)?{return Ok(StagedRetirement::NotAdmitted(RetentionNotSafe))}
  let verified=match safety.require_current(command.actor,&root,&policy,sha(&route_raw),&route.cluster_incarnation,&route.group_id,previous_id,clock,limits){Ok(v)=>v,Err(_)=>return Ok(StagedRetirement::NotAdmitted(RetentionNotSafe))};
  let active=transfer.active.receipt().ok_or_else(||err("missing active exact transfer"))?;
  let coverage=match (active.receipt.retention(),active.index.as_ref().and_then(|v|v.retention().ok())){(Ok(chunk),Some(index))=>ArchiveInsertCoverage{chunk:chunk.clone(),index:index.clone(),required:verified.required_archive_through,observed_clock:clock},_=>return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))};

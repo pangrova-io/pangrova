@@ -1,13 +1,46 @@
-//! Explicit pre-release root administrator recovery in one selected ApplyCore
+//! Explicit signed root administrator recovery in one selected ApplyCore
 //! transaction. No old actor, role, grant or UNKNOWN transfer is silently
-//! cleared. Later post-release recovery must requalify the proven floor.
+//! cleared. Post-release recovery invalidates but retains the old floor.
 use std::io;
 use sha2::{Digest,Sha256};
-use meta_protocol::{command_model::TypedResponse,root_emergency::{RootEmergencyCommand,RootEmergencyReceipt},root_directory_model::{self,RootActorEnrollment,RootActorProcess,ScopeRoute,GroupDescriptor,DirectoryBudget,RouteState,ROOT_DIRECTORY_SCOPE},root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY},root_actor_command::RootActorRejection as Reject,root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID,execution_owner_model::{self,ExecutionTokenHighwater},receipt_archive_model::{ReceiptKind,retention::{AdmissionDecision,ArchiveRetentionPolicy},transfer::ArchiveTransferState,root_backup::{RootBackupTransfer,root_backup_key}},snapshot_admin_role,storage_model::{PersistedLogId,PersistedStoredMembership,MembershipLimits},state_model::{self,AnchorState,OwnerIndex,ReceiptBudget,OperationReceipt}};
-use meta_storage::{ReadView,AtomicBatch,Family};
+use meta_protocol::{command_model::TypedResponse,root_emergency::{RootEmergencyCommand,RootEmergencyReceipt,PostReleaseEmergencyAuthorityCut},root_directory_model::{self,RootActorEnrollment,RootActorProcess,ScopeRoute,GroupDescriptor,DirectoryBudget,RouteState,ROOT_DIRECTORY_SCOPE},root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY},root_actor_command::RootActorRejection as Reject,root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID,execution_owner_model::{self,ExecutionTokenHighwater},receipt_archive_model::{ReceiptKind,retention::{AdmissionDecision,ArchiveRetentionPolicy},transfer::ArchiveTransferState,root_backup::{RootBackupTransfer,root_backup_key}},snapshot_admin_role,storage_model::{PersistedLogId,PersistedStoredMembership,MembershipLimits},state_model::{self,AnchorState,OwnerIndex,ReceiptBudget,OperationReceipt}};
+use meta_storage::{ReadView,AtomicBatch,Family,StateFamily,ScanStart};
 use super::root_admin_apply::{err,need,prior};
 fn digest(v:&[u8])->[u8;32]{Sha256::digest(v).into()}
 fn size(k:&[u8],v:&[u8])->io::Result<u64>{u64::try_from(k.len().checked_add(v.len()).ok_or_else(||err("emergency actor occupancy overflow"))?).map_err(err)}
+/// Exact signed post-release custody cut. The original provider transfer
+/// rows remain byte-for-byte selected, including any unknown START/admission.
+/// This is the same selected physical root authority, not an external digest.
+pub fn read_post_release_authority_cut(view:&ReadView<'_>,g:u64,prior_id:PersistedLogId,route:&meta_protocol::command_model::MetaScopeRoute,group:&GroupDescriptor,group_raw:&[u8],expires:meta_protocol::command_model::InstantValue,mut batch:Option<&mut AtomicBatch>)->io::Result<PostReleaseEmergencyAuthorityCut>{
+ use meta_protocol::{floor_advance::{PriorRecoveryFloor,GroupRecoveryPending},group_recovery_floor::{GroupRecoveryFloor,group_recovery_floor_key},root_scope_model::scope_recovery_pending_key,receipt_archive_model::ArchiveRoot,local_scope_roster::LocalScopeRoster};
+ let marker=RootGenesisCommitment::decode(&need(view,Family::HardState,ROOT_GENESIS_KEY)?).map_err(err)?;
+ if marker.retention_released.as_ref().is_none_or(|r|!r.released_at.at_or_before(prior_id)){return Err(err("post-release emergency requires original release"))}
+ let floor_key=group_recovery_floor_key(g).map_err(err)?;let floor_raw=need(view,Family::State,&floor_key)?;let floor=GroupRecoveryFloor::decode(&floor_raw).map_err(err)?;floor.require_applied(prior_id).map_err(err)?;
+ let pending_key=scope_recovery_pending_key(g).map_err(err)?;let pending_raw=view.read(Family::State,&pending_key).map_err(err)?;let pending=pending_raw.as_ref().map(|r|GroupRecoveryPending::decode(r)).transpose().map_err(err)?;
+ let provisioning=match pending.as_ref(){Some(GroupRecoveryPending::ScopeProvision(v))=>Some(v),_=>None};
+ let dk=root_directory_model::directory_budget_key(g).map_err(err)?;let dr=need(view,Family::State,&dk)?;let(rev,directory)=DirectoryBudget::decode(&dr).map_err(err)?;prior(rev,prior_id.index)?;
+ let mut roster=LocalScopeRoster::begin(&directory,&marker,route,prior_id,provisioning).map_err(err)?;
+ let mut digest=Sha256::new();digest.update(b"PANGROVA-META-EMERGENCY-SCOPE-CUSTODY-V2\0");digest.update(directory.scopes.to_be_bytes());
+ let(lo,hi)=root_directory_model::scope_range(g).map_err(err)?;let mut cursor=view.state_cursor(StateFamily::State,ScanStart::Inclusive(&lo),Some(&hi)).map_err(err)?;
+ loop{let page=cursor.next_page(1,128*1024).map_err(err)?;if page.records.is_empty()&&page.has_more{return Err(err("emergency scope roster no progress"))}
+  for row in page.records{
+   let scope=ScopeRoute::decode(&row.value).map_err(err)?;let r=scope.binding().map_err(err)?;let s=&r.scope_id;
+   if root_directory_model::scope_key(g,s).map_err(err)?!=row.key{return Err(err("emergency scope key mismatch"))}
+   let q=if s.as_slice()==ROOT_DIRECTORY_SCOPE||provisioning.is_some_and(|p|p.route==r){None}else{let qk=meta_protocol::scope_recovery_release::scope_recovery_qualified_key(g,s).map_err(err)?;let qr=need(view,Family::State,&qk)?;let q=meta_protocol::scope_recovery_release::ScopeRecoveryQualified::decode(&qr).map_err(err)?;if let Some(b)=batch.as_mut(){b.compare(Family::State,&qk,Some(&qr)).map_err(err)?}Some(q)};
+   roster.observe(&scope,q.as_ref()).map_err(err)?;
+   let rk=state_model::route_key(g,s).map_err(err)?;let rr=need(view,Family::State,&rk)?;let(rev,physical,activation)=state_model::decode_route(&rr).map_err(err)?;prior(rev,prior_id.index)?;if physical!=r||activation!=1{return Err(err("emergency selected physical route mismatch"))}
+   let pk=state_model::archive_retention_key(g,s).map_err(err)?;let pr=need(view,Family::State,&pk)?;let(rev,policy)=ArchiveRetentionPolicy::decode(&pr).map_err(err)?;prior(rev,prior_id.index)?;
+   let bk=state_model::receipt_budget_key(g,s).map_err(err)?;let br=need(view,Family::State,&bk)?;let(rev,budget)=ReceiptBudget::decode(&br).map_err(err)?;prior(rev,prior_id.index)?;let limits=policy.limits(&budget).map_err(err)?;
+   let ak=state_model::archive_root_key(g,s).map_err(err)?;let ar=need(view,Family::State,&ak)?;let(rev,root)=ArchiveRoot::decode(&ar,limits).map_err(err)?;prior(rev,prior_id.index)?;
+   let tk=state_model::archive_transfer_key(g,s).map_err(err)?;let tr=need(view,Family::State,&tk)?;let(rev,transfer)=ArchiveTransferState::decode(&tr,policy.max_object_bytes).map_err(err)?;prior(rev,prior_id.index)?;root.require_original_transfer(&transfer,limits).map_err(err)?;
+   if policy.scope_id!=*s||transfer.scope_id!=*s{return Err(err("emergency original archive scope mismatch"))}
+   digest.update((s.len()as u64).to_be_bytes());digest.update(s);for v in [&row.value,&rr,&pr,&br,&ar,&tr]{digest.update(Sha256::digest(v));}
+   if s.as_slice()!=ROOT_DIRECTORY_SCOPE{if let Some(b)=batch.as_mut(){for(k,v)in [(row.key,row.value),(rk,rr),(pk,pr),(bk,br),(ak,ar),(tk,tr)]{b.compare(Family::State,&k,Some(&v)).map_err(err)?;}}}
+  }if !page.has_more{break}}
+ roster.finish().map_err(err)?;
+ if let Some(b)=batch.as_mut(){b.compare(Family::State,&pending_key,pending_raw.as_deref()).map_err(err)?;if floor.invalidated_at.is_some(){b.compare(Family::State,&floor_key,Some(&floor_raw)).map_err(err)?;}}
+ Ok(PostReleaseEmergencyAuthorityCut{prior_floor:PriorRecoveryFloor::from_selected(&floor,&floor_raw).map_err(err)?,membership:group.membership_log_id,group_sha256:Sha256::digest(group_raw).into(),scoped_transfer_roster_sha256:digest.finalize().into(),pending_sha256:pending_raw.as_ref().map(|r|Sha256::digest(r).into()),maintenance_role_expires_at:expires})
+}
 pub fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,applied:PersistedLogId,command:&RootEmergencyCommand,batch:&mut AtomicBatch,membership_limits:MembershipLimits,provider:&rustls::crypto::CryptoProvider)->io::Result<TypedResponse>{
  let intent=command.intent().map_err(err)?;let op=&intent.operation_id;let operation_digest=intent.digest().map_err(err)?;let revision=applied.index;
  let rejected=|reason|TypedResponse::RootActorRejected{operation_id:op.clone(),intent_sha256:operation_digest,applied_revision:revision,reason};
@@ -37,7 +70,7 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,applied:Pe
    batch.compare(Family::State,&new_key,Some(raw)).map_err(err)?;batch.compare(Family::State,&new_process_key,Some(p)).map_err(err)?;return Ok(TypedResponse::RootEmergency(r))
   },AdmissionDecision::ExactReplay(_)=>return Err(err("root emergency original receipt kind mismatch")),AdmissionDecision::Conflict=>return Ok(rejected(Reject::Conflict)),AdmissionDecision::NotAdmittedUnavailable=>return Ok(TypedResponse::ArchiveUnavailable{operation_id:op.clone(),intent_sha256:operation_digest,applied_revision:revision}),AdmissionDecision::ProvenNewOperation=>(),
  }
- if marker.retention_released.is_some(){return Ok(rejected(Reject::PermissionDenied))}
+ if marker.retention_released.is_some()!=intent.post_release.is_some(){return Ok(rejected(Reject::PermissionDenied))}
  if new_raw.is_some()||new_process_raw.is_some(){return Ok(rejected(Reject::Conflict))}
  let old_key=root_directory_model::actor_enrollment_key(g,intent.old_certificate).map_err(err)?;let Some(old_raw)=view.read(Family::State,&old_key).map_err(err)?else{return Ok(rejected(Reject::PermissionDenied))};let(or,mut old)=RootActorEnrollment::decode(&old_raw).map_err(err)?;prior(or,prev)?;let old_process=RootActorProcess::for_actor(&old).map_err(err)?;let old_process_key=old_process.key(g).map_err(err)?;let old_process_raw=need(view,Family::State,&old_process_key)?;let(pr,index)=RootActorProcess::decode(&old_process_raw).map_err(err)?;prior(pr,prev)?;if index!=old_process{return Err(err("old root administrator permanent process mismatch"))}if intent.require_old(or,&old,&old_raw,&old_process_raw).is_err(){return Ok(rejected(Reject::PermissionDenied))}
  let role_key=snapshot_admin_role::role_key(g,scope).map_err(err)?;let role_raw=view.read(Family::State,&role_key).map_err(err)?;if role_raw.as_deref().map(digest)!=intent.old_scope_role_sha256{return Ok(rejected(Reject::Conflict))}
@@ -59,10 +92,20 @@ pub fn stage(view:&ReadView<'_>,g:u64,previous:Option<PersistedLogId>,applied:Pe
  db.actors=db.actors.checked_add(1).ok_or_else(||err("emergency actor count overflow"))?;
  db.bytes=db.bytes.checked_sub(size(&old_key,&old_raw)?).and_then(|v|v.checked_add(size(&old_key,&old_value).ok()?)).and_then(|v|v.checked_add(size(&new_key,&new_value).ok()?)).and_then(|v|v.checked_add(size(&new_process_key,&process_value).ok()?)).ok_or_else(||err("root emergency directory occupancy overflow"))?;
  if db.actors>db.max_actors||db.bytes.checked_add(db.reserved_group_bytes).is_none_or(|n|n>db.max_bytes){return Ok(rejected(Reject::Capacity))}
+ let maintenance=if let Some(post)=&intent.post_release{
+  if read_post_release_authority_cut(view,g,before,route,&group,&group_raw,post.maintenance_role_expires_at,Some(batch))?!=*post||post.maintenance_role_expires_at>next.anchor.expires_at{return Ok(rejected(Reject::Conflict))}
+  let Some(raw)=role_raw.as_ref()else{return Ok(rejected(Reject::PermissionDenied))};let slots=meta_protocol::scope_recovery_slots::RecoveryRoleSlots::decode(raw).map_err(err)?;
+  let old=slots.ordinary.as_ref().or(slots.current.as_ref()).ok_or_else(||err("emergency original root role absent"))?;
+  if old.record.credential_sha256!=intent.old_certificate||old.record.actor.fencing_token>=issued{return Ok(rejected(Reject::Conflict))}
+  let epoch=slots.current.iter().chain(slots.pending.iter()).chain(slots.ordinary.iter()).map(|v|v.record.epoch).max().unwrap_or(0).checked_add(1).ok_or_else(||err("emergency role epoch exhausted"))?;
+  let role=meta_protocol::snapshot_admin_role::SnapshotArchiveAdminRole{route:route.clone(),credential_sha256:intent.new_administrator.certificate_sha256,actor:meta_protocol::receipt_archive_model::transfer::ArchiveActor{execution_id:next.anchor.execution_id.clone(),owner_id:next.anchor.owner_id.clone(),owner_incarnation:next.anchor.owner_incarnation.clone(),fencing_token:issued},root_route_sha256:digest(&root_raw),target_route_sha256:digest(&root_raw),group_sha256:digest(&group_raw),root_actor_sha256:digest(&new_value),root_membership:group.membership_log_id,issued_at:applied,last_change:applied,last_intent_sha256:operation_digest,epoch,capabilities:snapshot_admin_role::INSTALL|snapshot_admin_role::RETENTION,issued_clock:now,expires_at:post.maintenance_role_expires_at,active:true};
+  Some(slots.emergency_root_role(role,applied).map_err(err)?.encode().map_err(err)?)
+ }else{None};
  let receipt=RootEmergencyReceipt{operation_id:op.clone(),intent_sha256:operation_digest,absolute_deadline:intent.absolute_deadline,applied_revision:revision,previous_certificate:intent.old_certificate,new_certificate:intent.new_administrator.certificate_sha256,previous_enrollment_revision:intent.old_enrollment_revision,anchor:next.anchor.clone(),anchor_version:next.version};let receipt=OperationReceipt::RootEmergency(receipt);
  let receipt_key=state_model::receipt_key(g,scope,op).map_err(err)?;let budget_key=state_model::receipt_budget_key(g,scope).map_err(err)?;let budget_raw=need(view,Family::State,&budget_key)?;let(rr,budget)=ReceiptBudget::decode(&budget_raw).map_err(err)?;prior(rr,prev)?;let count=state_model::operation_receipt_storage_bytes(scope,&receipt,budget.max_receipt_payload as usize).map_err(err)?;let Some(budget)=budget.admit_encoded_bytes(count).map_err(err)?else{return Ok(rejected(Reject::Capacity))};
  for(k,v)in [(clock_key.as_slice(),Some(clock_raw.as_slice())),(old_key.as_slice(),Some(old_raw.as_slice())),(old_process_key.as_slice(),Some(old_process_raw.as_slice())),(new_key.as_slice(),None),(new_process_key.as_slice(),None),(role_key.as_slice(),role_raw.as_deref()),(transfer_key.as_slice(),Some(transfer_raw.as_slice())),(backup_key.as_slice(),Some(backup_raw.as_slice())),(anchor_key.as_slice(),anchor_raw.as_deref()),(token_key.as_slice(),Some(token_raw.as_slice())),(db_key.as_slice(),Some(db_raw.as_slice())),(budget_key.as_slice(),Some(budget_raw.as_slice()))]{batch.compare(Family::State,k,v).map_err(err)?}
  batch.compare(Family::Auxiliary,&old_index_key,old_index_raw.as_deref()).map_err(err)?;batch.compare(Family::Auxiliary,&new_index_key,None).map_err(err)?;batch.compare(Family::Auxiliary,&receipt_key,None).map_err(err)?;
+ if let Some(role)=maintenance{super::recovery_horizon::invalidate_selected(view,g,before,applied,batch)?;batch.put(Family::State,&role_key,&role).map_err(err)?;}
  batch.put(Family::State,&old_key,&old_value).map_err(err)?;batch.put(Family::State,&new_key,&new_value).map_err(err)?;batch.put(Family::State,&new_process_key,&process_value).map_err(err)?;batch.put(Family::State,&anchor_key,&next.encode(revision).map_err(err)?).map_err(err)?;batch.put(Family::State,&token_key,&next_token.encode(revision).map_err(err)?).map_err(err)?;batch.put(Family::State,&db_key,&db.encode(revision).map_err(err)?).map_err(err)?;batch.put(Family::State,&budget_key,&budget.encode(revision).map_err(err)?).map_err(err)?;batch.put(Family::State,&clock_key,&state_model::encode_clock(now,revision).map_err(err)?).map_err(err)?;
  if old_index_raw.is_some(){batch.delete(Family::Auxiliary,&old_index_key).map_err(err)?}batch.put(Family::Auxiliary,&new_index_key,&OwnerIndex{token:issued,version:next.version}.encode(revision).map_err(err)?).map_err(err)?;batch.put(Family::Auxiliary,&receipt_key,&receipt.encode(budget.max_receipt_payload as usize).map_err(err)?).map_err(err)?;
  let OperationReceipt::RootEmergency(receipt)=receipt else{return Err(err("emergency exact receipt construction failed"))};Ok(TypedResponse::RootEmergency(receipt))

@@ -13,11 +13,18 @@ import org.pangrova.protocol.meta.v1.MetaBackupAdmitPutRequest;
 import org.pangrova.protocol.meta.v1.MetaBackupAdmitPutResponse;
 import org.pangrova.protocol.meta.v1.MetaBackupAuthorityObservation;
 import org.pangrova.protocol.meta.v1.MetaBackupAuthorityRequest;
+import org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityFrame;
+import org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityHeader;
+import org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityObservation;
+import org.pangrova.protocol.meta.v1.MetaBackupWitnessChunk;
 import org.pangrova.protocol.meta.v1.MetaBackupOperationAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 
 import java.time.Instant;
+import java.io.IOException;
+import java.io.InputStream;
+import java.security.MessageDigest;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
@@ -25,9 +32,15 @@ import java.util.concurrent.TimeUnit;
 @Internal
 public final class MetaBackupAuthorityClient {
     private static final int MAX_FRAME = 32 * 1024;
+    public static final long MAX_CAPTURED_WITNESS_BYTES = 269_485_865L;
+    private static final int WITNESS_CHUNK_BYTES = 64 * 1024;
     private static final MethodDescriptor<MetaBackupAuthorityRequest, MetaBackupAuthorityObservation> READ =
             MetaWireCodec.strict(MetaBackupOperationAuthorityServiceGrpc.getReadCurrentBackupAuthorityMethod(),
                     MetaBackupAuthorityObservation.parser(), MAX_FRAME);
+    private static final MethodDescriptor<MetaBackupCapturedAuthorityFrame, MetaBackupCapturedAuthorityObservation>
+            READ_CAPTURED =
+            MetaWireCodec.strict(MetaBackupOperationAuthorityServiceGrpc.getReadCurrentCapturedBackupAuthorityMethod(),
+                    MetaBackupCapturedAuthorityObservation.parser(), MAX_FRAME);
     private static final MethodDescriptor<MetaBackupAdmitPutRequest, MetaBackupAdmitPutResponse> ADMIT =
             MetaWireCodec.strict(MetaBackupOperationAuthorityServiceGrpc.getAdmitBackupPutMethod(),
                     MetaBackupAdmitPutResponse.parser(), MAX_FRAME);
@@ -52,6 +65,81 @@ public final class MetaBackupAuthorityClient {
 
     /** Fresh original scoped read authorization. This reply cannot admit a PUT. */
     public MetaBackupAuthorityObservation read(MetaBackupAuthorityRequest request, MetaCallDeadline deadline) {
+        return readSelected(request, deadline);
+    }
+
+    /** Send the same exact bounded spool each time; never materialize the witness in one message. */
+    public MetaBackupAuthorityObservation readCaptured(MetaBackupAuthorityRequest request, long witnessBytes,
+            ByteString witnessSha256, InputStream original, MetaCallDeadline deadline) throws IOException {
+        requireDigest(request.getOriginalPeerCertificateSha256());
+        requireDigest(witnessSha256);
+        MetaWireCodec.requireKnown(request);
+        if (!request.hasRead() || request.getRead().hasCapturedWitness() == request.getRead().hasCapturedCustody()
+                || witnessBytes < 0 || witnessBytes > MAX_CAPTURED_WITNESS_BYTES
+                || request.getRead().hasCapturedWitness() != (witnessBytes > 0)) {
+            throw new IllegalArgumentException("Invalid exact captured witness framing");
+        }
+        requireRoute(request.getRead().getRoute());
+        Instant absolute = instant(request.getRead().getAbsoluteDeadline());
+        deadline.limit(absolute);
+        var header = MetaBackupCapturedAuthorityHeader.newBuilder().setRequest(request)
+                .setWitnessBytes(witnessBytes).setWitnessSha256(witnessSha256).build();
+        if (header.getSerializedSize() > MAX_FRAME) {
+            throw new IllegalArgumentException("Captured authority header exceeds bound");
+        }
+        var call = ClientCalls.blockingClientStreamingCall(channel, READ_CAPTURED, CallOptions.DEFAULT
+                .withDeadlineAfter(deadline.remainingNanos(), TimeUnit.NANOSECONDS));
+        try {
+            if (!call.write(MetaBackupCapturedAuthorityFrame.newBuilder().setHeader(header).build(),
+                    deadline.remainingNanos(), TimeUnit.NANOSECONDS)) {
+                call.read(deadline.remainingNanos(), TimeUnit.NANOSECONDS);
+                throw invalid("Captured authority rejected header before complete witness");
+            }
+            var sha = org.pangrova.common.crypto.Sha256Digests.sha256();
+            long offset = 0;
+            byte[] buffer = new byte[WITNESS_CHUNK_BYTES];
+            while (offset < witnessBytes) {
+                deadline.requireLive();
+                int count = original.read(buffer, 0, (int) Math.min(buffer.length, witnessBytes - offset));
+                if (count <= 0) throw new IOException("Captured witness spool ended early");
+                sha.update(buffer, 0, count);
+                if (!call.write(MetaBackupCapturedAuthorityFrame.newBuilder()
+                        .setChunk(MetaBackupWitnessChunk.newBuilder().setOffset(offset)
+                                .setData(ByteString.copyFrom(buffer, 0, count))).build(),
+                        deadline.remainingNanos(), TimeUnit.NANOSECONDS)) {
+                    call.read(deadline.remainingNanos(), TimeUnit.NANOSECONDS);
+                    throw invalid("Captured authority closed before complete witness");
+                }
+                offset += count;
+            }
+            if (original.read() != -1 || !MessageDigest.isEqual(sha.digest(), witnessSha256.toByteArray())) {
+                throw new IOException("Captured witness spool differs from original verified framing");
+            }
+            call.halfClose();
+            var response = call.read(deadline.remainingNanos(), TimeUnit.NANOSECONDS);
+            if (response == null || !response.hasObservation() || !response.hasWitnessBytes()
+                    || response.getWitnessBytes() != witnessBytes
+                    || !MessageDigest.isEqual(response.getWitnessSha256().toByteArray(), witnessSha256.toByteArray())
+                    || call.read(deadline.remainingNanos(), TimeUnit.NANOSECONDS) != null) {
+                throw invalid("Captured authority did not echo one complete original witness");
+            }
+            return requireObservation(request, response.getObservation(), absolute, deadline);
+        } catch (io.grpc.StatusException failure) {
+            throw failure.getStatus().asRuntimeException();
+        } catch (java.util.concurrent.TimeoutException failure) {
+            throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw Status.CANCELLED.asRuntimeException();
+        } finally {
+            call.cancel("Captured authority stream finished", null);
+        }
+    }
+
+    private MetaBackupAuthorityObservation readSelected(MetaBackupAuthorityRequest request, MetaCallDeadline deadline) {
+        if (request.hasRead() && (request.getRead().hasCapturedWitness() || request.getRead().hasCapturedCustody())) {
+            throw new IllegalArgumentException("Wrong exact backup authority method");
+        }
         requireDigest(request.getOriginalPeerCertificateSha256());
         MetaWireCodec.requireKnown(request);
         var absolute = switch (request.getOperationCase()) {
@@ -83,7 +171,11 @@ public final class MetaBackupAuthorityClient {
             case OPERATION_NOT_SET -> throw new IllegalArgumentException("Missing exact backup operation");
         };
         deadline.limit(absolute);
-        var result = unary(READ, request, deadline);
+        return requireObservation(request, unary(READ, request, deadline, MAX_FRAME), absolute, deadline);
+    }
+
+    private MetaBackupAuthorityObservation requireObservation(MetaBackupAuthorityRequest request,
+            MetaBackupAuthorityObservation result, Instant absolute, MetaCallDeadline deadline) {
         if (!result.hasRequest() || !result.getRequest().equals(request)
                 || !result.hasObservedApplied() || !result.hasExpiresAt()) {
             throw invalid("Backup authority original observation mismatch");
@@ -143,7 +235,7 @@ public final class MetaBackupAuthorityClient {
         MetaWireCodec.requireKnown(request);
         Instant absolute = instant(request.getStarted().getClaim().getAbsoluteDeadline());
         deadline.limit(absolute);
-        var result = unary(ADMIT, request, deadline);
+        var result = unary(ADMIT, request, deadline, MAX_FRAME);
         requireProcess(result.getProviderLogicalId(), result.getProviderProcessIncarnation());
         var admission = result.getAdmission();
         if (!result.hasStarted() || !result.getStarted().equals(request.getStarted())
@@ -170,8 +262,10 @@ public final class MetaBackupAuthorityClient {
     }
 
     private <Q extends com.google.protobuf.Message, S extends com.google.protobuf.Message> S unary(
-            MethodDescriptor<Q, S> method, Q request, MetaCallDeadline deadline) {
-        if (request.getSerializedSize() > MAX_FRAME) throw new IllegalArgumentException("Backup authority frame bound");
+            MethodDescriptor<Q, S> method, Q request, MetaCallDeadline deadline, int frameBound) {
+        if (request.getSerializedSize() > frameBound) {
+            throw new IllegalArgumentException("Backup authority frame bound");
+        }
         var response = ClientCalls.blockingUnaryCall(channel, method, CallOptions.DEFAULT
                 .withDeadlineAfter(deadline.remainingNanos(), TimeUnit.NANOSECONDS), request);
         deadline.requireLive();

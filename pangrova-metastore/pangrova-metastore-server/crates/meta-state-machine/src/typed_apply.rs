@@ -63,6 +63,7 @@ pub fn stage(view:&ReadView<'_>,generation:u64,command:&TypedCommand,
     applied:PersistedLogId,previous_id:Option<PersistedLogId>,batch:&mut AtomicBatch,limits:ApplyLimits,snapshot_limits:meta_protocol::snapshot_model::SnapshotLimits,entry_limits:meta_protocol::entry_model::EntryLimits,provider:&rustls::crypto::CryptoProvider)->io::Result<TypedResponse>{
     let revision=applied.index;let previous=previous_id.map(|v|v.index);
     limits.validate()?;
+    if let TypedCommand::FloorAdvance(c)=command{return super::floor_advance_apply::stage(view,generation,previous_id,applied,c,batch,snapshot_limits);}
     if let TypedCommand::ExecutionOwner(c)=command{return super::execution_owner_apply::stage(view,generation,previous_id,applied,c,batch,limits,snapshot_limits);}
     if let TypedCommand::RootRecoveryAnchor(c)=command{return super::root_recovery_anchor_apply::stage(view,generation,previous_id,applied,c,batch,snapshot_limits.membership);}
     if let TypedCommand::CoordinatorMembership(c)=command{return super::coordinator_membership_apply::stage(view,generation,previous_id,applied,c,batch,snapshot_limits.membership,limits.scan_bytes);}

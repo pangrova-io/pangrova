@@ -3,7 +3,7 @@
 //! is not an installable snapshot until the original archive owner has
 //! verified its complete canonical hot/immutable-root closure.
 use std::{io,sync::Arc};
-use meta_protocol::{receipt_archive_model::snapshot_proof::{AuthorizedSnapshotArchiveReader,VerifiedSnapshotArchive,SnapshotArchiveBudget,verify_hot_archive_disjoint},immutable_index_pages::OriginalIndexReader,immutable_root_ref::ImmutableObjectRef,snapshot_model::{SnapshotLimits,SnapshotManifest},state_model::GroupPlacementIdentity,storage_model::{CodecError,PersistedLogId},command_model::{MetaScopeRoute,InstantValue},receipt_archive_model::{ArchiveRoot,transfer::ArchiveActor}};
+use meta_protocol::{receipt_archive_model::snapshot_proof::{AuthorizedSnapshotArchiveReader,VerifiedSnapshotArchive,SnapshotArchiveBudget,verify_hot_archive_disjoint},receipt_archive_model::index_pages::{WitnessedArchiveReader,OriginalReadUse,WitnessProofBuilder,WitnessProofSource},immutable_root_ref::ImmutableObjectRef,snapshot_model::{SnapshotLimits,SnapshotManifest},state_model::GroupPlacementIdentity,storage_model::{CodecError,PersistedLogId},command_model::{MetaScopeRoute,InstantValue},receipt_archive_model::{ArchiveRoot,transfer::ArchiveActor}};
 use meta_storage::{GroupDb,SnapshotData as PhysicalSnapshot,SnapshotTransferSource};
 use crate::peer::VerifiedPeer;
 fn err(s:impl std::fmt::Display)->io::Error{io::Error::other(s.to_string())}
@@ -41,8 +41,9 @@ pub trait SnapshotArchiveAuthority:Send+Sync{
 
 }
 struct Session(Box<dyn SnapshotArchiveSession>);
-impl OriginalIndexReader for Session{
- fn read_original(&mut self,object:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{self.0.read_original(object)}
+impl WitnessedArchiveReader for Session{
+ fn new_witness(&mut self,root:[u8;32],budget:meta_protocol::immutable_index_pages::PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{self.0.new_witness(root,budget)}
+ fn read_exact(&mut self,object:&ImmutableObjectRef,usage:OriginalReadUse,witness:&dyn WitnessProofSource)->Result<Vec<u8>,CodecError>{self.0.read_exact(object,usage,witness)}
 }
 impl AuthorizedSnapshotArchiveReader for Session{
  fn require_current_scope(&mut self,route:&MetaScopeRoute,root:&ArchiveRoot,manifest:[u8;32],applied:PersistedLogId)->Result<(),CodecError>{self.0.require_current_scope(route,root,manifest,applied)}

@@ -24,10 +24,10 @@ pub(crate) fn stage(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,ap
  let body=RootGenesisBody::decode(&history.canonical_genesis).map_err(err)?;
  let directory_key=root_directory_model::directory_budget_key(generation).map_err(err)?;let directory_raw=need(view,Family::State,&directory_key)?;
  let(rev,directory)=DirectoryBudget::decode(&directory_raw).map_err(err)?;prior(rev,previous)?;
- if directory.groups!=1||directory.transfers!=0||if marker.retention_released.is_none(){directory.scopes!=1}else{directory.scopes<2}{return denied(RetentionNotSafe)}
+ if directory.transfers!=0||if marker.retention_released.is_none(){directory.groups!=1||directory.scopes!=1}else{directory.groups==0||directory.scopes==0}{return denied(RetentionNotSafe)}
  let key=root_backup_key(generation).map_err(err)?;let raw=need(view,Family::State,&key)?;
  let(rev,current)=RootBackupTransfer::decode(&raw).map_err(err)?;prior(rev,previous)?;current.require_owner(transfer).map_err(err)?;current.require_applied(rev,previous).map_err(err)?;
- if !action.is_ack(){let Some((_,facts))=admin else{return denied(ActorOrTransferUnavailable)};if facts.group!=body.group||facts.root.stable_scope_id!=ROOT_DIRECTORY_SCOPE||facts.target.binding().map_err(err)?!=*route{return denied(ActorOrTransferUnavailable)}}
+ if !action.is_ack(){let Some((_,facts))=admin else{return denied(ActorOrTransferUnavailable)};if marker.retention_released.is_none()&&facts.group!=body.group||facts.root.stable_scope_id!=ROOT_DIRECTORY_SCOPE||facts.target.binding().map_err(err)?!=*route{return denied(ActorOrTransferUnavailable)}}
  let mut transfer_write=None;let mut selected_grants=Vec::new();let mut scope_plan=None;
  // An existing exact late original ACK is custody only. Every fresh root
  // backup effect after initial release binds one actual pending attempt and
@@ -35,12 +35,26 @@ pub(crate) fn stage(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,ap
  let requested=match action{RootBackupAction::Begin{purpose,manifest,content_sha256,required_through}=>Some((purpose.clone(),BackupCapture::from_manifest(purpose.clone(),manifest,*content_sha256,*required_through,snapshot,&route.cluster_incarnation,&route.group_id).ok())),_=>current.attempt.as_ref().map(|a|(a.capture.purpose.clone(),Some(a.capture.clone())))};
  if !action.is_ack()&&!matches!(action,RootBackupAction::Claim{..}|RootBackupAction::Confirm{..}){match requested{Some((BackupPurpose::InitialRoot,Some(_))) if marker.retention_released.is_none()=>{},Some((BackupPurpose::ScopeRecovery(p),Some(capture))) if marker.retention_released.is_some()=>{
   let Some((_,facts))=admin else{return denied(ActorOrTransferUnavailable)};
-  let pending_key=meta_protocol::root_scope_model::scope_recovery_pending_key(generation).map_err(err)?;let pending_raw=need(view,Family::State,&pending_key)?;let pending=meta_protocol::root_scope_model::ScopeRecoveryPending::decode(&pending_raw).map_err(err)?;
+  let pending_key=meta_protocol::root_scope_model::scope_recovery_pending_key(generation).map_err(err)?;let pending_raw=need(view,Family::State,&pending_key)?;let meta_protocol::floor_advance::GroupRecoveryPending::ScopeProvision(pending)=meta_protocol::floor_advance::GroupRecoveryPending::decode(&pending_raw).map_err(err)? else{return denied(RetentionNotSafe)};
   let floor_key=meta_protocol::group_recovery_floor::group_recovery_floor_key(generation).map_err(err)?;let floor_raw=need(view,Family::State,&floor_key)?;let old_floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&floor_raw).map_err(err)?;old_floor.require_applied(previous).map_err(err)?;
   let dir_key=root_directory_model::scope_key(generation,&pending.route.scope_id).map_err(err)?;let dir_raw=need(view,Family::State,&dir_key)?;let route_key=state_model::route_key(generation,&pending.route.scope_id).map_err(err)?;let route_raw=need(view,Family::State,&route_key)?;
   let Some(plan)=super::scope_recovery_roster_apply::prepare_capture_roster(view,generation,previous,applied,&pending,&facts.group,route,&old_floor,capture.applied,clock,floor,snapshot.membership)?else{return denied(RetentionNotSafe)};
   if plan.roster.purpose!=p||capture.required_through<plan.required_horizon(){return denied(RetentionNotSafe)}
   admin_preimages.add(pending_key,Some(pending_raw))?;admin_preimages.add(floor_key,Some(floor_raw))?;admin_preimages.add(dir_key,Some(dir_raw))?;admin_preimages.add(route_key,Some(route_raw))?;scope_plan=Some(plan);
+},
+ Some((BackupPurpose::FloorAdvance(purpose),Some(capture))) if marker.retention_released.is_some()=>{
+  let Some((_,facts))=admin else{return denied(ActorOrTransferUnavailable)};
+  let pk=meta_protocol::root_scope_model::scope_recovery_pending_key(generation).map_err(err)?;let pr=need(view,Family::State,&pk)?;let meta_protocol::floor_advance::GroupRecoveryPending::FloorAdvance(pending)=meta_protocol::floor_advance::GroupRecoveryPending::decode(&pr).map_err(err)?else{return denied(RetentionNotSafe)};
+  if pending.issuer!=*actor{return denied(ActorOrTransferUnavailable)}
+  let fk=meta_protocol::group_recovery_floor::group_recovery_floor_key(generation).map_err(err)?;let fr=need(view,Family::State,&fk)?;let old=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&fr).map_err(err)?;old.require_applied(previous).map_err(err)?;
+  let group_raw=need(view,Family::State,&root_directory_model::group_key(generation,&route.group_id).map_err(err)?)?;
+  let mut selected=super::AdminPreimages::default();
+  let Some(plan)=super::floor_advance_apply::prepare_floor_roster(view,generation,previous,&pending,&pr,&facts.group,&group_raw,route,&old,&fr,capture.applied,clock,&mut selected)?else{return denied(RetentionNotSafe)};
+  if plan.roster.roster.purpose!=purpose||capture.required_through<plan.roster.required_horizon{return denied(RetentionNotSafe)}
+  selected.add(pk,Some(pr))?;selected.add(fk,Some(fr))?;
+  let mut outer:Vec<(&[u8],&[u8])>=original.iter().map(|(k,v)|(k.as_slice(),v.as_slice())).collect();
+  outer.push((history_key.as_slice(),history_raw.as_slice()));outer.push((directory_key.as_slice(),directory_raw.as_slice()));outer.push((key.as_slice(),raw.as_slice()));if let Some((k,v))=anchor_raw{outer.push((k.as_slice(),v.as_slice()));}
+  admin_preimages.merge_excluding(selected,&outer,&[(root_genesis::ROOT_GENESIS_KEY,&marker_raw)])?;
  },_=>return denied(RetentionNotSafe)}}
 
  let next=match action{
@@ -52,7 +66,7 @@ pub(crate) fn stage(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,ap
    // grant valid for the captured full LogId. Later peer evidence independently
    // verifies the exact immutable provider stream and local apply.
    if *purpose==BackupPurpose::InitialRoot&&!require_capture_grants(view,generation,previous,route,clock,floor,actor,anchor,role,facts,ready.ready_at,capture.applied,&mut selected_grants)?{return denied(ActorOrTransferUnavailable)}
-   let Some(captured_archive)=selected_archive_roster(view,generation,previous,route,&facts.group,directory.scopes,admin_preimages)?else{return denied(RetentionNotSafe)};
+   let Some(captured_archive)=selected_archive_roster(view,generation,previous,route,&facts.group,directory.scopes,purpose,admin_preimages)?else{return denied(RetentionNotSafe)};
    match current.begin(transfer,actor.clone(),anchor,clock,capture,manifest.clone(),captured_archive,max_archive_object){Ok((n,t))=>{transfer_write=Some(t);Ok(n)},Err(e)=>Err(e)}
   },
   RootBackupAction::Claim{sequence}=>match anchor{Some(a)=>current.claim(transfer,actor.clone(),a,clock,*sequence),None=>return denied(ActorOrTransferUnavailable)},
@@ -122,7 +136,7 @@ fn require_grants(view:&ReadView<'_>,generation:u64,previous:PersistedLogId,rout
 /// roster in the same selected cut as Begin; no caller root/namespace can be
 /// supplied and no later mutable root is silently used for archived reads.
 #[allow(clippy::too_many_arguments)]
-fn selected_archive_roster(view:&ReadView<'_>,g:u64,applied:PersistedLogId,root_route:&MetaScopeRoute,group:&root_directory_model::GroupDescriptor,count:u64,pre:&mut super::AdminPreimages)->io::Result<Option<meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveRoster>>{
+fn selected_archive_roster(view:&ReadView<'_>,g:u64,applied:PersistedLogId,root_route:&MetaScopeRoute,group:&root_directory_model::GroupDescriptor,count:u64,purpose:&BackupPurpose,pre:&mut super::AdminPreimages)->io::Result<Option<meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveRoster>>{
  use meta_protocol::{receipt_archive_model::{captured_roster::{CapturedArchiveRoster,CapturedArchiveScope},ArchiveRoot},scope_recovery_roster::MAX_RECOVERY_SCOPES,root_directory_model::{ScopeRoute,RouteState}};
  use meta_storage::{StateFamily,ScanStart};if count==0||count>MAX_RECOVERY_SCOPES as u64{return Ok(None)}
  let(lo,hi)=root_directory_model::scope_range(g).map_err(err)?;let mut cursor=view.state_cursor(StateFamily::State,ScanStart::Inclusive(&lo),Some(&hi)).map_err(err)?;let mut scopes=Vec::new();
@@ -133,11 +147,14 @@ fn selected_archive_roster(view:&ReadView<'_>,g:u64,applied:PersistedLogId,root_
   let bk=state_model::receipt_budget_key(g,&route.scope_id).map_err(err)?;let br=need(view,Family::State,&bk)?;let(r,budget)=state_model::ReceiptBudget::decode(&br).map_err(err)?;if r>applied.index{return Ok(None)}
   let pk=state_model::archive_retention_key(g,&route.scope_id).map_err(err)?;let pr=need(view,Family::State,&pk)?;let(r,policy)=ArchiveRetentionPolicy::decode(&pr).map_err(err)?;if r>applied.index||policy.scope_id!=route.scope_id{return Ok(None)}let limits=policy.limits(&budget).map_err(err)?;
   let root_key=state_model::archive_root_key(g,&route.scope_id).map_err(err)?;let root_raw=need(view,Family::State,&root_key)?;let(r,root)=ArchiveRoot::decode(&root_raw,limits).map_err(err)?;if r>applied.index||root.scope_id!=route.scope_id{return Ok(None)}
-  let tk=state_model::archive_transfer_key(g,&route.scope_id).map_err(err)?;let tr=need(view,Family::State,&tk)?;let(r,transfer)=ArchiveTransferState::decode(&tr,limits.max_object_bytes).map_err(err)?;if r>applied.index||transfer.scope_id!=route.scope_id||transfer.cluster_incarnation!=route.cluster_incarnation||!transfer.active.is_idle(){return Ok(None)}
-  scopes.push(CapturedArchiveScope{route,root,transfer,limits,route_raw_sha256:sha(&rr),root_raw_sha256:sha(&root_raw),transfer_raw_sha256:sha(&tr),budget_raw_sha256:sha(&br),policy_raw_sha256:sha(&pr)});
+  let tk=state_model::archive_transfer_key(g,&route.scope_id).map_err(err)?;let tr=need(view,Family::State,&tk)?;let(r,transfer)=ArchiveTransferState::decode(&tr,limits.max_object_bytes).map_err(err)?;if r>applied.index||transfer.scope_id!=route.scope_id||transfer.cluster_incarnation!=route.cluster_incarnation{return Ok(None)}
+  let mode=if transfer.active.is_idle(){meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveMode::Idle}else if matches!(purpose,BackupPurpose::FloorAdvance(_))&&!is_root{meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveMode::KnownReceiptCustody}else{return Ok(None)};
+  let selected=CapturedArchiveScope{route,root,transfer,limits,mode,route_raw_sha256:sha(&rr),root_raw_sha256:sha(&root_raw),transfer_raw_sha256:sha(&tr),budget_raw_sha256:sha(&br),policy_raw_sha256:sha(&pr)};
+  if mode==meta_protocol::receipt_archive_model::captured_roster::CapturedArchiveMode::KnownReceiptCustody{if selected.known_custody_objects().is_err(){return Ok(None)}let a=selected.transfer.active.receipt().ok_or_else(||err("known custody transfer missing"))?;let key=state_model::receipt_key(g,&selected.route.scope_id,&a.operation_id).map_err(err)?;let raw=need(view,Family::Auxiliary,&key)?;let r=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;if sha(&raw)!=a.receipt_sha256||r.operation_id().map_err(err)?!=a.operation_id||r.applied_revision().map_err(err)?>applied.index||meta_protocol::receipt_archive_model::safety::classify_terminal_receipt(&selected.route.scope_id,&r).map_err(err)?!=meta_protocol::receipt_archive_model::safety::TerminalReceiptClass::EligibleTerminal{return Ok(None)}pre.add_aux(key,raw)?;}
+  scopes.push(selected);
   // Original outer root stage already compares these exact root rows. All
   // other scope rows merge into the same deduplicated owner preimage map.
   if !is_root{for(k,v)in[(row.key,row.value),(rk,rr),(bk,br),(pk,pr),(root_key,root_raw),(tk,tr)]{pre.add(k,Some(v))?;}}
  }if !page.has_more{break}}
- if scopes.len() as u64!=count{return Ok(None)}scopes.sort_by(|a,b|a.route.scope_id.cmp(&b.route.scope_id));let roster=CapturedArchiveRoster{captured:applied,scopes};roster.require_capture(applied,&root_route.cluster_incarnation,&root_route.group_id).map_err(err)?;Ok(Some(roster))
+ if scopes.len() as u64!=count{return Ok(None)}scopes.sort_by(|a,b|a.route.scope_id.cmp(&b.route.scope_id));let roster=CapturedArchiveRoster{captured:applied,scopes};roster.require_capture(applied,&root_route.cluster_incarnation,&root_route.group_id).map_err(err)?;roster.require_backup_purpose(purpose).map_err(err)?;Ok(Some(roster))
 }

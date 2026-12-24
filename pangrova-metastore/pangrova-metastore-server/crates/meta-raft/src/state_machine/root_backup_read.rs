@@ -4,9 +4,9 @@
 use std::{io,sync::Arc};
 use meta_protocol::{
     command_model::{InstantValue,MetaScopeRoute},state_model::GroupPlacementIdentity,
-    root_directory_model::{RootActorRole,ROOT_DIRECTORY_SCOPE},snapshot_admin_role::{self,SnapshotArchiveAdminRole},
+    root_directory_model::{RootActorRole,ROOT_DIRECTORY_SCOPE},snapshot_admin_role::{self},scope_recovery_slots::{RecoveryRoleSlots,RecoveryVersionUse},
     storage_model::PersistedLogId,immutable_root_ref::{ImmutableObjectRef,ImmutableObjectTarget},
-    receipt_archive_model::{control::{ArchiveAction,ArchiveControlCommand},root_backup::{BackupSlotKind,BackupDispatch,ProviderIdentity,ProviderAdmission,RootBackupTransfer,RootBackupAction,provider_claim_id},transfer::{ArchiveAuthority,SlotPhase}},
+    receipt_archive_model::{control::{ArchiveAction,ArchiveControlCommand},root_backup::{BackupSlotKind,BackupDispatch,ProviderIdentity,ProviderAdmission,RootBackupTransfer,RootBackupAction,provider_claim_id},transfer::{ArchiveAuthority,SlotPhase,SlotKind},index_pages::{OriginalReadWitness,OriginalReadUse,WitnessProofSource},captured_roster::CapturedArchiveScope},
 };
 use meta_storage::{Family,ReadView};
 use super::{StateMachine,apply_core::Selected,root_control_read::{CurrentRootActor,load_root_actor},root_recovery_local::{RootCaptureFacts,read_root_backup_authority,read_released_floor_authority},
@@ -26,16 +26,25 @@ pub struct BackupVerifyClaim{
  pub started:BackupStartedClaim,pub acknowledged_at:PersistedLogId,pub original:ImmutableObjectRef,
  pub required_through:InstantValue,pub admission:ProviderAdmission,pub current_owner:ArchiveAuthority,pub absolute_deadline:InstantValue,
 }
-#[derive(Clone,Debug,Eq,PartialEq)]
+#[derive(Clone)]
+pub enum BackupRangeSelection{
+ BackupObject,
+ CapturedWitnessHeader{scope_route:MetaScopeRoute,witness_length:u64,witness_sha256:[u8;32],usage:OriginalReadUse},
+ CapturedWitness{scope_route:MetaScopeRoute,witness:Arc<dyn WitnessProofSource>,usage:OriginalReadUse},
+ CapturedCustody{scope_route:MetaScopeRoute,sequence:u64,kind:SlotKind,usage:OriginalReadUse},
+}
+impl std::fmt::Debug for BackupRangeSelection{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{match self{Self::BackupObject=>f.write_str("BackupObject"),Self::CapturedWitnessHeader{witness_length,..}=>f.debug_struct("CapturedWitnessHeader").field("length",witness_length).finish(),Self::CapturedWitness{witness,..}=>f.debug_struct("CapturedWitness").field("length",&witness.len()).finish(),Self::CapturedCustody{sequence,kind,..}=>f.debug_struct("CapturedCustody").field("sequence",sequence).field("kind",kind).finish()}}}
+#[derive(Clone,Debug)]
 pub struct BackupRangeClaim{
  pub route:MetaScopeRoute,pub manifest_sha256:[u8;32],pub original:ImmutableObjectRef,
- pub absolute_deadline:InstantValue,pub offset:u64,pub length:u64,pub required_through:InstantValue,
+ pub absolute_deadline:InstantValue,pub offset:u64,pub length:u64,pub required_through:InstantValue,pub selection:BackupRangeSelection,
 }
-#[derive(Clone,Debug,Eq,PartialEq)]
+#[derive(Clone,Debug)]
 pub enum BackupAuthorityClaim{
  Preflight{slot:BackupSlotClaim,expected_applied:PersistedLogId},
  Preview(BackupStartedClaim),Verify(BackupVerifyClaim),Read(BackupRangeClaim),
 }
+ fn require_claim_deadline(original:InstantValue,actual:InstantValue,captured:bool)->bool{if captured{actual<=original}else{actual==original}}
 impl BackupAuthorityClaim{
  pub fn route(&self)->&MetaScopeRoute{match self{Self::Preflight{slot,..}=>&slot.route,Self::Preview(v)=>&v.slot.route,Self::Verify(v)=>&v.started.slot.route,Self::Read(v)=>&v.route}}
  pub fn absolute_deadline(&self)->InstantValue{match self{Self::Preflight{slot,..}=>slot.absolute_deadline,Self::Preview(v)=>v.slot.absolute_deadline,Self::Verify(v)=>v.absolute_deadline,Self::Read(v)=>v.absolute_deadline}}
@@ -45,7 +54,12 @@ pub struct BackupAuthorityObservation{
  pub applied:PersistedLogId,pub expires_at:InstantValue,pub provider:ProviderIdentity,
  pub provider_logical_id:String,pub provider_process_incarnation:String,pub preview_claim_id:Option<[u8;32]>,
 }
-pub(crate) struct AuthorizedBackupOperation{pub observation:BackupAuthorityObservation,pub(crate) admission:Option<ArchiveControlCommand>}
+pub(crate) struct AuthorizedBackupOperation{pub observation:BackupAuthorityObservation,pub(crate) admission:Option<ArchiveControlCommand>,captured_preflight:Option<CapturedWitnessCut>}
+#[derive(Clone)]
+struct CapturedWitnessCut{scope:CapturedArchiveScope,budget:meta_protocol::immutable_index_pages::PathReadLimits,provider:ProviderIdentity,length:u64,sha256:[u8;32],object:ImmutableObjectRef,usage:OriginalReadUse}
+#[derive(Clone,Debug)]
+pub struct CapturedWitnessPreflight{pub maximum_bytes:u64,pub expires_at:InstantValue,pub selected_provider:ProviderIdentity}
+enum WitnessAdmission{None,HeaderOnly,Verified(Box<CapturedWitnessCut>)}
 fn provider(a:&CurrentRootActor)->ProviderIdentity{ProviderIdentity{certificate_sha256:a.enrollment.certificate_sha256,enrollment_revision:a.enrollment_revision,enrollment_sha256:a.enrollment_sha256,process_sha256:a.permanent_process_sha256}}
 fn actual_owner(f:&RootCaptureFacts)->ArchiveAuthority{ArchiveAuthority{actor:f.actor.clone(),credential_sha256:f.credential,scoped_role_sha256:f.role_sha256}}
 fn load_backup(view:&ReadView<'_>,selected:&Selected,applied:PersistedLogId)->io::Result<(u64,RootBackupTransfer)>{
@@ -55,7 +69,7 @@ fn load_backup(view:&ReadView<'_>,selected:&Selected,applied:PersistedLogId)->io
 fn role_credential(view:&ReadView<'_>,selected:&Selected)->io::Result<[u8;32]>{
  let key=snapshot_admin_role::role_key(selected.generation,ROOT_DIRECTORY_SCOPE).map_err(err)?;
  let raw=view.read(Family::State,&key).map_err(err)?.ok_or_else(||err("original root backup role absent"))?;
- Ok(SnapshotArchiveAdminRole::decode(&raw).map_err(err)?.credential_sha256)
+ let cell=RecoveryRoleSlots::decode(&raw).map_err(err)?;let v=if cell.ordinary.is_some(){cell.root_ordinary().map_err(err)?}else{cell.current.as_ref().filter(|v|v.usage==RecoveryVersionUse::Ordinary).ok_or_else(||err("current original root ordinary provider role absent"))?};Ok(v.record.credential_sha256)
 }
 fn require_start<'a>(facts:&'a RootCaptureFacts,started:&BackupStartedClaim)->io::Result<&'a meta_protocol::receipt_archive_model::root_backup::RootBackupSlot>{
  let a=facts.backup.attempt.as_ref().ok_or_else(||err("original root backup attempt absent"))?;
@@ -68,11 +82,37 @@ fn require_start<'a>(facts:&'a RootCaptureFacts,started:&BackupStartedClaim)->io
  let start=match &slot.dispatch{BackupDispatch::Started{start_log}=>*start_log,BackupDispatch::ProviderAdmitted(v)=>v.start_log,BackupDispatch::Unstarted=>return Err(err("original root backup slot has not STARTED"))};
  if start!=started.started_at||slot.started_deadline!=Some(started.slot.absolute_deadline){return Err(err("original root backup START full identity/deadline changed"))}Ok(slot)
 }
-pub(crate) async fn read_current_backup_authority(raft:&ActualRaft,local:GroupPlacementIdentity,claim:BackupAuthorityClaim,
- provider_certificate:[u8;32],original_peer_certificate:[u8;32],snapshot:meta_protocol::snapshot_model::SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) async fn read_captured_witness_preflight(raft:&ActualRaft,local:GroupPlacementIdentity,claim:BackupRangeClaim,provider_certificate:[u8;32],original_peer_certificate:[u8;32],snapshot:meta_protocol::snapshot_model::SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CapturedWitnessPreflight,ReadFailure>{
+  if !matches!(claim.selection,BackupRangeSelection::CapturedWitnessHeader{..}){return Err(ReadFailure::PermissionDenied)}
+  let observed=read_current_backup_authority_inner(raft,local,BackupAuthorityClaim::Read(claim),provider_certificate,original_peer_certificate,snapshot,deadline,clock,WitnessAdmission::HeaderOnly).await?;
+  let cut=observed.captured_preflight.ok_or(ReadFailure::PermissionDenied)?;
+  Ok(CapturedWitnessPreflight{maximum_bytes:OriginalReadWitness::maximum_stream_bytes(cut.budget).map_err(|_|ReadFailure::Unavailable)?,expires_at:observed.observation.expires_at,selected_provider:observed.observation.provider})
+ }
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) async fn read_current_backup_authority(raft:&ActualRaft,local:GroupPlacementIdentity,claim:BackupAuthorityClaim,
+ provider_certificate:[u8;32],original_peer_certificate:[u8;32],snapshot:meta_protocol::snapshot_model::SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<AuthorizedBackupOperation,ReadFailure>{
+  let verified=if let BackupAuthorityClaim::Read(v)=&claim{match &v.selection{
+   BackupRangeSelection::CapturedWitnessHeader{..}=>return Err(ReadFailure::PermissionDenied),
+   BackupRangeSelection::CapturedWitness{scope_route,witness,usage}=>{
+    let mut header=v.clone();header.selection=BackupRangeSelection::CapturedWitnessHeader{scope_route:scope_route.clone(),witness_length:witness.len(),witness_sha256:witness.sha256(),usage:*usage};
+    let observed=read_current_backup_authority_inner(raft,local.clone(),BackupAuthorityClaim::Read(header),provider_certificate,original_peer_certificate,snapshot,deadline,clock.clone(),WitnessAdmission::HeaderOnly).await?;
+    let cut=observed.captured_preflight.ok_or(ReadFailure::PermissionDenied)?;let source=witness.clone();let verify=cut.clone();
+    // Local sealed spool proof is verified only after selected preflight
+    // and outside the Raft/DB state gate. No external provider I/O here.
+    tokio::time::timeout_at(deadline.end,tokio::task::spawn_blocking(move||verify.scope.require_original_read_source(source.as_ref(),&verify.object,verify.usage,verify.budget))).await.map_err(|_|ReadFailure::DeadlineExceeded)?.map_err(|_|ReadFailure::Unavailable)?.map_err(|_|ReadFailure::PermissionDenied)?;
+    WitnessAdmission::Verified(Box::new(cut))
+   },_=>WitnessAdmission::None}
+  }else{WitnessAdmission::None};
+  read_current_backup_authority_inner(raft,local,claim,provider_certificate,original_peer_certificate,snapshot,deadline,clock,verified).await
+ }
+ #[allow(clippy::too_many_arguments)]
+ async fn read_current_backup_authority_inner(raft:&ActualRaft,local:GroupPlacementIdentity,claim:BackupAuthorityClaim,
+ provider_certificate:[u8;32],original_peer_certificate:[u8;32],snapshot:meta_protocol::snapshot_model::SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>,witness_admission:WitnessAdmission)
  ->Result<AuthorizedBackupOperation,ReadFailure>{
+ let captured=matches!(&claim,BackupAuthorityClaim::Read(v) if !matches!(v.selection,BackupRangeSelection::BackupObject));
  if claim.route().scope_id!=ROOT_DIRECTORY_SCOPE||claim.route().cluster_incarnation!=local.cluster_incarnation||
-    claim.route().group_id!=local.group_id||claim.absolute_deadline()!=deadline.absolute||provider_certificate==original_peer_certificate||original_peer_certificate==[0;32]{return Err(ReadFailure::PermissionDenied)}
+    claim.route().group_id!=local.group_id||!require_claim_deadline(claim.absolute_deadline(),deadline.absolute,captured)||provider_certificate==original_peer_certificate||original_peer_certificate==[0;32]{return Err(ReadFailure::PermissionDenied)}
  let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
   let route=claim.route();
   let provider_actor=match load_root_actor(inner,view,selected,cluster,group,applied,observed,route,provider_certificate,RootActorRole::BackupProvider)?{
@@ -112,9 +152,9 @@ pub(crate) async fn read_current_backup_authority(raft:&ActualRaft,local:GroupPl
      super::root_recovery_local::read_known_ack_recovery_authority(inner,view,selected,&local,credential,observed,inner.entry_limits.membership,target,seq.ok_or_else(||err("known ACK sequence absent"))?)?
     }else{read_root_backup_authority(inner,view,selected,&local,credential,observed,inner.entry_limits.membership,target,seq)?};
   if facts.route!=*route||facts.backup!=backup||facts.applied!=applied{return inner.corrupt("provider root selected cut inconsistent")}
-  let expires_at=facts.expires_at.min(claim.absolute_deadline());
+  let expires_at=facts.expires_at.min(claim.absolute_deadline()).min(deadline.absolute);
   if expires_at<=observed{return Ok(Err(ReadFailure::DeadlineExceeded))}
-  let owner=actual_owner(&facts);let mut preview_claim_id=None;let mut admission=None;
+  let owner=actual_owner(&facts);let mut preview_claim_id=None;let mut admission=None;let mut captured_preflight=None;
   match &claim{
    BackupAuthorityClaim::Preflight{slot,expected_applied}=>{
     if slot.owner!=owner||!expected_applied.at_or_before(applied)||slot.target.content_sha256==[0;32]{return Ok(Err(ReadFailure::PermissionDenied))}
@@ -150,7 +190,7 @@ pub(crate) async fn read_current_backup_authority(raft:&ActualRaft,local:GroupPl
    BackupAuthorityClaim::Read(v)=>{
     let (manifest_sha,manifest_ref,content_ref,retained)=if released{
       let Some(floor)=facts.floor.as_ref()else{return Ok(Err(ReadFailure::PermissionDenied))};
-      let(m,c)=floor.backup.original_refs();(m.content_sha256,m,c,floor.backup.minimum_retained_through())
+      let(m,c)=floor.backup.original_refs();(m.content_sha256,m,c,floor.minimum_retained_through())
     }else if let Some(a)=facts.backup.attempt.as_ref(){
       // Exact both-Verified original slots before Finish, no partial/unknown
       // object authorization. All original full IDs were verified by canonical
@@ -161,16 +201,38 @@ pub(crate) async fn read_current_backup_authority(raft:&ActualRaft,local:GroupPl
       let Some(b)=facts.completed.as_ref()else{return Ok(Err(ReadFailure::PermissionDenied))};let(m,c)=b.proof.original_refs();
       (m.content_sha256,m,c,b.proof.minimum_retained_through())
     };
-    if !facts.group.replica_nodes.iter().any(|n|n.voter&&n.peer_certificate_sha256==original_peer_certificate)||
-     v.manifest_sha256!=manifest_sha||(v.original!=*manifest_ref&&v.original!=*content_ref)||
-     v.required_through<facts.required_horizon||v.required_through>retained||
-     v.length==0||v.offset.checked_add(v.length).is_none_or(|end|end>v.original.size_bytes as u64){
-      return Ok(Err(ReadFailure::PermissionDenied))
+    let Some(requester)=facts.group.replica_nodes.iter().find(|n|n.voter&&n.peer_certificate_sha256==original_peer_certificate)else{return Ok(Err(ReadFailure::PermissionDenied))};
+    if v.manifest_sha256!=manifest_sha||v.required_through<facts.required_horizon||v.required_through>retained{return Ok(Err(ReadFailure::PermissionDenied))}
+    let require_range=|usage:OriginalReadUse|match usage{OriginalReadUse::Range{offset,length}=>offset==v.offset&&length==v.length&&length>0&&offset.checked_add(length).is_some_and(|end|end<=v.original.size_bytes as u64),OriginalReadUse::FixedRetention=>v.offset==0&&v.length==0};
+    match &v.selection{
+      BackupRangeSelection::BackupObject=>if (v.original!=*manifest_ref&&v.original!=*content_ref)||!require_range(OriginalReadUse::Range{offset:v.offset,length:v.length}){return Ok(Err(ReadFailure::PermissionDenied))},
+      BackupRangeSelection::CapturedWitnessHeader{scope_route,witness_length,witness_sha256,usage}=>{
+        if !matches!(&witness_admission,WitnessAdmission::HeaderOnly){return Ok(Err(ReadFailure::PermissionDenied))}
+        let captured=facts.captured_archive()?;let scope=captured.scope(&scope_route.scope_id).map_err(err)?;
+        if scope.route!=*scope_route||!facts.local_grant_identities(&requester.placement)?.iter().any(|g|g.route==*scope_route)||!require_range(*usage)||*witness_sha256==[0;32]{return Ok(Err(ReadFailure::PermissionDenied))}
+        // Signed archive policy bounds every physical page and the canonical
+        // parser bounds full path depth; no caller-selected spool ceiling.
+        let max_page=scope.limits.max_object_bytes.min(meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64);
+        let budget=meta_protocol::immutable_index_pages::PathReadLimits{max_page_reads:meta_protocol::authenticated_index::DEPTH+1,max_total_bytes:(meta_protocol::authenticated_index::DEPTH as u64+1)*max_page};
+        if *witness_length<34||*witness_length>OriginalReadWitness::maximum_stream_bytes(budget).map_err(err)?{return Ok(Err(ReadFailure::PermissionDenied))}
+        captured_preflight=Some(CapturedWitnessCut{scope:scope.clone(),budget,provider:provider.clone(),length:*witness_length,sha256:*witness_sha256,object:v.original.clone(),usage:*usage});
+      },
+      BackupRangeSelection::CapturedWitness{scope_route,witness,usage}=>{
+        let WitnessAdmission::Verified(verified)=&witness_admission else{return Ok(Err(ReadFailure::PermissionDenied))};
+        let captured=facts.captured_archive()?;let scope=captured.scope(&scope_route.scope_id).map_err(err)?;
+        if scope.route!=*scope_route||!facts.local_grant_identities(&requester.placement)?.iter().any(|g|g.route==*scope_route)||!require_range(*usage)||verified.scope!=*scope||verified.provider!=provider||verified.length!=witness.len()||verified.sha256!=witness.sha256()||verified.object!=v.original||verified.usage!=*usage{return Ok(Err(ReadFailure::PermissionDenied))}
+      },
+      BackupRangeSelection::CapturedCustody{scope_route,sequence,kind,usage}=>{
+        let captured=facts.captured_archive()?;let scope=captured.scope(&scope_route.scope_id).map_err(err)?;
+        if scope.route!=*scope_route||!facts.local_grant_identities(&requester.placement)?.iter().any(|g|g.route==*scope_route)||!require_range(*usage)||scope.require_custody_target(*sequence,*kind,&v.original,*usage).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
+      },
     }
    },
   }
   Ok(Ok(AuthorizedBackupOperation{observation:BackupAuthorityObservation{applied,expires_at,provider,
-      provider_logical_id:provider_actor.enrollment.logical_id,provider_process_incarnation:provider_actor.enrollment.process_incarnation,preview_claim_id},admission}))
+      provider_logical_id:provider_actor.enrollment.logical_id,provider_process_incarnation:provider_actor.enrollment.process_incarnation,preview_claim_id},admission,captured_preflight}))
  }).await?;
  Ok(cut.value)
 }
+
+#[cfg(test)]mod witness_deadline_tests{use super::*;#[test]fn captured_selected_grant_shortens_not_widens_original_wire_deadline(){let t=|epoch_second|InstantValue{epoch_second,nano:0};assert!(require_claim_deadline(t(20),t(19),true));assert!(require_claim_deadline(t(20),t(20),true));assert!(!require_claim_deadline(t(20),t(21),true));assert!(!require_claim_deadline(t(20),t(19),false));assert!(require_claim_deadline(t(20),t(20),false));}}

@@ -31,7 +31,7 @@ fn bytes(p:&mut Vec<u8>,raw:&[u8])->Result<(),CodecError>{p.extend(u32::try_from
 fn read_bytes<'a>(r:&mut Cursor<'a>,max:usize)->Result<&'a[u8],CodecError>{let n=usize::try_from(r.u32()?).map_err(|_|CodecError::Bounds)?;if n>max{return Err(CodecError::Bounds)}r.take(n)}
 
 impl ArchiveAction{
- pub fn requires_live_ordinary_floor(&self)->bool{!matches!(self,Self::RootBackup(_)|Self::Acknowledge{..}|Self::ClaimRecovery{..}|Self::RebindRecoveryBarrier{..})}
+ pub fn requires_live_ordinary_floor(&self)->bool{!matches!(self,Self::RootBackup(_)|Self::Acknowledge{..}|Self::ClaimRecovery{..})}
  fn encode(&self,limits:ArchiveLimits)->Result<Vec<u8>,CodecError>{
   let mut p=Vec::new();match self{
    Self::RootBackup(v)=>v.append(&mut p)?,

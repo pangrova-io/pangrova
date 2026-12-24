@@ -17,6 +17,10 @@ import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.MetaBackupAdmitPutRequest;
 import org.pangrova.protocol.meta.v1.MetaBackupAuthorityRequest;
 import org.pangrova.protocol.meta.v1.MetaBackupDataChunk;
+import org.pangrova.protocol.meta.v1.MetaBackupCapturedReadUse;
+import org.pangrova.protocol.meta.v1.MetaBackupCapturedReadFrame;
+import org.pangrova.protocol.meta.v1.MetaBackupCapturedReadHeader;
+import org.pangrova.protocol.meta.v1.MetaBackupArchiveSlotKind;
 import org.pangrova.protocol.meta.v1.MetaBackupObjectRevision;
 import org.pangrova.protocol.meta.v1.MetaBackupObjectTarget;
 import org.pangrova.protocol.meta.v1.MetaBackupOwner;
@@ -54,29 +58,38 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class MetaBackupProviderService {
     private static final int CONTROL_BYTES = 32 * 1024;
     static final int FRAME_BYTES = 96 * 1024;
+    private static final int MAX_RANGE_BYTES = 1024 * 1024;
+    static final int MAX_INBOUND_BYTES = FRAME_BYTES;
     private static final int DATA_BYTES = 64 * 1024;
     private static final int NANOS_PER_SECOND = 1_000_000_000;
     private final org.pangrova.server.meta.backup.MetaBackupObjectProvider provider;
+    private final CapturedBackupReadRoutes captured;
     private final MetaBackupAuthorityClient authority;
     private final ByteString providerLeaf;
     private final Path staging;
     private final Duration cap;
+    private final long maxCapturedWitnessBytes;
     private final Semaphore operations;
     private final AtomicBoolean spoolFailed = new AtomicBoolean();
     private final ExecutorService executor;
     private final ScheduledExecutorService cancellation;
 
     MetaBackupProviderService(org.pangrova.server.meta.backup.MetaBackupObjectProvider provider,
-            MetaBackupAuthorityClient authority, ByteString providerLeaf, Path staging, Duration cap, int maxOperations,
+            CapturedBackupReadRoutes captured, MetaBackupAuthorityClient authority, ByteString providerLeaf,
+            Path staging, Duration cap, int maxOperations, long maxCapturedWitnessBytes,
             ExecutorService executor, ScheduledExecutorService cancellation) {
         this.provider = Objects.requireNonNull(provider);
+        this.captured = Objects.requireNonNull(captured);
+        captured.requirePrimary(provider);
         this.authority = Objects.requireNonNull(authority);
         this.providerLeaf = digest(providerLeaf);
-        if (cap.isZero() || cap.isNegative() || maxOperations <= 0) {
+        if (cap.isZero() || cap.isNegative() || maxOperations <= 0 || maxCapturedWitnessBytes <= 0
+                || maxCapturedWitnessBytes > MetaBackupAuthorityClient.MAX_CAPTURED_WITNESS_BYTES) {
             throw new IllegalArgumentException("Invalid exact backup service admission configuration");
         }
         this.staging = Objects.requireNonNull(staging);
         this.cap = cap;
+        this.maxCapturedWitnessBytes = maxCapturedWitnessBytes;
         this.operations = new Semaphore(maxOperations);
         this.executor = Objects.requireNonNull(executor);
         this.cancellation = Objects.requireNonNull(cancellation);
@@ -93,6 +106,10 @@ final class MetaBackupProviderService {
                         MetaBackupVerifyRequest.parser(), CONTROL_BYTES), ServerCalls.asyncUnaryCall(this::verify))
                 .addMethod(MetaWireCodec.strictIncoming(MetaBackupProviderServiceGrpc.getReadExactBackupRangeMethod(),
                         MetaBackupReadClaim.parser(), CONTROL_BYTES), ServerCalls.asyncServerStreamingCall(this::read))
+                .addMethod(MetaWireCodec.strictIncoming(
+                        MetaBackupProviderServiceGrpc.getReadCapturedArchiveRangeMethod(),
+                        MetaBackupCapturedReadFrame.parser(), FRAME_BYTES),
+                        ServerCalls.asyncBidiStreamingCall(this::readCaptured))
                 .build();
     }
 
@@ -358,18 +375,19 @@ final class MetaBackupProviderService {
     }
 
     private void read(MetaBackupReadClaim request, StreamObserver<MetaBackupReadFrame> output) {
-        final ByteString leaf;
-        final ServerCallStreamObserver<MetaBackupReadFrame> out;
+        final MetaBackupAuthorityRequest proof;
         final ReadGate gate;
         final MetaCallDeadline deadline;
+        final ExactObjectRevision original;
+        final ServerCallStreamObserver<MetaBackupReadFrame> out;
         try {
-            leaf = MetaBackupPeer.originalLeaf();
+            var leaf = MetaBackupPeer.originalLeaf();
             out = (ServerCallStreamObserver<MetaBackupReadFrame>) output;
-            digest(request.getCanonicalSnapshotManifestSha256());
-            if (!request.hasOffset() || !request.hasLength()) {
-                throw new IllegalArgumentException("Missing backup range");
-            }
             deadline = deadline(request.getAbsoluteDeadline());
+            original = validateRead(request, false);
+            provider.preflightRead(original);
+            proof = MetaBackupAuthorityRequest.newBuilder().setOriginalPeerCertificateSha256(leaf)
+                    .setRead(request).build();
             gate = new ReadGate(out);
             out.setOnCancelHandler(gate::cancel);
             out.setOnReadyHandler(gate::signal);
@@ -377,26 +395,295 @@ final class MetaBackupProviderService {
             output.onError(error(failure));
             return;
         }
-        run(out, () -> {
-            var proof = MetaBackupAuthorityRequest.newBuilder().setOriginalPeerCertificateSha256(leaf)
-                    .setRead(request).build();
-            authority.read(proof, deadline);
-            var verified = provider.readRetained(revision(request.getOriginal()), request.getOffset(),
-                    request.getLength(), instant(request.getRequiredThrough()), deadline, gate::opened,
-                    (offset, data, length) -> {
-                        gate.ready(deadline);
-                        out.onNext(MetaBackupReadFrame.newBuilder().setChunk(MetaBackupDataChunk.newBuilder()
-                                .setOffset(offset).setData(ByteString.copyFrom(data, 0, length))).build());
-                    });
-            authority.read(proof, deadline);
+        run(out, () -> transfer(request, original, null, false, out, gate, deadline,
+                () -> authority.read(proof, deadline)));
+    }
+
+    private static ExactObjectRevision validateRead(MetaBackupReadClaim request, boolean capturedMethod) {
+        digest(request.getCanonicalSnapshotManifestSha256());
+        if (!request.hasRoute() || !request.hasOriginal() || !request.hasOffset() || !request.hasLength()
+                || !request.hasRequiredThrough() || !request.hasAbsoluteDeadline()) {
+            throw new IllegalArgumentException("Missing exact backup read identity or range");
+        }
+        boolean fixed = fixedRetentionOnly(request, capturedMethod);
+        if (fixed ? request.getOffset() != 0 || request.getLength() != 0
+                : request.getOffset() < 0 || request.getLength() <= 0
+                        || !capturedMethod && request.getLength() > MAX_RANGE_BYTES) {
+            throw new IllegalArgumentException("Invalid exact backup range or retention-only read");
+        }
+        var original = revision(request.getOriginal());
+        if (request.getOffset() > original.sizeBytes()
+                || request.getLength() > original.sizeBytes() - request.getOffset()) {
+            throw new IllegalArgumentException("Backup read exceeds its exact immutable object");
+        }
+        return original;
+    }
+
+    private void transfer(MetaBackupReadClaim request, ExactObjectRevision original,
+            CapturedBackupReadRoutes.ReadAccess selected, boolean fixed,
+            ServerCallStreamObserver<MetaBackupReadFrame> out, ReadGate gate, MetaCallDeadline deadline,
+            Operation requireAuthority) throws IOException {
+        gate.requireLive(deadline);
+        requireAuthority.run();
+        gate.requireLive(deadline);
+        MetaBackupObjectProvider.ChunkConsumer chunks = (offset, data, length) -> {
             gate.ready(deadline);
-            out.onNext(MetaBackupReadFrame.newBuilder().setEnd(MetaBackupReadEnd.newBuilder()
-                    .setNextOffset(Math.addExact(request.getOffset(), request.getLength()))
-                    .setBytesRead(request.getLength()).setRangeSha256(ByteString.copyFrom(
-                            HexFormat.of().parseHex(verified.sha256())))
-                    .setObservedAt(at(verified.observedAt()))
-                    .setRetainedThrough(at(verified.retainedThrough()))).build());
-        });
+            out.onNext(MetaBackupReadFrame.newBuilder().setChunk(MetaBackupDataChunk.newBuilder()
+                    .setOffset(offset).setData(ByteString.copyFrom(data, 0, length))).build());
+        };
+        var requiredThrough = instant(request.getRequiredThrough());
+        var verified = selected == null
+                ? provider.readRetained(original, request.getOffset(), request.getLength(), requiredThrough,
+                        deadline, gate::opened, chunks)
+                : fixed ? selected.fixed(original, requiredThrough, deadline)
+                        : selected.range(original, request.getOffset(), request.getLength(), requiredThrough,
+                                deadline, gate::opened, chunks);
+        gate.requireLive(deadline);
+        requireAuthority.run();
+        gate.ready(deadline);
+        out.onNext(MetaBackupReadFrame.newBuilder().setEnd(MetaBackupReadEnd.newBuilder()
+                .setNextOffset(Math.addExact(request.getOffset(), request.getLength()))
+                .setBytesRead(request.getLength()).setRangeSha256(ByteString.copyFrom(
+                        HexFormat.of().parseHex(verified.sha256())))
+                .setObservedAt(at(verified.observedAt())).setRetainedThrough(at(verified.retainedThrough()))).build());
+    }
+
+    private StreamObserver<MetaBackupCapturedReadFrame> readCaptured(StreamObserver<MetaBackupReadFrame> output) {
+        final ByteString leaf;
+        try {
+            leaf = MetaBackupPeer.originalLeaf();
+        } catch (RuntimeException failure) {
+            output.onError(error(failure));
+            return discardedCaptured();
+        }
+        if (spoolFailed.get() || !operations.tryAcquire()) {
+            output.onError(Status.RESOURCE_EXHAUSTED.asRuntimeException());
+            return discardedCaptured();
+        }
+        final CapturedReadSession session;
+        try {
+            session = new CapturedReadSession(leaf, (ServerCallStreamObserver<MetaBackupReadFrame>) output);
+        } catch (RuntimeException failure) {
+            operations.release();
+            output.onError(error(failure));
+            return discardedCaptured();
+        }
+        try {
+            session.start();
+            return session;
+        } catch (RuntimeException failure) {
+            session.fail(failure);
+            return discardedCaptured();
+        }
+    }
+
+    private static StreamObserver<MetaBackupCapturedReadFrame> discardedCaptured() {
+        return new StreamObserver<>() {
+            @Override public void onNext(MetaBackupCapturedReadFrame ignored) {}
+            @Override public void onError(Throwable ignored) {}
+            @Override public void onCompleted() {}
+        };
+    }
+
+    private final class CapturedReadSession implements StreamObserver<MetaBackupCapturedReadFrame> {
+        private final ByteString leaf;
+        private final ServerCallStreamObserver<MetaBackupReadFrame> out;
+        private final ReadGate gate;
+        private final MetaCallDeadline deadline = MetaCallDeadline.start(Instant.now().plus(cap), cap);
+        private final MessageDigest witness = Sha256Digests.sha256();
+        private final AtomicBoolean released = new AtomicBoolean();
+        private MetaBackupCapturedReadHeader header;
+        private ExactObjectRevision original;
+        private CapturedBackupReadRoutes.ReadAccess selected;
+        private Path file;
+        private OutputStream staged;
+        private ScheduledFuture<?> timeout;
+        private long received;
+        private boolean stopped;
+        private boolean submitted;
+
+        CapturedReadSession(ByteString leaf, ServerCallStreamObserver<MetaBackupReadFrame> out) {
+            this.leaf = leaf;
+            this.out = out;
+            gate = new ReadGate(out);
+        }
+
+        synchronized void start() {
+            timeout = cancellation.schedule(this::expire, deadline.remainingNanos(), TimeUnit.NANOSECONDS);
+            out.disableAutoRequest();
+            out.setOnCancelHandler(this::cancel);
+            out.setOnReadyHandler(gate::signal);
+            out.request(1);
+        }
+
+        @Override public synchronized void onNext(MetaBackupCapturedReadFrame frame) {
+            if (stopped || submitted) return;
+            try {
+                deadline.requireLive();
+                if (header == null) {
+                    if (!frame.hasHeader()) throw new IllegalArgumentException("Missing captured stream header");
+                    acceptHeader(frame.getHeader());
+                } else {
+                    if (!frame.hasChunk()) throw new IllegalArgumentException("Duplicate captured stream header");
+                    var chunk = frame.getChunk();
+                    int count = chunk.getData().size();
+                    if (!chunk.hasOffset() || chunk.getOffset() != received || count <= 0 || count > DATA_BYTES
+                            || count > header.getWitnessBytes() - received) {
+                        throw new IllegalArgumentException("Noncontiguous bounded captured witness chunk");
+                    }
+                    for (var buffer : chunk.getData().asReadOnlyByteBufferList()) witness.update(buffer);
+                    chunk.getData().writeTo(staged);
+                    received += count;
+                }
+                out.request(1);
+            } catch (IOException | RuntimeException failure) {
+                fail(failure);
+            }
+        }
+
+        private void acceptHeader(MetaBackupCapturedReadHeader supplied) throws IOException {
+            if (!supplied.hasClaim() || !supplied.hasWitnessBytes() || supplied.getSerializedSize() > CONTROL_BYTES
+                    || supplied.getWitnessBytes() < 0 || supplied.getWitnessBytes() > maxCapturedWitnessBytes
+                    || supplied.getClaim().hasCapturedWitness() != (supplied.getWitnessBytes() > 0)) {
+                throw new IllegalArgumentException("Invalid exact captured witness length");
+            }
+            digest(supplied.getWitnessSha256());
+            var claim = supplied.getClaim();
+            original = validateRead(claim, true);
+            selected = captured.select(original);
+            deadline.limit(instant(claim.getAbsoluteDeadline()));
+            timeout.cancel(false);
+            timeout = cancellation.schedule(this::expire, deadline.remainingNanos(), TimeUnit.NANOSECONDS);
+            if (supplied.getWitnessBytes() > 0) {
+                file = Files.createTempFile(staging, "meta-backup-witness-", ".spool");
+                staged = Files.newOutputStream(file);
+            }
+            header = supplied;
+        }
+
+        @Override public synchronized void onCompleted() {
+            if (stopped || submitted) return;
+            try {
+                if (header == null || received != header.getWitnessBytes()
+                        || !MessageDigest.isEqual(witness.digest(), header.getWitnessSha256().toByteArray())) {
+                    throw new IllegalArgumentException("Captured witness length or whole digest mismatch");
+                }
+                if (staged != null) {
+                    staged.close();
+                    staged = null;
+                }
+                deadline.requireLive();
+                submitted = true;
+                executor.execute(this::submit);
+            } catch (IOException | RuntimeException failure) {
+                submitted = false;
+                fail(failure);
+            }
+        }
+
+        private void requireAuthority() throws IOException {
+            gate.requireLive(deadline);
+            var request = MetaBackupAuthorityRequest.newBuilder().setOriginalPeerCertificateSha256(leaf)
+                    .setRead(header.getClaim()).build();
+            try (var input = file == null ? InputStream.nullInputStream() : Files.newInputStream(file)) {
+                authority.readCaptured(request, header.getWitnessBytes(), header.getWitnessSha256(), input, deadline);
+            }
+        }
+
+        private void submit() {
+            try {
+                var claim = header.getClaim();
+                transfer(claim, original, selected, fixedRetentionOnly(claim, true), out, gate, deadline,
+                        this::requireAuthority);
+                synchronized (this) {
+                    if (!stopped && !out.isCancelled()) {
+                        stopped = true;
+                        out.onCompleted();
+                    }
+                }
+            } catch (IOException | RuntimeException failure) {
+                fail(failure);
+            } finally {
+                release();
+            }
+        }
+
+        @Override public void onError(Throwable ignored) { cancel(); }
+
+        private void cancel() {
+            synchronized (this) {
+                stopped = true;
+                if (!submitted) release();
+            }
+            gate.cancel();
+        }
+
+        private void expire() { fail(Status.DEADLINE_EXCEEDED.asRuntimeException()); }
+
+        private void fail(Throwable failure) {
+            try {
+                synchronized (this) {
+                    boolean publish = !stopped && !out.isCancelled();
+                    stopped = true;
+                    if (publish) out.onError(error(failure));
+                    if (!submitted) release();
+                }
+            } finally {
+                gate.cancel();
+            }
+        }
+
+        private void release() {
+            if (!released.compareAndSet(false, true)) return;
+            if (timeout != null) timeout.cancel(false);
+            try {
+                if (staged != null) staged.close();
+            } catch (IOException failure) {
+                spoolFailed.set(true);
+            } finally {
+                try {
+                    if (file != null) Files.deleteIfExists(file);
+                } catch (IOException failure) {
+                    spoolFailed.set(true);
+                } finally {
+                    operations.release();
+                }
+            }
+        }
+    }
+
+    private static boolean fixedRetentionOnly(MetaBackupReadClaim request, boolean capturedMethod) {
+        if (!capturedMethod) {
+            if (request.hasCapturedWitness() || request.hasCapturedCustody()) {
+                throw new IllegalArgumentException("Captured archive proof requires its exact bounded method");
+            }
+            return false;
+        }
+        MetaBackupCapturedReadUse usage;
+        switch (request.getCapturedArchiveMemberCase()) {
+            case CAPTURED_WITNESS -> {
+                var witness = request.getCapturedWitness();
+                if (!witness.hasScopeRoute()) {
+                    throw new IllegalArgumentException("Missing exact captured archive witness scope");
+                }
+                usage = witness.getUsage();
+            }
+            case CAPTURED_CUSTODY -> {
+                var custody = request.getCapturedCustody();
+                if (!custody.hasScopeRoute() || !custody.hasTransferSequence() || custody.getTransferSequence() == 0
+                        || custody.getSlot() != MetaBackupArchiveSlotKind.META_BACKUP_ARCHIVE_SLOT_KIND_RECEIPT
+                        && custody.getSlot() != MetaBackupArchiveSlotKind.META_BACKUP_ARCHIVE_SLOT_KIND_INDEX) {
+                    throw new IllegalArgumentException("Missing exact captured archive custody");
+                }
+                usage = custody.getUsage();
+            }
+            default -> throw new IllegalArgumentException("Missing captured archive membership proof");
+        }
+        return switch (usage) {
+            case META_BACKUP_CAPTURED_READ_USE_RANGE -> false;
+            case META_BACKUP_CAPTURED_READ_USE_FIXED_RETENTION -> true;
+            default -> throw new IllegalArgumentException("Unknown exact captured archive read purpose");
+        };
     }
 
     private static final class ReadGate {
@@ -425,6 +712,11 @@ final class MetaBackupProviderService {
                 notifyAll();
             }
             if (original != null) closeBody(original);
+        }
+
+        synchronized void requireLive(MetaCallDeadline deadline) throws IOException {
+            deadline.requireLive();
+            if (cancelled || out.isCancelled()) throw new IOException("Backup stream cancelled");
         }
 
         synchronized void ready(MetaCallDeadline deadline) throws IOException {

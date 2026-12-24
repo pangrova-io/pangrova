@@ -82,6 +82,6 @@ pub fn requires_live_ordinary_floor(command:&meta_protocol::command_model::Typed
   TypedCommand::RootGroup(RootGroupCommand::Root(c))=>matches!(c.intent()?.action,RootGroupAction::Provision(_)),
   TypedCommand::SourceAuthority(c)=>!matches!(&c.intent,SourceIntent::QualifyCatalogConfig(_))&&!source_custody_completion(&c.intent),
   TypedCommand::ArchiveControl(c)=>c.requires_live_ordinary_floor(max_command_bytes)?,
-  TypedCommand::RootGenesis(_)|TypedCommand::RootGenesisReady(_)|TypedCommand::RootGenesisRetention(_)|TypedCommand::SnapshotInstallGrant(_)|TypedCommand::SnapshotArchiveAdminRole(_)|TypedCommand::RootRecoveryAnchor(_)|TypedCommand::ScopeRecoveryRelease(_)|TypedCommand::RootEmergency(_)|TypedCommand::SourceBootstrap(_)|TypedCommand::RootGroup(RootGroupCommand::TargetBootstrap{..})=>false,
+  TypedCommand::FloorAdvance(_)|TypedCommand::RootGenesis(_)|TypedCommand::RootGenesisReady(_)|TypedCommand::RootGenesisRetention(_)|TypedCommand::SnapshotInstallGrant(_)|TypedCommand::SnapshotArchiveAdminRole(_)|TypedCommand::RootRecoveryAnchor(_)|TypedCommand::ScopeRecoveryRelease(_)|TypedCommand::RootEmergency(_)|TypedCommand::SourceBootstrap(_)|TypedCommand::RootGroup(RootGroupCommand::TargetBootstrap{..})=>false,
  })
 }

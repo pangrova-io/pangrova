@@ -30,18 +30,34 @@ Required explicit configuration fields, expressed as YAML dotted keys:
   `system/root-directory/v1` scope (opaque IDs encoded as lowercase hex).
 - `meta.backup-provider.id`, `process-state`, `enrollment-ready-directory`,
   `staging-directory`, `bind-host`, `port`, `max-operations`,
-  `max-object-bytes`, `max-spool-bytes`, `max-call-ms`.
+  `max-object-bytes`, `max-captured-witness-bytes`, `max-spool-bytes`, `max-call-ms`.
+  Set `max-captured-witness-bytes` to the full canonical bound **269485865**;
+  smaller and larger values are rejected. The original maximum object size is
+  separate and need not increase to serve a deep proof. The shared spool quota
+  must be at least `max-operations × max(max-object-bytes, max-captured-witness-bytes)`.
+  Capacity is not preallocated; each accepted stream uses only its declared
+  bounded bytes and shares the same operation permit until actual I/O joins.
+  Provision actual filesystem space for the declared aggregate spool bound.
 - Under `meta.backup-provider.storage`: `provider` (S3 or OSS), `scope-name`,
   `root-uri`, `endpoint` (HTTPS), `region`, `path-style-access` (true/false),
   `sse-type`, optional `sse-kms-key-id`, required S3 `expected-owner`,
   explicit local `access-key-id` and `secret-access-key`, optional
   `session-token`, and the original `scope-sha256`.
   These credentials never appear in the backup wire protocol.
+- `meta.backup-provider.captured-scopes`: a required comma-separated bounded
+  list of unique lowercase aliases (empty string explicitly declares no extra
+  routes). Each alias selects the same fields under
+  `meta.backup-provider.captured.<alias>.storage`, including its exact
+  `scope-sha256`. These are read-only, distinct exact private provider/scope
+  routes. Do not duplicate the primary route; the primary may serve an exact
+  captured reference only when its provider and scope digest match. No request
+  can select an arbitrary URI or borrow another route's credentials.
 
 The same main with `--print-storage-scope` prints the original non-secret
 canonical storage scope SHA-256 without opening any SDK client or serving
 requests. Use this exact digest and prefix in the independently authorized
-root provisioning step, then set the same digest in the runtime profile.
+root provisioning step, then set the same digest in the runtime profile. The diagnostic also prints
+the exact digest for each explicitly declared captured alias, without credentials.
 
 The process first durably publishes its actual local incarnation. After the
 operator independently enrolls this exact logical process and TLS leaf in
@@ -58,7 +74,14 @@ the original key. A later current execution owner may verify a previously
 persisted exact acknowledgement without changing the original START,
 admission, object key or provider version. Verify checks the original
 encryption, whole SHA-256 and provider-confirmed fixed COMPLIANCE retention.
-Read restores only the root-authorized exact version and bounded byte range.
+Direct restore uses the primary route and at most a 1 MiB exact version range.
+Captured archive reads require a separate current root-authorized original
+witness or exact custody. The witness is streamed in ordered data chunks no
+larger than 64 KiB, checked through exact EOF and whole SHA-256 in the private
+spool, and streamed unchanged to the root before and after original provider
+I/O. Captured range reads use the selected exact immutable version and configured
+object bound; retention-only reads return provider-confirmed COMPLIANCE without
+fetching payload bytes. No captured route permits a PUT or new acknowledgement.
 Neither bucket defaults nor latest HEAD stand in for these proofs.
 
 Local mutual TLS and real SDK tests use isolated synthetic provider stores.

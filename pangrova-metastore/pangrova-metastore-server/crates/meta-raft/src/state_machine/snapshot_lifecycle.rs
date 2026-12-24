@@ -140,14 +140,22 @@ impl SnapshotOwner {
     }
 
     fn recovery_version_closure(&self,view:&ReadView<'_>,g:u64,manifest:&SnapshotManifest,route:&meta_protocol::command_model::MetaScopeRoute,usage:&RecoveryVersionUse)->io::Result<()> {
-        use meta_protocol::{root_directory_model::{self,ScopeRoute,RouteState},root_scope_model::{scope_recovery_pending_key,ScopeRecoveryPending},scope_recovery_release::{scope_recovery_qualified_key,ScopeRecoveryQualified},group_recovery_floor::{group_recovery_floor_key,GroupRecoveryFloor}};
+        use meta_protocol::{root_directory_model::{self,ScopeRoute,RouteState},root_scope_model::scope_recovery_pending_key,floor_advance::{GroupRecoveryPending,FloorAdvanceAttempt},scope_recovery_release::{scope_recovery_qualified_key,ScopeRecoveryQualified},group_recovery_floor::{group_recovery_floor_key,GroupRecoveryFloor}};
         let prior=manifest.last_applied.ok_or_else(||err("recovery version missing full applied boundary"))?;
-        match usage{RecoveryVersionUse::Ordinary=>{if route.scope_id!=root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(err("ordinary root role/grant cannot authorize a non-root scope"))}Ok(())},RecoveryVersionUse::ScopedOrdinary(witness)=>{
+        match usage{RecoveryVersionUse::Ordinary|RecoveryVersionUse::RootOrdinary=>{if route.scope_id!=root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(err("ordinary root role/grant cannot authorize a non-root scope"))}Ok(())},RecoveryVersionUse::ScopedOrdinary(witness)=>{
             let q=ScopeRecoveryQualified::decode(&Self::get(view,Family::State,&scope_recovery_qualified_key(g,&route.scope_id).map_err(ioerr)?)?).map_err(ioerr)?;let r=ScopeRoute::decode(&Self::get(view,Family::State,&root_directory_model::scope_key(g,&route.scope_id).map_err(ioerr)?)?).map_err(ioerr)?;let(_,policy)=ArchiveRetentionPolicy::decode(&Self::get(view,Family::State,&state_model::archive_retention_key(g,&route.scope_id).map_err(ioerr)?)?).map_err(ioerr)?;let(_,budget)=ReceiptBudget::decode(&Self::get(view,Family::State,&state_model::receipt_budget_key(g,&route.scope_id).map_err(ioerr)?)?).map_err(ioerr)?;witness.require_current(&q,&r,&policy,&budget,prior).map_err(ioerr)
         },RecoveryVersionUse::Pending(attempt)=>{
-            let raw=Self::get(view,Family::State,&scope_recovery_pending_key(g).map_err(ioerr)?)?;let p=ScopeRecoveryPending::decode(&raw).map_err(ioerr)?;
+            let raw=Self::get(view,Family::State,&scope_recovery_pending_key(g).map_err(ioerr)?)?;let GroupRecoveryPending::ScopeProvision(p)=GroupRecoveryPending::decode(&raw).map_err(ioerr)? else{return Err(err("snapshot scope pending role/grant has wrong pending kind"))};
             if p.route.scope_id!=attempt.pending_scope_id||p.created!=attempt.created||p.route.group_id!=route.group_id||p.route.cluster_incarnation!=route.cluster_incarnation||!p.created.at_or_before(prior){return Err(err("snapshot pending grant/role does not match original pending scope"))}
             let r=ScopeRoute::decode(&Self::get(view,Family::State,&root_directory_model::scope_key(g,&attempt.pending_scope_id).map_err(ioerr)?)?).map_err(ioerr)?;if r.state!=RouteState::Provisioning||r.binding().map_err(ioerr)?!=p.route{return Err(err("snapshot pending recovery scope not provisioning"))}Ok(())
+        },RecoveryVersionUse::PendingAdvance(attempt)=>{
+            let raw=Self::get(view,Family::State,&scope_recovery_pending_key(g).map_err(ioerr)?)?;let GroupRecoveryPending::FloorAdvance(p)=GroupRecoveryPending::decode(&raw).map_err(ioerr)? else{return Err(err("snapshot pending maintenance role/grant wrong pending kind"))};
+            if FloorAdvanceAttempt::from_pending(&p).map_err(ioerr)?!=*attempt||!p.created.at_or_before(prior)||p.route.group_id!=route.group_id||p.route.cluster_incarnation!=route.cluster_incarnation{return Err(err("snapshot pending maintenance role/grant wrong exact attempt"))}
+            let r=ScopeRoute::decode(&Self::get(view,Family::State,&root_directory_model::scope_key(g,&route.scope_id).map_err(ioerr)?)?).map_err(ioerr)?;if !r.permits_ordinary(route).map_err(ioerr)?{return Err(err("snapshot pending maintenance role/grant wrong active target"))}Ok(())
+        },RecoveryVersionUse::QualifiedAdvance{attempt,floor,activation,proof_sha256}=>{
+            let f=GroupRecoveryFloor::decode(&Self::get(view,Family::State,&group_recovery_floor_key(g).map_err(ioerr)?)?).map_err(ioerr)?;f.require_applied(prior).map_err(ioerr)?;
+            if f.advanced_from.as_ref().is_none_or(|v|v.attempt!=*attempt)||f.floor()!=*floor||f.recorded_at!=*activation||f.proof_sha256!=*proof_sha256||f.group_id!=route.group_id||f.cluster_incarnation!=route.cluster_incarnation{return Err(err("snapshot qualified maintenance role/grant wrong floor"))}
+            let r=ScopeRoute::decode(&Self::get(view,Family::State,&root_directory_model::scope_key(g,&route.scope_id).map_err(ioerr)?)?).map_err(ioerr)?;if !r.permits_ordinary(route).map_err(ioerr)?{return Err(err("snapshot qualified maintenance role/grant wrong active target"))}Ok(())
         },RecoveryVersionUse::Qualified{attempt,floor,activation,proof_sha256}=>{
             let f=GroupRecoveryFloor::decode(&Self::get(view,Family::State,&group_recovery_floor_key(g).map_err(ioerr)?)?).map_err(ioerr)?;f.require_applied(prior).map_err(ioerr)?;if f.floor()!=*floor||f.recorded_at!=*activation||f.proof_sha256!=*proof_sha256||f.group_id!=route.group_id||f.cluster_incarnation!=route.cluster_incarnation{return Err(err("snapshot qualified role/grant not bound exact current recovery floor"))}
             let q=ScopeRecoveryQualified::decode(&Self::get(view,Family::State,&scope_recovery_qualified_key(g,&attempt.pending_scope_id).map_err(ioerr)?)?).map_err(ioerr)?;if q.created!=attempt.created||q.floor_applied!=*floor||q.activated!=*activation||q.proof_sha256!=*proof_sha256||q.membership!=f.membership{return Err(err("snapshot qualified recovery version differs from exact activation witness"))}
@@ -233,10 +241,27 @@ impl SnapshotOwner {
             if r>applied.index{return Err(err("root backup revision beyond exact applied boundary"))}
             backup.require_owner(&transfer).map_err(ioerr)?;backup.require_applied(r,applied).map_err(ioerr)?;
             let history=meta_protocol::root_genesis::RootGenesisHistory::decode(&Self::get(view,Family::State,&meta_protocol::root_genesis::root_genesis_history_key(generation).map_err(ioerr)?)?).map_err(ioerr)?;
-            if history.marker.retention_released.is_some()&&backup.attempt.is_some(){return Err(err("initial root backup remains unresolved after retention release"))}
             if let Some(a)=&backup.attempt{
+                use meta_protocol::{receipt_archive_model::root_backup::BackupPurpose,floor_advance::{GroupRecoveryPending,FloorAdvanceAttempt}};
+                match &a.capture.purpose{
+                  BackupPurpose::InitialRoot=>if history.marker.retention_released.is_some(){return Err(err("initial root backup remains unresolved after root release"))},
+                  BackupPurpose::ScopeRecovery(p)=>{
+                    if history.marker.retention_released.is_none(){return Err(err("scoped recovery predates original root release"))}
+                    let raw=Self::get(view,Family::State,&meta_protocol::root_scope_model::scope_recovery_pending_key(generation).map_err(ioerr)?)?;
+                    let GroupRecoveryPending::ScopeProvision(pending)=GroupRecoveryPending::decode(&raw).map_err(ioerr)? else{return Err(err("root backup wrong scope-pending kind"))};
+                    if pending.route.scope_id!=p.pending_scope_id||pending.created!=p.pending_created||<[u8;32]>::from(sha2::Sha256::digest(&raw))!=p.pending_sha256{return Err(err("root backup exact original scope-pending identity differs"))}
+                  },
+                  BackupPurpose::FloorAdvance(p)=>{
+                    if history.marker.retention_released.is_none(){return Err(err("floor advancement predates original root release"))}
+                    let raw=Self::get(view,Family::State,&meta_protocol::root_scope_model::scope_recovery_pending_key(generation).map_err(ioerr)?)?;
+                    let GroupRecoveryPending::FloorAdvance(pending)=GroupRecoveryPending::decode(&raw).map_err(ioerr)?else{return Err(err("root backup wrong maintenance-pending kind"))};
+                    let attempt=FloorAdvanceAttempt::from_pending(&pending).map_err(ioerr)?;
+                    if attempt.created!=p.created||attempt.pending_sha256!=p.pending_sha256||pending.prior!=p.prior{return Err(err("root backup exact maintenance-pending identity differs"))}
+                  },
+                }
+                a.capture.require_manifest(&a.canonical_manifest,self.limits,&self.cluster,&self.group).map_err(ioerr)?;
                 if !a.capture.applied.at_or_before(applied)||a.capture.applied.index>=r{return Err(err("root backup capture must precede original reservation"))}
-                let key=state_model::anchor_key(generation,scope,&a.holder.actor.execution_id).map_err(ioerr)?;
+                let key=state_model::authoritative_anchor_key(generation,&a.holder.actor.execution_id).map_err(ioerr)?;
                 let (_,original)=meta_protocol::state_model::AnchorState::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
                 if original.anchor.fencing_token<a.holder.actor.fencing_token||(original.anchor.fencing_token==a.holder.actor.fencing_token&&(original.anchor.owner_id!=a.holder.actor.owner_id||original.anchor.owner_incarnation!=a.holder.actor.owner_incarnation)){return Err(err("root backup original holder highwater missing"))}
             }
@@ -263,7 +288,7 @@ impl SnapshotOwner {
                     if r.rebound_transfer_sha256!=<sha2::Sha256 as sha2::Digest>::digest(&raw).as_slice(){return Err(err("archive recovery barrier exact staged transfer mismatch"));}
                 }
             }
-            let key=state_model::anchor_key(generation,scope,&v.actor.actor.execution_id).map_err(ioerr)?;
+            let key=state_model::authoritative_anchor_key(generation,&v.actor.actor.execution_id).map_err(ioerr)?;
             let (_,actor)=meta_protocol::state_model::AnchorState::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
             if actor.anchor.execution_id!=v.actor.actor.execution_id||actor.anchor.fencing_token<v.actor.actor.fencing_token||(actor.anchor.fencing_token==v.actor.actor.fencing_token&&(actor.anchor.owner_id!=v.actor.actor.owner_id||actor.anchor.owner_incarnation!=v.actor.actor.owner_incarnation)){return Err(err("archive safety barrier original actor highwater missing"))}
         }
@@ -273,7 +298,7 @@ impl SnapshotOwner {
             let raw=Self::get(view,Family::Auxiliary,&key)?;
             if active.receipt.target.content_sha256!=active.receipt_sha256||active.receipt.target.size_bytes!=i64::try_from(raw.len()).map_err(ioerr)?
                 ||<[u8;32]>::from(sha2::Sha256::digest(&raw))!=active.receipt_sha256{return Err(err("pending archive transfer lacks exact retained hot receipt"))}
-            let key=state_model::anchor_key(generation,scope,&active.actor.actor.execution_id).map_err(ioerr)?;
+            let key=state_model::authoritative_anchor_key(generation,&active.actor.actor.execution_id).map_err(ioerr)?;
             let (_,a)=meta_protocol::state_model::AnchorState::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
             if a.anchor.execution_id!=active.actor.actor.execution_id||a.anchor.fencing_token<active.actor.actor.fencing_token
                 ||(a.anchor.fencing_token==active.actor.actor.fencing_token&&(a.anchor.owner_id!=active.actor.actor.owner_id||a.anchor.owner_incarnation!=active.actor.actor.owner_incarnation)){
@@ -284,7 +309,7 @@ impl SnapshotOwner {
         match &rec.value {
             RelativeValue::Anchor(anchor)=>{
                 let a=&anchor.anchor;
-                let key=state_model::owner_index_key(generation,scope,&a.owner_id,&a.owner_incarnation,&a.execution_id).map_err(ioerr)?;
+                let key=state_model::authoritative_owner_index_key(generation,&a.owner_id,&a.owner_incarnation,&a.execution_id).map_err(ioerr)?;
                 let raw=Self::get(view,Family::Auxiliary,&key)?;
                 let relative=self.relative(generation,&key)?;
                 let v=self.typed(manifest,SnapshotFamily::Auxiliary,&relative,&raw,apply).map_err(ioerr)?;
@@ -296,7 +321,7 @@ impl SnapshotOwner {
                 if let Some((parent,_historical_token))=&anchor.quality_parent {
                     // Original FK requires parent existence. Historical token
                     // can differ after parent reclaim; never rewrite it.
-                    let key=state_model::anchor_key(generation,scope,parent).map_err(ioerr)?;
+                    let key=state_model::authoritative_anchor_key(generation,parent).map_err(ioerr)?;
                     let raw=Self::get(view,Family::State,&key)?;
                     let relative=self.relative(generation,&key)?;
                     let v=self.typed(manifest,SnapshotFamily::State,&relative,&raw,apply).map_err(ioerr)?;
@@ -304,7 +329,7 @@ impl SnapshotOwner {
                 }
             }
             RelativeValue::OwnerIndex{owner_id,owner_incarnation,execution_id,index}=>{
-                let key=state_model::anchor_key(generation,scope,execution_id).map_err(ioerr)?;
+                let key=state_model::authoritative_anchor_key(generation,execution_id).map_err(ioerr)?;
                 let raw=Self::get(view,Family::State,&key)?;
                 let relative=self.relative(generation,&key)?;
                 let v=self.typed(manifest,SnapshotFamily::State,&relative,&raw,apply).map_err(ioerr)?;
@@ -736,12 +761,12 @@ impl SnapshotOwner {
         let (manifest_ref,content_ref)=floor.backup.original_refs();
         let manifest_bound=u64::try_from(max_encoded_envelope_bytes(self.limits.max_manifest_bytes).map_err(ioerr)?).map_err(ioerr)?;
         manifest_ref.validate(manifest_bound).map_err(ioerr)?;content_ref.validate(self.limits.max_stream_bytes).map_err(ioerr)?;
-        let manifest=session.read_original(manifest_ref).map_err(ioerr)?;
+        let manifest=session.read_backup_manifest(manifest_ref).map_err(ioerr)?;
         floor.backup.require_selected_manifest(&manifest,self.limits).map_err(ioerr)?;
         let required=floor.minimum_retained_through();
         if required<facts.required_horizon{return Err(err("original floor retention below current policy"))}
-        let m_retention=session.fixed_retention(manifest_ref,required).map_err(ioerr)?;
-        let c_retention=session.fixed_retention(content_ref,required).map_err(ioerr)?;
+        let m_retention=session.fixed_retention_backup(manifest_ref,required).map_err(ioerr)?;
+        let c_retention=session.fixed_retention_backup(content_ref,required).map_err(ioerr)?;
         let observed=context.clock.now()?;
         deadline.check(observed,Some(now)).map_err(|_|err("floor provider retention observation deadline"))?;
         if m_retention.observed_at<now||c_retention.observed_at<now{return Err(err("floor provider retention observation stale before current session"))}
@@ -996,7 +1021,7 @@ impl SnapshotOwner {
             let(route_rev,route,_)=state_model::decode_route(&route_raw).map_err(ioerr)?;
             let grant_key=snapshot_install_grant::grant_key(selected.generation,scope,self.placement.node_id).map_err(ioerr)?;
             let grant_raw=Self::get(view,Family::State,&grant_key)?;
-            let cell=RecoveryGrantSlots::decode(&grant_raw).map_err(ioerr)?;let mut exact=None;for v in cell.current.iter().chain(cell.ordinary.iter()){if v.record.last_change_log.index==identity.revision&&v.record_sha256().map_err(ioerr)?==identity.sha256{if exact.replace(v).is_some(){return Err(err("ambiguous exact snapshot grant identity"))}}}let version=exact.ok_or_else(||err("snapshot exact selected grant absent"))?;match &version.usage{RecoveryVersionUse::Ordinary if route.scope_id==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE=>(),RecoveryVersionUse::ScopedOrdinary(_) if route.scope_id!=meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE=>(),RecoveryVersionUse::Qualified{floor,..} if *floor==incoming=>(),_=>return Err(err("snapshot grant use does not authorize exact ordinary or recovery target"))}let grant=&version.record;
+            let cell=RecoveryGrantSlots::decode(&grant_raw).map_err(ioerr)?;let mut exact=None;for v in cell.current.iter().chain(cell.ordinary.iter()){if v.record.last_change_log.index==identity.revision&&v.record_sha256().map_err(ioerr)?==identity.sha256{if exact.replace(v).is_some(){return Err(err("ambiguous exact snapshot grant identity"))}}}let version=exact.ok_or_else(||err("snapshot exact selected grant absent"))?;match &version.usage{RecoveryVersionUse::Ordinary|RecoveryVersionUse::RootOrdinary if route.scope_id==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE=>(),RecoveryVersionUse::ScopedOrdinary(_) if route.scope_id!=meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE=>(),RecoveryVersionUse::Qualified{floor,..}|RecoveryVersionUse::QualifiedAdvance{floor,..} if *floor==incoming=>(),_=>return Err(err("snapshot grant use does not authorize exact ordinary or recovery target"))}let grant=&version.record;
             if identity.actor.execution_id!=meta_protocol::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID{return Err(err("snapshot exact grant actor not reserved root anchor"))}let owner_scope=meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE;let anchor_key=state_model::anchor_key(selected.generation,owner_scope,&identity.actor.execution_id).map_err(ioerr)?;
             let anchor_raw=Self::get(view,Family::State,&anchor_key)?;
             let(anchor_rev,anchor)=meta_protocol::state_model::AnchorState::decode(&anchor_raw).map_err(ioerr)?;
@@ -1007,7 +1032,7 @@ impl SnapshotOwner {
                 ||grant.last_change_log.index!=identity.revision||version.record_sha256().map_err(ioerr)?!=identity.sha256{
                 return Err(err("snapshot exact co-located original grant preimage changed"))
             }
-            let selected_role=match &version.usage{RecoveryVersionUse::Ordinary=>meta_state_machine::require_current_admin(view,selected.generation,&route,&identity.actor,&anchor,identity.credential_sha256,meta_protocol::snapshot_admin_role::INSTALL,prior,self.limits.membership,clock_floor,now,&mut admin_preimages)?.map(|(r,h,_)|(r,h)),RecoveryVersionUse::ScopedOrdinary(_)=>meta_state_machine::require_current_scoped_admin(view,selected.generation,&route,&identity.actor,&anchor,identity.credential_sha256,meta_protocol::snapshot_admin_role::INSTALL,prior,self.limits.membership,clock_floor,now,&mut admin_preimages,true)?.map(|(r,h,_)|(r,h)),RecoveryVersionUse::Qualified{..}=>meta_state_machine::require_qualified_recovery_admin(view,selected.generation,&route,&identity.actor,&anchor,identity.credential_sha256,prior,incoming,self.limits.membership,clock_floor,now,&mut admin_preimages)?,_=>None};let Some((role,role_sha))=selected_role else{return Err(err("snapshot current original co-located admin role unavailable"))};
+            let selected_role=match &version.usage{RecoveryVersionUse::Ordinary|RecoveryVersionUse::RootOrdinary=>meta_state_machine::require_current_admin(view,selected.generation,&route,&identity.actor,&anchor,identity.credential_sha256,meta_protocol::snapshot_admin_role::INSTALL,prior,self.limits.membership,clock_floor,now,&mut admin_preimages)?.map(|(r,h,_)|(r,h)),RecoveryVersionUse::ScopedOrdinary(_)=>meta_state_machine::require_current_scoped_admin(view,selected.generation,&route,&identity.actor,&anchor,identity.credential_sha256,meta_protocol::snapshot_admin_role::INSTALL,prior,self.limits.membership,clock_floor,now,&mut admin_preimages,true)?.map(|(r,h,_)|(r,h)),RecoveryVersionUse::Qualified{..}|RecoveryVersionUse::QualifiedAdvance{..}=>meta_state_machine::require_qualified_recovery_admin(view,selected.generation,&route,&identity.actor,&anchor,identity.credential_sha256,prior,incoming,self.limits.membership,clock_floor,now,&mut admin_preimages)?,_=>None};let Some((role,role_sha))=selected_role else{return Err(err("snapshot current original co-located admin role unavailable"))};
             if role_sha!=grant.original_authority_sha256{return Err(err("snapshot grant original authority role was revoked or superseded"))}
             grant.require_current(&route,&self.placement,&identity.actor,identity.credential_sha256,&anchor,prior,incoming,clock_floor,now).map_err(ioerr)?;
             let expires=grant.expires_at.min(anchor.anchor.expires_at).min(role.expires_at);minimum=Some(minimum.map_or(expires,|d|d.min(expires)));

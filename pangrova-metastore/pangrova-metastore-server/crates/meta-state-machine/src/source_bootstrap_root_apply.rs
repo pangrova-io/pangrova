@@ -16,7 +16,7 @@ pub(super) fn pending_root(view:&ReadView<'_>,g:u64,previous:Option<PersistedLog
  let scope=SECURITY_SOURCE_PUBLICATION_SCOPE;
  let pending_key=scope_recovery_pending_key(g).map_err(err)?;let pending_raw=view.read(Family::State,&pending_key).map_err(err)?;
  let Some(pending_raw)=pending_raw else{return Ok(Err(RootActorRejection::StaleRoute))};
- let pending=ScopeRecoveryPending::decode(&pending_raw).map_err(err)?;
+ let meta_protocol::floor_advance::GroupRecoveryPending::ScopeProvision(pending)=meta_protocol::floor_advance::GroupRecoveryPending::decode(&pending_raw).map_err(err)? else{return Ok(Err(RootActorRejection::StaleRoute))};
  let directory_key=root_directory_model::scope_key(g,scope).map_err(err)?;let directory_raw=need(view,Family::State,&directory_key)?;
  let directory=ScopeRoute::decode(&directory_raw).map_err(err)?;prior(directory.directory_revision,before.index)?;
  if pending.require_route(&directory,&current.group,&current.group_raw,before).is_err()||&pending.route!=target_route{return Ok(Err(RootActorRejection::StaleRoute))}

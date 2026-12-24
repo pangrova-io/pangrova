@@ -51,7 +51,7 @@ async fn main()->io::Result<()>{
  }else{
   runtime::start_existing_root(config,&root_id,&process,current,provider.clone(),clock.clone()).await?
  };
- let host=host.start_user_listener(&root_id,user,clock.clone(),provider).await?;
+ let mut host=host.start_user_listener(&root_id,user,clock.clone(),provider).await?;
  if mode=="root-recover"{
   let result=tokio::select!{
    result=host.run_root_recovery(deadline(clock.as_ref(),recovery)?)=>Some(result),
@@ -66,6 +66,7 @@ async fn main()->io::Result<()>{
    }
   }else{let stop=end(shutdown)?;return signals.drain(host.shutdown_at(stop),stop).await}
  }
+ host.start_floor_maintenance(recovery)?;
  signals.wait().await?;
  let stop=end(shutdown)?;signals.drain(host.shutdown_at(stop),stop).await
 }

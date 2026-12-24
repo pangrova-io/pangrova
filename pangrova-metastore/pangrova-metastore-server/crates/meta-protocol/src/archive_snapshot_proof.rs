@@ -4,8 +4,9 @@
 //! result is process-local proof bound to exact manifest/content, not a grant,
 //! wire assertion, second receipt authority or replacement for full retention.
 use super::*;
-use super::{index_pages::read_path,retention::ArchiveRetentionPolicy,transfer::ArchiveTransferState};
-use crate::immutable_index_pages::{OriginalIndexReader,PathReadLimits,MAX_PAGE_BYTES};
+use super::{index_pages::{read_original_path,WitnessedArchiveReader,WitnessProofSource,WitnessProofBuilder,OriginalReadUse},retention::ArchiveRetentionPolicy,transfer::ArchiveTransferState};
+use crate::immutable_index_pages::{PathReadLimits,MAX_PAGE_BYTES};
+#[cfg(test)]use crate::immutable_index_pages::OriginalIndexReader;
 use crate::{command_model::MetaScopeRoute,snapshot_model::{SnapshotFamily,SnapshotLimits,SnapshotManifest,read_snapshot},state_model::{self,ReceiptBudget,RelativeValue},storage_model::PersistedLogId};
 use std::{collections::BTreeMap,io::{self,Read,Seek,SeekFrom}};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::new(io::ErrorKind::InvalidData,e.to_string())}
@@ -13,7 +14,7 @@ fn invalid(s:&'static str)->io::Error{err(s)}
 /// Implemented only by the existing authenticated original provider owner.
 /// The caller must verify current scope permission and original immutable
 /// namespace for every read, including deadline/authorization after I/O.
-pub trait AuthorizedSnapshotArchiveReader:OriginalIndexReader{
+pub trait AuthorizedSnapshotArchiveReader:WitnessedArchiveReader{
  fn require_current_scope(&mut self,route:&MetaScopeRoute,root:&ArchiveRoot,manifest_sha256:Hash,applied:PersistedLogId)->Result<(),CodecError>;
 }
 #[derive(Clone,Copy,Debug)]
@@ -47,15 +48,37 @@ impl VerifiedSnapshotArchive{
  /// recovery. Larger archives require a separately durable complete cursor
  /// proof pinned to exact original root/transfer/horizon before use.
  pub fn verify_reachable_retention<P:AuthorizedSnapshotArchiveReader+super::index_pages::coverage::OriginalCoverageReader>(&mut self,provider:&mut P,required:crate::command_model::InstantValue,clock:crate::command_model::InstantValue,budget:super::index_pages::coverage::CoverageBudget,sample:&mut impl FnMut()->Result<crate::command_model::InstantValue,CodecError>)->Result<Option<crate::command_model::InstantValue>,CodecError>{
+  self.verify_reachable(provider,required,clock,budget,sample,None)
+ }
+ pub fn verify_captured_reachable_retention<P:AuthorizedSnapshotArchiveReader+super::index_pages::coverage::OriginalCoverageReader>(&mut self,provider:&mut P,required:crate::command_model::InstantValue,clock:crate::command_model::InstantValue,budget:super::index_pages::coverage::CoverageBudget,sample:&mut impl FnMut()->Result<crate::command_model::InstantValue,CodecError>,captured:&super::captured_roster::CapturedArchiveRoster)->Result<Option<crate::command_model::InstantValue>,CodecError>{
+  captured.require_capture(self.manifest.last_applied.ok_or(CodecError::Inconsistent)?,&self.manifest.cluster_incarnation,&self.manifest.group_id)?;
+  self.require_route_roster(captured.scopes.iter().map(|s|&s.route))?;
+  self.verify_reachable(provider,required,clock,budget,sample,Some(captured))
+ }
+ fn verify_reachable<P:AuthorizedSnapshotArchiveReader+super::index_pages::coverage::OriginalCoverageReader>(&mut self,provider:&mut P,required:crate::command_model::InstantValue,clock:crate::command_model::InstantValue,budget:super::index_pages::coverage::CoverageBudget,sample:&mut impl FnMut()->Result<crate::command_model::InstantValue,CodecError>,captured:Option<&super::captured_roster::CapturedArchiveRoster>)->Result<Option<crate::command_model::InstantValue>,CodecError>{
   use super::index_pages::coverage::{CoverageCursor,CoverageStep,CoverageBudget};
   required.validate()?;clock.validate()?;if required<=clock||self.coverage_scopes.len()!=self.activation_scopes.len(){return Err(CodecError::Inconsistent)}
   let mut minimum:Option<crate::command_model::InstantValue>=None;let mut remaining_pages=budget.max_pages.checked_sub(usize::try_from(self.usage.page_reads).map_err(|_|CodecError::Bounds)?).ok_or(CodecError::Bounds)?;let mut remaining_bytes=budget.max_page_bytes.checked_sub(self.usage.page_bytes).ok_or(CodecError::Bounds)?;let mut remaining_calls=budget.max_retention_calls;let mut remaining_receipts=budget.max_logical_receipt_bytes;
   for ((route,root),(transfer,limits)) in self.activation_scopes.iter().zip(&self.coverage_scopes){
-   if !transfer.active.is_idle(){return Err(CodecError::Inconsistent)}
+   let scope=captured.map(|c|c.scope(&route.scope_id)).transpose()?;
+   if scope.is_some_and(|s|s.route!=*route||s.root!=*root||s.transfer!=*transfer||s.limits!=*limits)||scope.is_none()&&!transfer.active.is_idle(){return Err(CodecError::Inconsistent)}
    provider.require_current_scope(route,root,self.manifest_sha256,self.manifest.last_applied.ok_or(CodecError::Inconsistent)?)?;
+   if let Some(s)=scope.filter(|s|s.mode==super::captured_roster::CapturedArchiveMode::KnownReceiptCustody){
+    let sequence=s.transfer.active.receipt().ok_or(CodecError::Inconsistent)?.sequence;
+    for(kind,object)in s.known_custody_objects()?{
+     let bytes=u64::try_from(object.size_bytes).map_err(|_|CodecError::Bounds)?;
+     remaining_receipts=remaining_receipts.checked_sub(bytes).ok_or(CodecError::Bounds)?;
+     remaining_calls=remaining_calls.checked_sub(1).ok_or(CodecError::Bounds)?;
+     let data=provider.read_known_custody(s,sequence,kind,&object)?;
+     let evidence=provider.fixed_retention_known_custody(s,sequence,kind,&object,required)?;
+     let now=sample()?;if now<clock||now>=required||evidence.observed_at<clock{return Err(CodecError::Inconsistent)}
+     let retained=s.verify_custody_readback(sequence,kind,&object,&data,&evidence,required,now)?;
+     minimum=Some(minimum.map_or(retained,|v|v.min(retained)));
+    }
+   }
    if root.count==0{continue}
    if root.count>u64::try_from(remaining_pages).map_err(|_|CodecError::Bounds)?{return Err(CodecError::Bounds)}
-   let cursor=CoverageCursor::begin(root,transfer,required,*limits)?;let result=cursor.step(root,transfer,provider,clock,*limits,CoverageBudget{max_pages:remaining_pages,max_page_bytes:remaining_bytes,max_retention_calls:remaining_calls,max_logical_receipt_bytes:remaining_receipts},sample)?;
+   let cursor=if let Some(s)=scope{CoverageCursor::begin_captured(s,required)?}else{CoverageCursor::begin(root,transfer,required,*limits)?};let result=cursor.step(root,transfer,provider,clock,*limits,CoverageBudget{max_pages:remaining_pages,max_page_bytes:remaining_bytes,max_retention_calls:remaining_calls,max_logical_receipt_bytes:remaining_receipts},sample)?;
    let CoverageStep::Complete{coverage,usage}=result else{return Err(CodecError::Bounds)};
    if coverage.exact_count()!=root.count||coverage.minimum()<required{return Err(CodecError::Inconsistent)}minimum=Some(minimum.map_or(coverage.minimum(),|v|v.min(coverage.minimum())));
    remaining_pages=remaining_pages.checked_sub(usage.pages_read).ok_or(CodecError::Bounds)?;remaining_bytes=remaining_bytes.checked_sub(usage.page_bytes).ok_or(CodecError::Bounds)?;remaining_calls=remaining_calls.checked_sub(usage.retention_calls).ok_or(CodecError::Bounds)?;remaining_receipts=remaining_receipts.checked_sub(usage.logical_receipt_bytes).ok_or(CodecError::Bounds)?;
@@ -78,14 +101,16 @@ fn record(f:SnapshotFamily,k:&[u8],v:&[u8],applied:Option<PersistedLogId>,max_re
  if applied.is_none_or(|id|r.revision>id.index){return Err(CodecError::Inconsistent)}Ok(r)
 }
 struct ChargedReader<'a,R>{inner:&'a mut R,budget:SnapshotArchiveBudget,usage:&'a mut ArchiveProofUsage}
-impl<R:OriginalIndexReader> OriginalIndexReader for ChargedReader<'_,R>{
- fn read_original(&mut self,o:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{
+impl<R:WitnessedArchiveReader> WitnessedArchiveReader for ChargedReader<'_,R>{
+ fn new_witness(&mut self,root:Hash,budget:PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{self.inner.new_witness(root,budget)}
+ fn read_exact(&mut self,o:&ImmutableObjectRef,usage:OriginalReadUse,witness:&dyn WitnessProofSource)->Result<Vec<u8>,CodecError>{
+  if !matches!(usage,OriginalReadUse::Range{offset:0,length} if length==o.size_bytes as u64){return Err(CodecError::Inconsistent)}
   let bytes=u64::try_from(o.size_bytes).map_err(|_|CodecError::Bounds)?;
   let reads=self.usage.page_reads.checked_add(1).ok_or(CodecError::Bounds)?;
   let total=self.usage.page_bytes.checked_add(bytes).ok_or(CodecError::Bounds)?;
   if reads>self.budget.max_page_reads||total>self.budget.max_page_bytes{return Err(CodecError::Bounds)}
   self.usage.page_reads=reads;self.usage.page_bytes=total;
-  self.inner.read_original(o)
+  self.inner.read_exact(o,usage,witness)
  }
 }
 /// Two bounded passes over the same seekable incoming content. First validate
@@ -158,8 +183,9 @@ pub fn verify_hot_archive_disjoint<R:Read+Seek,P:AuthorizedSnapshotArchiveReader
   let transfer=scope.transfer.as_ref().ok_or_else(||invalid("hot receipt transfer missing"))?;
   let limits=scope.policy.as_ref().ok_or_else(||invalid("hot receipt policy missing"))?.limits(scope.budget.as_ref().ok_or_else(||invalid("hot receipt budget missing"))?).map_err(err)?;
   let operation=receipt.operation_id().map_err(err)?;
+  provider.require_current_scope(scope.route.as_ref().ok_or_else(||invalid("hot receipt route absent"))?,root,manifest_sha256,last.ok_or_else(||invalid("scope has no applied boundary"))?).map_err(err)?;
   let mut reader=ChargedReader{inner:provider,budget,usage:&mut usage};
-  let path=read_path(root,transfer,&rec.scope_id,operation,&mut reader,limits,PathReadLimits{max_page_reads:crate::authenticated_index::DEPTH+1,max_total_bytes:(crate::authenticated_index::DEPTH as u64+1)*MAX_PAGE_BYTES as u64}).map_err(err)?;
+  let path=read_original_path(root,transfer,&rec.scope_id,operation,&mut reader,limits,PathReadLimits{max_page_reads:crate::authenticated_index::DEPTH+1,max_total_bytes:(crate::authenticated_index::DEPTH as u64+1)*MAX_PAGE_BYTES as u64}).map_err(err)?;
   let proof=path.proof().map_err(err)?;
   if lookup(root,&rec.scope_id,operation,ReceiptKind::of(&receipt),receipt.intent_sha256().map_err(err)?,Some(&proof),limits).map_err(err)?!=LookupDecision::ProvenNonmembership{return Err(invalid("snapshot hot operation already exists in immutable archive"))}
   checked=checked.checked_add(1).ok_or_else(||invalid("checked hot roster overflow"))?;
@@ -190,7 +216,8 @@ mod tests{
  #[derive(Default)]
  struct Reader{pages:BTreeMap<String,(ImmutableObjectRef,Vec<u8>)>,retained:BTreeMap<String,(ImmutableObjectRef,InstantValue)>,retention_calls:u64,reads:u64,checks:u64,deny_after:Option<u64>}
  impl OriginalIndexReader for Reader{fn read_original(&mut self,o:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{self.reads+=1;let(expected,bytes)=self.pages.get(&o.object_key).ok_or(CodecError::Inconsistent)?;if expected!=o{return Err(CodecError::Inconsistent)}Ok(bytes.clone())}}
- impl super::super::index_pages::coverage::OriginalCoverageReader for Reader{fn fixed_retention(&mut self,o:&ImmutableObjectRef,required:InstantValue)->Result<super::super::safety::FixedRetentionEvidence,CodecError>{self.retention_calls+=1;let(actual,retained)=self.retained.get(&o.object_key).ok_or(CodecError::Inconsistent)?;if actual!=o{return Err(CodecError::Inconsistent)}super::super::safety::FixedRetentionEvidence::from_provider_observation(o,t(110),required,*retained,1024*1024)}}
+ impl super::super::index_pages::coverage::OriginalCoverageReader for Reader{fn fixed_retention_witnessed(&mut self,o:&ImmutableObjectRef,required:InstantValue,_:&dyn WitnessProofSource)->Result<super::super::safety::FixedRetentionEvidence,CodecError>{self.retention_calls+=1;let(actual,retained)=self.retained.get(&o.object_key).ok_or(CodecError::Inconsistent)?;if actual!=o{return Err(CodecError::Inconsistent)}super::super::safety::FixedRetentionEvidence::from_provider_observation(o,t(110),required,*retained,1024*1024)}fn read_known_custody(&mut self,_:&super::super::captured_roster::CapturedArchiveScope,_:u64,_:SlotKind,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{Err(CodecError::Inconsistent)}fn fixed_retention_known_custody(&mut self,_:&super::super::captured_roster::CapturedArchiveScope,_:u64,_:SlotKind,_:&ImmutableObjectRef,_:InstantValue)->Result<super::super::safety::FixedRetentionEvidence,CodecError>{Err(CodecError::Inconsistent)}}
+ impl WitnessedArchiveReader for Reader{fn new_witness(&mut self,r:Hash,b:PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{Ok(super::super::index_pages::FixtureWitnessBuilder::new(r,b))}fn read_exact(&mut self,o:&ImmutableObjectRef,usage:OriginalReadUse,_:&dyn WitnessProofSource)->Result<Vec<u8>,CodecError>{if !matches!(usage,OriginalReadUse::Range{offset:0,length} if length==o.size_bytes as u64){return Err(CodecError::Inconsistent)}if o.object_key.ends_with("/receipt"){let raw=receipt(b"archived").encode(32768)?;if sha(&raw)!=o.content_sha256{return Err(CodecError::Checksum)}Ok(raw)}else{self.read_original(o)}}}
  impl AuthorizedSnapshotArchiveReader for Reader{fn require_current_scope(&mut self,r:&MetaScopeRoute,root:&ArchiveRoot,_manifest:Hash,applied:PersistedLogId)->Result<(),CodecError>{self.checks+=1;if self.deny_after.is_some_and(|n|self.checks>n)||*r!=route()||root.scope_id!=SCOPE||applied!=(PersistedLogId{term:1,node_id:1,index:8}){return Err(CodecError::Inconsistent)}Ok(())}}
  fn fixture(hot:&[&[u8]],archived:bool,foreign_namespace:bool)->(Vec<u8>,Vec<u8>,Reader){
   let mut reader=Reader::default();
@@ -202,7 +229,7 @@ mod tests{
    let receipt=receipt(b"archived");let raw=receipt.encode(lim.max_receipt_payload).unwrap();
    let chunk=object(ns.key(CLUSTER,SCOPE,1,SlotKind::Receipt).unwrap(),&raw);
    let leaf=ArchiveLeaf{scope_id:SCOPE.to_vec(),operation_id:b"archived".to_vec(),kind:ReceiptKind::ExecutionOwner,intent_sha256:[3;32],absolute_deadline:t(20),applied_revision:1,object:chunk,offset:0,length:raw.len() as u64,receipt_sha256:sha(&raw)};
-   let path=read_path(&genesis.root,&genesis.transfer,SCOPE,b"archived",&mut reader,lim,PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();
+   let path=super::super::index_pages::read_path(&genesis.root,&genesis.transfer,SCOPE,b"archived",&mut reader,lim,PathReadLimits{max_page_reads:1,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();
    let page=prepare_page(&genesis.root,&path,&leaf,lim).unwrap();
    let index=object(ns.key(CLUSTER,SCOPE,1,SlotKind::Index).unwrap(),&page);
    genesis.root=verify_page_insert(&genesis.root,&path,&leaf,&raw,index.clone(),&page,fixture_coverage(&leaf.object,&index,lim),lim).unwrap().next;
@@ -240,11 +267,11 @@ mod tests{
  #[test]fn exact_hot_roster_disjoint_and_manifest_binding(){
   let(m,c,mut p)=fixture(&[b"live-a",b"live-b"],true,false);
   let proof=verify(&m,&c,&mut p,proof_budget()).unwrap();
-  assert_eq!(proof.usage().hot_records,2);assert_eq!(proof.usage().scopes,1);assert_eq!(proof.usage().page_reads,2);assert_eq!(p.reads,2);assert_eq!(p.checks,2);
+  assert_eq!(proof.usage().hot_records,2);assert_eq!(proof.usage().scopes,1);assert_eq!(proof.usage().page_reads,2);assert_eq!(p.reads,2);assert_eq!(p.checks,4);
   proof.require_manifest(&m,snapshot_limits()).unwrap();
   let mut changed=SnapshotManifest::decode(&m,snapshot_limits()).unwrap();changed.last_applied.as_mut().unwrap().node_id=2;
   assert!(proof.require_manifest(&changed.encode(snapshot_limits()).unwrap(),snapshot_limits()).is_err());
-  assert_eq!(proof.consume_for_selector(&m,snapshot_limits(),&mut p).unwrap().hot_records,2);assert_eq!(p.checks,3);
+  assert_eq!(proof.consume_for_selector(&m,snapshot_limits(),&mut p).unwrap().hot_records,2);assert_eq!(p.checks,5);
   let(m,c,mut p)=fixture(&[b"live"],false,false);let proof=verify(&m,&c,&mut p,proof_budget()).unwrap();assert_eq!(proof.usage().page_reads,0);assert_eq!(p.reads,0);
  }
  #[test]fn reachable_cold_receipt_and_page_retention_is_exact_cumulative_and_post_io(){
@@ -268,7 +295,7 @@ mod tests{
   let(m,c,mut p)=fixture(&[b"live"],true,false);p.pages.clear();assert!(verify(&m,&c,&mut p,proof_budget()).is_err());assert_eq!(p.reads,1);
   let(m,c,mut p)=fixture(&[b"live"],true,true);assert!(verify(&m,&c,&mut p,proof_budget()).is_err());assert_eq!(p.reads,0);assert_eq!(p.checks,0);
   let(m,mut c,mut p)=fixture(&[b"live"],true,false);c[0]^=1;assert!(verify(&m,&c,&mut p,proof_budget()).is_err());assert_eq!(p.reads,0);assert_eq!(p.checks,0);
-  let(m,c,mut p)=fixture(&[b"live"],true,false);p.deny_after=Some(1);assert!(verify(&m,&c,&mut p,proof_budget()).is_err());assert_eq!(p.reads,1);assert_eq!(p.checks,2);
+  let(m,c,mut p)=fixture(&[b"live"],true,false);p.deny_after=Some(1);assert!(verify(&m,&c,&mut p,proof_budget()).is_err());assert_eq!(p.reads,0);assert_eq!(p.checks,2);
  }
  #[test]fn second_pass_replaced_hot_identity_never_opens_provider_and_selector_rechecks_role(){
   struct Mutable{first:Vec<u8>,next:Vec<u8>,pass:u8,cursor:io::Cursor<Vec<u8>>}
@@ -278,8 +305,8 @@ mod tests{
   let mut input=Mutable{first:c,next:different,pass:0,cursor:io::Cursor::new(Vec::new())};
   let error=verify_hot_archive_disjoint(&mut input,&m,CLUSTER,GROUP,snapshot_limits(),32768,8,proof_budget(),&mut p).unwrap_err();
   assert!(error.to_string().contains("exact bytes changed before original I/O"));assert_eq!(p.reads,0);
-  let(m,c,mut p)=fixture(&[b"live-a"],true,false);p.deny_after=Some(2);
-  let proof=verify(&m,&c,&mut p,proof_budget()).unwrap();assert!(proof.consume_for_selector(&m,snapshot_limits(),&mut p).is_err());assert_eq!(p.checks,3);
+  let(m,c,mut p)=fixture(&[b"live-a"],true,false);p.deny_after=Some(3);
+  let proof=verify(&m,&c,&mut p,proof_budget()).unwrap();assert!(proof.consume_for_selector(&m,snapshot_limits(),&mut p).is_err());assert_eq!(p.checks,4);
  }
 
 }

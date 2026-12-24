@@ -58,3 +58,6 @@ pub use worker_apply::verify_inventory;
 
 mod recovery_horizon;
 pub use recovery_horizon::{source_custody_completion,requires_live_ordinary_floor};
+
+mod floor_advance_apply;
+pub use floor_advance_apply::{read_floor_advance_roster,read_floor_scope_routes,SelectedFloorAdvanceRoster};

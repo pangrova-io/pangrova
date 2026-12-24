@@ -48,6 +48,7 @@ pub(crate) use root_recovery_local::read_completed_root_backup;
 pub(crate) use root_recovery_local::root_backup_session_cut;
 
 mod root_recovery_capture;
+pub(crate) mod floor_maintenance_read;
 pub(crate) use root_recovery_capture::{capture_ready_root,recovery_status};
 pub use root_recovery_capture::RootBackupRecoveryStatus;
 pub use snapshot_lifecycle::{RootBackupPlan,RootRecoveryCapture};
@@ -87,7 +88,7 @@ pub(crate) mod source_authority_read;
 pub use source_authority_read::{SourceAuthorityOriginal,SourceAuthorityStatus,SourceSelectedObservation,CurrentSourceActorObservation};
 
 pub use root_scope_read::{RootScopeStatus,RootScopeRecoveryState};
-pub use root_snapshot_slot_read::{RootSnapshotSlot,RootSnapshotSlotObservation,RootSnapshotSlotVersion,RootSnapshotVersionDetails};
+pub use root_snapshot_slot_read::{RootSnapshotPendingAttempt,RootSnapshotSlot,RootSnapshotSlotObservation,RootSnapshotSlotVersion,RootSnapshotVersionDetails};
 
 #[cfg(test)] mod archive_positive_native_qualification;
 #[cfg(test)] mod scoped_archive_qualification;

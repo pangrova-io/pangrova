@@ -36,6 +36,7 @@ import org.pangrova.protocol.meta.v1.MetaBackupPutAck;
 import org.pangrova.protocol.meta.v1.MetaBackupPutFrame;
 import org.pangrova.protocol.meta.v1.MetaBackupPutHeader;
 import org.pangrova.protocol.meta.v1.MetaBackupReadClaim;
+import org.pangrova.protocol.meta.v1.MetaBackupReadFrame;
 import org.pangrova.protocol.meta.v1.MetaBackupSlot;
 import org.pangrova.protocol.meta.v1.MetaBackupSlotClaim;
 import org.pangrova.protocol.meta.v1.MetaBackupStartedClaim;
@@ -51,6 +52,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -103,16 +105,19 @@ class MetaBackupProviderServiceTest {
                     type == StorageType.S3 ? Map.of("path-style-access", "true", StorageProfile.EXPECTED_BUCKET_OWNER, OWNER)
                             : Map.of("path-style-access", "true", "sse-type", "AES256"));
             var location = new ObjectLocation(profile, "root");
+            var archiveLocation = new ObjectLocation(profile, "root/archive");
             try (var sdk = storage.provider(location, cancellation);
+                 var capturedRoutes = new CapturedBackupReadRoutes(sdk, List.of(storage.readOnlyProvider(archiveLocation, cancellation)));
                  var meta = new MetaClient(new MetaClientConfig("localhost", rootServer.getPort(), new byte[]{1},
                          new byte[]{2}, ca.root(), provider.certificateChain(), provider.privateKey(),
                          HexFormat.of().formatHex(fingerprint(root.certificateChain()).toByteArray())))) {
-                var service = new MetaBackupProviderService(sdk, meta.backupAuthority(ROUTE, "provider-id", process.identity()), providerLeaf,
-                        Files.createDirectory(dir.resolve("stage")), Duration.ofSeconds(20), 2, workers, cancellation);
+                var service = new MetaBackupProviderService(sdk, capturedRoutes, meta.backupAuthority(ROUTE, "provider-id", process.identity()), providerLeaf,
+                        Files.createDirectory(dir.resolve("stage")), Duration.ofSeconds(20), 2, 3 * 1024 * 1024, workers, cancellation);
                 var listener = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
                         .sslContext(GrpcSslContexts.forServer(provider.certificateChain().toFile(),
                                 provider.privateKey().toFile()).trustManager(ca.root().toFile())
                                 .clientAuth(ClientAuth.REQUIRE).build())
+                        .maxInboundMessageSize(MetaBackupProviderService.MAX_INBOUND_BYTES)
                         .addService(ServerInterceptors.intercept(service.bind(), new MetaBackupPeer())).build().start();
                 var channel = NettyChannelBuilder.forAddress("localhost", listener.getPort()).disableRetry()
                         .sslContext(GrpcSslContexts.forClient().trustManager(ca.root().toFile())
@@ -213,12 +218,31 @@ class MetaBackupProviderServiceTest {
                             end.getRetainedThrough().getNano()).isBefore(horizon));
                     assertTrue(!frames.hasNext());
 
+                    verifyCapturedReads(blocking, recovery, rootFixture, storage, read, horizon);
+                    verifySpoolAdmission(recovery, rootFixture, storage, read, dir.resolve("stage"));
+
                     var unknown = start(location, callerLeaf, 2);
                     rootFixture.loseAdmission = true;
                     assertThrows(Exception.class, () -> upload(channel, unknown, DATA));
                     assertEquals(2, rootFixture.admitted.size());
                     assertThrows(Exception.class, () -> upload(channel, unknown, DATA));
                     assertEquals(1, storage.objectCount()); // no PUT after unknown durable admission ACK.
+                    // Create an independent immutable archive fixture through the original SDK outside the service.
+                    // No captured read method can create this object or infer its authority from matching bytes.
+                    byte[] archiveData = new byte[1024 * 1024 + 17];
+                    System.arraycopy(DATA, 0, archiveData, 0, DATA.length);
+                    var archive = seedArchive(storage, archiveLocation, cancellation, archiveData);
+                    storage.protect(archive.objectKey(), archive.versionId(), horizon.plusSeconds(90));
+                    var archiveOriginal = original.toBuilder().setVersionId(archive.versionId())
+                            .setTarget(original.getTarget().toBuilder().setObjectKey(archive.objectKey())
+                                    .setProviderScopeSha256(ByteString.copyFrom(HexFormat.of().parseHex(archive.scopeSha256())))
+                                    .setSizeBytes(archive.sizeBytes()).setContentSha256(digest(archiveData)))
+                            .build();
+                    verifyCapturedReads(blocking, recovery, rootFixture, storage,
+                            read.toBuilder().setOriginal(archiveOriginal).build(), horizon);
+                    verifyCapturedWhole(recovery, rootFixture, read.toBuilder().setOriginal(archiveOriginal).build(),
+                            archiveData);
+                    assertEquals(2, storage.objectCount());
                     // Actual timer scheduler rejection before the first frame must release each acquired permit.
                     // More calls than the configured capacity distinguish a leak from repeated unavailability.
                     cancellation.shutdownNow();
@@ -251,6 +275,246 @@ class MetaBackupProviderServiceTest {
             cancellation.shutdownNow();
             assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS));
             assertTrue(cancellation.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    private static org.pangrova.common.file.ExactObjectRevision seedArchive(StorageFixture storage,
+            ObjectLocation archiveLocation, java.util.concurrent.ScheduledExecutorService cancellation,
+            byte[] data) throws Exception {
+        try (var seed = storage.provider(archiveLocation, cancellation)) {
+            return seed.putAdmitted(archiveLocation.exactTarget("receipt-fixture", data.length),
+                    new java.io.ByteArrayInputStream(data),
+                    org.pangrova.metastore.client.MetaCallDeadline.start(Instant.now().plusSeconds(10),
+                            Duration.ofSeconds(10)));
+        }
+    }
+
+    private static void verifyCapturedWhole(MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub recovery,
+            RootFixture root, MetaBackupReadClaim read, byte[] data) {
+        var claim = read.toBuilder().setAbsoluteDeadline(at(Instant.now().plusSeconds(15)))
+                .setOffset(0).setLength(data.length)
+                .setCapturedCustody(org.pangrova.protocol.meta.v1.MetaBackupKnownCustody.newBuilder()
+                        .setScopeRoute(WIRE.toBuilder().setScopeId(ByteString.copyFromUtf8("system/worker-registry/v1")))
+                        .setTransferSequence(3).setSlot(org.pangrova.protocol.meta.v1.MetaBackupArchiveSlotKind
+                                .META_BACKUP_ARCHIVE_SLOT_KIND_RECEIPT)
+                        .setUsage(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadUse
+                                .META_BACKUP_CAPTURED_READ_USE_RANGE)).build();
+        root.expectedCaptured = claim;
+        root.expectedWitnessBytes = 0;
+        root.expectedWitnessSha = digest(new byte[0]);
+        var frames = captured(recovery, claim, new byte[0]);
+        var sha = org.pangrova.common.crypto.Sha256Digests.sha256();
+        long offset = 0;
+        while (frames.hasNext()) {
+            var frame = frames.next();
+            if (frame.hasEnd()) {
+                assertEquals(data.length, offset);
+                assertEquals(ByteString.copyFrom(sha.digest()), frame.getEnd().getRangeSha256());
+                assertEquals(digest(data), frame.getEnd().getRangeSha256());
+                assertTrue(!frames.hasNext());
+                return;
+            }
+            assertEquals(offset, frame.getChunk().getOffset());
+            assertTrue(frame.getChunk().getData().size() <= 64 * 1024);
+            sha.update(frame.getChunk().getData().asReadOnlyByteBuffer());
+            offset += frame.getChunk().getData().size();
+        }
+        throw new AssertionError("Missing exact captured range terminal");
+    }
+
+    private static void verifyCapturedReads(MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub caller,
+            MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub recovery,
+            RootFixture root, StorageFixture storage, MetaBackupReadClaim read, Instant horizon) {
+        var scope = WIRE.toBuilder().setScopeId(ByteString.copyFromUtf8("system/worker-registry/v1")).build();
+        var captured = read.toBuilder().setAbsoluteDeadline(at(Instant.now().plusSeconds(15)))
+                .setCapturedWitness(org.pangrova.protocol.meta.v1.MetaBackupCapturedWitness.newBuilder()
+                        .setScopeRoute(scope)
+                        .setUsage(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadUse.META_BACKUP_CAPTURED_READ_USE_RANGE))
+                .build();
+        byte[] witness = new byte[2 * 1024 * 1024 + 1];
+        root.expectedCaptured = captured;
+        root.expectedWitnessBytes = witness.length;
+        root.expectedWitnessSha = digest(witness);
+        int before = storage.requestCount();
+        int calls = root.capturedCalls;
+        assertThrows(RuntimeException.class, () -> recovery.withDeadlineAfter(2, TimeUnit.SECONDS).readExactBackupRange(captured).next());
+        assertEquals(calls, root.capturedCalls);
+        assertEquals(before, storage.requestCount());
+        assertEquals(Status.Code.PERMISSION_DENIED, assertThrows(io.grpc.StatusRuntimeException.class,
+                () -> captured(caller, captured, witness).next()).getStatus().getCode());
+        assertEquals(before, storage.requestCount());
+        calls = root.capturedCalls;
+        var frames = captured(recovery, captured, witness);
+        assertEquals(ByteString.copyFrom(new byte[]{2, 3, 4}), frames.next().getChunk().getData());
+        assertEquals(digest(new byte[]{2, 3, 4}), frames.next().getEnd().getRangeSha256());
+        assertTrue(!frames.hasNext());
+        assertEquals(calls + 2, root.capturedCalls);
+        int beforeMalformed = storage.requestCount();
+        int rootBeforeMalformed = root.capturedCalls;
+        assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                () -> captured(recovery, captured, witness, witness.length, digest(new byte[]{3}), false)).getStatus()
+                .getCode());
+        assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                () -> captured(recovery, captured, witness, witness.length + 1L, digest(witness), false)).getStatus()
+                .getCode());
+        assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                () -> captured(recovery, captured, witness, 3 * 1024 * 1024 + 1L, digest(witness), false)).getStatus()
+                .getCode());
+        assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                () -> captured(recovery, captured, witness, witness.length, digest(witness), true)).getStatus()
+                .getCode());
+        assertEquals(beforeMalformed, storage.requestCount());
+        assertEquals(rootBeforeMalformed, root.capturedCalls);
+        var fixed = captured.toBuilder().setAbsoluteDeadline(at(Instant.now().plusSeconds(15)))
+                .setOffset(0).setLength(0)
+                .setCapturedCustody(org.pangrova.protocol.meta.v1.MetaBackupKnownCustody.newBuilder().setScopeRoute(scope)
+                        .setTransferSequence(3).setSlot(org.pangrova.protocol.meta.v1.MetaBackupArchiveSlotKind
+                                .META_BACKUP_ARCHIVE_SLOT_KIND_RECEIPT)
+                        .setUsage(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadUse
+                                .META_BACKUP_CAPTURED_READ_USE_FIXED_RETENTION)).build();
+        root.expectedCaptured = fixed;
+        root.expectedWitnessBytes = 0;
+        root.expectedWitnessSha = digest(new byte[0]);
+        int payloadReads = storage.payloadReadCount();
+        var retained = captured(recovery, fixed, new byte[0]);
+        var terminal = retained.next().getEnd();
+        assertEquals(0, terminal.getBytesRead());
+        assertEquals(0, terminal.getNextOffset());
+        assertEquals(digest(new byte[0]), terminal.getRangeSha256());
+        assertTrue(!Instant.ofEpochSecond(terminal.getRetainedThrough().getEpochSecond(),
+                terminal.getRetainedThrough().getNano()).isBefore(horizon));
+        assertTrue(!retained.hasNext());
+        assertEquals(payloadReads, storage.payloadReadCount());
+        int beforeDenied = storage.requestCount();
+        int beforeRoot = root.capturedCalls;
+        assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                () -> recovery.readExactBackupRange(fixed).next()).getStatus().getCode());
+        assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                () -> captured(recovery, fixed.toBuilder().clearCapturedCustody().build(), new byte[0]).next())
+                .getStatus().getCode());
+        assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                () -> captured(recovery, fixed.toBuilder().setOffset(1).build(), new byte[0]).next())
+                .getStatus().getCode());
+        assertEquals(Status.Code.UNAVAILABLE, assertThrows(io.grpc.StatusRuntimeException.class,
+                () -> captured(recovery, fixed.toBuilder().setOriginal(fixed.getOriginal().toBuilder()
+                        .setTarget(fixed.getOriginal().getTarget().toBuilder()
+                                .setProviderScopeSha256(digest(new byte[]{99})))).build(), new byte[0]).next()).getStatus().getCode());
+        assertEquals(beforeDenied, storage.requestCount());
+        assertEquals(beforeRoot, root.capturedCalls);
+    }
+
+    private static void verifySpoolAdmission(MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub recovery,
+            RootFixture root, StorageFixture storage, MetaBackupReadClaim read, Path spool) throws Exception {
+        byte[] witness = new byte[128 * 1024];
+        var claim = read.toBuilder().setAbsoluteDeadline(at(Instant.now().plusSeconds(15)))
+                .setCapturedWitness(org.pangrova.protocol.meta.v1.MetaBackupCapturedWitness.newBuilder()
+                        .setScopeRoute(WIRE.toBuilder().setScopeId(ByteString.copyFromUtf8("system/worker-registry/v1")))
+                        .setUsage(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadUse
+                                .META_BACKUP_CAPTURED_READ_USE_RANGE)).build();
+        root.expectedCaptured = claim;
+        root.expectedWitnessBytes = witness.length;
+        root.expectedWitnessSha = digest(witness);
+        int providerBefore = storage.requestCount();
+        int rootBefore = root.capturedCalls;
+        var first = openPartial(recovery, claim, witness);
+        var second = openPartial(recovery, claim, witness);
+        try {
+            awaitSpools(spool, 2);
+            assertEquals(Status.Code.RESOURCE_EXHAUSTED, assertThrows(io.grpc.StatusRuntimeException.class,
+                    () -> captured(recovery, claim, witness)).getStatus().getCode());
+            assertEquals(rootBefore, root.capturedCalls);
+            assertEquals(providerBefore, storage.requestCount());
+        } finally {
+            first.cancel("fixture early cancellation", null);
+            second.cancel("fixture early cancellation", null);
+        }
+        awaitSpools(spool, 0);
+
+        var blocked = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        root.capturedBlocked = blocked;
+        root.capturedRelease = release;
+        var joined = openPartial(recovery, claim, witness);
+        try {
+            assertTrue(joined.write(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadFrame.newBuilder()
+                    .setChunk(org.pangrova.protocol.meta.v1.MetaBackupWitnessChunk.newBuilder().setOffset(64 * 1024)
+                            .setData(ByteString.copyFrom(witness, 64 * 1024, 64 * 1024))).build()));
+            joined.halfClose();
+            assertTrue(blocked.await(5, TimeUnit.SECONDS));
+            joined.cancel("fixture cancellation while reverse read in flight", null);
+            awaitSpools(spool, 1); // permit and file remain until actual reverse RPC returns
+            assertEquals(providerBefore, storage.requestCount());
+        } finally {
+            release.countDown();
+            joined.cancel("fixture done", null);
+        }
+        awaitSpools(spool, 0);
+        root.capturedBlocked = null;
+        root.capturedRelease = null;
+        assertEquals(providerBefore, storage.requestCount());
+    }
+
+    private static io.grpc.stub.BlockingClientCall<org.pangrova.protocol.meta.v1.MetaBackupCapturedReadFrame,
+            MetaBackupReadFrame> openPartial(MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub stub,
+            MetaBackupReadClaim claim, byte[] witness) throws Exception {
+        var call = io.grpc.stub.ClientCalls.blockingBidiStreamingCall(stub.getChannel(),
+                MetaBackupProviderServiceGrpc.getReadCapturedArchiveRangeMethod(),
+                io.grpc.CallOptions.DEFAULT.withDeadlineAfter(15, TimeUnit.SECONDS));
+        assertTrue(call.write(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadFrame.newBuilder()
+                .setHeader(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadHeader.newBuilder().setClaim(claim)
+                        .setWitnessBytes(witness.length).setWitnessSha256(digest(witness))).build()));
+        assertTrue(call.write(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadFrame.newBuilder()
+                .setChunk(org.pangrova.protocol.meta.v1.MetaBackupWitnessChunk.newBuilder().setOffset(0)
+                        .setData(ByteString.copyFrom(witness, 0, 64 * 1024))).build()));
+        return call;
+    }
+
+    private static void awaitSpools(Path spool, long count) throws Exception {
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> {
+            try (var files = Files.list(spool)) {
+                return files.count() == count;
+            }
+        });
+    }
+
+    private static java.util.Iterator<MetaBackupReadFrame> captured(
+            MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub stub,
+            MetaBackupReadClaim claim, byte[] witness) {
+        return captured(stub, claim, witness, witness.length, digest(witness), false);
+    }
+
+    private static java.util.Iterator<MetaBackupReadFrame> captured(
+            MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub stub,
+            MetaBackupReadClaim claim, byte[] witness, long declared, ByteString sha, boolean wrongOffset) {
+        var call = io.grpc.stub.ClientCalls.blockingBidiStreamingCall(stub.getChannel(),
+                MetaBackupProviderServiceGrpc.getReadCapturedArchiveRangeMethod(),
+                io.grpc.CallOptions.DEFAULT.withDeadlineAfter(15, TimeUnit.SECONDS));
+        try {
+            call.write(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadFrame.newBuilder()
+                    .setHeader(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadHeader.newBuilder()
+                            .setClaim(claim).setWitnessBytes(declared).setWitnessSha256(sha)).build());
+            int offset = 0;
+            while (offset < witness.length) {
+                int count = Math.min(64 * 1024, witness.length - offset);
+                if (!call.write(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadFrame.newBuilder()
+                        .setChunk(org.pangrova.protocol.meta.v1.MetaBackupWitnessChunk.newBuilder()
+                                .setOffset(wrongOffset ? offset + 1 : offset)
+                                .setData(ByteString.copyFrom(witness, offset, count))).build())) {
+                    break;
+                }
+                offset += count;
+            }
+            call.halfClose();
+            var frames = new java.util.ArrayList<MetaBackupReadFrame>();
+            for (MetaBackupReadFrame frame; (frame = call.read()) != null; ) frames.add(frame);
+            return frames.iterator();
+        } catch (io.grpc.StatusException error) {
+            throw error.getStatus().asRuntimeException();
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(error);
+        } finally {
+            call.cancel("fixture done", null);
         }
     }
 
@@ -340,6 +604,11 @@ class MetaBackupProviderServiceTest {
         String endpoint() { return s3 != null ? s3.endpoint() : oss.endpoint(); }
         boolean requestsEmpty() { return requestCount() == 0; }
         int requestCount() { return s3 != null ? s3.requests().size() : oss.requests().size(); }
+        int payloadReadCount() {
+            return s3 != null ? (int) s3.requests().stream().filter(r -> r.method().equals("GET")).count()
+                    : (int) oss.requests().stream().filter(r -> r.method().equals("GET")
+                            && !String.valueOf(r.query()).contains("retention")).count();
+        }
         int objectCount() { return s3 != null ? s3.currentObjects().size() : oss.currentObjects().size(); }
         boolean historical(String key, String version) throws java.io.IOException {
             return s3 != null ? s3.historicalObject(key, version).isPresent()
@@ -351,11 +620,19 @@ class MetaBackupProviderServiceTest {
         }
         org.pangrova.server.meta.backup.MetaBackupObjectProvider provider(ObjectLocation location,
                 java.util.concurrent.ScheduledExecutorService scheduler) throws Exception {
-            if (s3 != null) return org.pangrova.server.meta.backup.MetaBackupObjectProvider.open(location, 1024, scheduler);
+            if (s3 != null) return org.pangrova.server.meta.backup.MetaBackupObjectProvider.open(location, 2 * 1024 * 1024, scheduler);
             var scoped = new org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider(
                     new com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider("fixture", "fixture"),
                     org.pangrova.testing.testkit.security.TestHttpsEndpoint.trustContext(ossCa.root()));
-            return new org.pangrova.server.meta.backup.MetaBackupObjectProvider(scoped, location, 1024, scheduler);
+            return new org.pangrova.server.meta.backup.MetaBackupObjectProvider(scoped, location, 2 * 1024 * 1024, scheduler);
+        }
+        MetaBackupObjectProvider readOnlyProvider(ObjectLocation location,
+                java.util.concurrent.ScheduledExecutorService scheduler) throws Exception {
+            if (s3 != null) return MetaBackupObjectProvider.openReadOnly(location, 2 * 1024 * 1024, scheduler);
+            var scoped = new org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider(
+                    new com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider("fixture", "fixture"),
+                    org.pangrova.testing.testkit.security.TestHttpsEndpoint.trustContext(ossCa.root()));
+            return new MetaBackupObjectProvider(scoped, location, 2 * 1024 * 1024, scheduler, false);
         }
         @Override public void close() throws Exception {
             if (s3 != null) {
@@ -383,6 +660,12 @@ class MetaBackupProviderServiceTest {
         final ByteString successor;
         volatile boolean acknowledged;
         volatile int verifyCalls;
+        volatile int capturedCalls;
+        volatile MetaBackupReadClaim expectedCaptured;
+        volatile long expectedWitnessBytes;
+        volatile ByteString expectedWitnessSha;
+        volatile java.util.concurrent.CountDownLatch capturedBlocked;
+        volatile java.util.concurrent.CountDownLatch capturedRelease;
         final java.util.Map<Long, MetaBackupStartedClaim> exactStarts = new java.util.HashMap<>();
         volatile boolean loseAdmission;
         volatile boolean wrongProcess;
@@ -405,6 +688,10 @@ class MetaBackupProviderServiceTest {
 
         @Override public synchronized void readCurrentBackupAuthority(MetaBackupAuthorityRequest request,
                 StreamObserver<MetaBackupAuthorityObservation> out) {
+            if (request.hasRead() && (request.getRead().hasCapturedWitness() || request.getRead().hasCapturedCustody())) {
+                out.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+                return;
+            }
             boolean recovery = request.hasVerify() || request.hasRead();
             if (!MetaBackupPeer.originalLeaf().equals(provider)
                     || !request.getOriginalPeerCertificateSha256().equals(recovery ? successor : caller)) {
@@ -441,6 +728,63 @@ class MetaBackupProviderServiceTest {
             }
             out.onNext(response.build());
             out.onCompleted();
+        }
+
+        @Override public StreamObserver<org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityFrame>
+                readCurrentCapturedBackupAuthority(
+                        StreamObserver<org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityObservation> out) {
+            var actualLeaf = MetaBackupPeer.originalLeaf();
+            return new StreamObserver<>() {
+                private org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityHeader header;
+                private long received;
+                private final java.security.MessageDigest sha = org.pangrova.common.crypto.Sha256Digests.sha256();
+
+                @Override public void onNext(org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityFrame frame) {
+                    if (header == null) {
+                        assertTrue(frame.hasHeader());
+                        header = frame.getHeader();
+                    } else {
+                        assertTrue(frame.hasChunk());
+                        assertEquals(received, frame.getChunk().getOffset());
+                        assertTrue(frame.getChunk().getData().size() <= 64 * 1024);
+                        sha.update(frame.getChunk().getData().asReadOnlyByteBuffer());
+                        received += frame.getChunk().getData().size();
+                    }
+                }
+
+                @Override public void onError(Throwable ignored) {}
+
+                @Override public void onCompleted() {
+                    capturedCalls++;
+                    var block = capturedBlocked;
+                    var release = capturedRelease;
+                    if (block != null && release != null) {
+                        block.countDown();
+                        try {
+                            if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("Reverse fixture not released");
+                        } catch (InterruptedException failure) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(failure);
+                        }
+                    }
+                    var request = header.getRequest();
+                    if (!actualLeaf.equals(provider) || !request.getOriginalPeerCertificateSha256().equals(successor)
+                            || !request.hasRead() || !request.getRead().equals(expectedCaptured)
+                            || received != expectedWitnessBytes || header.getWitnessBytes() != received
+                            || !header.getWitnessSha256().equals(expectedWitnessSha)
+                            || !ByteString.copyFrom(sha.digest()).equals(expectedWitnessSha)) {
+                        out.onError(Status.PERMISSION_DENIED.asRuntimeException());
+                        return;
+                    }
+                    out.onNext(org.pangrova.protocol.meta.v1.MetaBackupCapturedAuthorityObservation.newBuilder()
+                            .setObservation(MetaBackupAuthorityObservation.newBuilder().setRequest(request)
+                                    .setObservedApplied(log(6)).setProviderLogicalId("provider-id")
+                                    .setProviderProcessIncarnation(process)
+                                    .setExpiresAt(request.getRead().getAbsoluteDeadline()))
+                            .setWitnessBytes(received).setWitnessSha256(expectedWitnessSha).build());
+                    out.onCompleted();
+                }
+            };
         }
 
         @Override public synchronized void admitBackupPut(MetaBackupAdmitPutRequest request,

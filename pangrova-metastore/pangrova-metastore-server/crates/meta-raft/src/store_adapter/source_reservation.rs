@@ -2,50 +2,127 @@
 //! actual selected RocksDB cut used for the retained log count/bytes. No
 //! independent durable counter or locally originated source authorization.
 use std::io;
-use meta_storage::{Family,ReadView};
+use meta_storage::{Family,ReadView,StateFamily,ScanStart};
 use meta_protocol::{command_model::TypedCommand,root_directory_model::{self,DirectoryBudget,SECURITY_SOURCE_PUBLICATION_SCOPE},
-    root_scope_model::{self,RegistryProvisionPolicy,ScopeRecoveryPending},
+    root_scope_model::{self,RegistryProvisionPolicy,ScopeRecoveryPending},floor_advance::{GroupRecoveryPending,FloorAdvanceAction,FloorAdvanceAttempt},
     source_scope_policy::{self,SourceScopePolicy},source_bootstrap_import::{self,SourceBootstrapAction,SourceBootstrapImportProgress},
     source_bootstrap_receipt::{self,SourceBootstrapReceipt},state_model,storage_model::{MembershipLimits,PersistedLogId,PersistedStoredMembership}};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn need(view:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{view.read(family,key).map_err(err)?.ok_or_else(||err("exact source log reservation state absent"))}
 fn denied()->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,"exact original source bootstrap phase or current scope differs")}
+#[derive(Clone,Copy)]
+pub(super) struct RepairRoster{scopes:u64,voters:u64,pending_targets:u64}
 pub(super) enum SourceReservation{
     None,
-    Provision{pages:u32,scopes_after:u64,voters:u64},
+    Control,
+    Provision{pages:u32,roster:RepairRoster},
+    ScopeProvision{roster:RepairRoster},
+    TargetProvision{roster:RepairRoster},
+    FloorBegin{roster:RepairRoster},
     Pending{remaining:u64,consumes_next:bool,reserved_recovery:bool,root_recovery_control:bool},
 }
-pub(crate) struct RootProposalCapacity{pub(super) used:(u64,u64,u64,u64),pub(super) source:SourceReservation}
+pub(crate) struct RootProposalCapacity{pub(super) used:(u64,u64,u64,u64),pub(super) source:SourceReservation,pub(super) repair:Option<RepairRoster>}
 impl RootProposalCapacity{
     pub(crate) fn require(self,max_encoded:usize,reserved:bool)->io::Result<()>{
-        use super::retention::{require_proposal,require_source_pending,require_source_provision};
+        use super::retention::{require_proposal,require_source_pending,require_source_provision,require_repair_reserve,require_floor_advance_begin};
+        let reserve=|r:RepairRoster|require_repair_reserve(self.used,max_encoded,r.scopes,r.voters,r.pending_targets);
         match self.source{
-            SourceReservation::None=>require_proposal(self.used,max_encoded,reserved),
-            SourceReservation::Provision{pages,scopes_after,voters}=>require_source_provision(self.used,max_encoded,pages,scopes_after,voters),
+            SourceReservation::None=>{if !reserved{if let Some(r)=self.repair{reserve(r)?;}}require_proposal(self.used,max_encoded,reserved)},
+            SourceReservation::Control=>require_proposal(self.used,max_encoded,true),
+            SourceReservation::Provision{pages,roster:r}=>require_source_provision(self.used,max_encoded,pages,r.scopes,r.voters,r.pending_targets),
+            SourceReservation::ScopeProvision{roster}|SourceReservation::TargetProvision{roster}=>{reserve(roster)?;require_proposal(self.used,max_encoded,false)},
+            SourceReservation::FloorBegin{roster:r}=>require_floor_advance_begin(self.used,max_encoded,r.scopes,r.voters,r.pending_targets),
             SourceReservation::Pending{remaining,consumes_next,reserved_recovery,root_recovery_control}=>require_source_pending(self.used,max_encoded,remaining,consumes_next,reserved_recovery||(root_recovery_control&&reserved)),
         }
     }
 }
-pub(super) fn selected(view:&ReadView<'_>,command:&TypedCommand,membership_limits:MembershipLimits)->io::Result<SourceReservation>{
+/// Actual original selected root directory roster only. A signed pending
+/// group is counted until its exact active witness atomically replaces it.
+pub(super) fn repair_roster(view:&ReadView<'_>,limits:MembershipLimits)->io::Result<Option<RepairRoster>>{
+    use meta_protocol::{root_genesis::{ROOT_GENESIS_KEY,RootGenesisCommitment},group_provision_model::{GroupProvisionWitness,group_provision_key,group_provision_range}};
+    let Some(marker)=view.read(Family::HardState,ROOT_GENESIS_KEY).map_err(err)?else{return Ok(None)};
+    if RootGenesisCommitment::decode(&marker).map_err(err)?.retention_released.is_none(){return Ok(None)}
+    let generation=state_model::decode_active_generation(&need(view,Family::HardState,state_model::ACTIVE_GENERATION_KEY)?).map_err(err)?;
+    let applied=PersistedLogId::decode(&need(view,Family::HardState,state_model::LAST_APPLIED_KEY)?).map_err(err)?;
+    let(revision,budget)=DirectoryBudget::decode(&need(view,Family::State,&root_directory_model::directory_budget_key(generation).map_err(err)?)?).map_err(err)?;
+    if revision>applied.index||budget.groups==0||budget.scopes==0{return Err(err("actual repair roster budget provenance"))}
+    let membership=PersistedStoredMembership::decode(&need(view,Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY)?,limits).map_err(err)?;
+    if membership.log_id.is_none()||membership.membership.configs.len()!=1{return Err(denied())}
+    let voters=u64::try_from(membership.membership.configs[0].len()).map_err(err)?;
+    let(lo,hi)=group_provision_range(generation).map_err(err)?;let mut cursor=view.state_cursor(StateFamily::State,ScanStart::Inclusive(&lo),Some(&hi)).map_err(err)?;
+    let mut seen=1u64;let mut pending_targets=0u64;
+    let max=GroupProvisionWitness::max_encoded_bytes().map_err(err)?.checked_add(state_model::max_state_key_bytes()).ok_or_else(||err("group witness scan bound overflow"))?;
+    loop{
+      let page=cursor.next_page(1,max).map_err(err)?;
+      if page.records.is_empty()&&page.has_more{return Err(err("group witness scan made no progress"))}
+      for row in page.records{
+        let witness=GroupProvisionWitness::decode(&row.value).map_err(err)?;
+        if group_provision_key(generation,witness.group_id()).map_err(err)?!=row.key||!witness.revision().at_or_before(applied){return Err(err("group witness repair roster provenance differs"))}
+        seen=seen.checked_add(1).ok_or_else(||err("group witness count overflow"))?;
+        if seen>budget.groups{return Err(err("group witness roster exceeds selected directory budget"))}
+        if matches!(witness,GroupProvisionWitness::Pending(_)){pending_targets=pending_targets.checked_add(1).ok_or_else(||err("pending target count overflow"))?;}
+      }
+      if !page.has_more{break}
+    }
+    if seen!=budget.groups{return Err(err("group witness roster incomplete"))}
+    Ok(Some(RepairRoster{scopes:budget.scopes,voters,pending_targets}))
+}
+pub(super) fn selected(view:&ReadView<'_>,command:&TypedCommand,membership_limits:MembershipLimits,repair:Option<RepairRoster>)->io::Result<SourceReservation>{
+    use meta_protocol::group_provision_model::{RootGroupCommand,RootGroupAction,GroupProvisionWitness,group_provision_key};
     let generation=state_model::decode_active_generation(&need(view,Family::HardState,state_model::ACTIVE_GENERATION_KEY)?).map_err(err)?;
     let pending=view.read(Family::State,&root_scope_model::scope_recovery_pending_key(generation).map_err(err)?).map_err(err)?
-        .map(|raw|ScopeRecoveryPending::decode(&raw).map_err(err)).transpose()?;
+        .map(|raw|GroupRecoveryPending::decode(&raw).map_err(err)).transpose()?;
     if let TypedCommand::RootScope(command)=command{
         let intent=command.intent().map_err(err)?;
-        if let RegistryProvisionPolicy::SecuritySourcePublication(policy)=intent.spec.policy{
+        if pending.is_some(){return Err(denied())}
+        let mut roster=repair.ok_or_else(denied)?;roster.scopes=roster.scopes.checked_add(1).ok_or_else(||err("scope roster overflow"))?;
+        return Ok(if let RegistryProvisionPolicy::SecuritySourcePublication(policy)=intent.spec.policy{SourceReservation::Provision{pages:policy.initial_authority.pages,roster}}else{SourceReservation::ScopeProvision{roster}})
+    }
+    if let TypedCommand::RootGroup(RootGroupCommand::Root(c))=command{
+        let intent=c.intent().map_err(err)?;
+        match intent.action{
+            RootGroupAction::Provision(_)=>{
+                if pending.is_some(){return Err(denied())}
+                let mut roster=repair.ok_or_else(denied)?;roster.pending_targets=roster.pending_targets.checked_add(1).ok_or_else(||err("target reserve overflow"))?;
+                return Ok(SourceReservation::TargetProvision{roster})
+            },
+            RootGroupAction::Activate{ref group_id,ref proof}=>{
+                let raw=need(view,Family::State,&group_provision_key(generation,group_id).map_err(err)?)?;
+                let GroupProvisionWitness::Pending(selected)=GroupProvisionWitness::decode(&raw).map_err(err)? else{return Err(denied())};
+                proof.require(&selected).map_err(err)?;
+                if pending.is_none(){return Ok(SourceReservation::Control)}
+            },
+            RootGroupAction::Refresh{ref group_id,ref authorization}=>{
+                let raw=need(view,Family::State,&group_provision_key(generation,group_id).map_err(err)?)?;
+                let GroupProvisionWitness::Pending(selected)=GroupProvisionWitness::decode(&raw).map_err(err)? else{return Err(denied())};
+                if authorization.created!=selected.created||authorization.previous_authorization_sha256!=selected.authorization_sha256().map_err(err)?{return Err(denied())}
+                if pending.is_none(){return Ok(SourceReservation::Control)}
+            }
+        }
+    }
+    if let TypedCommand::FloorAdvance(c)=command{
+        let(_,action)=c.details().map_err(err)?;
+        if let FloorAdvanceAction::Begin{expected_prior}=action{
             if pending.is_some(){return Err(denied())}
-            let(_,budget)=DirectoryBudget::decode(&need(view,Family::State,&root_directory_model::directory_budget_key(generation).map_err(err)?)?).map_err(err)?;
-            let scopes_after=budget.scopes.checked_add(1).ok_or_else(||err("source scope roster overflow"))?;
-            let membership=PersistedStoredMembership::decode(&need(view,Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY)?,membership_limits).map_err(err)?;
-            if membership.log_id.is_none()||membership.membership.configs.len()!=1{return Err(denied())}
-            let voters=u64::try_from(membership.membership.configs[0].len()).map_err(err)?;
-            return Ok(SourceReservation::Provision{pages:policy.initial_authority.pages,scopes_after,voters})
+            let raw=need(view,Family::State,&meta_protocol::group_recovery_floor::group_recovery_floor_key(generation).map_err(err)?)?;
+            let floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&raw).map_err(err)?;
+            expected_prior.require_selected(&floor,&raw).map_err(err)?;
+            return Ok(SourceReservation::FloorBegin{roster:repair.ok_or_else(denied)?})
         }
     }
     let qualifier=matches!(command,TypedCommand::SourceAuthority(c) if matches!(&c.intent,meta_protocol::source_publication_model::SourceIntent::QualifyCatalogConfig(_)));
     let Some(pending)=pending else{
-        if qualifier||matches!(command,TypedCommand::SourceBootstrap(_)){return Err(denied())}
+        if qualifier||matches!(command,TypedCommand::SourceBootstrap(_)|TypedCommand::FloorAdvance(_)){return Err(denied())}
         return Ok(SourceReservation::None)
+    };
+    let pending=match pending{
+        GroupRecoveryPending::ScopeProvision(p)=>p,
+        GroupRecoveryPending::FloorAdvance(p)=>{
+            if qualifier||matches!(command,TypedCommand::SourceBootstrap(_)){return Err(denied())}
+            let reserved_recovery=exact_floor_recovery(view,generation,&p,command,membership_limits)?;
+            let root_recovery_control=matches!(command,TypedCommand::RootRecoveryAnchor(_)|TypedCommand::ArchiveControl(_));
+            return Ok(SourceReservation::Pending{remaining:0,consumes_next:false,reserved_recovery,root_recovery_control})
+        }
     };
     // Only the exact current pending recovery roster or existing root
     // recovery anchor/original backup control may use reserved recovery capacity.
@@ -139,5 +216,30 @@ fn exact_pending_recovery(view:&ReadView<'_>,generation:u64,pending:&ScopeRecove
     let selected=root_directory_model::ScopeRoute::decode(&need(view,Family::State,&root_directory_model::scope_key(generation,&route.scope_id).map_err(err)?)?).map_err(err)?;
     if selected.binding().map_err(err)?!=route||route.group_id!=pending.route.group_id||route.cluster_incarnation!=pending.route.cluster_incarnation{return Ok(false)}
     if selected.state!=root_directory_model::RouteState::Active&&route!=pending.route{return Ok(false)}
+    Ok(target.is_none_or(|t|group.replica_nodes.iter().any(|n|n.voter&&n.placement==t)))
+}
+
+
+fn exact_floor_recovery(view:&ReadView<'_>,g:u64,pending:&meta_protocol::floor_advance::FloorAdvancePending,command:&TypedCommand,limits:MembershipLimits)->io::Result<bool>{
+    use meta_protocol::{snapshot_admin_role::{RoleAction,GrantAction},root_directory_model::{self,RouteState}};
+    let attempt=FloorAdvanceAttempt::from_pending(pending).map_err(err)?;
+    let (route,target)=match command{
+        TypedCommand::FloorAdvance(c)=>{let(_,action)=c.details().map_err(err)?;if !matches!(action,FloorAdvanceAction::Release(ref proof) if proof.pending==*pending)&&!matches!(action,FloorAdvanceAction::Cancel{attempt:ref a,..} if a==&attempt){return Ok(false)}(pending.route.clone(),None)},
+        TypedCommand::SnapshotArchiveAdminRole(c)=>{let(i,_)=c.details().map_err(err)?;if !matches!(i.action,RoleAction::IssueFloorAdvance{attempt:ref a,..} if a==&attempt){return Ok(false)}(i.route,None)},
+        TypedCommand::SnapshotInstallGrant(c)=>{let(i,_)=c.details().map_err(err)?;if !matches!(i.action,GrantAction::IssueFloorAdvance{attempt:ref a,..} if a==&attempt){return Ok(false)}(i.route,Some(i.target))},
+        _=>return Ok(false),
+    };
+    let applied=PersistedLogId::decode(&need(view,Family::HardState,state_model::LAST_APPLIED_KEY)?).map_err(err)?;
+    let floor_raw=need(view,Family::State,&meta_protocol::group_recovery_floor::group_recovery_floor_key(g).map_err(err)?)?;
+    let floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&floor_raw).map_err(err)?;
+    let cancel=match command{TypedCommand::FloorAdvance(c)=>match c.details().map_err(err)?.1{FloorAdvanceAction::Cancel{expected_current,..}=>Some(expected_current),_=>None},_=>None};
+    if let Some(ref expected)=cancel{if expected.require_selected(&floor,&floor_raw).is_err()||pending.prior.require_held_lineage(&floor,&floor_raw,pending.created).is_err(){return Ok(false)}}else if pending.prior.require_selected(&floor,&floor_raw).is_err(){return Ok(false)}
+    let raw=need(view,Family::State,&root_directory_model::group_key(g,&pending.route.group_id).map_err(err)?)?;
+    let(_,group)=root_directory_model::GroupDescriptor::decode(&raw).map_err(err)?;
+    let membership=PersistedStoredMembership::decode(&need(view,Family::HardState,state_model::APPLIED_MEMBERSHIP_KEY)?,limits).map_err(err)?;
+    group.require_current_membership(&membership,applied).map_err(err)?;
+    if (cancel.is_none()&&group.membership_log_id!=pending.membership)||!pending.created.at_or_before(applied){return Ok(false)}
+    let selected=root_directory_model::ScopeRoute::decode(&need(view,Family::State,&root_directory_model::scope_key(g,&route.scope_id).map_err(err)?)?).map_err(err)?;
+    if selected.state!=RouteState::Active||selected.binding().map_err(err)?!=route||route.cluster_incarnation!=pending.route.cluster_incarnation||route.group_id!=pending.route.group_id{return Ok(false)}
     Ok(target.is_none_or(|t|group.replica_nodes.iter().any(|n|n.voter&&n.placement==t)))
 }

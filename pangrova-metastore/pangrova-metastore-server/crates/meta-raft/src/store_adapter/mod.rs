@@ -13,6 +13,8 @@ pub use store::{LogCodec, Marker, StoreAdapter, StoreReader, StoreLimits};
 
 #[cfg(test)]
 pub mod qualification;
+#[cfg(test)]
+mod continuous_retention_qualification;
 
 #[cfg(test)]
 pub mod official_suite;

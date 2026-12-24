@@ -7,6 +7,7 @@ pub mod root_recovery_service;
 pub mod backup_authority_service;
 pub mod backup_provider_client;
 pub mod backup_archive_authority;
+pub mod witness_spool;
 pub mod root_backup_supervisor;
 pub mod remote_directory_client;
 

@@ -10,6 +10,11 @@ pub struct BackupPutAdmission{
  pub provider_logical_id:String,pub provider_process_incarnation:String,
 }
 impl RunningGroup{
+ /// Header admission only, never a provider range authorization. The full
+ /// sealed witness must later enter the original actual selected read.
+ pub async fn read_captured_witness_preflight(&self,claim:super::BackupRangeClaim,provider_certificate:[u8;32],original_peer_certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<super::CapturedWitnessPreflight,ReadFailure>{
+  crate::state_machine::root_backup_read::read_captured_witness_preflight(&self.raft,self.placement.clone(),claim,provider_certificate,original_peer_certificate,self.limits.snapshot,deadline,clock).await
+ }
  pub async fn read_backup_authority(&self,claim:BackupAuthorityClaim,provider_certificate:[u8;32],original_peer_certificate:[u8;32],
   deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<BackupAuthorityObservation,ReadFailure>{
   Ok(read_current_backup_authority(&self.raft,self.placement.clone(),claim,provider_certificate,original_peer_certificate,

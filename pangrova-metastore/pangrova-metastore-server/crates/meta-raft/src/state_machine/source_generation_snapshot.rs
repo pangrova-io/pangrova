@@ -46,7 +46,7 @@ impl<'a,'b> SourceGeneration<'a,'b>{
   let progress=read(view,source_bootstrap_import::source_bootstrap_import_progress_key(g).map_err(err)?)?.map(|raw|{let(r,p)=SourceBootstrapImportProgress::decode(&raw).map_err(err)?;prior(r,id)?;Ok::<_,io::Error>(p)}).transpose()?;
   let receipt=read(view,source_bootstrap_receipt::source_bootstrap_receipt_key(g).map_err(err)?)?.map(|raw|SourceBootstrapReceipt::decode(&raw)).transpose().map_err(err)?;
   let pending=match route.state{
-   RouteState::Provisioning=>{let p=ScopeRecoveryPending::decode(&need(view,root_scope_model::scope_recovery_pending_key(g).map_err(err)?)?).map_err(err)?;
+   RouteState::Provisioning=>{let meta_protocol::floor_advance::GroupRecoveryPending::ScopeProvision(p)=meta_protocol::floor_advance::GroupRecoveryPending::decode(&need(view,root_scope_model::scope_recovery_pending_key(g).map_err(err)?)?).map_err(err)? else{return Err(err("source provisioning lacks exact scope recovery kind"))};
     if p.route!=route.binding().map_err(err)?||!p.created.at_or_before(id){return Err(err("source import pending route mismatch"))}Some(p)}
    RouteState::Active=>None,
    _=>return Err(err("unsupported source snapshot route transition")),

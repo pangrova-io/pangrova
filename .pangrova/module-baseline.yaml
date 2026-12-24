@@ -4674,6 +4674,7 @@ artifacts:
         - pangrova-metastore-api
         - pangrova-metastore-client
         - pangrova-protocol
+        - pangrova-server-bootstrap
         - pangrova-testing-kit
     exportedPackages: []
     providers:

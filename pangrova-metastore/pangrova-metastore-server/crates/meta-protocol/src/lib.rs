@@ -80,3 +80,7 @@ pub mod group_provision_model;
 pub mod source_bootstrap_import;
 
 pub mod source_bootstrap_command;
+
+pub mod floor_advance;
+
+pub mod local_scope_roster;

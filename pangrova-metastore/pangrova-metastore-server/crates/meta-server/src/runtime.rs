@@ -62,7 +62,8 @@ pub struct RunningHost{
     groups:BTreeMap<Vec<u8>,Arc<RunningGroup>>,
     peer_stop:Option<oneshot::Sender<()>>,peer_task:Option<JoinHandle<io::Result<()>>>,
     shutdown:Duration,
-    recovery:Option<(meta_service::root_backup_supervisor::RootBackupSupervisor<meta_service::backup_provider_client::RootProviderResolver>,[u8;32])>,
+    recovery:Option<(Arc<meta_service::root_backup_supervisor::RootBackupSupervisor<meta_service::backup_provider_client::RootProviderResolver>>,[u8;32])>,
+    witness_spool:Option<Arc<meta_service::witness_spool::WitnessSpoolPool>>,recovery_operation:Duration,
 }
 impl RunningHost{
     pub fn group(&self,group_id:&[u8])->Option<Arc<RunningGroup>>{self.groups.get(group_id).cloned()}
@@ -261,10 +262,10 @@ pub async fn start_root<R:meta_service::bootstrap_peer::CommittedRootPeerResolve
     let collector=collector.get().ok_or_else(||fail("actual root peer factory absent"))?.clone();
     let RunningRootBootstrap{group,initializer,genesis,ready}=prepared.run();
     let map=BTreeMap::from([(group.placement().group_id.clone(),group.clone())]);
-    let mut running=RunningHost{groups:map,peer_stop:None,peer_task:None,shutdown:validated.shutdown,recovery:None};
+    let mut running=RunningHost{groups:map,peer_stop:None,peer_task:None,shutdown:validated.shutdown,recovery:None,witness_spool:Some(assembly.witness_spool()),recovery_operation:validated.recovery_operation};
     let startup=async{
         resolver.bind(group.clone()).await?;
-        running.recovery=Some((assembly.bind(group.clone(),Arc::new(collector.clone()))?,assembly.admin_certificate()));
+        running.recovery=Some((Arc::new(assembly.bind(group.clone(),Arc::new(collector.clone()))?),assembly.admin_certificate()));
         let (service,_registration)=PeerService::new(vec![group.clone()],resolver,assembly.authority(),validated.max_groups,validated.peer_rpc,
             Arc::new(Semaphore::new(validated.peer_requests)),validated.max_per_connection,assembly.local(),clock.clone(),validated.recovery_operation,
             Arc::new(Semaphore::new(validated.peer_recovery_requests)),Arc::new(Semaphore::new(validated.peer_role_requests)),Arc::new(Semaphore::new(validated.root_directory_requests)),None)?;
@@ -328,11 +329,11 @@ pub async fn start_existing_root<R:HostAuthority+meta_service::bootstrap_peer::C
     let authorized=timeout_at(end,prepared.authorize_existing_root(tls.leaf,actual_process_incarnation))
         .await.map_err(|_|fail("actual local root enrolled process authorization deadline"))??;
     let group=authorized.run();
-    let mut running=RunningHost{groups:BTreeMap::from([(group.placement().group_id.clone(),group.clone())]),peer_stop:None,peer_task:None,shutdown:validated.shutdown,recovery:None};
+    let mut running=RunningHost{groups:BTreeMap::from([(group.placement().group_id.clone(),group.clone())]),peer_stop:None,peer_task:None,shutdown:validated.shutdown,recovery:None,witness_spool:Some(assembly.witness_spool()),recovery_operation:validated.recovery_operation};
     let startup=async{
         current.bind_local_root(group.clone())?;
         let factory=collector.get().ok_or_else(||fail("actual root peer factory absent"))?.clone();
-        running.recovery=Some((assembly.bind(group.clone(),Arc::new(factory))?,assembly.admin_certificate()));
+        running.recovery=Some((Arc::new(assembly.bind(group.clone(),Arc::new(factory))?),assembly.admin_certificate()));
         let (service,registration)=PeerService::new(vec![group.clone()],current.clone(),assembly.authority(),validated.max_groups,validated.peer_rpc,
             Arc::new(Semaphore::new(validated.peer_requests)),validated.max_per_connection,assembly.local(),clock.clone(),validated.recovery_operation,
             Arc::new(Semaphore::new(validated.peer_recovery_requests)),Arc::new(Semaphore::new(validated.peer_role_requests)),Arc::new(Semaphore::new(validated.root_directory_requests)),None)?;
@@ -384,10 +385,33 @@ pub struct RunningUserHost{
     host:RunningHost,
     stop:Option<oneshot::Sender<()>>,
     task:JoinHandle<io::Result<()>>,
+    maintenance:Option<(oneshot::Sender<()>,JoinHandle<()>)>,
 }
 impl RunningUserHost{
     pub async fn run_root_recovery(&self,deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->io::Result<meta_service::root_backup_supervisor::RootBackupRunResult>{
         self.host.run_root_recovery(deadline).await
+    }
+
+    /// Run one bounded maintenance loop on the existing owner. A stop
+    /// request prevents new ticks; in-flight original provider/ACK work
+    /// drains before the user reverse authority or actual Raft is stopped.
+    pub fn start_floor_maintenance(&mut self,cap:Duration)->io::Result<()>{
+        if self.maintenance.is_some()||cap.is_zero(){return Err(fail("invalid duplicate root maintenance task"))}
+        let(supervisor,credential)=self.host.recovery.as_ref().ok_or_else(||fail("actual root recovery owner not bound"))?;
+        let supervisor=supervisor.clone();let credential=*credential;
+        let(stop,mut stopped)=oneshot::channel();
+        let task=tokio::spawn(async move{
+            let mut previous=None;
+            loop{
+                tokio::select!{biased;_= &mut stopped=>break,_=tokio::time::sleep(Duration::from_secs(2))=>{}}
+                let result=supervisor.maintenance_tick(credential,cap).await;
+                match result{
+                    Ok(())=>{previous=None;}
+                    Err(e)=>{let msg=e.to_string();if previous.as_ref()!=Some(&msg){eprintln!("root maintenance held: {msg}");previous=Some(msg);}}
+                }
+            }
+        });
+        self.maintenance=Some((stop,task));Ok(())
     }
 
     pub fn user_running(&self)->bool{!self.task.is_finished()&&self.host.peer_running()}
@@ -396,6 +420,10 @@ impl RunningUserHost{
     }
     pub async fn shutdown_at(mut self,end:Instant)->io::Result<()>{
         let mut failed=false;
+        if let Some((stop,mut task))=self.maintenance.take(){
+            let _=stop.send(());
+            if !matches!(timeout_at(end,&mut task).await,Ok(Ok(()))){task.abort();failed=true;}
+        }
         if let Some(stop)=self.stop.take(){let _=stop.send(());}
         // Stop new user calls before shutting down any Raft owner. The same
         // deadline governs both stages, no second time window on cancellation.
@@ -444,7 +472,7 @@ impl RunningHost{
                 cfg.admission.catalog_sessions,cfg.admission.catalog_capture_records,cfg.admission.catalog_capture_bytes,cfg.admission.catalog_total_bytes,
                 cfg.admission.catalog_workflow_millis)?;
             let admin=meta_service::root_recovery_service::RootRecoveryService::new(root.clone(),clock.clone(),Arc::new(Semaphore::new(cfg.admin_requests)));
-            let provider=meta_service::backup_authority_service::BackupAuthorityService::new(root.clone(),clock.clone(),Arc::new(Semaphore::new(cfg.provider_control_requests)));
+            let provider=meta_service::backup_authority_service::BackupAuthorityService::new(root.clone(),clock.clone(),Arc::new(Semaphore::new(cfg.provider_control_requests)),self.witness_spool.as_ref().ok_or_else(||fail("actual captured witness spool absent"))?.clone(),self.recovery_operation)?;
             let source=meta_service::source_authority_service::SourceAuthorityService::new(root.clone(),clock.clone(),cfg.admission.source_requests)?;
             let bootstrap=meta_service::source_bootstrap_service::SourceBootstrapService::new(root.clone(),clock.clone(),cfg.admission.source_bootstrap_requests)?;
             let groups=meta_service::root_group_service::RootGroupProvisionService::new(root,clock,cfg.admission.group_provision_requests)?;
@@ -475,7 +503,7 @@ impl RunningHost{
             Ok((stop,task))
         }.await;
         match run{
-            Ok((stop,task))=>Ok(RunningUserHost{host:self,stop:Some(stop),task}),
+            Ok((stop,task))=>Ok(RunningUserHost{host:self,stop:Some(stop),task,maintenance:None}),
             Err(e)=>{let _=self.shutdown().await;Err(e)}
         }
     }
