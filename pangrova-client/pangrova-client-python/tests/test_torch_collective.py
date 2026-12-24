@@ -74,6 +74,17 @@ def _produce_rank_artifacts(directory, rank):
     (directory / f"{rank}-rng.bin").write_bytes(payload.torch_rng)
 
 
+def _produce_rank_receipt(directory, rank, plan_file):
+    # Independent application process consumes exactly the submitted plan,
+    # creates real CPU artifacts, then transports the original rank receipt.
+    plan = TorchCollectivePlan.from_wire(Path(plan_file).read_text(encoding="utf-8"))
+    _produce_rank_artifacts(directory, rank)
+    model = (directory / f"{rank}-model.bin").read_bytes()
+    rng = (directory / f"{rank}-rng.bin").read_bytes()
+    receipt = _rank_receipt(plan, rank, model, rng)
+    (directory / f"{rank}-receipt.json").write_text(receipt.wire(), encoding="utf-8")
+
+
 class _DurableApplicationFixture:
     """Test-only application owner, shared by separate local processes.
 
@@ -193,6 +204,23 @@ class TorchCollectiveContractTest(unittest.TestCase):
             self.assertEqual(authority.current, proposal.commit_sha256)
 
 
+    def test_rank_transport_validates_exact_original_plan_and_report(self):
+        for receipt in self.receipts:
+            wire = receipt.wire()
+            self.assertEqual(TorchRankReceipt.from_wire(wire, self.plan), receipt)
+            with self.assertRaisesRegex(ValueError, "canonical"):
+                TorchRankReceipt.from_wire(wire + " ", self.plan)
+            with self.assertRaisesRegex(ValueError, "byte budget"):
+                TorchRankReceipt.from_wire(wire, self.plan, max_bytes=1)
+            with self.assertRaisesRegex(DatasetReadError, "exact plan"):
+                TorchRankReceipt.from_wire(wire, replace(self.plan, generation=self.plan.generation + 1))
+        receipt = self.receipts[1]
+        for wrong in (replace(receipt, rank=len(self.plan.ranks)),
+                      replace(receipt, checkpoints=()),
+                      replace(receipt, checkpoints=(replace(receipt.checkpoints[0], owner="old-owner"),))):
+            with self.assertRaises(DatasetReadError):
+                TorchRankReceipt.from_wire(wrong.wire(), self.plan)
+
     def test_canonical_collective_wire_preserves_original_identity_and_rejects_mismatch(self):
         proposal = TorchCollectiveStep(self.plan, self.receipts)
         self.assertEqual(TorchCollectivePlan.from_wire(self.plan.wire()), self.plan)
@@ -224,7 +252,10 @@ class TorchCollectiveContractTest(unittest.TestCase):
     def test_actual_rank_processes_durable_cas_unknown_ack_reopen_exact_original_receipt(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            ranks = [subprocess.Popen([sys.executable, "-B", __file__, "--rank-artifacts", directory, str(rank)],
+            plan_file = root / "plan.json"
+            plan_file.write_text(self.plan.wire(), encoding="utf-8")
+            ranks = [subprocess.Popen([sys.executable, "-B", __file__, "--rank-receipt", directory, str(rank),
+                                       str(plan_file)],
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                      for rank in range(2)]
             try:
@@ -238,7 +269,8 @@ class TorchCollectiveContractTest(unittest.TestCase):
                         process.wait()
             states = tuple(((root / f"{rank}-model.bin").read_bytes(), (root / f"{rank}-rng.bin").read_bytes())
                            for rank in range(2))
-            receipts = tuple(_rank_receipt(self.plan, rank, *state) for rank, state in enumerate(states))
+            receipts = tuple(TorchRankReceipt.from_wire((root / f"{rank}-receipt.json").read_text(encoding="utf-8"),
+                                                        self.plan) for rank in range(2))
             proposal = TorchCollectiveStep(self.plan, receipts)
             authority = _DurableApplicationFixture(root / "external-app.sqlite")
             authority.enroll(self.plan, {sha256(data).hexdigest(): data for state in states for data in state})
@@ -388,3 +420,6 @@ elif __name__ == "__main__" and len(sys.argv) == 5 and sys.argv[1] == "--durable
     _durable_commit(sys.argv[2], sys.argv[3], sys.argv[4] == "lost")
 elif __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--durable-lookup":
     _durable_lookup(sys.argv[2], sys.argv[3])
+
+if __name__ == "__main__" and len(sys.argv) == 5 and sys.argv[1] == "--rank-receipt":
+    _produce_rank_receipt(Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4])

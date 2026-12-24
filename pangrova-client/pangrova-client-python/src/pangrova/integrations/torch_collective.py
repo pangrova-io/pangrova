@@ -146,6 +146,49 @@ class TorchRankReceipt:
                 self.rng_sha256, self.rng_bytes, [cp.wire() for cp in self.checkpoints]]
 
 
+    def wire(self, *, max_bytes=_DEFAULT_WIRE_BYTES) -> str:
+        """Serialize the rank's exact reported artifacts and logical progress."""
+        return _canonical({"version": 1, "receipt": self._wire()}, max_bytes)
+
+    @classmethod
+    def from_wire(cls, wire: str, plan: TorchCollectivePlan, *, max_bytes=_DEFAULT_WIRE_BYTES):
+        """Validate a worker's report against the driver's original rank plan."""
+        if not isinstance(plan, TorchCollectivePlan):
+            raise TypeError("Original collective plan required")
+        payload = _parse(wire, {"version", "receipt"}, max_bytes)
+        receipt = payload["receipt"]
+        if (type(receipt) is not list or len(receipt) != 7 or not _counter(receipt[1])
+                or receipt[1] >= len(plan.ranks) or type(receipt[6]) is not list
+                or len(receipt[6]) != len(plan.ranks[receipt[1]])):
+            raise DatasetReadError("Collective rank receipt must cover every original logical shard")
+        value = cls(*receipt[:6], tuple(ApplicationCheckpoint.from_wire(cp) for cp in receipt[6]))
+        _validate_rank_receipt(plan, value.rank, value)
+        if value.wire(max_bytes=max_bytes) != wire:
+            raise ValueError("Collective rank receipt must be canonical")
+        return value
+
+
+def _validate_rank_receipt(plan, rank, receipt):
+    if (not isinstance(receipt, TorchRankReceipt) or receipt.rank != rank
+            or receipt.plan_sha256 != plan.plan_sha256):
+        raise DatasetReadError("Collective receipt rank or exact plan differs")
+    previous = plan.ranks[rank]
+    if len(receipt.checkpoints) != len(previous):
+        raise DatasetReadError("Collective receipt must cover every original logical shard")
+    advanced = False
+    for prior, candidate in zip(previous, receipt.checkpoints, strict=True):
+        # A joined/idle rank still reports its training artifacts but
+        # must not manufacture source progress or reset a source owner.
+        if candidate == prior:
+            continue
+        exact = prior.next(candidate.cursor, model_state_sha256=receipt.model_optimizer_sha256,
+                           random_state_sha256=receipt.rng_sha256)
+        if candidate != exact:
+            raise DatasetReadError("Collective rank changes original owner, output or exact source progress")
+        advanced = True
+    return advanced
+
+
 @dataclass(frozen=True, slots=True)
 class TorchCollectiveStep:
     """Complete one-attempt proposal passed to the application's sole CAS."""
@@ -157,24 +200,10 @@ class TorchCollectiveStep:
         if (not isinstance(self.plan, TorchCollectivePlan) or type(self.receipts) is not tuple
                 or len(self.receipts) != len(self.plan.ranks)):
             raise DatasetReadError("Collective receipt must cover every expected rank")
+        # Evaluate every rank even after progress is found.
         advanced = False
         for rank, receipt in enumerate(self.receipts):
-            if (not isinstance(receipt, TorchRankReceipt) or receipt.rank != rank
-                    or receipt.plan_sha256 != self.plan.plan_sha256):
-                raise DatasetReadError("Collective receipt rank or exact plan differs")
-            previous = self.plan.ranks[rank]
-            if len(receipt.checkpoints) != len(previous):
-                raise DatasetReadError("Collective receipt must cover every original logical shard")
-            for prior, candidate in zip(previous, receipt.checkpoints, strict=True):
-                # A joined/idle rank still reports its training artifacts but
-                # must not manufacture source progress or reset a source owner.
-                if candidate == prior:
-                    continue
-                exact = prior.next(candidate.cursor, model_state_sha256=receipt.model_optimizer_sha256,
-                                   random_state_sha256=receipt.rng_sha256)
-                if candidate != exact:
-                    raise DatasetReadError("Collective rank changes original owner, output or exact source progress")
-                advanced = True
+            advanced = _validate_rank_receipt(self.plan, rank, receipt) or advanced
         if not advanced:
             raise DatasetReadError("Collective input step has no confirmed logical shard progress")
         object.__setattr__(self, "commit_sha256", _identity(
