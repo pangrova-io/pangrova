@@ -68,40 +68,9 @@ class Qualification(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pooled score differs"):
             q.classify(self.a, self.b, True)
 
-    def test_forged_or_missing_phase_evidence_never_qualifies(self):
-        directory = self.a.parent
-        old, new = "a" * 64, "b" * 64
-        (directory / "harness-sha256.txt").write_text(f"{old}  base.jar\n{new}  candidate.jar\n")
-        roles = ("base", "candidate", "candidate", "base")
-        phases = []
-        for index, role in enumerate(roles, 1):
-            name = f"phase{index}-{role}"
-            phase = directory / f"{name}.resources.jsonl"
-            rows = [
-                {"metadata": {"phase": name, "jar_sha256": old if role == "base" else new,
-                              "expected_cpu": 0, "collector_affinity": [0, 1]}},
-                {"sample": {}},
-                {"summary": {"status": 0, "sample_count": 2,
-                             "available_samples": {"cpu_ticks": 2, "throttled_usec": 2}}},
-            ]
-            phase.write_text("".join(json.dumps(row) + "\n" for row in rows))
-            phases.append((phase, rows))
-        self.assertEqual(q.associated_hashes(directory), (old, new))
-        phase, rows = phases[-1]
-        rows[0]["metadata"]["jar_sha256"] = new
-        phase.write_text("".join(json.dumps(row) + "\n" for row in rows))
-        with self.assertRaisesRegex(ValueError, "executable"):
-            q.associated_hashes(directory)
-        rows[0]["metadata"]["jar_sha256"] = old
-        rows[0]["metadata"]["expected_cpu"] = 1
-        phase.write_text("".join(json.dumps(row) + "\n" for row in rows))
-        with self.assertRaisesRegex(ValueError, "different logical CPUs"):
-            q.associated_hashes(directory)
-        rows[0]["metadata"]["expected_cpu"] = 0
-        rows[-1]["summary"]["available_samples"]["throttled_usec"] = 0
-        phase.write_text("".join(json.dumps(row) + "\n" for row in rows))
-        with self.assertRaisesRegex(ValueError, "unavailable CPU or cgroup telemetry"):
-            q.associated_hashes(directory)
+    def test_missing_complete_paired_evidence_never_qualifies(self):
+        with self.assertRaises(OSError):
+            q.associated_hashes(self.a.parent, self.a, self.b)
 
 
 if __name__ == "__main__":

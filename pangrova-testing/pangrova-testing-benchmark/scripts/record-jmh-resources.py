@@ -2,6 +2,7 @@
 """Capture time-bound guest resource evidence without choosing benchmark samples."""
 import argparse
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -58,6 +59,43 @@ def throttled(path):
     return None
 
 
+def process_ticks(pid):
+    """Read only our launcher/fork CPU evidence; never attach another JVM."""
+    if pid is None:
+        return None
+    value = read(f"/proc/{pid}/stat")
+    if value is None:
+        return None
+    fields = value.rpartition(")")[2].split()
+    try:
+        return {"pid": pid, "parent_pid": int(fields[1]), "user_ticks": int(fields[11]),
+                "system_ticks": int(fields[12]), "start_ticks": int(fields[19]),
+                "last_cpu": int(fields[36]), "rss_pages": int(fields[21])}
+    except (IndexError, ValueError):
+        return None
+
+
+def process_observations(pid):
+    launcher = process_ticks(pid)
+    children = set()
+    inventory_available = False
+    if launcher is not None:
+        try:
+            tasks = list(islice(Path(f"/proc/{pid}/task").iterdir(), 129))
+            inventory_available = 0 < len(tasks) <= 128
+            for task in tasks[:128]:
+                values = read(task / "children")
+                if values is None:
+                    inventory_available = False
+                else:
+                    children.update(int(value) for value in values.split() if value.isdecimal())
+        except OSError:
+            inventory_available = False
+    forks = [process_ticks(child) for child in sorted(children)[:32]]
+    return {"launcher": launcher, "child_inventory_available": inventory_available and len(children) <= 32,
+            "observed_children": [item for item in forks if item is not None and item["parent_pid"] == pid]}
+
+
 class Markers:
     """JMH prints its unfinished iteration prompt when it begins."""
     def __init__(self):
@@ -95,14 +133,17 @@ def capture(args, out):
     with args.jar.open("rb") as jar:
         digest = hashlib.file_digest(jar, "sha256").hexdigest()
     meta = {"schema": 1, "phase": args.phase, "expected_cpu": args.cpu,
-            "collector_affinity": selected, "jar_sha256": digest,
+            "collector_affinity": selected, "jar_sha256": digest, "case_id": args.case_id,
             "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
             "sampling_interval_seconds": 1}
+
+    child_pid = None
 
     def snapshot():
         entry = {"time_ns": time.monotonic_ns(), "benchmark": state.benchmark,
                  "params": state.params, "stage": state.stage,
-                 "cpu_ticks": cpu_ticks(args.cpu), "throttled_usec": throttled(cgroup)}
+                 "cpu_ticks": cpu_ticks(args.cpu), "throttled_usec": throttled(cgroup),
+                 "processes": process_observations(child_pid)}
         print(json.dumps({"sample": entry}), file=out, flush=True)
         return entry
 
@@ -110,6 +151,7 @@ def capture(args, out):
     samples = [snapshot()]
     command = ["taskset", "--cpu-list", str(args.cpu), *args.command]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as child, selectors.DefaultSelector() as sel:
+        child_pid = child.pid
         sel.register(child.stdout, selectors.EVENT_READ)
         deadline = time.monotonic() + 1
         while sel.get_map():
@@ -145,6 +187,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--phase", required=True, choices=("phase1-base", "phase2-candidate",
                    "phase3-candidate", "phase4-base"))
+    p.add_argument("--case-id", required=True)
     p.add_argument("--cpu", required=True, type=int)
     p.add_argument("--jar", required=True, type=Path)
     p.add_argument("--receipt", required=True, type=Path)
