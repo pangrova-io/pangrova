@@ -6,7 +6,8 @@ from daft.io import DataSink
 from daft.io.sink import WriteResult
 from daft.recordbatch import MicroPartition
 
-from pangrova.integrations import LocalCheckpointStore
+from pangrova.integrations import submit_stage_output_with_authority
+from pangrova.integrations._stage_authority import require_stage_output_authority
 from pangrova.integrations._receipt_roster import StageReceiptRoster, SUMMARY_COLUMNS
 from pangrova.stage import StageClient
 
@@ -51,16 +52,17 @@ class StageReceiptDataSink(DataSink[str]):
 def submit_preverified_stage_output(frame, store, previous, stage, intent):
     """Validate receipt-only Daft results, then submit/observe on the caller.
 
-    No Stage client, local store or credentials enter the DataSink. This
+    No Stage client, application authority or credentials enter the DataSink. This
     requires already acknowledged FILE and exact application intent, and does
     not claim payload writing, derived lineage, or distributed cursor commit.
     """
     if version("daft") != "0.7.26":
         raise RuntimeError("Unqualified Daft version")
-    if not isinstance(store, LocalCheckpointStore) or not isinstance(stage, StageClient):
-        raise TypeError("Caller-owned original application store and authorized Stage client required")
+    require_stage_output_authority(store)
+    if not isinstance(stage, StageClient):
+        raise TypeError("Caller-owned original application authority and authorized Stage client required")
     roster = StageReceiptRoster.from_intent(intent)
     observed = frame.write_sink(StageReceiptDataSink(roster)).to_pydict()
     if observed != {name: [value] for name, value in roster.summary().items()}:
         raise ValueError("Daft final receipt summary differs from original Stage roster")
-    return store.submit_stage_output(previous, stage, intent)
+    return submit_stage_output_with_authority(store, previous, stage, intent)

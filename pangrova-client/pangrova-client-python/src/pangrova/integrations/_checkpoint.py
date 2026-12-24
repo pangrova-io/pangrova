@@ -129,6 +129,17 @@ class ApplicationCheckpoint:
         return value
 
 
+def _candidate_for_intent(previous, intent):
+    original = intent.candidate
+    candidate = previous.next(original.cursor, model_state_sha256=original.model_state_sha256,
+                              random_state_sha256=original.random_state_sha256)
+    # A fenced replacement may observe the original saved attempt, never
+    # replace its input, transform, output receipt or idempotence key.
+    if candidate != replace(original, owner=previous.owner, generation=previous.generation):
+        raise DatasetReadError("Stage output intent differs from exact current application progression")
+    return candidate
+
+
 class LocalCheckpointStore:
     """Reference same-transaction application output/position CAS and fencing.
 
@@ -314,14 +325,7 @@ class LocalCheckpointStore:
 
     @staticmethod
     def _intent_candidate(previous, intent):
-        original = intent.candidate
-        candidate = previous.next(original.cursor, model_state_sha256=original.model_state_sha256,
-                                  random_state_sha256=original.random_state_sha256)
-        # A fenced replacement may observe the original saved attempt, never
-        # replace its input, transform, output receipt or idempotence key.
-        if candidate != replace(original, owner=previous.owner, generation=previous.generation):
-            raise DatasetReadError("Stage output intent differs from exact current application progression")
-        return candidate
+        return _candidate_for_intent(previous, intent)
 
     @staticmethod
     def _file_attempt_wire(attempt):
@@ -881,18 +885,9 @@ class LocalCheckpointStore:
         request already admitted by the original owner. Drain old applications
         before handoff when immediate external-side-effect isolation is required.
         """
-        from ._output import StageOutputIntent, submit_or_observe_stage_output
+        from ._stage_authority import submit_stage_output_with_authority
 
-        def reserve(value):
-            exact = StageOutputIntent.from_wire(value)
-            first = self.reserve_stage_output(previous, exact)
-            # Catch takeover before dispatch where possible. An already
-            # admitted in-flight POST may complete; the new owner is GET-only.
-            if self.pending_stage_output(previous) != exact:
-                raise DatasetReadError("Original Stage output attempt changed before dispatch")
-            return first
-
-        return submit_or_observe_stage_output(stage, intent, reserve)
+        return submit_stage_output_with_authority(self, previous, stage, intent)
 
     def confirm_stage_output(self, previous: ApplicationCheckpoint, stage, intent, write):
         """Reconcile exact original terminal receipts before local atomic progress.

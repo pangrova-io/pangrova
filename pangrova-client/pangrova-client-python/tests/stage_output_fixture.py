@@ -1,15 +1,18 @@
 """Shared real HTTP test fixture: no external Stage or FILE deployment."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from dataclasses import replace
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import socket
+import sqlite3
 from threading import Thread
 
-from pangrova.dataset import DatasetSourceVersion, MaterializedDatasetManifest
+from pangrova.dataset import DatasetReadError, DatasetSourceVersion, MaterializedDatasetManifest
 from pangrova.files import FileSpace
 from pangrova.integrations import ApplicationCheckpoint, InputSelection, ReadBudget
-from pangrova.integrations._output import StageOutputIntent, VerifiedStageArtifact
+from pangrova.integrations._output import (StageOutputIntent, VerifiedStageArtifact,
+                                          require_published_stage_output)
 from pangrova.stage import StageSource
 
 
@@ -93,3 +96,87 @@ def lost_post_stage(intent):
         thread.join()
         server.server_close()
 
+
+
+
+class ExternalStageAuthorityFixture:
+    """Test-only external application's durable original one-row CAS.
+
+    Distinct from the SDK LocalCheckpointStore, not a Pangrova database.
+    """
+    def __init__(self, path):
+        self.path = path
+
+    def enroll(self, previous):
+        with closing(sqlite3.connect(self.path)) as con, con:
+            con.execute("CREATE TABLE original_application (checkpoint TEXT, pending TEXT)")
+            con.execute("INSERT INTO original_application VALUES (?, NULL)", (previous.wire(),))
+
+    @staticmethod
+    def _wire(intent):
+        return json.dumps(intent.wire(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+    @staticmethod
+    def _owned(con, previous):
+        checkpoint, pending = con.execute("SELECT checkpoint, pending FROM original_application").fetchone()
+        if checkpoint != previous.wire():
+            raise DatasetReadError("Original external application owner fenced")
+        return pending
+
+    def reserve_stage_output(self, previous, intent):
+        with closing(sqlite3.connect(self.path)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            pending = self._owned(con, previous)
+            encoded = self._wire(intent)
+            candidate = previous.next(intent.candidate.cursor,
+                                      model_state_sha256=intent.candidate.model_state_sha256,
+                                      random_state_sha256=intent.candidate.random_state_sha256)
+            if candidate != replace(intent.candidate, owner=previous.owner, generation=previous.generation):
+                raise DatasetReadError("External application candidate differs")
+            if pending is not None:
+                if pending != encoded:
+                    raise DatasetReadError("Changed exact original attempt")
+                return False
+            if candidate != intent.candidate:
+                raise DatasetReadError("Original external application owner fenced")
+            changed = con.execute("UPDATE original_application SET pending=? WHERE checkpoint=? AND pending IS NULL",
+                                  (encoded, previous.wire())).rowcount
+            if changed != 1:
+                raise DatasetReadError("Original external application reservation failed")
+        return True
+
+    def pending_stage_output(self, previous):
+        with closing(sqlite3.connect(self.path)) as con:
+            pending = self._owned(con, previous)
+        return None if pending is None else StageOutputIntent.from_wire(json.loads(pending))
+
+    def handoff(self, previous, owner):
+        candidate = replace(previous, owner=owner, generation=previous.generation + 1)
+        with closing(sqlite3.connect(self.path)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            self._owned(con, previous)
+            changed = con.execute("UPDATE original_application SET checkpoint=? WHERE checkpoint=?",
+                                  (candidate.wire(), previous.wire())).rowcount
+            if changed != 1:
+                raise DatasetReadError("Original external application owner fenced")
+        return candidate
+
+    def confirm_stage_output(self, previous, stage, intent):
+        # This application's receipt and progress are atomically confirmed only
+        # after a real authorized Stage status and exact source receipt proof.
+        status = require_published_stage_output(stage, intent)
+        candidate = previous.next(intent.candidate.cursor,
+                                  model_state_sha256=intent.candidate.model_state_sha256,
+                                  random_state_sha256=intent.candidate.random_state_sha256)
+        with closing(sqlite3.connect(self.path)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            if self._owned(con, previous) != self._wire(intent):
+                raise DatasetReadError("Original external application intent differs")
+            con.execute("CREATE TABLE IF NOT EXISTS output_receipt (key TEXT PRIMARY KEY, manifest TEXT)")
+            con.execute("INSERT INTO output_receipt VALUES (?, ?)", (candidate.output_key, status.manifest_sha256))
+            changed = con.execute("UPDATE original_application SET checkpoint=?, pending=NULL "
+                                  "WHERE checkpoint=? AND pending=?",
+                                  (candidate.wire(), previous.wire(), self._wire(intent))).rowcount
+            if changed != 1:
+                raise DatasetReadError("Original external application confirmation fenced")
+        return candidate

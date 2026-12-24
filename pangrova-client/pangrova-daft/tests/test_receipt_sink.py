@@ -8,10 +8,11 @@ import unittest
 import daft
 import pyarrow as pa
 from pangrova import Client, ConnectionError
+from pangrova.dataset import DatasetReadError
 from pangrova.integrations import LocalCheckpointStore, StageReceiptRoster
 from pangrova.stage import StageClient
 from pangrova_daft.output import StageReceiptDataSink, submit_preverified_stage_output
-from stage_output_fixture import lost_post_stage, receipt_fixture_intent
+from stage_output_fixture import ExternalStageAuthorityFixture, lost_post_stage, receipt_fixture_intent
 
 
 class DaftReceiptSinkTest(unittest.TestCase):
@@ -47,5 +48,31 @@ class DaftReceiptSinkTest(unittest.TestCase):
                 self.assertEqual(submit_preverified_stage_output(valid, store, previous, stage, intent).state,
                                  "PUBLISHED")
                 self.assertEqual(store.confirm_stage_output(previous, stage, intent, commit).cursor,
+                                 intent.candidate.cursor)
+                self.assertEqual(calls.count("POST"), 1)
+
+
+    def test_actual_daft_external_application_owner_restart_and_get_only_handoff(self):
+        previous, intent = receipt_fixture_intent()
+        roster = StageReceiptRoster.from_intent(intent)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "external.db"
+            owner = ExternalStageAuthorityFixture(path)
+            owner.enroll(previous)
+            with lost_post_stage(intent) as (endpoint, calls, state), Client(endpoint, allow_insecure=True) as client:
+                stage = StageClient(client)
+                valid = daft.from_arrow(roster.arrow_table())
+                with self.assertRaises(ConnectionError):
+                    submit_preverified_stage_output(valid, owner, previous, stage, intent)
+                self.assertEqual(calls, ["POST"])
+                replacement = ExternalStageAuthorityFixture(path)
+                self.assertEqual(replacement.pending_stage_output(previous), intent)
+                successor = replacement.handoff(previous, "replacement")
+                with self.assertRaisesRegex(DatasetReadError, "fenced"):
+                    submit_preverified_stage_output(valid, owner, previous, stage, intent)
+                self.assertEqual(calls, ["POST"])
+                self.assertEqual(submit_preverified_stage_output(
+                    valid, replacement, successor, stage, intent).state, "PUBLISHED")
+                self.assertEqual(replacement.confirm_stage_output(successor, stage, intent).cursor,
                                  intent.candidate.cursor)
                 self.assertEqual(calls.count("POST"), 1)

@@ -3,7 +3,8 @@ from importlib.metadata import version
 
 from ray.data import Datasink
 
-from pangrova.integrations import LocalCheckpointStore
+from pangrova.integrations import submit_stage_output_with_authority
+from pangrova.integrations._stage_authority import require_stage_output_authority
 from pangrova.integrations._receipt_roster import StageReceiptRoster
 from pangrova.stage import StageClient
 
@@ -40,17 +41,18 @@ def submit_preverified_stage_output(dataset, store, previous, stage, intent, *, 
 
     The driver supplies its original positive FILE receipts in intent; this
     does not recover uncertain FILE writes, publish derived Dataset lineage, or
-    commit the application's cursor. The existing store confirms separately
+    commit the application's cursor. The original application authority confirms separately
     after the original authorized Stage PUBLISHED receipts are available.
     """
     if version("ray") != "2.60.1":
         raise RuntimeError("Unqualified Ray version")
-    if not isinstance(store, LocalCheckpointStore) or not isinstance(stage, StageClient):
-        raise TypeError("Driver-owned original application store and authorized Stage client required")
+    require_stage_output_authority(store)
+    if not isinstance(stage, StageClient):
+        raise TypeError("Driver-owned original application authority and authorized Stage client required")
     if type(concurrency) is not int or not 1 <= concurrency <= 4096:
         raise ValueError("Explicit bounded receipt task concurrency required")
     sink = StageReceiptDatasink(StageReceiptRoster.from_intent(intent))
     dataset.write_datasink(sink, concurrency=concurrency)
     if not sink.completed:
         raise ValueError("Ray receipt validation did not complete")
-    return store.submit_stage_output(previous, stage, intent)
+    return submit_stage_output_with_authority(store, previous, stage, intent)
