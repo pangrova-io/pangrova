@@ -29,10 +29,12 @@ final class PaimonIndexCapabilities implements ConnectorIndexCapabilities {
 
     private final PaimonMetadata metadata;
     private final Catalog catalog;
+    private final PaimonIndexScope scope;
 
-    PaimonIndexCapabilities(PaimonMetadata metadata, Catalog catalog) {
+    PaimonIndexCapabilities(PaimonMetadata metadata, Catalog catalog, PaimonIndexScope scope) {
         this.metadata = metadata;
         this.catalog = catalog;
+        this.scope = java.util.Objects.requireNonNull(scope);
     }
 
     @Override
@@ -48,6 +50,7 @@ final class PaimonIndexCapabilities implements ConnectorIndexCapabilities {
                 || handle.incrementalRange().isPresent()) {
             return Optional.empty();
         }
+        scope.require(handle);
         var table = PaimonReadBinder.requireSelectedTable(PaimonReadBinder.load(catalog, handle), handle);
         if (!(table instanceof AppendOnlyFileStoreTable) && !(table instanceof PrimaryKeyFileStoreTable)) {
             return Optional.empty();
@@ -67,6 +70,7 @@ final class PaimonIndexCapabilities implements ConnectorIndexCapabilities {
                 || source.schemaIdentity().isEmpty() || handle.incrementalRange().isPresent()) {
             return Optional.empty();
         }
+        scope.require(handle);
         var table = PaimonReadBinder.requireSelectedTable(PaimonReadBinder.load(catalog, handle), handle);
         if (!(table instanceof AppendOnlyFileStoreTable) && !(table instanceof PrimaryKeyFileStoreTable)) {
             return Optional.empty();
@@ -91,6 +95,7 @@ final class PaimonIndexCapabilities implements ConnectorIndexCapabilities {
                 || source.schemaIdentity().isEmpty() || handle.incrementalRange().isPresent()) {
             return Optional.empty();
         }
+        scope.require(handle);
         var table = PaimonReadBinder.requireSelectedTable(PaimonReadBinder.load(catalog, handle), handle);
         // The existing empty transcript contains no independent branch token.
         // Do not infer authority across arbitrary branch namespaces.
@@ -102,6 +107,10 @@ final class PaimonIndexCapabilities implements ConnectorIndexCapabilities {
     @Override
     public boolean canReuseScalarMappingValues(ConnectorReadSelection prior, ConnectorReadSelection target,
             List<SnapshotDataFile> retainedFiles) {
+        if (!(prior.handle() instanceof PaimonTableHandle first)
+                || !(target.handle() instanceof PaimonTableHandle second)) return false;
+        scope.require(first);
+        scope.require(second);
         return PaimonAppendScalarReuse.proves(catalog, prior, target, retainedFiles);
     }
 
@@ -118,16 +127,45 @@ final class PaimonIndexCapabilities implements ConnectorIndexCapabilities {
     @Override
     public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(
             String schemaName, String tableName) {
+        scope.require(scope.catalog(), schemaName);
         return metadata.getSnapshotAwareMetadata(schemaName, tableName);
     }
 
     @Override
+    public List<org.pangrova.connector.api.index.statistics.DataFileStatistics> getFileStatistics(
+            String targetCatalog, String schema, String table, String snapshotId, List<String> paths) {
+        scope.require(targetCatalog, schema);
+        return PaimonIndexAccessors.getFileStatistics(catalog, schema, table, snapshotId, paths);
+    }
+
+    @Override
+    public List<org.pangrova.connector.api.index.statistics.DataFileStatistics> getSelectedFileStatistics(
+            ConnectorReadSelection source, List<String> paths) {
+        if (!(source.handle() instanceof PaimonTableHandle handle)
+                || source.state() != ReadSnapshotState.SNAPSHOT || source.schemaIdentity().isEmpty()
+                || handle.incrementalRange().isPresent()) {
+            return List.of();
+        }
+        scope.require(handle);
+        var table = PaimonReadBinder.requireSelectedTable(PaimonReadBinder.load(catalog, handle), handle);
+        var snapshot = PaimonReadBinder.validateSelected(table, handle, source.sourceIdentity());
+        if (snapshot == null || snapshot.id() != source.snapshotId().orElseThrow()
+                || source.physicalOwner().filter(owner -> !"main".equals(table.snapshotManager().branch())
+                        || !owner.identity().equals(PaimonReadBinder.identity(table, null))).isPresent()) {
+            throw new IllegalStateException("Selected Paimon statistics source identity differs");
+        }
+        var selected = PaimonSnapshotScanView.open(table, handle, snapshot);
+        return PaimonIndexAccessors.readSelectedStatistics(selected, Long.toString(snapshot.id()), paths);
+    }
+
+    @Override
     public Optional<SnapshotPinProvider> getSnapshotPinProvider() {
-        return Optional.of(new PaimonSnapshotPinProvider(catalog));
+        return Optional.of(new PaimonSnapshotPinProvider(catalog, scope));
     }
 
     @Override
     public List<String> listDataFiles(String targetCatalogName, String schemaName, String tableName) {
+        scope.require(targetCatalogName, schemaName);
         return metadata.listDataFiles(targetCatalogName, schemaName, tableName);
     }
 }

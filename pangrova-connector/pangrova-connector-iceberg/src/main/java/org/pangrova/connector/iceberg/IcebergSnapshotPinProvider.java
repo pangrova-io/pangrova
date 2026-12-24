@@ -29,6 +29,7 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     private final IcebergAcceptedReads reads;
     private final ConnectorSession retainedSession;
     private final boolean datasetSourceHolds;
+    private final boolean scopedIndex;
 
     IcebergSnapshotPinProvider(Catalog catalog) {
         this(catalog, IcebergAcceptedReads.NONE, null);
@@ -40,10 +41,27 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
 
     IcebergSnapshotPinProvider(Catalog catalog, IcebergAcceptedReads reads, ConnectorSession retainedSession,
             boolean datasetSourceHolds) {
+        this(catalog, reads, retainedSession, datasetSourceHolds, false);
+    }
+
+    static IcebergSnapshotPinProvider forIndex(Catalog catalog, IcebergAcceptedReads reads, ConnectorSession session) {
+        return new IcebergSnapshotPinProvider(catalog, reads, Objects.requireNonNull(session), false, true);
+    }
+
+    private IcebergSnapshotPinProvider(Catalog catalog, IcebergAcceptedReads reads, ConnectorSession retainedSession,
+            boolean datasetSourceHolds, boolean scopedIndex) {
         this.catalog = Objects.requireNonNull(catalog, "catalog");
         this.reads = Objects.requireNonNull(reads, "reads");
         this.retainedSession = datasetSourceHolds ? Objects.requireNonNull(retainedSession) : retainedSession;
         this.datasetSourceHolds = datasetSourceHolds;
+        this.scopedIndex = scopedIndex;
+    }
+
+    private void requireIndexScope(String catalogName, String schemaName) {
+        if (scopedIndex && (!retainedSession.getCatalog().equals(java.util.Optional.of(catalogName))
+                || !retainedSession.getSchema().equals(java.util.Optional.of(schemaName)))) {
+            throw new SecurityException("Iceberg index snapshot holds require the authenticated catalog/schema");
+        }
     }
 
     private void requireOrdinary(String schema, String table) {
@@ -60,6 +78,7 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void pinSnapshot(String catalogName, String schemaName, String tableName,
                             String snapshotToken, SnapshotPinOwner owner) {
+        requireIndexScope(catalogName, schemaName);
         mutate(schemaName, tableName, () -> pin(load(schemaName, tableName), snapshotToken, owner));
     }
 
@@ -80,6 +99,7 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void unpinSnapshot(String catalogName, String schemaName, String tableName,
                               String snapshotToken, SnapshotPinOwner owner) {
+        requireIndexScope(catalogName, schemaName);
         mutate(schemaName, tableName, () -> unpin(load(schemaName, tableName), snapshotToken, owner));
     }
 
@@ -125,6 +145,7 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     }
 
     private boolean accepted(String catalogName, String schema, String table) {
+        requireIndexScope(catalogName, schema);
         if (!reads.hasReceiptBackedPublication(new SchemaTableName(schema, table))) return false;
         if (retainedSession == null || !retainedSession.getCatalog().equals(java.util.Optional.of(catalogName))
                 || !retainedSession.getSchema().equals(java.util.Optional.of(schema))) {

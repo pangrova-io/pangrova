@@ -34,6 +34,12 @@ public interface StageImportStore {
         return Optional.empty();
     }
 
+    /** Reserves only this original displaced version for the private retirement owner before provider I/O. */
+    default boolean reserveDisplacedVersion(UUID importId, String manifestSha256, DisplacedVersion original,
+            UserIdentity actor, ExecutionAnchor owner) {
+        return false;
+    }
+
     record DisplacedVersion(UUID candidate, UUID retainedWinner, ExactObjectRevision revision, String contentSha256) {
         public DisplacedVersion {
             Objects.requireNonNull(candidate);

@@ -22,10 +22,13 @@ class LanceBlobStageOwner final {
       const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& workerStorage,
       const LanceCBlobStageOptions& localGrant, std::shared_ptr<arrow::MemoryPool> pool,
       std::shared_ptr<resource::TaskObjectReadBudget> readBudget, std::function<bool()> stopped,
-      uint64_t deadlineEpochMs = 0);
+      uint64_t deadlineEpochMs = 0,
+      const protocol::v2::LanceBlobExtentSuccessorWitness* successor = nullptr);
   std::optional<std::string> observe(const LanceBlobStageInvocation& original) const;
   void withStage(const LanceBlobStageInvocation& original,
       const std::function<void(LanceBlobStageTransfer&)>& operation);
+  std::optional<std::string> finalizeExtent(const LanceBlobStageInvocation& original,
+      const protocol::v2::LanceBlobExtentFinalizeInput& input, bool observe);
   bool retire(const LanceBlobStageInvocation& original);
 
  private:

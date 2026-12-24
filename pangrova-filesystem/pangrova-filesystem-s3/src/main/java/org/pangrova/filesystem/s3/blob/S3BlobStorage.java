@@ -11,10 +11,12 @@ import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 
 import org.pangrova.filesystem.s3.client.S3ClientRoutes;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
@@ -35,6 +37,7 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /** S3-compatible durable backend for governed FILE objects. */
@@ -52,26 +55,44 @@ public final class S3BlobStorage implements ManagedBlobStorage {
     private final S3Client client;
     private final Settings settings;
     private final boolean ownsClient;
+    private final boolean cancellableReads;
 
     /** Creates a production backend using the AWS SDK default credential chain. */
     public S3BlobStorage(Settings settings) {
-        this(buildClient(settings), settings, true);
+        this(settings, DefaultCredentialsProvider.create(), Apache5HttpClient.builder());
+    }
+
+    /**
+     * Opens an owned client with caller-provided credentials and Apache TLS configuration.
+     * The synchronous request cancellation owner is identical to the default client.
+     *
+     * @param settings governed object store configuration
+     * @param credentials original credential route
+     * @param transport Apache transport builder whose settings remain in force
+     */
+    public S3BlobStorage(Settings settings, AwsCredentialsProvider credentials, Apache5HttpClient.Builder transport) {
+        this(buildClient(settings, credentials, transport), settings, true, true);
     }
 
     /** Dedicated managed backend for COPY staging with bounded S3 network I/O. */
     public static S3BlobStorage forCopyStaging(Settings settings) {
-        return new S3BlobStorage(buildCopyClient(settings), settings, true);
+        return new S3BlobStorage(buildCopyClient(settings), settings, true, false);
     }
 
-    /** Uses a caller-configured S3 client while retaining all publication and read checks. */
+    /**
+     * Uses a caller-configured S3 client while retaining all publication and read checks.
+     * Borrowed clients do not advertise cancellable reads; use the owned
+     * constructor when pre-header cancellation is required.
+     */
     public S3BlobStorage(S3Client client, Settings settings) {
-        this(client, settings, false);
+        this(client, settings, false, false);
     }
 
-    private S3BlobStorage(S3Client client, Settings settings, boolean ownsClient) {
+    private S3BlobStorage(S3Client client, Settings settings, boolean ownsClient, boolean cancellableReads) {
         this.client = Objects.requireNonNull(client, "client must not be null");
         this.settings = Objects.requireNonNull(settings, "settings must not be null");
         this.ownsClient = ownsClient;
+        this.cancellableReads = cancellableReads;
     }
 
     @Override
@@ -134,6 +155,12 @@ public final class S3BlobStorage implements ManagedBlobStorage {
     public InputStream open(BlobObjectId object) throws IOException {
         var stream = openInternal(object, null);
         return new ExactObjectReadStream(stream, stream::abort, object.size());
+    }
+
+    @Override
+    public InputStream openCancellable(BlobObjectId object, Consumer<Runnable> openingAbort) throws IOException {
+        if (!cancellableReads) throw new IOException("S3 Blob client does not own a cancellable read transport");
+        return S3OpeningReadTransport.withAbort(openingAbort, () -> open(object));
     }
 
     /** Exact admitted payload range for a task-owned managed-object download. */
@@ -417,10 +444,12 @@ public final class S3BlobStorage implements ManagedBlobStorage {
         out.write(encoded);
     }
 
-    private static S3Client buildClient(Settings settings) {
+    private static S3Client buildClient(Settings settings, AwsCredentialsProvider credentials,
+            Apache5HttpClient.Builder transport) {
         Objects.requireNonNull(settings, "settings must not be null");
         var builder = S3ClientRoutes.syncBuilder(settings.region(), settings.endpoint(), settings.pathStyleAccess(),
-                DefaultCredentialsProvider.create());
+                Objects.requireNonNull(credentials, "credentials"));
+        builder.httpClientBuilder(S3OpeningReadTransport.wrap(Objects.requireNonNull(transport, "transport")));
         return S3ClientRoutes.openSync(builder, settings.bucket(), settings.region(), settings.endpoint(),
                 settings.pathStyleAccess());
     }

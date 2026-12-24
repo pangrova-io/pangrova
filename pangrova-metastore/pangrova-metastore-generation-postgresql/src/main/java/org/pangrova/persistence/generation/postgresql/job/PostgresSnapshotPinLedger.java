@@ -322,6 +322,24 @@ final class PostgresSnapshotPinLedger {
         }
     }
 
+    /** Locks the original consumer source owner before borrowing the generated sidecar in this transaction. */
+    static void requireBoundIndexForRead(Connection connection, GenerationJob job, GenerationDispatchSpec dispatch)
+            throws SQLException {
+        var reference = findForJob(connection, job.tenantId(), job.jobId()).orElseThrow(() ->
+                new IllegalStateException("Generated ANN has no original index source pin"));
+        var owner = find(connection, job.tenantId(), reference.pinOwner(), true).orElseThrow(() ->
+                new IllegalStateException("Generated ANN index source pin disappeared"));
+        if (owner.state() != SnapshotPinState.PINNED || !job.jobId().equals(owner.jobId())
+                || !job.artifactId().equals(owner.indexId())
+                || !job.stagingGeneration().equals(Integer.toString(owner.generation()))
+                || !job.sourceId().equals(owner.sourceId()) || !job.sourceSnapshot().equals(owner.sourceSnapshot())
+                || !dispatch.tenantId().equals(owner.authority().tenantId())
+                || !dispatch.principal().equals(owner.authority().principal())
+                || !dispatch.authorizationScope().equals(owner.authority().authorizationScope())) {
+            throw new IllegalStateException("Generated ANN requires its exact PINNED index source");
+        }
+    }
+
     static void bindJob(Connection connection, GenerationJob job, GenerationDispatchSpec dispatchSpec,
                         String pinOwner) throws SQLException {
         SnapshotPinIntent intent = find(connection, job.tenantId(), pinOwner, true)

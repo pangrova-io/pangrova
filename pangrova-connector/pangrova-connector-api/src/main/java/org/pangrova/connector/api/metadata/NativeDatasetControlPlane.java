@@ -40,6 +40,16 @@ public interface NativeDatasetControlPlane {
         throw new UnsupportedOperationException("Realtime event initialization is not qualified");
     }
 
+    /** Version-zero managed Blob first write requires its actual signed source and Worker cohort. */
+    default boolean supportsOriginalBlobExtentCreate(ConnectorSession session, OriginalBlobCreateScope scope) {
+        return false;
+    }
+
+    /** Typed accepted Blob APPEND is qualified only by its actual original Native owner and Worker cohort. */
+    default boolean supportsOriginalBlobExtentAppend(ConnectorSession session, AcceptedSourceSnapshot accepted) {
+        return false;
+    }
+
     /** Original versioned OSS replacement is independent of existing ordinary INSERT capability. */
     default boolean supportsOriginalOrdinaryOssOverwrite(ConnectorSession session, AcceptedSourceSnapshot accepted) {
         return false;
@@ -132,6 +142,12 @@ public interface NativeDatasetControlPlane {
     NativeDatasetScanPage scanPartitions(ConnectorSession session, AcceptedSourceSnapshot snapshot,
             OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget);
 
+    /** Exact typed ordinary Query partition metadata; never fall back to the older flattened closure. */
+    default NativeDatasetScanPage scanOriginalExtentPartitions(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot, OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget) {
+        throw new UnsupportedOperationException("Original typed extent partition scan is unavailable");
+    }
+
     /** Non-secret immutable Worker observation only. Never an execution credential. */
     record RetainedReadWorker(String workerId, String admissionDomainId, String incarnationId,
             String inventorySha256) {
@@ -162,6 +178,26 @@ public interface NativeDatasetControlPlane {
     default Optional<RetainedReadWorker> retainedPartitionDeclarationWorker(
             ConnectorSession session, AcceptedSourceSnapshot snapshot) {
         return Optional.empty();
+    }
+
+    /** Independently signed typed source admission under the existing Dataset lifecycle owner. */
+    default Optional<SourceSnapshot> pinRetainedExtentDatasetSnapshot(ConnectorSession session,
+            SourceTableKey key, long version, org.pangrova.connector.api.metadata.table.TableIdentity expected,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner, Optional<SourceRetentionIdentity> declared,
+            Optional<RetainedReadWorker> worker) {
+        throw new UnsupportedOperationException("Original typed Dataset retention is not qualified");
+    }
+
+    /** Observe only the original signed typed extent Worker; no pin or provider grant. */
+    default Optional<RetainedReadWorker> retainedExtentDeclarationWorker(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot, org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        return retainedExtentDeclarationWorker(session, key, snapshot, identity, Optional.empty());
+    }
+
+    default Optional<RetainedReadWorker> retainedExtentDeclarationWorker(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot, org.pangrova.connector.api.metadata.table.TableIdentity identity,
+            Optional<RetainedReadWorker> desired) {
+        throw new UnsupportedOperationException("No original typed extent declaration Worker");
     }
 
     /** Optional private metadata lane for an already validated durable version hold. */

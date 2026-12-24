@@ -51,6 +51,31 @@ class StageImportRequestTest {
     }
 
     @Test
+    void canonicalRequestDigestPreservesUnicodeExactLongAndScope() {
+        UUID importId = UUID.fromString("11111111-1111-1111-1111-111111111111");
+        UUID stageId = UUID.fromString("22222222-2222-2222-2222-222222222222");
+        UUID destination = UUID.fromString("33333333-3333-3333-3333-333333333333");
+        var exact = StageSourceSelection.expectedExact(List.of(
+                new StageSourceSelection.Source("\uE000.txt", "ver-private", 0L),
+                new StageSourceSelection.Source("\uD83D\uDE00.jpg", "ver-emoji", 9007199254740993L)));
+        var request = new StageImportRequest(importId, stageId, destination, exact);
+        assertThat(request.requestSha256())
+                .isEqualTo("b3cfa6e34fbc20f931565b6aeebc9810c907a5429c9a92885544b43ac607bd90");
+        assertThat(new StageImportRequest(importId, stageId, destination,
+                StageSourceSelection.discoverCurrent(List.of("z", "a"))).requestSha256())
+                .isEqualTo("5d5164fab7c1840afe13b14fcd6e3a17be28bd88d1890190af5d20f91fe76c59");
+        assertThat(new StageImportRequest(importId, UUID.randomUUID(), destination, exact).requestSha256())
+                .isNotEqualTo(request.requestSha256());
+        assertThat(new StageImportRequest(importId, stageId, UUID.randomUUID(), exact).requestSha256())
+                .isNotEqualTo(request.requestSha256());
+        assertThat(new StageImportRequest(importId, stageId, destination,
+                StageSourceSelection.expectedExact(List.of(
+                        new StageSourceSelection.Source("\uE000.txt", "other-version", 0L),
+                        new StageSourceSelection.Source("\uD83D\uDE00.jpg", "ver-emoji", 9007199254740993L))))
+                .requestSha256()).isNotEqualTo(request.requestSha256());
+    }
+
+    @Test
     void rejectsNonCanonicalRequestsBeforeSubmission() {
         var json = JsonMapperFactory.create();
         var request = new StageImportRequest(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),

@@ -77,7 +77,8 @@ class PaimonMetadataSnapshotPinningTest {
         var original = bind(query);
         assertThat(original.snapshotId()).isPresent();
         var evaluator = (org.pangrova.connector.paimon.index.PaimonNativeIndexEvaluator)
-                metadata.getNativeIndexEvaluator().orElseThrow();
+                metadata.getScopedIndexSupport(query.session("test_catalog", "db")).orElseThrow()
+                        .getNativeIndexEvaluator().orElseThrow();
         evaluator.cacheBounds("file1.parquet",
                 new org.pangrova.connector.paimon.index.PaimonNativeIndexEvaluator.FileBounds(Map.of(), Map.of()));
         cleanup(query);

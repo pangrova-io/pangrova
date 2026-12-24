@@ -45,6 +45,7 @@ public final class NativeRetainedManifestScan {
 
     private static void attach(DatasetScanPartitionsRequest.Builder request, AcceptedSourceSnapshot original,
             AcceptedSourceClosure closure, long metadataBudgetBytes, NativeDatasetReadMode mode) {
+        closure.requireLegacy();
         if (request.hasRetainedManifest() || request.getMetadataBudgetBytes() != 0
                 || original.exactRevisionScopeSha256().isEmpty()
                 || !SourceRetentionIdentity.from(original).equals(closure.publication())

@@ -49,6 +49,7 @@ import org.apache.calcite.rel.logical.LogicalAggregate;
 import org.apache.calcite.rel.logical.LogicalCorrelate;
 import org.apache.calcite.rel.logical.LogicalFilter;
 import org.apache.calcite.rel.logical.LogicalIntersect;
+import org.apache.calcite.rel.logical.LogicalAsofJoin;
 import org.apache.calcite.rel.logical.LogicalJoin;
 import org.apache.calcite.rel.logical.LogicalMinus;
 import org.apache.calcite.rel.logical.LogicalProject;
@@ -141,6 +142,8 @@ public final class PlanNodeConverter {
         this.physicalJoinConverter = new PhysicalJoinConverter(rexConverter, this::visit);
         this.dispatch = Map.ofEntries(
                 Map.entry(LogicalProject.class, n -> visitProject((LogicalProject) n)),
+                Map.entry(org.pangrova.planner.analysis.TemporalHaloSeries.class,
+                        n -> visitTemporalHaloSeries((org.pangrova.planner.analysis.TemporalHaloSeries) n)),
                 Map.entry(LogicalFilter.class, n -> visitFilter((LogicalFilter) n)),
                 Map.entry(LogicalValues.class, n -> visitValues((LogicalValues) n)),
                 Map.entry(LogicalTableScan.class, n -> visitTableScan((LogicalTableScan) n)),
@@ -148,6 +151,9 @@ public final class PlanNodeConverter {
                         n -> visitTableFunction((LogicalTableFunctionScan) n)),
                 Map.entry(LogicalSort.class, n -> visitSort((LogicalSort) n)),
                 Map.entry(LogicalJoin.class, n -> visitJoin((LogicalJoin) n, singleMatchJoins.remove(n))),
+                Map.entry(LogicalAsofJoin.class,
+                        n -> TemporalMatchConverter.convert((LogicalAsofJoin) n, visit(n.getInput(0)),
+                                visit(n.getInput(1)), buildNamedStruct(n.getRowType()).struct())),
                 Map.entry(MergeMutationLowering.SingleMatch.class,
                         n -> visitJoin((LogicalJoin) n.getInput(0), true)),
                 Map.entry(PangrovaSortMergeJoin.class,
@@ -289,6 +295,17 @@ public final class PlanNodeConverter {
                 .getQualifiedName();
         return ImmutableNamedScan.builder().names(qualifiedName)
                 .initialSchema(ns).build();
+    }
+
+    private Rel visitTemporalHaloSeries(org.pangrova.planner.analysis.TemporalHaloSeries halo) {
+        Rel input = visit(halo.getInput());
+        var fields = input.getRecordType().fields();
+        int start = fields.size() - 1;
+        List<Expression> arguments = List.of(FieldReference.newRootStructReference(start, fields.get(start)),
+                ExpressionCreator.i64(false, 1));
+        var detail = new LateralGenerateSeriesRelDetail("generate_series_" + nextGenerateSeriesId++, arguments,
+                buildNamedStruct(halo.getRowType()));
+        return ExtensionSingle.from(detail, input).build();
     }
 
     private Rel visitCorrelate(LogicalCorrelate correlate) {

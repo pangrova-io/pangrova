@@ -10,6 +10,7 @@ import java.util.Set;
 import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.storage.NativeIndexOutputStorageContract;
+import org.pangrova.protocol.storage.GeneratedValueOutputStorageContract;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.ArtifactObject;
@@ -46,6 +47,7 @@ final class GenerationTaskReportValidator {
         validateTargetProvenance(output);
         validateReportIdentity(work, expected, output);
         GenerationArtifactReportEvidence.requireWorkChecksum(work);
+        validateGeneratedAnnConsumption(work, output, expected.taskRequest().getOperatorBindingsList());
         var cohort = TabularOutputCohortContract.fromBinding(output);
         if (cohort.isPresent()) {
             TabularOutputCohortContract.requireReportBytes(status.getSerializedSize());
@@ -148,6 +150,32 @@ final class GenerationTaskReportValidator {
         };
     }
 
+    private static void validateGeneratedAnnConsumption(ArtifactWorkReport work, ArtifactWriteBinding output,
+            List<OperatorBinding> bindings) {
+        var generated = org.pangrova.generation.codec.format.GeneratedAnnReportEvidence.publication(output);
+        if (generated.isEmpty()) {
+            if (work.hasGeneratedAnnConsumption()) throw invalid("Physical artifact report has generated ANN proof");
+            return;
+        }
+        var publication = generated.orElseThrow();
+        var original = bindings.stream().flatMap(binding -> binding.getArtifactsList().stream())
+                .filter(value -> value.getArtifactId().equals(publication.artifactId())
+                        && value.getGeneration().equals(publication.generation())
+                        && org.pangrova.common.crypto.Sha256Digests.equalSha256(
+                                value.getReadEpoch(), publication.manifestSha256())
+                        && value.getSourceId().equals(output.getSourceId())
+                        && value.getSourceSnapshot().equals(output.getSourceSnapshot())).toList();
+        var proof = work.getGeneratedAnnConsumption();
+        if (original.size() != 1 || !original.get(0).hasBindingChecksum()
+                || !java.security.MessageDigest.isEqual(original.get(0).getBindingChecksum().getDigest().toByteArray(),
+                        proof.getInputBindingSha256().toByteArray())
+                || output.getExpectedSourceObjectIdsCount() != 1) {
+            throw invalid("Generated ANN proof lacks its exact original admitted overlay binding");
+        }
+        org.pangrova.generation.codec.format.GeneratedAnnReportEvidence.require(work, publication,
+                output.getExpectedSourceObjectIds(0));
+    }
+
     private static void validateOutputs(
             ArtifactWorkReport work, ArtifactWriteBinding target,
             java.util.Optional<TabularOutputCohortContract> cohort, String tenantId) {
@@ -155,6 +183,10 @@ final class GenerationTaskReportValidator {
             throw invalid("artifact report has no immutable outputs");
         }
         validateOutputTargetScope(target);
+        if (GeneratedValueOutputStorageContract.requiresVersionedOutput(target)) {
+            GeneratedValueOutputStorageContract.requireOriginalReceipts(
+                    tenantId, target, tenantId, target, work.getOutputsList());
+        }
         Set<String> expectedSources = Set.copyOf(
                 target.getExpectedSourceObjectIdsList());
         Set<String> actualSources = new HashSet<>();
@@ -210,12 +242,13 @@ final class GenerationTaskReportValidator {
             // The target comes from the retained original SubmitTaskRequest, not the Worker report.
             NativeIndexOutputStorageContract.requireOriginalReceipt(tenantId, target, tenantId, target, object);
         }
+        boolean versioned = index || GeneratedValueOutputStorageContract.requiresVersionedOutput(target);
         String prefix = target.getStagingUri().endsWith("/")
                 ? target.getStagingUri() : target.getStagingUri() + "/";
         if (!hasValidOutputIdentity(object, prefix)
-                || (object.hasExactRevision() && !ordered && !index)
+                || (object.hasExactRevision() && !ordered && !versioned)
                 || !hasValidOutputContent(object, target)
-                || (!index && !validStorageVersion(object, target))
+                || (!versioned && !validStorageVersion(object, target))
                 || !objectIds.add(object.getObjectId())
                 || !locations.add(object.getOpaqueUri())
                 || !ordinals.add(object.getOrdinal())) {

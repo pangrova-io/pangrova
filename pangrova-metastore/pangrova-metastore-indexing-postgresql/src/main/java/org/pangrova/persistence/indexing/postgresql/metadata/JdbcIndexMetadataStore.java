@@ -137,6 +137,11 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     }
 
     @Override
+    public void reserveScalarObjectReclaim(ObjectScope scope, String path, ObjectReceipt receipt) {
+        scalarObjects.reserveReclaim(scope, path, receipt);
+    }
+
+    @Override
     public void beginScalarArtifactWrite(ScalarArtifactIntent intent) {
         scalarArtifactStore.beginWrite(intent);
     }
@@ -605,6 +610,13 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
             int limit, Runnable requireCurrent) {
         requireNativeRetirementLock(publication);
         return gcStore.readPendingNativeOutputs(publication, limit, requireCurrent);
+    }
+
+    @Override
+    public boolean reserveNativeOutputReclaim(NativeRetiredPublication publication, int limit,
+            List<NativeRetiredOutput> outputs, Runnable requireCurrent) {
+        requireNativeRetirementLock(publication);
+        return gcStore.reserveNativeOutputReclaim(publication, limit, outputs, requireCurrent);
     }
 
     @Override

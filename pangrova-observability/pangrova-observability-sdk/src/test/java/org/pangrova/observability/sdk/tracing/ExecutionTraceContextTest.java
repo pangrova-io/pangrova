@@ -4,7 +4,9 @@ import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanContext;
 import io.opentelemetry.api.trace.TraceFlags;
 import io.opentelemetry.api.trace.TraceState;
+import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import io.opentelemetry.sdk.trace.samplers.Sampler;
 import org.junit.jupiter.api.Test;
 
@@ -31,10 +33,15 @@ class ExecutionTraceContextTest {
 
     @Test
     void capturesActualSampledAndUnsampledSdkSpans() {
-        for (var sampler : new Sampler[] {Sampler.alwaysOn(), Sampler.alwaysOff()}) {
-            try (var provider = SdkTracerProvider.builder().setSampler(sampler).build()) {
+        for (boolean sampled : new boolean[] {true, false}) {
+            var exporter = InMemorySpanExporter.create();
+            var sampler = sampled ? Sampler.alwaysOn() : Sampler.alwaysOff();
+            try (var provider = SdkTracerProvider.builder().setSampler(sampler)
+                    .addSpanProcessor(SimpleSpanProcessor.create(exporter)).build()) {
                 var parent = provider.get("actual-execution-trace").spanBuilder("query").startSpan();
                 try (var scope = parent.makeCurrent()) {
+                    assertThat(parent.getSpanContext().isValid()).isTrue();
+                    assertThat(parent.getSpanContext().isSampled()).isEqualTo(sampled);
                     var captured = new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture();
                     assertThat(captured.traceId()).isEqualTo(parent.getSpanContext().getTraceId());
                     assertThat(captured.spanId()).isEqualTo(parent.getSpanContext().getSpanId());
@@ -43,6 +50,7 @@ class ExecutionTraceContextTest {
                 } finally {
                     parent.end();
                 }
+                assertThat(exporter.getFinishedSpanItems()).hasSize(sampled ? 1 : 0);
             }
         }
     }

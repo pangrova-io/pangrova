@@ -2,15 +2,42 @@ package org.pangrova.persistence.file.postgresql.importing;
 
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.persistence.file.api.importing.StageImportStore.DisplacedVersion;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.ObjectVersion;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 /** Reopens an original verified Stage candidate displaced by its immutable content winner. Evidence, not a permit. */
 final class JdbcStageDisplacedObjectEvidence {
     private JdbcStageDisplacedObjectEvidence() {}
+
+    static boolean reserve(Connection connection, DisplacedVersion original, String bucket) throws SQLException {
+        var revision = original.revision();
+        var physical = List.of(new ObjectVersion(revision.provider().name(), revision.objectKey(),
+                revision.versionId()));
+        JdbcObjectVersionCustodyFence.lock(connection, physical, true);
+        if (JdbcObjectVersionCustodyFence.activeDatasetMedia(connection, revision.provider().name(),
+                bucket, physical)) {
+            return false;
+        }
+        try (var statement = connection.prepareStatement("""
+                UPDATE stage_import_exact_joined_selections witness
+                    SET displaced_reclaim_reserved_at=COALESCE(displaced_reclaim_reserved_at,clock_timestamp()),
+                        displaced_reclaim_bucket=COALESCE(displaced_reclaim_bucket,?)
+                WHERE candidate_publication_id=? AND selected_publication_id=?
+                    AND (displaced_reclaim_bucket IS NULL OR displaced_reclaim_bucket=?)
+                """)) {
+            statement.setString(1, bucket);
+            statement.setObject(2, original.candidate());
+            statement.setObject(3, original.retainedWinner());
+            statement.setString(4, bucket);
+            return statement.executeUpdate() == 1;
+        }
+    }
 
     static Optional<DisplacedVersion> find(Connection connection, String tenant, UUID importId, UUID candidate)
             throws SQLException {

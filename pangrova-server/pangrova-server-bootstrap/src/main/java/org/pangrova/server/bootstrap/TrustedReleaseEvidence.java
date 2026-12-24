@@ -1,5 +1,7 @@
 package org.pangrova.server.bootstrap;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.protocol.catalog.enums.OriginalSdkWriter;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.server.bootstrap.enums.ExternalMetadataReleaseCohort;
@@ -66,6 +68,8 @@ public final class TrustedReleaseEvidence {
         }
     }
 
+    public static final String PHYSICAL_TYPED_SHUFFLE_COHORT = "ICEBERG:LANCE:S3:S3:PHYSICAL_TYPED_SHUFFLE_V1";
+
     /**
      * Positive acceptance statement by the external independent authority, for one role only.
      * The owner attests the named evidence was a real successful, same-release qualification,
@@ -87,11 +91,11 @@ public final class TrustedReleaseEvidence {
                 case SYNCHRONOUS_GENERATED_WRITE -> MAX_FORMATS;
                 case DATASET_PHYSICAL_VECTOR, DATASET_PHYSICAL_SINGLETON, DATASET_SINGLETON_TERMINAL_EXPORT,
                         DATASET_TERMINAL_EXPORT, DATASET_COMPUTE_EXPORT,
-                        DATASET_PUBLIC_MATERIALIZED -> MAX_DATASET_COHORTS;
+                        DATASET_PUBLIC_MATERIALIZED, DATASET_PUBLIC_TYPED_MATERIALIZED -> MAX_DATASET_COHORTS;
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
                         OSS_RETAINED_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT,
                         DATASET_PUBLIC_LANCE_OSS_BLOB_READ, DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT,
-                        LANCE_GENERATED_SOURCE,
+                        LANCE_GENERATED_SOURCE, ICEBERG_OSS_GENERATED_SOURCE, LANCE_BLOB_EXTENT_PACK,
                         LANCE_EXTERNAL_REGISTRATION,
                         LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION, FILE_FROZEN_STAGE_READ,
                         FILE_RETAINED_STAGE_QUERY_READ, FILE_STAGE_DISPLACED_RETIREMENT,
@@ -100,13 +104,17 @@ public final class TrustedReleaseEvidence {
                         REMOTE_ORIGINAL_ADAPTIVE_CONTINUATION -> 1;
                 case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
                 case NATIVE_INDEX_VERSIONED_OUTPUT, NATIVE_INDEX_VERSIONED_READ, NATIVE_INDEX_EXACT_RETIREMENT,
+                        GENERATED_INPUT_WITNESS_LOCAL_READ, GENERATED_INPUT_WITNESS_VERSIONED_READ,
+                        GENERATED_VALUES_VERSIONED_OUTPUT,
+                        GENERATED_VALUES_VERSIONED_READ, GENERATED_ANN_MODEL_ARTIFACT,
                         OFFICIAL_INDEX_RETAINED_CREATE_PAIR, OFFICIAL_SCALAR_INDEX_BUILD,
                         OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_SCALAR_INDEX_SELECTED_READ -> 1;
                 case PAIMON_OSS_LOGICAL_READ, PAIMON_SNAPSHOT_HISTORY, PAIMON_ORIGINAL_SDK_WRITE,
                         ICEBERG_ORIGINAL_SDK_WRITE,
                         ICEBERG_RETAINED_EQUALITY_READ,
                         ICEBERG_RETAINED_MIXED_READ, ICEBERG_V161_OSS_READ_PLANNING -> 32;
-                case LANCE_OSS_SELECTED_PARTITION_READ, LANCE_OSS_ORDINARY_OVERWRITE,
+                case LANCE_OSS_SELECTED_PARTITION_READ, DATASET_PUBLIC_LANCE_OSS_TENSOR_READ,
+                        LANCE_OSS_ORDINARY_OVERWRITE,
                         LANCE_OSS_STABLE_ROW_MUTATION -> 32;
                 case ICEBERG_EXTERNAL_METADATA, PAIMON_EXTERNAL_METADATA,
                         ICEBERG_OSS_EXTERNAL_METADATA, PAIMON_OSS_EXTERNAL_METADATA,
@@ -130,6 +138,18 @@ public final class TrustedReleaseEvidence {
                     && cohorts.stream().anyMatch(cohort -> !OfficialIndexJointRelease.validCohort(cohort))) {
                 throw new IllegalArgumentException("Expected the exact joint retained official CREATE cohort");
             }
+            if (role == TrustedReleaseRole.ICEBERG_OSS_GENERATED_SOURCE && cohorts.stream().anyMatch(
+                    cohort -> !IcebergOssGeneratedSourceQualification.validCohort(cohort))) {
+                throw new IllegalArgumentException("Expected independent Iceberg OSS local generated source cohort");
+            }
+            if (role == TrustedReleaseRole.GENERATED_VALUES_VERSIONED_READ && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("GENERATED_VALUES:VERSIONED_READ_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Generated values read requires independent exact storage proof");
+            }
+            if (role == TrustedReleaseRole.GENERATED_VALUES_VERSIONED_OUTPUT && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("GENERATED_VALUES:VERSIONED_OUTPUT_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Generated values output requires independent exact storage proof");
+            }
             if (role == TrustedReleaseRole.NATIVE_INDEX_VERSIONED_OUTPUT && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("NATIVE_INDEX:VERSIONED_OUTPUT_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Native index output requires independent exact storage evidence");
@@ -138,14 +158,30 @@ public final class TrustedReleaseEvidence {
                     .anyMatch(cohort -> !cohort.matches("NATIVE_INDEX:VERSIONED_READ_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Native index read requires independent exact storage evidence");
             }
+            if (role == TrustedReleaseRole.GENERATED_INPUT_WITNESS_VERSIONED_READ && cohorts.stream()
+                    .noneMatch(cohort -> cohort.matches("GENERATED_INPUT_WITNESS:VERSIONED_READ_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Generated input witness requires independent versioned proof");
+            }
+            if (role == TrustedReleaseRole.GENERATED_INPUT_WITNESS_LOCAL_READ && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("GENERATED_INPUT_WITNESS:LOCAL_READ_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Generated input witness requires independent original local proof");
+            }
             if (role == TrustedReleaseRole.NATIVE_INDEX_EXACT_RETIREMENT && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("NATIVE_INDEX:EXACT_RETIREMENT_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException(
                         "Native index retirement requires independent exact storage evidence");
             }
+            if (role == TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK && cohorts.stream().anyMatch(
+                    cohort -> !cohort.matches("LANCE:(S3|OSS):BLOB_EXTENT_ABI49_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Original Blob extent requires its exact ABI49 source cohort");
+            }
             if (role == TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("LANCE:OSS:SELECTED_PARTITION_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Expected independent Lance OSS selected read cohorts");
+            }
+            if (role == TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_TENSOR_READ && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("LANCE:OSS:TENSOR_SNAPSHOT_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Public OSS tensor requires independent exact source cohorts");
             }
             if (role == TrustedReleaseRole.LANCE_OSS_STABLE_ROW_MUTATION && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("LANCE:OSS:STABLE_ROW_MUTATION_V1:[0-9a-f]{64}"))) {
@@ -197,6 +233,14 @@ public final class TrustedReleaseEvidence {
                     .anyMatch(cohort -> !Set.of("ICEBERG", "PAIMON", "LANCE").contains(cohort))) {
                 throw new IllegalArgumentException("Expected independent canonical S3 singleton cohorts");
             }
+            if (role == TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED && cohorts.stream()
+                    .anyMatch(cohort -> !PHYSICAL_TYPED_SHUFFLE_COHORT.equals(cohort)
+                            && !cohort.matches("(?:ICEBERG|PAIMON|LANCE)(?::S3:S3:INDEPENDENT_TARGET_V2"
+                            + "|:S3:OSS:INDEPENDENT_TARGET_V2:[A-Za-z0-9._-]{1,128})?"
+                            + "|ICEBERG:OSS:S3:INDEPENDENT_TARGET_V2:[A-Za-z0-9._-]{1,128}"))) {
+                throw new IllegalArgumentException(
+                        "Expected independent canonical S3 singleton or storage-pair cohort");
+            }
             if (role == TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ
                     && !cohorts.equals(Set.of("LANCE"))) {
                 throw new IllegalArgumentException("Public S3 Blob read requires its exact Lance cohort");
@@ -231,6 +275,10 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.FILE_FROZEN_NATIVE_CHILD && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("FILE:FROZEN_NATIVE_CHILD_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Native FILE write requires an independently accepted cohort");
+            }
+            if (role == TrustedReleaseRole.GENERATED_ANN_MODEL_ARTIFACT
+                    && !cohorts.equals(Set.of("GENERATED_ANN:MEASURED_MODEL_V1:" + acceptanceSha256))) {
+                throw new IllegalArgumentException("Generated ANN requires a dedicated measured model report");
             }
             var externalCohort = ExternalMetadataReleaseCohort.forRole(role);
             if (externalCohort.isPresent() && !cohorts.equals(Set.of(externalCohort.orElseThrow().name()))) {
@@ -312,6 +360,14 @@ public final class TrustedReleaseEvidence {
             }
             return externalReadReport.clone();
         }
+        /** Returns only the exact immutable, independently accepted generated ANN measurement report. */
+        public byte[] generatedAnnModelReport() {
+            if (acceptance.role() != TrustedReleaseRole.GENERATED_ANN_MODEL_ARTIFACT) {
+                throw new IllegalStateException("No independently measured generated ANN model role");
+            }
+            return externalReadReport.clone();
+        }
+
         private final Artifacts observed;
         private final Optional<ExternalMetadataArtifact> externalMetadataArtifact;
         private final Optional<OfficialIndexJointRelease.Trace> officialIndexJointTrace;
@@ -394,6 +450,26 @@ public final class TrustedReleaseEvidence {
             return scope;
         }
 
+        /** Independent ordinary generated-value reader; does not authorize its writer or private input proof. */
+        public void requireGeneratedValuesRead(String configurationSha256) {
+            requireDigest(configurationSha256);
+            if (acceptance.role() != TrustedReleaseRole.GENERATED_VALUES_VERSIONED_READ
+                    || !acceptance.cohorts().equals(Set.of(
+                            "GENERATED_VALUES:VERSIONED_READ_V1:" + configurationSha256))) {
+                throw new IllegalArgumentException("Generated values read lacks independent storage qualification");
+            }
+        }
+
+        /** Only an independent versioned generated-value writer can authorize this frozen storage configuration. */
+        public void requireGeneratedValuesOutput(String configurationSha256) {
+            requireDigest(configurationSha256);
+            if (acceptance.role() != TrustedReleaseRole.GENERATED_VALUES_VERSIONED_OUTPUT
+                    || !acceptance.cohorts().equals(Set.of(
+                            "GENERATED_VALUES:VERSIONED_OUTPUT_V1:" + configurationSha256))) {
+                throw new IllegalArgumentException("Generated values output lacks independent storage qualification");
+            }
+        }
+
         /** Qualification for the Native index writer only, never a serving or format-SDK role. */
         public void requireNativeIndexOutput(String originalConfigurationSha256) {
             requireDigest(originalConfigurationSha256);
@@ -411,6 +487,27 @@ public final class TrustedReleaseEvidence {
                     || !acceptance.cohorts().equals(Set.of(
                             "NATIVE_INDEX:VERSIONED_READ_V1:" + readConfigurationSha256))) {
                 throw new IllegalArgumentException("Native index read lacks independent storage qualification");
+            }
+        }
+
+        /** Independent private remote proof; never authorizes ordinary generated reads or local qualification. */
+        public void requireGeneratedInputWitnessVersionedRead(String configurationSha256) {
+            requireDigest(configurationSha256);
+            if (acceptance.role() != TrustedReleaseRole.GENERATED_INPUT_WITNESS_VERSIONED_READ
+                    || !acceptance.cohorts().equals(Set.of(
+                            "GENERATED_INPUT_WITNESS:VERSIONED_READ_V1:" + configurationSha256))) {
+                throw new IllegalArgumentException("Generated witness lacks independent versioned qualification");
+            }
+        }
+
+        /** The original generated witness read, not an index, FILE, model provider or remote storage role. */
+        public void requireGeneratedInputWitnessLocalRead(String configurationSha256) {
+            requireDigest(configurationSha256);
+            if (acceptance.role() != TrustedReleaseRole.GENERATED_INPUT_WITNESS_LOCAL_READ
+                    || !acceptance.cohorts().equals(Set.of(
+                            "GENERATED_INPUT_WITNESS:LOCAL_READ_V1:" + configurationSha256))) {
+                throw new IllegalArgumentException(
+                        "Generated witness read lacks independent original local qualification");
             }
         }
 
@@ -458,7 +555,8 @@ public final class TrustedReleaseEvidence {
             return verifyOfficialIndexJointReport(acceptance, observed, observation.acceptanceReport());
         }
         if (acceptance.role() == TrustedReleaseRole.PAIMON_V161_OSS_READ
-                || acceptance.role() == TrustedReleaseRole.LANCE_V241_OSS_READ) {
+                || acceptance.role() == TrustedReleaseRole.LANCE_V241_OSS_READ
+                || acceptance.role() == TrustedReleaseRole.GENERATED_ANN_MODEL_ARTIFACT) {
             try (var input = java.nio.file.Files.newInputStream(observation.acceptanceReport(),
                     java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                 int limit = 1024 * 1024;

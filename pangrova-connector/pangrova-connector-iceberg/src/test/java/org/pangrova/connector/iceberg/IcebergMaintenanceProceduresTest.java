@@ -143,7 +143,9 @@ class IcebergMaintenanceProceduresTest {
             writeDataFile(table, i);
         }
         long original = table.currentSnapshot().snapshotId();
-        var pins = metadata.getIndexSupport().orElseThrow().getSnapshotPinProvider().orElseThrow();
+        var pins = metadata
+                .getScopedIndexSupport(IcebergIndexTestSessions.scoped(CATALOG_NAME, NAMESPACE))
+                .orElseThrow().getSnapshotPinProvider().orElseThrow();
         var previous = new SnapshotPinOwner("index-1", 0, "attempt-1");
         var current = new SnapshotPinOwner("index-1", 1, "attempt-2");
         pins.pinSnapshot(CATALOG_NAME, NAMESPACE, name, Long.toString(original), previous);

@@ -52,6 +52,8 @@ import org.pangrova.ai.worker.context.AiExecutionContext;
 import org.pangrova.ai.worker.context.BoundAiInvocation;
 import org.pangrova.ai.worker.provider.ModelBindingAuthority;
 import org.pangrova.ai.api.invocation.AiProviderCallContext;
+import org.pangrova.ai.api.invocation.ClientExchange;
+import org.pangrova.ai.api.invocation.ExchangeRegistration;
 
 import java.security.MessageDigest;
 import java.time.Instant;
@@ -131,6 +133,18 @@ public final class AiInvocationService {
     /** Kernel resource counters for the exact live task attempt, including failed transports. */
     public static ResourceUsage resourceUsage(String tenantId, TaskAttemptId attempt) {
         return BUDGET_MANAGER.usage(tenantId, attempt);
+    }
+
+    /**
+     * Registers an owned FILE read with the current task's original transport lifecycle.
+     * @param exchange local object-store response owner
+     * @return registration to remove after the read has actually exited
+     */
+    public static ExchangeRegistration registerGovernedFileRead(ClientExchange exchange) {
+        AiExecutionContext context = AiExecutionContext.current().orElseThrow(() ->
+                new AiInvocationException(AiFailureCategory.AUTHORIZATION, false,
+                        "Governed FILE read has no trusted native task context"));
+        return BUDGET_MANAGER.registerGovernedFileRead(context, exchange);
     }
 
     /** Charges a FILE publication before the object-store send under the current task authority. */
@@ -223,6 +237,7 @@ public final class AiInvocationService {
         long mediaBytes = mediaBytes(input.prompt());
         try (AiPhysicalInvocationAdmission admission = admit(
                 request, capability, 1, 1, 1, mediaBytes)) {
+            if (mediaBytes > 0) admission.reserveInlineMediaPreparation();
             InferenceResult providerResult = AiProviderCallContext.callWith(
                     request.idempotencyKey(),
                     request.deadline(),
@@ -258,6 +273,7 @@ public final class AiInvocationService {
                         request.modelVersion(), cached.orElseThrow(), "", AiFinishReason.COMPLETE,
                         java.util.Map.of("generated_embedding_reuse", "exact")), Optional.empty());
             }
+            if (mediaBytes > 0) admission.reserveInlineMediaPreparation();
             EmbeddingResult embedding = invokeEmbeddingProvider(
                     request, provider, inputKind, admission);
             List<AiInvocationResult.Output> outputs = embeddingOutputs(
@@ -516,7 +532,7 @@ public final class AiInvocationService {
             if (part instanceof org.pangrova.ai.api.invocation.ContentPart.FileRef file) {
                 result = Math.addExact(result, file.reference().size());
             } else if (part instanceof org.pangrova.ai.api.invocation.ContentPart.InlineImage image) {
-                result = Math.addExact(result, image.data().length);
+                result = Math.addExact(result, image.byteSize());
             }
         }
         return result;

@@ -1,5 +1,7 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
@@ -169,6 +171,22 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Independently signed extent control; the existing provider Flight role remains separate. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedBlobExtent(
+            org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.ExtentEnrollment enrollment) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+                throw new IllegalStateException("Original extent requires its authenticated Worker control owner");
+            }
+            refs.setRetainedBlobExtentEnrollment(enrollment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Explicit independent readonly release injection; never inferred from active storage or write authority. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedOriginalOssBlobRead(String enrolledWorkerId,
@@ -216,6 +234,42 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Independent local generated source cannot activate another read/write role. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification role) {
+        lifecycle.beginConfiguration();
+        try {
+            requireNativeIndexHost();
+            ((WorkerCatalogRuntime) refs.catalogResourceResolver()).installIcebergOssGeneratedSource(role);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Independent public ordered typed OSS artifact role, not the private qualification toggle. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedTypedOssTarget(org.pangrova.worker.catalog.TypedOssTargetRole role) {
+        lifecycle.beginConfiguration();
+        try {
+            requireNativeIndexHost();
+            ((WorkerCatalogRuntime) refs.catalogResourceResolver()).installTypedOssTarget(role);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Independent public tensor qualification cannot replace the original selected owner. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedOriginalOssTensorRead(
+            org.pangrova.protocol.catalog.LanceOssTensorReadQualification role) {
+        lifecycle.beginConfiguration();
+        try {
+            refs.installOriginalOssTensorQualification(role);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Installs a separate verified history role, without admitting plain Paimon reads or extra storage. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedPaimonSnapshotHistory(
@@ -249,6 +303,18 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Trusted Worker host only; independently verified generated-value output role. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedGeneratedValuesWrite(WorkerComponentRefs.GeneratedValuesWriteEnrollment enrollment) {
+        lifecycle.beginConfiguration();
+        try {
+            requireNativeIndexHost();
+            refs.installGeneratedValuesWrite(enrollment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Trusted host only; no independent registration can be created by a task. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedNativeIndexWrite(WorkerComponentRefs.NativeIndexWriteEnrollment enrollment) {
@@ -261,6 +327,18 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Independent original generated reader role; no index or write authorization. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedGeneratedValuesRead(WorkerComponentRefs.GeneratedValuesReadEnrollment enrollment) {
+        lifecycle.beginConfiguration();
+        try {
+            requireNativeIndexHost();
+            refs.installGeneratedValuesRead(enrollment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Separate trusted read enrollment; it does not accept a writer's release evidence. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedNativeIndexRead(WorkerComponentRefs.NativeIndexReadEnrollment enrollment) {
@@ -268,6 +346,38 @@ public final class WorkerBootstrap {
         try {
             requireNativeIndexHost();
             refs.installNativeIndexRead(enrollment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Install only the independent signed remote private generated witness role. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedGeneratedInputWitnessVersioned(
+            WorkerComponentRefs.GeneratedInputWitnessVersionedEnrollment enrollment) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0) {
+                throw new IllegalStateException("Generated witness role requires original registered mTLS");
+            }
+            refs.installGeneratedInputWitnessVersioned(enrollment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Install only the independent signed local generated read role and the registered mTLS transport. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedGeneratedInputWitness(
+            org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole role) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0) {
+                throw new IllegalStateException("Generated witness role requires original registered mTLS");
+            }
+            refs.installGeneratedInputWitness(role);
         } finally {
             lifecycle.configured();
         }
@@ -491,8 +601,11 @@ public final class WorkerBootstrap {
                 qualification.requireInventory(refs.nativeCapabilityInventory()));
         refs.retainedBlobEnrollment().ifPresent(role ->
                 role.requireInventory(config.workerId(), refs.nativeCapabilityInventory()));
+        refs.retainedBlobExtentEnrollment().ifPresent(role -> role.requireInventory(refs.nativeCapabilityInventory()));
         if (refs.catalogResourceResolver() instanceof WorkerCatalogRuntime catalogs) {
             catalogs.requireSdkWriteInventory(refs.nativeCapabilityInventory());
+            catalogs.requireTypedOssTargetInventory(config.workerId(), refs.nativeCapabilityInventory());
+            catalogs.requireIcebergOssGeneratedSourceInventory(config.workerId(), refs.nativeCapabilityInventory());
         }
         refs.requireOfficialIndexInventory();
         WorkerResourceBootstrap.startNativeMetrics(refs, observability);

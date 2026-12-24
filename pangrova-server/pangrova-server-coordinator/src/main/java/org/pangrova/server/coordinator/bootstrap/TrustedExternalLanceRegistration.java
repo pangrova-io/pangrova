@@ -87,6 +87,7 @@ public record TrustedExternalLanceRegistration(Optional<TrustedReleaseEvidence.V
         var external = release.externalRegistration();
         var otherRoles = List.of(release.synchronous(), release.retainedHistory(), datasets.physicalVector(),
                 datasets.terminalExport(), datasets.computeExport(), datasets.publicMaterialized(),
+                datasets.typedMaterialized(),
                 events.initializeS3(), events.initializeOss(), events.publishS3(), release.generatedSource(),
                 external.acceptance(), external.oss().map(OssEvidence::acceptance));
         otherRoles.stream().flatMap(Optional::stream).forEach(other -> requireSameCoordinator(proof, other));

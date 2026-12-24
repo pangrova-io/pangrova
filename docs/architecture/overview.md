@@ -60,8 +60,9 @@ design intent until the matching entry point and test are present.
 The diagram describes the main relational execution path. When a Coordinator hosts
 both streaming and query roles, the streaming scheduler disables its local pipeline and
 dispatches bounded CDC ingest tasks to Workers; the Coordinator retains journal
-publication and source-offset acknowledgement. A streaming-only Coordinator stages
-the same ranges locally with the same publication and acknowledgement sequence. Live acceptance coverage drives CDC
+publication and source-offset acknowledgement. A `MAINTENANCE` Coordinator with
+CDC enabled stages the same ranges locally and uses the same publication and
+acknowledgement sequence. Live acceptance coverage drives CDC
 through real Kafka and Paimon, including Worker loss after staging and
 Coordinator restart after a snapshot is published. Other failure windows and
 connectors remain subject to release acceptance.
@@ -263,7 +264,7 @@ This is a selected ownership map, not a fixed count of Maven reactor modules.
 | Query and durable generation contracts/runtime | `pangrova-query`; `pangrova-generation` contains API, codec and core leaves; immutable generation values belong to Generation API, wire layouts/encoding to Codec, and storage contracts and PostgreSQL implementations live in `pangrova-metastore/pangrova-metastore-generation-api` / `pangrova-metastore-generation-postgresql`, with borrowed-connection ports in `pangrova-metastore/pangrova-metastore-jdbc-api` (cross-domain transaction providers live in Workflow PostgreSQL, publication stores in Generation PostgreSQL, and Server composes them) |
 | Execution | `pangrova-worker`, `pangrova-velox`, `pangrova-shuffle`, `pangrova-transport` |
 | Connectors | `pangrova-connector/pangrova-connector-api` (API/SPI), `pangrova-connector/pangrova-connector-runtime`, `pangrova-connector-{iceberg,paimon,lance}` providers |
-| Platform services | Security API/Core, PostgreSQL/Tenant-memory persistence, and authentication/policy/secret/KMS Providers, `pangrova-operations`, `pangrova-governance`, `pangrova-streaming`, `pangrova-observability`, `pangrova-indexing` |
+| Platform services | Security API/Core, PostgreSQL/Tenant-memory persistence, and authentication/policy/secret/KMS Providers, `pangrova-governance`, `pangrova-streaming`, `pangrova-observability`, `pangrova-indexing` |
 | Server, clients and packaging | `pangrova-server/pangrova-server-coordinator`, `pangrova-client`, `pangrova-standalone`, `pangrova-bundle` |
 | Validation | `pangrova-testing` and module-local test sources |
 | Documentation | `docs/`, `website/`; open work is tracked in the public roadmap |

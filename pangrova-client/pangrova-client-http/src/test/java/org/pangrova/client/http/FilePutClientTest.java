@@ -3,6 +3,8 @@ package org.pangrova.client.http;
 import com.sun.net.httpserver.HttpExchange;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.client.http.FileClientTest.Fixture;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
@@ -53,10 +55,10 @@ class FilePutClientTest {
         }
     }
 
-    @Test
-    void singlePutStreamsActualSparseFileThroughBoundedReads(@TempDir Path directory) throws Exception {
+    @ParameterizedTest
+    @ValueSource(ints = {4096, 256 * 1024})
+    void singlePutStreamsActualSparseFileThroughBoundedReads(int chunk, @TempDir Path directory) throws Exception {
         int size = 16 * 1024 * 1024;
-        int chunk = 4096;
         Path path = directory.resolve("large");
         try (var output = Files.newByteChannel(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
             output.position(size - 1L).write(ByteBuffer.wrap(new byte[]{42}));
@@ -83,7 +85,7 @@ class FilePutClientTest {
                 var rest = fixture.rest();
                 var files = rest.files(fixture.config(chunk, Duration.ofSeconds(15)))) {
             assertThat(files.putFile(LOCATION, source, size).size()).isEqualTo(size);
-            assertThat(largest.get()).isBetween(1, chunk);
+            assertThat(largest.get()).isEqualTo(Math.min(chunk, 64 * 1024));
             assertThat(source.isOpen()).isFalse();
             assertThat(fixture.grantCalls).hasValue(1);
             assertThat(fixture.workerCalls).hasValue(1);

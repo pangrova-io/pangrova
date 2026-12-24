@@ -11,6 +11,7 @@ import java.time.Duration;
 import java.time.Instant;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class JdbcNativeIndexRetirementDiscoveryTest {
     private static final Instant NOW = Instant.parse("2026-12-01T00:00:00Z");
@@ -111,6 +112,217 @@ class JdbcNativeIndexRetirementDiscoveryTest {
                     connection, publication, ownerChecks::incrementAndGet)).isFalse();
             assertThat(JdbcNativeIndexRetiredOutputs.poll(connection, "signed-clock", NOW, 1)).isEmpty();
             connection.rollback();
+        }
+    }
+
+    @Test
+    void exactOutputHandoffAndExternalMediaPinSerializeInBothDirections() throws Exception {
+        for (boolean reclaimFirst : new boolean[]{true, false}) {
+            for (boolean commitFirst : new boolean[]{true, false}) {
+                verifyOutputCustody(MigratedPostgres.create(), reclaimFirst, commitFirst);
+            }
+        }
+    }
+
+    static void verifyOutputCustody(DataSource source, boolean reclaimFirst, boolean commitFirst) throws Exception {
+        NativeRetiredPublication publication;
+        java.util.List<org.pangrova.persistence.indexing.api.metadata.IndexCleanup.NativeRetiredOutput> page;
+        try (var seed = source.getConnection()) {
+            seedRetiredPublication(seed, "index-owner", "retired", NOW);
+            publication = JdbcNativeIndexRetiredOutputs.poll(seed, "index-owner", NOW.plusSeconds(1), 1).get(0);
+            seed.setAutoCommit(false);
+            page = JdbcNativeIndexRetiredOutputs.readPendingPage(seed, publication, 4).orElseThrow();
+            assertThat(page).hasSize(1);
+            seed.rollback();
+        }
+        var revision = page.get(0).revision();
+        try (var first = source.getConnection(); var second = source.getConnection()) {
+            first.setAutoCommit(false);
+            second.setAutoCommit(false);
+            int contender = second.unwrap(org.postgresql.PGConnection.class).getBackendPID();
+            var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                java.util.concurrent.Future<?> outcome;
+                if (reclaimFirst) {
+                    assertThat(JdbcNativeIndexRetiredOutputs.reserveAttempt(first, publication, () -> {})).isTrue();
+                    assertThat(JdbcNativeIndexRetiredOutputs.reserveOutputPage(first, publication, 4, page, () -> {}))
+                            .isTrue();
+                    assertReservation(first, true);
+                    outcome = executor.submit(() -> {
+                        if (commitFirst) {
+                            assertThatThrownBy(() -> addDatasetMediaOwner(second, "late", revision, null, true))
+                                    .hasMessageContaining("Dataset media object version is held by exact cleanup");
+                            second.rollback();
+                            assertThatThrownBy(() -> addDatasetMediaOwner(second, "known", revision, "warehouse", true))
+                                    .hasMessageContaining("Dataset media object version is held by exact cleanup");
+                            second.rollback();
+                            addDatasetMediaOwner(second, "other-bucket", revision, "independent-bucket", true);
+                            var other = new org.pangrova.common.file.ExactObjectRevision(revision.provider(),
+                                    revision.scopeSha256(), revision.objectKey(), "different-version", revision.sizeBytes());
+                            addDatasetMediaOwner(second, "other-version", other, "warehouse", true);
+                        } else {
+                            addDatasetMediaOwner(second, "rollback", revision, "warehouse", true);
+                        }
+                        return null;
+                    });
+                } else {
+                    addDatasetMediaOwner(first, "winner", revision, "warehouse", true);
+                    outcome = executor.submit(() -> {
+                        assertThat(JdbcNativeIndexRetiredOutputs.reserveAttempt(second, publication, () -> {})).isTrue();
+                        assertThat(JdbcNativeIndexRetiredOutputs.reserveOutputPage(second, publication, 4, page, () -> {}))
+                                .isEqualTo(!commitFirst);
+                        assertReservation(second, !commitFirst);
+                        return null;
+                    });
+                }
+                try (var probe = first.prepareStatement("SELECT cardinality(pg_blocking_pids(?))>0")) {
+                    probe.setInt(1, contender);
+                    org.awaitility.Awaitility.await("exact Native output and Dataset pin wait on same version")
+                            .pollInSameThread().atMost(Duration.ofSeconds(5)).until(() -> lockIsBlocked(probe));
+                } finally {
+                    if (commitFirst) {
+                        first.commit();
+                    } else {
+                        first.rollback();
+                    }
+                }
+                outcome.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                second.rollback();
+            } finally {
+                executor.shutdownNow();
+            }
+        }
+        try (var check = source.getConnection()) {
+            check.setAutoCommit(false);
+            assertReservation(check, reclaimFirst && commitFirst);
+            if (reclaimFirst && commitFirst) {
+                // Original exact handoff is restart-safe; an attempted provider request is not absence.
+                assertThat(JdbcNativeIndexRetiredOutputs.reserveOutputPage(check, publication, 4, page, () -> {}))
+                        .isTrue();
+                assertReservation(check, true);
+                assertThatThrownBy(() -> execute(check, "UPDATE artifact_build_outputs "
+                        + "SET native_index_reclaim_reserved_at=NULL WHERE tenant_id='index-owner'"))
+                        .hasMessageContaining("irreversible");
+            }
+            check.rollback();
+        }
+    }
+
+    private static boolean lockIsBlocked(java.sql.PreparedStatement probe) throws java.sql.SQLException {
+        try (var rows = probe.executeQuery()) {
+            return rows.next() && rows.getBoolean(1);
+        }
+    }
+
+    private static void assertReservation(Connection connection, boolean reserved) throws java.sql.SQLException {
+        try (var query = connection.createStatement(); var rows = query.executeQuery("""
+                SELECT native_index_reclaim_reserved_at IS NOT NULL,native_index_reclaimed_at
+                FROM artifact_build_outputs WHERE tenant_id='index-owner'
+                """)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getBoolean(1)).isEqualTo(reserved);
+            assertThat(rows.getTimestamp(2)).isNull();
+            assertThat(rows.next()).isFalse();
+        }
+    }
+
+    private static void addDatasetMediaOwner(Connection connection, String dataset,
+            org.pangrova.common.file.ExactObjectRevision revision, String bucket, boolean checkCustody) throws java.sql.SQLException {
+        var incarnation = java.util.UUID.randomUUID();
+        if (bucket != null) {
+            try (var profile = connection.prepareStatement("""
+                    INSERT INTO storage_profile_definitions
+                        (name,incarnation_id,revision,storage_type,bucket,object_prefix,endpoint,region,options)
+                    VALUES(?, ?,1,'OSS',?,'','https://stage.example','us-east-1','{}')
+                    """)) {
+                profile.setString(1, dataset);
+                profile.setObject(2, incarnation);
+                profile.setString(3, bucket);
+                profile.executeUpdate();
+            }
+        }
+        if (checkCustody) {
+            var identity = new org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.ObjectVersion(
+                    revision.provider().name(), revision.objectKey(), revision.versionId());
+            org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.requireAvailable(connection,
+                    java.util.List.of(new org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.VersionPin(incarnation, 1, identity)));
+        }
+        try (var version = connection.prepareStatement("""
+                INSERT INTO training_dataset_versions
+                    (tenant_id,catalog_name,schema_name,dataset_name,version,owner_principal,definition_json,
+                     definition_sha256,normalized_plan,normalized_plan_sha256,split_kind,split_seed,created_at)
+                VALUES('media-tenant','lake','ml',?,1,'owner', '{"external_media":{"members":[{}]},"source_snapshots":{"lake.raw.labels":"1"}}',repeat('d',64),
+                       decode('01','hex'),repeat('e',64),'ALL',0,clock_timestamp())
+                """);
+                var owner = connection.prepareStatement("""
+                INSERT INTO training_dataset_lifecycle
+                    (tenant_id,catalog_name,schema_name,dataset_name,version,source_id,source_snapshot,source_format,
+                     source_uuid,source_location,source_schema_fingerprint,source_catalog_sha256,read_strategy,
+                     columns_json,output_schema_bytes,output_schema_sha256,retention_until,pin_owner,updated_at)
+                VALUES('media-tenant','lake','ml',?,1,'lake.raw.labels','1','ICEBERG','source',
+                    's3://dataset-table/labels','schema',repeat('c',64),'SNAPSHOT','["label"]',decode('01','hex'),
+                    repeat('a',64),clock_timestamp()-interval '1 day',?,clock_timestamp())
+                """)) {
+            version.setString(1, dataset);
+            version.executeUpdate();
+            owner.setString(1, dataset);
+            owner.setString(2, dataset);
+            owner.executeUpdate();
+        }
+        enrollDatasetMember(connection, dataset);
+        // Use the real commitment constraints and guards, not a physical provider mutation.
+        try (var proof = connection.prepareStatement("""
+                WITH receipt AS (
+                    SELECT jsonb_build_array(jsonb_build_object('profileIncarnation',CAST(? AS text),
+                        'profileRevision',1,'object',jsonb_build_object('provider','OSS','scopeSha256',repeat('f',64),
+                            'objectKey',CAST(? AS text),'versionId',CAST(? AS text)))) AS members
+                ), page AS (
+                    SELECT members,encode(sha256(convert_to(members::text,'UTF8')),'hex') AS digest FROM receipt
+                ), root AS (
+                    INSERT INTO training_dataset_external_media_roots
+                        (tenant_id,catalog_name,schema_name,dataset_name,version,definition_sha256,root_sha256,
+                         proof_metadata,recorded_at,page_sha256s)
+                    SELECT 'media-tenant','lake','ml',?,1,repeat('d',64),repeat('f',64),'{"memberCount":1}',
+                        clock_timestamp(),ARRAY[digest] FROM page RETURNING *
+                )
+                INSERT INTO training_dataset_external_media_pages
+                    (tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,members,page_sha256)
+                SELECT tenant_id,catalog_name,schema_name,dataset_name,version,0,members,digest FROM root,page
+                """)) {
+            proof.setString(1, incarnation.toString());
+            proof.setString(2, revision.objectKey());
+            proof.setString(3, revision.versionId());
+            proof.setString(4, dataset);
+            proof.executeUpdate();
+        }
+    }
+
+    private static void enrollDatasetMember(Connection connection, String dataset) throws java.sql.SQLException {
+        try (var member = connection.prepareStatement("""
+                INSERT INTO dataset_source_retention_members
+                    (tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,source_id,source_snapshot,
+                     source_format,source_uuid,source_location,source_schema_fingerprint,source_catalog_sha256,
+                     source_identity,pin_owner,pin_state)
+                SELECT tenant_id,catalog_name,schema_name,dataset_name,version,0,source_id,source_snapshot,
+                    source_format,source_uuid,source_location,source_schema_fingerprint,source_catalog_sha256,
+                    'source-identity',pin_owner,'ABSENT'
+                FROM training_dataset_lifecycle WHERE dataset_name=?
+                """);
+                var intentMember = connection.prepareStatement("UPDATE dataset_source_retention_members "
+                        + "SET pin_state='INTENDED' WHERE dataset_name=?");
+                var intentOwner = connection.prepareStatement("""
+                        UPDATE training_dataset_lifecycle SET state='PUBLISHING',pin_state='INTENDED',
+                            publication_principal='owner',authorization_scope_bytes=decode('01','hex')
+                        WHERE dataset_name=?
+                        """);
+                var pinMember = connection.prepareStatement("UPDATE dataset_source_retention_members "
+                        + "SET pin_state='PINNED' WHERE dataset_name=?");
+                var pinOwner = connection.prepareStatement("UPDATE training_dataset_lifecycle "
+                        + "SET pin_state='PINNED' WHERE dataset_name=?")) {
+            for (var action : java.util.List.of(member, intentMember, intentOwner, pinMember, pinOwner)) {
+                action.setString(1, dataset);
+                assertThat(action.executeUpdate()).isOne();
+            }
         }
     }
 

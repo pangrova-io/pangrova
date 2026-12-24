@@ -100,45 +100,42 @@ final class PaimonIndexAccessors {
         }
     }
 
-    /** Reads file-level statistics for the requested data file paths. */
-    static List<DataFileStatistics> getFileStatistics(
-            Catalog catalog, String schemaName, String tableName, List<String> dataFilePaths) {
-        return getFileStatistics(catalog, schemaName, tableName, null, dataFilePaths);
-    }
-
     /** Reads statistics from the requested retained snapshot, never substituting the table head. */
     static List<DataFileStatistics> getFileStatistics(
             Catalog catalog, String schemaName, String tableName, String snapshotId, List<String> dataFilePaths) {
+        java.util.Objects.requireNonNull(snapshotId, "snapshotId");
         try {
             Identifier tableId = PaimonTableIdentity.physicalIdentifier(catalog, schemaName, tableName);
             Table table = PaimonTableIdentity.loadFresh(catalog, tableId);
             if (!(table instanceof FileStoreTable fileStore)) {
                 return List.of();
             }
-            FileStoreTable selected = snapshotId == null
-                    ? fileStore : PaimonSnapshotAwareMetadata.retainedSnapshotView(fileStore, snapshotId);
-            Set<String> targetPaths = new HashSet<>(dataFilePaths);
-            var projection = new ColumnStatsProjection(selected);
-
-            List<DataFileStatistics> result = new ArrayList<>();
-            for (Split split : selected.newReadBuilder().newScan().plan().splits()) {
-                if (!(split instanceof DataSplit dataSplit)) {
-                    if (snapshotId != null) {
-                        throw new IllegalStateException("Cannot prove the snapshot for a non-data Paimon split");
-                    }
-                    continue;
-                }
-                if (snapshotId != null && !snapshotId.equals(Long.toString(dataSplit.snapshotId()))) {
-                    throw new IllegalStateException("Paimon statistics split differs from the selected snapshot");
-                }
-                collectMatchingFileStats(dataSplit, projection, targetPaths, result);
-            }
-            return result;
+            FileStoreTable selected = PaimonSnapshotAwareMetadata.retainedSnapshotView(fileStore, snapshotId);
+            return readSelectedStatistics(selected, snapshotId, dataFilePaths);
         } catch (Exception e) {
             LOG.warn("action=get_file_statistics_failed schema={} table={} error={}",
                     schemaName, tableName, e.getMessage());
             return List.of();
         }
+    }
+
+    /** Shared physical statistics reader for an already chosen SDK schema and immutable data snapshot. */
+    static List<DataFileStatistics> readSelectedStatistics(FileStoreTable selected, String snapshotId,
+            List<String> dataFilePaths) {
+        Set<String> targetPaths = new HashSet<>(dataFilePaths);
+        var projection = new ColumnStatsProjection(selected);
+
+        List<DataFileStatistics> result = new ArrayList<>();
+        for (Split split : selected.newReadBuilder().newScan().plan().splits()) {
+            if (!(split instanceof DataSplit dataSplit)) {
+                throw new IllegalStateException("Cannot prove the snapshot for a non-data Paimon split");
+            }
+            if (!snapshotId.equals(Long.toString(dataSplit.snapshotId()))) {
+                throw new IllegalStateException("Paimon statistics split differs from the selected snapshot");
+            }
+            collectMatchingFileStats(dataSplit, projection, targetPaths, result);
+        }
+        return result;
     }
 
     private static void collectMatchingFileStats(DataSplit dataSplit, ColumnStatsProjection projection,

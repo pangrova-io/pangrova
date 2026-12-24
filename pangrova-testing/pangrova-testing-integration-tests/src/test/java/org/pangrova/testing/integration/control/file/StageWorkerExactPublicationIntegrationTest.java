@@ -3,6 +3,7 @@ package org.pangrova.testing.integration.control.file;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
@@ -44,12 +45,12 @@ class StageWorkerExactPublicationIntegrationTest {
 
     @Test
     void actualWorkerSingleUsesOriginalSourceVersionAndExactPublication() throws Exception {
-        verifyPublication(new byte[]{11, 22, 33}, false);
+        verifyPublication(MigratedPostgres.create(), new byte[]{11, 22, 33}, false);
     }
 
     @Test
     void actualWorkerEmptySourceRequiresHistoricalStatAndOriginalZeroLengthAck() throws Exception {
-        verifyPublication(new byte[0], false);
+        verifyPublication(MigratedPostgres.create(), new byte[0], false);
     }
 
     @Test
@@ -57,11 +58,26 @@ class StageWorkerExactPublicationIntegrationTest {
         var bytes = new byte[8 * 1024 * 1024 + 137];
         Arrays.fill(bytes, 0, 8 * 1024 * 1024, (byte) 19);
         Arrays.fill(bytes, 8 * 1024 * 1024, bytes.length, (byte) 29);
-        verifyPublication(bytes, true);
+        verifyPublication(MigratedPostgres.create(), bytes, true);
     }
 
-    private void verifyPublication(byte[] bytes, boolean multipart) throws Exception {
-        var db = MigratedPostgres.create();
+    @Test
+    void actualWorkerMultipartCrossesManagedReadWindowWithExactPhysicalVersion() throws Exception {
+        verifyMultipartAcrossManagedReadWindow(MigratedPostgres.create());
+    }
+
+    void verifyMultipartAcrossManagedReadWindow(DataSource db) throws Exception {
+        int managedWindow = 64 * 1024 * 1024;
+        byte[] content = new byte[managedWindow + 137];
+        // Unequal markers on each side rule out aliasing the final window to the first.
+        content[0] = 11;
+        content[managedWindow - 1] = 22;
+        content[managedWindow] = 33;
+        content[content.length - 1] = 44;
+        verifyPublication(db, content, true);
+    }
+
+    private void verifyPublication(DataSource db, byte[] bytes, boolean multipart) throws Exception {
         try (var http = new StageExactOssFixture(directory);
                 var uploader = http.provider(); var destinationProvider = http.provider()) {
             var incoming = http.location("incoming");
@@ -115,12 +131,15 @@ class StageWorkerExactPublicationIntegrationTest {
             assertThat(count(db, "stage_import_exact_receipt_issuances")).isPositive();
             if (multipart) {
                 assertThat(http.multipartInitiations()).isOne();
-                assertThat(http.multipartParts()).isEqualTo(2);
+                assertThat(http.multipartParts()).isEqualTo(
+                        StageExactMultipartPublication.Plan.of(bytes.length).partCount());
                 assertThat(http.multipartCompletions()).isOne();
             }
             assertThat(http.largestSourceRangeBytes()).isEqualTo(Math.min(bytes.length, 8L * 1024 * 1024));
             long managedWindow = multipart ? 64L * 1024 * 1024 : 1024L * 1024;
             assertThat(http.largestManagedRangeBytes()).isEqualTo(Math.min(bytes.length, managedWindow));
+            assertThat((long) http.managedReads())
+                    .isEqualTo(bytes.length == 0 ? 1 : 2 + (bytes.length - 1) / managedWindow);
             var state = attempt.store().read(attempt.manifest().importId(), attempt.manifest().sha256(),
                     USER, attempt.owner());
             assertThat(state.prepared()).containsExactly(attempt.receipt());
@@ -198,7 +217,7 @@ class StageWorkerExactPublicationIntegrationTest {
             throws Exception {
         // A genuine original physical version, then ordinary replacement; only the Worker
         // component streams the historical source into its owned draft.
-        String name = "media/source file.bin";
+        String name = "media/source-file.bin";
         var original = accessor.putReservedRevision(incoming, name, new ByteArrayInputStream(bytes), bytes.length, null);
         accessor.putReservedRevision(incoming, name, new ByteArrayInputStream(new byte[bytes.length]), bytes.length, null);
         var stat = accessor.statRevision(incoming, original);

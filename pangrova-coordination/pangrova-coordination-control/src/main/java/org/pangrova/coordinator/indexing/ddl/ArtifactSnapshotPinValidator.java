@@ -116,7 +116,8 @@ public final class ArtifactSnapshotPinValidator {
         @Override public java.util.Map<String, String> getProperties() {
             return java.util.Map.of("tenant_id", tenant);
         }
-        @Override public java.util.Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> getQueryAuthority() {
+        @Override
+        public java.util.Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> getQueryAuthority() {
             return java.util.Optional.empty();
         }
     }
@@ -142,6 +143,8 @@ public final class ArtifactSnapshotPinValidator {
             throw unqualified("Native index snapshot pin does not prove this exact source reservation");
         }
         var expected = job.dependencySet().nativeSourceIdentity(job.sourceId(), job.sourceSnapshot())
+                .or(() -> job.dependencySet().nativeGeneratedVectorIdentity(job.sourceId(), job.sourceSnapshot())
+                        .map(GenerationDependencySet.NativeGeneratedVectorIdentity::source))
                 .orElseThrow(() -> unqualified("Native index selected-source owner is absent; rebuild required"));
         var resolved = DeferredIndexAuthorityResolver.resolveSubmission(authorized.authority());
         String fqn = String.join(".", resolved.table().catalog(), resolved.table().schema(), resolved.table().table());

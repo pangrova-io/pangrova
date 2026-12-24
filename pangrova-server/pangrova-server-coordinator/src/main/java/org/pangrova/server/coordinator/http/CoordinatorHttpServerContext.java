@@ -2,7 +2,10 @@ package org.pangrova.server.coordinator.http;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
+import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.query.runtime.QueryManager;
+import org.pangrova.server.coordinator.http.endpoint.QueryPeerRouting;
+import org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.server.coordinator.http.endpoint.copy.CopySourceReadResource;
 import org.pangrova.server.coordinator.http.endpoint.SqlSessionResource;
@@ -16,7 +19,9 @@ import org.pangrova.common.lifecycle.HealthCheckEndpoint;
 import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.streaming.api.cdc.CdcLifecycleManager;
 
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 /**
  * Groups CoordinatorHttpServer dependencies into a single parameter object.
@@ -34,6 +39,7 @@ import java.util.function.LongSupplier;
  * @param copySourceReadResource optional COPY source-read endpoint
  * @param fileSpaceFilesResource optional Volume/Stage Files API ticket endpoint
  * @param sqlSessionResource    optional exact durable SQL session endpoint
+ * @param trainingDatasetRoutes optional registration of authenticated Dataset endpoints
  * @param metricsProvider       process metrics provider (nullable for standalone tests)
  * @param tenantResolver        tenant resolution for authenticated identities (nullable)
  * @param accessControl         authorization decisions for authenticated identities (nullable)
@@ -56,7 +62,7 @@ public record CoordinatorHttpServerContext(
         CopySourceReadResource copySourceReadResource,
         org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource fileSpaceFilesResource,
         MetricsProvider metricsProvider,
-        org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource,
+        TrainingDatasetRoutes trainingDatasetRoutes,
         org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource,
         org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource stageImportSourceResource,
         SqlSessionResource sqlSessionResource,
@@ -70,6 +76,19 @@ public record CoordinatorHttpServerContext(
         coordinatorEpochSupplier = coordinatorEpochSupplier == null
                 ? () -> 1L
                 : coordinatorEpochSupplier;
+    }
+
+    /** Registration owns the existing endpoint; only the router can publish it. */
+    @FunctionalInterface
+    public interface TrainingDatasetRoutes {
+        void register(Consumer<TrainingDatasetsResource> install,
+                Supplier<QueryOwnerEndpoint> owner, QueryPeerRouting peers);
+    }
+
+    /** Preserves the resource's shared response budget and installs peer routing only when configured. */
+    public static TrainingDatasetRoutes datasetRoutes(TrainingDatasetsResource resource) {
+        return resource == null ? null : (install, owner, peers) ->
+                install.accept(peers == null ? resource : resource.withQueryReceipts(owner, peers));
     }
 
     /** Minimal dependencies — only receiver, all others null. */

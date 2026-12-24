@@ -92,6 +92,11 @@ public final class FeatureViewDefinitionValidator {
 
     /** Validates real server-compiled outputs and the protected ordinary export graph. */
     public void validateCompiledSource(ValidatedFeatureViewDefinition definition, AuthorizedRelation relation) {
+        validateCompiledSource(definition, relation, false);
+    }
+
+    void validateCompiledSource(ValidatedFeatureViewDefinition definition, AuthorizedRelation relation,
+            boolean deferGenerated) {
         Objects.requireNonNull(relation, "relation must not be null");
         if (relation.sources().size() != 1) {
             throw invalid("Feature View requires one exact declared source; "
@@ -101,7 +106,8 @@ public final class FeatureViewDefinitionValidator {
             throw invalid("Compiled source_query must read exactly its declared source_table", null);
         }
         try {
-            FeatureExportStageGraph.requireAdmitted(relation.stageGraph(), definition.sourceTable().toString());
+            FeatureExportStageGraph.requireAdmitted(relation.stageGraph(),
+                    Set.of(definition.sourceTable().toString()), deferGenerated);
         } catch (IllegalArgumentException unsupported) {
             throw invalid(unsupported.getMessage(), unsupported);
         }

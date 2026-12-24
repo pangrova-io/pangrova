@@ -21,14 +21,17 @@ import java.util.Objects;
 /** Persists each index attempt's snapshot hold as a Paimon tag without an expiry time. */
 final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
     private final Catalog catalog;
+    private final PaimonIndexScope scope;
 
-    PaimonSnapshotPinProvider(Catalog catalog) {
+    PaimonSnapshotPinProvider(Catalog catalog, PaimonIndexScope scope) {
         this.catalog = Objects.requireNonNull(catalog, "catalog");
+        this.scope = Objects.requireNonNull(scope);
     }
 
     @Override
     public void pinSnapshot(String catalogName, String schemaName, String tableName,
                             String snapshotToken, SnapshotPinOwner owner) {
+        scope.require(catalogName, schemaName);
         pinLoaded(schemaName, tableName, load(schemaName, tableName), snapshotToken, owner, null);
     }
 
@@ -37,6 +40,7 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
             SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
         // Preserve ordinary Paimon acquisition. Its SDK tag mutation does not
         // prove an incarnation-atomic release, so unpinScalarSnapshot remains unsupported.
+        scope.require(catalogName, schema);
         pinLoaded(schema, table, load(schema, table), snapshot, owner,
                 Objects.requireNonNull(physicalOwner, "physicalOwner"));
     }
@@ -73,6 +77,7 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void unpinSnapshot(String catalogName, String schemaName, String tableName,
                               String snapshotToken, SnapshotPinOwner owner) {
+        scope.require(catalogName, schemaName);
         FileStoreTable table = load(schemaName, tableName);
         long snapshotId = snapshotId(snapshotToken);
         if (exactTagExists(table, owner, snapshotToken, snapshotId)) {
@@ -83,6 +88,7 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void validateSnapshotPin(String catalogName, String schemaName, String tableName,
                                     String snapshotToken, SnapshotPinOwner owner) {
+        scope.require(catalogName, schemaName);
         FileStoreTable table = load(schemaName, tableName);
         long snapshotId = snapshotId(snapshotToken);
         if (!exactTagExists(table, owner, snapshotToken, snapshotId)) {
@@ -93,6 +99,7 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
 
     @Override
     public List<String> getPinnedSnapshots(String catalogName, String schemaName, String tableName) {
+        scope.require(catalogName, schemaName);
         var tags = load(schemaName, tableName).tagManager();
         return tags.tagNames(name -> name.startsWith(SnapshotPinTags.PREFIX)).stream()
                 .mapToLong(name -> checkedTarget(name, tags.getOrThrow(name)))
@@ -102,6 +109,7 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public List<SnapshotPinReference> getSnapshotPinsForIndex(
             String catalogName, String schemaName, String tableName, String indexId) {
+        scope.require(catalogName, schemaName);
         FileStoreTable table = load(schemaName, tableName);
         List<SnapshotPinReference> result = new ArrayList<>();
         String prefix = SnapshotPinTags.indexPrefix(indexId);

@@ -463,7 +463,15 @@ CREATE TABLE lake_lance.sales.assets (
   'lance.blob.managed' = 'true',
   'lance.blob.column.payload' = 'true'
 );
+```
 
+New managed Blob writes require the extent-pack publication profile (P2).
+Stop after the version-zero definition and complete source-scoped enrollment
+below before submitting the first INSERT. The example uses the original
+explicit managed declaration; ordinary CREATE TABLE AS SELECT does not
+carry these Blob properties and is unchanged.
+
+```sql
 INSERT INTO lake_lance.sales.assets
 SELECT CAST(101 AS BIGINT), ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR));
 ```
@@ -474,12 +482,231 @@ values to the official writer. The SDK chooses placement in file format
 struct is SQL NULL. A present struct with missing data or an external URI
 is rejected. A failed write does not advance the accepted version.
 
-The table holds at most 4,096 rows on this route. The Worker enforces a
-16 MiB batch limit including Arrow overhead. A statement can stage up to
+Historical legacy publications and already-issued legacy recovery retain
+the original 4,096-row bound. The Worker enforces a 16 MiB batch limit
+including Arrow overhead. A statement can stage up to
 16 Arrow objects, 8 MiB each and 16 MiB in total. The existing snapshot,
 staged input and output must each meet their corresponding object and byte
 budgets. Overwrite, row mutations and schema changes are unavailable for
 this profile.
+
+Every new managed Blob write requires an independently signed, source-scoped
+extent-pack (P2) release under the original managed publication owner. The
+source implements three distinct P2 origins under that owner:
+
+- Direct CREATE uses a real allocated version-zero definition and the
+  original CREATE reservation. The first accepted version is 1, with no
+  parent pack or fabricated accepted parent. Its initial bounds remain
+  4,096 rows, 256 data/media members and 256 MiB of data/media bytes;
+  the original input, stage and pack budgets also apply.
+- First conversion from an accepted legacy snapshot reopens its complete
+  bounded legacy membership within the original 4,096-row cumulative
+  conversion limit. Only original eager inputs are admitted for the first
+  conversion; retained media and FILE writes require an accepted P2 parent.
+  A previously issued, durably enrolled legacy (P1)
+  stage is recoverable only as that exact original attempt; a new P1
+  stage cannot be issued.
+- Typed APPEND reopens its exact accepted extent parent, with the same
+  stable source scope and an actual prior pack receipt.
+
+All three use the existing journal, preparation and publication CAS.
+The producer's transaction binds its actual Worker incarnation; an
+independent observer must be another currently qualified process. The
+producer freezes the original prefix receipts before sealing the exact
+versioned extent pack. After the producer stage retires, an independent
+observer reopens that pack and the applicable original evidence before publication. The original
+current definition or accepted parent and signed Worker cohort must be
+admitted before issuing write tasks, opening a retained source or issuing
+storage work. These are checked again
+against the durable original publication reservation. A missing, stale or
+mismatched qualification rejects the new write; it never selects P1 as a
+fallback. An empty version-zero table definition may still be allocated
+before its exact source is independently qualified. Historical P1 reads
+continue under their original exact owner. No release is installed by
+default, and source or component tests do not qualify a deployment.
+
+#### Provision an exact source-scoped extent qualification
+
+This is an operator procedure, not a SQL capability for signing releases.
+A new table's identity is allocated when the existing managed definition
+is created, so a previously signed scope for another table cannot qualify
+it. To prepare a direct typed first INSERT:
+
+1. Create only the explicit managed definition shown above, under the
+   original authorized catalog owner. Do not insert rows yet. For an OSS
+   deployment, use only the corresponding independently admitted managed
+   definition route; a typed source implementation is not public OSS
+   CREATE qualification.
+2. An authorized metastore operator can inspect the exact version-zero
+   definition with a read-only, consistent metadata snapshot. The following
+   example uses psql variables already set to the intended catalog, tenant,
+   schema and table. It neither reserves a publication nor modifies metadata.
+
+   ```sql
+   BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+
+   SELECT h.catalog_name, h.catalog_incarnation,
+          d.revision AS catalog_revision, h.tenant_id,
+          h.schema_name, h.table_name, h.table_id,
+          h.dataset_uri, h.generation, h.visible_version, h.row_count,
+          encode(h.schema_sha256, 'hex') AS physical_schema_sha256,
+          d.provider, d.properties ->> 'warehouse' AS managed_warehouse,
+          d.properties ->> 'native.storage.s3.endpoint' AS s3_endpoint,
+          d.properties ->> 'native.storage.s3.region' AS s3_region,
+          d.properties ->> 'native.storage.s3.tls-enabled' AS s3_tls,
+          d.properties ->> 'native.storage.s3.path-style-access' AS s3_path_style,
+          d.properties ->> 'native.storage.oss.endpoint' AS oss_endpoint,
+          d.properties ->> 'native.storage.oss.region' AS oss_region,
+          d.properties ->> 'native.storage.oss.tls-enabled' AS oss_tls,
+          d.properties ->> 'native.storage.oss.path-style-access' AS oss_path_style,
+          d.properties ->> 'native.storage.oss.addressing-mode' AS oss_addressing,
+          d.properties ->> 'native.storage.oss.sse-type' AS oss_sse,
+          d.properties ->> 'native.storage.oss.sse-kms-key-id' AS oss_kms_key_id,
+          (SELECT count(*) FROM managed_source_publications p
+           WHERE p.catalog_name = h.catalog_name
+             AND p.catalog_incarnation = h.catalog_incarnation
+             AND p.tenant_id = h.tenant_id AND p.table_id = h.table_id
+             AND p.generation = h.generation) AS publications
+   FROM managed_source_heads h
+   JOIN catalog_definitions d
+     ON d.name = h.catalog_name
+    AND d.incarnation_id = h.catalog_incarnation AND d.state = 'ACTIVE'
+   WHERE h.catalog_name = :'catalog' AND h.tenant_id = :'tenant'
+     AND h.schema_name = :'schema' AND h.table_name = :'table';
+
+   COMMIT;
+   ```
+
+   Require exactly one Lance definition with visible version, row count and
+   publication count all zero. Observe the original managed warehouse and
+   current catalog revision's nonsecret endpoint, region, TLS and addressing
+   settings. For OSS, also observe its original encryption policy and KMS
+   key identifier when applicable. Do not export credentials or table payloads.
+   A later catalog revision, table generation or replacement identity requires
+   a fresh scope check.
+3. Compute the provider revision scope using the same original route
+   projection as the publication owner. For S3, this is
+   `JdbcSourceNamespace.exactRevisionScope`, using
+   `ObjectLocation.forRoot` with the `managed-source-v2` profile,
+   actual dataset URI, endpoint, region and literal path-style option.
+   For OSS, use the original **write** projection
+   `JdbcSourceNamespace.projectManagedOssWriteLocation`, including
+   `CatalogStorageRoutingContract.originalOssEncryptionOptions`;
+   a read-only OSS route without the original encryption options is not
+   the same identity. These projections do not obtain credentials.
+
+   The separate stable source digest uses the canonical
+   `LanceBlobExtentProfile.sourceScope` domain: SHA-256 over the ASCII
+   domain `pangrova.lance.managed-blob.stable-source.v1` followed by a NUL
+   byte; length-framed UTF-8 catalog and catalog incarnation; the catalog
+   revision as an eight-byte big-endian integer; length-framed UTF-8 tenant
+   and allocated table ID; the generation as an eight-byte big-endian
+   integer; length-framed UTF-8 dataset URI; and the raw 32-byte physical
+   schema and provider revision digests, in that order. A UTF-8 frame uses
+   a four-byte big-endian length followed by its bytes. Use the allocated
+   identity, not the SQL table name. This is a scope calculation only,
+   not independent acceptance or a storage grant.
+4. An external independent authority must supply an actual positive,
+   same-release qualification report and detached Ed25519 signature for
+   `LANCE_BLOB_EXTENT_PACK`, with exactly one
+   `LANCE:S3:BLOB_EXTENT_ABI49_V1:<source-scope-sha256>` or
+   `LANCE:OSS:BLOB_EXTENT_ABI49_V1:<source-scope-sha256>` cohort.
+   Use the existing [signed deployment format](../../configuration/coordinator.md#signed-dataset-deployment),
+   including the installed Coordinator, Worker and Native artifact digests,
+   actual registered capability inventory and independent report digest.
+   A scope report, a capability advertisement, or a test-fixture signature
+   is not sufficient. Do not generate a production acceptance in the
+   Coordinator or Worker.
+5. Install the operator-owned trust key and signed release on the
+   Coordinator with both `--lance-blob-extent-trust-key` and
+   `--lance-blob-extent-release`. Install these same options on at least two
+   independently registered qualified Workers, together with
+   `--lance-blob-extent-coordinator-artifact` pointing to the actual
+   Coordinator artifact. Use absolute paths. The existing verifier checks
+   the signature, exact ABI49 packaged artifacts and registered inventory;
+   the Worker verifies the running artifact at startup. The original
+   dispatch requires distinct eligible Worker identities and rechecks
+   the current qualification.
+6. Recheck the unchanged allocated definition and exact signed cohort
+   before the original first INSERT. The original typed CREATE enrollment,
+   preparation, independent observation and publication CAS establish
+   version 1; retries reconcile the original intent, not a second producer.
+   An unknown outcome retains the original reservation and objects for
+   recovery. Do not force-drop the definition or delete candidate objects
+   to make a retry succeed.
+
+The repository contains the source and formal fixture for this procedure,
+not an externally issued production acceptance. In particular, linked
+Native, actual provider and historical read acceptance are independent
+qualification requirements. Do not enable it using component-only reports.
+The original legacy limits remain exact for historical P1 publications and
+previously issued P1 attempts; new writes do not start a P1 attempt.
+
+A qualified successor reopens the exact accepted parent and only
+root-reachable prior pack references. Discovery and verification reject
+unrelated or missing ancestors, incomplete row frontiers, inconsistent
+partial tails and any exhausted structural or byte budget. At most 128
+ancestor packs may be supplied, and the current and ancestor packs share
+an 8 MiB total byte budget. Each newly sealed pack binds the same source
+scope, next version, current intent, prior pack and exact member receipts.
+Deep lineages that exceed these proof bounds remain rejected.
+
+The signed, source-scoped extent read route is separate from legacy reads.
+It retains the original exact authorization, Worker lease, immutable
+version and object/byte grant. Each scalar read task is limited to 128
+selected partitions and each partition to 256 member proofs; an exhausted
+bound cannot relax the original grant. Public Dataset and SQL use still
+require their corresponding same-revision linked Native and provider
+qualification, including historical reads and cross-Worker recovery. A
+source implementation or component result alone does not qualify a deployment.
+
+Extent-pack retirement is separately disabled by default. After all older Coordinator writers
+have been stopped or isolated and every active writer is from the same release containing the
+shared reserved-pack custody fences, an operator may explicitly supply
+`--lance-blob-extent-retire-homogeneous-writers true` with the existing valid signed
+extent release and source scope. This option records a deployment prerequisite; it does not
+discover or prove the binaries of all other Coordinator processes. Mixed-version write
+deployments are not qualified for extent retirement. Even when enabled, the original table
+maintenance lease, policy, cutoff, independent physical drain, exact immutable receipt and
+all known custody checks remain mandatory. Only a proven unreferenced S3 pack belonging to
+an irreversibly aborted candidate is eligible. Accepted ancestry, OSS and any unknown
+receipt or alias remain held. This does not activate a periodic reclaim or authorize
+external object deletion.
+
+The accepted extent lineage is append-only. Each accepted pack contributes at least one
+new exact data/media member, and later copy-on-write roots retain the original member
+leaf or its authenticated prior link. Thus the current accepted root still depends on
+those ancestor packs even after a separate historical Dataset pin releases. Age and
+release of one pin cannot prove their last reference is gone. The existing bounded
+dependency oracle verifies exact row/member receipt edges and conservatively retains
+the accepted ancestry; it is qualification evidence, not a reclaim grant. An accepted
+pack could become eligible only after a separately supported root replacement actually
+removes its last reference and all original holds and release receipts are proved.
+No such accepted-root replacement is admitted by this append profile.
+
+For historical legacy receipts and exact already-issued P1 recovery, the
+independent candidate observer also records an additive V2 stable-row
+segment commitment in its existing bounded field receipt (distinct from
+Lance's Blob v2 encoding). Each segment covers exactly 256 stable-ID facts,
+except the final partial segment; null and present empty media remain distinct.
+The original producer records the locally reopened count and 32-byte root
+in its existing canonical stage inventory; the independent retained observer
+must reproduce it from the actual provider-qualified payloads. Newly produced
+versions also transfer one bounded content-addressed segment manifest through
+the same original per-member stage and independently verified exact-version
+receipt. Its binary encoding contains only the field ID, row extent, ordered
+segment descriptors and root, not media bytes. It is metadata, not a Lance
+DATA member; it consumes the existing metadata budget and has at most sixteen
+descriptors under the unchanged row cap. No per-row or per-segment metastore
+records are added. The original whole-row V1 seal remains mandatory. APPEND
+independently reopens and verifies the complete retained parent and its original
+V1 seal; if the prior receipt contains the segment root or exact manifest, it
+must match the same inherited payload observations. Previous V1-only and
+root-only receipts remain readable. The original version retirement governs
+its exact metadata manifest along with the original manifest and transaction,
+without releasing inherited DATA or MEDIA. This does not increase the row or
+any byte bound, skip inherited payload reads, or create a new authority or
+lease. It is not a claim of scalable append beyond the original qualified profile.
 
 Enable `worker.native.cache.enabled` and set `worker.native.cache.artifact-path`
 on each Worker that prepares writes. The tenant allowance must fit all elected
@@ -553,7 +780,10 @@ the manifest and reads the exact object version. A later append does not
 change the selected version. A retired publication, replaced table or changed
 enrolled Worker fails the request. Discard any incomplete output and resolve
 the desired retained version again. This read path does not enable public OSS
-writes or SQL `BLOB_SLICE` on OSS.
+writes or SQL `BLOB_SLICE` on OSS. The separately admitted private
+same-parent OSS materialization path uses the current P2 retained source
+and the original qualified OSS Worker lease; it cannot create S3 External
+references or broaden public OSS admission.
 
 #### Copying a managed or inline Blob value
 
@@ -578,9 +808,17 @@ INSERT INTO lake_lance.sales.assets
 SELECT CAST(606 AS BIGINT), BLOB_SLICE('payload', 5, 3);
 ```
 
-Both forms require INSERT on the target and unrestricted SELECT on the
-source field. The server pins the source and verifies the selected bytes
-before publication. Supply columns in table order. Use literals or cast
+Both forms require an already accepted P2 destination, its current signed
+source-scoped role, INSERT on the target and unrestricted SELECT on the
+same current source field. There is no retained-input first-conversion
+fallback. The server checks the destination before pinning or reading
+the source. It retains the original write-owned hold and verifies the
+selected bytes before publication. Detached managed media carries an
+authenticated MEDIA member proof in `payload_member_proof` (field 11),
+against the accepted extent root. An inline value uses the original DATA
+proof and the exact same descriptor carrier receipt; field 11 must be
+absent. Both bind the original accepted parent, field, pack, manifest, held
+source and exact byte range. Supply columns in table order. Use literals or cast
 literals for the remaining values. A column list, FROM, filters and
 multiple slices are unsupported. The whole value or selected range must
 contain 1 to 67,043,328 bytes (64 MiB minus 64 KiB) and fit within a managed
@@ -613,17 +851,21 @@ INSERT INTO lake_lance.sales.assets
 SELECT CAST(909 AS BIGINT), BLOB_SLICE('payload', 8, 3, 23, 70001, 'external');
 ```
 
-The source must belong to the same table, column and current APPEND parent.
-The same size limits, INSERT privilege and unrestricted SELECT on the source
-column apply as for copying. The Worker reads the selected bytes to verify
+The source must belong to the same table, column and current accepted P2
+APPEND parent, with an exact authenticated managed MEDIA receipt. The same
+size limits, INSERT privilege and unrestricted SELECT on the source column
+apply as for copying. The Worker reads the selected bytes to verify
 the range. The SDK writes a new row without copying the payload into another
 media object. An independent Worker checks the physical descriptor and range
 against the original selection before publication.
 
 The descriptor contains a private locator bound to the original S3 receipt.
-Each accepted descendant retains the original object's ownership record
-and exact version after the write pin is released. `read_blob` and client
-media reads use that version even when another object has replaced the
+The successor retains the authenticated inherited member, not a new media
+object or a duplicated membership entry. Each accepted descendant retains
+the original object's ownership record and exact version after the write
+pin is released. Later successors independently verify that inherited
+receipt and resolved descriptor range when reopening an old partial tail.
+`read_blob` and client media reads use that version even when another object has replaced the
 current key. Keep historical S3 versions available. A missing version
 causes the read to fail. A generic SDK reader needs the corresponding
 receipt resolver to read the bytes through this locator.
@@ -672,9 +914,11 @@ The four-argument form of `BLOB_SLICE` copies a whole managed FILE that
 was published by an [exact Stage import](../catalogs/volumes-stages-files.md#stage-import-source-selection).
 Use it in the same single-row `INSERT ... SELECT` position as a Blob slice.
 The source and destination must be separate managed Lance tables on
-versioned S3. The destination must already have a published version. The
-deployment must include the independently signed retained FILE reader and
-the ordinary managed Blob writer.
+versioned S3. The destination must already have an accepted P2 version,
+and the deployment must include its signed extent writer role and the
+independently signed original retained FILE reader. The FILE retains its
+original exact published source identity; it is not relabeled as a typed
+Blob source.
 
 ```sql
 INSERT INTO lake.default.assets

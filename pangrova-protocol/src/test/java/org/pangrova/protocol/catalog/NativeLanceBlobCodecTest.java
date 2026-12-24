@@ -343,7 +343,9 @@ class NativeLanceBlobCodecTest {
                 .setOriginalPlan(plan.toBuilder().setIsNull(true).clearBlobDescriptor()).build();
         assertThat(RetainedBlobReadContract.requireSelection(nil).version()).isEqualTo(snapshot.version());
         for (var invalid : List.of(read.toBuilder().clearDatasetManifestSha256().build(),
-                read.toBuilder().clearOutputSchema().build(), eof.toBuilder().clearPayload().build(),
+                read.toBuilder().clearOutputSchema().build(),
+                read.toBuilder().setExtentRoleSha256(sha("unrelated typed release").getDigest()).build(),
+                eof.toBuilder().clearPayload().build(),
                 read.toBuilder().setRangeOffset(11).build(), nil.toBuilder().setPayload(originalPayload).build(),
                 nil.toBuilder().setRangeOffset(1).build(), read.toBuilder().setSelection(
                         selection.toBuilder().setFieldName("another")).build())) {

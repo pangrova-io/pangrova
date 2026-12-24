@@ -141,8 +141,11 @@ This command builds and installs the current committed SDK wheel as usual.
 It runs the actual `torch.distributed.run` launcher, two ranks with two
 spawned DataLoader workers per rank, a real local Arrow Flight/HTTP fixture,
 and an exact immutable Dataset with disjoint ordinal ranges. It verifies
-each rank's application-confirmed checkpoint and requires that a completed
-restart opens no additional Flight query. It fails when PyTorch is absent
+each rank's application-confirmed checkpoint in the original per-rank
+SQLite CAS and requires that a completed restart opens no additional Flight
+query. It also runs the local rank assignment, exact explicit range,
+old-state rejection, owner fencing and restart regressions against that
+same installed wheel. It fails when PyTorch is absent
 or the test fails; there are no optional skips in the selected qualification.
 No external Coordinator or deployment credentials are required for this
 local fixture. Success is component-level framework integration evidence,

@@ -70,6 +70,7 @@ import java.util.UUID;
 
 /** Optional first-cohort Stage composition; only explicit trusted backend identity enables the surface. */
 final class StageImportRuntime implements AutoCloseable {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(StageImportRuntime.class);
     private static final String BACKEND_PROPERTY = "pangrova.stage-import.managed-backend-sha256";
     private static final String EXACT_CLIENT_PROPERTY = "pangrova.stage-import.exact-client-enabled";
     private static final int POLL_BATCH = 8;
@@ -544,7 +545,16 @@ final class StageImportRuntime implements AutoCloseable {
 
     void poll() {
         StageImportJobService current = serviceForPoll();
-        if (current != null) current.pollOnce();
+        if (current != null) {
+            current.pollOnce();
+            if (current.publicImportEnabled()) {
+                try {
+                    jobs.expireUnsealedIntakes(16);
+                } catch (RuntimeException retry) {
+                    LOG.warn("event=stage_intake_expiration_deferred cause={}", retry.getClass().getSimpleName());
+                }
+            }
+        }
     }
 
     // Let the service own the bounded poll/drain lock without holding the runtime monitor.

@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 from .client import Client, QueryBatchStream, _positive
 from ._arrow_ipc import require_ipc_output, CompleteIpcOutput, write_ipc_batches
+from .dataset_tensor import DatasetVariableTensorLayout, parse_tensor_layouts, parse_variable_tensor_layouts
 from .errors import ProtocolError
 from .models import ResultEndpoint, integer, object_value, text
 from .dataset import (
@@ -36,6 +37,7 @@ from .dataset import (
 )
 
 if TYPE_CHECKING:
+    from numpy import ndarray
     from pyarrow import RecordBatchReader, Schema
 
 _ORDER_VERSION = "artifact-manifest-order-v1"
@@ -149,10 +151,19 @@ def _version_status(catalog: str, schema: str, name: str, version: int, response
                 physical["contractVersion"], physical["planSha256"], physical["maxPageRows"])
         except (TypeError, ValueError) as exc:
             raise ProtocolError("Invalid qualified physical Dataset metadata") from exc
+    tensors = parse_tensor_layouts(response.get("tensorColumns"), columns)
+    variable_tensors = parse_variable_tensor_layouts(response.get("variableTensorColumns"), columns)
+    if len({layout.column for layout in (*tensors, *variable_tensors)}) != len(tensors) + len(variable_tensors):
+        raise ProtocolError("Fixed and variable tensor metadata cannot overlap")
+    if len(tensors) + len(variable_tensors) > 32:
+        raise ProtocolError("Too many immutable tensor layouts")
+    if (tensors or variable_tensors) and (state != "PUBLISHED" or strategy != "SNAPSHOT"):
+        raise ProtocolError("Tensor metadata requires the published snapshot")
     return DatasetVersionStatus(catalog, schema, name, version, state, strategy, capability, manifest,
                                 schema_digest, columns, retention, sources,
                                 row_count=rows, order_version=order, generation=generation, job_id=job,
-                                physical_read=descriptor)
+                                physical_read=descriptor, tensor_columns=tensors,
+                                variable_tensor_columns=variable_tensors)
 
 
 def _published(client: Client, catalog: str, schema: str, name: str, version: int) -> DatasetVersionStatus:
@@ -169,7 +180,7 @@ def _snapshot_manifest(status: DatasetVersionStatus) -> SnapshotDatasetManifest:
         raise ProtocolError("Published snapshot lacks its immutable manifest")
     manifest = SnapshotDatasetManifest(status.catalog, status.schema, status.name, status.version,
         status.manifest_sha256, status.schema_sha256, status.columns, status.retention_until_epoch_ms,
-        status.source_versions, status.physical_read)
+        status.source_versions, status.physical_read, status.tensor_columns, status.variable_tensor_columns)
     _check_expiry(manifest.retention_until)
     return manifest
 
@@ -187,13 +198,23 @@ def _materialized_manifest(status: DatasetVersionStatus) -> MaterializedDatasetM
 
 
 def get_dataset_manifest(client: Client, catalog: str, schema: str, name: str,
-                         version: int) -> SnapshotDatasetManifest | MaterializedDatasetManifest:
+                         version: int, *, timeout: float | None = None
+                         ) -> SnapshotDatasetManifest | MaterializedDatasetManifest:
     """Discover the exact immutable publication, including its canonical source version vector.
 
     Returns the actual operation-specific manifest; it never interprets snapshot SQL as an
     ordered range or fabricates a row count.
     """
-    status = _published(client, catalog, schema, name, version)
+    if timeout is None:
+        status = _published(client, catalog, schema, name, version)
+    else:
+        deadline = _dataset_deadline(timeout)
+        _, response = client._request_json("GET", _version_path(catalog, schema, name, version),
+                                           timeout=_remaining_timeout(deadline))
+        status = _version_status(catalog, schema, name, version, response)
+        if status.state != "PUBLISHED":
+            raise ProtocolError("Dataset version is not published")
+        _remaining_timeout(deadline)
     if status.read_strategy == "SNAPSHOT":
         return _snapshot_manifest(status)
     return _materialized_manifest(status)
@@ -582,11 +603,18 @@ def iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRan
 
 @contextmanager
 def _iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRangeRequest,
-                        deadline: float | None):
+                        deadline: float | None, max_pages: int | None = None):
+    if max_pages is not None and (type(max_pages) is not int or max_pages < 1):
+        raise ValueError("Dataset page budget must be positive")
+
     def batches():
         position = request.start
         schema = None
+        pages = 0
         while position < request.stop:
+            if max_pages is not None and pages >= max_pages:
+                raise DatasetReadError("Dataset logical page budget exhausted")
+            pages += 1
             with _open_planned_page(client_factory, replace(request, start=position), deadline) as session:
                 # Flight fixes the schema within a stream. Compare the first
                 # batch of each new nonempty admitted page, not every row or
@@ -654,7 +682,7 @@ def export_logical_dataset_range_arrow_ipc(client_factory: Callable[[], Client],
 @contextmanager
 def iter_dataset_batches(client_factory: Callable[[], Client],
                          selection: SnapshotDatasetManifest | DatasetRangeRequest, *,
-                         timeout: float | None = None
+                         timeout: float | None = None, max_pages: int | None = None
                          ) -> Iterator[Iterator[tuple[int | None, int | None, RecordBatch]]]:
     """Supply Arrow batches to framework-owned consumers using the exact published read contract.
 
@@ -664,8 +692,10 @@ def iter_dataset_batches(client_factory: Callable[[], Client],
     The consumer owns distribution, training, transformation and checkpoint persistence.
     """
     deadline = _dataset_deadline(timeout)
+    if max_pages is not None and (type(max_pages) is not int or max_pages < 1):
+        raise ValueError("Dataset page budget must be positive")
     if isinstance(selection, DatasetRangeRequest):
-        with _iter_dataset_range(client_factory, selection, deadline) as stream:
+        with _iter_dataset_range(client_factory, selection, deadline, max_pages) as stream:
             yield stream
         return
     if not isinstance(selection, SnapshotDatasetManifest):
@@ -682,6 +712,98 @@ def iter_dataset_batches(client_factory: Callable[[], Client],
 
             with closing(batches()) as converted:
                 yield converted
+
+
+
+@contextmanager
+def iter_dataset_tensor_batches(client_factory: Callable[[], Client], manifest: SnapshotDatasetManifest,
+                                *, timeout: float | None = None
+                                ) -> Iterator[Iterator[tuple[int | None, int | None,
+                                                           dict[str, tuple[ndarray | None, ...]]]]]:
+    """Borrow typed, readonly tensor views from the existing authenticated Dataset batch stream."""
+    if not isinstance(manifest, SnapshotDatasetManifest) or not manifest.tensor_columns:
+        raise ValueError("An original snapshot manifest with fixed Tensor columns is required")
+    from pyarrow.types import is_binary, is_large_binary
+
+    deadline = _dataset_deadline(timeout)
+    with client_factory() as client:
+        identity = (manifest.catalog, manifest.schema, manifest.name, manifest.version)
+        _, response = client._request_json("GET", _version_path(*identity), timeout=_remaining_timeout(deadline))
+        current = _snapshot_manifest(_version_status(*identity, response))
+        if manifest != current:
+            raise ProtocolError("Tensor schema differs from the exact published Dataset manifest")
+        with _open_snapshot_dataset(client, manifest, deadline) as stream:
+            positions = {layout.column: stream.schema.get_field_index(layout.column)
+                         for layout in manifest.tensor_columns}
+            for pos in positions.values():
+                if pos < 0 or not (is_binary(stream.schema.field(pos).type)
+                                   or is_large_binary(stream.schema.field(pos).type)):
+                    raise ProtocolError("Tensor Dataset output is not the original Arrow binary field")
+
+            def views():
+                for batch in stream:
+                    columns = {}
+                    for layout in manifest.tensor_columns:
+                        field = batch.column(positions[layout.column])
+                        columns[layout.column] = tuple(
+                            layout.view(memoryview(scalar.as_buffer()) if scalar.is_valid else None)
+                            for scalar in field)
+                    yield None, None, columns
+
+            with closing(views()) as batches:
+                yield batches
+
+@contextmanager
+def iter_dataset_variable_tensor_batches(
+    client_factory: Callable[[], Client], manifest: SnapshotDatasetManifest,
+    layouts: tuple[DatasetVariableTensorLayout, ...] | None = None, *, timeout: float | None = None,
+) -> Iterator[Iterator[dict[str, tuple[ndarray | None, ...]]]]:
+    """Borrow binary and per-row shape columns under the exact published, immutable snapshot layout."""
+    from pyarrow.types import is_binary, is_fixed_size_list, is_int32, is_large_binary, is_large_list, is_list
+
+    if not isinstance(manifest, SnapshotDatasetManifest) or not manifest.variable_tensor_columns:
+        raise ValueError("Variable tensors require original published snapshot metadata")
+    if layouts is not None and layouts != manifest.variable_tensor_columns:
+        raise ValueError("Caller variable tensor layouts differ from the original published metadata")
+    layouts = manifest.variable_tensor_columns
+    deadline = _dataset_deadline(timeout)
+    with client_factory() as client:
+        identity = (manifest.catalog, manifest.schema, manifest.name, manifest.version)
+        _, response = client._request_json("GET", _version_path(*identity), timeout=_remaining_timeout(deadline))
+        if manifest != _snapshot_manifest(_version_status(*identity, response)):
+            raise ProtocolError("Variable tensor schema differs from the exact published Dataset manifest")
+        with _open_snapshot_dataset(client, manifest, deadline) as stream:
+            pairs = []
+            for layout in layouts:
+                value_pos = stream.schema.get_field_index(layout.column)
+                shape_pos = stream.schema.get_field_index(layout.shape_column)
+                value_type = stream.schema.field(value_pos).type
+                shape_type = stream.schema.field(shape_pos).type
+                if (not (is_binary(value_type) or is_large_binary(value_type))
+                        or not (is_list(shape_type) or is_large_list(shape_type) or is_fixed_size_list(shape_type))
+                        or not is_int32(shape_type.value_type)
+                        or (is_fixed_size_list(shape_type) and shape_type.list_size != len(layout.axes))):
+                    raise ProtocolError("Variable tensor requires Arrow binary and matching integer-list shape")
+                pairs.append((layout, value_pos, shape_pos))
+
+            def views():
+                for batch in stream:
+                    columns = {}
+                    for layout, value_pos, shape_pos in pairs:
+                        data = []
+                        for value, shape in zip(batch.column(value_pos), batch.column(shape_pos), strict=True):
+                            dimensions = None
+                            if shape.is_valid:
+                                if len(shape.values) != len(layout.axes):
+                                    raise ProtocolError("Variable tensor shape rank differs from its named axes")
+                                dimensions = tuple(shape.values.to_pylist())
+                            data.append(layout.view(memoryview(value.as_buffer()) if value.is_valid else None,
+                                                    dimensions))
+                        columns[layout.column] = tuple(data)
+                    yield columns
+
+            with closing(views()) as batches:
+                yield batches
 
 
 def _ordered_reader_batches(first: RecordBatch, stream) -> Iterator[RecordBatch]:

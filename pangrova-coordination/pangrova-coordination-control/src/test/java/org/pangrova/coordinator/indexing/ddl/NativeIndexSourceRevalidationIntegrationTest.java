@@ -265,7 +265,9 @@ class NativeIndexSourceRevalidationIntegrationTest {
             compilation.execute(session, scoped -> {
                 var metadata = deployment.queryCatalog(scoped).metadata();
                 var selected = NativeIndexBuildSource.select(TABLE, snapshot, scoped, metadata);
-                var inventory = metadata.getIndexSupport().orElseThrow().selectedScalarFiles(selected).orElseThrow();
+                var inventory = metadata
+                        .getScopedIndexSupport(scoped)
+                        .orElseThrow().selectedScalarFiles(selected).orElseThrow();
                 var expected = inventory.stream().collect(Collectors.toUnmodifiableMap(
                         SnapshotDataFile::path,
                         SnapshotDataFile::sizeBytes));

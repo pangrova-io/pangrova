@@ -114,7 +114,7 @@ typedef struct LanceCBlobStageInfo {
 typedef struct LanceCBlobStageMember {
   const uint8_t* path; /* borrowed until close, UTF-8, not NUL-terminated */
   size_t path_len;
-  uint32_t role; /* 1 manifest, 2 transaction, 3 data, 4 media */
+  uint32_t role; /* 1 manifest, 2 transaction, 3 data, 4 media, 5 segment, 6 extent pack */
   uint64_t size;
   uint8_t sha256[32];
 } LanceCBlobStageMember;
@@ -122,6 +122,9 @@ typedef struct LanceCBlobStageMember {
  * slot, not its release callback after return. Returns NULL on failure. */
 LanceCBlobStage* lance_ffi_blob_stage_create(struct ArrowArrayStream* stream,
     const LanceCBlobStageOptions* options, LanceCBlobStageInfo* info);
+LanceCBlobStage* lance_ffi_blob_stage_create_extent(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const uint8_t* request, size_t request_len,
+    const uint8_t* catalog, size_t catalog_len, const char* dataset_uri, LanceCBlobStageInfo* info);
 LanceCBlobStage* lance_ffi_blob_stage_append(struct ArrowArrayStream* stream,
     const LanceCBlobStageOptions* options, const LanceCStorage* storage,
     const uint8_t* base, size_t base_len, uint64_t deadline, LanceCBlobStageInfo* info);
@@ -131,9 +134,29 @@ LanceCBlobStage* lance_ffi_blob_stage_append_retained(struct ArrowArrayStream* s
     const LanceCBlobStageOptions* options, const LanceCStorage* storage,
     const uint8_t* base, size_t base_len, const uint8_t* media, size_t media_len,
     uint64_t deadline, LanceCBlobStageInfo* info);
+/* Explicit bounded first legacy conversion; same exact original parent. */
+LanceCBlobStage* lance_ffi_blob_stage_append_extent_migration(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const LanceCStorage* storage,
+    const uint8_t* base, size_t base_len, uint64_t deadline, LanceCBlobStageInfo* info);
+/* Explicit typed successor: original accepted metadata, sparse tail and ancestor witness. */
+LanceCBlobStage* lance_ffi_blob_stage_append_extent_successor(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const LanceCStorage* storage,
+    const uint8_t* base, size_t base_len, const uint8_t* witness, size_t witness_len,
+    uint64_t deadline, LanceCBlobStageInfo* info);
+/* Same original typed successor, with explicit held detached MEDIA copy. */
+LanceCBlobStage* lance_ffi_blob_stage_append_extent_successor_retained(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const LanceCStorage* storage,
+    const uint8_t* base, size_t base_len, const uint8_t* witness, size_t witness_len,
+    const uint8_t* media, size_t media_len, uint64_t deadline, LanceCBlobStageInfo* info);
 /* Read one stable SDK field ID from sealed schema order. No borrowed
  * array or caller-supplied field name crosses the ABI. */
 int32_t lance_ffi_blob_stage_field_id(const LanceCBlobStage* stage, uint32_t ordinal, int32_t* field_id);
+/* Original stable field's sealed segment count and exactly 32 root bytes. */
+int32_t lance_ffi_blob_stage_field_segment_seal(const LanceCBlobStage* stage, uint32_t ordinal,
+    uint32_t* segment_count, uint8_t* root_sha256);
+/* Additional original V3 root corroboration, never a larger row/profile grant. */
+int32_t lance_ffi_blob_stage_field_tree_seal(const LanceCBlobStage* stage, uint32_t ordinal,
+    uint32_t* peak_count, uint8_t* root_sha256);
 int32_t lance_ffi_blob_stage_member(const LanceCBlobStage* stage, uint32_t ordinal,
     LanceCBlobStageMember* member);
 /* Reads exactly 1..65536 bytes. No caller-supplied path is opened. */
@@ -146,7 +169,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 47u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 49u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -159,6 +182,14 @@ typedef enum LanceWriteOperation {
 
 /** Owned bytes returned by the FFI. Release exactly once with buffer_free. */
 typedef PangrovaFsBuffer LanceCBuffer;
+/* Original local P2 stage initial/terminal canonical inventory. Finalization
+ * only consumes the durable verified receipt cohort, never a provider write. */
+int32_t lance_ffi_blob_stage_extent_inventory(const LanceCBlobStage* stage, LanceCBuffer* out);
+int32_t lance_ffi_blob_stage_finalize_extent(LanceCBlobStage* stage,
+    const uint8_t* request, size_t request_len, LanceCBuffer* out);
+int32_t lance_ffi_blob_stage_observe_extent(const LanceCBlobStage* stage,
+    const uint8_t* request, size_t request_len, LanceCBuffer* out);
+
 
 /* Private original event-table authority. The accepted catalog manifest
  * is frozen. All input rows come from one already journaled stage receipt;
@@ -1020,6 +1051,10 @@ int32_t lance_ffi_observe_row_deletion(
 
 /** Private bounded canonical Blob descriptor plan and exact range read.
  * Each call returns only after its original selected provider task joins. */
+/* Original exact selected extent-member proof, no data/payload grant. */
+int32_t lance_ffi_blob_extent_proof(const LanceCStorage* storage, const uint8_t* bytes, size_t len, LanceCBuffer* out);
+int32_t lance_ffi_blob_extent_proof_from_joined(const uint8_t* bytes, size_t len,
+    LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out);
 int32_t lance_ffi_blob_plan(
     const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
 int32_t lance_ffi_blob_read(
@@ -1043,6 +1078,18 @@ int32_t lance_ffi_oss_blob_observe_candidate_from_joined(const uint8_t* request_
 LanceCBlobStage* lance_ffi_blob_stage_append_from_joined(struct ArrowArrayStream* stream,
     const LanceCBlobStageOptions* options, const uint8_t* parent_proof, size_t parent_len,
     LanceCJoinedReadOwner* parent_owners, size_t parent_count, uint64_t deadline_epoch_ms, LanceCBlobStageInfo* info);
+/* Explicit bounded first conversion with the same original joined OSS readers. */
+LanceCBlobStage* lance_ffi_blob_stage_append_extent_migration_from_joined(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const uint8_t* parent_proof, size_t parent_len,
+    LanceCJoinedReadOwner* parent_owners, size_t parent_count, uint64_t deadline_epoch_ms, LanceCBlobStageInfo* info);
+LanceCBlobStage* lance_ffi_blob_stage_append_extent_successor_from_joined(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const uint8_t* base, size_t base_len,
+    const uint8_t* witness, size_t witness_len, LanceCJoinedReadOwner* parent_owners,
+    size_t parent_count, uint64_t deadline_epoch_ms, LanceCBlobStageInfo* info);
+LanceCBlobStage* lance_ffi_blob_stage_append_extent_successor_retained_from_joined(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const uint8_t* base, size_t base_len,
+    const uint8_t* witness, size_t witness_len, const uint8_t* media, size_t media_len,
+    LanceCJoinedReadOwner* owners, size_t count, uint64_t deadline, LanceCBlobStageInfo* info);
 /** Independent APPEND observation; two finite exact rosters share the original host read lease. */
 int32_t lance_ffi_oss_blob_observe_append_from_joined(const uint8_t* request_bytes, size_t request_len,
     LanceCJoinedReadOwner* parent_owners, size_t parent_count,

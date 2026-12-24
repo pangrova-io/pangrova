@@ -57,6 +57,7 @@ public final class OrdinaryFileCustodyExchange {
     private final RealtimeEventProof eventProof;
     private final RealtimeHistoryReadProof historyReadProof;
     private final RetainedBlobReadProof retainedBlobReadProof;
+    private final GeneratedInputWitnessReadProof generatedInputWitnessReadProof;
     private final java.util.function.Consumer<LanceOfficialIndexCommandProof> jointOfficialIndexProof;
 
     @FunctionalInterface
@@ -129,10 +130,22 @@ public final class OrdinaryFileCustodyExchange {
             RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof,
             RealtimeHistoryReadProof historyReadProof, RetainedBlobReadProof retainedBlobReadProof,
             java.util.function.Consumer<LanceOfficialIndexCommandProof> jointOfficialIndexProof) {
+        this(tasks, writes, authorities, completion, acknowledgementRetention, eventExchange, eventProof,
+                new IndependentReadProofs(historyReadProof, retainedBlobReadProof, null), jointOfficialIndexProof);
+    }
+
+    /** Separate independently enrolled generated input witness proof on the existing transport. */
+    public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
+            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
+            Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
+            RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof,
+            IndependentReadProofs readProofs,
+            java.util.function.Consumer<LanceOfficialIndexCommandProof> jointOfficialIndexProof) {
+        this.generatedInputWitnessReadProof = readProofs.generatedInputWitness();
         this.jointOfficialIndexProof = jointOfficialIndexProof;
         this.eventProof = eventProof;
-        this.historyReadProof = historyReadProof;
-        this.retainedBlobReadProof = retainedBlobReadProof;
+        this.historyReadProof = readProofs.history();
+        this.retainedBlobReadProof = readProofs.retainedBlob();
         this.tasks = Objects.requireNonNull(tasks);
         this.originalFileForTask = Objects.requireNonNull(writes)::originalOrdinaryFile;
         this.authorities = Objects.requireNonNull(authorities);
@@ -149,6 +162,16 @@ public final class OrdinaryFileCustodyExchange {
 
     @FunctionalInterface
     public interface RetainedBlobReadProof {
+        TaskFileCustodyReply require(WorkerExecutionIdentity peer, TaskFileCustodyRequest proof,
+                TaskRequest retained);
+    }
+
+    /** Explicit, independent read-only role ports; no role can stand in for another. */
+    public record IndependentReadProofs(RealtimeHistoryReadProof history, RetainedBlobReadProof retainedBlob,
+            GeneratedInputWitnessReadProof generatedInputWitness) {}
+
+    @FunctionalInterface
+    public interface GeneratedInputWitnessReadProof {
         TaskFileCustodyReply require(WorkerExecutionIdentity peer, TaskFileCustodyRequest proof,
                 TaskRequest retained);
     }
@@ -203,6 +226,23 @@ public final class OrdinaryFileCustodyExchange {
         return command;
     }
 
+    private TaskFileCustodyReply applyGeneratedInputWitness(
+            WorkerExecutionIdentity authenticatedWorker, TaskFileCustodyRequest request) {
+        org.pangrova.protocol.rest.task.GeneratedInputWitnessProofWire.require(request);
+        if (generatedInputWitnessReadProof == null) {
+            throw new IllegalStateException("Original generated witness read is not enrolled");
+        }
+        var original = tasks.apply(request.getTaskId());
+        if (original == null || !authenticatedWorker.toProto().equals(
+                original.taskRequest().getAttempt().getWorkerExecutionIdentity())
+                || !request.getOriginalSealSha256().equals(
+                        org.pangrova.protocol.rest.task.RetainedBlobResultProofWire.taskSealSha256(
+                                original.taskRequest()))) {
+            throw new IllegalStateException("Original generated witness read has no matching entered task");
+        }
+        return generatedInputWitnessReadProof.require(authenticatedWorker, request, original.taskRequest());
+    }
+
     /** Resolve the retained original task and transact its one existing slot for this authenticated Worker. */
     public TaskFileCustodyReply apply(WorkerExecutionIdentity authenticatedWorker, TaskFileCustodyRequest request) {
         Objects.requireNonNull(authenticatedWorker);
@@ -212,6 +252,9 @@ public final class OrdinaryFileCustodyExchange {
                 throw new IllegalStateException("Original retained history read is not enrolled");
             }
             return historyReadProof.require(authenticatedWorker, request, original.taskRequest());
+        }
+        if (request.getRole() == TaskFileCustodyRequest.Role.GENERATED_INPUT_WITNESS_READ) {
+            return applyGeneratedInputWitness(authenticatedWorker, request);
         }
         if (request.getRole() == TaskFileCustodyRequest.Role.RETAINED_BLOB_RESULT) {
             org.pangrova.protocol.rest.task.RetainedBlobResultProofWire.require(request);
@@ -227,7 +270,8 @@ public final class OrdinaryFileCustodyExchange {
                     .apply(authenticatedWorker, request);
         }
         if (request.hasRealtimeEventFragment() || !request.getEventReservationId().isEmpty()
-                || request.hasReserveEvent() || request.hasProveRetainedBlobResult()) {
+                || request.hasReserveEvent() || request.hasProveRetainedBlobResult()
+                || request.hasProveGeneratedInputWitness()) {
             throw new IllegalArgumentException("Ordinary file custody cannot carry event staging metadata");
         }
         if (acknowledgementRetention != null

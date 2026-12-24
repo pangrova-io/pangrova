@@ -60,7 +60,14 @@ public final class PangrovaWorkerMain {
             var retainedStageFile = RetainedStageFileWorkerReleaseDeployment.load(
                     args, pangrovaConfig, config.fileStorageConfig());
             var nativeIndexWrite = WorkerNativeIndexOutputDeployment.load(args, config.workerId());
+            var generatedValuesWrite = WorkerGeneratedValuesOutputDeployment.load(args, config.workerId());
             var nativeIndexRead = WorkerNativeIndexReadDeployment.load(args, config.workerId());
+            var generatedValuesRead = WorkerGeneratedValuesReadDeployment.load(args, config.workerId());
+            var generatedInputWitness = WorkerGeneratedInputWitnessDeployment.load(args, config.workerId());
+            var generatedInputWitnessVersioned = WorkerGeneratedInputWitnessVersionedDeployment.load(
+                    args, config.workerId());
+            org.pangrova.server.bootstrap.GeneratedInputWitnessVersionedDeployment.requireExclusivePrivateMode(
+                    generatedInputWitness.isPresent(), generatedInputWitnessVersioned.isPresent());
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
             try {
                 var datasets = WorkerDatasetReleaseDeployment.loadForStartup(args,
@@ -89,6 +96,13 @@ public final class PangrovaWorkerMain {
                 }
                 datasets.blobFlightEnrollment(config.workerId())
                         .ifPresent(bootstrap::installQualifiedRetainedBlobFlight);
+                WorkerBlobExtentReleaseDeployment.load(args, workerArtifact)
+                        .ifPresent(bootstrap::installQualifiedBlobExtent);
+                datasets.tensorEnrollment().ifPresent(bootstrap::installQualifiedOriginalOssTensorRead);
+                VerifiedRoleDeployment.icebergOssGeneratedSourceWorker(args, workerArtifact)
+                        .ifPresent(bootstrap::installQualifiedIcebergOssGeneratedSource);
+                datasets.typedOssTargetEnrollment(config.workerId())
+                        .ifPresent(bootstrap::installQualifiedTypedOssTarget);
                 exactStage.ifPresent(role -> role.install(bootstrap));
                 retainedStageFile.ifPresent(bootstrap::installQualifiedRetainedStageFileRead);
                 datasets.paimonSnapshotHistory().map(PangrovaWorkerMain::paimonSnapshotHistoryQualification)
@@ -106,7 +120,11 @@ public final class PangrovaWorkerMain {
                 datasets.icebergMixedRead().map(PangrovaWorkerMain::icebergMixedReadQualification)
                         .ifPresent(bootstrap::installQualifiedIcebergMixedRead);
                 nativeIndexWrite.ifPresent(bootstrap::installQualifiedNativeIndexWrite);
+                generatedValuesWrite.ifPresent(bootstrap::installQualifiedGeneratedValuesWrite);
                 nativeIndexRead.ifPresent(bootstrap::installQualifiedNativeIndexRead);
+                generatedValuesRead.ifPresent(bootstrap::installQualifiedGeneratedValuesRead);
+                generatedInputWitness.ifPresent(bootstrap::installQualifiedGeneratedInputWitness);
+                generatedInputWitnessVersioned.ifPresent(bootstrap::installQualifiedGeneratedInputWitnessVersioned);
                 Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
                 bootstrap.start();
             } catch (Exception | Error failure) {

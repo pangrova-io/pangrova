@@ -179,6 +179,7 @@ pub(crate) async fn select_rows(
         _ => return Err("Row selection requires an explicit bounded predicate".into()),
     };
     let receipts = selection.receipts.as_ref().ok_or("Missing original row selection receipts")?;
+    crate::table::managed_reference::require_legacy_receipts(receipts)?;
     if receipts.manifest.as_ref() != Some(manifest)
         || receipts.objects.len() > MAX_PARTITION_REQUIREMENTS
         || receipts.complete_data_objects != receipts.objects.len() as u64

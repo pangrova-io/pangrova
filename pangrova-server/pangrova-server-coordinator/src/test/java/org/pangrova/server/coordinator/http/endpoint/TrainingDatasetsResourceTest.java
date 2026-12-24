@@ -4,6 +4,7 @@ import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.Test;
+import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation.Action;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
@@ -35,6 +36,142 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TrainingDatasetsResourceTest {
+
+    @Test
+    void annotationEventRequiresAnExactAnchorAndNeverAcceptsAnActorFromTheCallerBody() {
+        var request = JsonMapperFactory.create().createObjectNode()
+                .put("eventId", "1d121460-d041-4244-a27a-33c5407136b3")
+                .put("annotationId", "eb14b672-d704-4af8-b107-3abde6cb66d8")
+                .putNull("predecessor").put("action", "SUBMIT").put("annotationSha256", "a".repeat(64));
+        var target = request.putObject("target").put("manifestSha256", "b".repeat(64))
+                .put("mediaRootSha256", "c".repeat(64)).put("memberId", "相机-1")
+                .put("offset", 4_294_967_296L).put("length", 2).put("taxonomySha256", "d".repeat(64));
+        var parsed = TrainingDatasetsResource.parseExternalMediaAnnotation(request);
+        assertThat(parsed.action()).isEqualTo(Action.SUBMIT);
+        assertThat(parsed.target().memberId()).isEqualTo("相机-1");
+        assertThat(parsed.target().offset()).isEqualTo(4_294_967_296L);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaAnnotation(
+                request.deepCopy().put("actor", "another-user"))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaAnnotation(
+                request.deepCopy().put("action", "APPROVE"))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaAnnotation(
+                request.deepCopy().put("annotationId", "0-0-0-0-0"))).isInstanceOf(IllegalArgumentException.class);
+        var current = "1f586201-b862-4172-809f-870c204436eb";
+        var historical = "2c80fb24-75da-45a6-b8df-ff2d651cb618";
+        var withdraw = request.deepCopy().put("action", "WITHDRAW").put("predecessor", current)
+                .put("withdrawalOf", historical);
+        assertThat(TrainingDatasetsResource.parseExternalMediaAnnotation(withdraw).withdrawalOf().toString())
+                .isEqualTo(historical);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaAnnotation(
+                withdraw.deepCopy().put("withdrawalOf", current))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaAnnotation(
+                withdraw.deepCopy().put("action", "APPROVE"))).isInstanceOf(IllegalArgumentException.class);
+        target.put("objectPath", "hidden");
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaAnnotation(request))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void externalMediaRequestRequiresExactRootsAndABoundedWindow() throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var request = mapper.createObjectNode().put("manifestSha256", "a".repeat(64))
+                .put("mediaRootSha256", "b".repeat(64)).put("memberId", "sample").put("offset", 10L).put("length", 11);
+        var parsed = TrainingDatasetsResource.parseExternalMediaWindow(request);
+        assertThat(parsed.memberId()).isEqualTo("sample");
+        assertThat(parsed.window().offset()).isEqualTo(10);
+        assertThat(parsed.window().length()).isEqualTo(11);
+        var oversize = request.deepCopy().put("length", 65537);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaWindow(oversize))
+                .isInstanceOf(IllegalArgumentException.class);
+        var foreignObject = request.deepCopy().put("objectKey", "x");
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaWindow(foreignObject))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void batchMediaKeepsOriginalMemberAndRejectsForeignCoordinatesAndDuplicateGlobalIds() {
+        var mapper = JsonMapperFactory.create();
+        var request = mapper.createObjectNode().put("manifestSha256", "a".repeat(64))
+                .put("mediaRootSha256", "b".repeat(64));
+        var windows = request.putArray("windows");
+        var original = windows.addObject().put("memberId", "cam").put("requestId", "frame-2")
+                .put("offset", 10L).put("length", 11);
+        var parsed = TrainingDatasetsResource.parseExternalMediaWindows(request);
+        assertThat(parsed.windows()).singleElement().satisfies(window -> {
+            assertThat(window.memberId()).isEqualTo("cam");
+            assertThat(window.request().requestId()).isEqualTo("frame-2");
+            assertThat(window.request().window().length()).isEqualTo(11);
+        });
+        windows.add(original.deepCopy().put("memberId", "other-cam"));
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaWindows(request))
+                .hasMessageContaining("Duplicate");
+        windows.remove(1);
+        original.put("objectKey", "not-a-client-coordinate");
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaWindows(request))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void binaryMediaEnvelopeHasBoundedReceiptsAndOriginalUnsignedBytes() throws Exception {
+        byte[] sample = {(byte) 0xff, 0, 13, 10};
+        var selected = new org.pangrova.coordinator.feature.DatasetExternalMediaWindowBatch.SelectedPart("cam",
+                new org.pangrova.coordinator.feature.DatasetExternalMediaWindowBatch.Part(
+                        "frame", 4_294_967_298L, sample.length, sample, Sha256Digests.sha256Hex(sample), "complete"));
+        var result = new TrainingDatasetReadService.ExternalMediaWindows("a".repeat(64),
+                "b".repeat(64), List.of(selected));
+        var envelope = DatasetMediaWindowEnvelope.create(result);
+        var output = new java.io.ByteArrayOutputStream();
+        envelope.output().write(output);
+        byte[] encoded = output.toByteArray();
+        assertThat(envelope.length()).isEqualTo(encoded.length);
+        var source = new java.io.DataInputStream(new java.io.ByteArrayInputStream(encoded));
+        assertThat(source.readNBytes(8)).isEqualTo("PGMW0001".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        int size = source.readInt();
+        var receipt = JsonMapperFactory.create().readTree(source.readNBytes(size));
+        assertThat(receipt.path("manifestSha256").textValue()).isEqualTo("a".repeat(64));
+        assertThat(receipt.path("windows").get(0).path("offset").longValue()).isEqualTo(4_294_967_298L);
+        assertThat(receipt.path("windows").get(0).path("memberId").textValue()).isEqualTo("cam");
+        assertThat(receipt.path("windows").get(0).has("data")).isFalse();
+        assertThat(source.readNBytes(sample.length)).isEqualTo(sample);
+        assertThat(source.read()).isEqualTo(-1);
+    }
+
+    @Test
+    void qualityResponseCarriesOnlyPassingMetadataAndNeverCachesIt() throws Exception {
+        var decision = new org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision(
+                "dataset-media-exact-v1", "b".repeat(64), "c".repeat(64), "d".repeat(64),
+                List.of("TRAINING"), java.util.Map.of("TRAIN", 2));
+        var response = TrainingDatasetsResource.externalMediaQualityResponse("a".repeat(64), Optional.of(decision));
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(response.getHeaderString("Cache-Control")).contains("no-store");
+        var payload = JsonMapperFactory.create().valueToTree(response.getEntity());
+        assertThat(payload.path("manifestSha256").textValue()).isEqualTo("a".repeat(64));
+        assertThat(payload.path("decision").path("proofRootSha256").textValue()).isEqualTo("c".repeat(64));
+        assertThat(payload.path("decision").path("splitCounts").path("TRAIN").intValue()).isEqualTo(2);
+        assertThat(payload.path("decision").has("objectKey")).isFalse();
+        assertThat(payload.path("decision").has("similarityEvidence")).isFalse();
+        assertThat(payload.path("decision").has("sliceDigestsSha256")).isFalse();
+
+        var evidence = new org.pangrova.ai.control.feature.DatasetSimilarityReviewEvidence(
+                "1".repeat(64), "2".repeat(64), "review-1", "COSINE_DISTANCE_PPM", 250_000, List.of("AUDIO", "TEXT"));
+        var reviewed = new org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision(
+                decision.algorithm(), decision.definitionSha256(), decision.proofRootSha256(), decision.policySha256(),
+                decision.allowedUses(), decision.splitCounts(), evidence).withSliceDigests("3".repeat(64));
+        var reviewedResponse = TrainingDatasetsResource.externalMediaQualityResponse("a".repeat(64),
+                Optional.of(reviewed));
+        assertThat(reviewedResponse.getHeaderString("Cache-Control")).contains("no-store");
+        var reviewedDecision = JsonMapperFactory.create().valueToTree(reviewedResponse.getEntity()).path("decision");
+        assertThat(reviewedDecision.path("sliceDigestsSha256").textValue()).isEqualTo("3".repeat(64));
+        var reviewPayload = reviewedDecision.path("similarityEvidence");
+        assertThat(reviewPayload.path("modelSha256").textValue()).isEqualTo("1".repeat(64));
+        assertThat(reviewPayload.path("modalities")).hasSize(2);
+
+
+        var absent = TrainingDatasetsResource.externalMediaQualityResponse("a".repeat(64), Optional.empty());
+        assertThat(absent.getStatus()).isEqualTo(404);
+        assertThat(absent.getHeaderString("Cache-Control")).contains("no-store");
+        assertThat(absent.hasEntity()).isFalse();
+    }
 
     @Test
     void backgroundMergeRequiresOneExplicitBoundedKeyAndPreference() {
@@ -518,6 +655,28 @@ class TrainingDatasetsResourceTest {
                 "DEFINED", null, null, "a".repeat(64), List.of("id"), null,
                 null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", List.of(), null))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void fixedTensorMetadataContainsOnlyThePublishedLogicalLayout() throws Exception {
+        var source = new SourceVersion("lake.raw.samples", "ICEBERG", "1");
+        var tensor = new org.pangrova.coordinator.feature.TrainingDatasetTensorLayout(
+                "depth", "uint16", List.of(2, 3), List.of("height", "width"), "big", "mm", 12);
+        var metadata = new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
+                "PUBLISHED", null, "a".repeat(64), "b".repeat(64), List.of("depth"), null,
+                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", List.of(source), null, null,
+                List.of(tensor), List.of());
+        var mapper = JsonMapperFactory.create();
+        var tree = mapper.readTree(mapper.writeValueAsBytes(metadata));
+        assertThat(tree.path("tensorColumns")).isEqualTo(mapper.readTree("""
+                [{"column":"depth","dtype":"uint16","shape":[2,3],"axes":["height","width"],
+                  "byteOrder":"big","unit":"mm","byteLength":12}]
+                """));
+        assertThat(mapper.readTree(mapper.writeValueAsBytes(lineageMetadata())).has("tensorColumns")).isFalse();
+        assertThatThrownBy(() -> new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
+                "PUBLISHED", null, "a".repeat(64), "b".repeat(64), List.of("another"), null,
+                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", List.of(source), null, null,
+                List.of(tensor), List.of())).hasMessageContaining("exact snapshot projection");
     }
 
     static TrainingDatasetsResource.VersionMetadata lineageMetadata() {

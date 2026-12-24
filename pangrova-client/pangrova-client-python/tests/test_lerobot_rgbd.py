@@ -51,6 +51,13 @@ class CameraExportTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _index(self.frames(), self.manifest, 20)
 
+    def test_rejects_invalid_nested_telemetry_and_calibration_during_index(self):
+        for update in (dict(imu=[None, 0, 1, 2, 3, 4]), dict(intrinsics=[1, 1, None, 0]),
+                       dict(intrinsics=[0, 1, 0, 0]), dict(intrinsics=[1, 1, 2000, 0]),
+                       dict(intrinsics=[1, 1, 0, -1])):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                _index(self.frames(update), self.manifest, 10)
+
     def test_does_not_silently_select_one_cameras_telemetry(self):
         reader = self.frames(dict(joint=9))
         shape, episodes = _index(reader, self.manifest, 10)

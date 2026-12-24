@@ -4,22 +4,32 @@ import org.pangrova.persistence.query.postgresql.exception.LineagePayloadConflic
 
 import org.pangrova.governance.api.enums.LineageEventType;
 
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.ObjectWriter;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.query.api.lineage.QueryLineageFact;
 
+import java.io.IOException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.regex.Pattern;
 
 /** Exact typed reconciliation used by both the query journal transaction and the outbox producer. */
 public final class QueryLineageFactSql {
     private static final ObjectReader READER = JsonMapperFactory.reader().forType(QueryLineageFact.class)
             .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
             .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES);
+    private static final ObjectReader SHAPE = JsonMapperFactory.reader()
+            .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+            .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    private static final Pattern LEGACY_EXTERNAL_MEDIA = Pattern.compile(
+            "external-media-v1:([0-9a-f]{64}):([0-9a-f]{64}):([0-9a-f]{64})");
     private static final ObjectWriter WRITER = JsonMapperFactory.writer().forType(QueryLineageFact.class);
 
     private QueryLineageFactSql() { }
@@ -36,9 +46,41 @@ public final class QueryLineageFactSql {
     /** Decodes the durable outbox payload, rejecting unknown or missing fields. */
     public static QueryLineageFact decode(String payload) throws SQLException {
         try {
-            return READER.readValue(payload);
-        } catch (JsonProcessingException failure) {
+            JsonNode document = SHAPE.readTree(payload);
+            var lineage = document.path("lineage");
+            for (var input : lineage.path("inputs")) {
+                acceptHistoricalReadReceipt(input, true);
+            }
+            for (var output : lineage.path("outputs")) {
+                acceptHistoricalReadReceipt(output, false);
+            }
+            return READER.readValue(document);
+        } catch (IOException failure) {
             throw new SQLException("Invalid durable lineage fact", failure);
+        }
+    }
+
+    private static void acceptHistoricalReadReceipt(JsonNode node, boolean input) throws SQLException {
+        if (!(node instanceof ObjectNode dataset)) {
+            return;
+        }
+        var current = dataset.get("inputReadReceipt");
+        if (current != null) {
+            if (!current.isNull() && (!current.isObject() || !current.path("mediaRootSha256").isTextual()
+                    || !current.path("orderedSlicesSha256").isTextual())) {
+                throw new SQLException("Invalid durable lineage input receipt");
+            }
+            return;
+        }
+        dataset.putNull("inputReadReceipt");
+        if (input && dataset.get("sourceSnapshot") instanceof ObjectNode snapshot
+                && snapshot.path("connectorId").isNull() && snapshot.path("identity").isTextual()) {
+            var legacy = LEGACY_EXTERNAL_MEDIA.matcher(snapshot.path("identity").textValue());
+            if (legacy.matches()) {
+                snapshot.put("identity", legacy.group(1));
+                dataset.putObject("inputReadReceipt").put("mediaRootSha256", legacy.group(2))
+                        .put("orderedSlicesSha256", legacy.group(3));
+            }
         }
     }
 

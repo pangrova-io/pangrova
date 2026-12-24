@@ -38,8 +38,13 @@ class LocalRuntimeArtifactsTest {
     private static final String IMAGE_PROVENANCE = "pangrova.e2e.local.image-provenance";
     private static final String SOURCE_COMMIT = "pangrova.e2e.local.source-commit";
     private static final String LINKED_SOURCE_COMMIT = "pangrova.e2e.dataset.test-source";
+    private static final String HISTORICAL = "pangrova.e2e.historical.";
     private static final List<String> PROPERTY_NAMES = List.of(LIB_DIR, NATIVE_LIB, JAR_MANIFEST,
-            IMAGE_ID, IMAGE_PROVENANCE, SOURCE_COMMIT, ISOLATED, LINKED_SOURCE_COMMIT);
+            IMAGE_ID, IMAGE_PROVENANCE, SOURCE_COMMIT, ISOLATED, LINKED_SOURCE_COMMIT,
+            HISTORICAL + "source-commit", HISTORICAL + "isolated-connector-candidate",
+            HISTORICAL + "lib-dir", HISTORICAL + "native-lib", HISTORICAL + "jar-manifest",
+            HISTORICAL + "image-id", HISTORICAL + "image-provenance", HISTORICAL + "linked-lib-dir",
+            HISTORICAL + "linked-native-lib", HISTORICAL + "linked-jar-manifest", HISTORICAL + "oss.fixture-dir");
     private static final byte[] NATIVE_BYTES = "release-native-bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8);
 
     @TempDir
@@ -82,6 +87,57 @@ class LocalRuntimeArtifactsTest {
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> LocalRuntimeArtifacts.fixtureReleaseSourceCommit(true, null, "A".repeat(40)))
                 .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void historicalRuntimeCannotBorrowCurrentOrUnverifiedPriorDeployment() {
+        assertThatThrownBy(LocalRuntimeArtifacts::historicalBlobRuntime)
+                .hasMessageContaining("historical.source-commit");
+        System.setProperty(HISTORICAL + "source-commit", "a".repeat(40));
+        assertThatThrownBy(LocalRuntimeArtifacts::historicalBlobRuntime)
+                .hasMessageContaining("pinned prior source");
+        System.setProperty(HISTORICAL + "source-commit", LocalRuntimeArtifacts.HISTORICAL_BLOB_SOURCE);
+        System.setProperty(HISTORICAL + "isolated-connector-candidate", "wrong");
+        assertThatThrownBy(LocalRuntimeArtifacts::historicalBlobRuntime)
+                .hasMessageContaining("Invalid historical linked");
+        System.setProperty(HISTORICAL + "isolated-connector-candidate", "true");
+        assertThatThrownBy(LocalRuntimeArtifacts::historicalBlobRuntime)
+                .hasMessageContaining("preserve the current canonical or linked lane");
+        System.setProperty(HISTORICAL + "isolated-connector-candidate", "false");
+        assertThatThrownBy(LocalRuntimeArtifacts::historicalBlobRuntime)
+                .hasMessageContaining("historical.lib-dir");
+    }
+
+    @Test
+    void historicalOssFixtureRejectsUnsealedOrReplacedClasses() throws Exception {
+        System.setProperty(ISOLATED, "true");
+        System.setProperty(HISTORICAL + "source-commit", LocalRuntimeArtifacts.HISTORICAL_BLOB_SOURCE);
+        var root = Files.createDirectory(directory.resolve("historical-classes"));
+        System.setProperty(HISTORICAL + "oss.fixture-dir", root.toString());
+        var names = List.of("org/pangrova/server/coordinator/bootstrap/ManagedBlobQualificationMain.class",
+                "org/pangrova/server/coordinator/bootstrap/ManagedBlobQualificationMain$Input.class",
+                "org/pangrova/coordinator/metadata/ManagedBlobRetainedQualification.class",
+                "org/pangrova/server/worker/bootstrap/OssRetainedMediaQualificationWorkerMain.class");
+        for (String name : names) {
+            var path = root.resolve(name);
+            Files.createDirectories(path.getParent());
+            Files.writeString(path, name); // Component fixture bytes only; no synthetic runtime is launched.
+        }
+        Files.writeString(root.resolve("source.commit"), LocalRuntimeArtifacts.HISTORICAL_BLOB_SOURCE);
+        var all = new ArrayList<>(names);
+        all.add("source.commit");
+        var checksums = new ArrayList<String>();
+        for (String name : all) checksums.add(hash(root.resolve(name)) + "  " + name);
+        Files.write(root.resolve("SHA256SUMS"), checksums);
+        assertThat(LocalRuntimeArtifacts.historicalOssFixtureClasspath("actual-role-classpath"))
+                .isEqualTo("actual-role-classpath" + java.io.File.pathSeparator + root.toRealPath());
+        var extra = Files.writeString(root.resolve("unsealed.class"), "foreign");
+        assertThatThrownBy(() -> LocalRuntimeArtifacts.historicalOssFixtureClasspath("actual-role-classpath"))
+                .hasMessageContaining("unsealed");
+        Files.delete(extra);
+        Files.writeString(root.resolve(names.get(0)), "replacement");
+        assertThatThrownBy(() -> LocalRuntimeArtifacts.historicalOssFixtureClasspath("actual-role-classpath"))
+                .hasMessageContaining("sealed class bytes");
     }
 
     @Test

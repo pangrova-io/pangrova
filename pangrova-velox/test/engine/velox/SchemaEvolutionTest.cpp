@@ -374,7 +374,7 @@ TEST_F(VeloxSchemaEvolutionTest, IntToLongPromotion) {
   auto input = makeRowVector(pool(), {"a"}, {col});
 
   std::vector<split::TypePromotionConfig> promotions = {
-      {/*field_id=*/0, "integer", "bigint"},
+      {/*field_id=*/17, "integer", "bigint", "a"},
   };
 
   auto result = applyTypePromotion(input, promotions, pool());
@@ -389,7 +389,7 @@ TEST_F(VeloxSchemaEvolutionTest, FloatToDoublePromotion) {
   auto input = makeRowVector(pool(), {"val"}, {col});
 
   std::vector<split::TypePromotionConfig> promotions = {
-      {/*field_id=*/0, "float", "double"},
+      {/*field_id=*/19, "float", "double", "val"},
   };
 
   auto result = applyTypePromotion(input, promotions, pool());
@@ -404,7 +404,7 @@ TEST_F(VeloxSchemaEvolutionTest, NoActualTypeChangeReturnsInput) {
   auto input = makeRowVector(pool(), {"a"}, {col});
 
   std::vector<split::TypePromotionConfig> promotions = {
-      {/*field_id=*/0, "integer", "integer"},
+      {/*field_id=*/23, "integer", "integer", "a"},
   };
 
   auto result = applyTypePromotion(input, promotions, pool());
@@ -419,8 +419,8 @@ TEST_F(VeloxSchemaEvolutionTest, MultipleColumnPromotions) {
   auto input = makeRowVector(pool(), {"a", "b", "c"}, {col_a, col_b, col_c});
 
   std::vector<split::TypePromotionConfig> promotions = {
-      {/*field_id=*/0, "integer", "bigint"},
-      {/*field_id=*/1, "float", "double"},
+      {/*field_id=*/17, "integer", "bigint", "a"},
+      {/*field_id=*/29, "float", "double", "b"},
       // col_c (field_id=2) not promoted.
   };
 
@@ -431,6 +431,25 @@ TEST_F(VeloxSchemaEvolutionTest, MultipleColumnPromotions) {
   EXPECT_TRUE(result->childAt(1)->type()->equivalent(*DOUBLE()));
   // col_c should remain BIGINT.
   EXPECT_TRUE(result->childAt(2)->type()->equivalent(*BIGINT()));
+}
+
+TEST_F(VeloxSchemaEvolutionTest, TypePromotionRejectsUnnamedOrConflictingTargetsWithoutPositionalCasting) {
+  auto input = makeRowVector(pool(), {"different", "selected"},
+      {makeFlatVector<int32_t>(pool(), {10}), makeFlatVector<int32_t>(pool(), {20})});
+  EXPECT_THROW(applyTypePromotion(input, {{0, "integer", "bigint", ""}}, pool()),
+      std::invalid_argument);
+  auto promoted = applyTypePromotion(input, {{0, "integer", "bigint", "selected"}}, pool());
+  EXPECT_TRUE(promoted->childAt(0)->type()->equivalent(*INTEGER()));
+  EXPECT_EQ(promoted->childAt(1)->asFlatVector<int64_t>()->valueAt(0), 20);
+  EXPECT_THROW(applyTypePromotion(input,
+      {{0, "integer", "bigint", "selected"}, {1, "integer", "bigint", "SELECTED"}}, pool()),
+      std::invalid_argument);
+  EXPECT_THROW(applyTypePromotion(input,
+      {{0, "integer", "bigint", "selected"}, {0, "integer", "bigint", "different"}}, pool()),
+      std::invalid_argument);
+  auto output = ROW({"different", "selected"}, {INTEGER(), BIGINT()});
+  EXPECT_THROW((PhysicalFileSchema(output, {{1, 8, "old", "selected", ""}},
+      {{0, "integer", "bigint", "selected"}})), std::invalid_argument);
 }
 
 TEST_F(VeloxSchemaEvolutionTest, PhysicalFileIdentityPreventsReusedNameFromReadingAnOlderField) {

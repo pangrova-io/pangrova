@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.connector;
 
+import org.pangrova.coordinator.query.statement.StatementTestSessions;
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
@@ -58,7 +59,7 @@ class ConnectorAccessorResolverDataFileInfoTest {
 
         processResolver = new ConnectorAccessorResolver(registry);
         resolver = processResolver.forSession(
-                org.pangrova.coordinator.query.statement.StatementTestSessions.connector(CATALOG, SCHEMA));
+                StatementTestSessions.connector(CATALOG, SCHEMA));
     }
 
     @Test
@@ -132,6 +133,26 @@ class ConnectorAccessorResolverDataFileInfoTest {
         assertThat(resolver.resolveFileStatistics(CATALOG, SCHEMA, TABLE, "1", List.of())).isEmpty();
     }
 
+    @Test
+    void oldIndividualCapabilitiesAreNotAnAvailableAuthority() {
+        assertThat(java.util.Arrays.stream(ConnectorMetadata.class.getMethods()).map(java.lang.reflect.Method::getName))
+                .doesNotContain("getIndexSupport", "getFileSystemAccessor", "getNativeIndexEvaluator",
+                        "nativeIndexCapabilities", "getSnapshotAwareMetadata", "listDataFiles", "getFileStatistics");
+        assertThatThrownBy(() -> resolver.resolve(CATALOG)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("FileSystemAccessor");
+        assertThat(resolver.resolveNativeIndexEvaluator(CATALOG)).isNull();
+        assertThat(resolver.resolveNativeCapabilities(CATALOG)).isEmpty();
+        assertThat(resolver.resolveSnapshotAwareMetadata(CATALOG, SCHEMA, TABLE)).isNull();
+    }
+
+    @Test
+    void versionlessConnectorCannotSupplyAcceptedSnapshotStatistics() {
+        var paths = List.of("/data/orders_001.parquet");
+        var versionless = new StubConnectorMetadata();
+        assertThat(versionless.fixtureStatistics(paths)).hasSize(1);
+        assertThat(versionless.getScopedIndexSupport(StatementTestSessions.connector(CATALOG, SCHEMA))).isEmpty();
+    }
+
     // ── Stubs ──
 
     /**
@@ -141,7 +162,7 @@ class ConnectorAccessorResolverDataFileInfoTest {
 
         @Override
         public ConnectorMetadata getMetadata(ConnectorSession session) {
-            return new StubConnectorMetadata();
+            return new ExactConnectorMetadata();
         }
 
         @Override
@@ -155,10 +176,24 @@ class ConnectorAccessorResolverDataFileInfoTest {
         }
     }
 
+    static final class ExactConnectorMetadata extends StubConnectorMetadata {
+        @Override
+        public Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getScopedIndexSupport(
+                ConnectorSession session) {
+            return Optional.of(new org.pangrova.connector.api.metadata.ConnectorIndexCapabilities() {
+                @Override public List<DataFileStatistics> getFileStatistics(String catalog, String schema,
+                        String table, String snapshotId, List<String> paths) {
+                    // Deliberately mismatched evidence exercises the resolver's exact snapshot check.
+                    return fixtureStatistics(paths);
+                }
+            });
+        }
+    }
+
     /**
      * Stub ConnectorMetadata that returns known file statistics.
      */
-    static final class StubConnectorMetadata implements ConnectorMetadata {
+    static class StubConnectorMetadata implements ConnectorMetadata {
 
         private static final List<DataFileStatistics> KNOWN_STATS = List.of(
                 new DataFileStatistics("/data/orders_001.parquet", "1",
@@ -166,10 +201,7 @@ class ConnectorAccessorResolverDataFileInfoTest {
                 new DataFileStatistics("/data/orders_002.parquet", "1",
                         75_000L, 6_144_000L, List.of()));
 
-        @Override
-        public List<DataFileStatistics> getFileStatistics(
-                String catalogName, String schemaName, String tableName,
-                List<String> dataFilePaths) {
+        List<DataFileStatistics> fixtureStatistics(List<String> dataFilePaths) {
             return KNOWN_STATS.stream()
                     .filter(s -> dataFilePaths.contains(s.dataFilePath()))
                     .toList();

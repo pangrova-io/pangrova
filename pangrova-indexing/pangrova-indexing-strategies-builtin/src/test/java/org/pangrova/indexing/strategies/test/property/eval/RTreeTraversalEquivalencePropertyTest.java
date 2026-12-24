@@ -30,8 +30,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p>For any random R-Tree built from 2D points and any random query bounding box,
  * the iterative stack-based traversal ({@link RTreeStrategyProvider#evaluate}) produces
  * a match (KEEP) if and only if a brute-force scan of all leaf nodes finds at least one
- * leaf whose MBR matches the query. This guarantees zero false negatives and zero false
- * positives relative to the leaf-level ground truth.</p>
+ * leaf whose MBR intersects the query. The exact SQL residual handles all
+ * geometry semantics; a leaf is a bounding box of multiple indexed points.</p>
  *
  * <p><b>Validates: Requirements 1.AC6</b></p>
  */
@@ -53,7 +53,7 @@ class RTreeTraversalEquivalencePropertyTest {
 
         IndexEvalResult iterativeResult = provider.evaluate(indexData, query);
         boolean bruteForceMatch = bruteForceLeafScan(
-                (RTreeIndexData) indexData, toBoundingBox(queryBox), SpatialOp.INTERSECTS);
+                (RTreeIndexData) indexData, toBoundingBox(queryBox));
 
         assertThat(iterativeResult == IndexEvalResult.KEEP)
                 .as("INTERSECTS equivalence: iterative=%s, bruteForce=%s, points=%d, query=%s",
@@ -75,7 +75,7 @@ class RTreeTraversalEquivalencePropertyTest {
 
         IndexEvalResult iterativeResult = provider.evaluate(indexData, query);
         boolean bruteForceMatch = bruteForceLeafScan(
-                (RTreeIndexData) indexData, toBoundingBox(queryBox), SpatialOp.WITHIN);
+                (RTreeIndexData) indexData, toBoundingBox(queryBox));
 
         assertThat(iterativeResult == IndexEvalResult.KEEP)
                 .as("WITHIN equivalence: iterative=%s, bruteForce=%s, points=%d, query=%s",
@@ -97,7 +97,7 @@ class RTreeTraversalEquivalencePropertyTest {
 
         IndexEvalResult iterativeResult = provider.evaluate(indexData, query);
         boolean bruteForceMatch = bruteForceLeafScan(
-                (RTreeIndexData) indexData, toBoundingBox(queryBox), SpatialOp.CONTAINS);
+                (RTreeIndexData) indexData, toBoundingBox(queryBox));
 
         assertThat(iterativeResult == IndexEvalResult.KEEP)
                 .as("CONTAINS equivalence: iterative=%s, bruteForce=%s, points=%d, query=%s",
@@ -121,7 +121,7 @@ class RTreeTraversalEquivalencePropertyTest {
         for (SpatialOp op : SpatialOp.values()) {
             IndexEvalResult iterativeResult = provider.evaluate(
                     indexData, toSpatialQuery(queryBox, op));
-            boolean bruteForceMatch = bruteForceLeafScan(rtreeData, qBox, op);
+            boolean bruteForceMatch = bruteForceLeafScan(rtreeData, qBox);
 
             assertThat(iterativeResult == IndexEvalResult.KEEP)
                     .as("%s equivalence: iterative=%s, bruteForce=%s, points=%d",
@@ -158,28 +158,22 @@ class RTreeTraversalEquivalencePropertyTest {
      * reference implementation against which the iterative traversal is validated.
      */
     private static boolean bruteForceLeafScan(
-            RTreeIndexData rtree, BoundingBox queryBox, SpatialOp op) {
+            RTreeIndexData rtree, BoundingBox queryBox) {
         for (RTreeNode node : rtree.nodes()) {
             if (!node.leaf()) {
                 continue;
             }
-            if (matchesMbr(node.boundingBox(), queryBox, op)) {
+            if (intersects(node.boundingBox(), queryBox)) {
                 return true;
             }
         }
         return false;
     }
 
-    /**
-     * MBR match logic — mirrors {@code RTreeStrategyProvider.matchesMbr()} exactly.
-     * Duplicated here intentionally as the oracle must be independently verifiable.
-     */
-    private static boolean matchesMbr(BoundingBox nodeBbox, BoundingBox queryBox, SpatialOp op) {
-        return switch (op) {
-            case INTERSECTS -> nodeBbox.mbrIntersects(queryBox);
-            case WITHIN -> queryBox.mbrContains(nodeBbox);
-            case CONTAINS -> nodeBbox.mbrContains(queryBox);
-        };
+    /** Independent closed-box overlap oracle; no exact geometry claim. */
+    private static boolean intersects(BoundingBox box, BoundingBox query) {
+        return box.minValue(0) <= query.maxValue(0) && box.maxValue(0) >= query.minValue(0)
+                && box.minValue(1) <= query.maxValue(1) && box.maxValue(1) >= query.minValue(1);
     }
 
     // ── Generators ───────────────────────────────────────────────────────

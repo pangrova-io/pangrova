@@ -1,5 +1,6 @@
 // Actual local immutable generated values, no model or provider substitute.
 #include "capabilities/artifact/GeneratedValueSegment.h"
+#include "capabilities/artifact/RowLocatorSidecar.h"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include <sys/resource.h>
+#include <openssl/evp.h>
 
 namespace {
 using namespace pangrova::artifact;
@@ -190,6 +192,153 @@ void bounded(const std::string& path) {
             << "selected sparse rows and unaligned 64KiB runs in original order, naturally wide rows, "
             << "normal validation cancellation and retry (checks=" << completeChecks << ")\n";
 }
+GeneratedValueInputWitness input(std::string_view bytes) {
+  GeneratedValueInputWitness result;
+  result.present = 1;
+  unsigned int size = 0;
+  require(EVP_Digest(bytes.data(), bytes.size(), result.sha256.data(), &size,
+      EVP_sha256(), nullptr) == 1 && size == result.sha256.size(), "Cannot compute exact input hash");
+  return result;
+}
+
+template <typename Function>
+void rejects(Function&& test, const char* error) {
+  bool rejected = false;
+  try {
+    test();
+  } catch (const std::exception&) {
+    rejected = true;
+  }
+  require(rejected, error);
+}
+
+void inputWitness(const std::string& path) {
+  // Source rows interleave ordinary UTF-8, absent input and present empty bytes.
+  const auto observed = std::array{input(std::string_view("a\0b", 3)), GeneratedValueInputWitness{}, input("")};
+  const std::array<float, 6> values{1.0F, -2.0F, 0.0F, 0.0F, 3.0F, 4.0F};
+  const std::array<uint8_t, 3> validity{1, 0, 1};
+  GeneratedValueSegment::writeWithInputWitnesses(path, values, validity, 3, 2, observed);
+  const auto length = std::filesystem::file_size(path);
+  require(length == 32 + 1 + 24 + 3 * 33, "Witness segment did not use exact canonical layout");
+  constexpr auto version = GeneratedValueSegment::kInputWitnessSchemaVersion;
+  GeneratedValueSegmentReader reader(path, 3, 2, length, version);
+  reader.validateAll();
+  std::array<float, 2> found{};
+  require(reader.readRow(2, found) && found[0] == 3.0F && found[1] == 4.0F,
+      "Original selected vector changed");
+  for (size_t i : {2U, 0U, 1U}) {
+    require(reader.readInputWitness(i) == observed[i], "Original input row witness changed");
+  }
+  rejects([&] { reader.readInputWitness(3); }, "Out-of-range witness was admitted");
+  const auto locatorPath = path + ".locators";
+  using pangrova::artifact::GeneratedValueRowWitness;
+  using pangrova::artifact::RowLocatorSidecar;
+  std::array<uint64_t, 3> positions{7, 2, 19};
+  RowLocatorSidecar::writePhysicalRowPositions(locatorPath, positions);
+  std::array<GeneratedValueRowWitness, 3> roster{};
+  reader.readInputRoster(locatorPath, roster, [] {});
+  for (size_t i = 0; i < roster.size(); ++i) {
+    require(roster[i].physical_row_position == positions[i] && roster[i].input == observed[i] &&
+        roster[i].output_present == (validity[i] != 0), "Exact input/output/locator attestation differs");
+  }
+  auto accepted = roster;
+  rejects([&] { reader.readInputRoster(locatorPath, std::span(roster).first(2), [] {}); },
+      "Incomplete roster was admitted");
+  rejects([&] { reader.readInputRoster(locatorPath, roster, {}); }, "Unfenced roster was admitted");
+  positions[2] = positions[0];
+  RowLocatorSidecar::writePhysicalRowPositions(locatorPath, positions);
+  rejects([&] { reader.readInputRoster(locatorPath, roster, [] {}); }, "Duplicate locator was admitted");
+  require(roster == accepted, "Partial failed roster escaped");
+  positions[2] = UINT64_MAX;
+  RowLocatorSidecar::writePhysicalRowPositions(locatorPath, positions);
+  rejects([&] { reader.readInputRoster(locatorPath, roster, [] {}); }, "Overflowing locator was admitted");
+  positions[2] = 19;
+  RowLocatorSidecar::writePhysicalRowPositions(locatorPath, positions);
+  size_t stopped = 0;
+  rejects([&] { reader.readInputRoster(locatorPath, roster, [&] {
+    if (++stopped == 5) throw std::runtime_error("cancel");
+  }); }, "Roster ignored cancellation");
+  require(roster == accepted, "Partial cancelled roster escaped");
+  std::filesystem::resize_file(locatorPath, std::filesystem::file_size(locatorPath) - 1);
+  rejects([&] { reader.readInputRoster(locatorPath, roster, [] {}); }, "Truncated locator was admitted");
+  std::filesystem::remove(locatorPath);
+
+  rejects([&] { GeneratedValueSegmentReader old(path, 3, 2, length); },
+      "Old format identity admitted a new witness file");
+  rejects([&] { GeneratedValueSegmentReader wrong(path, 3, 2, length, 4); },
+      "Unknown witness format was admitted");
+  rejects([&] { GeneratedValueSegmentReader limited(path, 3, 2, length - 1, version); },
+      "Witness beyond byte grant was admitted");
+  const auto historical = path + ".v2";
+  GeneratedValueSegment::write(historical, values, validity, 3, 2);
+  GeneratedValueSegmentReader old(historical, 3, 2, std::filesystem::file_size(historical));
+  old.validateAll();
+  rejects([&] { old.readInputWitness(0); }, "Historical v2 was upgraded to source evidence");
+  rejects([&] { GeneratedValueSegmentReader wrong(historical, 3, 2, length, version); },
+      "New witness identity admitted an old file");
+  auto invalid = observed;
+  invalid[0].present = 0;
+  rejects([&] { GeneratedValueSegment::writeWithInputWitnesses(
+      path + ".bad", values, validity, 3, 2, invalid); }, "NULL input with present model value was admitted");
+  rejects([&] { GeneratedValueSegment::writeWithInputWitnesses(
+      path + ".bad", values, validity, 3, 2, std::span(observed).first(2)); }, "Missing input row was admitted");
+  const auto malformed = path + ".bad";
+  std::filesystem::copy_file(path, malformed, std::filesystem::copy_options::overwrite_existing);
+  {
+    std::fstream out(malformed, std::ios::in | std::ios::out | std::ios::binary);
+    out.seekp(57 + 33 + 1);
+    out.put(1); // NULL input witness must have no digest bytes.
+  }
+  rejects([&] {
+    GeneratedValueSegmentReader corrupt(malformed, 3, 2, length, version);
+    corrupt.validateAll();
+  }, "Malformed NULL input witness was admitted by full validation");
+  rejects([&] {
+    GeneratedValueSegmentReader corrupt(malformed, 3, 2, length, version);
+    corrupt.readInputWitness(1);
+  }, "Malformed NULL input witness was admitted by selected read");
+  std::filesystem::resize_file(malformed, length - 1);
+  rejects([&] { GeneratedValueSegmentReader truncated(malformed, 3, 2, length, version); },
+      "Truncated witness was admitted");
+  const auto many = path + ".many";
+  constexpr uint64_t rows = 65537;
+  std::vector<float> many_values(rows);
+  std::vector<uint8_t> many_valid(rows);
+  std::vector<GeneratedValueInputWitness> many_witnesses(rows);
+  for (size_t i = 0; i < rows; ++i) {
+    many_valid[i] = (i % 3 != 1);
+    many_values[i] = many_valid[i] ? 1.0F : 0.0F;
+    many_witnesses[i] = observed[i % 3];
+  }
+  GeneratedValueSegment::writeWithInputWitnesses(many, many_values, many_valid, rows, 1, many_witnesses);
+  const auto manySize = std::filesystem::file_size(many);
+  {
+    GeneratedValueSegmentReader reopened(many, rows, 1, manySize, version);
+    size_t cancellation = 0;
+    rejects([&] { reopened.validateAll([&] {
+      if (++cancellation == 20) throw std::runtime_error("cancel");
+    }); }, "Witness scan ignored cancellation");
+    reopened.validateAll();
+    std::array<pangrova::artifact::GeneratedValueRowWitness, 1> rejected{};
+    rejects([&] { reopened.readInputRoster(locatorPath, rejected, [] {}); },
+        "Unbounded roster was admitted");
+    for (size_t i : {0U, 1023U, 1024U, 65535U, 65536U}) {
+      require(reopened.readInputWitness(i) == many_witnesses[i], "Witness window boundary differs");
+    }
+  }
+  {
+    const auto payload_end = 32 + (rows + 7) / 8 + rows * sizeof(float);
+    std::fstream out(many, std::ios::in | std::ios::out | std::ios::binary);
+    out.seekp(payload_end + 65536 * 33); // Final validity window, invalid witness tag.
+    out.put(2);
+  }
+  rejects([&] {
+    GeneratedValueSegmentReader reopened(many, rows, 1, manySize, version);
+    reopened.validateAll();
+  }, "Bad final witness window was not validated");
+  std::filesystem::remove(many);
+  std::cout << "PASS exact input digest witness order, legacy isolation and malformed negative cases\n";
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -200,6 +349,7 @@ int main(int argc, char** argv) {
     if (mode == "create") create(argv[2]);
     else if (mode == "eager") eager(argv[2]);
     else if (mode == "bounded") bounded(argv[2]);
+    else if (mode == "witness") inputWitness(argv[2]);
     else return 2;
     rusage usage{};
     require(::getrusage(RUSAGE_SELF, &usage) == 0, "Cannot observe actual local memory");

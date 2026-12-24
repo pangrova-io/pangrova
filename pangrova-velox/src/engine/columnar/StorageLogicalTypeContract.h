@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <google/protobuf/repeated_ptr_field.h>
 
 #include "pangrova/protocol/v2/common.pb.h"
 
@@ -31,5 +32,10 @@ void validateVectorResultField(
     const protocol::v2::LogicalType& logical_type, const arrow::Field& field);
 void validateVectorResultArray(
     const protocol::v2::LogicalType& logical_type, const arrow::Array& array);
+
+// Empty preserves the original physical-only export. The digest uses exactly the
+// same canonical big-endian framing as the Coordinator's immutable dependency.
+std::string tabularVectorSchemaCommitment(const substrait::NamedStruct& schema,
+    const google::protobuf::RepeatedPtrField<protocol::v2::ResultColumnLogicalType>& columns);
 
 }  // namespace pangrova::capability

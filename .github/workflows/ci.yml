@@ -87,6 +87,22 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Provision required media fixture tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages=()
+          command -v ffmpeg >/dev/null || packages+=(ffmpeg)
+          command -v tesseract >/dev/null || packages+=(tesseract-ocr)
+          command -v pdftoppm >/dev/null || packages+=(poppler-utils)
+          if ! tesseract --list-langs 2>/dev/null | grep -qx eng; then
+            packages+=(tesseract-ocr-eng)
+          fi
+          if (( ${#packages[@]} )); then
+            sudo apt-get update -q
+            sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          fi
+
       - name: Test source, base wheel and Flight installed wheel
         env:
           PANGROVA_TESTED_WHEEL_DIR: ${{ runner.temp }}/tested-wheel
@@ -239,6 +255,333 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  historical-production-image:
+    name: Build or reopen pinned historical production image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    needs: [change-scope, iceberg-sdk]
+    if: needs.change-scope.outputs.runtime == 'true'
+    outputs:
+      artifact-id: ${{ steps.identity.outputs.artifact-id }}
+      run-id: ${{ steps.identity.outputs.run-id }}
+    env:
+      HISTORICAL_SOURCE: c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Resolve verified historical artifact lock
+        id: lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .pangrova/scripts/resolve-historical-runtime.py production-image
+      - uses: actions/checkout@v7
+        if: steps.lock.outputs.build == 'true'
+        with:
+          ref: c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+        if: steps.lock.outputs.build == 'true'
+      - name: Authenticate to the historical production dependency cache
+        if: steps.lock.outputs.build == 'true'
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          repository=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          echo "PANGROVA_PRODUCTION_CACHE=ghcr.io/$repository/build-cache:linux-amd64-v1" >> "$GITHUB_ENV"
+      - name: Build the exact pinned historical image
+        id: build
+        if: steps.lock.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HISTORICAL_SOURCE"
+          image="pangrova/pangrova:historical-$HISTORICAL_SOURCE-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          IMAGE="$image" SOURCE_COMMIT="$HISTORICAL_SOURCE" \
+            docker buildx bake --load -f deploy/docker/docker-bake.hcl \
+              --set native-build.args.NATIVE_BUILD_JOBS=2 \
+              --set "native-build.cache-from=type=registry,ref=$PANGROVA_PRODUCTION_CACHE" \
+              --set 'pangrova.args.MAVEN_ARGS=-C --global-settings /build/.mvn/ci-settings.xml' pangrova
+          stage="$RUNNER_TEMP/historical-production-image"
+          mkdir "$stage"
+          image_id=$(docker image inspect --format '{{.Id}}' "$image")
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image_id")" == "$HISTORICAL_SOURCE" ]]
+          docker image save "$image" | gzip -1 > "$stage/production-image.tar.gz"
+          printf '%s\n' "$image_id" > "$stage/image.id"
+          printf '%s\n' "$HISTORICAL_SOURCE" > "$stage/source.commit"
+          (cd "$stage" && sha256sum production-image.tar.gz image.id source.commit > SHA256SUMS)
+          echo "artifact=historical-production-image-$HISTORICAL_SOURCE-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Upload pinned historical production image
+        if: steps.lock.outputs.build == 'true'
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build.outputs.artifact }}
+          path: ${{ runner.temp }}/historical-production-image/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - name: Select exact immutable artifact
+        id: identity
+        env:
+          BUILD: ${{ steps.lock.outputs.build }}
+          LOCKED_ARTIFACT: ${{ steps.lock.outputs.artifact-id }}
+          LOCKED_RUN: ${{ steps.lock.outputs.run-id }}
+          BUILT_ARTIFACT: ${{ steps.upload.outputs.artifact-id }}
+        run: |
+          if [[ "$BUILD" == true ]]; then
+            test -n "$BUILT_ARTIFACT"
+            echo "artifact-id=$BUILT_ARTIFACT" >> "$GITHUB_OUTPUT"
+            echo "run-id=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+          else
+            test -n "$LOCKED_ARTIFACT"
+            test -n "$LOCKED_RUN"
+            echo "artifact-id=$LOCKED_ARTIFACT" >> "$GITHUB_OUTPUT"
+            echo "run-id=$LOCKED_RUN" >> "$GITHUB_OUTPUT"
+
+  historical-oss-linked:
+    name: Build or reopen pinned historical linked OSS Native
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    needs: [change-scope, iceberg-sdk]
+    if: needs.change-scope.outputs.runtime == 'true'
+    outputs:
+      artifact-id: ${{ steps.identity.outputs.artifact-id }}
+      run-id: ${{ steps.identity.outputs.run-id }}
+    env:
+      HISTORICAL_SOURCE: c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Resolve verified historical artifact lock
+        id: lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .pangrova/scripts/resolve-historical-runtime.py oss-linked
+      - uses: actions/checkout@v7
+        if: steps.lock.outputs.build == 'true'
+        with:
+          ref: c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+          persist-credentials: false
+      - name: Set up Native fixture JDK
+        if: steps.lock.outputs.build == 'true'
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: temurin
+
+      - name: Set up function-contract Python
+        if: steps.lock.outputs.build == 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Prepare the Lance Java fixture
+        if: steps.lock.outputs.build == 'true'
+        uses: ./.github/actions/prepare-native-java-fixture
+
+      - name: Cache dependency archives
+        if: steps.lock.outputs.build == 'true' && runner.os == 'Linux'
+        id: linux-archives-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.pangrova/velox/archive-cache
+          key: pangrova-v1-archives-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt') }}
+
+      - name: Cache native dependency prefixes
+        if: steps.lock.outputs.build == 'true' && runner.os == 'Linux'
+        id: linux-prefix-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.pangrova/native-deps
+            ~/.pangrova/velox/deps-install
+          key: pangrova-v1-deps-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt', '.github/actions/setup-native-build/action.yml', 'pangrova-velox/patches/*') }}
+
+      - name: Cache Velox build layer
+        if: steps.lock.outputs.build == 'true' && runner.os == 'Linux'
+        id: linux-velox-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.pangrova/velox/_build/release/_deps
+            ~/.pangrova/velox/_build/release/lib
+            ~/.pangrova/velox/_build/release/CMakeCache.txt
+          key: pangrova-v1-velox-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt', 'pangrova-velox/patches/velox-*.patch', 'pangrova-protocol/src/main/resources/function-contracts/execution-selection.json') }}
+
+      - name: Cache compiler results
+        if: steps.lock.outputs.build == 'true' && runner.os == 'Linux'
+        id: linux-compiler-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ccache
+          key: pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+          restore-keys: |
+            pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-
+            pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-baseline-
+
+      - name: Restore Linux dependency baseline image
+        # Opt-in: set repository variable PANGROVA_NATIVE_DEPS_IMAGE=ghcr.
+        if: steps.lock.outputs.build == 'true' && vars.PANGROVA_NATIVE_DEPS_IMAGE == 'ghcr'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          revision="$(tr -d '\n' < pangrova-velox/dependency-versions.txt | sha256sum | cut -c1-16)"
+          image="ghcr.io/$owner/pangrova-native-deps:deps-linux-x86_64-$revision"
+          if ! echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin; then
+            echo "::warning::cannot authenticate to ghcr.io; using caches only"
+            exit 0
+          fi
+          if ! docker pull "$image"; then
+            echo "::warning::$image is not published; using caches only"
+            exit 0
+          fi
+          # The image contains a filesystem payload and is never started.
+          container=$(docker create "$image" /bin/false)
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir -p "$HOME/.pangrova"
+          docker cp "$container:/opt/pangrova/native-deps" "$HOME/.pangrova/"
+
+      - name: Install and verify the native toolchain
+        if: steps.lock.outputs.build == 'true'
+        uses: ./.github/actions/setup-native-build
+        with:
+          recover-noble-gflags: true
+
+      - name: Setup native build environment
+        if: steps.lock.outputs.build == 'true'
+        id: native-setup
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-setup
+          title: Native setup failed
+          command: |
+            # macOS already verified both outputs on this runner.
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              export SKIP_DEPS=1 SKIP_VELOX=1
+            fi
+            bash -x ./pangrova-velox/bin/setup-native-build-env.sh
+
+      - name: Build required Lance C FFI
+        if: steps.lock.outputs.build == 'true'
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-lance
+          title: Lance FFI build failed
+          command: bash -x ./pangrova-lance/bin/build-lance-ffi.sh
+
+      - name: CMake configure
+        if: steps.lock.outputs.build == 'true'
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-configure
+          title: CMake configure failed
+          working-directory: pangrova-velox
+          command: |
+            source ~/.pangrova/env.sh
+            cmake --preset dev-release
+
+      - name: Qualify pinned Native OSS SDK component
+        id: native-oss-qualification
+        if: steps.lock.outputs.build == 'true' && runner.os == 'Linux'
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-oss-sdk
+          title: Native OSS component qualification failed
+          working-directory: pangrova-velox
+          command: cmake --build build --target pangrova_oss_range_qualification
+
+      - name: Build independently linked Native OSS qualification
+        if: steps.lock.outputs.build == 'true'
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-oss-linked-qualification
+          title: Native OSS linked qualification failed
+          working-directory: pangrova-velox
+          command: |
+            source ~/.pangrova/env.sh
+            cmake --preset dev-release -DPANGROVA_LINK_OSS_READER=ON
+            cmake --build build --target pangrova_native
+
+      - name: Seal actual Native OSS qualification artifacts
+        if: steps.lock.outputs.build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact="$NATIVE_LIB_DIR/oss-range-qualification/artifact"
+          cp "$RUNNER_TEMP/native-oss-sdk.log" "$artifact/qualification.log"
+          cd "$artifact"
+          sha256sum official-source.tar sdk-headers.tar.gz libalibabacloud-oss-cpp-sdk.a \
+            oss-range-probe probe-link.map sdk-compile-commands.json provenance.txt qualification.log > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Seal independently linked Native OSS qualification
+        if: steps.lock.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/historical-oss-linked"
+          mkdir "$stage"
+          cp "$NATIVE_LIB_DIR/libpangrova_native.so" "$NATIVE_LIB_DIR/CMakeCache.txt" "$stage/"
+          grep -Fx 'CMAKE_BUILD_TYPE:STRING=Release' "$stage/CMakeCache.txt"
+          grep -Fx 'PANGROVA_LINK_OSS_READER:BOOL=ON' "$stage/CMakeCache.txt"
+          printf '%s\n' "$HISTORICAL_SOURCE" > "$stage/source.commit"
+          sdk="$NATIVE_LIB_DIR/oss-range-qualification"
+          mapfile -t archives < <(find "$sdk" -type f -path '*/sdk-build-*/lib/libalibabacloud-oss-cpp-sdk.a')
+          test "${#archives[@]}" -eq 1
+          cmp "${archives[0]}" "$sdk/artifact/libalibabacloud-oss-cpp-sdk.a"
+          (cd "$sdk/artifact" && sha256sum -c SHA256SUMS)
+          cp "$sdk/artifact/SHA256SUMS" "$stage/official-sdk.sha256"
+          # libstdc++ may tag the std::string return type in the demangled name.
+          nm --defined-only -C "$stage/libpangrova_native.so" \
+            | grep -E 'pangrova::resource::OssProviderSession::putVersioned(\[abi:cxx11\])?\(' >/dev/null
+          (cd "$stage" && sha256sum libpangrova_native.so CMakeCache.txt source.commit official-sdk.sha256 > SHA256SUMS)
+
+      - name: Name the exact prior linked artifact
+        id: build
+        if: steps.lock.outputs.build == 'true'
+        run: |
+          test "$(git rev-parse HEAD)" = "$HISTORICAL_SOURCE"
+          echo "artifact=historical-oss-linked-$HISTORICAL_SOURCE-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Upload exact historical linked Native OSS
+        if: steps.lock.outputs.build == 'true'
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build.outputs.artifact }}
+          path: ${{ runner.temp }}/historical-oss-linked/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Select exact immutable artifact
+        id: identity
+        env:
+          BUILD: ${{ steps.lock.outputs.build }}
+          LOCKED_ARTIFACT: ${{ steps.lock.outputs.artifact-id }}
+          LOCKED_RUN: ${{ steps.lock.outputs.run-id }}
+          BUILT_ARTIFACT: ${{ steps.upload.outputs.artifact-id }}
+        run: |
+          if [[ "$BUILD" == true ]]; then
+            test -n "$BUILT_ARTIFACT"
+            echo "artifact-id=$BUILT_ARTIFACT" >> "$GITHUB_OUTPUT"
+            echo "run-id=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+          else
+            test -n "$LOCKED_ARTIFACT"
+            test -n "$LOCKED_RUN"
+            echo "artifact-id=$LOCKED_ARTIFACT" >> "$GITHUB_OUTPUT"
+            echo "run-id=$LOCKED_RUN" >> "$GITHUB_OUTPUT"
+
   production-image:
     name: Build canonical Linux production image
     runs-on: ubuntu-24.04
@@ -301,11 +644,12 @@ jobs:
   production-regression:
     name: Production full regression (JDK 17)
     runs-on: ubuntu-24.04
-    needs: [change-scope, iceberg-sdk, linux-native, production-image, python-sdk]
+    needs: [change-scope, iceberg-sdk, linux-native, production-image, python-sdk, historical-production-image, historical-oss-linked]
     if: >-
       always() && !cancelled() && needs.change-scope.outputs.runtime == 'true' &&
       needs.iceberg-sdk.result == 'success' && needs.linux-native.result == 'success' &&
-      needs.production-image.result == 'success' && needs.python-sdk.result == 'success'
+      needs.production-image.result == 'success' && needs.python-sdk.result == 'success' &&
+      needs.historical-production-image.result == 'success' && needs.historical-oss-linked.result == 'success'
     env:
       PANGROVA_E2E_IMAGE: ${{ needs.production-image.outputs.image }}
     steps:
@@ -372,6 +716,75 @@ jobs:
           mvn -B install:install-file -Dfile="$bundle" -DpomFile=pangrova-bundle/pom.xml \
             -Dclassifier=linux-x86_64 -Dpackaging=jar
 
+      - name: Download the exact pinned historical production image
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.historical-production-image.outputs.artifact-id }}
+          run-id: ${{ needs.historical-production-image.outputs.run-id }}
+          repository: ${{ github.repository }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/historical-production-image
+          digest-mismatch: error
+      - name: Download the exact pinned historical linked OSS Native
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.historical-oss-linked.outputs.artifact-id }}
+          run-id: ${{ needs.historical-oss-linked.outputs.run-id }}
+          repository: ${{ github.repository }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/historical-oss-linked
+          digest-mismatch: error
+      - uses: actions/checkout@v7
+        with:
+          ref: c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+          path: .historical-runtime-source
+          persist-credentials: false
+      - name: Verify and stage historical runtime separately
+        run: |
+          set -euo pipefail
+          source_commit=c45fc83a43efd22dd7f4dcdeb48ade33f9196d55
+          prior="$GITHUB_WORKSPACE/.historical-runtime-source"
+          image_archive="$RUNNER_TEMP/historical-production-image"
+          linked="$RUNNER_TEMP/historical-oss-linked"
+          test "$(cat "$image_archive/source.commit")" = "$source_commit"
+          test "$(wc -l < "$image_archive/SHA256SUMS")" -eq 3
+          for name in production-image.tar.gz image.id source.commit; do
+            test "$(grep -Ec "^[0-9a-f]{64}  ${name//./\.}$" "$image_archive/SHA256SUMS")" -eq 1
+          done
+          (cd "$image_archive" && sha256sum -c SHA256SUMS)
+          image_id=$(cat "$image_archive/image.id")
+          archive_sha=$(awk '$2 == "production-image.tar.gz" { print $1 }' "$image_archive/SHA256SUMS")
+          stage=$(mktemp -d "$RUNNER_TEMP/historical-runtime.XXXXXXXX")
+          bash .pangrova/scripts/stage-historical-production-runtime.sh \
+            "$image_archive/production-image.tar.gz" "$archive_sha" "$image_id" "$prior" "$stage"
+          linked_stage=$(bash .pangrova/scripts/stage-historical-linked-runtime.sh "$prior" "$stage" "$linked")
+          fixture_classes=$(mktemp -d "$RUNNER_TEMP/historical-oss-fixture.XXXXXXXX")
+          bash .pangrova/scripts/compile-historical-oss-fixture.sh "$prior" "$linked_stage" "$fixture_classes"
+          {
+            echo "PANGROVA_HISTORICAL_STAGE=$stage"
+            echo "PANGROVA_HISTORICAL_IMAGE_ID=$image_id"
+            echo "PANGROVA_HISTORICAL_SOURCE=$source_commit"
+            echo "PANGROVA_HISTORICAL_LINKED_STAGE=$linked_stage"
+            echo "PANGROVA_HISTORICAL_LINKED_NATIVE=$linked/libpangrova_native.so"
+            echo "PANGROVA_HISTORICAL_OSS_FIXTURE=$fixture_classes"
+          } >> "$GITHUB_ENV"
+
+      - name: Preserve separately verified historical runtime provenance
+        uses: actions/upload-artifact@v7
+        with:
+          name: historical-runtime-provenance-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ env.PANGROVA_HISTORICAL_STAGE }}/runtime.sha256
+            ${{ env.PANGROVA_HISTORICAL_STAGE }}/image-provenance.properties
+            ${{ env.PANGROVA_HISTORICAL_LINKED_STAGE }}/runtime.sha256
+            ${{ env.PANGROVA_HISTORICAL_OSS_FIXTURE }}/SHA256SUMS
+            ${{ env.PANGROVA_HISTORICAL_OSS_FIXTURE }}/source.commit
+            ${{ runner.temp }}/historical-oss-linked/SHA256SUMS
+            ${{ runner.temp }}/historical-oss-linked/source.commit
+            ${{ runner.temp }}/historical-oss-linked/official-sdk.sha256
+          if-no-files-found: error
+          retention-days: 14
+
       # Standalone-process tests need the complete reactor installed before tests start.
       - name: Install the complete Java reactor for process tests
         run: mvn -B -Pnative-runtime -DskipTests install -pl '!pangrova-bundle'
@@ -414,6 +827,12 @@ jobs:
             -Dpangrova.e2e.local.native-lib="$PANGROVA_LOCAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
             -Dpangrova.e2e.local.jar-manifest="$PANGROVA_LOCAL_STAGE/runtime.sha256" \
             -Dpangrova.e2e.local.image-provenance="$PANGROVA_LOCAL_STAGE/image-provenance.properties" \
+            -Dpangrova.e2e.historical.lib-dir="$PANGROVA_HISTORICAL_STAGE/lib" \
+            -Dpangrova.e2e.historical.native-lib="$PANGROVA_HISTORICAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
+            -Dpangrova.e2e.historical.jar-manifest="$PANGROVA_HISTORICAL_STAGE/runtime.sha256" \
+            -Dpangrova.e2e.historical.image-provenance="$PANGROVA_HISTORICAL_STAGE/image-provenance.properties" \
+            -Dpangrova.e2e.historical.image-id="$PANGROVA_HISTORICAL_IMAGE_ID" \
+            -Dpangrova.e2e.historical.source-commit="$PANGROVA_HISTORICAL_SOURCE" \
             -Dpangrova.e2e.local.source-commit="$GITHUB_SHA" test
           python3 .pangrova/scripts/record-native-capability-capture.py \
             --kind worker-inventory --platform linux-x86_64 \
@@ -444,6 +863,12 @@ jobs:
             -Dpangrova.e2e.local.native-lib="$PANGROVA_LOCAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
             -Dpangrova.e2e.local.jar-manifest="$PANGROVA_LOCAL_STAGE/runtime.sha256" \
             -Dpangrova.e2e.local.image-provenance="$PANGROVA_LOCAL_STAGE/image-provenance.properties" \
+            -Dpangrova.e2e.historical.lib-dir="$PANGROVA_HISTORICAL_STAGE/lib" \
+            -Dpangrova.e2e.historical.native-lib="$PANGROVA_HISTORICAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
+            -Dpangrova.e2e.historical.jar-manifest="$PANGROVA_HISTORICAL_STAGE/runtime.sha256" \
+            -Dpangrova.e2e.historical.image-provenance="$PANGROVA_HISTORICAL_STAGE/image-provenance.properties" \
+            -Dpangrova.e2e.historical.image-id="$PANGROVA_HISTORICAL_IMAGE_ID" \
+            -Dpangrova.e2e.historical.source-commit="$PANGROVA_HISTORICAL_SOURCE" \
             -Dpangrova.e2e.local.source-commit="$GITHUB_SHA"
 
       - name: Record reactor image feature evidence
@@ -483,9 +908,15 @@ jobs:
                        IndependentIcebergWriteE2ETest IndependentPaimonCompactionE2ETest \
                        'CopySourceReadHttpE2ETest#privateTicketStagesExactVersionAndRestartsFromManagedBytes' \
                        IndependentDatasetSnapshotE2ETest IndependentPhysicalDatasetE2ETest \
-                       IndependentLancePartitionDatasetE2ETest IndependentMaterializedDatasetE2ETest \
+                       IndependentLancePartitionDatasetE2ETest IndependentMaterializedDatasetE2ETest IndependentTypedMaterializedDatasetE2ETest \
+                       'IndependentTypedShuffleDatasetE2ETest#storedVectorsFromRetainedIcebergAndLanceUsePublicHashMaterialization' \
+                       'IndependentMixedPhysicalDatasetE2ETest#exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses+exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses+threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs+threeFormatMaterializationRetainsTheOriginalSelections+threeFormatGroupedMaterializationUsesRetainedShuffleProducers' \
+                       'PaimonMixedDatasetServiceIntegrationTest#originalStageWorkerVersionsDriveOrdinaryDerivedDatasetPublication' \
+                       'IndependentDerivedStageMediaE2ETest#approvedDerivedMediaAndItsSqlRowsReopenThenDenyWithdrawnLineage+retainedStageTextBindsActualModelExecutionToPublishedDatasetVectorRows+versionedS3GeneratedValuesBindTheOriginalStageInputThroughPrivateWitnessAndSdk+versionedOssGeneratedValuesReadOriginalInputThroughNativeSdkWireAndInstalledSdk+pagedSingletonOriginalBindsCurrentDerivedReadAuthorityToNativeFlight' \
+                       'IndependentManagedStageDatasetE2ETest#actualManagedStagePublicationEnablesOriginalDatasetWindowAndFlight' \
                        IndependentManagedBlobPublicationE2ETest \
                        'IndependentPaimonDatasetSnapshotE2ETest#qualifiedS3SnapshotHistoryMatchesOriginalSdkReceiptsAcrossPackagedProcesses' \
+                       'IndependentPaimonDatasetSnapshotE2ETest#independentlySignedManifestRelationsReopenOriginalS3VersionsThroughJdbcAndFlight' \
                        IndependentStageStoragePilotE2ETest \
                        'IndependentLanceOrdinaryPublicationE2ETest#actualIndependentNativeWorkersReadPartialScalarCoverageWithoutMissingOriginalRows' \
                        NativeIcebergSortedCompactionIntegrationTest \
@@ -494,7 +925,8 @@ jobs:
             if [[ "$suite" == LocalGovernedFileSqlE2ETest ]]; then file_backend=local; fi
             mvn -B -Pnative-runtime,full-regression \
               -pl pangrova-testing/pangrova-testing-integration-tests \
-              -Dpangrova.e2e.excludedGroups=none -Dtest="$suite" -DfailIfNoTests=true test \
+              -Dpangrova.e2e.excludedGroups=none -Dtest="$suite" -DfailIfNoTests=true \
+              -Dsurefire.failIfNoSpecifiedTests=true test \
               -Dpangrova.lance.fixture.tool="$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/pangrova_lance_fixture_tool" \
               -Dpangrova.e2e.dataset.python="$PANGROVA_TESTED_PYTHON" \
               -Dpangrova.e2e.file.backend="$file_backend" \
@@ -504,6 +936,12 @@ jobs:
               -Dpangrova.e2e.local.native-lib="$PANGROVA_LOCAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
               -Dpangrova.e2e.local.jar-manifest="$PANGROVA_LOCAL_STAGE/runtime.sha256" \
               -Dpangrova.e2e.local.image-provenance="$PANGROVA_LOCAL_STAGE/image-provenance.properties" \
+              -Dpangrova.e2e.historical.lib-dir="$PANGROVA_HISTORICAL_STAGE/lib" \
+              -Dpangrova.e2e.historical.native-lib="$PANGROVA_HISTORICAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
+              -Dpangrova.e2e.historical.jar-manifest="$PANGROVA_HISTORICAL_STAGE/runtime.sha256" \
+              -Dpangrova.e2e.historical.image-provenance="$PANGROVA_HISTORICAL_STAGE/image-provenance.properties" \
+              -Dpangrova.e2e.historical.image-id="$PANGROVA_HISTORICAL_IMAGE_ID" \
+              -Dpangrova.e2e.historical.source-commit="$PANGROVA_HISTORICAL_SOURCE" \
               -Dpangrova.e2e.local.source-commit="$GITHUB_SHA" \
             -Dpangrova.e2e.image="$PANGROVA_E2E_IMAGE" -Dpangrova.e2e.image-id="$PANGROVA_E2E_IMAGE_ID"
           done
@@ -677,11 +1115,9 @@ jobs:
           printf 'base=%s\ncandidate=%s\nevent_base=%s\nevent_head=%s\n' \
             "$(git -C jmh-base rev-parse HEAD)" "$GITHUB_SHA" "$EVENT_BASE_SHA" "$EVENT_HEAD_SHA" \
             > target/jmh/revisions.txt
-          measure() {
-            java --add-opens=java.base/java.nio=ALL-UNNAMED -jar "$1" \
-              -f 2 -wi 2 -i 3 -t 1 -foe true -jvmArgsAppend '-Xms512m -Xmx512m' \
-              -rf json -rff "target/jmh/$2.json"
-          }
+          # The same logical CPU, complete cases, four original forks per case.
+          cpu="$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')"
+          printf 'cpu=%s\norder=paired ABBA,BAAB; alternate by frozen case index\n' "$cpu" > target/jmh/sampling.txt
           executables="$RUNNER_TEMP/jmh-executables"
           mkdir -p "$executables"
           canonicalizer=pangrova-testing/pangrova-testing-benchmark/scripts/canonical-jmh-jar.py
@@ -689,8 +1125,12 @@ jobs:
           python3 "$canonicalizer" "jmh-base/$jar" "$executables/base.jar"
           python3 "$canonicalizer" "$jar" "$executables/candidate.jar"
           (cd "$executables" && sha256sum base.jar candidate.jar) > target/jmh/harness-sha256.txt
-          measure "$executables/base.jar" base
-          measure "$executables/candidate.jar" candidate
+          python3 pangrova-testing/pangrova-testing-benchmark/scripts/run-jmh-paired.py \
+            --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
+            --cpu "$cpu" --evidence-dir target/jmh
+          pool=pangrova-testing/pangrova-testing-benchmark/scripts/pool-jmh-sweeps.py
+          python3 "$pool" target/jmh/phase1-base.json target/jmh/phase4-base.json target/jmh/base.json
+          python3 "$pool" target/jmh/phase2-candidate.json target/jmh/phase3-candidate.json target/jmh/candidate.json
 
       - name: Check for regressions (>10% = fail)
         run: |
@@ -698,6 +1138,39 @@ jobs:
             target/jmh/candidate.json target/jmh/base.json 0.10 \
             --harnesses "$RUNNER_TEMP/jmh-executables/candidate.jar" \
                         "$RUNNER_TEMP/jmh-executables/base.jar"
+
+      - name: Record post-measurement JMH input identity (diagnostic only)
+        if: ${{ !cancelled() }}
+        run: |
+          executables="$RUNNER_TEMP/jmh-executables"
+          if [[ ! -f "$executables/base.jar" || ! -f "$executables/candidate.jar" || ! -f target/jmh/sampling.txt ]]; then
+            echo "::notice::JMH input identity unavailable: the harness build or measurement did not start."
+            exit 0
+          fi
+          cpu="$(sed -n 's/^cpu=//p' target/jmh/sampling.txt)"
+          receipt="$RUNNER_TEMP/jmh-input-identity.json"
+          if timeout 30s python3 pangrova-testing/pangrova-testing-benchmark/scripts/record-jmh-inputs.py \
+              --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
+              --java-home "$JAVA_HOME" --cpu "$cpu" --output "$receipt"; then
+            mv "$receipt" target/jmh/input-identity.json
+          else
+            echo "::warning::JMH input identity recording failed or timed out; benchmark result is unchanged."
+          fi
+
+      - name: Qualify independent JMH forks without changing the 10% comparison
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p target/jmh
+          status=0
+          python3 pangrova-testing/pangrova-testing-benchmark/scripts/jmh-fork-qualification.py \
+            target/jmh/base.json target/jmh/candidate.json --evidence-dir target/jmh \
+            > target/jmh/fork-qualification.json 2> target/jmh/fork-qualification-error.txt || status=$?
+          if [[ -s target/jmh/fork-qualification.json ]]; then
+            python3 -c 'import json; from pathlib import Path; r=json.loads(Path("target/jmh/fork-qualification.json").read_text()); print("JMH:", r["outcome"], "qualification:", r["qualification"], "cases:", r["compared"], "regressions:", r["regressions"], "unqualified:", r["unqualified"], "review required:", r["review_required"])'
+          else
+            cat target/jmh/fork-qualification-error.txt
+          fi
+          exit "$status"
 
       - name: Upload JMH results
         if: always()
@@ -875,7 +1348,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [change-scope, lint, website, lance-sdk, iceberg-sdk, static-analysis,
             linux-native, native-build, java-build, native-sanitizers, production-image,
-            production-regression,
+            production-regression, historical-production-image, historical-oss-linked,
             tpch-performance, jmh-benchmarks, python-sdk]
     # Do not keep a superseded main push alive to summarize already-canceled jobs.
     if: ${{ always() && !(cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
@@ -927,7 +1400,8 @@ jobs:
               required.add('python-sdk')
           if runtime == 'true':
               required.update({'iceberg-sdk', 'static-analysis', 'linux-native',
-                               'java-build', 'production-image', 'production-regression'})
+                               'java-build', 'production-image', 'production-regression',
+                               'historical-production-image', 'historical-oss-linked'})
           if native == 'true':
               required.update({'native-build', 'native-sanitizers'})
           if performance == 'true':

@@ -16,7 +16,8 @@ import java.util.Map;
 /** Canonical dataset split pinned to the catalog-visible Lance version. */
 public record LanceDataSplit(LanceTableHandle table, NativeDatasetScanPage.Partition partition,
         byte[] serializedCatalogBinding, byte[] manifestSha256,
-        org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot) implements CanonicalConnectorSplit {
+        org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot, boolean extent)
+        implements CanonicalConnectorSplit {
     public LanceDataSplit {
         if (table.version() <= 0) throw new IllegalArgumentException("Lance scan requires a published version");
         if (snapshot.version() != table.version() || !snapshot.tableId().equals(table.tableId())
@@ -27,6 +28,12 @@ public record LanceDataSplit(LanceTableHandle table, NativeDatasetScanPage.Parti
         serializedCatalogBinding = serializedCatalogBinding.clone();
         manifestSha256 = manifestSha256.clone();
     }
+    public LanceDataSplit(LanceTableHandle table, NativeDatasetScanPage.Partition partition,
+            byte[] serializedCatalogBinding, byte[] manifestSha256,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot) {
+        this(table, partition, serializedCatalogBinding, manifestSha256, snapshot, false);
+    }
+
     @Override public Map<String, String> splitProperties() {
         return Map.of("file_path", table.datasetUri(), "file_format", "lance", "connector_id", "lance");
     }
@@ -37,8 +44,11 @@ public record LanceDataSplit(LanceTableHandle table, NativeDatasetScanPage.Parti
                 FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_LANCE)
                         .setScanPartition(ScanPartitionDetail.newBuilder().setPartitionId(partition.id())
                                 .setPhysicalRows(partition.physicalRows()).setManifestSha256(checksum(manifestSha256))
-                                .setAcceptedSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encode(
-                                        snapshot, catalogBinding()))
+                                .setAcceptedSnapshot(extent
+                                        ? org.pangrova.protocol.source.SourceSnapshotCodec.encodeExtent(
+                                                snapshot, catalogBinding())
+                                        : org.pangrova.protocol.source.SourceSnapshotCodec.encode(
+                                                snapshot, catalogBinding()))
                                 .setPhysicalSchemaSha256(checksum(table.schemaFence()))).build()))
                 .toBuilder().setCatalog(catalogBinding()).build();
     }

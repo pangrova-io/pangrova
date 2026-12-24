@@ -72,13 +72,23 @@ public final class DurableGenerationWorkReportSink implements GenerationWorkRepo
 
     private List<GenerationOutput> outputs(GenerationJobKey key, TaskReport status) {
         var objects = status.getArtifactWork().getOutputsList();
+        if (objects.stream().noneMatch(org.pangrova.protocol.v2.ArtifactObject::hasExactRevision)) {
+            return objects.stream().map(GenerationArtifactReportEvidence::output).toList();
+        }
+        var job = store.findJob(key.tenantId(), key.jobId()).orElseThrow();
+        if (GenerationArtifactReportEvidence.requiresOriginalGeneratedOutput(job.artifactType())) {
+            var dispatch = store.loadAuthorizedDispatchSpec(key.tenantId(), key.jobId());
+            return GenerationArtifactReportEvidence.projectStoredGeneratedOutputs(job.artifactId(), job.artifactType(),
+                    job.stagingGeneration(), job.sourceId(), job.sourceSnapshot(),
+                    dispatch.stageGraph().requireStage(status.getAttempt().getStageId()).bindingSetBytes(),
+                    status.getArtifactWork());
+        }
         if (objects.stream().noneMatch(object -> object.hasExactRevision()
                 && object.getExactRevision().getProvider() == ExactObjectRevisionRef.Provider.PROVIDER_OSS)) {
             return objects.stream().map(GenerationArtifactReportEvidence::output).toList();
         }
         // A provider observation is not a route grant. Reopen the original
         // authorized terminal binding rather than deriving scope from the report.
-        var job = store.findJob(key.tenantId(), key.jobId()).orElseThrow();
         var dispatch = store.loadAuthorizedDispatchSpec(key.tenantId(), key.jobId());
         var cohort = TabularOutputCohortContract.fromFrozenStage(
                 dispatch.stageGraph().requireStage(status.getAttempt().getStageId()), job.artifactId(),

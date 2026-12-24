@@ -86,6 +86,15 @@ public final class LanceHistoricalReadFixture implements AutoCloseable {
         };
     }
 
+    /** Independent official SDK verification of the pinned, pre-rename source contents. */
+    public static void verifyHistoricalRows(String path) throws Exception {
+        try (var allocator = new RootAllocator(64L * 1024 * 1024);
+                var sdk = com.lancedb.lance.Dataset.open(allocator, path,
+                        new com.lancedb.lance.ReadOptions.Builder().setVersion(1).build())) {
+            LanceHistoricalReadTestData.assertRows(sdk, "label");
+        }
+    }
+
     public String catalog() { return catalog; }
     public SchemaTableName table() { return table; }
     public Connector connector() { return connector; }

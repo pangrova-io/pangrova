@@ -39,6 +39,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** SDK effects only; connector procedure availability does not authorize SQL CALL. */
 class PaimonProcedureEffectsTest {
+    private static final org.pangrova.connector.api.session.ConnectorSession INDEX_SESSION =
+            PaimonIndexAccessorTest.indexSession("procedure_effects", "db");
 
     private static final String TABLE_NAME = "db.effects";
     private static final Identifier TABLE_ID = Identifier.create("db", "effects");
@@ -344,10 +346,12 @@ class PaimonProcedureEffectsTest {
         var first = new SnapshotPinOwner("index-one", 0, "attempt-one");
         var second = new SnapshotPinOwner("index-two", 0, "attempt-two");
         var replacement = new SnapshotPinOwner("index-one", 1, "attempt-three");
-        var pins = metadata.getIndexSupport().orElseThrow().getSnapshotPinProvider().orElseThrow();
+        var pins = metadata.getScopedIndexSupport(INDEX_SESSION).orElseThrow().getSnapshotPinProvider().orElseThrow();
         pins.pinSnapshot("procedure_effects", "db", "effects", oldToken, first);
         pins.pinSnapshot("procedure_effects", "db", "effects", oldToken, second);
-        var snapshots = metadata.getSnapshotAwareMetadata("db", "effects").orElseThrow();
+        var snapshots = metadata
+                .getScopedIndexSupport(INDEX_SESSION)
+                .orElseThrow().getSnapshotAwareMetadata("db", "effects").orElseThrow();
         var oldPaths = snapshots.listFilesAtSnapshot(oldToken).stream().map(SnapshotDataFile::path).toList();
         assertThat(oldPaths).isNotEmpty();
         assertThat(rows()).isEqualTo(Map.of(1L, "before", 2L, "retained"));
@@ -360,7 +364,9 @@ class PaimonProcedureEffectsTest {
         assertThat(freshTable().latestSnapshot().orElseThrow().commitKind().name()).isEqualTo("COMPACT");
         String currentToken = Long.toString(snapshotId());
         assertThat(currentToken).isNotEqualTo(preCompaction);
-        var currentPaths = metadata.getSnapshotAwareMetadata("db", "effects").orElseThrow()
+        var currentPaths = metadata
+                .getScopedIndexSupport(INDEX_SESSION)
+                .orElseThrow().getSnapshotAwareMetadata("db", "effects").orElseThrow()
                 .listFilesAtSnapshot(currentToken).stream().map(SnapshotDataFile::path).toList();
         var replacedPaths = oldPaths.stream().filter(path -> !currentPaths.contains(path)).toList();
         assertThat(replacedPaths).isNotEmpty();
@@ -372,8 +378,12 @@ class PaimonProcedureEffectsTest {
         options.set("warehouse", warehouse.toUri().toString());
         try (var reopened = CatalogFactory.createCatalog(CatalogContext.create(options))) {
             var reopenedMetadata = new PaimonMetadata(reopened, "procedure_effects", new PaimonSplitRegistry());
-            var reopenedPins = reopenedMetadata.getIndexSupport().orElseThrow().getSnapshotPinProvider().orElseThrow();
-            var reopenedSnapshots = reopenedMetadata.getSnapshotAwareMetadata("db", "effects").orElseThrow();
+            var reopenedPins = reopenedMetadata
+                    .getScopedIndexSupport(INDEX_SESSION)
+                    .orElseThrow().getSnapshotPinProvider().orElseThrow();
+            var reopenedSnapshots = reopenedMetadata
+                    .getScopedIndexSupport(INDEX_SESSION)
+                    .orElseThrow().getSnapshotAwareMetadata("db", "effects").orElseThrow();
             var reopenedTable = (FileStoreTable) reopened.getTable(TABLE_ID);
             reopenedPins.validateSnapshotPin("procedure_effects", "db", "effects", oldToken, first);
             reopenedPins.validateSnapshotPin("procedure_effects", "db", "effects", oldToken, second);

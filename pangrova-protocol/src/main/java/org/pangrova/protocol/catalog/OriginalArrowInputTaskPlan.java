@@ -133,6 +133,14 @@ public final class OriginalArrowInputTaskPlan {
         return task;
     }
 
+    /** Preflight the same exact unissued connector allocation before deriving a private input root. */
+    public static void requireUnissuedAllocation(LanceWriteBinding lance) {
+        if (!lance.hasOriginalInputAllocation() || lance.hasOriginalInputTask()) {
+            throw new IllegalArgumentException("Original Arrow input requires its unissued connector allocation");
+        }
+        validateAllocation(lance, lance.getOriginalInputAllocation());
+    }
+
     private static void validateAllocation(LanceWriteBinding lance, OriginalArrowInputAllocation allocation) {
         boolean create = lance.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
                 && lance.getExpectedReadVersion() == 0 && !lance.hasBaseSnapshot();

@@ -76,6 +76,7 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
             Long length = request.body().getLength();
             outgoing.setEntity(new InputStreamEntity(request.body().toStream(), length == null ? -1 : length, null));
         }
+        bindOpeningReadAbort(outgoing, context);
         try {
             ClassicHttpResponse response = client.executeOpen(null, outgoing, HttpClientContext.create());
             try {
@@ -116,6 +117,13 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
             }
         } catch (IOException failure) {
             throw new RequestException("OSS HTTP request failed", failure);
+        }
+    }
+
+    private static void bindOpeningReadAbort(HttpUriRequestBase outgoing, RequestContext context) {
+        if ("GET".equals(outgoing.getMethod()) && RequestContext.HttpCompletionOption.ResponseHeadersRead.equals(
+                context.get(RequestContext.Key.HTTP_COMPLETION_OPTION))) {
+            OssSdkClients.bindOpeningReadAbort(outgoing::cancel);
         }
     }
 

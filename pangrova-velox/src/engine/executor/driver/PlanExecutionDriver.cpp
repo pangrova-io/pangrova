@@ -81,9 +81,52 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
   context->max_object_store_write_bytes = static_cast<uint64_t>(
       std::max<int64_t>(0, config_.resource_limit.max_object_store_write_bytes));
   context->report_state = config_.artifact_report_state;
+  for (const auto& [node, binding] : config_.operator_bindings) {
+    (void)node;
+    if (!binding.has_output_artifact()) continue;
+    const auto& output = binding.output_artifact();
+    bool generatedAnn = false;
+    std::string generatedArtifact;
+    std::string generatedGeneration;
+    std::string generatedManifest;
+    std::string manifestArtifact;
+    for (const auto& dependency : output.dependencies()) {
+      const auto& kind = dependency.kind();
+      if (kind.rfind("GENERATED_VECTOR_", 0) != 0) continue;
+      generatedAnn = true;
+      if (kind == "GENERATED_VECTOR_ARTIFACT") {
+        if (!generatedArtifact.empty()) throw std::runtime_error("Generated ANN repeats its original artifact");
+        generatedArtifact = dependency.id();
+        generatedGeneration = dependency.version();
+      } else if (kind == "GENERATED_VECTOR_MANIFEST") {
+        if (!generatedManifest.empty()) throw std::runtime_error("Generated ANN repeats its original manifest");
+        manifestArtifact = dependency.id();
+        generatedManifest = dependency.version();
+      }
+    }
+    if (generatedAnn) {
+      if (context->generated_ann_consumption || output.artifact_type() != "VECTOR_INDEX" ||
+          generatedArtifact.empty() || generatedGeneration.empty() || generatedManifest.empty() ||
+          manifestArtifact != generatedArtifact || output.expected_source_object_ids_size() != 1 ||
+          output.expected_source_object_ids(0).empty()) {
+        throw std::runtime_error("Generated ANN requires one exact source and original generated publication");
+      }
+      context->generated_ann_source_object = output.expected_source_object_ids(0);
+      context->generated_ann_artifact = std::move(generatedArtifact);
+      context->generated_ann_generation = std::move(generatedGeneration);
+      context->generated_ann_manifest = std::move(generatedManifest);
+      // Evidence only retains pipelined rows, not the full ANN build. Bound
+      // its independent read-ahead share to an eighth of admitted memory.
+      context->generated_ann_consumption = std::make_shared<artifact::GeneratedAnnConsumption>(
+          context->max_input_bytes / 8);
+    }
+  }
   context->multipart_journals = config_.multipart_journals;
   context->storage_binding = config_.artifact_output_storage_binding;
   context->index_read_storage_by_node = config_.index_read_storage_by_node;
+  context->generated_read_storage_by_node = config_.generated_read_storage_by_node;
+  context->generated_input_witness_root = config_.generated_input_witness_root;
+  context->generated_input_witness_storage = config_.generated_input_witness_storage;
   context->tenant_id = config_.tenant_id;
   context->deadline_epoch_ms = config_.deadline_epoch_ms;
   context->max_threads = static_cast<uint32_t>(std::max<int32_t>(1, config_.resource_limit.max_threads));
@@ -153,6 +196,18 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
   }
   velox::VeloxPlanConverter converter(config_.function_registry, config_.function_catalog,
       std::move(candidate_grant), scratchOwner, std::move(retained_blob_context));
+  // The real effective Worker-local spill policy is narrower than the issued
+  // grant when this node disables spill or supplies a smaller cap.
+  converter.bindTemporalTaskResources(temporal::TemporalTaskResources{
+      static_cast<uint64_t>(std::max<int64_t>(0, config_.resource_limit.max_memory_bytes)),
+      execution->spillPolicy.enabled ? static_cast<uint64_t>(
+          std::max<int64_t>(0, execution->spillPolicy.max_bytes)) : uint64_t{0},
+      !config_.is_result_task && config_.shuffle_execution.has_value()
+          && config_.shuffle_egress && config_.write_config.target_table.empty()
+          && (config_.task_type == protocol::v2::TASK_KIND_READ
+              || config_.task_type == protocol::v2::TASK_KIND_SHUFFLE_WRITE)
+          && config_.shuffle_persistence_mode ==
+              protocol::v2::SHUFFLE_PERSISTENCE_MODE_MEMORY_AND_REMOTE});
   std::shared_ptr<velox::TrainingReadTaskContext> training_context;
   if (config_.training_read_admitted) {
     training_context = std::make_shared<velox::TrainingReadTaskContext>(
@@ -189,6 +244,9 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
   }
   if (cancelled_.load()) return nullptr;
   auto runnerConfig = makeRunnerConfig(config_, converter, execution->spillPolicy);
+  // One attested source page has one output artifact sink. Never let
+  // unrelated drivers publish competing partial witnesses for that page.
+  if (execution->artifactContext->generated_ann_consumption) runnerConfig.max_drivers = 1;
   runnerConfig.read_budget = execution->artifactContext->read_budget;
   if (std::any_of(config_.splits.begin(), config_.splits.end(),
           [](const auto& split) { return static_cast<bool>(split.selected_lance); })) {

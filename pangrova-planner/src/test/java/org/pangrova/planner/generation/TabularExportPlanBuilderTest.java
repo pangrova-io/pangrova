@@ -30,6 +30,8 @@ import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 import org.pangrova.protocol.v2.RelationDetailEnvelope;
 
+import java.util.List;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -55,6 +57,30 @@ class TabularExportPlanBuilderTest {
                 .containsExactly("customer_id", "event_ts");
         assertThat(detail.getArtifactBuild().getInvocation().getArgumentsCount()).isZero();
         assertThat(sink.getInput().hasRead()).isTrue();
+    }
+
+    @Test
+    void wrapsExactVectorOutputInSeparateOrderedRoleWithoutInferringFromList() throws Exception {
+        var vector = org.pangrova.protocol.type.VectorLogicalType.create(3);
+        var typed = List.of(org.pangrova.protocol.v2.ResultColumnLogicalType.newBuilder()
+                .setColumnIndex(1).setLogicalType(vector).build());
+        var source = Plan.parseFrom(sourcePlan());
+        var root = source.getRelations(0).getRoot();
+        var read = root.getInput().getRead();
+        var schema = read.getBaseSchema().toBuilder().setStruct(read.getBaseSchema().getStruct().toBuilder()
+                .setTypes(1, vector.getSubstraitType())).build();
+        var input = source.toBuilder().setRelations(0, source.getRelations(0).toBuilder().setRoot(
+                root.toBuilder().setInput(root.getInput().toBuilder().setRead(read.toBuilder().setBaseSchema(schema)))))
+                .build().toByteArray();
+        assertThat(TabularExportPlanBuilder.build(input).capability())
+                .isEqualTo(BuiltInCapabilityCatalog.tabularExportPlanRef());
+        var export = TabularExportPlanBuilder.build(input, typed);
+        assertThat(export.capability()).isEqualTo(BuiltInCapabilityCatalog.tabularExportTypedVectorPlanRef());
+        var detail = Plan.parseFrom(export.planBytes()).getRelations(0).getRoot().getInput().getExtensionSingle()
+                .getDetail().unpack(RelationDetailEnvelope.class).getArtifactBuild();
+        assertThat(detail.getInvocation().getCapability()).isEqualTo(export.capability());
+        assertThatThrownBy(() -> TabularExportPlanBuilder.build(sourcePlan(), typed))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

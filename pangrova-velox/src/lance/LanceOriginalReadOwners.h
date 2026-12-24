@@ -93,6 +93,47 @@ class LanceOriginalReadOwners final {
         });
   }
 
+  // Explicit typed proof reads only original immutable pack metadata, never
+  // arbitrary DATA/MEDIA. The same qualified OSS read lease validates each
+  // exact historical provider receipt and opens it only when entered by Rust.
+  struct OssExtentProofTag {};
+  LanceOriginalReadOwners(OssExtentProofTag, const protocol::v2::AcceptedSourceSnapshotRef& accepted,
+      std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+      const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
+      std::shared_ptr<Lease> originalLease, uint64_t originalDeadlineEpochMs, Lease::Deadline until,
+      Factory originalFactory) {
+    using namespace protocol::v2;
+    if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.empty() || members.size() > 129 ||
+        accepted.closure_profile() != LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK ||
+        accepted.tenant_id() != originalTenant || !accepted.has_catalog() ||
+        !accepted.dataset_uri().starts_with("oss://") || accepted.exact_revision_scope_sha256().size() != 32 ||
+        !storage.has_qualified_lance_oss_blob_read() || storage.has_ordinary_oss_write_policy() ||
+        storage.qualified_lance_oss_blob_read().scope_sha256() != accepted.exact_revision_scope_sha256() ||
+        std::any_of(members.begin(), members.end(), [](auto* r) { return !r; })) {
+      throw std::invalid_argument("Original extent proof requires its exact qualified OSS pack cohort");
+    }
+    uint64_t bytes = 0;
+    for (const auto* member : members) {
+      if (!member->has_revision() || !member->relative_path().starts_with("_pangrova/blob-extents/") ||
+          !member->revision().has_size_bytes() || member->revision().size_bytes() == 0 ||
+          member->revision().size_bytes() > 1024 * 1024 ||
+          member->revision().size_bytes() > 8 * 1024 * 1024 - bytes) {
+        throw std::invalid_argument("Original extent proof pack grant differs");
+      }
+      bytes += member->revision().size_bytes();
+    }
+    initialize(members, originalLease, originalDeadlineEpochMs, until, std::move(originalFactory),
+        [&](const LanceReadObjectReceipt& receipt) {
+          if (!receipt.has_revision() || receipt.revision().provider() != ExactObjectRevisionRef::PROVIDER_OSS ||
+              receipt.revision().scope_sha256() != accepted.exact_revision_scope_sha256()) {
+            throw std::invalid_argument("Original extent proof pack differs from its exact OSS scope");
+          }
+          (void)resource::requireQualifiedOssBlobReadRoute(receipt.revision(),
+              accepted.dataset_uri() + "/" + receipt.relative_path(), accepted.catalog(), accepted.dataset_uri(),
+              storage, originalTenant);
+        });
+  }
+
   // Public retained result uses the same callbacks but its own exact read-only proof.
   struct OssBlobResultTag {};
   LanceOriginalReadOwners(OssBlobResultTag, const protocol::v2::AcceptedSourceSnapshotRef& accepted,
@@ -172,9 +213,17 @@ class LanceOriginalReadOwners final {
       std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
       const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
       std::shared_ptr<Lease> originalLease, uint64_t originalDeadlineEpochMs, Lease::Deadline until,
-      Factory originalFactory) {
+      Factory originalFactory, bool extent = false) {
     using namespace protocol::v2;
-    if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.size() < 3 || members.size() > 258
+    const auto segmentCount = static_cast<size_t>(std::count_if(members.begin(), members.end(), [](auto* receipt) {
+      return receipt && receipt->relative_path().starts_with("_pangrova/blob-segments/");
+    }));
+    const auto packCount = static_cast<size_t>(std::count_if(members.begin(), members.end(), [](auto* receipt) {
+      return receipt && receipt->relative_path().starts_with("_pangrova/blob-extents/");
+    }));
+    if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.size() < 3
+        || (extent ? packCount != 1 || segmentCount != 0 : packCount != 0 || segmentCount > 1)
+        || members.size() - segmentCount - packCount > 258
         || scope.size() != 32 || original.role != QualifiedLanceOssBlobWrite::CANDIDATE_OBSERVER || original.input
         || !storage.has_qualified_lance_oss_blob_write() || storage.has_ordinary_oss_write_policy()
         || storage.has_qualified_lance_oss_blob_read() || storage.tenant_id() != originalTenant
@@ -207,9 +256,16 @@ class LanceOriginalReadOwners final {
       std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
       const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
       std::shared_ptr<Lease> originalLease, uint64_t originalDeadlineEpochMs, Lease::Deadline until,
-      Factory originalFactory) {
+      Factory originalFactory, bool typedSuccessor = false) {
     using namespace protocol::v2;
-    if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.size() < 2 || members.size() > 256
+    const auto segmentCount = static_cast<size_t>(std::count_if(members.begin(), members.end(), [](auto* receipt) {
+      return receipt && receipt->relative_path().starts_with("_pangrova/blob-segments/");
+    }));
+    if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.size() < 2
+        || (typedSuccessor ? segmentCount != 0 || members.size() > 642 ||
+                accepted.closure_profile() != LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK
+            : segmentCount > 1 || members.size() - segmentCount > 256 ||
+                accepted.closure_profile() != LANCE_SOURCE_CLOSURE_PROFILE_LEGACY)
         || std::any_of(members.begin(), members.end(), [](auto* receipt) { return !receipt; })
         || accepted.version() == 0 || accepted.tenant_id() != originalTenant || !accepted.has_catalog()
         || accepted.dataset_uri() != original.datasetUri || !accepted.dataset_uri().starts_with("oss://")

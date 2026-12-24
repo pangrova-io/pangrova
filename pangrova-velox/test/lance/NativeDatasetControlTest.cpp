@@ -30,6 +30,7 @@
 #include "lance/LanceBatchReader.h"
 #include "lance/LanceDatasetPublication.h"
 #include "lance/LanceBlobInputSchema.h"
+#include "lance/LanceClosureProfile.h"
 #include "lance/LanceOrdinaryVectorProjection.h"
 #include "engine/write/WriteArrowExport.h"
 #include "engine/columnar/ArrowCData.h"
@@ -763,6 +764,51 @@ TEST_F(NativeDatasetControlTest, RejectsOversizedMetadataAndTooManyFragmentsBefo
   EXPECT_FALSE(oversized.success());
   EXPECT_EQ(oversized.error().error_class(), proto::ERROR_CLASS_INVALID_REQUEST);
   EXPECT_FALSE(std::filesystem::exists(directory_.path() / "dataset.lance" / "_versions"));
+}
+
+TEST_F(NativeDatasetControlTest, ExtentProfileCannotEnterOriginalFlatReaders) {
+  using lance::closure_profile::legacy;
+  proto::AcceptedSourceSnapshotRef snapshot;
+  EXPECT_TRUE(legacy(snapshot));
+  snapshot.set_closure_profile(proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK);
+  EXPECT_FALSE(legacy(snapshot));
+  proto::LancePartitionReadReceipts receipts;
+  EXPECT_TRUE(legacy(receipts));
+  receipts.mutable_extent_root();
+  EXPECT_FALSE(legacy(receipts));
+  receipts.clear_extent_root();
+  receipts.mutable_extent_pack();
+  EXPECT_FALSE(legacy(receipts));
+  receipts.clear_extent_pack();
+  receipts.add_member_proofs();
+  EXPECT_FALSE(legacy(receipts));
+  receipts.clear_member_proofs();
+  receipts.set_closure_profile(proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK);
+  EXPECT_FALSE(legacy(receipts));
+  proto::LanceBlobStageControlRequest stage;
+  EXPECT_TRUE(legacy(stage));
+  stage.mutable_input()->set_closure_profile(proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK);
+  EXPECT_FALSE(legacy(stage));
+  stage.mutable_input()->set_closure_profile(proto::LANCE_SOURCE_CLOSURE_PROFILE_LEGACY);
+  auto* media = stage.mutable_input()->mutable_allocation()->mutable_retained_media()->mutable_selection();
+  EXPECT_TRUE(legacy(stage));
+  media->set_closure_profile(proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK);
+  EXPECT_FALSE(legacy(stage));
+  proto::LanceBlobCandidateObserveRequest candidate;
+  EXPECT_TRUE(legacy(candidate));
+  *candidate.mutable_selection()->mutable_retained_media()->mutable_selection() = *media;
+  EXPECT_FALSE(legacy(candidate));
+  candidate.mutable_selection()->clear_retained_media();
+  EXPECT_TRUE(legacy(candidate));
+  candidate.mutable_selection()->mutable_inventory()->add_members()->set_role(
+      proto::LanceBlobStageInventory::Member::EXTENT_PACK);
+  EXPECT_FALSE(legacy(candidate));
+  proto::DatasetPlanPartitionReadRequest request;
+  *request.mutable_manifest_partition()->mutable_accepted_snapshot() = snapshot;
+  const auto response = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, request);
+  EXPECT_FALSE(response.success());
+  EXPECT_EQ(response.error().error_class(), proto::ERROR_CLASS_INVALID_REQUEST);
+  EXPECT_FALSE(response.has_payload());
 }
 
 TEST_F(NativeDatasetControlTest, PlanPartitionReadRejectsAnUnboundedRequestBeforeFfi) {

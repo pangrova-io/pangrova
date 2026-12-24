@@ -21,6 +21,17 @@ public final class GenerationStageGraphFactory {
     /** Maps ordinary artifact page producers into the same immutable stage contract. */
     public static GenerationStageGraph forArtifactPages(byte[] plan, byte[] bindings, List<GenerationPage> pages,
             List<ModelSnapshot> modelSnapshots) {
+        return forArtifactPages(plan, GenerationStageTemplate.of(bindings, List.of(), List.of()),
+                pages, modelSnapshots);
+    }
+
+    /** Captures immutable input publications in the existing source-map stage template. */
+    public static GenerationStageGraph forArtifactPages(byte[] plan, GenerationStageTemplate template,
+            List<GenerationPage> pages, List<ModelSnapshot> modelSnapshots) {
+        if (!template.publicationReads().isEmpty() && (pages.isEmpty() || pages.stream().anyMatch(
+                page -> page.stageId() != 0 || page.kind() != GenerationPageKind.SOURCE_MAP))) {
+            throw new IllegalArgumentException("Artifact publication inputs require their exact source-map stage");
+        }
         Map<Integer, List<GenerationPage>> grouped = pages.stream().collect(
                 java.util.stream.Collectors.groupingBy(GenerationPage::stageId));
         List<StagePlan> stages = new ArrayList<>();
@@ -32,13 +43,12 @@ public final class GenerationStageGraphFactory {
             int parallelism = entry.getValue().stream().mapToInt(GenerationPage::partitionId)
                     .max().orElseThrow() + 1;
             stages.add(StagePlan.of(entry.getKey(), parallelism, kind, plan,
-                    GenerationStageTemplate.of(bindings, List.of(), List.of()), List.of(), List.of(),
+                    template, List.of(), List.of(),
                     kind != GenerationPageKind.DEPENDENCY_REDUCE));
         }
         if (stages.isEmpty()) {
             stages.add(StagePlan.of(0, 0, GenerationPageKind.SOURCE_MAP, plan,
-                    GenerationStageTemplate.of(bindings, List.of(), List.of()),
-                    List.of(), List.of(), true));
+                    template, List.of(), List.of(), true));
         }
         return new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION, GenerationGraphPurpose.ARTIFACT_GENERATION,
                 stages, List.of(), modelSnapshots);

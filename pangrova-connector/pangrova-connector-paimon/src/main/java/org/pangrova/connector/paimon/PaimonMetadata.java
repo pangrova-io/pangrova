@@ -676,8 +676,7 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
 
     // --- Index SPI overrides ---
 
-    @Override
-    public Optional<org.pangrova.connector.api.index.FileSystemAccessor> getFileSystemAccessor() {
+    Optional<org.pangrova.connector.api.index.FileSystemAccessor> getFileSystemAccessor() {
         Catalog underlying = catalog;
         while (underlying instanceof org.apache.paimon.catalog.DelegateCatalog delegate) {
             underlying = delegate.wrapped();
@@ -689,19 +688,16 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
         return Optional.empty();
     }
 
-    @Override
-    public java.util.List<org.pangrova.connector.api.index.NativeIndexCapability> nativeIndexCapabilities() {
+    java.util.List<org.pangrova.connector.api.index.NativeIndexCapability> nativeIndexCapabilities() {
         return PaimonIndexAccessors.nativeIndexCapabilities();
     }
 
-    @Override
-    public java.util.List<String> listDataFiles(
+    java.util.List<String> listDataFiles(
             String targetCatalogName, String schemaName, String tableName) {
         return PaimonIndexAccessors.listDataFiles(catalog, schemaName, tableName);
     }
 
-    @Override
-    public java.util.Optional<org.pangrova.connector.api.index.NativeIndexEvaluator> getNativeIndexEvaluator() {
+    java.util.Optional<org.pangrova.connector.api.index.NativeIndexEvaluator> getNativeIndexEvaluator() {
         return java.util.Optional.of(nativeIndexEvaluator);
     }
 
@@ -710,30 +706,15 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
         commitNotifier.register(listener);
     }
 
-    @Override
-    public java.util.Optional<org.pangrova.connector.api.index.SnapshotAwareMetadata> getSnapshotAwareMetadata(
+    java.util.Optional<org.pangrova.connector.api.index.SnapshotAwareMetadata> getSnapshotAwareMetadata(
             String schemaName, String tableName) {
         return PaimonIndexAccessors.getSnapshotAwareMetadata(catalog, schemaName, tableName);
     }
 
     @Override
-    public java.util.Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getIndexSupport() {
-        return java.util.Optional.of(new PaimonIndexCapabilities(this, catalog));
-    }
-
-    @Override
-    public java.util.List<org.pangrova.connector.api.index.statistics.DataFileStatistics> getFileStatistics(
-            String targetCatalogName, String schemaName, String tableName,
-            java.util.List<String> dataFilePaths) {
-        return PaimonIndexAccessors.getFileStatistics(catalog, schemaName, tableName, dataFilePaths);
-    }
-
-    @Override
-    public java.util.List<org.pangrova.connector.api.index.statistics.DataFileStatistics> getFileStatistics(
-            String targetCatalogName, String schemaName, String tableName, String snapshotId,
-            java.util.List<String> dataFilePaths) {
-        java.util.Objects.requireNonNull(snapshotId, "snapshotId");
-        return PaimonIndexAccessors.getFileStatistics(catalog, schemaName, tableName, snapshotId, dataFilePaths);
+    public Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getScopedIndexSupport(
+            ConnectorSession session) {
+        return Optional.of(new PaimonIndexCapabilities(this, catalog, PaimonIndexScope.capture(catalogName, session)));
     }
 
     // --- Branch/Tag SPI overrides ---

@@ -13,10 +13,8 @@
     <description>Metadata and control-plane store contracts, backend implementations, and canonical schema migrations</description>
     <modules>
         <module>pangrova-metastore-migrations</module>
-        <module>pangrova-metastore-materialization-api</module>
         <module>pangrova-metastore-indexing-api</module>
         <module>pangrova-metastore-indexing-postgresql</module>
-        <module>pangrova-metastore-catalog-api</module>
         <module>pangrova-metastore-catalog-postgresql</module>
         <module>pangrova-metastore-file-api</module>
         <module>pangrova-metastore-file-postgresql</module>

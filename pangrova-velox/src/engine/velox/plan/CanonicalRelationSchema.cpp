@@ -2,12 +2,32 @@
 #include "engine/velox/plan/CanonicalPlanSchema.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <stdexcept>
 #include <unordered_set>
 
 #include "pangrova/protocol/v2/plan_extension.pb.h"
 
 namespace pangrova::velox::schema {
+
+const substrait::NamedStruct& generatedInputWitnessReadSchema() {
+  static const auto output = [] {
+    substrait::NamedStruct schema;
+    for (auto name : {"source_object_id", "ordinal", "physical_position",
+                     "input_sha256", "input_present", "output_present"}) schema.add_names(name);
+    auto* fields = schema.mutable_struct_();
+    fields->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+    fields->add_types()->mutable_string()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+    fields->add_types()->mutable_i64()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+    fields->add_types()->mutable_i64()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+    fields->add_types()->mutable_binary()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+    fields->add_types()->mutable_bool_()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+    fields->add_types()->mutable_bool_()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+    return schema;
+  }();
+  return output;
+}
+
 namespace {
 using Type = substrait::Type;
 using NamedStruct = substrait::NamedStruct;
@@ -111,11 +131,59 @@ NamedStruct set(const substrait::SetRel& relation, const std::vector<NamedStruct
   return named(output, &inputs[0].struct_());
 }
 
+NamedStruct temporalMatch(const substrait::Rel& relation, const std::vector<NamedStruct>& inputs,
+    const protocol::v2::TemporalMatchDetail& match, bool v2) {
+  if (!relation.has_extension_multi() || inputs.size() != 2 || relation.extension_multi().common().has_emit()) {
+    throw std::invalid_argument("Temporal match requires exactly two direct inputs");
+  }
+  if (match.plan_node_id().empty() || match.plan_node_id().size() > 128 ||
+      match.group_keys_size() == 0 || match.group_keys_size() > 8 ||
+      !match.has_reference_time_ordinal() || !match.has_observation_time_ordinal() ||
+      !match.has_observation_sequence_ordinal() || !match.has_observation_id_ordinal() ||
+      !match.has_tolerance_ns() || match.tolerance_ns() > (uint64_t{1} << 63) - 1 ||
+      match.max_input_rows() == 0 || match.max_input_rows() > (uint64_t{1} << 63) - 1 ||
+      (!v2 && match.max_input_rows() > 65536) ||
+      match.max_input_bytes() == 0 || match.max_input_bytes() > (uint64_t{1} << 63) - 1 ||
+      (!v2 && match.max_input_bytes() > 64 * 1024 * 1024) ||
+      (match.mode() != protocol::v2::TEMPORAL_MATCH_MODE_AT_OR_BEFORE &&
+          match.mode() != protocol::v2::TEMPORAL_MATCH_MODE_NEAREST)) {
+    throw std::invalid_argument("Temporal match requires explicit bounded matching parameters");
+  }
+  auto reference = fields(inputs[0]);
+  auto observations = fields(inputs[1]);
+  std::unordered_set<uint32_t> referenceKeys;
+  std::unordered_set<uint32_t> observationKeys;
+  auto requireBigint = [](const auto& columns, uint32_t ordinal, auto& registered) {
+    if (ordinal >= columns.size() || !columns[ordinal].type.has_i64() || !registered.insert(ordinal).second) {
+      throw std::invalid_argument("Temporal match requires distinct direct BIGINT fields");
+    }
+  };
+  for (const auto& group : match.group_keys()) {
+    if (!group.has_reference_ordinal() || !group.has_observation_ordinal()) {
+      throw std::invalid_argument("Temporal match requires paired partition ordinals");
+    }
+    requireBigint(reference, group.reference_ordinal(), referenceKeys);
+    requireBigint(observations, group.observation_ordinal(), observationKeys);
+  }
+  requireBigint(reference, match.reference_time_ordinal(), referenceKeys);
+  requireBigint(observations, match.observation_time_ordinal(), observationKeys);
+  requireBigint(observations, match.observation_sequence_ordinal(), observationKeys);
+  requireBigint(observations, match.observation_id_ordinal(), observationKeys);
+  for (auto& value : observations) {
+    if (match.left_outer()) {
+      value.type = withNullability(std::move(value.type), Type::NULLABILITY_NULLABLE);
+    }
+    reference.push_back(std::move(value));
+  }
+  return named(reference);
+}
+
 NamedStruct extension(const substrait::Rel& relation, const std::vector<NamedStruct>& inputs) {
   const auto& detail = relation.has_extension_leaf() ? relation.extension_leaf().detail()
       : relation.has_extension_single() ? relation.extension_single().detail() : relation.extension_multi().detail();
   protocol::v2::RelationDetailEnvelope envelope;
-  if (!detail.UnpackTo(&envelope) || envelope.schema_version() != 1) {
+  if (!detail.UnpackTo(&envelope) || (envelope.schema_version() != 1 &&
+      !(envelope.schema_version() == 2 && envelope.has_temporal_match()))) {
     throw std::invalid_argument("Relation requires its canonical typed output envelope");
   }
   NamedStruct result;
@@ -127,6 +195,8 @@ NamedStruct extension(const substrait::Rel& relation, const std::vector<NamedStr
     case protocol::v2::RelationDetailEnvelope::kAiInvoke: result = envelope.ai_invoke().output_schema(); break;
     case protocol::v2::RelationDetailEnvelope::kExchangeInput: result = envelope.exchange_input().output_schema(); break;
     case protocol::v2::RelationDetailEnvelope::kTableFunction: result = envelope.table_function().output_schema(); break;
+    case protocol::v2::RelationDetailEnvelope::kTemporalMatch:
+      return temporalMatch(relation, inputs, envelope.temporal_match(), envelope.schema_version() == 2);
     case protocol::v2::RelationDetailEnvelope::kArtifactBuild: return named({});
     case protocol::v2::RelationDetailEnvelope::kTrainingRead:
       if (!relation.has_extension_leaf() || !inputs.empty() ||
@@ -134,6 +204,14 @@ NamedStruct extension(const substrait::Rel& relation, const std::vector<NamedStr
         throw std::invalid_argument("Training read requires a direct leaf");
       }
       result = envelope.training_read().output_schema();
+      break;
+    case protocol::v2::RelationDetailEnvelope::kGeneratedInputWitnessRead:
+      if (!relation.has_extension_leaf() || !inputs.empty() || relation.extension_leaf().has_common() ||
+          envelope.generated_input_witness_read().output_schema().SerializeAsString() !=
+              generatedInputWitnessReadSchema().SerializeAsString()) {
+        throw std::invalid_argument("Generated input witness requires its fixed direct digest-only output");
+      }
+      result = generatedInputWitnessReadSchema();
       break;
     case protocol::v2::RelationDetailEnvelope::kRetainedBlobRead:
       if (!relation.has_extension_leaf() || !inputs.empty() || relation.extension_leaf().has_common() ||

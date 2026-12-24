@@ -1,5 +1,7 @@
 package org.pangrova.server.bootstrap;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -15,6 +17,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
+import java.security.PublicKey;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
 import java.util.EnumMap;
@@ -62,13 +65,22 @@ public final class VerifiedRoleDeployment {
     static Map<TrustedReleaseRole, VerifiedRole> verify(Path key, Path manifest, Path coordinator,
             Optional<Path> runningWorker, java.util.Set<TrustedReleaseRole> allowed)
             throws IOException, GeneralSecurityException {
-        var trusted = KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(read(key)));
+        return verify(trustedKey(key), read(manifest), coordinator, runningWorker, allowed);
+    }
+
+    private static PublicKey trustedKey(Path key) throws IOException, GeneralSecurityException {
+        return KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(read(key)));
+    }
+
+    private static Map<TrustedReleaseRole, VerifiedRole> verify(PublicKey trusted, byte[] manifest, Path coordinator,
+            Optional<Path> runningWorker, java.util.Set<TrustedReleaseRole> allowed)
+            throws IOException, GeneralSecurityException {
         var deployment = JsonMapperFactory.create().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                 .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .enable(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES)
                 .enable(DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES)
                 .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
-                .readValue(read(manifest), Deployment.class);
+                .readValue(manifest, Deployment.class);
         if (deployment.version() != 1 || deployment.proofs().isEmpty()
                 || deployment.proofs().size() > Math.min(MAX_ROLES, allowed.size())) {
             throw new IllegalArgumentException("Invalid role deployment version or proof count");
@@ -177,6 +189,96 @@ public final class VerifiedRoleDeployment {
         return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
     }
 
+    /** Optional original generated source acceptance, verified against real packaged artifacts on both roles. */
+    public static Optional<IcebergOssGeneratedSourceQualification> icebergOssGeneratedSource(
+            String[] args, Path coordinator, Optional<Path> runningWorker)
+            throws IOException, GeneralSecurityException {
+        var key = argument(args, "--iceberg-oss-generated-source-trust-key");
+        var manifest = argument(args, "--iceberg-oss-generated-source-release");
+        var localRoot = argument(args, "--iceberg-oss-generated-source-local-root");
+        if (key.isEmpty() && manifest.isEmpty() && localRoot.isEmpty()) return Optional.empty();
+        if (key.isEmpty() || manifest.isEmpty() || localRoot.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Generated OSS source requires signed manifest, trust key and local root");
+        }
+        var role = TrustedReleaseRole.ICEBERG_OSS_GENERATED_SOURCE;
+        var proof = verify(key.orElseThrow(), manifest.orElseThrow(), coordinator, runningWorker,
+                Set.of(role)).get(role);
+        return Optional.of(IcebergOssGeneratedSourceQualification.fromCohort(
+                proof.acceptance().cohorts().iterator().next(), proof.observedArtifacts().inventorySha256(),
+                localRoot.orElseThrow().toString()));
+    }
+
+    /** Standalone Worker role uses its own Coordinator artifact, not the unrelated Dataset manifest. */
+    public static Optional<IcebergOssGeneratedSourceQualification> icebergOssGeneratedSourceWorker(
+            String[] args, Path runningWorker) throws IOException, GeneralSecurityException {
+        var coordinator = argument(args, "--iceberg-oss-generated-source-coordinator-artifact");
+        boolean requested = argument(args, "--iceberg-oss-generated-source-trust-key").isPresent()
+                || argument(args, "--iceberg-oss-generated-source-release").isPresent()
+                || argument(args, "--iceberg-oss-generated-source-local-root").isPresent();
+        if (!requested && coordinator.isEmpty()) return Optional.empty();
+        if (!requested || coordinator.isEmpty()) {
+            throw new IllegalArgumentException("Generated OSS source requires its independent Coordinator artifact");
+        }
+        return icebergOssGeneratedSource(args, coordinator.orElseThrow(), Optional.of(runningWorker));
+    }
+
+    /** Verify the independent ordinary generated-value reader against the actual packaged role artifacts. */
+    public static VerifiedRole verifiedGeneratedValuesRead(Path key, Path manifest, Path coordinator,
+            Optional<Path> runningWorker) throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.GENERATED_VALUES_VERSIONED_READ;
+        return verify(key, manifest, coordinator, runningWorker, Set.of(role)).get(role);
+    }
+
+    /** Verify the independently signed original Blob extent role against the same release artifact owner. */
+    public static VerifiedRole verifiedBlobExtent(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        return verifiedBlobExtent(key, manifest, coordinator, Optional.empty());
+    }
+
+    /** Worker startup must verify that the same signed artifact is the actual running Worker. */
+    public static VerifiedRole verifiedBlobExtent(Path key, Path manifest, Path coordinator,
+            Optional<Path> runningWorker) throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK;
+        if (!Files.isRegularFile(manifest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Missing original Blob extent qualification");
+        }
+        try (var input = Files.newInputStream(manifest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            var bytes = input.readNBytes(MAX_BYTES + 1);
+            if (bytes.length == 0 || bytes.length > MAX_BYTES) throw new IOException("Invalid role deployment size");
+            return verify(trustedKey(key), bytes, coordinator, runningWorker, Set.of(role)).get(role);
+        }
+    }
+
+    /** Re-read the currently deployed independent measurement authority; absence or replacement is not cached. */
+    public static VerifiedRole verifiedGeneratedAnnModel(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        // Single-scope compatibility uses the same bounded, exact manifest verifier as scoped directory reads.
+        if (!Files.isRegularFile(manifest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Missing exact generated ANN scope manifest");
+        }
+        try (var input = Files.newInputStream(manifest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            return verifiedGeneratedAnnModel(key, input, coordinator);
+        }
+    }
+
+    /** An original scoped file already opened beneath a checked operator-owned directory descriptor. */
+    public static VerifiedRole verifiedGeneratedAnnModel(Path key, java.io.InputStream manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var trusted = trustedKey(key);
+        var bytes = manifest.readNBytes(MAX_BYTES + 1);
+        if (bytes.length == 0 || bytes.length > MAX_BYTES) throw new IOException("Invalid deployment file size");
+        var role = TrustedReleaseRole.GENERATED_ANN_MODEL_ARTIFACT;
+        return verify(trusted, bytes, coordinator, Optional.empty(), Set.of(role)).get(role);
+    }
+
+    /** Verify the independent generated-value writer against both packaged role artifacts. */
+    public static VerifiedRole verifiedGeneratedValuesOutput(Path key, Path manifest, Path coordinator,
+            Optional<Path> runningWorker) throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.GENERATED_VALUES_VERSIONED_OUTPUT;
+        return verify(key, manifest, coordinator, runningWorker, Set.of(role)).get(role);
+    }
+
     /** Verify the independent Native index writer against the packaged Coordinator and Worker. */
     public static VerifiedRole verifiedNativeIndexOutput(
             Path key, Path manifest, Path coordinator, Optional<Path> runningWorker)
@@ -196,6 +298,27 @@ public final class VerifiedRoleDeployment {
     public static VerifiedRole verifiedNativeIndexReadAtCoordinator(Path key, Path manifest, Path coordinator)
             throws IOException, GeneralSecurityException {
         var role = TrustedReleaseRole.NATIVE_INDEX_VERSIONED_READ;
+        return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
+    }
+
+    /** Separate private remote witness proof, verified against both original artifacts. */
+    public static VerifiedRole verifiedGeneratedInputWitnessVersionedRead(Path key, Path manifest, Path coordinator,
+            Optional<Path> runningWorker) throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.GENERATED_INPUT_WITNESS_VERSIONED_READ;
+        return verify(key, manifest, coordinator, runningWorker, Set.of(role)).get(role);
+    }
+
+    /** One independent local generated witness reader, with both running role artifacts verified. */
+    public static VerifiedRole verifiedGeneratedInputWitnessRead(Path key, Path manifest, Path coordinator,
+            Path runningWorker) throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.GENERATED_INPUT_WITNESS_LOCAL_READ;
+        return verify(key, manifest, coordinator, Optional.of(runningWorker), Set.of(role)).get(role);
+    }
+
+    /** The Coordinator verifies the same signed role without borrowing other read qualifications. */
+    public static VerifiedRole verifiedGeneratedInputWitnessReadAtCoordinator(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.GENERATED_INPUT_WITNESS_LOCAL_READ;
         return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
     }
 

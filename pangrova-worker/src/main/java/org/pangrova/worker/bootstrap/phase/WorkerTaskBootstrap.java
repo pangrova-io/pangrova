@@ -147,6 +147,15 @@ public final class WorkerTaskBootstrap {
         });
         installOfficialIndexReadQualification(refs, ordinaryFileOwner, tm);
         installPaimonOssLogicalReadQualification(refs, ordinaryFileOwner, tm);
+        refs.generatedValuesWrite().ifPresent(enrollment -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered Native generated values owner");
+            }
+            enrollment.requireRegistered(config.workerId(), refs.nativeCapabilityInventory());
+            ordinaryFileOwner.installGeneratedValueWrite(
+                    new org.pangrova.worker.catalog.NativeGeneratedValueWriteQualification(
+                            tm.currentAdmissionOwner(), enrollment.originalOutput()));
+        });
         refs.nativeIndexWrite().ifPresent(enrollment -> {
             if (ordinaryFileOwner == null) {
                 throw new IllegalStateException("No original registered Native index task owner");
@@ -155,6 +164,15 @@ public final class WorkerTaskBootstrap {
             ordinaryFileOwner.installNativeIndexWrite(new org.pangrova.worker.catalog.NativeIndexWriteQualification(
                     tm.currentAdmissionOwner(), enrollment.originalOutput()));
         });
+        refs.generatedValuesRead().ifPresent(enrollment -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered generated values reader");
+            }
+            enrollment.requireRegistered(config.workerId(), refs.nativeCapabilityInventory());
+            ordinaryFileOwner.installGeneratedValuesRead(
+                    new org.pangrova.worker.catalog.NativeGeneratedValuesReadQualification(
+                            tm.currentAdmissionOwner(), enrollment.originalRead()));
+        });
         refs.nativeIndexRead().ifPresent(enrollment -> {
             if (ordinaryFileOwner == null) {
                 throw new IllegalStateException("No original registered Native index read owner");
@@ -162,6 +180,28 @@ public final class WorkerTaskBootstrap {
             enrollment.requireRegistered(config.workerId(), refs.nativeCapabilityInventory());
             ordinaryFileOwner.installNativeIndexRead(new org.pangrova.worker.catalog.NativeIndexReadQualification(
                     tm.currentAdmissionOwner(), enrollment.originalRead()));
+        });
+        refs.generatedInputWitnessVersioned().ifPresent(enrollment -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered Native generated witness owner");
+            }
+            enrollment.role().requireRegistered(config.workerId(), refs.nativeCapabilityInventory());
+            var held = reporter.generatedInputWitnessOwner().orElseThrow(
+                    () -> new IllegalStateException("Generated witness owner requires registered private mTLS"));
+            ordinaryFileOwner.installGeneratedInputWitness(
+                    new org.pangrova.worker.catalog.NativeGeneratedInputWitnessQualification(
+                            tm.currentAdmissionOwner(), held, enrollment.role(), enrollment.storage()));
+        });
+        refs.generatedInputWitness().ifPresent(role -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered Native generated witness owner");
+            }
+            role.requireRegistered(config.workerId(), refs.nativeCapabilityInventory());
+            var held = reporter.generatedInputWitnessOwner().orElseThrow(
+                    () -> new IllegalStateException("Generated witness owner requires registered private mTLS"));
+            ordinaryFileOwner.installGeneratedInputWitness(
+                    new org.pangrova.worker.catalog.NativeGeneratedInputWitnessQualification(
+                            tm.currentAdmissionOwner(), held, role.tenant(), role.root()));
         });
         installIcebergEqualityReadQualification(refs, ordinaryFileOwner, tm);
         refs.externalLanceRead().ifPresent(role -> {
@@ -195,6 +235,13 @@ public final class WorkerTaskBootstrap {
                             tm.currentAdmissionOwner(), role, actual, reporter::requireExternalIcebergProof));
         });
         installPaimonSnapshotHistoryQualification(config.workerId(), refs, ordinaryFileOwner, tm);
+        refs.retainedBlobExtentEnrollment().ifPresent(role -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered Native extent READ owner");
+            }
+            role.requireInventory(refs.nativeCapabilityInventory());
+            ordinaryFileOwner.installQualifiedExtentRead(role);
+        });
         refs.originalOssSelectedQualification().ifPresent(role -> {
             if (ordinaryFileOwner == null) {
                 throw new IllegalStateException("No original registered Native OSS Dataset read owner");
@@ -204,7 +251,7 @@ public final class WorkerTaskBootstrap {
             ordinaryFileOwner.installLanceOssSelectedRead(
                     new org.pangrova.worker.catalog.NativeLanceOssSelectedReadTask(
                             tm.currentAdmissionOwner(), role, actual, config.workerId(),
-                            refs.originalOssMutationQualification()));
+                            refs.originalOssMutationQualification(), refs.originalOssTensorQualification()));
         });
         configureTaskManager(config, refs, tm, ownership);
         registerNativeWriter(refs, new org.pangrova.worker.write.WriteMetrics(

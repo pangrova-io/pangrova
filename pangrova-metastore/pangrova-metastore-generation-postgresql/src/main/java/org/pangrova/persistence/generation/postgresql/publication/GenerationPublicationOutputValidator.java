@@ -185,9 +185,13 @@ final class GenerationPublicationOutputValidator {
             Map<Integer, TabularOutputCohortContract> ordered, GenerationStageGraph graph) throws SQLException {
         GenerationOutputFormat contract = BuiltInGenerationOutputFormats.require(
                 job.formatId(), job.artifactType());
+        // The original non-relational generated SOURCE_MAP report is reverified below before publication.
+        boolean generated = !relational
+                && GenerationArtifactReportEvidence.requiresOriginalGeneratedOutput(job.artifactType());
         if (!GenerationArtifactReportEvidence.requiresVersionedIndexOutput(job.artifactType())
-                && outputs.stream().anyMatch(page ->
-                        !ordered.containsKey(page.stageId()) && page.output().exactRevision().isPresent())) {
+                && outputs.stream().anyMatch(page -> !ordered.containsKey(page.stageId())
+                        && !(generated && page.kind() == GenerationPageKind.SOURCE_MAP)
+                        && page.output().exactRevision().isPresent())) {
             throw new IllegalStateException("Artifact revision lacks its authorized durable write cohort");
         }
         Map<String, List<PageOutput>> pages = outputs.stream().collect(
@@ -248,6 +252,7 @@ final class GenerationPublicationOutputValidator {
     private static void requireOriginalReports(Connection connection, GenerationPublicationJob job,
             Map<String, List<PageOutput>> pages, GenerationStageGraph graph) throws SQLException {
         boolean versionedIndex = GenerationArtifactReportEvidence.requiresVersionedIndexOutput(job.artifactType());
+        boolean generated = GenerationArtifactReportEvidence.requiresOriginalGeneratedOutput(job.artifactType());
         try (var statement = connection.prepareStatement("""
                 SELECT page_id,CASE WHEN octet_length(report_bytes)<=? THEN report_bytes END AS report_bytes,
                     report_sha256,fencing_token,owner_epoch,execution_owner_id,execution_owner_incarnation,
@@ -270,11 +275,18 @@ final class GenerationPublicationOutputValidator {
                     }
                     var identity = reportIdentity(job, rows, pageId);
                     var digest = rows.getString("report_sha256");
-                    var evidence = versionedIndex
-                            ? GenerationArtifactReportEvidence.verifyStoredIndexOutput(reportBytes, digest, identity,
-                                    job.artifactId(), job.artifactType(),
-                                    graph.requireStage(rows.getInt("stage_id")).bindingSetBytes())
-                            : GenerationArtifactReportEvidence.verify(reportBytes, digest, identity);
+                    GenerationArtifactReportEvidence.VerifiedReport evidence;
+                    if (versionedIndex) {
+                        evidence = GenerationArtifactReportEvidence.verifyStoredIndexOutput(reportBytes, digest,
+                                identity, job.artifactId(), job.artifactType(),
+                                graph.requireStage(rows.getInt("stage_id")).bindingSetBytes());
+                    } else if (generated) {
+                        evidence = GenerationArtifactReportEvidence.verifyStoredGeneratedOutput(reportBytes, digest,
+                                identity, job.artifactId(), job.artifactType(),
+                                graph.requireStage(rows.getInt("stage_id")).bindingSetBytes());
+                    } else {
+                        evidence = GenerationArtifactReportEvidence.verify(reportBytes, digest, identity);
+                    }
                     evidence.requirePageCoordinates(rows.getInt("stage_id"), rows.getInt("partition_id"),
                             rows.getInt("attempt_id"));
                     evidence.requireOutputProjection(pageOutputs.stream().map(PageOutput::output).toList());

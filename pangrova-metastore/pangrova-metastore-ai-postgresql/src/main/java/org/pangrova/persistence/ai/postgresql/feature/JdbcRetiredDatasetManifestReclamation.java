@@ -39,6 +39,46 @@ final class JdbcRetiredDatasetManifestReclamation {
         return roots.size();
     }
 
+    /** Shares the existing metadata lane; no provider object or verified page is removed. */
+    static int reclaimUnprovedMedia(Connection connection, int limit) throws SQLException {
+        try (var delete = connection.prepareStatement("""
+                WITH owner AS (
+                    SELECT l.tenant_id,l.catalog_name,l.schema_name,l.dataset_name,l.version
+                    FROM training_dataset_lifecycle l
+                    WHERE l.state='RETIRED' AND l.external_media_intake_required
+                        AND l.media_discarded_declaration_pages<l.media_declared_pages-l.media_proved_pages
+                        AND dataset_media_unproved_intake_retired(l.tenant_id,l.catalog_name,l.schema_name,
+                            l.dataset_name,l.version)
+                        AND EXISTS(SELECT 1 FROM training_dataset_external_media_pages p
+                            WHERE (p.tenant_id,p.catalog_name,p.schema_name,p.dataset_name,p.version)
+                                =(l.tenant_id,l.catalog_name,l.schema_name,l.dataset_name,l.version)
+                                AND p.members IS NULL AND p.page_sha256 IS NULL AND p.declaration IS NOT NULL
+                                AND NOT EXISTS(SELECT 1 FROM training_dataset_external_media_proof_nodes n
+                                    WHERE (n.tenant_id,n.catalog_name,n.schema_name,n.dataset_name,n.version,n.ordinal)
+                                        =(p.tenant_id,p.catalog_name,p.schema_name,p.dataset_name,p.version,p.ordinal)
+                                        AND n.level=0))
+                    ORDER BY l.updated_at,l.tenant_id,l.catalog_name,l.schema_name,l.dataset_name,l.version
+                    LIMIT 1 FOR UPDATE OF l SKIP LOCKED
+                ), victims AS (
+                    SELECT p.tenant_id,p.catalog_name,p.schema_name,p.dataset_name,p.version,p.ordinal
+                    FROM training_dataset_external_media_pages p JOIN owner
+                        USING (tenant_id,catalog_name,schema_name,dataset_name,version)
+                    WHERE p.members IS NULL AND p.page_sha256 IS NULL AND p.declaration IS NOT NULL
+                        AND NOT EXISTS(SELECT 1 FROM training_dataset_external_media_proof_nodes n
+                            WHERE (n.tenant_id,n.catalog_name,n.schema_name,n.dataset_name,n.version,n.ordinal)
+                                =(p.tenant_id,p.catalog_name,p.schema_name,p.dataset_name,p.version,p.ordinal)
+                                AND n.level=0)
+                    ORDER BY p.ordinal LIMIT ?
+                )
+                DELETE FROM training_dataset_external_media_pages p USING victims v
+                WHERE (p.tenant_id,p.catalog_name,p.schema_name,p.dataset_name,p.version,p.ordinal)
+                    =(v.tenant_id,v.catalog_name,v.schema_name,v.dataset_name,v.version,v.ordinal)
+                """)) {
+            delete.setInt(1, limit);
+            return delete.executeUpdate();
+        }
+    }
+
     private static void drainStep(Connection connection, Root root) throws SQLException {
         var ordinal = firstPage(connection, root);
         if (ordinal.isPresent()) {

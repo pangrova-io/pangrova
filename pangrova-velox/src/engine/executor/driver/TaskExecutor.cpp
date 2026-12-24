@@ -141,8 +141,8 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
       }
       split.selected_lance = std::move(unit);
     } else if (split.selected_oss_qualified) {
-      if (!read || config.splits.size() != 1) {
-        throw std::invalid_argument("Original OSS Dataset requires one admitted read-only partition");
+      if (!read || (!split.selected_oss_tensor_qualified && config.splits.size() != 1)) {
+        throw std::invalid_argument("Original OSS Dataset requires its admitted read-only partition scope");
       }
       split.selected_lance = lance::SelectedLanceReadUnit::fromOriginalOss(partition, found->second.storage);
     } else {

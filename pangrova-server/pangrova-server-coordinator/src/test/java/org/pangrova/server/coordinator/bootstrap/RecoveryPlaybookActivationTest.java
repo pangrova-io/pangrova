@@ -1,6 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.operations.recovery.ErrorContext;
+import org.pangrova.server.coordinator.recovery.ErrorContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -10,7 +10,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.pangrova.server.coordinator.testinfra.SecuredCoordinatorFixtures.withAuthority;
 
 /**
- * Verifies that {@link org.pangrova.operations.recovery.RecoveryPlaybook} is wired into the Coordinator
+ * Verifies that {@link org.pangrova.server.coordinator.recovery.RecoveryPlaybook} is wired into the Coordinator
  * bootstrap and records unhandled incidents as escalations.
  *
  * <p>Validates: Requirement R6.1</p>

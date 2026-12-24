@@ -64,7 +64,11 @@ class FileSpaceS3MultipartIntegrationTest extends ContainerTestBase {
                 now.set(3_000L);
                 var renewed = new FileAccessDescriptor("minio", StorageType.S3, bucket, "", endpoint,
                         "us-east-1", true, "landing", "video/resume.mov", "write", 9_000L, "00000000-0000-0000-0000-000000000001", "alice", "tenant-a", "00000000-0000-0000-0000-000000000002", 1L);
-                var additional = origin.beginMultipart(renewed, null);
+                String additionalDescriptor = java.util.Base64.getUrlEncoder().withoutPadding()
+                        .encodeToString(mapper.writeValueAsBytes(renewed));
+                var additional = origin.beginMultipart(new FileSpaceFileResource.BeginMultipartRequest(
+                        additionalDescriptor, org.pangrova.common.file.FileAccessSignature.sign(
+                                SECRET_KEY, additionalDescriptor), null));
                 UploadedPart second = next.uploadPart(renewed, session.uploadId(), 2, 4, stream("tail"));
                 FileStat completed = next.completeMultipart(renewed, session.uploadId(), List.of(first, second));
                 assertThat(completed.size()).isEqualTo(FIVE_MIB + 4L);

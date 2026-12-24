@@ -3,6 +3,7 @@
 // Validates: Requirements R6.6, R13.4
 
 #include "engine/velox/connector/SchemaEvolution.h"
+#include "engine/split/SchemaEvolutionContract.h"
 #include "engine/velox/connector/PartitionColumnInjector.h"
 
 #include <algorithm>
@@ -371,22 +372,13 @@ facebook::velox::RowVectorPtr applyTypePromotion(
 
   const auto& input_type = input->type()->asRow();
 
-  // P0-TC-6: Build name-based promotion lookup using column_name from proto.
-  // Falls back to field_id as array index only when column_name is empty
-  // (legacy backward compatibility).
+  // A format field ID is not a physical column offset. The admitted name is
+  // the only lookup key; unprojected fields are naturally skipped.
+  split::requireNamedTypePromotions(type_promotions);
   std::unordered_map<std::string, const split::TypePromotionConfig*>
       name_to_promotion;
   for (const auto& promo : type_promotions) {
-    if (!promo.column_name.empty()) {
-      // Preferred: use explicit column name from proto metadata.
-      name_to_promotion[promo.column_name] = &promo;
-    } else if (promo.field_id >= 0 &&
-               static_cast<size_t>(promo.field_id) < input_type.size()) {
-      // Legacy fallback: use field_id as positional index.
-      // This is incorrect when field IDs don't match column positions,
-      // but preserved for backward compatibility with old proto senders.
-      name_to_promotion[input_type.nameOf(promo.field_id)] = &promo;
-    }
+    name_to_promotion.emplace(promo.column_name, &promo);
   }
 
   // Build new children with promoted types where needed.

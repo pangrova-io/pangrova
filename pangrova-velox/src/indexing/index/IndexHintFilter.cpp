@@ -9,6 +9,7 @@
 #include "indexing/index/BTreeIndexReader.h"
 #include "indexing/index/FileIndexFilter.h"
 #include "indexing/index/MembershipIndexReader.h"
+#include "indexing/index/SpatialIndexPayload.h"
 #include "engine/observability/PangrovaLog.h"
 #include "engine/resource/ScopedSourceReaderFactory.h"
 #include "engine/resource/ScopedVersionReadLease.h"
@@ -237,8 +238,12 @@ bool IndexHintFilter::shouldKeepTypedSplit(
     if (hint.data_file_path() != data_file_path ||
         (hint.index_type() != "BLOOM_FILTER" && hint.index_type() != "BTREE" &&
          hint.index_type() != "NGRAM_BLOOM_FILTER" && hint.index_type() != "BITMAP" &&
-         hint.index_type() != "HASH") ||
+         hint.index_type() != "HASH" && hint.index_type() != "R_TREE") ||
         hint.index_file_path().empty() || !hint.has_predicate()) {
+      continue;
+    }
+    if (hint.index_type() == "R_TREE" &&
+        (!hint.predicate().has_spatial_query() || hint.predicate().spatial_query().op() != "INTERSECTS")) {
       continue;
     }
     try {
@@ -257,6 +262,11 @@ bool IndexHintFilter::shouldKeepTypedSplit(
         if (scalar::bitmapExcludes(indexPayload(bytes, 6), hint.predicate())) return false;
       } else if (hint.index_type() == "HASH") {
         if (scalar::hashExcludes(indexPayload(bytes, 7), hint.predicate())) return false;
+      } else if (hint.index_type() == "R_TREE") {
+        const auto& box = hint.predicate().spatial_query();
+        if (spatial::excludesBox(indexPayload(bytes, 9), {box.min_x(), box.min_y(), box.max_x(), box.max_y()})) {
+          return false;
+        }
       } else if (hint.index_type() == "NGRAM_BLOOM_FILTER") {
         if (ngramProvesAbsent(hint.predicate(), bytes)) return false;
       } else if (hint.index_type() == "BLOOM_FILTER") {

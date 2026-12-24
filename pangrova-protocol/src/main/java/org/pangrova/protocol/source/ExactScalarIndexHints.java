@@ -21,7 +21,8 @@ final class ExactScalarIndexHints {
     private static final int MIN_ENVELOPE_BYTES = 20;
     private static final long MAX_ARTIFACT_BYTES = 50L * 1024 * 1024;
     private static final int UUID_LENGTH = 36;
-    private static final Set<String> TYPES = Set.of("BLOOM_FILTER", "BTREE", "NGRAM_BLOOM_FILTER", "BITMAP", "HASH");
+    private static final Set<String> TYPES = Set.of(
+            "BLOOM_FILTER", "BTREE", "NGRAM_BLOOM_FILTER", "BITMAP", "HASH", "R_TREE");
 
     private ExactScalarIndexHints() {}
 
@@ -70,6 +71,7 @@ final class ExactScalarIndexHints {
         var predicate = hint.getPredicate();
         if (!hint.hasOriginalRevision() || !root.equals(hint.getIndexRootUri())
                 || !hint.getUnknownFields().asMap().isEmpty() || !TYPES.contains(hint.getIndexType())
+                || ("R_TREE".equals(hint.getIndexType()) && !closedSpatialBox(predicate))
                 || predicate.getColumn().isBlank() || !predicate.getUnknownFields().asMap().isEmpty()
                 || predicate.getPredicateCase() == IndexPredicate.PredicateCase.PREDICATE_NOT_SET
                 || !hint.getDataFilePath().equals(split.getOpaqueLocation())
@@ -92,6 +94,16 @@ final class ExactScalarIndexHints {
         if (physical < 0 || physical > hint.getGeneration() || !Integer.toString(physical).equals(parts[0])) {
             throw unsupported();
         }
+    }
+
+    /** Only an exact closed 2D search rectangle can prune numeric-point R-tree leaves. */
+    private static boolean closedSpatialBox(IndexPredicate predicate) {
+        if (!predicate.hasSpatialQuery()) return false;
+        var box = predicate.getSpatialQuery();
+        return box.getUnknownFields().asMap().isEmpty() && "INTERSECTS".equals(box.getOp())
+                && Double.isFinite(box.getMinX()) && Double.isFinite(box.getMinY())
+                && Double.isFinite(box.getMaxX()) && Double.isFinite(box.getMaxY())
+                && box.getMinX() <= box.getMaxX() && box.getMinY() <= box.getMaxY();
     }
 
     private static boolean canonicalUuid(String value) {

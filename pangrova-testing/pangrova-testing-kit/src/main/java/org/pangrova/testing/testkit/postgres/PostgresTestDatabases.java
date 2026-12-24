@@ -9,7 +9,14 @@ import java.util.UUID;
 
 /** Test-only database isolation inside a caller-owned PostgreSQL instance. */
 public final class PostgresTestDatabases {
+    private static final String FIXED_POSTGRES_PROPERTY = "pangrova.test.postgres.fixed16";
+    private static final int FIXED_SERVER_VERSION = 160016;
+
     private PostgresTestDatabases() {}
+
+    static String containerImage() {
+        return Boolean.getBoolean(FIXED_POSTGRES_PROPERTY) ? "postgres:16.16-alpine" : "postgres:16-alpine";
+    }
 
     /**
      * Creates a fresh database and the existing per-test default schema contract.
@@ -71,6 +78,13 @@ public final class PostgresTestDatabases {
             try (var connection = administrator.getConnection(); var statement = connection.createStatement()) {
                 // CREATE/DROP DATABASE cannot run inside a transaction.
                 connection.setAutoCommit(true);
+                if (Boolean.getBoolean(FIXED_POSTGRES_PROPERTY)) {
+                    try (var version = statement.executeQuery("SHOW server_version_num")) {
+                        if (!version.next() || version.getInt(1) != FIXED_SERVER_VERSION) {
+                            throw new IllegalStateException("Required PostgreSQL server version is 16.16");
+                        }
+                    }
+                }
                 statement.execute(new StringBuilder("CREATE DATABASE ").append(name)
                         .append(" TEMPLATE template0").toString());
                 created = true;

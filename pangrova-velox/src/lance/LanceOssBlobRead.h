@@ -29,6 +29,16 @@ std::string runQualifiedOssBlobRead(
     const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes = nullptr,
     const std::shared_ptr<resource::TaskObjectReadBudget>& originalTaskBudget = {});
 
+// Explicit typed original Blob proof/read routes through the same exact OSS owner.
+std::string runQualifiedOssExtentBlobRead(
+    const protocol::v2::AcceptedSourceSnapshotRef& accepted,
+    std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+    const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs, uint64_t readBytes,
+    std::string_view canonicalRequest, std::string_view requestSha256, const std::string& localStorage,
+    const OssBlobJoinedCall& call, bool proof,
+    const std::shared_ptr<resource::TaskObjectReadBudget>& originalTaskBudget = {}, bool retainedResult = false,
+    uint64_t* requestedBytes = nullptr);
+
 // Only the admitted direct Native result task may supply its own original cumulative budget.
 std::string runQualifiedOssBlobResultRead(
     const protocol::v2::AcceptedSourceSnapshotRef& accepted,
@@ -42,7 +52,8 @@ std::string runQualifiedOssSelectedMetadata(
     std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
     const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs,
     uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
-    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes = nullptr);
+    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes = nullptr,
+    bool typedScalar = false);
 
 // A DELETE command binds every original member to its own exact canonical request.
 // The observer additionally owns the two PG-reserved, verified candidate versions.
@@ -61,7 +72,9 @@ std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateO
 void withQualifiedOssBlobAppendParent(const protocol::v2::LanceBlobAppendBase& base,
     const protocol::v2::CatalogExecutionBinding& catalog, const std::string& tenant,
     const std::string& datasetUri, const std::string& ownerSha256, uint64_t deadlineEpochMs,
-    const std::string& localStorage, const std::function<void(std::span<LanceCJoinedReadOwner>)>& call);
+    const std::string& localStorage, const std::function<void(std::span<LanceCJoinedReadOwner>)>& call,
+    const protocol::v2::LanceBlobExtentSuccessorWitness* successor = nullptr,
+    const protocol::v2::OriginalArrowRetainedMediaInput* retained = nullptr);
 
 // Independent original APPEND observer; separate finite parent/candidate rosters
 // share the same original cumulative lease, retaining the existing caps.

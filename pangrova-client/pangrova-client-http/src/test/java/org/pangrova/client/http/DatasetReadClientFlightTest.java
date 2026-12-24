@@ -148,6 +148,42 @@ class DatasetReadClientFlightTest {
     }
 
     @Test
+    void detachedBlobWaitsForExactPhysicalDrainAfterAcceptedClose() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(true)) {
+            fixture.drainMode = "delayed";
+            var datasets = rest.trainingDatasets();
+            var cell = datasets.readBlobWindowFlight(datasets.versionStatus(ID),
+                    new DatasetBlobWindow("payload", 9, 1, 2), TIMEOUT);
+            assertThat(cell.data()).containsExactly(11, 22);
+            assertThat(fixture.drainCalls).hasValue(2);
+            assertThat(fixture.statusCalls).hasValue(3);
+            assertThat(fixture.closeCalls).hasValue(1);
+            assertThat(fixture.flightCalls).hasValue(1);
+            assertThat(fixture.openRequests).hasSize(1);
+            assertThat(fixture.alternateDatasetOrStatus).hasValue(0);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"unknown", "different", "failed", "never"})
+    void detachedBlobRefusesUnknownChangedFailedOrUnfinishedDrain(String mode) throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(true)) {
+            fixture.drainMode = mode;
+            var datasets = rest.trainingDatasets();
+            var version = datasets.versionStatus(ID);
+            assertThatThrownBy(() -> datasets.readBlobWindowFlight(version,
+                    new DatasetBlobWindow("payload", 9, 1, 2),
+                    mode.equals("never") ? Duration.ofSeconds(3) : TIMEOUT))
+                    .isInstanceOf(PangrovaClientException.class);
+            assertThat(fixture.drainCalls.get()).isPositive();
+            assertThat(fixture.closeCalls).hasValue(1);
+            assertThat(fixture.flightCalls).hasValue(1);
+            assertThat(fixture.openRequests).hasSize(1);
+            assertThat(fixture.alternateDatasetOrStatus).hasValue(0);
+        }
+    }
+
+    @Test
     void rejectsIncompleteOrMismatchedBlobFlightResultsWithoutFallingBackToRest() throws Exception {
         try (var fixture = new Fixture(3); var rest = fixture.client(true)) {
             var datasets = rest.trainingDatasets();
@@ -977,6 +1013,8 @@ class DatasetReadClientFlightTest {
         private final RootAllocator allocator = new RootAllocator(32L * 1024 * 1024);
         private final java.util.concurrent.ExecutorService writer = Executors.newSingleThreadExecutor();
         private final AtomicReference<Read> active = new AtomicReference<>();
+        private final AtomicReference<Read> closedRead = new AtomicReference<>();
+        private final AtomicInteger drainCalls = new AtomicInteger();
         private final AtomicInteger overlapCalls = new AtomicInteger();
         private final AtomicInteger statusCalls = new AtomicInteger();
         private final AtomicInteger closeCalls = new AtomicInteger();
@@ -1004,6 +1042,7 @@ class DatasetReadClientFlightTest {
         private volatile boolean nonAcknowledgingClose;
         private volatile String receiptMode = "exact";
         private volatile String terminalStreamMode = "exact";
+        private volatile String drainMode = "exact";
 
         Fixture(int rows) throws Exception {
             this.rows = rows;
@@ -1191,6 +1230,7 @@ class DatasetReadClientFlightTest {
             } else if (nonAcknowledgingClose) {
                 send(exchange, 200, Map.of("status", "not-close-acknowledgement"));
             } else {
+                closedRead.set(read);
                 active.compareAndSet(read, null);
                 exchange.sendResponseHeaders(204, -1);
                 exchange.close();
@@ -1199,16 +1239,43 @@ class DatasetReadClientFlightTest {
 
         private void status(HttpExchange exchange) throws IOException {
             requireAuthentication(exchange);
-            var read = active.get();
+            boolean drain = exchange.getRequestURI().getQuery().contains("until=DRAINED");
+            var read = drain ? closedRead.get() : active.get();
             assertThat(read).isNotNull();
             assertThat(exchange.getRequestURI().getPath()).isEqualTo("/v1/query/" + read.id + "/state");
-            assertThat(exchange.getRequestURI().getQuery()).contains("until=TERMINAL");
+            if (drain) {
+                assertThat(active.get()).isNull();
+                assertThat(read.blob).isNotNull();
+                assertThat(exchange.getRequestURI().getQuery()).contains("afterVersion=" + read.statusCalls.get());
+            } else {
+                assertThat(exchange.getRequestURI().getQuery()).contains("until=TERMINAL");
+            }
             assertThat(exchange.getRequestHeaders().getFirst(QueryOwnerEndpoint.ROUTE_HEADER)).isNull();
             assertThat(exchange.getRequestHeaders().getFirst("X-Pangrova-Query-Observer")).isNotBlank();
             assertThat(read.sent.get()).isTrue();
             statusCalls.incrementAndGet();
             int count = read.statusCalls.incrementAndGet();
             String queryId = wrongLiveIdentity ? UUID.randomUUID().toString() : read.id;
+            if (drain) {
+                int drains = drainCalls.incrementAndGet();
+                if ("unknown".equals(drainMode)) {
+                    send(exchange, 404, Map.of("message", "Original drain unavailable"));
+                    return;
+                }
+                if ("failed".equals(drainMode)) {
+                    send(exchange, 200, Map.of("query_id", queryId, "state", "FAILED",
+                            "result_disposition", "NONE", "version", count, "drained", true));
+                    return;
+                }
+                var result = "different".equals(drainMode)
+                        ? new ResultEndpoint("localhost", flight.getPort(), "unrelated-result", "grpc+tls")
+                        : endpoint(read);
+                boolean drained = !"never".equals(drainMode) && (!"delayed".equals(drainMode) || drains > 1);
+                send(exchange, 200, Map.of("query_id", queryId, "state", "FINISHED",
+                        "result_disposition", "STREAM", "result_endpoint", result,
+                        "version", count, "drained", drained));
+                return;
+            }
             if (terminalFailure) {
                 send(exchange, 200, Map.of("query_id", queryId, "state", "FAILED",
                         "result_disposition", "NONE", "version", count, "drained", false));

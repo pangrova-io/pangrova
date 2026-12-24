@@ -1312,10 +1312,14 @@ read close before using the result. Closing early requests cancellation; it
 does not prove physical drain. Do not fall back to REST on a failed Flight read.
 
 The Java SDK validates the binary schema before returning a cursor. For one
-detached result after confirmed completion, use
+detached result after confirmed physical drain, use
 `client.trainingDatasets().readBlobWindowFlight(status, window, timeout)`.
 The Python SDK's `pangrova.dataset_blob.read_dataset_blob_window_flight`
-returns the same detached window using the optional Arrow dependency.
+returns the same detached window using the optional Arrow dependency. Both
+detached operations verify the originating query's actual physical drain
+within the original admission and operation deadline. A close intent is not
+enough; the generic streaming cursor still exposes its observed completion
+flag rather than inferring physical drain.
 
 ### Ordinary snapshot read
 
@@ -1540,3 +1544,61 @@ returns actual native index descriptors, including the 32-bit generation
 field. `listBranches` and `listTags` retain their connector-defined native
 schemas. Unavailable relations are reported by the actual query; the client
 does not emulate them.
+
+## Review an exact retained-media annotation
+
+External review tools can record human actions with
+`POST /v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/external-media/annotation-events`.
+Use the same authenticated, TLS-protected Dataset connection as other metadata routes.
+The action requires the original retained Dataset authority, its existing ALTER permission
+and current access to the exact original Stage member. Do not share bearer credentials
+between annotators and reviewers.
+
+For an initial submission send these fields (replace every placeholder with the exact
+observed identity or checksum):
+
+```json
+{
+  "eventId": "1d121460-d041-4244-a27a-33c5407136b3",
+  "annotationId": "eb14b672-d704-4af8-b107-3abde6cb66d8",
+  "predecessor": null,
+  "action": "SUBMIT",
+  "annotationSha256": "<sha256 of the external annotation revision>",
+  "target": {
+    "manifestSha256": "<retained Dataset release sha256>",
+    "mediaRootSha256": "<retained media proof root sha256>",
+    "memberId": "cam",
+    "offset": 4294967296,
+    "length": 2,
+    "taxonomySha256": "<external taxonomy sha256>"
+  }
+}
+```
+
+The absolute byte interval must be inside the original published member. To approve or
+reject, an independently authenticated reviewer sends a new `eventId`, the original
+target, checksum and `annotationId`, and the preceding event ID as `predecessor`.
+`WITHDRAW` normally extends the exact current approved decision. To withdraw an
+older approval, send its exact approval event UUID as `withdrawalOf`, the current
+review head UUID as `predecessor`, and the original approved target and checksum.
+Only `WITHDRAW` accepts `withdrawalOf`. This does not replace the current review
+head or revoke a different approval. A new `SUBMIT` can follow a
+decided revision only with a different annotation checksum. Retries must replay the original
+event ID, body and identity. Competing actions against a superseded head are rejected.
+The server records the authenticated actor and time; `actor` is not an accepted input.
+
+No label bytes, object paths, or storage credentials are carried in the review request.
+An approval or withdrawal changes the review journal, not an immutable published Dataset.
+Read permissions are still evaluated on each use; review does not authorize raw media access.
+
+To require an approval for a new derived publication, add a nonempty
+`annotationApprovals` array to the existing `external_media_derivation` recipe.
+Each item contains `annotationId`, the exact approval `eventId`, and
+`annotationSha256`. All are for the recipe's original Dataset release and media
+root. A SUBMIT or REJECT event, a withdrawn approval, an unrelated release, and a
+different annotation checksum are rejected in the same transaction that
+publishes the new proof root. An explicit withdrawal blocks subsequent delivery
+from that approval's derived releases and their data descendants, without rewriting
+their stored roots or making the unrelated original input unreadable. Ordinary
+supersession is not withdrawal. A newly corrected release with an independent
+approval can still be published and read.

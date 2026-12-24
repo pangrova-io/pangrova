@@ -267,12 +267,11 @@ public final class CoordinatorHttpServer {
             }
             config.register(deps.fileSpaceFilesResource());
         }
-        if (deps.trainingDatasetsResource() != null) {
+        if (deps.trainingDatasetRoutes() != null) {
             if (deps.authenticationManager() == null) {
                 throw new IllegalArgumentException("Training Dataset endpoints require user authentication");
             }
-            var datasets = deps.trainingDatasetsResource();
-            config.register(queryPeers == null ? datasets : datasets.withQueryReceipts(ownerEndpoint, queryPeers));
+            deps.trainingDatasetRoutes().register(config::register, ownerEndpoint, queryPeers);
         }
         registerStageResources(config, deps);
         registerSqlSessionResource(config, deps, queryPeers);

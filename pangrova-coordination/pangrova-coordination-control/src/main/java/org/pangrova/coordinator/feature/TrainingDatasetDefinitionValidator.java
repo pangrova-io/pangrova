@@ -6,8 +6,13 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetDefinitionJson;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
+import org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration;
+import org.pangrova.ai.control.feature.DatasetSourceConsistencyEvidence;
+import org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.common.text.Utf8Order;
@@ -37,8 +42,21 @@ final class TrainingDatasetDefinitionValidator {
     private static final ObjectMapper STRICT = new ObjectMapper()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    private static final String EXTERNAL_MEDIA = "external_media";
+    private static final String MEDIA_QUALITY = "external_media_quality";
+    private static final String MEDIA_DERIVATION = "external_media_derivation";
     private static final Set<String> DATASET_FIELDS = Set.of("source_snapshots", "source_query", "schema",
             "lineage", "retention_until_epoch_ms", "read_strategy");
+
+    private final boolean generatedExportConfigured;
+
+    TrainingDatasetDefinitionValidator() {
+        this(false);
+    }
+
+    TrainingDatasetDefinitionValidator(boolean generatedExportConfigured) {
+        this.generatedExportConfigured = generatedExportConfigured;
+    }
 
     record SourceSelector(QualifiedTableName name, String snapshot) {
         long snapshotId() {
@@ -75,6 +93,7 @@ final class TrainingDatasetDefinitionValidator {
     RealtimeHistoryDefinition enrollRealtimeHistory(String raw, DatasetRealtimeHistorySelector selector) {
         var parsed = validate(raw);
         if (parsed.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || externalMedia(parsed).isPresent() || pagedExternalMedia(parsed).isPresent()
                 || !parsed.sourceSnapshots().equals(Map.of(selector.sourceId(),
                         Long.toString(selector.base().version())))) {
             throw invalid("Retained history requires its one original immutable source");
@@ -111,6 +130,7 @@ final class TrainingDatasetDefinitionValidator {
     /** A server-authored binding in the existing immutable definition; never accepted in public input. */
     Definition enrollDeclaredPartition(Definition base, String declarationSha256) {
         if (base.sources().size() != 1 || base.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || externalMedia(base).isPresent() || pagedExternalMedia(base).isPresent()
                 || !Sha256Digests.isSha256Hex(declarationSha256)) {
             throw invalid("Declared partitions require one original immutable source");
         }
@@ -170,12 +190,156 @@ final class TrainingDatasetDefinitionValidator {
         return definition;
     }
 
+    Definition enrollTypedMaterializedQualification(String raw, String inventory) {
+        var base = validatePublic(raw, false, true);
+        if (base.strategy() != TrainingDatasetReadStrategy.MATERIALIZED || base.sources().size() != 1
+                || externalMedia(base).isPresent() || pagedExternalMedia(base).isPresent()
+                || !hasVectorDeclaration(base.schemaJson()) || !Sha256Digests.isSha256Hex(inventory)
+                || !inventory.equals(inventory.toLowerCase(java.util.Locale.ROOT))) {
+            throw invalid("Private typed qualification requires one original VECTOR materialization");
+        }
+        try {
+            var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(base.canonicalJson());
+            tree.put(DatasetTypedMaterializedQualification.FIELD, inventory);
+            String canonical = CanonicalJsonMapper.writeValueAsString(DatasetDefinitionJson.canonicalize(tree));
+            return new Definition(base.sources(), base.query(), base.schemaJson(), base.lineageJson(),
+                    base.retentionUntil(), canonical, Sha256Digests.sha256Hex(canonical), base.strategy());
+        } catch (JsonProcessingException failure) {
+            throw invalid("Cannot enroll the original private typed qualification");
+        }
+    }
+
+    Definition restoreTypedMaterializedQualification(
+            org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion logical) {
+        var inventory = DatasetTypedMaterializedQualification.inventory(logical)
+                .orElseThrow(() -> invalid("Private typed qualification lacks its immutable marker"));
+        try {
+            var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(logical.definitionJson());
+            tree.remove(DatasetTypedMaterializedQualification.FIELD);
+            var restored = enrollTypedMaterializedQualification(
+                    CanonicalJsonMapper.writeValueAsString(tree), inventory);
+            if (!Sha256Digests.equalSha256(restored.sha256(), logical.definitionSha256())
+                    || !restored.sourceSnapshots().equals(logical.sourceSnapshots())) {
+                throw invalid("Private typed qualification differs from its immutable definition");
+            }
+            return restored;
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid original private typed Dataset definition");
+        }
+    }
+
+    Definition enrollIndependentTypedS3Target(Definition base, String binding) {
+        return enrollIndependentTypedTarget(base, binding, false);
+    }
+
+    Definition enrollIndependentTypedTarget(Definition base, String binding, boolean oss) {
+        return enrollIndependentTypedTarget(base, binding, oss, false);
+    }
+
+    Definition enrollIndependentTypedTarget(Definition base, String binding, boolean oss, boolean ossSource) {
+        if (base.strategy() != TrainingDatasetReadStrategy.MATERIALIZED || base.sources().size() != 1
+                || !hasVectorDeclaration(base.schemaJson()) || !Sha256Digests.isSha256Hex(binding)
+                || DatasetTypedMaterializedQualification.inventory(base.canonicalJson()).isPresent()
+                || DatasetTypedMaterializedQualification.independentTarget(base.canonicalJson()).isPresent()) {
+            throw invalid("Independent typed target requires its original singleton VECTOR declaration");
+        }
+        try {
+            var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(base.canonicalJson());
+            tree.put(ossSource ? DatasetTypedMaterializedQualification.INDEPENDENT_OSS_SOURCE
+                    : oss ? DatasetTypedMaterializedQualification.INDEPENDENT_OSS_TARGET
+                    : DatasetTypedMaterializedQualification.INDEPENDENT_S3_TARGET, binding);
+            String canonical = CanonicalJsonMapper.writeValueAsString(DatasetDefinitionJson.canonicalize(tree));
+            return new Definition(base.sources(), base.query(), base.schemaJson(), base.lineageJson(),
+                    base.retentionUntil(), canonical, Sha256Digests.sha256Hex(canonical), base.strategy());
+        } catch (JsonProcessingException failure) {
+            throw invalid("Cannot enroll the original independent typed target");
+        }
+    }
+
+    Definition restoreIndependentTypedS3Target(
+            org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion logical) {
+        return restoreIndependentTypedTarget(logical);
+    }
+
+    Definition restoreIndependentTypedTarget(
+            org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion logical) {
+        var target = DatasetTypedMaterializedQualification.independentTarget(logical).orElseThrow();
+        try {
+            var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(logical.definitionJson());
+            tree.remove(target.ossSource() ? DatasetTypedMaterializedQualification.INDEPENDENT_OSS_SOURCE
+                    : target.oss() ? DatasetTypedMaterializedQualification.INDEPENDENT_OSS_TARGET
+                    : DatasetTypedMaterializedQualification.INDEPENDENT_S3_TARGET);
+            var base = validatePublic(CanonicalJsonMapper.writeValueAsString(tree), false, true, target.ossSource());
+            var restored = enrollIndependentTypedTarget(base, target.binding(), target.oss(), target.ossSource());
+            if (!restored.sha256().equals(logical.definitionSha256())
+                    || !restored.sourceSnapshots().equals(logical.sourceSnapshots())) {
+                throw invalid("Independent typed target differs from its original immutable Dataset");
+            }
+            return restored;
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid independent typed target definition");
+        }
+    }
+
+    private static boolean hasVectorDeclaration(String schemaJson) {
+        var schema = CanonicalJsonMapper.readValueUnchecked(schemaJson, JsonNode.class);
+        for (var field : schema) {
+            if (field.isTextual() && TrainingDatasetVectorProjection.declared(field.textValue())) return true;
+        }
+        return false;
+    }
+
     /** The ordinary public materialized syntax remains absent until the deployment release owner qualifies it. */
     Definition validatePublic(String raw, boolean materializedQualified) {
-        return validate(raw, materializedQualified);
+        return validatePublic(raw, materializedQualified, false);
+    }
+
+    /** A separate trusted deployment role is required even when ordinary materialized is qualified. */
+    Definition validatePublic(String raw, boolean materializedQualified, boolean typedQualified) {
+        return validatePublic(raw, materializedQualified, typedQualified, false);
+    }
+
+    Definition validatePublic(String raw, boolean materializedQualified, boolean typedQualified,
+            boolean physicalTypedQualified) {
+        return validatePublic(raw, materializedQualified, typedQualified, physicalTypedQualified, false);
+    }
+
+    Definition validatePublic(String raw, boolean materializedQualified, boolean typedQualified,
+            boolean physicalTypedQualified, boolean typedShuffleQualified) {
+        return validate(raw, materializedQualified, typedQualified
+                && (generatedExportConfigured || physicalTypedQualified),
+                materializedQualified && typedShuffleQualified);
+    }
+
+    /** New CREATE admission only; the historical definition reader retains its original canonical extent. */
+    void requireNewDerivedOutput(Definition definition) {
+        externalMediaDerivation(definition).filter(recipe -> !recipe.pagedOutput()).ifPresent(recipe ->
+                recipe.requireCompleteDeclaration(externalMedia(definition).orElseThrow()));
+    }
+
+    /** New public multi-source admission requires an explicit producer reference. */
+    void requireProducerSourceConsistency(Definition definition) {
+        if (definition.sources().size() > 1) {
+            try {
+                if (!STRICT.readTree(definition.canonicalJson()).has(DatasetSourceConsistencyEvidence.FIELD)) {
+                    throw invalid("New public multi-source Dataset requires producer source consistency evidence");
+                }
+            } catch (JsonProcessingException malformed) {
+                throw invalid("Invalid immutable Dataset definition");
+            }
+        }
     }
 
     private Definition validate(String raw, boolean materializedQualification) {
+        return validate(raw, materializedQualification, false);
+    }
+
+    private Definition validate(String raw, boolean materializedQualification, boolean typedQualified) {
+        return validate(raw, materializedQualification, typedQualified, false);
+    }
+
+    private Definition validate(String raw, boolean materializedQualification, boolean typedQualified,
+            boolean typedShuffleQualified) {
         if (raw == null || raw.isBlank() || raw.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) {
             throw invalid("Training Dataset definition must be non-empty and at most 1 MiB");
         }
@@ -189,18 +353,104 @@ final class TrainingDatasetDefinitionValidator {
             if (!fields.contains("read_strategy")) {
                 throw invalid("Dataset requires explicit read_strategy SNAPSHOT or MATERIALIZED");
             }
+            boolean externalMedia = fields.remove(EXTERNAL_MEDIA);
+            boolean mediaQuality = fields.remove(MEDIA_QUALITY);
+            boolean mediaDerivation = fields.remove(MEDIA_DERIVATION);
+            if ((mediaQuality || mediaDerivation) && !externalMedia) {
+                throw invalid("Media quality and derivation require an original retained external-media declaration");
+            }
+            boolean tensors = fields.remove(TrainingDatasetTensorLayout.FIELD);
+            boolean variableTensors = fields.remove(TrainingDatasetVariableTensorLayout.FIELD);
+            boolean sourceConsistency = fields.remove(DatasetSourceConsistencyEvidence.FIELD);
+            fields.remove(DatasetExternalMediaSourceAssociation.FIELD);
             if (!DATASET_FIELDS.equals(fields)) {
                 throw invalid("Dataset definition must contain only and all supported fields");
             }
             var strategy = strategy(root);
             var selected = requireSources(root);
+            if (sourceConsistency) {
+                try {
+                    DatasetSourceConsistencyEvidence.requireMatch(root.path(DatasetSourceConsistencyEvidence.FIELD),
+                            root.path("source_snapshots"));
+                } catch (IllegalArgumentException mismatch) {
+                    throw invalid(mismatch.getMessage());
+                }
+            }
+            if (externalMedia && strategy != TrainingDatasetReadStrategy.SNAPSHOT) {
+                throw invalid("External media requires the original singleton SNAPSHOT or ordinary multi-source "
+                        + "SNAPSHOT cohort");
+            }
+            try {
+                DatasetExternalMediaSourceAssociation.require(root);
+            } catch (IllegalArgumentException | java.io.UncheckedIOException malformedAssociation) {
+                throw invalid(malformedAssociation.getMessage());
+            }
+            if (externalMedia && DatasetMediaPageDeclaration.isPaged(root.get(EXTERNAL_MEDIA))) {
+                var header = DatasetMediaPageDeclaration.readHeader(root.get(EXTERNAL_MEDIA));
+                var mutable = (com.fasterxml.jackson.databind.node.ObjectNode) root;
+                mutable.set(EXTERNAL_MEDIA, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(header)));
+                if (mediaDerivation) {
+                    var recipe = DatasetExternalMediaDerivation.readPaged(root.get(MEDIA_DERIVATION), header);
+                    mutable.set(MEDIA_DERIVATION, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(recipe)));
+                }
+                if (mediaQuality) {
+                    try {
+                        var quality = DatasetPagedMediaQualityDeclaration.readHeader(root.get(MEDIA_QUALITY), header);
+                        mutable.set(MEDIA_QUALITY, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(quality)));
+                    } catch (IllegalArgumentException malformed) {
+                        throw invalid(malformed.getMessage());
+                    }
+                }
+            } else if (externalMedia) {
+                var declaration = readExternalMedia(root.get(EXTERNAL_MEDIA));
+                var mutable = (com.fasterxml.jackson.databind.node.ObjectNode) root;
+                mutable.set(EXTERNAL_MEDIA, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(declaration)));
+                if (mediaQuality) {
+                    var policy = DatasetExternalMediaQualityPolicy.read(root.get(MEDIA_QUALITY), declaration);
+                    var frozenPolicy = (com.fasterxml.jackson.databind.node.ObjectNode)
+                            STRICT.readTree(CanonicalJsonMapper.writeValueAsString(policy));
+                    if (policy.cohorts().isEmpty()) {
+                        // Preserve the exact previously published policy representation.
+                        frozenPolicy.remove("cohorts");
+                    }
+                    var similarity = org.pangrova.ai.control.feature.DatasetSimilarityReviewEvidence
+                            .read(root.path(MEDIA_QUALITY).get("similarityEvidence"));
+                    if (similarity != null) {
+                        frozenPolicy.set("similarityEvidence",
+                                STRICT.readTree(CanonicalJsonMapper.writeValueAsString(similarity)));
+                    }
+                    var validatorReport = DatasetExternalMediaQualityPolicy.readValidatorReport(
+                            root.path(MEDIA_QUALITY).get("validatorEvidence"));
+                    if (validatorReport.isPresent()) {
+                        frozenPolicy.set("validatorEvidence",
+                                STRICT.readTree(CanonicalJsonMapper.writeValueAsString(validatorReport.orElseThrow())));
+                    }
+                    mutable.set(MEDIA_QUALITY, frozenPolicy);
+                }
+                if (mediaDerivation) {
+                    var recipe = DatasetExternalMediaDerivation.read(root.get(MEDIA_DERIVATION), declaration);
+                    mutable.set(MEDIA_DERIVATION, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(recipe)));
+                }
+            }
             if (selected.size() > 1 && strategy != TrainingDatasetReadStrategy.SNAPSHOT
                     && !materializedQualification) {
                 throw invalid("Multi-source materialized Dataset is not qualified");
             }
             String query = text(root, "source_query");
             requireSchema(root.path("schema"), strategy == TrainingDatasetReadStrategy.SNAPSHOT
-                    && selected.size() == 1);
+                    && selected.size() == 1, strategy == TrainingDatasetReadStrategy.MATERIALIZED
+                    && ((typedQualified && selected.size() == 1) || (typedShuffleQualified && selected.size() == 2)));
+            if (tensors || variableTensors) {
+                if (strategy != TrainingDatasetReadStrategy.SNAPSHOT) {
+                    throw invalid("Tensor columns require the original SNAPSHOT Dataset contract");
+                }
+                try {
+                    TrainingDatasetTensorLayout.read(root);
+                    TrainingDatasetVariableTensorLayout.read(root);
+                } catch (IllegalArgumentException malformedTensor) {
+                    throw invalid(malformedTensor.getMessage());
+                }
+            }
             requireLineage(root.path("lineage"), selected);
             Instant deadline = retentionDeadline(root.path("retention_until_epoch_ms"));
             JsonNode canonical = DatasetDefinitionJson.canonicalize(root);
@@ -211,6 +461,104 @@ final class TrainingDatasetDefinitionValidator {
                     canonicalJson, Sha256Digests.sha256Hex(canonicalJson), strategy);
         } catch (JsonProcessingException invalidJson) {
             throw invalid("Training Dataset definition is not strict JSON");
+        }
+    }
+
+    static boolean multiExternalMedia(Definition definition) {
+        try {
+            return DatasetExternalMediaSourceAssociation.multi(STRICT.readTree(definition.canonicalJson()));
+        } catch (JsonProcessingException | IllegalArgumentException | java.io.UncheckedIOException malformed) {
+            throw invalid(malformed.getMessage());
+        }
+    }
+
+    static Map<String, String> externalMediaAssociation(Definition definition) {
+        try {
+            return DatasetExternalMediaSourceAssociation.require(STRICT.readTree(definition.canonicalJson()));
+        } catch (JsonProcessingException | IllegalArgumentException | java.io.UncheckedIOException malformed) {
+            throw invalid(malformed.getMessage());
+        }
+    }
+
+    static java.util.Optional<org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration>
+            externalMedia(Definition definition) {
+        try {
+            return java.util.Optional.ofNullable(STRICT.readTree(definition.canonicalJson()).get(EXTERNAL_MEDIA))
+                    .filter(node -> !DatasetMediaPageDeclaration.isPaged(node))
+                    .map(TrainingDatasetDefinitionValidator::readExternalMedia);
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid immutable external-media definition");
+        }
+    }
+
+    static java.util.Optional<DatasetMediaPageDeclaration.Header> pagedExternalMedia(Definition definition) {
+        try {
+            return java.util.Optional.ofNullable(STRICT.readTree(definition.canonicalJson()).get(EXTERNAL_MEDIA))
+                    .filter(DatasetMediaPageDeclaration::isPaged).map(DatasetMediaPageDeclaration::readHeader);
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid immutable paged external-media definition");
+        }
+    }
+
+    static java.util.Optional<DatasetExternalMediaDerivation> externalMediaDerivation(Definition definition) {
+        try {
+            var node = STRICT.readTree(definition.canonicalJson()).get(MEDIA_DERIVATION);
+            if (node == null) return java.util.Optional.empty();
+            var paged = pagedExternalMedia(definition);
+            return java.util.Optional.of(paged.isPresent()
+                    ? DatasetExternalMediaDerivation.readPaged(node, paged.orElseThrow())
+                    : DatasetExternalMediaDerivation.read(node, externalMedia(definition)
+                            .orElseThrow(() -> invalid("Media derivation lacks its original declaration"))));
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid immutable external-media derivation");
+        }
+    }
+
+    static java.util.Optional<org.pangrova.governance.runtime.quality.FrozenMediaQualityGate.Policy>
+            externalMediaQuality(Definition definition) {
+        try {
+            var node = STRICT.readTree(definition.canonicalJson()).get(MEDIA_QUALITY);
+            return node == null || DatasetPagedMediaQualityDeclaration.isPaged(node) ? java.util.Optional.empty()
+                    : java.util.Optional.of(DatasetExternalMediaQualityPolicy.read(node, externalMedia(definition)
+                            .orElseThrow(() -> invalid("Media quality lacks its original declaration"))));
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid immutable external-media quality declaration");
+        }
+    }
+
+    static java.util.Optional<DatasetPagedMediaQualityDeclaration.Header> pagedMediaQuality(Definition definition) {
+        try {
+            var node = STRICT.readTree(definition.canonicalJson()).get(MEDIA_QUALITY);
+            return !DatasetPagedMediaQualityDeclaration.isPaged(node) ? java.util.Optional.empty()
+                    : java.util.Optional.of(DatasetPagedMediaQualityDeclaration.readHeader(node,
+                            pagedExternalMedia(definition).orElseThrow()));
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid immutable paged quality declaration");
+        }
+    }
+
+    static String externalMediaQualityFingerprint(Definition definition) {
+        return DatasetDefinitionJson.fragmentSha256(externalMediaQualityDocument(definition));
+    }
+
+    static JsonNode externalMediaQualityDocument(Definition definition) {
+        try {
+            var policy = STRICT.readTree(definition.canonicalJson()).get(MEDIA_QUALITY);
+            if (policy == null) {
+                throw invalid("Frozen media quality policy is missing");
+            }
+            return policy;
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid immutable external-media quality declaration");
+        }
+    }
+
+    private static org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration readExternalMedia(
+            JsonNode root) {
+        try {
+            return org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration.readExact(root.toString());
+        } catch (IllegalArgumentException | java.io.UncheckedIOException failure) {
+            throw invalid("Invalid bounded external-media declaration");
         }
     }
 
@@ -256,16 +604,33 @@ final class TrainingDatasetDefinitionValidator {
         return List.copyOf(selected);
     }
 
-    private static void requireSchema(JsonNode schema, boolean allowBlobRow) {
+    private static void requireSchema(JsonNode schema, boolean allowBlobRow, boolean typedQualified) {
         if (!schema.isObject() || schema.isEmpty()) {
             throw invalid("Dataset schema must be nonempty");
         }
         schema.fields().forEachRemaining(field -> {
             if (field.getKey().isBlank() || !field.getValue().isTextual()) {
-                throw invalid("Training Dataset column declarations must have supported scalar types");
+                throw invalid("Training Dataset column declarations must have supported types");
             }
             String declared = field.getValue().textValue();
-            if (!allowBlobRow || !MANAGED_BLOB_ROW.equals(declared)) scalarType(declared);
+            if (TrainingDatasetVectorProjection.declared(declared)) {
+                if (!allowBlobRow && !typedQualified) {
+                    throw invalid("VECTOR requires its original singleton SNAPSHOT Dataset or qualified typed release");
+                }
+                try {
+                    TrainingDatasetVectorProjection.verifyDeclaration(declared);
+                } catch (IllegalArgumentException invalidType) {
+                    throw invalid(invalidType.getMessage());
+                }
+            } else if (TrainingDatasetNestedProjection.declared(declared)) {
+                try {
+                    TrainingDatasetNestedProjection.verifyDeclaration(declared);
+                } catch (IllegalArgumentException invalidType) {
+                    throw invalid(invalidType.getMessage());
+                }
+            } else if (!allowBlobRow || !MANAGED_BLOB_ROW.equals(declared)) {
+                scalarType(declared);
+            }
         });
     }
 
@@ -302,7 +667,10 @@ final class TrainingDatasetDefinitionValidator {
             throw invalid("Dataset requires the exact authenticated source set and unique output names");
         }
         try {
-            FeatureExportStageGraph.requireAdmitted(relation.stageGraph(), expected);
+            boolean deferGenerated = generatedExportConfigured
+                    && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED && expected.size() == 1
+                    && relation.stageGraph().stages().size() == 1 && relation.stageGraph().transfers().isEmpty();
+            FeatureExportStageGraph.requireAdmitted(relation.stageGraph(), expected, deferGenerated);
             if (definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT && expected.size() == 1
                     && (!relation.splitIndependent() || relation.stageGraph().stages().size() != 1
                         || !relation.stageGraph().transfers().isEmpty())) {
@@ -320,6 +688,26 @@ final class TrainingDatasetDefinitionValidator {
     private static void requireOutputSchema(Definition definition, AuthorizedRelation relation,
             io.substrait.proto.NamedStruct outputSchema) throws java.io.IOException {
         JsonNode declared = CanonicalJsonMapper.readTree(definition.schemaJson());
+        var typedShuffle = definition.sources().size() == 2
+                && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED
+                && hasVectorDeclaration(definition.schemaJson())
+                ? RetainedTypedShuffleContract.require(relation) : List
+                        .<org.pangrova.protocol.v2.ResultColumnLogicalType>of();
+        for (var tensor : TrainingDatasetTensorLayout.read(STRICT.readTree(definition.canonicalJson()))) {
+            int ordinal = relation.outputNames().indexOf(tensor.column());
+            if (ordinal < 0 || !outputSchema.getStruct().getTypes(ordinal).hasBinary()) {
+                throw invalid("Tensor Dataset projection must compile to the Native binary type");
+            }
+        }
+        for (var tensor : TrainingDatasetVariableTensorLayout.read(STRICT.readTree(definition.canonicalJson()))) {
+            int binary = relation.outputNames().indexOf(tensor.column());
+            int shape = relation.outputNames().indexOf(tensor.shapeColumn());
+            if (binary < 0 || shape < 0 || !outputSchema.getStruct().getTypes(binary).hasBinary()
+                    || !outputSchema.getStruct().getTypes(shape).hasList()
+                    || !outputSchema.getStruct().getTypes(shape).getList().getType().hasI32()) {
+                throw invalid("Variable tensor Dataset requires Native binary and integer-list projections");
+            }
+        }
         if (declared.size() != relation.outputNames().size()) {
             throw invalid("Training Dataset declared schema differs from compiled source");
         }
@@ -332,6 +720,18 @@ final class TrainingDatasetDefinitionValidator {
             if (MANAGED_BLOB_ROW.equals(declaration) && definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT
                     && definition.sources().size() == 1) {
                 requireManagedBlobRow(outputSchema, i);
+            } else if (TrainingDatasetVectorProjection.declared(declaration)) {
+                if (typedShuffle.isEmpty()) {
+                    TrainingDatasetVectorProjection.requireCompiled(declaration, relation, outputSchema, i);
+                } else {
+                    TrainingDatasetVectorProjection.requireLogicalColumn(declaration, relation, outputSchema,
+                            i, typedShuffle);
+                }
+            } else if (TrainingDatasetNestedProjection.declared(declaration)) {
+                if (!TrainingDatasetNestedProjection.matches(declaration, relation.outputTypeNames().get(i),
+                        outputSchema, i)) {
+                    throw invalid("Training Dataset declared nested column differs from compiled output: " + name);
+                }
             } else if (scalarType(declaration) != scalarType(relation.outputTypeNames().get(i))) {
                 throw invalid("Training Dataset declared column differs from compiled output: " + name);
             }

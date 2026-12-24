@@ -8,8 +8,8 @@
 namespace pangrova::lance::detail {
 inline constexpr size_t kMaxMemberPathBytes = 1024;
 
-// SDK spill ledger: at most 256 objects plus original manifest and transaction.
-inline bool validMemberCount(size_t count) { return count >= 3 && count <= 258; }
+// SDK spill ledger: at most 256 DATA/MEDIA plus two original metadata objects and one segment manifest.
+inline bool validMemberCount(size_t count) { return count >= 3 && count <= 259; }
 
 // Bound used by both currently available versioned native transports. An
 // oversized SDK member must not consume an irreversible START.
@@ -34,14 +34,23 @@ inline void requireMemberPath(std::string_view path) {
 inline void requireTransferableInventory(std::span<const SealedBlobMember> members, uint64_t declaredTotal) {
   if (!validMemberCount(members.size())) throw std::runtime_error("Invalid sealed managed Blob member count");
   uint64_t total = 0;
+  size_t segmentManifests = 0;
   for (const auto& member : members) {
     requireMemberPath(member.relativePath);
-    if (member.role < 1 || member.role > 4 || member.content.sha256.size() != 32 ||
+    if (member.role < 1 || member.role > 5 || member.content.sha256.size() != 32 ||
         !member.content.size || member.content.size > kMaxSinglePut) {
       throw std::runtime_error("Sealed managed Blob member exceeds original transfer contract");
     }
-    total += member.content.size;  // At most 258 single-PUT members.
+    if (member.role == 5) {
+      ++segmentManifests;
+      if (!member.relativePath.starts_with("_pangrova/blob-segments/") || member.content.size > 1024) {
+        throw std::runtime_error("Invalid original segment manifest");
+      }
+    }
+    total += member.content.size;  // At most 258 original members plus one metadata sidecar.
   }
-  if (total != declaredTotal) throw std::runtime_error("Sealed managed Blob inventory size changed");
+  if (segmentManifests > 1 || members.size() - segmentManifests > 258 || total != declaredTotal) {
+    throw std::runtime_error("Sealed managed Blob inventory size changed");
+  }
 }
 }  // namespace pangrova::lance::detail

@@ -23,9 +23,15 @@ import java.util.Set;
 /** Test-only signer over completed private checks. No deployment key or production release is created. */
 enum LocalReleaseEvidence {
     DATASET("dataset"),
+    BLOB_EXTENT("lance-blob-extent"),
     OSS_STABLE_MUTATION("lance-oss-stable-mutation"),
     NATIVE_INDEX_OUTPUT("native-index-output"),
     NATIVE_INDEX_READ("native-index-read"),
+    GENERATED_INPUT_WITNESS("generated-input-witness"),
+    GENERATED_VALUES_OUTPUT("generated-values-output"),
+    ICEBERG_OSS_GENERATED_SOURCE("iceberg-oss-generated-source"),
+    GENERATED_VALUES_READ("generated-values-read"),
+    GENERATED_INPUT_WITNESS_REMOTE("generated-input-witness-remote"),
     NATIVE_INDEX_RETIREMENT("native-index-retirement"),
     PAIMON_WRITE("paimon-write"),
     ICEBERG_WRITE("iceberg-write"),

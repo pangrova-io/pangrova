@@ -27,7 +27,8 @@ final class WorkerDatasetReleaseDeployment {
             Optional<VerifiedRole> icebergMixedRead, Optional<VerifiedRole> externalPaimonRead,
             Optional<VerifiedRole> externalLanceRead,
             Optional<VerifiedRole> publicBlobFlight,
-            Optional<VerifiedRole> publicOssBlobFlight) {
+            Optional<VerifiedRole> publicOssBlobFlight,
+            Optional<VerifiedRole> publicOssTensor, Optional<VerifiedRole> typedMaterialized) {
         Roles {
             java.util.Objects.requireNonNull(paimonSnapshotHistory);
             java.util.Objects.requireNonNull(icebergEqualityRead);
@@ -36,7 +37,34 @@ final class WorkerDatasetReleaseDeployment {
             java.util.Objects.requireNonNull(externalLanceRead);
             java.util.Objects.requireNonNull(publicBlobFlight);
             java.util.Objects.requireNonNull(publicOssBlobFlight);
+            java.util.Objects.requireNonNull(publicOssTensor);
+            java.util.Objects.requireNonNull(typedMaterialized);
             scalarRead.ifPresent(VerifiedDatasetDeployment::scalarReadWorkerId);
+        }
+
+        Roles(Optional<VerifiedRole> lanceSelected, Optional<VerifiedRole> paimonLogical,
+                Optional<VerifiedRole> retainedBlob, Optional<VerifiedDatasetDeployment.ScalarPublication> scalar,
+                Optional<VerifiedRole> scalarRead, Optional<VerifiedDatasetDeployment.SearchPublication> search,
+                Optional<VerifiedRole> searchRead, Optional<VerifiedRole> paimonSnapshotHistory,
+                Optional<VerifiedRole> icebergEqualityRead, Optional<VerifiedRole> icebergMixedRead,
+                Optional<VerifiedRole> externalPaimonRead, Optional<VerifiedRole> externalLanceRead,
+                Optional<VerifiedRole> publicBlobFlight, Optional<VerifiedRole> publicOssBlobFlight,
+                Optional<VerifiedRole> publicOssTensor) {
+            this(lanceSelected, paimonLogical, retainedBlob, scalar, scalarRead, search, searchRead,
+                    paimonSnapshotHistory, icebergEqualityRead, icebergMixedRead, externalPaimonRead,
+                    externalLanceRead, publicBlobFlight, publicOssBlobFlight, publicOssTensor, Optional.empty());
+        }
+
+        Roles(Optional<VerifiedRole> lanceSelected, Optional<VerifiedRole> paimonLogical,
+                Optional<VerifiedRole> retainedBlob, Optional<VerifiedDatasetDeployment.ScalarPublication> scalar,
+                Optional<VerifiedRole> scalarRead, Optional<VerifiedDatasetDeployment.SearchPublication> search,
+                Optional<VerifiedRole> searchRead, Optional<VerifiedRole> paimonSnapshotHistory,
+                Optional<VerifiedRole> icebergEqualityRead, Optional<VerifiedRole> icebergMixedRead,
+                Optional<VerifiedRole> externalPaimonRead, Optional<VerifiedRole> externalLanceRead,
+                Optional<VerifiedRole> publicBlobFlight, Optional<VerifiedRole> publicOssBlobFlight) {
+            this(lanceSelected, paimonLogical, retainedBlob, scalar, scalarRead, search, searchRead,
+                    paimonSnapshotHistory, icebergEqualityRead, icebergMixedRead, externalPaimonRead,
+                    externalLanceRead, publicBlobFlight, publicOssBlobFlight, Optional.empty());
         }
 
         Roles(Optional<VerifiedRole> lanceSelected, Optional<VerifiedRole> paimonLogical,
@@ -47,7 +75,7 @@ final class WorkerDatasetReleaseDeployment {
                 Optional<VerifiedRole> publicBlobFlight, Optional<VerifiedRole> publicOssBlobFlight) {
             this(lanceSelected, paimonLogical, retainedBlob, scalar, scalarRead, search, searchRead,
                     paimonSnapshotHistory, icebergEqualityRead, icebergMixedRead, Optional.empty(),
-                    Optional.empty(), publicBlobFlight, publicOssBlobFlight);
+                    Optional.empty(), publicBlobFlight, publicOssBlobFlight, Optional.empty());
         }
 
         Roles(Optional<VerifiedRole> lanceSelected, Optional<VerifiedRole> paimonLogical,
@@ -56,7 +84,28 @@ final class WorkerDatasetReleaseDeployment {
                 Optional<VerifiedRole> searchRead) {
             this(lanceSelected, paimonLogical, retainedBlob, scalar, scalarRead, search, searchRead,
                     Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
-                    Optional.empty(), Optional.empty());
+                    Optional.empty(), Optional.empty(), Optional.empty());
+        }
+
+        Optional<org.pangrova.worker.catalog.TypedOssTargetRole> typedOssTargetEnrollment(String workerId) {
+            return typedMaterialized.flatMap(role -> {
+                String suffix = ":S3:OSS:INDEPENDENT_TARGET_V2:" + workerId;
+                var providers = role.acceptance().cohorts().stream().filter(cohort -> cohort.endsWith(suffix))
+                        .map(cohort -> cohort.substring(0, cohort.length() - suffix.length())
+                                .toLowerCase(java.util.Locale.ROOT)).collect(java.util.stream.Collectors.toSet());
+                boolean ossSource = role.acceptance().cohorts().contains(
+                        "ICEBERG:OSS:S3:INDEPENDENT_TARGET_V2:" + workerId);
+                return providers.isEmpty() && !ossSource ? Optional.empty() : Optional.of(
+                        new org.pangrova.worker.catalog.TypedOssTargetRole(workerId,
+                                role.observedArtifacts().inventorySha256(), providers, ossSource));
+            });
+        }
+
+        Optional<org.pangrova.protocol.catalog.LanceOssTensorReadQualification> tensorEnrollment() {
+            return publicOssTensor.map(proof -> new org.pangrova.protocol.catalog.LanceOssTensorReadQualification(
+                    proof.acceptance().cohorts(), proof.acceptance().acceptanceSha256(),
+                    proof.observedArtifacts().inventorySha256(),
+                    PangrovaWorkerMain.lanceOssSelectedPartitionProof(lanceSelected.orElseThrow())));
         }
 
         Optional<org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment>
@@ -247,6 +296,8 @@ final class WorkerDatasetReleaseDeployment {
                 Optional.ofNullable(roles.get(TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_V161_OSS_READ)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.LANCE_V241_OSS_READ)),
-                VerifiedDatasetDeployment.blobFlight(roles), VerifiedDatasetDeployment.ossPublicBlob(roles, true));
+                VerifiedDatasetDeployment.blobFlight(roles), VerifiedDatasetDeployment.ossPublicBlob(roles, true),
+                VerifiedDatasetDeployment.ossPublicTensor(roles),
+                Optional.ofNullable(roles.get(TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED)));
     }
 }

@@ -86,9 +86,19 @@ final class SourcePreparationControl implements AutoCloseable {
             return replay(request, terminal);
         }
         try {
-            return active.admission.execute(request);
-        } finally {
-            finish(authority, active);
+            try {
+                return active.admission.execute(request);
+            } finally {
+                finish(authority, active);
+            }
+        } catch (TaskAdmissionException rejected) {
+            // A delivery may have obtained the active reference before its owner was drained.
+            // Only the original terminal authority can replay it once physical ownership is closed.
+            var terminal = owner.taskAdmissions.preparationTerminal(authority);
+            if (rejected.reason() == TaskAdmissionReason.SEALED && terminal.isPresent()) {
+                return replay(request, terminal.orElseThrow());
+            }
+            throw rejected;
         }
     }
 

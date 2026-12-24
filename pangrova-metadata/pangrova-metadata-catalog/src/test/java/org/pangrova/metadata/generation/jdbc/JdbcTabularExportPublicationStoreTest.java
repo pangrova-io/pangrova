@@ -40,7 +40,7 @@ class JdbcTabularExportPublicationStoreTest {
 
     private org.pangrova.metadata.testinfra.GenerationExecutionFixtures executions;
 
-    private static final Instant START = Instant.parse("2026-09-19T00:00:00Z");
+    private Instant start;
     private static final String TENANT = "tenant-empty-export";
 
     private PostgresGenerationJobStore buildStore;
@@ -54,31 +54,36 @@ class JdbcTabularExportPublicationStoreTest {
         publicationStore = GenerationAuthorityFixtures.artifacts().tabularPublications(dataSource);
         org.pangrova.metadata.testinfra.GenerationAuthorityFixtures.provision(
                 dataSource, TENANT, "feature-owner", dispatch(1).authorizationScope());
+        start = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
     }
 
     @Test
     void atomicallyPublishesEmptySnapshotAsDistinctSuccessfulManifest() throws Exception {
-        configure(SharedPostgresContainer.isolatedDataSource("empty_tabular_export_publication"));
+        verifyEmptyPublication(SharedPostgresContainer.isolatedDataSource("empty_tabular_export_publication"));
+    }
+
+    private void verifyEmptyPublication(DataSource source) throws Exception {
+        configure(source);
         GenerationJob job = exportJob(1);
         buildStore.createJob(job, dispatch(1), List.of(new org.pangrova.generation.api.page.GenerationPage(
                 job.jobId(), "terminal-0", 0, 0, 0,
                 org.pangrova.generation.api.enums.GenerationPageKind.RELATIONAL_PARTITION,
                 List.of(), List.of(), 3)));
         var lease = buildStore.claimNextPage(TENANT, job.jobId(), executions.takeOwnership(TENANT, job.jobId(), "worker-dispatch", 1), 1,
-                Duration.ofSeconds(30), START).orElseThrow();
+                Duration.ofSeconds(30), start).orElseThrow();
         byte[] report = "validated-terminal-report".getBytes(StandardCharsets.UTF_8);
         var output = new org.pangrova.generation.api.output.GenerationOutput(
                 "terminal-object", "s3://warehouse/staging/empty-export-job/terminal-0", "TABULAR_DATA", "terminal-0", 0,
                 org.pangrova.generation.api.enums.GenerationOutputScope.WORK_UNIT, 7, 0, "a".repeat(64), "");
         assertThat(buildStore.completePage(new org.pangrova.generation.api.page.GenerationPageCompletion(
                 TENANT, job.jobId(), lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), report,
-                org.pangrova.common.crypto.Sha256Digests.sha256Hex(report), List.of(output), START, executions.reportedOwner(TENANT, job.jobId(), lease.ownerEpoch())))).isTrue();
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(report), List.of(output), start, executions.reportedOwner(TENANT, job.jobId(), lease.ownerEpoch())))).isTrue();
         GenerationJob claimed = buildStore.claimReadyForPublication(
                 TENANT, job.jobId(), executions.takeOwnership(TENANT, job.jobId(), "publisher-a", 9), 9,
-                Duration.ofSeconds(30), START.plusSeconds(1)).orElseThrow();
+                Duration.ofSeconds(30), start.plusSeconds(1)).orElseThrow();
 
         var manifest = publicationStore.publishClaimed(
-                claimed, "publisher-a", 9, START.plusSeconds(2));
+                claimed, "publisher-a", 9, start.plusSeconds(2));
 
         assertThat(manifest.emptyPartitionPolicy())
                 .isEqualTo(GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS);
@@ -123,7 +128,7 @@ class JdbcTabularExportPublicationStoreTest {
             byte[] report = "validated-terminal-report".getBytes(StandardCharsets.UTF_8);
             String reportChecksum = org.pangrova.common.crypto.Sha256Digests.sha256Hex(report);
             for (int partition = 0; partition < partitions; partition++) {
-                var lease = buildStore.claimNextPage(TENANT, job.jobId(), worker, 1, Duration.ofSeconds(30), START)
+                var lease = buildStore.claimNextPage(TENANT, job.jobId(), worker, 1, Duration.ofSeconds(30), start)
                         .orElseThrow();
                 assertThat(lease.pageId()).isEqualTo(pages.get(partition).pageId());
                 var output = new GenerationOutput(
@@ -131,20 +136,20 @@ class JdbcTabularExportPublicationStoreTest {
                         lease.pageId(), 0, GenerationOutputScope.WORK_UNIT, 7, 1, "a".repeat(64), "");
                 assertThat(buildStore.completePage(new GenerationPageCompletion(
                         TENANT, job.jobId(), lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), report,
-                        reportChecksum, List.of(output), START,
+                        reportChecksum, List.of(output), start,
                         executions.reportedOwner(TENANT, job.jobId(), lease.ownerEpoch())))).isTrue();
             }
             var owner = executions.takeOwnership(TENANT, job.jobId(), "publisher-a", 9);
             var claim = buildStore.claimReadyForPublication(
-                    TENANT, job.jobId(), owner, 9, Duration.ofSeconds(30), START.plusSeconds(1)).orElseThrow();
+                    TENANT, job.jobId(), owner, 9, Duration.ofSeconds(30), start.plusSeconds(1)).orElseThrow();
 
             String lastPage = pages.get(partitions - 1).pageId();
             setPageState(dataSource, job, lastPage, "FAILED");
-            assertThatThrownBy(() -> publicationStore.publishClaimed(claim, "publisher-a", 9, START.plusSeconds(2)))
+            assertThatThrownBy(() -> publicationStore.publishClaimed(claim, "publisher-a", 9, start.plusSeconds(2)))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("completion barrier");
             setPageState(dataSource, job, lastPage, "SUCCEEDED");
             setOutputPage(dataSource, job, lastPage, false);
-            assertThatThrownBy(() -> publicationStore.publishClaimed(claim, "publisher-a", 9, START.plusSeconds(2)))
+            assertThatThrownBy(() -> publicationStore.publishClaimed(claim, "publisher-a", 9, start.plusSeconds(2)))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("terminal partition cohort");
             assertThat(buildStore.findJob(TENANT, job.jobId()).orElseThrow().state())
                     .isEqualTo(GenerationJobState.READY_TO_PUBLISH);
@@ -163,7 +168,7 @@ class JdbcTabularExportPublicationStoreTest {
             long splitsBefore = statementCalls(dataSource, splits);
             long dependenciesBefore = statementCalls(dataSource, dependencies);
 
-            var manifest = publicationStore.publishClaimed(claim, "publisher-a", 9, START.plusSeconds(2));
+            var manifest = publicationStore.publishClaimed(claim, "publisher-a", 9, start.plusSeconds(2));
 
             assertThat(manifest.objectCount()).isEqualTo(partitions);
             assertThat(manifest.rowCount()).isEqualTo(partitions);
@@ -218,7 +223,7 @@ class JdbcTabularExportPublicationStoreTest {
         }
     }
 
-    private static GenerationJob exportJob(int partitions) {
+    private GenerationJob exportJob(int partitions) {
         return new GenerationJob(
                 TENANT, "empty-export-job", "feature-view/customer_features/v1",
                 GenerationOutputTypeIds.TABULAR_EXPORT, "generation-empty",
@@ -230,7 +235,7 @@ class JdbcTabularExportPublicationStoreTest {
                 "pangrova.tabular-export.arrow-stream", 1, 0, "a".repeat(64),
                 "pangrova-native-0.1.0", "", "empty-export-job",
                 partitions, 0, GenerationJobState.QUEUED,
-                0, START, START, START);
+                0, start, start, start);
     }
 
     private static GenerationDispatchSpec dispatch(int partitions) {

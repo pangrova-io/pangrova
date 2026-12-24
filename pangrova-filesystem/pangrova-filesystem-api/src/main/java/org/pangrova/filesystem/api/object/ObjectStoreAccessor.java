@@ -2,6 +2,7 @@ package org.pangrova.filesystem.api.object;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 
@@ -89,6 +90,12 @@ public interface ObjectStoreAccessor {
         throw new UnsupportedOperationException("Exact immutable retention evidence is unavailable");
     }
 
+    /** Existing exact retention check with a bounded provider-call budget for a signed response window. */
+    default Instant requireImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
+            Instant through, Duration maxIo) {
+        throw new UnsupportedOperationException("Deadline-bound immutable retention evidence is unavailable");
+    }
+
     /**
      * Reads only the provider generation and size recorded by an admitted receipt.
      * Empty byte windows have no body; use statRevision when existence must be verified.
@@ -97,6 +104,12 @@ public interface ObjectStoreAccessor {
     default InputStream openRevisionRange(ObjectLocation location, ExactObjectRevision receipt,
             long offset, long length) throws IOException {
         throw new UnsupportedOperationException("Typed exact object revision reads are unavailable");
+    }
+
+    /** Opens a versioned range within the provider-call budget; the caller owns body cancellation. */
+    default InputStream openRevisionRange(ObjectLocation location, ExactObjectRevision receipt,
+            long offset, long length, Duration maxOpenIo) throws IOException {
+        throw new UnsupportedOperationException("Deadline-bound exact object revision reads are unavailable");
     }
 
     /** Reports a qualified immutable conditional-create contract, not generic PUT support. */

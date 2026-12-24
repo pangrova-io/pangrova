@@ -208,9 +208,7 @@ function Hero() {
             <span>JDBC</span>
             <span>REST API</span>
             <span>CLI</span>
-            <span>Iceberg</span>
-            <span>Paimon</span>
-            <span>AI SQL</span>
+            <span>Python SDK</span>
           </div>
         </div>
       </div>
@@ -234,6 +232,8 @@ function CapabilitiesAndVision() {
               <Link to="/docs/getting-started/connectors/">Connector capability matrix</Link>
               {' · '}
               <Link to="/docs/getting-started/clients/multimodal-pilot/">Multimodal data pilot</Link>
+              {' · '}
+              <Link to="/docs/getting-started/clients/python/">Python SDK</Link>
             </p>
           </div>
           <div>
@@ -257,10 +257,10 @@ function Features() {
       <div className="container">
         <div className={styles.sectionHeading}>
           <span className={styles.eyebrow}>Why Pangrova</span>
-          <h2 className={styles.sectionTitle}>One engine for analytics and retrieval</h2>
+          <h2 className={styles.sectionTitle}>Open lakehouse capabilities</h2>
           <p className={styles.sectionLead}>
-            Query existing lakehouse tables without migration, execute relational work natively,
-            and keep governance attached to the data that already exists.
+            Run distributed SQL over existing tables, use supported retrieval paths, and apply
+            governance through the same query and access framework.
           </p>
         </div>
         <div className={styles.featureGrid}>

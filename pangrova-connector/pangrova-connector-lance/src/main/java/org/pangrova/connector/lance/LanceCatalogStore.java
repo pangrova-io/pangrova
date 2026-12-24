@@ -111,8 +111,13 @@ final class LanceCatalogStore {
         if (!(authority instanceof LanceSourceDefinitions.Blob original)) {
             throw new IllegalStateException("Private initial OSS Blob definition owner is unavailable");
         }
-        var append = original.loadOriginalOssBlobAppendDefinition(scope);
-        var table = append.map(value -> decode(value.table())).orElseGet(() ->
+        // The production original exact owner distinguishes the typed positive definition explicitly.
+        // Older connector implementations without that capability keep their original legacy contract;
+        // a failure of a present typed owner is never caught or interpreted as absence.
+        var append = authority instanceof org.pangrova.protocol.catalog.SourceExactClosureAuthority exact
+                ? exact.currentOriginalBlobAppendBase(scope).map(value -> value.snapshot().table())
+                : original.loadOriginalOssBlobAppendDefinition(scope).map(SourceSnapshot::table);
+        var table = append.map(LanceCatalogStore::decode).orElseGet(() ->
                 original.loadInitialOssBlobDefinition(scope).map(LanceCatalogStore::decode).orElse(null));
         if (table != null) {
             LanceManagedBlobDeclaration.qualifiedWriteColumns(table.properties(), table.columns());
@@ -120,24 +125,29 @@ final class LanceCatalogStore {
         return table;
     }
 
-    Snapshot originalOssBlobAppendDefinition(org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
-            LanceTableHandle table) {
+    org.pangrova.connector.api.metadata.OriginalBlobCreateScope originalBlobCreateScope(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, LanceTableHandle table) {
         requireCatalog(scope.table().catalog());
-        if (!(authority instanceof LanceSourceDefinitions.Blob original)) {
-            throw new IllegalStateException("Private original OSS Blob APPEND definition owner is unavailable");
+        if (!(authority instanceof org.pangrova.protocol.catalog.SourceExactClosureAuthority exact)) {
+            throw new IllegalStateException("Original Blob CREATE scope owner is unavailable");
         }
-        var accepted = original.loadOriginalOssBlobAppendDefinition(scope).orElseThrow();
-        var base = accepted.table();
-        var expected = state(table);
-        if (!base.key().equals(expected.key()) || !base.tableId().equals(expected.tableId())
-                || !base.datasetUri().equals(expected.datasetUri()) || base.version() != expected.version()
-                || base.generation() != expected.generation() || base.revision() != expected.revision()
-                || base.rows() != expected.rows() || !java.security.MessageDigest.isEqual(
-                        base.schemaSha256(), expected.schemaSha256())
-                || !java.security.MessageDigest.isEqual(expected.payload(), base.payload())) {
-            throw new IllegalArgumentException("Original OSS Blob APPEND definition is no longer current");
+        var original = exact.originalBlobCreateScope(scope, state(table));
+        LanceSnapshotResolver.requireExactEmptyDefinition(decode(original.table()), table);
+        return original;
+    }
+
+    /** One current accepted original Blob owner, explicit profile for either remote provider. */
+    org.pangrova.protocol.catalog.SourceExactClosureAuthority.OriginalBlobAppendBase originalBlobAppendBase(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, LanceTableHandle table) {
+        requireCatalog(scope.table().catalog());
+        if (!(authority instanceof org.pangrova.protocol.catalog.SourceExactClosureAuthority exact)) {
+            throw new IllegalStateException("Original Blob APPEND profile owner is unavailable");
         }
-        return new Snapshot(decode(accepted.table()), accepted.reference());
+        var base = exact.originalBlobAppendBase(scope, state(table));
+        if (!table.equals(decode(base.snapshot().table()))) {
+            throw new IllegalStateException("Original Blob APPEND profile differs from the exact selected table");
+        }
+        return base;
     }
 
     Snapshot originalOssBlobReadDefinition(org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
@@ -208,7 +218,8 @@ final class LanceCatalogStore {
         }
         var sealed = retained == null ? exact.acceptedExactClosure(reference) : Optional.of(retained.closure());
         return sealed.filter(closure ->
-                SourceRetentionIdentity.from(reference).equals(closure.publication())
+                closure.profile() == AcceptedSourceClosure.Profile.LEGACY
+                        && SourceRetentionIdentity.from(reference).equals(closure.publication())
                         && closure.dataObjects() > 0
                         && closure.dataObjects() <= AcceptedSourceClosure.Lookup.MAX_SELECTED_MEMBERS)
                 .map(ignored -> snapshot.table());
@@ -266,6 +277,7 @@ final class LanceCatalogStore {
             }
             var closure = exact.acceptedExactClosure(reference).orElseThrow(
                     () -> new IllegalStateException("Merged event base lacks its accepted object closure"));
+            closure.requireLegacy();
             if (closure.dataObjects() != 1 || !closure.publication().equals(SourceRetentionIdentity.from(reference))) {
                 throw new IllegalStateException("Merged event base requires its exact single DATA object");
             }

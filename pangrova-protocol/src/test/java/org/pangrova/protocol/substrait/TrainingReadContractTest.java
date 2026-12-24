@@ -56,6 +56,30 @@ class TrainingReadContractTest {
     }
 
     @Test
+    void typedSourceCannotInferDimensionFromListOrChangeItsCommitment() {
+        var vector = org.pangrova.protocol.type.VectorLogicalType.create(7);
+        var typed = org.pangrova.protocol.v2.ResultColumnLogicalType.newBuilder()
+                .setColumnIndex(1).setLogicalType(vector).build();
+        var source = schema(List.of("id", "embedding"), List.of(I64, vector.getSubstraitType()));
+        var projection = schema(List.of("embedding", "id"), List.of(vector.getSubstraitType(), I64));
+        var digest = org.pangrova.protocol.type.TabularVectorSchemaContract.commitment(source, List.of(typed));
+        var actual = range().toBuilder().setSourceSchema(source)
+                .setSchemaSha256(ProtocolChecksums.sha256(source.toByteString()).getDigest())
+                .setOutputSchema(projection).clearProjection().addAllProjection(List.of("embedding", "id"))
+                .addSourceLogicalTypes(typed).setSourceLogicalTypesSha256(digest).build();
+        assertThat(TrainingReadContract.validate(actual)).isEqualTo(projection);
+        assertThatThrownBy(() -> TrainingReadContract.validate(actual.toBuilder()
+                .clearSourceLogicalTypesSha256().build())).hasMessageContaining("logical schema");
+        assertThatThrownBy(() -> TrainingReadContract.validate(actual.toBuilder()
+                .setSourceLogicalTypes(0, typed.toBuilder().setLogicalType(
+                        org.pangrova.protocol.type.VectorLogicalType.create(8)).build()).build()))
+                .hasMessageContaining("logical schema");
+        assertThatThrownBy(() -> TrainingReadContract.validate(actual.toBuilder()
+                .clearSourceLogicalTypes().build())).hasMessageContaining("logical schema");
+        assertThat(TrainingReadContract.validate(range())).isEqualTo(range().getOutputSchema());
+    }
+
+    @Test
     void describesExactManifestProjectionAndOrderedObjectRanges() {
         var read = range();
         assertThat(TrainingReadContract.validate(read)).isEqualTo(read.getOutputSchema());

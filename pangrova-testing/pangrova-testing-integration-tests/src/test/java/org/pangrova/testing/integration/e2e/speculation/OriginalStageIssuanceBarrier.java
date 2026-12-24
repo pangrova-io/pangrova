@@ -215,7 +215,8 @@ final class OriginalStageIssuanceBarrier implements AutoCloseable {
                     var worker = WorkerExecutionIdentity.from(attempt.getWorkerExecutionIdentity());
                     committed.add(new Issuance(attempt.getTaskId(), attempt.getStageId(), attempt.getPartitionId(),
                             attempt.getExecutionOwner().getFencingToken(), rows.getString("worker_id"),
-                            worker.admissionDomainId(), worker.incarnationId(), Sha256Digests.sha256Hex(wire)));
+                            worker.admissionDomainId(), worker.incarnationId(), Sha256Digests.sha256Hex(wire),
+                            Sha256Digests.sha256Hex(attempt.toByteArray())));
                 }
                 return List.copyOf(committed);
             }
@@ -231,7 +232,8 @@ final class OriginalStageIssuanceBarrier implements AutoCloseable {
     }
 
     record Issuance(String taskId, int stageId, int partitionId, long ownerFence, String workerId,
-            String workerAdmissionDomain, String workerIncarnation, String canonicalSealSha256) {}
+            String workerAdmissionDomain, String workerIncarnation, String canonicalSealSha256,
+            String canonicalAttemptSha256) {}
 
     @Override
     public void close() throws SQLException {

@@ -4,7 +4,13 @@
 #include "engine/velox/plan/ArtifactBuildOperator.h"
 
 #include <openssl/evp.h>
+#include <arrow/util/utf8.h>
+#include <optional>
+#include <mutex>
 #include <arrow/type.h>
+#include <arrow/record_batch.h>
+#include "engine/columnar/StorageLogicalTypeContract.h"
+#include "engine/result/FlightResultServer.h"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +21,7 @@
 #include <stdexcept>
 
 #include "capabilities/artifact/GeneratedValueSegment.h"
+#include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/ImmutableArtifactWriter.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
@@ -88,6 +95,10 @@ bool requiresVersionedIndexOutput(const protocol::v2::ArtifactWriteBinding& bind
   return binding.artifact_type() == "TEXT_INDEX" || binding.artifact_type() == "VECTOR_INDEX";
 }
 
+bool requiresVersionedGeneratedOutput(const protocol::v2::ArtifactWriteBinding& binding) {
+  return binding.artifact_type() == "GENERATED_COLUMN_VALUES" && binding.has_storage_authority();
+}
+
 void populateObject(protocol::v2::ArtifactObject* output,
                     const protocol::v2::ArtifactWriteBinding& binding,
                     const artifact::ImmutableArtifactObject& stored,
@@ -121,13 +132,13 @@ void populateObject(protocol::v2::ArtifactObject* output,
   output->set_row_count(rows);
   output->set_ordinal(ordinal);
   output->set_scope(scope);
-  const bool versioned_index = requiresVersionedIndexOutput(binding);
+  const bool versioned_build = requiresVersionedIndexOutput(binding) || requiresVersionedGeneratedOutput(binding);
   if (const auto* original = stored.revision()) {
     resource::projectArtifactOriginalRevision(binding.storage_authority(), *original,
-        versioned_index ||
+        versioned_build ||
         binding.tabular_output_cohort() == protocol::v2::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1, *output);
   } else {
-    VELOX_USER_CHECK(!versioned_index, "Native index output has no original storage version");
+    VELOX_USER_CHECK(!versioned_build, "Qualified Native build output has no original storage version");
     output->clear_s3_version_id();
   }
 }
@@ -146,6 +157,7 @@ ArtifactBuildOperator::ArtifactBuildOperator(
       row_positions_(resource::OwnerAllocator<uint64_t>(&input_memory_)),
       vectors_(resource::OwnerAllocator<float>(&input_memory_)),
       generated_validity_(resource::OwnerAllocator<uint8_t>(&input_memory_)),
+      generated_inputs_(resource::OwnerAllocator<artifact::GeneratedValueInputWitness>(&input_memory_)),
       bm25_memory_(input_memory_, config_.task.max_input_bytes),
       bm25_(bm25_memory_),
       unique_row_positions_(resource::OwnerAllocator<uint64_t>(&input_memory_)) {}
@@ -153,6 +165,7 @@ ArtifactBuildOperator::ArtifactBuildOperator(
 ArtifactBuildOperator::~ArtifactBuildOperator() {
   export_writer_.reset();
   export_cohort_writer_.reset();
+  export_logical_wire_schema_.reset();
   export_cohort_pool_.reset();
   if (!export_scratch_path_.empty()) {
     std::error_code ignored;
@@ -220,7 +233,16 @@ void ArtifactBuildOperator::addInput(facebook::velox::RowVectorPtr input) {
     if (orderedCohort()) {
       VELOX_USER_CHECK(!taskStopped(), "Tabular export cohort cancelled");
       velox::validateArrowExportTypes(input);
-      export_cohort_writer_->append(velox::exportArrowRecordBatch(input, operatorCtx_->pool()));
+      auto batch = velox::exportArrowRecordBatch(input, operatorCtx_->pool());
+      if (export_logical_wire_schema_) {
+        // Validate every actual row through the canonical field/nullability
+        // contract before writing any immutable bytes for this batch.
+        auto typed = velox::bindCanonicalArrowSchema(batch, export_logical_wire_schema_);
+        for (const auto& column : config_.output.tabular_output_logical_types()) {
+          capability::validateVectorResultArray(column.logical_type(), *typed->column(column.column_index()));
+        }
+      }
+      export_cohort_writer_->append(batch);
     } else {
       export_writer_->write(input);
     }
@@ -277,14 +299,19 @@ void ArtifactBuildOperator::appendVectors(
   facebook::velox::DecodedVector row_positions(
       *input->childAt(config_.row_position_channel));
   const bool generated = config_.kind == ArtifactBuildKind::GENERATED_VALUES;
+  std::optional<facebook::velox::DecodedVector> model_input;
   if (generated) {
+    VELOX_USER_CHECK(config_.output.format().SerializeAsString() ==
+        capability::generatedValuesArtifactFormat().SerializeAsString(),
+        "Generated-value build requires current witnessed artifact format");
+    model_input.emplace(*input->childAt(config_.generated_input_channel));
     VELOX_USER_CHECK_GT(config_.generated_value_dimension, 0);
     VELOX_USER_CHECK_LE(config_.generated_value_dimension,
                         artifact::GeneratedValueSegment::kMaxDimension);
     dimension_ = config_.generated_value_dimension;
     const uint64_t row_bytes =
         static_cast<uint64_t>(dimension_) * sizeof(float) + sizeof(uint64_t) +
-        1;
+        1 + sizeof(artifact::GeneratedValueInputWitness);
     VELOX_USER_CHECK_LE(
         static_cast<uint64_t>(input->size()) + row_positions_.size(),
         config_.task.max_input_bytes / row_bytes,
@@ -310,6 +337,15 @@ void ArtifactBuildOperator::appendVectors(
   // canonical zero payload for generated NULL rows. Optional geometric
   // spare capacity never displaces the exact required batch.
   const uint64_t next_rows = row_positions_.size() + static_cast<uint64_t>(input->size());
+  if (generated) {
+    const auto locator_headroom = artifactLocatorHeadroom(next_rows);
+    // next_rows and dimension were bounded by the admitted byte grant above.
+    const auto vector_headroom = next_rows * static_cast<uint64_t>(expected_dimension) * sizeof(float);
+    const auto witness_headroom = locator_headroom > std::numeric_limits<uint64_t>::max() - vector_headroom
+        ? std::numeric_limits<uint64_t>::max() : locator_headroom + vector_headroom;
+    input_memory_.reserveDenseRows(generated_inputs_, static_cast<size_t>(input->size()), 1,
+        witness_headroom);
+  }
   input_memory_.reserveDenseRows(vectors_, static_cast<size_t>(input->size()),
       static_cast<size_t>(expected_dimension), artifactLocatorHeadroom(next_rows));
   for (facebook::velox::vector_size_t row = 0; row < input->size(); ++row) {
@@ -327,6 +363,23 @@ void ArtifactBuildOperator::appendVectors(
                      "within a source object");
 
     if (generated) {
+      artifact::GeneratedValueInputWitness witness;
+      if (!model_input->isNullAt(row)) {
+        const auto observed = model_input->valueAt<facebook::velox::StringView>(row);
+        std::string_view bytes(observed.data(), observed.size());
+        static std::once_flag initialized;
+        std::call_once(initialized, arrow::util::InitializeUTF8);
+        VELOX_USER_CHECK(arrow::util::ValidateUTF8(bytes),
+                         "Generated-value model input is not exact UTF-8");
+        unsigned int digest_size = 0;
+        VELOX_USER_CHECK(EVP_Digest(bytes.data(), bytes.size(), witness.sha256.data(),
+                         &digest_size, EVP_sha256(), nullptr) == 1 && digest_size == witness.sha256.size(),
+                         "Cannot bind exact model input SHA-256");
+        witness.present = 1;
+      }
+      VELOX_USER_CHECK(witness.present || arrays.isNullAt(row),
+                       "NULL model input cannot produce a non-NULL generated value");
+      generated_inputs_.push_back(witness);
       generated_validity_.push_back(arrays.isNullAt(row) ? 0 : 1);
       if (arrays.isNullAt(row)) {
         row_positions_.push_back(row_position);
@@ -350,6 +403,7 @@ void ArtifactBuildOperator::appendVectors(
                           "ArtifactBuild vectors must have one dimension");
     }
     row_positions_.push_back(row_position);
+    const size_t vector_start = vectors_.size();
     for (facebook::velox::vector_size_t index = 0; index < size; ++index) {
       const auto element = offset + index;
       VELOX_USER_CHECK(!elements.isNullAt(element),
@@ -358,6 +412,10 @@ void ArtifactBuildOperator::appendVectors(
       VELOX_USER_CHECK(std::isfinite(value),
                        "ArtifactBuild vector elements must be finite");
       vectors_.push_back(value);
+    }
+    if (config_.task.generated_ann_consumption) {
+      config_.task.generated_ann_consumption->consume(row_position,
+          std::span<const float>(vectors_.data() + vector_start, static_cast<size_t>(size)));
     }
   }
 }
@@ -376,25 +434,29 @@ bool ArtifactBuildOperator::taskStopped() const {
 
 artifact::ImmutableArtifactObject ArtifactBuildOperator::writeBuildArtifact(
     const std::string& path, const std::string& role) {
-  VELOX_USER_CHECK(requiresVersionedIndexOutput(config_.output) && config_.output.has_storage_authority() &&
+  const bool generated = requiresVersionedGeneratedOutput(config_.output);
+  VELOX_USER_CHECK((requiresVersionedIndexOutput(config_.output) || generated) &&
+      config_.output.has_storage_authority() &&
       !config_.task.storage_binding.empty() && !config_.task.tenant_id.empty() &&
       config_.task.read_budget && config_.task.fencing_token != 0,
-      "Native index output requires its original versioned Worker storage");
+      "Qualified Native build output requires its original versioned Worker storage");
   const auto& authority = config_.output.storage_authority();
   VELOX_USER_CHECK(config_.output.staging_uri() == authority.root_uri() &&
       config_.output.work_unit_id() == config_.task.page_id &&
       config_.output.publication_fencing_token() == config_.task.fencing_token &&
       authority.exact_revision_scope_sha256().size() == 32,
-      "Native index output scope differs from its original Worker attempt");
+      "Qualified Native build output scope differs from its original Worker attempt");
   const auto provider = resource::qualifiedArtifactProvider(authority);
   VELOX_USER_CHECK(provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_S3 ||
       provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_OSS,
-      "Native index output requires a versioned provider");
+      "Qualified Native build requires a versioned provider");
   protocol::v2::ObjectStoreExecutionBinding storage;
   VELOX_USER_CHECK(storage.ParseFromString(config_.task.storage_binding) &&
+      (generated ? storage.has_qualified_generated_value_output() && !storage.has_qualified_native_index_output()
+                 : !storage.has_qualified_generated_value_output()) &&
       !storage.has_qualified_lance_oss_blob_read() && !storage.has_qualified_lance_oss_blob_write() &&
       !storage.has_qualified_lance_oss_selected_read(),
-      "Native index cannot use unrelated Worker storage authority");
+      "Qualified Native build cannot use an unrelated Worker storage authority");
   const auto staging = authority.root_uri() + "/attempt-" +
       toHex(sha256(config_.task.page_id + ":" + std::to_string(config_.task.fencing_token)));
   const auto location = resource::requireExactObjectLocation(provider, staging, false);
@@ -404,9 +466,9 @@ artifact::ImmutableArtifactObject ArtifactBuildOperator::writeBuildArtifact(
       resource::ExactObjectRouteProfile::ArtifactGeneration}, storage, config_.task.tenant_id);
   const auto stored = artifact::ImmutableArtifactWriter::putFile(path, staging, role,
       config_.task.storage_binding, operatorCtx_->pool(), [this] {
-        VELOX_USER_CHECK(!taskStopped(), "Native index build cancelled before immutable output publication");
+        VELOX_USER_CHECK(!taskStopped(), "Versioned Native build cancelled before immutable output publication");
       });
-  VELOX_USER_CHECK(stored.revision(), "Native index writer must return its original immutable version");
+  VELOX_USER_CHECK(stored.revision(), "Qualified Native build must return its original immutable version");
   return stored;
 }
 
@@ -429,6 +491,8 @@ void ArtifactBuildOperator::openExportWriter() {
   export_scratch_path_ = scratch;
   auto max_bytes = std::min(config_.task.max_spill_bytes,
       config_.task.max_object_store_write_bytes);
+  VELOX_USER_CHECK(orderedCohort() || config_.output.tabular_output_logical_types_size() == 0,
+      "Typed VECTOR export requires its original ordered cohort");
   if (orderedCohort()) {
     VELOX_USER_CHECK(config_.output.has_storage_authority() && !config_.task.storage_binding.empty(),
         "Tabular cohort requires exact scoped Worker storage");
@@ -443,6 +507,15 @@ void ArtifactBuildOperator::openExportWriter() {
     const auto actual = artifact::tabularExportPhysicalSchema(export_input_type_, operatorCtx_->pool());
     VELOX_USER_CHECK(frozen->Equals(*actual, true),
         "Tabular export Arrow schema differs from frozen output schema");
+    export_logical_types_sha256_ = capability::tabularVectorSchemaCommitment(
+        config_.output.tabular_output_schema(), config_.output.tabular_output_logical_types());
+    if (!export_logical_types_sha256_.empty()) {
+      export_logical_wire_schema_ = canonicalArrowSchema(config_.output.tabular_output_schema(), operatorCtx_->pool());
+      for (const auto& column : config_.output.tabular_output_logical_types()) {
+        capability::validateVectorResultField(column.logical_type(),
+            *export_logical_wire_schema_->field(column.column_index()));
+      }
+    }
     const auto fields = schema::fields(config_.output.tabular_output_schema());
     std::vector<int> required;
     for (size_t column = 0; column < fields.size(); ++column) {
@@ -568,10 +641,25 @@ void ArtifactBuildOperator::buildAndPublish() {
       // of the logical Substrait declaration or an unqualified input IPC schema.
       const auto& declared = config_.output.tabular_output_schema();
       auto wire_schema = canonicalArrowSchema(declared, operatorCtx_->pool());
+      if (!export_logical_types_sha256_.empty()) {
+        // The representative receipt is the same schema that actual Flight
+        // returns; immutable physical chunks retain the original wire layout.
+        std::vector<result::ResultColumnVectorDimension> types;
+        for (const auto& column : config_.output.tabular_output_logical_types()) {
+          types.push_back({column.column_index(),
+              capability::requireStorageVectorDimension(column.logical_type()), column.logical_type()});
+        }
+        auto typed = result::detail::withResultColumnTypes(wire_schema, types);
+        VELOX_USER_CHECK(typed.ok(), "Cannot freeze the typed Arrow schema: {}", typed.status().ToString());
+        wire_schema = *typed;
+      }
       auto ipc = resource::tabularSchemaStream(wire_schema, export_cohort_pool_.get());
       VELOX_USER_CHECK(ipc.ok(), "Cannot freeze the ordered output Arrow schema: {}", ipc.status().ToString());
       const std::string_view bytes(reinterpret_cast<const char*>((*ipc)->data()), (*ipc)->size());
       report.set_tabular_output_schema_sha256(capability::functionContractDigest(declared));
+      if (!export_logical_types_sha256_.empty()) {
+        report.set_tabular_output_logical_types_sha256(export_logical_types_sha256_);
+      }
       report.set_tabular_arrow_schema_ipc_sha256(sha256(bytes));
       if (config_.output.include_tabular_arrow_schema_ipc()) {
         report.set_tabular_arrow_schema_ipc(bytes.data(), bytes.size());
@@ -650,6 +738,7 @@ void ArtifactBuildOperator::buildAndPublish() {
     published_ = true;
     export_writer_.reset();
     export_cohort_writer_.reset();
+    export_logical_wire_schema_.reset();
     export_cohort_pool_.reset();
     std::error_code ignored;
     std::filesystem::remove_all(export_scratch_path_, ignored);
@@ -659,6 +748,10 @@ void ArtifactBuildOperator::buildAndPublish() {
   VELOX_USER_CHECK(!row_positions_.empty(),
                    "ArtifactBuild cannot publish an empty artifact segment");
 
+  std::optional<artifact::GeneratedAnnConsumption::Digest> generatedAnnDigest;
+  if (config_.task.generated_ann_consumption) {
+    generatedAnnDigest = config_.task.generated_ann_consumption->seal(row_positions_.size());
+  }
   const auto started = std::chrono::steady_clock::now();
   const auto scratch_name =
       "artifact-" + toHex(sha256(config_.output.idempotency_key()));
@@ -732,9 +825,9 @@ void ArtifactBuildOperator::buildAndPublish() {
     const auto values_path =
         (scratch.path() / "segment.generated-values").string();
     const auto locators_path = (scratch.path() / "segment.locators").string();
-    artifact::GeneratedValueSegment::write(
+    artifact::GeneratedValueSegment::writeWithInputWitnesses(
         values_path, vectors_, generated_validity_, row_positions_.size(),
-        static_cast<uint32_t>(dimension_), artifact_output_checkpoint);
+        static_cast<uint32_t>(dimension_), generated_inputs_, artifact_output_checkpoint);
     artifact::RowLocatorSidecar::writePhysicalRowPositions(
         locators_path, row_positions_, artifact_output_checkpoint);
     const uint64_t local_output_bytes =
@@ -749,10 +842,14 @@ void ArtifactBuildOperator::buildAndPublish() {
     const auto checkpoint = [this] {
       VELOX_USER_CHECK(!taskStopped(), "Generated values cancelled before immutable output publication");
     };
-    const auto generated_values = artifact::ImmutableArtifactWriter::putFile(
-        values_path, config_.output.staging_uri(), "GENERATED_VALUES", {}, operatorCtx_->pool(), checkpoint);
-    const auto row_locators = artifact::ImmutableArtifactWriter::putFile(
-        locators_path, config_.output.staging_uri(), "ROW_LOCATORS", {}, operatorCtx_->pool(), checkpoint);
+    const auto generated_values = requiresVersionedGeneratedOutput(config_.output)
+        ? writeBuildArtifact(values_path, "GENERATED_VALUES")
+        : artifact::ImmutableArtifactWriter::putFile(
+            values_path, config_.output.staging_uri(), "GENERATED_VALUES", {}, operatorCtx_->pool(), checkpoint);
+    const auto row_locators = requiresVersionedGeneratedOutput(config_.output)
+        ? writeBuildArtifact(locators_path, "ROW_LOCATORS")
+        : artifact::ImmutableArtifactWriter::putFile(
+            locators_path, config_.output.staging_uri(), "ROW_LOCATORS", {}, operatorCtx_->pool(), checkpoint);
 
     protocol::v2::ArtifactWorkReport report;
     report.set_job_id(config_.task.job_id);
@@ -786,6 +883,7 @@ void ArtifactBuildOperator::buildAndPublish() {
     row_positions_.clear();
     vectors_.clear();
     generated_validity_.clear();
+    generated_inputs_.clear();
     unique_row_positions_.clear();
     return;
   }
@@ -889,6 +987,15 @@ void ArtifactBuildOperator::buildAndPublish() {
   report.mutable_usage()->set_peak_native_memory_bytes(input_memory_.peakBytes());
   report.mutable_usage()->set_spill_bytes(local_output_bytes);
   report.mutable_usage()->set_object_store_write_bytes(local_output_bytes);
+  if (generatedAnnDigest) {
+    auto* proof = report.mutable_generated_ann_consumption();
+    proof->set_source_object_id(config_.task.generated_ann_source_object);
+    proof->set_input_manifest_sha256(config_.task.generated_ann_manifest);
+    proof->set_input_binding_sha256(config_.task.generated_ann_input_binding);
+    proof->set_consumed_rows_sha256(
+        std::string(reinterpret_cast<const char*>(generatedAnnDigest->data()), generatedAnnDigest->size()));
+    proof->set_consumed_rows(row_positions_.size());
+  }
   auto checksum_input = report.SerializeAsString();
   report.mutable_report_checksum()->set_algorithm(
       protocol::v2::Checksum::ALGORITHM_SHA256);

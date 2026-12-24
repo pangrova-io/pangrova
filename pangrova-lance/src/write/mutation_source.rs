@@ -100,6 +100,8 @@ pub(crate) async fn open_mutation_source(
 ) -> Result<AcceptedMutationSource, String> {
     let reference = source.accepted_snapshot.as_ref().ok_or("Mutation lacks accepted source")?;
     validate(reference, dataset_uri, version)?;
+    crate::table::managed_reference::require_legacy_receipts(
+        source.exact_receipts.as_ref().ok_or("Mutation lacks original receipt selection")?)?;
     storage.require_binding(catalog, &security.tenant_id)?;
     storage.require_uri(dataset_uri, None)?;
     storage.require_source_revision_scope(dataset_uri, &reference.exact_revision_scope_sha256)?;
@@ -121,7 +123,9 @@ pub(crate) async fn open_complete_selection(
     mut open: impl AsyncFnMut(&LanceReadObjectReceipt) -> Result<ExactObject, String>,
 ) -> Result<AcceptedMutationSource, String> {
     let reference = source.accepted_snapshot.as_ref().ok_or("Mutation lacks accepted source")?;
+    crate::table::managed_reference::require_legacy_snapshot(reference)?;
     let receipts = source.exact_receipts.as_ref().ok_or("Mutation lacks original receipt selection")?;
+    crate::table::managed_reference::require_legacy_receipts(receipts)?;
     let intent = source.intent.as_ref().ok_or("Mutation lacks its caller-owned intent")?;
     let transaction_id = validate_intent(intent)?;
     if reference.catalog.as_ref() != Some(catalog)

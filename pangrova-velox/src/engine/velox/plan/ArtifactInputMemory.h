@@ -45,7 +45,8 @@ class ArtifactInputMemory final : public resource::OwnerMemoryResource {
    * need the remaining grant. The old capacity remains charged throughout
    * reserve, and the allocator rejects any unexpected larger request.
    */
-  void reserveDenseRows(resource::OwnerVector<float>& values, size_t rows,
+  template <typename T>
+  void reserveDenseRows(resource::OwnerVector<T>& values, size_t rows,
                         size_t dimension, uint64_t locator_headroom) {
     if (values.get_allocator().resource() != this || dimension == 0 ||
         rows > (values.max_size() - values.size()) / dimension) {
@@ -56,7 +57,7 @@ class ArtifactInputMemory final : public resource::OwnerMemoryResource {
       return;
     }
     const uint64_t available = availableBytes();
-    if (required > available / sizeof(float)) {
+    if (required > available / sizeof(T)) {
       throw std::runtime_error("RESOURCE_EXHAUSTED: Artifact vector growth exceeds memory grant");
     }
     const auto preferred = values.capacity() > values.max_size() / 2
@@ -66,7 +67,7 @@ class ArtifactInputMemory final : public resource::OwnerMemoryResource {
     // pessimistic; subsequent locator allocations remain strictly admitted.
     const uint64_t speculative_bytes = available - std::min(available, locator_headroom);
     const auto speculative_capacity = static_cast<size_t>(std::min<uint64_t>(
-        values.max_size(), speculative_bytes / sizeof(float)));
+        values.max_size(), speculative_bytes / sizeof(T)));
     values.reserve(std::max(required, std::min(preferred, speculative_capacity)));
   }
 

@@ -31,6 +31,8 @@ import jakarta.ws.rs.core.Response;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.FileAccessSignature;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.file.api.access.StageObjectRetention;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.filesystem.api.object.FileDeleteCondition;
 import org.pangrova.filesystem.api.object.FileListing;
@@ -76,6 +78,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
     private final AuditEventWriter audit;
     private final FileMultipartSessions multipartUploads;
     private final FileEndpointOperations operations = new FileEndpointOperations();
+    private final FileMultipartIngress multipartIngress = new FileMultipartIngress();
 
     /** Creates the endpoint, taking ownership of its factory; descriptors require the cluster secret. */
     public FileSpaceFileResource(ObjectStoreAccessorFactory accessors, String signingSecret, AuditEventWriter audit) {
@@ -128,6 +131,117 @@ public final class FileSpaceFileResource implements AutoCloseable {
     public FileStat head(@QueryParam("descriptor") String descriptor,
             @QueryParam("signature") String signature) {
         return head(verified(descriptor, signature));
+    }
+
+    /** Proof requests are internal signed one-object operations; no raw provider bytes are returned. */
+    @POST
+    @Path("/retention-proof")
+    @Produces(MediaType.APPLICATION_JSON)
+    public StageObjectRetention.Proof retentionProof(@QueryParam("descriptor") String descriptor,
+            @QueryParam("signature") String signature) throws IOException {
+        return retentionProof(verified(descriptor, signature));
+    }
+
+    StageObjectRetention.Proof retentionProof(FileAccessDescriptor descriptor) throws IOException {
+        return operations.call(() -> {
+            var checked = require(descriptor, "retention_proof");
+            var challenge = checked.retentionChallenge();
+            long deadline = retentionDeadline(checked);
+            var revision = challenge.revision();
+            var store = accessor(checked);
+            var target = location(checked);
+            if (!checked.path().equals(target.requireRevisionPath(store.storageType(), revision))) {
+                throw new IllegalArgumentException("Retention request differs from its original Stage path");
+            }
+            try (var reservation = reads.reserve()) {
+                var retained = store.requireImmutableRetentionThrough(target, revision,
+                        java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()),
+                        retentionBudget(deadline));
+                require(checked, "retention_proof");
+                verifyRetentionContent(store, target, challenge, reservation, deadline);
+                require(checked, "retention_proof");
+                retentionBudget(deadline);
+                completed(checked, AuditEventType.FILE_METADATA_READ, 0);
+                return new StageObjectRetention.Proof(challenge, retained.toEpochMilli());
+            }
+        });
+    }
+
+    private void verifyRetentionContent(ObjectStoreAccessor store, ObjectLocation target,
+            StageObjectRetention.Challenge challenge, FileReadWatchdog.Reservation reservation, long deadline)
+            throws IOException {
+        var digest = Sha256Digests.sha256();
+        var revision = challenge.revision();
+        var provider = store.openRevisionRange(target, revision, 0, revision.sizeBytes(), retentionBudget(deadline));
+        try (var input = reads.open(provider, deadline, clock, reservation)) {
+            byte[] buffer = new byte[64 * 1024];
+            long remaining = revision.sizeBytes();
+            while (remaining > 0) {
+                int count = input.read(buffer, 0, (int) Math.min(remaining, buffer.length));
+                if (count <= 0) throw new IOException("Stage retention read ended before its original extent");
+                digest.update(buffer, 0, count);
+                remaining -= count;
+            }
+            if (input.read() != -1) throw new IOException("Stage retention read exceeded its original extent");
+        }
+        var observed = java.util.HexFormat.of().formatHex(digest.digest());
+        if (!Sha256Digests.equalSha256(challenge.contentSha256(), observed)) {
+            throw new IOException("Immutable Stage object differs from its expected checksum");
+        }
+    }
+
+    /** Returns only the exact bounded Stage range under its distinct internal Dataset read grant. */
+    @POST
+    @Path("/retention-window")
+    @Produces(MediaType.APPLICATION_JSON)
+    public StageObjectRetention.JoinedWindow retentionWindow(@QueryParam("descriptor") String descriptor,
+            @QueryParam("signature") String signature) throws IOException {
+        return operations.call(() -> {
+            var checked = require(verified(descriptor, signature), "retention_window");
+            var challenge = checked.retentionChallenge();
+            long deadline = retentionDeadline(checked);
+            var window = checked.retentionWindow();
+            var revision = challenge.revision();
+            var store = accessor(checked);
+            var target = location(checked);
+            if (!checked.path().equals(target.requireRevisionPath(store.storageType(), revision))) {
+                throw new IllegalArgumentException("Retained media window differs from its original Stage path");
+            }
+            try (var reservation = reads.reserve()) {
+                var retention = store.requireImmutableRetentionThrough(target, revision,
+                        java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()),
+                        retentionBudget(deadline));
+                if (retention.isBefore(java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()))) {
+                    throw new IllegalStateException("Original Stage media retention is unavailable");
+                }
+                require(checked, "retention_window");
+                var provider = store.openRevisionRange(target, revision, window.offset(), window.length(),
+                        retentionBudget(deadline));
+                byte[] bytes;
+                try (var input = reads.open(provider, deadline, clock, reservation)) {
+                    bytes = input.readNBytes(window.length());
+                    if (bytes.length != window.length() || input.read() != -1) {
+                        throw new IOException("Retained media provider returned a different byte extent");
+                    }
+                }
+                require(checked, "retention_window");
+                retentionBudget(deadline);
+                completed(checked, AuditEventType.FILE_DOWNLOADED, bytes.length);
+                return new StageObjectRetention.JoinedWindow(challenge, window, bytes, Sha256Digests.sha256Hex(bytes));
+            }
+        });
+    }
+
+    private long retentionDeadline(FileAccessDescriptor descriptor) {
+        return Math.min(Math.min(descriptor.expiresAtEpochMillis(),
+                Math.addExact(clock.getAsLong(), StageObjectRetention.IO_TIMEOUT.toMillis())),
+                descriptor.retentionChallenge().retainThroughEpochMillis());
+    }
+
+    private Duration retentionBudget(long deadline) throws IOException {
+        long remaining = deadline - clock.getAsLong();
+        if (remaining <= 0) throw new IOException("Original Stage retention operation deadline expired");
+        return Duration.ofMillis(remaining);
     }
 
     /** Read one exact Stage key. Only a provider-confirmed absence yields an empty selection. */
@@ -184,12 +298,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
             @HeaderParam("Content-Length") Long contentLength,
             @HeaderParam("Content-Type") String contentType, InputStream body) throws IOException {
         FileAccessDescriptor checked = verified(descriptor, signature);
-        long length = declaredLength != null ? declaredLength
-                : contentLength == null ? -1 : contentLength;
-        if (length < 0 || length > MAX_SINGLE_PUT_BYTES) {
-            throw new PangrovaException(PangrovaErrorCode.FILE_LIMIT_EXCEEDED,
-                    "Single-request upload must declare at most 5 GiB");
-        }
+        long length = uploadLength(declaredLength, contentLength);
         return put(checked, length, contentType, body);
     }
 
@@ -320,13 +429,15 @@ public final class FileSpaceFileResource implements AutoCloseable {
             @HeaderParam("Content-Length") Long contentLength,
             InputStream body) throws IOException {
         FileAccessDescriptor checked = verified(descriptor, signature);
-        long length = declaredLength != null ? declaredLength
-                : contentLength == null ? -1 : contentLength;
-        if (length < 0) {
-            throw new PangrovaException(PangrovaErrorCode.FILE_LIMIT_EXCEEDED,
-                    "Multipart part must declare its length");
-        }
+        long length = uploadLength(declaredLength, contentLength);
         return uploadPart(checked, uploadId, partNumber, length, body);
+    }
+
+    private static long uploadLength(Long declaredLength, Long contentLength) {
+        if (declaredLength != null && contentLength != null && !declaredLength.equals(contentLength)) {
+            throw new IllegalArgumentException("FILE query length differs from its HTTP content length");
+        }
+        return declaredLength != null ? declaredLength : contentLength == null ? -1 : contentLength;
     }
 
     /** Completes a multipart upload from the accepted parts. */
@@ -393,6 +504,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
         return operations.call(() -> {
             FileAccessDescriptor checked = require(descriptor, "head");
             FileStat stat = accessor(checked).head(location(checked), checked.path());
+            require(checked, "head");
             completed(checked, AuditEventType.FILE_METADATA_READ, 0);
             return stat;
         });
@@ -411,7 +523,13 @@ public final class FileSpaceFileResource implements AutoCloseable {
             InputStream body) throws IOException {
         return operations.call(() -> {
             FileAccessDescriptor checked = require(descriptor, "write");
-            FileStat stat = accessor(checked).put(location(checked), checked.path(), body, contentLength, contentType);
+            if (contentLength < 0 || contentLength > MAX_SINGLE_PUT_BYTES) {
+                throw new PangrovaException(PangrovaErrorCode.FILE_LIMIT_EXCEEDED,
+                        "Single-request upload must declare at most 5 GiB");
+            }
+            var exact = new FileUploadBody(body, contentLength,
+                    () -> checked.requireUnexpired(clock.getAsLong()));
+            FileStat stat = accessor(checked).put(location(checked), checked.path(), exact, contentLength, contentType);
             completed(checked, AuditEventType.FILE_UPLOADED, 0);
             return stat;
         });
@@ -524,12 +642,6 @@ public final class FileSpaceFileResource implements AutoCloseable {
         });
     }
 
-    MultipartUpload beginMultipart(FileAccessDescriptor descriptor, String contentType) {
-        return operations.call(() -> {
-            return startMultipart(descriptor, contentType).upload();
-        });
-    }
-
     private FileMultipartSessions.ActiveUpload startMultipart(FileAccessDescriptor descriptor, String contentType) {
         FileAccessDescriptor checked = require(descriptor, "write");
         MultipartUpload upload = accessor(checked).beginMultipart(
@@ -543,17 +655,24 @@ public final class FileSpaceFileResource implements AutoCloseable {
     UploadedPart uploadPart(FileAccessDescriptor descriptor, String uploadId, int partNumber,
             long length, InputStream body) throws IOException {
         return operations.call(() -> {
-            MultipartUpload upload = requireUpload(descriptor, uploadId);
-            return accessor(descriptor).uploadPart(upload, partNumber, body, length);
+            var admitted = requireUpload(descriptor, uploadId);
+            if (length <= 0 || length > MULTIPART_PART_SIZE) {
+                throw new PangrovaException(PangrovaErrorCode.FILE_LIMIT_EXCEEDED,
+                        "Multipart part must declare a positive length within the advertised part size");
+            }
+            try (var ignored = multipartIngress.reserve(descriptor.tenantId())) {
+                var exact = new FileUploadBody(body, length, () -> requireUploadActive(descriptor, admitted));
+                return accessor(descriptor).uploadPart(admitted.upload(), partNumber, exact, length);
+            }
         });
     }
 
     FileStat completeMultipart(FileAccessDescriptor descriptor, String uploadId,
             List<UploadedPart> parts) {
         return operations.call(() -> {
-            MultipartUpload upload = requireUpload(descriptor, uploadId);
+            MultipartUpload upload = requireUpload(descriptor, uploadId).upload();
             FileStat stat = accessor(descriptor).completeMultipart(upload, parts);
-            forget(uploadId, upload.uploadId());
+            multipartUploads.forget(upload.uploadId());
             completed(descriptor, AuditEventType.FILE_UPLOADED, 0);
             return stat;
         });
@@ -561,9 +680,9 @@ public final class FileSpaceFileResource implements AutoCloseable {
 
     void abortMultipart(FileAccessDescriptor descriptor, String uploadId) {
         operations.run(() -> {
-            MultipartUpload upload = requireUpload(descriptor, uploadId);
+            MultipartUpload upload = requireUpload(descriptor, uploadId).upload();
             accessor(descriptor).abortMultipart(upload);
-            forget(uploadId, upload.uploadId());
+            multipartUploads.forget(upload.uploadId());
         });
     }
 
@@ -572,33 +691,27 @@ public final class FileSpaceFileResource implements AutoCloseable {
      * is verified on every call; a session token alone cannot authorize a transfer.
      * Fresh write grants can resume the session until its independent absolute expiry.
      *
-     * <p>The client normally sends a signed session token, so a part upload,
-     * completion, or abort may land on any Worker in the cluster. Tokens are
-     * bound to the space root and path, which is what stops a retarget. Raw
-     * provider ids are accepted only from the Worker that opened the session.</p>
+     * <p>A signed session token is required on every Worker. The provider
+     * upload ID is only an internal handle for provider operations and cleanup.</p>
      */
-    private MultipartUpload requireUpload(FileAccessDescriptor descriptor, String uploadId) {
+    private FileMultipartSessions.ActiveUpload requireUpload(FileAccessDescriptor descriptor, String uploadId) {
         FileAccessDescriptor checked = require(descriptor, "write");
-        String providerUploadId = providerUploadId(uploadId, checked);
-        if (providerUploadId != null) {
-            return new MultipartUpload(providerUploadId, location(checked), checked.path());
-        }
-        FileMultipartSessions.ActiveUpload active = uploadId == null ? null : multipartUploads.get(uploadId);
-        if (active == null) {
+        var signed = signedUpload(uploadId, checked);
+        if (signed == null) {
             throw new PangrovaException(PangrovaErrorCode.FILE_UPLOAD_STATE_INVALID,
-                    "Unknown or already finished multipart upload");
+                    "Unknown or invalid multipart upload session");
         }
-        MultipartUpload upload = active.upload();
-        if (active.expiresAt() <= clock.getAsLong()) {
+        requireUploadActive(checked, signed);
+        return signed;
+    }
+
+    private void requireUploadActive(FileAccessDescriptor grant, FileMultipartSessions.ActiveUpload original) {
+        long now = clock.getAsLong();
+        grant.requireUnexpired(now);
+        if (original.expiresAt() <= now) {
             throw new PangrovaException(PangrovaErrorCode.ACCESS_DENIED,
                     "Multipart upload session has expired");
         }
-        if (!sessionPayload(active.authority(), upload.uploadId(), active.expiresAt())
-                .equals(sessionPayload(checked, upload.uploadId(), active.expiresAt()))) {
-            throw new PangrovaException(PangrovaErrorCode.ACCESS_DENIED,
-                    "Multipart upload belongs to a different space or path");
-        }
-        return upload;
     }
 
     /** Binds a provider upload, exact storage scope and absolute session lifetime. */
@@ -610,7 +723,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
     }
 
     /** Returns only authenticated session identities; old or malformed tokens cannot reach storage. */
-    private String providerUploadId(String uploadId, FileAccessDescriptor descriptor) {
+    private FileMultipartSessions.ActiveUpload signedUpload(String uploadId, FileAccessDescriptor descriptor) {
         if (uploadId == null || uploadId.length() > MAX_SESSION_TOKEN_LENGTH) {
             return null;
         }
@@ -633,11 +746,8 @@ public final class FileSpaceFileResource implements AutoCloseable {
         } catch (PangrovaException tamperedOrRetargeted) {
             return null;
         }
-        if (expiresAt <= clock.getAsLong()) {
-            throw new PangrovaException(PangrovaErrorCode.ACCESS_DENIED,
-                    "Multipart upload session has expired");
-        }
-        return providerId;
+        return new FileMultipartSessions.ActiveUpload(
+                new MultipartUpload(providerId, location(descriptor), descriptor.path()), descriptor, expiresAt);
     }
 
     private String sessionPayload(FileAccessDescriptor descriptor, String providerUploadId, long expiresAt) {
@@ -658,14 +768,6 @@ public final class FileSpaceFileResource implements AutoCloseable {
         return multipartUploads.cleanupExpired();
     }
 
-    private void forget(String... uploadIds) {
-        for (String uploadId : uploadIds) {
-            if (uploadId == null) {
-                continue;
-            }
-            multipartUploads.forget(uploadId);
-        }
-    }
 
     /** Reports confirmed provider operations and completed HTTP writes after their commit boundary. */
     private void completed(FileAccessDescriptor grant, AuditEventType type, long bytesRead) {

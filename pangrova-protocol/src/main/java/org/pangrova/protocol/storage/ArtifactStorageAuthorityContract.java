@@ -107,7 +107,7 @@ public final class ArtifactStorageAuthorityContract {
         return canonicalObjectRoot(root);
     }
 
-    private static boolean canonicalObjectRoot(String root) {
+    static boolean canonicalObjectRoot(String root) {
         URI uri = URI.create(root);
         return uri.getHost() != null && uri.getUserInfo() == null && uri.getPort() == -1
                 && uri.getQuery() == null && uri.getFragment() == null && uri.normalize().equals(uri)

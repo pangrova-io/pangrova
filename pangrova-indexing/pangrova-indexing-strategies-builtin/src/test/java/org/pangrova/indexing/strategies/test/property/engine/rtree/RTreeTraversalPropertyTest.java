@@ -107,7 +107,7 @@ class RTreeTraversalPropertyTest {
     /**
      * All three SpatialOp values tested together: pick a random point,
      * build a tight box around it, and verify KEEP for INTERSECTS.
-     * Build a box enclosing the full MBR for WITHIN.
+     * Build the same tight box for WITHIN.
      * Build a point-box at the chosen point for CONTAINS.
      */
     @Property(tries = 10)
@@ -116,8 +116,7 @@ class RTreeTraversalPropertyTest {
             @ForAll @DoubleRange(min = 0.01, max = 5.0) double eps) {
 
         IndexData indexData = buildTree(points);
-        double[] chosen = points.get(points.size() % points.size());
-        double[] mbr = computeMbr(points);
+        double[] chosen = points.get(points.size() / 2);
 
         // INTERSECTS: tight box around chosen point
         assertThat(provider.evaluate(indexData, new SpatialQuery("geo",
@@ -126,10 +125,10 @@ class RTreeTraversalPropertyTest {
                 SpatialOp.INTERSECTS)))
                 .isEqualTo(IndexEvalResult.KEEP);
 
-        // WITHIN: box enclosing entire MBR
+        // WITHIN: a tight box containing just the chosen point must not be pruned
         assertThat(provider.evaluate(indexData, new SpatialQuery("geo",
-                mbr[0] - eps, mbr[1] - eps,
-                mbr[2] + eps, mbr[3] + eps,
+                chosen[0] - eps, chosen[1] - eps,
+                chosen[0] + eps, chosen[1] + eps,
                 SpatialOp.WITHIN)))
                 .isEqualTo(IndexEvalResult.KEEP);
 
@@ -212,8 +211,10 @@ class RTreeTraversalPropertyTest {
     }
 
     private double[] computeMbr(List<double[]> points) {
-        double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE;
-        double maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
+        double minX = Double.MAX_VALUE;
+        double minY = Double.MAX_VALUE;
+        double maxX = -Double.MAX_VALUE;
+        double maxY = -Double.MAX_VALUE;
         for (double[] p : points) {
             minX = Math.min(minX, p[0]);
             minY = Math.min(minY, p[1]);

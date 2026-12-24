@@ -40,6 +40,8 @@ final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
     @Override public void pinRetainedSnapshot(String catalogName, String schema, String table, String snapshot,
             SnapshotPinOwner owner, TableIdentity expected) {
         var key = key(catalogName, schema, table, expected);
+        // The typed route owns its original Dataset pin and independently signed Native verification.
+        if (pinTypedExtent(key, version(snapshot), expected, owner, Optional.empty(), Optional.empty())) return;
         // The hold precedes Native verification. On uncertain failure retain it for durable lifecycle recovery.
         verify(key, owner, store.get().retentionAuthority().pinRetainedSnapshot(
                 key, version(snapshot), expected, owner));
@@ -66,6 +68,7 @@ final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
                 || !publication.schemaSha256().equals(expected.schemaFingerprint())) {
             throw new IllegalArgumentException("Declared Lance partitions require their original OSS provider");
         }
+        if (pinTypedExtent(key, publication.version(), expected, owner, Optional.of(publication), worker)) return;
         var authority = store.get().retentionAuthority();
         var accepted = authority.pinRetainedSnapshot(key, publication, owner);
         if (!SourceRetentionIdentity.from(accepted.reference()).equals(publication)
@@ -82,11 +85,51 @@ final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
         budget.check(0);
     }
 
+    private boolean pinTypedExtent(SourceTableKey key, long version, TableIdentity expected, SnapshotPinOwner owner,
+            Optional<SourceRetentionIdentity> declared, Optional<NativeDatasetControlPlane.RetainedReadWorker> worker) {
+        if (!owner.isTrainingDataset()
+                || !(store.get().retentionAuthority()
+                        instanceof org.pangrova.protocol.catalog.SourceExactClosureAuthority exact)) {
+            return false;
+        }
+        var current = session.getQueryAuthority().filter(authority -> !authority.isClosed());
+        if (current.isEmpty()) return false; // Generic metadata authority still rejects an unqualified typed PIN.
+        var scope = new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(
+                current.orElseThrow().queryId(), tenant,
+                new org.pangrova.connector.api.metadata.table.QualifiedTableName(catalog, key.table().schema(),
+                        key.table().table()));
+        var typed = exact.retainedExtentTrainingDeclaration(scope, version, expected);
+        if (typed.isEmpty()) return false; // The original exact catalog identified a non-extent publication.
+        var identity = SourceRetentionIdentity.from(typed.orElseThrow().snapshot().reference());
+        if (declared.isPresent() && !declared.orElseThrow().equals(identity)) {
+            throw new IllegalStateException("Typed Dataset declaration differs from its exact historical source");
+        }
+        var pinned = control.pinRetainedExtentDatasetSnapshot(session, key, version, expected,
+                owner, Optional.of(identity), worker).orElseThrow(() ->
+                        new IllegalStateException("Original typed Dataset Worker retention is unavailable"));
+        if (!identity.equals(SourceRetentionIdentity.from(pinned.reference()))) {
+            throw new IllegalStateException("Typed Dataset Worker pin differs from its exact publication");
+        }
+        return true;
+    }
+
     @Override public void validateRetainedSnapshot(String catalogName, String schema, String table, String snapshot,
             SnapshotPinOwner owner, TableIdentity expected) {
         var key = key(catalogName, schema, table, expected);
-        verify(key, owner, store.get().retentionAuthority().validateRetainedSnapshot(
-                key, version(snapshot), expected, owner));
+        var authority = store.get().retentionAuthority();
+        var accepted = authority.validateRetainedSnapshot(key, version(snapshot), expected, owner);
+        if (owner.isTrainingDataset()
+                && authority instanceof org.pangrova.protocol.catalog.SourceExactClosureAuthority exact) {
+            var identity = SourceRetentionIdentity.from(accepted.reference());
+            var typed = exact.retainedExtentTrainingValidation(key, identity, owner);
+            if (typed.isPresent()) {
+                if (!identity.equals(SourceRetentionIdentity.from(typed.orElseThrow().snapshot().reference()))) {
+                    throw new IllegalStateException("Typed Dataset validation differs from its exact existing owner");
+                }
+                return; // Metadata validation alone never grants a provider read.
+            }
+        }
+        verify(key, owner, accepted);
     }
 
     @Override public void validateDeclaredRetainedSnapshot(String catalogName, String schema, String table,

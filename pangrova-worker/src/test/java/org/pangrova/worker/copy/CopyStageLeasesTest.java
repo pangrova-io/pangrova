@@ -224,6 +224,70 @@ class CopyStageLeasesTest {
         }
     }
 
+    @Test
+    void drainedAdmissionCannotEnterThroughAnAlreadyAcquiredReference() throws Exception {
+        var stageCalls = new AtomicInteger();
+        var callbacks = new AtomicInteger();
+        try (var leases = new CopyStageLeases((nonce, scope, budget) -> {
+            stageCalls.incrementAndGet();
+            return PROOF;
+        }, (nonce, scope, proof) -> {
+            callbacks.incrementAndGet();
+            return proof;
+        }, Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC), null)) {
+            var task = task(DEADLINE, "n".repeat(43));
+            var admission = leases.admit(task);
+            var prefetched = leases.admit(task);
+            assertThat(proof(admission.execute(task))).isEqualTo(PROOF);
+            assertThat(admission.drain().orElseThrow().getIoJoined()).isTrue();
+            assertThatThrownBy(() -> prefetched.execute(task))
+                    .isInstanceOf(org.pangrova.worker.exception.TaskAdmissionException.class)
+                    .hasMessageContaining("draining");
+            admission.retire();
+            assertThatThrownBy(() -> prefetched.execute(task))
+                    .isInstanceOf(org.pangrova.worker.exception.TaskAdmissionException.class)
+                    .hasMessageContaining("retired");
+            assertThat(stageCalls).hasValue(1);
+            assertThat(callbacks).hasValue(0);
+        }
+    }
+
+    @Test
+    void enteredVerifierPreventsDrainAndRetirementUntilActualExit() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var executor = Executors.newSingleThreadExecutor();
+        try (var leases = new CopyStageLeases((nonce, scope, budget) -> PROOF, (nonce, scope, proof) -> {
+            entered.countDown();
+            try {
+                if (!release.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("verify timed out");
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(failure);
+            }
+            return proof;
+        }, Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC), null)) {
+            var task = task(DEADLINE, "n".repeat(43));
+            var admission = leases.admit(task);
+            assertThat(proof(admission.execute(task))).isEqualTo(PROOF);
+            var verifying = executor.submit(() -> admission.execute(task));
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(admission.drain()).isEmpty();
+                assertThatThrownBy(admission::retire).isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("cannot be retired");
+            } finally {
+                release.countDown();
+            }
+            assertThat(proof(verifying.get(5, TimeUnit.SECONDS))).isEqualTo(PROOF);
+            assertThat(admission.drain().orElseThrow().getIoJoined()).isTrue();
+            admission.retire();
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
     private static PrepareCopySourceRequest task(long deadline, String nonce) {
         return task(deadline, nonce, "task-42");
     }

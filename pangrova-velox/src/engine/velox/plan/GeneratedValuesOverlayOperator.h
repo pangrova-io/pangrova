@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "capabilities/artifact/GeneratedAnnConsumption.h"
 #include "engine/resource/ImmutableArtifactCache.h"
 #include "engine/resource/SelectedVectorBatchRead.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -38,6 +39,7 @@ struct GeneratedValuesOverlayConfig final {
   int64_t deadline_epoch_ms{0};
   std::shared_ptr<resource::TaskObjectReadBudget> read_budget;
   std::unordered_map<std::string, GeneratedValuesForSource> sources;
+  std::shared_ptr<artifact::GeneratedAnnConsumption> ann_consumption;
   // The format-aware converter selects the exact local reader factory. The
   // execution core never opens or interprets a capability-specific payload.
   std::function<std::unique_ptr<resource::SelectedFloatVectorReader>(

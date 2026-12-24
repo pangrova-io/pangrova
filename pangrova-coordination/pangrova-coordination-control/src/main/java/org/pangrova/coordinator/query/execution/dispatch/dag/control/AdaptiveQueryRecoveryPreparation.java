@@ -59,6 +59,29 @@ final class AdaptiveQueryRecoveryPreparation {
         ShuffleInputLayout proposeLayout(AdaptiveQueryConfig config) {
             var receipts = inputs.stream().collect(Collectors.toUnmodifiableMap(
                     input -> input.edge().exchangeId(), Input::publication));
+            if (suffix.fixedTemporalInputs()) {
+                // Reissue only untouched original buckets. Coalescing can increase the charged
+                // ASOF per-task input past its admitted limit and skew splitting breaks group ownership.
+                int count = suffix.compute().parallelism();
+                if (receipts.size() != 2 || receipts.values().stream()
+                        .anyMatch(receipt -> receipt.partitions().size() != count)) {
+                    throw new IllegalArgumentException(
+                            "Temporal recovery requires both original complete bucket receipts");
+                }
+                var consumers = new ArrayList<ShuffleInputLayout.Consumer>(count);
+                for (int partition = 0; partition < count; partition++) {
+                    long bytes = 0;
+                    for (var receipt : receipts.values()) {
+                        var original = receipt.partitions().get(partition);
+                        if (original == null) throw new IllegalArgumentException("Missing original temporal bucket");
+                        bytes = Math.addExact(bytes, original.bytes());
+                    }
+                    consumers.add(new ShuffleInputLayout.Consumer(
+                            new org.pangrova.planner.api.adaptivequery.PartitionGroup(
+                            partition, partition + 1, bytes), Map.of()));
+                }
+                return new ShuffleInputLayout(count, consumers);
+            }
             return AdaptiveShuffleInputs.proposeFromFrozen(suffix.compute(), receipts, config);
         }
     }

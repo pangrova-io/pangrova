@@ -496,22 +496,27 @@ final class QueryPipelineExecutor {
             }
             var request = slice.orElseThrow();
             var target = org.pangrova.query.statement.StatementTableTargets.resolve(stmt, session);
-            var connector = org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(
-                    session, target.catalog(), target.schema());
-            var metadata = catalogRegistry.queryCatalog(target.catalog(), connector).metadata();
-            var table = metadata.getTableHandle(connector,
-                    new org.pangrova.connector.api.metadata.table.SchemaTableName(target.schema(), target.table()));
-            var limits = table.sqlOriginalInputLimits().orElseThrow(() ->
+            // Compile the actual transformed literal INSERT and authorize the target before
+            // consulting its exact current write profile or resolving any retained source.
+            SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(
+                    SessionContextConverter.toConnectorSession(session), session.publicationRevision());
+            var prepared = compileProtectedDml(securityPolicyApplier, compiler, request.statement(), session);
+            var write = prepared.context().dmlWriteContext().orElseThrow();
+            if (!target.equals(write.targetTable()) || !"INSERT".equals(write.writeMode())) {
+                throw new IllegalArgumentException("BLOB_SLICE target differs from the protected INSERT");
+            }
+            var limits = requireRetainedInputTarget(session, target, true).orElseThrow(() ->
                     new IllegalArgumentException("Target does not admit managed media input"));
             var singleton = new org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits(1,
                     limits.maximumObjectBytes(), limits.maximumTotalBytes(), limits.maximumObjects());
             if (request.file().isPresent()) {
                 return startOriginalInputInsert(sm, request.statement(), session, new OriginalInputInsertAdmission(
                         session.queryId(), session.tenantId(), target, singleton), java.util.Optional.empty(),
-                        request.file());
+                        request.file(), Optional.of(prepared));
             }
             return startOriginalInputInsert(sm, request.statement(), session, new OriginalInputInsertAdmission(
-                    session.queryId(), session.tenantId(), target, singleton, request.slice().orElseThrow()));
+                    session.queryId(), session.tenantId(), target, singleton, request.slice().orElseThrow()),
+                    Optional.empty(), Optional.empty(), Optional.of(prepared));
         }
         SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(
                 org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
@@ -567,13 +572,13 @@ final class QueryPipelineExecutor {
     CompletionStage<DispatchResult> startOriginalInputInsert(QueryStateMachine sm, Statement stmt,
             QuerySession session, OriginalInputInsertAdmission admission,
             java.util.Optional<RetainedStageFileInsert> fileSource) {
-        return startOriginalInputInsert(sm, stmt, session, admission, fileSource, java.util.Optional.empty());
+        return startOriginalInputInsert(sm, stmt, session, admission, fileSource, Optional.empty(), Optional.empty());
     }
 
     private CompletionStage<DispatchResult> startOriginalInputInsert(QueryStateMachine sm, Statement stmt,
             QuerySession session, OriginalInputInsertAdmission admission,
             java.util.Optional<RetainedStageFileInsert> fileSource,
-            java.util.Optional<BlobSliceInsert.StageFile> sqlFile) {
+            java.util.Optional<BlobSliceInsert.StageFile> sqlFile, Optional<ProtectedDml> protectedPlan) {
         boolean file = fileSource.isPresent() || sqlFile.isPresent();
         if (admission.resolvedFile().isPresent() || (fileSource.isPresent() && sqlFile.isPresent())
                 || (file && (admission.mediaCell().isPresent() || !sm.hasJournalOwnership()
@@ -595,10 +600,11 @@ final class QueryPipelineExecutor {
             sm.bindOriginalInputDefinition(new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(
                     admission.executionId(), admission.tenantId(), admission.target()));
         }
-        SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(
-                org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
-                session.publicationRevision());
-        var prepared = compileProtectedDml(securityPolicyApplier, compiler, stmt, session);
+        var prepared = protectedPlan.orElseGet(() -> {
+            SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(
+                    SessionContextConverter.toConnectorSession(session), session.publicationRevision());
+            return compileProtectedDml(securityPolicyApplier, compiler, stmt, session);
+        });
         if (admission.mediaCell().isEmpty() && !file) {
             return schedulingEngine.startQuery(sm, session, prepared.plan(), prepared.context(), stmt,
                     java.util.Optional.empty(), java.util.Optional.of(admission));
@@ -616,6 +622,9 @@ final class QueryPipelineExecutor {
         if (!observation.reads().isEmpty() || observation.declaration().hasGeneratedColumns()) {
             throw new IllegalArgumentException("Original retained media requires a singleton literal-row INSERT");
         }
+        // Both public and private retained inputs must prove the destination's actual
+        // existing typed source and current role before opening or pinning their source.
+        requireRetainedInputTarget(session, admission.target(), false);
         OriginalInputInsertAdmission resolved;
         org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission permission;
         if (sqlFile.isPresent()) {
@@ -644,6 +653,23 @@ final class QueryPipelineExecutor {
         return schedulingEngine.startQuery(sm, session, prepared.plan(),
                 withWriteObservation(prepared.context(), reads), stmt, java.util.Optional.empty(),
                 java.util.Optional.of(resolved));
+    }
+
+    private Optional<org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits> requireRetainedInputTarget(
+            QuerySession session, QualifiedTableName target, boolean publicLimits) {
+        var connector = SessionContextConverter.toConnectorSession(session, target.catalog(), target.schema());
+        var metadata = catalogRegistry.queryCatalog(target.catalog(), connector).metadata();
+        var table = org.pangrova.metadata.resolution.ConnectorTableLookup.requireTableHandle(
+                metadata, connector, target);
+        return requireRetainedInputTarget(metadata, connector, table, publicLimits);
+    }
+
+    static Optional<org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits> requireRetainedInputTarget(
+            org.pangrova.connector.api.metadata.ConnectorMetadata metadata,
+            org.pangrova.connector.api.session.ConnectorSession session,
+            org.pangrova.connector.api.metadata.table.ConnectorTableHandle table, boolean publicLimits) {
+        metadata.requireOriginalInputWriteQualification(session, table, true);
+        return publicLimits ? metadata.sqlOriginalInputLimits(session, table) : Optional.empty();
     }
 
     private record ManagedFileCopy(org.pangrova.protocol.catalog.OriginalRetainedFile file,
@@ -752,19 +778,10 @@ final class QueryPipelineExecutor {
         var pin = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(session.queryId());
         var port = nativeReadReceipts.forCatalog(catalog.getDescriptor()).orElseThrow();
         var key = new org.pangrova.connector.api.metadata.SourceTableKey(session.tenantId(), table);
-        org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput input;
-        if (oss) {
-            if (!(cell instanceof org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell exact)) {
-                throw new IllegalArgumentException("OSS retained media requires an exact trusted selection");
-            }
-            input = port.originalPinnedOssRetainedMedia(connector, key, pin, snapshot, exact, identity);
-        } else {
-            var pins = metadata.getRetainedSnapshotPinProvider(connector).orElseThrow();
-            pins.pinRetainedSnapshot(source.catalog(), source.schema(), source.table(),
-                    Long.toString(snapshot.version()), pin, identity);
-            // An uncertain producer/read outcome retains this existing source hold.
-            input = port.originalRetainedMedia(connector, key, pin, snapshot, cell);
+        if (oss && !(cell instanceof org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell)) {
+            throw new IllegalArgumentException("OSS retained media requires an exact trusted selection");
         }
+        var input = port.originalRetainedExtentMedia(connector, key, pin, snapshot, cell, identity);
         return new RetainedMedia(input, retainedColumn(protectedRead, cell.column()));
     }
 

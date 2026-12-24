@@ -386,6 +386,8 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         var statement = new CreateTrainingDatasetStatement(name, 1, false,
                 CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of(
                         "source_snapshots", snapshots, "source_query", query, "schema", Map.of("id", "BIGINT"),
+                        "source_consistency", org.pangrova.ai.control.feature.DatasetSourceConsistencyEvidence.reference(
+                                org.pangrova.common.json.JsonMapperFactory.shared().valueToTree(snapshots), "8".repeat(64)),
                         "lineage", List.of("lake.raw.a", "lake.raw.b"), "read_strategy", "MATERIALIZED",
                         "retention_until_epoch_ms", Instant.now().plusSeconds(300).toEpochMilli())));
         var exportDefinition = new DurableTabularExportPlanner.ExportDefinition(TENANT,

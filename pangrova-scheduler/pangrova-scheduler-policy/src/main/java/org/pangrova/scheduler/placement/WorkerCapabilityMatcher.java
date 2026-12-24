@@ -5,8 +5,16 @@ import org.pangrova.protocol.v2.CapabilityDescriptor;
 import org.pangrova.protocol.v2.CapabilityRef;
 import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.protocol.v2.CapabilityInventory;
+import org.pangrova.protocol.v2.ArtifactBinding;
+import org.pangrova.protocol.v2.ArtifactObject;
+import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.protocol.capability.CapabilityIdentities;
 
+import com.google.protobuf.ByteString;
+
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /** Exact matcher between a plan/binding requirement and Native Worker inventory. */
@@ -42,6 +50,7 @@ public final class WorkerCapabilityMatcher {
             CapabilityInventory inventory, List<OperatorBinding> bindings) {
         Objects.requireNonNull(inventory, "inventory must not be null");
         Objects.requireNonNull(bindings, "bindings must not be null");
+        if (!generatedCacheFits(inventory, bindings)) return false;
         return bindings.stream().allMatch(binding -> {
             boolean capability = supports(inventory, binding.getCapability(), null)
                     && (!binding.hasOutputArtifact() || supports(inventory,
@@ -52,6 +61,44 @@ public final class WorkerCapabilityMatcher {
                     || supportsModel(inventory, binding));
         });
     }
+
+    /** Task-local materialized overlay objects remain pinned simultaneously; templates are not partition budgets. */
+    private static boolean generatedCacheFits(CapabilityInventory inventory, List<OperatorBinding> bindings) {
+        Map<CacheObject, Long> retained = new HashMap<>();
+        long total = 0;
+        try {
+            for (var binding : bindings) {
+                var capability = binding.getCapability();
+                if (!CapabilityIdentities.matches(capability, BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef())
+                        && !CapabilityIdentities.matches(
+                                capability, BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef())) {
+                    continue;
+                }
+                for (ArtifactBinding artifact : binding.getArtifactsList()) {
+                    for (ArtifactObject object : artifact.getSplitObjectsList()) {
+                        var authority = artifact.getOriginalGeneratedValuesStorage().toByteString();
+                        boolean versioned = artifact.hasOriginalGeneratedValuesStorage()
+                                || !object.getS3VersionId().isEmpty();
+                        var key = new CacheObject(authority, object.getOpaqueUri(), object.getChecksum().getDigest(),
+                                versioned ? object : ArtifactObject.getDefaultInstance());
+                        if (object.getSizeBytes() <= 0) return false;
+                        Long prior = retained.putIfAbsent(key, object.getSizeBytes());
+                        if (prior == null) {
+                            total = Math.addExact(total, object.getSizeBytes());
+                        } else if (prior != object.getSizeBytes()) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        } catch (ArithmeticException overflow) {
+            return false;
+        }
+        return total == 0 || (inventory.getImmutableArtifactCacheCapacityBytes() > 0
+                && total <= inventory.getImmutableArtifactCacheCapacityBytes());
+    }
+
+    private record CacheObject(ByteString authority, String uri, ByteString checksum, ArtifactObject versioned) {}
 
     private static boolean supportsModel(
             CapabilityInventory inventory, OperatorBinding binding) {

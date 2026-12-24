@@ -633,10 +633,16 @@ final class DatasetServerEnrollmentFixture {
 
     private static String definition(String query, Map<String, String> sources, Map<String, String> schema,
             Instant until) {
-        return CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of(
+        var definition = JsonMapperFactory.shared().valueToTree(Map.of(
                 "source_snapshots", sources, "source_query", query, "schema", schema,
                 "lineage", sources.keySet().stream().sorted().toList(), "read_strategy", "SNAPSHOT",
                 "retention_until_epoch_ms", until.toEpochMilli()));
+        if (sources.size() > 1) {
+            ((com.fasterxml.jackson.databind.node.ObjectNode) definition).set("source_consistency",
+                    org.pangrova.ai.control.feature.DatasetSourceConsistencyEvidence.reference(
+                            definition.path("source_snapshots"), "8".repeat(64)));
+        }
+        return CanonicalJsonMapper.writeValueAsStringUnchecked(definition);
     }
 
     private static void grantSource(JdbcGrantStore grants, String source) {

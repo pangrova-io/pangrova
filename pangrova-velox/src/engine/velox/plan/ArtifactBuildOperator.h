@@ -12,7 +12,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "capabilities/artifact/GeneratedAnnConsumption.h"
 #include "capabilities/artifact/ArtifactWorkReportState.h"
+#include "capabilities/artifact/GeneratedValueSegment.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/plan/ArtifactInputMemory.h"
 #include "engine/velox/plan/OperatorMemoryResource.h"
@@ -23,6 +25,8 @@
 #include "vector/ivfpq/IvfPqIndex.h"
 #include "velox/core/PlanNode.h"
 #include "velox/exec/Operator.h"
+
+namespace arrow { class Schema; }
 
 namespace pangrova::artifact {
 class ImmutableArtifactObject;
@@ -51,6 +55,15 @@ struct ArtifactBuildTaskContext {
   std::shared_ptr<const resource::NativeMultipartJournalFactory> multipart_journals;
   std::string tenant_id;
   std::unordered_map<std::string, std::string> index_read_storage_by_node;
+  std::unordered_map<std::string, std::string> generated_read_storage_by_node;
+  std::string generated_input_witness_root;
+  std::string generated_input_witness_storage;
+  std::shared_ptr<artifact::GeneratedAnnConsumption> generated_ann_consumption;
+  std::string generated_ann_source_object;
+  std::string generated_ann_artifact;
+  std::string generated_ann_generation;
+  std::string generated_ann_manifest;
+  std::string generated_ann_input_binding;
 };
 
 enum class ArtifactBuildKind : uint8_t {
@@ -73,6 +86,7 @@ struct ArtifactBuildConfig {
   size_t vector_channel{0};
   size_t text_channel{0};
   size_t generated_value_channel{0};
+  size_t generated_input_channel{0};
   uint32_t generated_value_dimension{0};
   uint64_t max_rows{0};
   vector::diskann::VamanaConfig diskann;
@@ -148,6 +162,7 @@ class ArtifactBuildOperator final : public facebook::velox::exec::Operator {
   resource::OwnerVector<uint64_t> row_positions_;
   resource::OwnerVector<float> vectors_;
   resource::OwnerVector<uint8_t> generated_validity_;
+  resource::OwnerVector<artifact::GeneratedValueInputWitness> generated_inputs_;
   // Count the BM25 subset separately for the existing conservative admission
   // calculation, while every allocation is also charged to input_memory_.
   ArtifactInputMemory bm25_memory_;
@@ -161,6 +176,8 @@ class ArtifactBuildOperator final : public facebook::velox::exec::Operator {
   std::filesystem::path export_scratch_path_;
   std::unique_ptr<pangrova::artifact::TabularExportWriter> export_writer_;
   std::shared_ptr<memory::ColumnarMemoryPool> export_cohort_pool_;
+  std::shared_ptr<arrow::Schema> export_logical_wire_schema_;
+  std::string export_logical_types_sha256_;
   std::unique_ptr<pangrova::resource::OrderedTabularChunkWriter> export_cohort_writer_;
   bool published_{false};
 };

@@ -8,7 +8,7 @@ stage="${2:-}"
 bundle="${3:-}"
 root="${PANGROVA_HOME:-$HOME/.pangrova}"
 case "$operation" in
-    pack|restore|verify-local) [[ $# == 3 ]] || die "Usage: $0 $operation core|sdk BUNDLE_DIR" ;;
+    pack|restore|restore-staged|verify-local) [[ $# == 3 ]] || die "Usage: $0 $operation core|sdk BUNDLE_DIR" ;;
     restore-cached) [[ $# == 3 && "$stage" == sdk ]] || die "Usage: $0 restore-cached sdk BUNDLE_DIR" ;;
     cache-key) [[ $# == 2 && "$stage" == sdk ]] || die "Usage: $0 cache-key sdk" ;;
     *) die "Unknown operation: $operation" ;;
@@ -19,6 +19,7 @@ case "$stage" in core|sdk) ;; *) die "Unknown stage: $stage";; esac
 : "${GITHUB_SHA:?missing revision identity}"
 : "${GITHUB_WORKSPACE:?missing workspace path}"
 : "${PANGROVA_LLVM_PREFIX:?missing selected compiler}"
+: "${PANGROVA_FLEX_PREFIX:?missing qualified Flex prefix}"
 : "${SDKROOT:?missing selected macOS SDK}"
 : "${MACOSX_DEPLOYMENT_TARGET:?missing macOS deployment target}"
 
@@ -30,23 +31,31 @@ toolchain_identity() {
     "$PANGROVA_LLVM_PREFIX/bin/clang++" --version
     LC_ALL=C shasum -a 256 "$PANGROVA_LLVM_PREFIX/bin/clang++"
     xcrun --sdk macosx --show-sdk-version
+    printf '%s\n' "flex=$PANGROVA_FLEX_PREFIX"
+    "$PANGROVA_FLEX_PREFIX/bin/flex" --version
+    LC_ALL=C shasum -a 256 "$PANGROVA_FLEX_PREFIX/bin/flex" "$PANGROVA_FLEX_PREFIX/include/FlexLexer.h"
+    if [[ -s "$PANGROVA_FLEX_PREFIX/lib/libfl.a" ]]; then
+        LC_ALL=C shasum -a 256 "$PANGROVA_FLEX_PREFIX/lib/libfl.a"
+    else
+        LC_ALL=C shasum -a 256 "$PANGROVA_FLEX_PREFIX/lib/libfl.dylib"
+    fi
     brew list --versions openssl@3 libevent
 }
 
 same_run_identity() {
-    printf '%s\n' 'pangrova-macos-native-stage-v3' "stage=$stage" \
+    printf '%s\n' 'pangrova-macos-native-stage-v4' "stage=$stage" \
         "run=$GITHUB_RUN_ID" "revision=$GITHUB_SHA"
     toolchain_identity
 }
 
 cache_identity() (
     export LC_ALL=C
-    printf '%s\n' 'pangrova-macos-sdk-cache-v1' "runner-image=${ImageVersion:-unknown}"
+    printf '%s\n' 'pangrova-macos-sdk-cache-v2' "runner-image=${ImageVersion:-unknown}"
     toolchain_identity
     cd "$GITHUB_WORKSPACE"
     git ls-files -z -- .pangrova/scripts/macos-native-stage.sh \
         .github/actions/setup-native-build .github/actions/setup-macos-native-cache \
-        .github/actions/prepare-macos-native-sdk \
+        .github/actions/prepare-macos-native-sdk .github/workflows/macos-native-sdk.yml \
         pangrova-velox/dependency-versions.txt pangrova-velox/arrow_unexported_symbols_macos.list \
         pangrova-velox/patch_flight_types.py pangrova-velox/patches \
         pangrova-velox/bin/setup-native-build-env.sh \
@@ -121,12 +130,22 @@ import os
 from pathlib import Path
 import stat
 import sys
+import unicodedata
 
 root = Path(sys.argv[1])
 include_archives = sys.argv[2] == "core" and sys.argv[3] == "1"
 
-def emit(path):
-    relative = path.relative_to(root).as_posix()
+# APFS preserves the spelling of Unicode filenames but compares their
+# canonical equivalents. The archive handoff may restore a decomposed name.
+# Normalize only member keys, never filesystem lookup paths or symlink targets.
+def canonical_name(name):
+    name.encode("utf-8", errors="strict")
+    normalized = unicodedata.normalize("NFC", name)
+    if normalized in ("", ".", "..") or "/" in normalized or "\x00" in normalized:
+        raise ValueError(f"Invalid local stage member name: {name!r}")
+    return normalized
+
+def emit(path, relative):
     if (path.name.endswith((".o", ".obj"))
             or (relative == "velox/archive-cache" and not include_archives)):
         return
@@ -144,21 +163,49 @@ def emit(path):
         raise ValueError(f"Unsupported local stage member: {relative}")
     print(json.dumps(record, ensure_ascii=True, separators=(",", ":")))
     if record[1] == "directory":
-        for child in sorted(path.iterdir(), key=lambda entry: entry.name):
-            emit(child)
+        children = {}
+        for child in path.iterdir():
+            name = canonical_name(child.name)
+            if name in children:
+                raise ValueError(f"Ambiguous normalized stage member: {relative}/{name}")
+            children[name] = child
+        for name in sorted(children):
+            emit(children[name], f"{relative}/{name}")
 
 for directory in ("native-deps", "velox"):
-    emit(root / directory)
+    emit(root / directory, directory)
 PYTHON
 }
+
+# Hash every member before comparing. A streaming cmp can terminate its producer
+# on the first difference, losing the diagnostic and conflating mismatch with
+# generation failure. Keep the complete seal comparison and report only the
+# first divergent identity record (not file contents).
+verify_local_prefix_identity() (
+    local actual
+    actual="$(mktemp "${TMPDIR:-/tmp}/pangrova-macos-prefix.XXXXXX")" || exit 1
+    trap 'rm -f -- "$actual"' EXIT
+    local_prefix_identity > "$actual" || exit 1
+    python3 - "$bundle/local-prefix.identity" "$actual" <<'PYTHON'
+from itertools import zip_longest
+import sys
+
+with open(sys.argv[1], "rb") as expected, open(sys.argv[2], "rb") as actual:
+    for number, (sealed, restored) in enumerate(zip_longest(expected, actual), 1):
+        if sealed != restored:
+            def describe(record):
+                return repr(record[:1024]) if record is not None else "<missing>"
+            print(f"Stage identity record {number} differs: "
+                  f"sealed={describe(sealed)} actual={describe(restored)}", file=sys.stderr)
+            sys.exit(1)
+PYTHON
+)
 
 if [[ "$operation" == pack ]]; then
     verify_outputs
     mkdir -p "$bundle"
     same_run_identity > "$bundle/identity.txt"
-    if [[ "$stage" == sdk ]]; then
-        cache_identity > "$bundle/cache-identity.txt"
-    fi
+    cache_identity > "$bundle/cache-identity.txt"
     exclusions=(--exclude='*.o' --exclude='*.obj')
     # The scheduled baseline publishes its source archive cache for diagnostics.
     # Ordinary SDK and test consumers require only installed and generated files.
@@ -172,7 +219,7 @@ if [[ "$operation" == pack ]]; then
     fi
     tar -czf "$bundle/prefix.tar.gz" "${exclusions[@]}" -C "$root" native-deps velox
     if [[ "${PANGROVA_MACOS_LOCAL_STAGE:-0}" == 1 ]]; then
-        (cd "$bundle" && shasum -a 256 prefix.tar.gz local-prefix.identity > prefix.sha256)
+        (cd "$bundle" && shasum -a 256 prefix.tar.gz local-prefix.identity identity.txt cache-identity.txt > prefix.sha256)
     else
         (cd "$bundle" && shasum -a 256 prefix.tar.gz > prefix.sha256)
     fi
@@ -187,12 +234,24 @@ else
     elif ! same_run_identity | diff -u "$bundle/identity.txt" - >&2; then
         die "Stage $stage revision, run, architecture or toolchain does not match"
     fi
+    if [[ "$operation" == restore-staged || "$operation" == restore-cached ]]; then
+        [[ -s "$bundle/cache-identity.txt" ]] || die "Staged dependency identity is absent"
+        cache_identity | diff -u "$bundle/cache-identity.txt" - >&2 \
+            || die "Staged dependency inputs, runner image or toolchain do not match"
+        # Require every sealed receipt, not merely whatever entries happen to exist.
+        [[ "$(wc -l < "$bundle/prefix.sha256" | tr -d ' ')" == 4 ]] \
+            || die "Staged checksum receipt has an unexpected number of entries"
+        for member in prefix.tar.gz local-prefix.identity identity.txt cache-identity.txt; do
+            [[ "$(awk -v name="$member" '$2 == name && length($1) == 64 && $1 !~ /[^0-9a-f]/ {count++} END {print count+0}' "$bundle/prefix.sha256")" == 1 ]] \
+                || die "Staged checksum receipt does not bind $member"
+        done
+    fi
     (cd "$bundle" && shasum -a 256 -c prefix.sha256)
     if [[ "$operation" == verify-local ]]; then
         [[ -s "$bundle/local-prefix.identity" ]] || die "Local stage lacks its sealed prefix identity"
         grep -Eq '^[0-9a-f]{64}  local-prefix\.identity$' "$bundle/prefix.sha256" \
             || die "Local stage prefix identity is not included in the archive checksum receipt"
-        local_prefix_identity | cmp -s "$bundle/local-prefix.identity" - \
+        verify_local_prefix_identity \
             || die "Local stage members differ from the sealed prefix"
         verify_outputs
         exit 0
@@ -201,6 +260,12 @@ else
     [[ ! -e "$root/native-deps" && ! -e "$root/velox" ]] \
         || die "Stage $stage requires a fresh dependency prefix"
     mkdir -p "$root"
-    tar -xzf "$bundle/prefix.tar.gz" -C "$root"
+    # Preserve the exact sealed member mode even when the consumer has a
+    # different umask. The full identity is still verified after extraction.
+    tar -xzpf "$bundle/prefix.tar.gz" -C "$root"
+    if [[ "$operation" == restore-staged || "$operation" == restore-cached ]]; then
+        verify_local_prefix_identity \
+            || die "Restored stage members differ from the sealed prefix"
+    fi
     verify_outputs
 fi

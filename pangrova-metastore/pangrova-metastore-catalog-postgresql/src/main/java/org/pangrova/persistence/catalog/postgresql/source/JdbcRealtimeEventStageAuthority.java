@@ -1,5 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -309,6 +311,8 @@ public final class JdbcRealtimeEventStageAuthority implements RealtimeEventStage
         private void insert(Connection c, Slot slot) throws SQLException {
             var a = original.inventory();
             var t = slot.target();
+            JdbcObjectVersionCustodyFence.requireExtentPackAvailable(c, java.util.List.of(
+                    new PackRegistration(t.provider().name(), t.objectKey(), null)));
             var r = slot.original();
             try (var insert = c.prepareStatement("""
                     INSERT INTO write_commit_reserved_objects(reservation,fingerprint,execution_id,tenant_id,

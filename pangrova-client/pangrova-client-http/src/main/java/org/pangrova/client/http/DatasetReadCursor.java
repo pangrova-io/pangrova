@@ -149,6 +149,23 @@ public final class DatasetReadCursor implements ResultCursor {
     /** Present only after actual successful EOF/terminal observation and accepted close intent. */
     public Optional<Completion> completion() { return Optional.ofNullable(completion); }
 
+    /** Observe the actual original physical drain after EOF and accepted close intent. */
+    Completion requireDrained() {
+        requireOpen();
+        if (completion == null) throw new IllegalStateException("Dataset result is not completely consumed");
+        checkActive();
+        if (!completion.drained()) {
+            var status = observation.awaitStatus(statuses, QueryWaitTarget.DRAINED);
+            if (status.lifecycleState() != QueryLifecycleState.FINISHED) {
+                throw new PangrovaClientException("DATASET_READ_FAILED",
+                        "Dataset read drain did not finish successfully");
+            }
+            checkActive();
+            completion = new Completion(readId, status.version(), true);
+        }
+        return completion;
+    }
+
     private void finish() {
         closeSource();
         checkActive();

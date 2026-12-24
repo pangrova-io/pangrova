@@ -202,7 +202,7 @@ void verify_selected(const std::filesystem::path& root) {
   std::unique_ptr<LanceCSelectedReadTask, decltype(&lance_ffi_selected_read_task_close)> task(
       lance_ffi_selected_read_task_open(static_cast<uint64_t>(deadline), 1048576, 64 * 1024 * 1024,
           64 * 1024 * 1024), lance_ffi_selected_read_task_close);
-  require(task != nullptr, "Cannot open official ABI47 selected SDK task");
+  require(task != nullptr, "Cannot open official ABI49 selected SDK task");
   auto open = [&] {
     SelectedSlots slots(data, closed);
     std::unique_ptr<LanceCSelectedPartition, decltype(&lance_ffi_selected_partition_close)> cursor(
@@ -535,7 +535,7 @@ void verify_ordinary_rewrite(const std::filesystem::path& root, bool oss) {
   require(lance_ffi_ordinary_rewrite_close(observer.release()) == 0 &&
       closed.load() == (4 + groups) * count + 2 * staged_receipts + 2,
       "Independent observer must join all retained and final metadata callbacks");
-  std::cout << "Official ordinary rewrite ABI47: replan " << groups << " groups, streamed " << output_count
+  std::cout << "Official ordinary rewrite ABI49: replan " << groups << " groups, streamed " << output_count
       << " closed members / " << total << " bytes, joined " << closed.load() << " exact source owners\n";
 }
 
@@ -544,7 +544,7 @@ void verify_ordinary_rewrite(const std::filesystem::path& root, bool oss) {
 int main(int argc, char** argv) {
   try {
     if (argc != 2) throw std::runtime_error("Usage: modern-managed-abi-probe <fixture-root>");
-    require(lance_ffi_abi_version() == 47u, "Expected single official Lance ABI47");
+    require(lance_ffi_abi_version() == 49u, "Expected single official Lance ABI49");
     auto* volatile history_observe = &lance_ffi_realtime_history_observe;
     auto* volatile history_open = &lance_ffi_selected_realtime_history_open;
     require(history_observe && history_open, "Expected the original readonly retained history ABI");
@@ -571,7 +571,7 @@ int main(int argc, char** argv) {
     verify_ordinary_rewrite(root / "ordinary-rewrite", false);
     verify_ordinary_rewrite(root / "ordinary-oss-rewrite", true);
     lance_ffi_runtime_shutdown();
-    std::cout << "Official ordinary and exact selected Dataset ABI47 C++: original rows/positions and joined owner release verified\n";
+    std::cout << "Official ordinary and exact selected Dataset ABI49 C++: original rows/positions and joined owner release verified\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

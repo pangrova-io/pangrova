@@ -62,6 +62,163 @@ fn require_selection(request: &Request) -> Result<(), String> {
     }
 }
 
+/// Typed scalar projection binds the original accepted extent root. The
+/// selected phase proves each DATA carrier with the existing sparse membership
+/// proof; neither phase reads the pack or manufactures a flat complete digest.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn require_extent_partition_receipts(
+    accepted:&crate::canonical::pangrova::protocol::v2::AcceptedSourceSnapshotRef,
+    receipts:&crate::canonical::pangrova::protocol::v2::LancePartitionReadReceipts,
+    provider:Provider, selected:bool,
+)->Result<Path,String>{
+    use crate::table::managed_reference::{validate_extent_snapshot,blob_extent_scope,ordinary_provider,
+        original_managed_object_for,require_original_manifest,lance_object_membership_digest};
+    validate_extent_snapshot(accepted)?;
+    if ordinary_provider(&accepted.dataset_uri)?!=provider{return Err("Typed extent provider differs".into())}
+    let url=url::Url::parse(&accepted.dataset_uri).map_err(|e|e.to_string())?;
+    if url.host_str().is_none()||url.port().is_some()||!url.username().is_empty()||url.password().is_some()
+        ||url.query().is_some()||url.fragment().is_some()||url.as_str()!=accepted.dataset_uri
+        ||accepted.dataset_uri.contains('%')||accepted.dataset_uri.ends_with('/'){
+        return Err("Typed extent requires original canonical provider root".into())
+    }
+    let key=url.path().strip_prefix('/').ok_or("Missing typed extent root key")?;
+    let path=Path::parse(key).map_err(|e|e.to_string())?;
+    if path.as_ref().is_empty()||path.as_ref()!=key{return Err("Typed extent root key is not canonical".into())}
+    let scope=blob_extent_scope(accepted)?;
+    let root=receipts.extent_root.as_ref().ok_or("Missing original typed scalar root")?;
+    let pack=receipts.extent_pack.as_ref().ok_or("Missing original typed scalar pack receipt")?;
+    let manifest=receipts.manifest.as_ref().ok_or("Missing original typed scalar manifest")?;
+    let manifest_object=original_managed_object_for(&path,&accepted.exact_revision_scope_sha256,manifest,provider)?;
+    require_original_manifest(accepted,manifest,&manifest_object)?;
+    let pack_object=original_managed_object_for(&path,&accepted.exact_revision_scope_sha256,pack,provider)?;
+    let expected_path=format!("_pangrova/blob-extents/{}/{}.bin",accepted.membership_id,
+        crate::write::write_identity::hex_digest(&pack_object.sha256));
+    if receipts.closure_profile!=2||receipts.extent_role_sha256.len()!=32
+        ||receipts.complete_data_objects!=0||receipts.complete_membership_sha256.is_some()
+        ||root.format_version!=1||root.version!=accepted.version||root.source_scope_sha256!=scope
+        ||root.publication_intent_sha256.len()!=32
+        ||crate::write::write_identity::hex_digest(&root.publication_intent_sha256)!=accepted.membership_id
+        ||root.rows==0||root.rows>1u64<<32||root.data_objects==0||root.data_objects>2_097_152||root.data_bytes==0
+        ||root.blob_field_id.is_none_or(|id|id<0)||root.row_root_sha256.len()!=32||root.member_root_sha256.len()!=32
+        ||root.pack_index_sha256.len()!=32||root.pack_index_bytes==0||root.pack_index_bytes>64*1024
+        ||root.pack_bytes<=root.pack_index_bytes||root.pack_bytes>1024*1024
+        ||root.pack_sha256!=pack_object.sha256||root.pack_bytes!=pack_object.bytes||pack.relative_path!=expected_path
+        ||(!root.parent_pack_sha256.is_empty()&&root.parent_pack_sha256.len()!=32)
+    {return Err("Typed scalar receipt differs from its original accepted extent".into())}
+    if selected{
+        if receipts.objects.len()>256||receipts.member_proofs.len()!=receipts.objects.len()
+            ||receipts.physical_projection.is_empty(){return Err("Typed scalar selected roster differs".into())}
+        let mut previous="";
+        for (receipt,proof) in receipts.objects.iter().zip(&receipts.member_proofs){
+            if receipt.relative_path.as_str()<=previous||proof.role!=3||!receipt.relative_path.starts_with("data/"){
+                return Err("Typed scalar projection may read only exact ordered DATA carriers".into())
+            }
+            previous=&receipt.relative_path;
+            crate::blob::extent_pack_read::require_member(accepted,root,receipt,proof)?;
+        }
+        if lance_object_membership_digest(&accepted.dataset_uri,&accepted.exact_revision_scope_sha256,&receipts.objects)?
+            !=digest32(receipts.selected_membership_sha256.as_ref())?{
+            return Err("Typed selected digest differs from exact carrier roster".into())
+        }
+    }else if !receipts.objects.is_empty()||!receipts.member_proofs.is_empty()||!receipts.physical_projection.is_empty()
+        ||receipts.selected_membership_sha256.is_some(){return Err("Typed planning is manifest-only".into())}
+    Ok(path)
+}
+
+/// Inspect the actual retained SDK schema, not SQL spelling or caller-supplied
+/// type metadata. Blob, nested/vector, extensions and hidden mutation columns
+/// remain excluded from this ordinary scalar admission.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn require_extent_scalar_projection(reader:&crate::table::snapshot::PartitionReader,columns:&[&str])
+        ->Result<(),String>{
+    let schema=arrow_schema::Schema::try_from(&reader.export_schema().map_err(|e|e.to_string())?)
+        .map_err(|e|e.to_string())?;
+    require_extent_scalar_schema(&schema,columns)
+}
+
+#[cfg(feature = "official-candidate")]
+fn require_extent_scalar_schema(schema:&arrow_schema::Schema,columns:&[&str])->Result<(),String>{
+    use arrow_schema::DataType;
+    for name in columns{
+        if name.starts_with('$'){return Err("Typed extent scalar projection has a hidden column".into())}
+        let field=schema.field_with_name(name).map_err(|e|e.to_string())?;
+        let ty=field.data_type();
+        if !(ty.is_primitive()||matches!(ty,DataType::Boolean|DataType::Utf8|DataType::LargeUtf8|
+                DataType::Binary|DataType::LargeBinary|DataType::FixedSizeBinary(_)))
+            ||field.metadata().contains_key("ARROW:extension:name")||field.metadata().contains_key("pangrova.vector"){
+            return Err("Typed extent projection requires an original ordinary scalar field".into())
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test,feature="official-candidate"))]
+#[test]
+fn typed_projection_requires_actual_ordinary_arrow_scalar_fields(){
+    use arrow_schema::{Schema,Field,DataType};
+    use std::{collections::HashMap,sync::Arc};
+    let schema=Schema::new(vec![
+        Field::new("id",DataType::Int64,false),
+        Field::new("name",DataType::Utf8,true),
+        Field::new("payload",DataType::Struct(vec![Arc::new(Field::new("data",DataType::Binary,true))].into()),true),
+        Field::new("embedding",DataType::FixedSizeList(Arc::new(Field::new("item",DataType::Float32,true)),4),true),
+        Field::new("extension",DataType::Binary,true).with_metadata(
+            HashMap::from([("ARROW:extension:name".to_owned(),"some.extension".to_owned())])),
+        Field::new("$hidden",DataType::Int64,false),
+    ]);
+    assert!(require_extent_scalar_schema(&schema,&["id","name"]).is_ok());
+    for rejected in ["payload","embedding","extension","$hidden","absent"]{
+        assert!(require_extent_scalar_schema(&schema,&[rejected]).is_err(),"{rejected}");
+    }
+}
+
+#[cfg(all(test,feature="official-candidate"))]
+#[test]
+fn typed_metadata_roster_rejects_legacy_and_foreign_pack_before_open(){
+    use crate::canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef,CatalogExecutionBinding,
+        LancePartitionReadReceipts,LanceBlobExtentRoot,LanceReadObjectReceipt,ExactObjectRevisionRef};
+    let membership="11".repeat(32);
+    let manifest_path=format!("_pangrova/prepared/{membership}.manifest");
+    let hash=|value:u8|Checksum{algorithm:Algorithm::Sha256 as i32,digest:vec![value;32]};
+    for (provider,scheme) in [(Provider::S3,"s3"),(Provider::Oss,"oss")]{
+        let accepted=AcceptedSourceSnapshotRef{closure_profile:2,
+            catalog:Some(CatalogExecutionBinding{catalog_name:"lake".into(),catalog_incarnation_id:"fixture".into(),
+                catalog_revision:1,connector_provider:"lance".into(),configuration_fingerprint:Some(hash(9))}),
+            tenant_id:"tenant".into(),table_id:"table".into(),table_generation:1,
+            dataset_uri:format!("{scheme}://fixture-bucket/warehouse/table"),version:2,
+            membership_id:membership.clone(),manifest_relative_path:manifest_path.clone(),
+            manifest_sha256:Some(hash(1)),physical_schema_sha256:Some(hash(2)),size_bytes:1,
+            naming_scheme:"V2".into(),accepted_origin_catalog_revision:1,exact_revision_scope_sha256:vec![12;32]};
+        let receipt=|relative:String,bytes,digest|LanceReadObjectReceipt{
+            revision:Some(ExactObjectRevisionRef{provider:provider as i32,scope_sha256:vec![12;32],
+                object_key:format!("warehouse/table/{relative}"),version_id:"immutable-v2".into(),size_bytes:Some(bytes)}),
+            relative_path:relative,content_sha256:Some(hash(digest))};
+        let pack_path=format!("_pangrova/blob-extents/{membership}/{}.bin","03".repeat(32));
+        let root=LanceBlobExtentRoot{format_version:1,
+            source_scope_sha256:crate::table::managed_reference::blob_extent_scope(&accepted).unwrap().to_vec(),
+            publication_intent_sha256:vec![17;32],version:2,rows:256,data_objects:1,data_bytes:16,
+            blob_field_id:Some(0),row_root_sha256:vec![4;32],member_root_sha256:vec![5;32],
+            pack_index_sha256:vec![6;32],pack_index_bytes:1,pack_bytes:2,pack_sha256:vec![3;32],
+            parent_pack_sha256:vec![]};
+        // Synthetic immutable header only; actual SDK manifest/provider data
+        // is intentionally not opened by this structural authority test.
+        let base=LancePartitionReadReceipts{closure_profile:2,extent_role_sha256:vec![7;32],
+            extent_root:Some(root),extent_pack:Some(receipt(pack_path,2,3)),
+            manifest:Some(receipt(manifest_path.clone(),1,1)),..Default::default()};
+        assert!(require_extent_partition_receipts(&accepted,&base,provider,false).is_ok());
+        let mut bad=base.clone();bad.extent_role_sha256.clear();
+        assert!(require_extent_partition_receipts(&accepted,&bad,provider,false).is_err());
+        let mut bad=base.clone();bad.complete_membership_sha256=Some(hash(8));
+        assert!(require_extent_partition_receipts(&accepted,&bad,provider,false).is_err());
+        let mut bad=base.clone();bad.extent_pack.as_mut().unwrap().revision.as_mut().unwrap().version_id.clear();
+        assert!(require_extent_partition_receipts(&accepted,&bad,provider,false).is_err());
+        let mut bad=base.clone();bad.extent_root.as_mut().unwrap().pack_sha256=vec![8;32];
+        assert!(require_extent_partition_receipts(&accepted,&bad,provider,false).is_err());
+        assert!(require_extent_partition_receipts(&accepted,&base,
+            if provider==Provider::S3{Provider::Oss}else{Provider::S3},false).is_err());
+    }
+}
+
 pub(crate) async fn plan(storage: &StorageContext, bytes: &[u8]) -> Result<Vec<u8>, String> {
     let request = Request::decode(bytes)
         .map_err(|_| "Malformed canonical partition read plan request")?;
@@ -108,7 +265,21 @@ pub(crate) async fn plan(storage: &StorageContext, bytes: &[u8]) -> Result<Vec<u
     {
         return Err("Read plan requires its exact original manifest-only selection".into());
     }
-    validate(reference, &reference.dataset_uri, reference.version)?;
+    let typed=reference.closure_profile==2;
+    if typed{
+        #[cfg(feature="official-candidate")]
+        {
+            if request.blob_field_id.is_some()||request.encode_to_vec()!=bytes{
+                return Err("Typed extent plan requires its canonical ordinary scalar projection".into())
+            }
+            require_extent_partition_receipts(reference,receipts,Provider::S3,false)?;
+        }
+        #[cfg(not(feature="official-candidate"))]
+        return Err("Typed extent requires its official candidate runtime".into());
+    }else{
+        crate::table::managed_reference::require_legacy_receipts(receipts)?;
+        validate(reference,&reference.dataset_uri,reference.version)?;
+    }
     storage.require_binding(catalog, &security.tenant_id)?;
     storage.require_uri(&reference.dataset_uri, None)?;
     storage.require_source_revision_scope(
@@ -150,6 +321,30 @@ pub(crate) async fn plan(storage: &StorageContext, bytes: &[u8]) -> Result<Vec<u
         }
         #[cfg(not(feature = "official-candidate"))]
         return Err(format!("Blob field {field_id} requires the official Lance15 command cohort"));
+    }
+    #[cfg(feature="official-candidate")]
+    if typed{
+        use std::sync::Arc;
+        use crate::storage::joined_owner::JoinedReadTask;
+        let task=Arc::new(JoinedReadTask::default());
+        let result=async{
+            let source=crate::blob::retained_source::joined_source(storage,reference,request.deadline_epoch_ms,
+                request.metadata_budget_bytes,task.clone())?;
+            let mut reader=SnapshotReadSession::open_projection(SnapshotReadInput{
+                membership:ReadMembership::CatalogV1{id:reference.membership_id.clone(),schema_sha256},
+                version:reference.version,manifest_sha256,manifest:source.open(manifest_receipt).await?,
+                dataset_root:source.root.clone(),bases:HashMap::new(),objects:HashMap::new()
+            },Some(&task),true,MAX_PARTITION_ROWS,request.metadata_budget_bytes,MAX_DECODED_BYTES,
+                partition.partition_id,partition.physical_rows).await.map_err(|e|e.to_string())?;
+            let columns=request.physical_projection.iter().map(String::as_str).collect::<Vec<_>>();
+            require_extent_scalar_projection(&reader,&columns)?;
+            reader.set_projection(&columns).map_err(|e|e.to_string())?;
+            let requirements=reader.required_objects().map_err(|e|e.to_string())?;
+            encode_plan(&request,&source.root,requirements,None)
+        }.await;
+        task.close().await.map_err(|e|e.to_string())?;
+        remaining_commit_time(request.deadline_epoch_ms)?;
+        return result
     }
     tokio::time::timeout(remaining, plan_partition(storage, &request))
         .await

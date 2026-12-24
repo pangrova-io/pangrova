@@ -10,6 +10,21 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SnapshotPinTagsTest {
     @Test
+    void trainingDatasetOwnerIdUsesOnlyTheOriginalNeutralTuple() {
+        String digest = "a".repeat(64);
+        var owner = SnapshotPinTags.trainingDatasetOwner(digest);
+        assertThat(owner.indexId()).isEqualTo("training-dataset:" + digest);
+        assertThat(owner.generation()).isZero();
+        assertThat(owner.attemptId()).isEqualTo("dataset-v1");
+        assertThat(SnapshotPinTags.requireTrainingDatasetOwnerId(
+                owner.indexId() + ":generation:0:attempt:dataset-v1")).isEqualTo(owner);
+        assertThatThrownBy(() -> SnapshotPinTags.requireTrainingDatasetOwnerId(
+                owner.indexId() + ":generation:00:attempt:dataset-v1")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> SnapshotPinTags.requireTrainingDatasetOwnerId(
+                owner.indexId() + ":generation:0:attempt:ordinary")).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void persistentNamesUseTheFullUtf8IdentityAndOpaqueSnapshot() {
         String prefix = "pangrova_index_5f39c6d9f5fd069a7d6a2a74e5d0a8d66d10bfb08cd1854110a4a0faad8f2bc1";
         assertThat(SnapshotPinTags.indexPrefix("索引/a")).isEqualTo(prefix);

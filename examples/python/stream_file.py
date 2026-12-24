@@ -13,6 +13,7 @@ import tempfile
 
 from pangrova import Client
 from pangrova.files import FileClient, FileLocation, FileRangeCheckpoint, MultipartReceipt
+from pangrova.integrations._output import consume_file
 
 
 def durable_receipt(path: Path, receipt):
@@ -51,37 +52,6 @@ def upload_source(files, location, source, receipt_path: Path, *, content_type=N
         receipt = files.upload_next_part(receipt, source, save)
     return files.complete_upload(receipt, save), receipt
 
-
-def consume_file(files, version, consume, *, checkpoint=None, commit=None, window_bytes=64 * 1024 * 1024):
-    """Consume exactly the original current version in fresh bounded windows.
-
-    The optional external commit callback receives a candidate only after
-    a full window is consumed and the conditional read has closed. It owns
-    the durable sink/offset transaction. Never advance on a partial window.
-    """
-    checkpoint = FileRangeCheckpoint.begin(version) if checkpoint is None else checkpoint
-    if checkpoint.version != version:
-        raise ValueError("Checkpoint must refer to the original FILE version")
-    if version.size == 0:
-        # Preserve the actual conditional empty-object request: an empty
-        # local range alone is not evidence of the observed current object.
-        with files.open_range(version) as chunks:
-            for chunk in chunks:
-                raise RuntimeError("Empty FILE returned unexpected content")
-        return 0
-    while not checkpoint.complete:
-        start, stop = checkpoint.next_window(window_bytes)
-        position = start
-        with files.open_checkpoint(checkpoint, max_bytes=window_bytes) as chunks:
-            for chunk in chunks:
-                consume(chunk)
-                position += len(chunk)
-        if position != stop:
-            raise RuntimeError("Consumed byte count differs from exact FILE window")
-        checkpoint = checkpoint.advance(start, stop)
-        if commit is not None:
-            commit(checkpoint)
-    return checkpoint.next_offset
 
 
 def _sync_directory(directory: Path):

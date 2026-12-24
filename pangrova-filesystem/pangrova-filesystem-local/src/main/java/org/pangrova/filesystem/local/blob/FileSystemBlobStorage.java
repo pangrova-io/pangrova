@@ -5,6 +5,7 @@ import org.pangrova.filesystem.api.blob.BlobObjectId;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
@@ -16,6 +17,7 @@ import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.function.Consumer;
 
 import org.pangrova.filesystem.api.blob.BlobStorage;
 
@@ -57,7 +59,7 @@ public final class FileSystemBlobStorage implements BlobStorage {
             } catch (UnsupportedOperationException failure) {
                 throw new IOException("Filesystem does not support atomic blob publication", failure);
             }
-            try (var published = openVerified(target, object)) {
+            try (var published = openVerified(target, object, ignored -> {})) {
                 // Verification uses the actual opened handle, including when another publisher won.
             }
         }
@@ -65,8 +67,14 @@ public final class FileSystemBlobStorage implements BlobStorage {
 
     @Override
     public InputStream open(BlobObjectId object) throws IOException {
+        return openCancellable(object, ignored -> {});
+    }
+
+    @Override
+    public InputStream openCancellable(BlobObjectId object, Consumer<Runnable> openingAbort) throws IOException {
         Objects.requireNonNull(object, "object");
-        return Channels.newInputStream(openVerified(objectPath(object, false), object));
+        Objects.requireNonNull(openingAbort, "opening abort");
+        return Channels.newInputStream(openVerified(objectPath(object, false), object, openingAbort));
     }
 
     private Path objectPath(BlobObjectId object, boolean create) throws IOException {
@@ -104,10 +112,12 @@ public final class FileSystemBlobStorage implements BlobStorage {
         }
     }
 
-    private static FileChannel openVerified(Path path, BlobObjectId object) throws IOException {
+    private static FileChannel openVerified(Path path, BlobObjectId object,
+            Consumer<Runnable> openingAbort) throws IOException {
         requireRegularFile(path);
         FileChannel channel = FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
         try {
+            openingAbort.accept(() -> closeForCancellation(channel));
             if (channel.size() != object.size()) throw new IOException("Blob length differs from its identity");
             MessageDigest digest = Sha256Digests.sha256();
             ByteBuffer buffer = ByteBuffer.allocate(BUFFER_BYTES);
@@ -126,6 +136,14 @@ public final class FileSystemBlobStorage implements BlobStorage {
                 failure.addSuppressed(cleanup);
             }
             throw failure;
+        }
+    }
+
+    private static void closeForCancellation(FileChannel channel) {
+        try {
+            channel.close();
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Could not close the current local blob channel", failure);
         }
     }
 

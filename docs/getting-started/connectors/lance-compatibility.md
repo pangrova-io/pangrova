@@ -29,7 +29,7 @@ when the installed reader lacks the required coverage profile.
 | Component | Pinned version | Evidence |
 |---|---:|---|
 | Rust Lance SDK | 15.0.0 | `pangrova-lance/Cargo.toml` (official registry cohort) |
-| Lance C ABI | 47 | `pangrova-lance/include/lance_c_ffi.h` |
+| Lance C ABI | 49 | `pangrova-lance/include/lance_c_ffi.h` |
 | Arrow Rust crates | 59.3.3 | `pangrova-lance/Cargo.toml` |
 | Object Store Rust crate | 0.14.2 | `pangrova-lance/Cargo.toml` |
 | Java Lance SDK used by Paimon's independent Lance reader | 0.39 | Paimon connector dependency; not the managed writer |
@@ -37,7 +37,28 @@ when the installed reader lacks the required coverage profile.
 ### Production SDK and retired paths
 
 The production Lance C FFI archive is built from the official Lance 15 cohort and
-declares C ABI 47. Ordinary, Iceberg and Paimon exact readers use only
+declares C ABI 49. ABI 48 added bounded managed Blob V3 tree-root corroboration
+to the existing V1/V2 evidence. ABI 49 adds an explicit extent-pack stage and
+independent observer without changing the original C structs or legacy
+semantics. A directly qualified version-zero managed definition uses the original
+CREATE reservation to seal version 1 without an accepted parent or parent
+pack. The original first conversion still independently reopens the
+complete bounded legacy parent; no 4,096-row grant is silently widened.
+New managed Blob writes require the original exact signed P2 source role
+before input dispatch. Existing historical P1 receipts and already-issued
+P1 recovery remain readable/recoverable without permitting new P1
+attempts. P2 retained-media writes use the exact same-parent original
+hold: inline DATA uses its descriptor proof with no field 11, detached
+MEDIA uses the separate authenticated payload member proof (field 11),
+and S3 external references
+retain their original inherited member. Private OSS materializes only under
+its original qualified owner; it does not enable public OSS BLOB_SLICE.
+Typed successors reopen the exact accepted extent parent and original prior
+pack receipts. See [source-scoped qualification](lance.md#provision-an-exact-source-scoped-extent-qualification)
+for the existing operator trust chain. These source routes do not qualify
+linked Native execution or an actual provider deployment by themselves.
+The source requires a matching ABI49 Native build and canonical protocol;
+mixed ABI48/49 processes do not silently join. Ordinary, Iceberg and Paimon exact readers use only
 the filesystem ABI. The filesystem transport owns the shared canonical binding
 decoder and can open an S3 session without a Lance registry. The Lance ABI
 retains its own managed member reader, including the internal selected-partition cursor and original
@@ -66,14 +87,14 @@ member versions before returning rows. Segmented builds, partial coverage,
 ranked search and writes against indexed OSS tables remain outside this grant.
 
 Version 3 realtime publication and store observation require the catalog's original
-S3 manifest and DATA receipts. ABI 47 supplies both joined read owners for the
+S3 manifest and DATA receipts. ABI 48 supplies both joined read owners for the
 entire operation, including each SDK reopen. The merged base file is read by
 version and verified against its original size and SHA-256. A missing version
 or a different digest fails the operation. The empty version 2 base cannot
 supply a merged file.
 
 The linked C++ qualification probe reads original row positions from historical
-datasets and exercises ordinary compaction through ABI 47. It replans the
+datasets and exercises ordinary compaction through ABI 48. It replans the
 three fixture groups, reads two closed output members and verifies release of
 all 14 source owners. The write probe passes Arrow C Data into the physical
 writer and checks the returned receipt against an independent SDK readback.
@@ -288,7 +309,7 @@ after deleting every row, and appends with retained inline deletions. Each
 new row receives an ID above the previous allocation boundary. Earlier IDs
 stay reserved even after the last fragment disappears. A whole-table
 replacement allocates fresh fields and rows. Its first append preserves the
-replacement IDs. C ABI 47 passes the original operation to the finalizer so
+replacement IDs. C ABI 48 passes the original operation to the finalizer so
 an append sidecar cannot be used to replace a dataset.
 
 The same Java JNI cohort has an upstream OSS provider with explicit endpoint,

@@ -45,6 +45,7 @@ class StageDisplacedObjectRetirementTest {
                     candidate, Sha256Digests.sha256Hex(manifest.tenantId())), "original", 1),
             Sha256Digests.sha256Hex("x"));
     private final AtomicBoolean held = new AtomicBoolean(true);
+    private final AtomicBoolean mayReserve = new AtomicBoolean(true);
 
     @Test
     void noCandidateOrWrongPhysicalTargetCannotReachProvider() throws Exception {
@@ -56,6 +57,14 @@ class StageDisplacedObjectRetirementTest {
                 location.exactRevision("different/path", "original", 1), original.contentSha256());
         assertThatThrownBy(() -> retirement(foreign).reclaim(manifest, candidate, actor, owner, location, provider))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("destination");
+    }
+
+    @Test
+    void foreignExactVersionCustodyPreventsAnyProviderOperation() {
+        mayReserve.set(false);
+        var provider = provider(check -> { throw new AssertionError("unexpected I/O"); });
+        assertThatThrownBy(() -> retirement(original).reclaim(manifest, candidate, actor, owner, location, provider))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("held by another owner");
     }
 
     @Test
@@ -103,6 +112,10 @@ class StageDisplacedObjectRetirementTest {
 
     private StageDisplacedObjectRetirement retirement(StageImportStore.DisplacedVersion evidence) {
         var store = port(StageImportStore.class, (proxy, method, args) -> {
+            if (method.getName().equals("reserveDisplacedVersion")) {
+                assertThat(args).containsExactly(manifest.importId(), manifest.sha256(), evidence, actor, owner);
+                return held.get() && mayReserve.get();
+            }
             assertThat(method.getName()).isEqualTo("inspectDisplacedVersion");
             assertThat(args).containsExactly(manifest.importId(), manifest.sha256(), candidate, actor, owner);
             return held.get() ? Optional.of(evidence) : Optional.empty();

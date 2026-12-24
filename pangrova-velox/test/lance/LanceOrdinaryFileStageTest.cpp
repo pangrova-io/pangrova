@@ -4,6 +4,8 @@
 #include "engine/resource/OrdinaryFileAllocation.h"
 #include "lance/LanceDatasetPublication.h"
 #include "lance/LanceBlobCandidateVersion.h"
+#include "lance/LanceClosureProfile.h"
+#include "pangrova/protocol/v2/runtime.pb.h"
 #include "lance/LanceOrdinaryFileStage.h"
 #include "lance/LanceOrdinaryNestedProjection.h"
 #include "pangrova/protocol/v2/task.pb.h"
@@ -243,4 +245,80 @@ TEST(LanceBlobCandidateVersionTest, OriginalCreateAndAcceptedAppendUseTheirExact
   EXPECT_TRUE(originalBlobCandidateVersionMatches(1, false, 0));
   EXPECT_TRUE(originalBlobCandidateVersionMatches(2, true, 1));
   EXPECT_TRUE(originalBlobCandidateVersionMatches(3, true, 2));
+}
+
+TEST(LanceBlobCandidateVersionTest, DirectExtentCreateRequiresItsExactParentlessReservation) {
+  using namespace pangrova::protocol::v2;
+  namespace profile = pangrova::lance::closure_profile;
+  LanceBlobStageInputRequest input;
+  input.set_closure_profile(LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK);
+  input.set_rows(2);
+  input.mutable_allocation();
+  input.add_winners();
+  auto* create = input.mutable_create_reservation();
+  create->set_table_id("original-table");
+  create->set_table_generation(1);
+  create->set_tenant_id("original-tenant");
+  create->set_manifest_relative_path("_pangrova/prepared/original.manifest");
+  create->set_exact_revision_scope_sha256(std::string(32, 's'));
+  EXPECT_TRUE(profile::extentCreate(input));
+  EXPECT_FALSE(profile::legacy(input));
+  EXPECT_FALSE(profile::firstExtentMigration(input));
+  EXPECT_FALSE(profile::extentSuccessor(input));
+  auto changed = input;
+  changed.mutable_append_base();
+  EXPECT_FALSE(profile::extentCreate(changed));
+  changed = input;
+  changed.mutable_create_reservation()->mutable_base_snapshot();
+  EXPECT_FALSE(profile::extentCreate(changed));
+  changed = input;
+  changed.mutable_allocation()->mutable_retained_file();
+  EXPECT_FALSE(profile::extentCreate(changed));
+  changed = input;
+  changed.mutable_allocation()->mutable_retained_media();
+  EXPECT_FALSE(profile::extentCreate(changed));
+  changed = input;
+  changed.set_closure_profile(LANCE_SOURCE_CLOSURE_PROFILE_LEGACY);
+  EXPECT_FALSE(profile::legacy(changed));
+  changed = input;
+  changed.set_rows(4097);
+  EXPECT_FALSE(profile::extentCreate(changed));
+
+  LanceBlobCandidateObserveRequest observer;
+  auto* stage = observer.mutable_stage();
+  stage->set_closure_profile(LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK);
+  stage->mutable_security()->set_tenant_id(create->tenant_id());
+  stage->set_exact_revision_scope_sha256(create->exact_revision_scope_sha256());
+  auto* selection = observer.mutable_selection();
+  selection->set_closure_profile(stage->closure_profile());
+  *selection->mutable_create_reservation() = *create;
+  selection->mutable_manifest()->set_relative_path(create->manifest_relative_path());
+  selection->mutable_extent_pack();
+  auto* inventory = selection->mutable_inventory();
+  inventory->set_closure_profile(stage->closure_profile());
+  inventory->set_version(1);
+  inventory->set_rows(2);
+  inventory->mutable_producer_extent_root()->set_version(1);
+  inventory->mutable_producer_extent_root()->set_rows(2);
+  inventory->mutable_producer_extent_root()->set_source_scope_sha256(std::string(32, 'r'));
+  inventory->add_members(); inventory->add_members(); inventory->add_members();
+  inventory->add_members()->set_role(LanceBlobStageInventory::Member::EXTENT_PACK);
+  EXPECT_TRUE(profile::extentCreateObserver(observer));
+  EXPECT_FALSE(profile::firstExtentObserver(observer));
+  EXPECT_FALSE(profile::extentSuccessorObserver(observer));
+  auto invalid = observer;
+  invalid.mutable_selection()->mutable_append_base();
+  EXPECT_FALSE(profile::extentCreateObserver(invalid));
+  invalid = observer;
+  invalid.mutable_selection()->mutable_inventory()->mutable_producer_extent_root()->set_parent_pack_sha256(std::string(32,'p'));
+  EXPECT_FALSE(profile::extentCreateObserver(invalid));
+  invalid = observer;
+  invalid.mutable_stage()->mutable_security()->set_tenant_id("different");
+  EXPECT_FALSE(profile::extentCreateObserver(invalid));
+  invalid = observer;
+  invalid.mutable_stage()->set_exact_revision_scope_sha256(std::string(32,'x'));
+  EXPECT_FALSE(profile::extentCreateObserver(invalid));
+  invalid = observer;
+  invalid.mutable_selection()->mutable_manifest()->set_relative_path("different.manifest");
+  EXPECT_FALSE(profile::extentCreateObserver(invalid));
 }

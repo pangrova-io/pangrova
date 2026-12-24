@@ -24,8 +24,10 @@ sidebar_label: "Native Execution Layer"
 ![Coordinator JVM: SQL/planning → canonical v2 task binding → admission/scheduling](../../website/static/img/diagrams/generated/native-execution-01-3b9f6c7978.svg)
 
 The main relational execution path places operators and vector Top-K merging on
-Native Workers. With both streaming and query roles enabled, CDC ingestion runs in
-Worker JVMs. The streaming-only role uses a local connector sink. Native Flight carries
+Native Workers. With CDC enabled, a `COMBINED` Coordinator dispatches admitted
+CDC ranges to Worker JVMs; a `MAINTENANCE` Coordinator uses a local connector
+sink. See [Streaming & CDC](./streaming.md) for the supported scope and recovery
+limits. Native Flight carries
 relational shuffle traffic directly between Workers. Read-dependent Iceberg/Paimon writes
 are staged through the Java connector SDK from a Native write-drain callback. The
 Coordinator owns the final catalog commit.

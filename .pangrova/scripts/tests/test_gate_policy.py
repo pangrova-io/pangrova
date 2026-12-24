@@ -416,15 +416,36 @@ class StructuralPolicyTest(unittest.TestCase):
         # The same-run preparation action retains the original diagnostic
         # commands. Normalize its step indentation for one exact inventory.
         macos = (ROOT / '.github/actions/prepare-macos-native-sdk/action.yml').read_text()
-        platform_steps = platform + '\n' + textwrap.indent(macos, '  ')
+        canonical, independent = platform.split('\n  native-oss-linked:\n', 1)
+        independent = independent.split('\n  native-validation:\n', 1)[0]
+        independent_names = {
+            'Setup native build environment', 'Build required Lance C FFI', 'CMake configure',
+            'Qualify pinned Native OSS SDK component', 'Build independently linked Native OSS qualification',
+        }
+        linked_name = 'Build independently linked Native OSS qualification'
+        platform_steps = canonical + '\n' + textwrap.indent(macos, '  ')
         diagnostics = {}
         for step in re.split(r'(?m)^      - name: ', platform_steps)[1:]:
             name, body = step.split('\n', 1)
             if 'uses: ./.github/actions/run-native-step' in body:
                 self.assertNotIn(name, diagnostics)
                 diagnostics[name] = body
-        self.assertEqual(set(diagnostics), set(expected))
-        self.assertEqual(platform_steps.count('uses: ./.github/actions/run-native-step'), len(expected))
+        self.assertEqual(set(diagnostics), set(expected) - {linked_name})
+        self.assertEqual(platform_steps.count('uses: ./.github/actions/run-native-step'), len(expected) - 1)
+        independent_steps = {}
+        for step in re.split(r'(?m)^      - name: ', independent)[1:]:
+            name, body = step.split('\n', 1)
+            if 'uses: ./.github/actions/run-native-step' in body:
+                self.assertNotIn(name, independent_steps)
+                independent_steps[name] = body
+        self.assertEqual(set(independent_steps), independent_names)
+        self.assertEqual(independent.count('uses: ./.github/actions/run-native-step'), len(independent_names))
+        for name, body in independent_steps.items():
+            if name != linked_name:
+                for field in ("log", "title", "command"):
+                    pattern = rf'(?m)^          {field}: (?:\|\n(?:            .*\n)+|[^\n]+)'
+                    self.assertEqual(re.search(pattern, body)[0], re.search(pattern, diagnostics[name])[0])
+        diagnostics[linked_name] = independent_steps[linked_name]
         for name, (log, title, command) in expected.items():
             with self.subTest(step=name):
                 body = diagnostics[name]
@@ -452,10 +473,10 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertNotRegex(oss_upload, r'(?m)^\s*continue-on-error:')
         self.assertIn('if-no-files-found: error', oss_upload)
         self.assertIn('path: pangrova-velox/build/oss-range-qualification/artifact/', oss_upload)
-        self.assertLess(platform.index('name: Upload classifier JAR'), platform.index(
-            'name: Build independently linked Native OSS qualification'))
-        linked = diagnostics['Build independently linked Native OSS qualification']
-        self.assertIn("if: fromJSON(inputs.platform).name == 'linux-x86_64'", linked)
+        self.assertNotIn(linked_name, canonical)
+        self.assertIn("!inputs.sdk-only && fromJSON(inputs.platform).name == 'linux-x86_64'", independent)
+        self.assertLess(independent.index('name: Qualify pinned Native OSS SDK component'),
+                        independent.index('name: Build independently linked Native OSS qualification'))
         linked_upload = platform.split('name: Upload independently linked Native OSS qualification', 1)[1].split(
             '  native-validation:', 1)[0]
         self.assertIn('if-no-files-found: error', linked_upload)
@@ -613,7 +634,7 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn("needs.change-scope.outputs.native == 'true'", jobs['native-build'])
         self.assertIn('needs: [change-scope, linux-native, iceberg-sdk]', jobs['java-build'])
         regression = jobs['production-regression']
-        self.assertIn('needs: [change-scope, iceberg-sdk, linux-native, production-image, python-sdk]', regression)
+        self.assertIn('needs: [change-scope, iceberg-sdk, linux-native, production-image, python-sdk, historical-production-image, historical-oss-linked]', regression)
         self.assertIn("needs.linux-native.result == 'success'", regression)
         self.assertNotIn('needs.native-sanitizers', regression)
         self.assertIn("'native-build', 'native-sanitizers'", jobs['validation'])
@@ -757,6 +778,7 @@ class RuntimeScopeTest(unittest.TestCase):
         positions = [action.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
         native = (WORKFLOWS / 'native-platform.yml').read_text().split('  native-build:\n', 1)[1]
+        native = native.split('\n  native-oss-linked:\n', 1)[0]
         sanitizer = SANITIZER_WORKFLOW.read_text().split('  native-tests:\n', 1)[1]
         for start, job in (('native-build', native), ('native-sanitizers', sanitizer)):
             with self.subTest(job=start):
@@ -1016,7 +1038,7 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertEqual([cache.index(stage) for stage in stages],
                          sorted(cache.index(stage) for stage in stages))
 
-    def test_macos_same_runner_stages_preserve_native_test_and_report_gates(self):
+    def test_macos_bounded_stages_preserve_native_test_and_report_gates(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         platform_workflow = (ROOT / '.github/workflows/native-platform.yml').read_text()
         warm, native = platform_workflow.split('  native-build:\n', 1)
@@ -1025,22 +1047,32 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('uses: ./.github/workflows/native-platform.yml', workflow)
         self.assertIn('platform: ${{ toJSON(matrix.platform) }}', workflow)
         self.assertIn('fail-fast: false', workflow)
-        self.assertIn("if: inputs.sdk-only && fromJSON(inputs.platform).os == 'osx'", warm)
-        self.assertIn("sdk-only: 'true'", warm)
-        self.assertIn('if: ${{ !cancelled() && !inputs.sdk-only }}', native)
-        for job in (warm, native):
+        stages = (WORKFLOWS / 'macos-native-sdk.yml').read_text()
+        self.assertIn("if: fromJSON(inputs.platform).os == 'osx'", warm)
+        self.assertIn("uses: ./.github/workflows/macos-native-sdk.yml", warm)
+        self.assertIn('needs: macos-native-sdk', native)
+        self.assertIn("needs.macos-native-sdk.result == 'success'", native)
+        core, sdk = stages.split('  sdk:\n', 1)
+        self.assertIn('needs: core', sdk)
+        self.assertIn("if: needs.core.outputs.cached_sdk_run == ''", sdk)
+        for job in (core, sdk, native):
             self.assertIn('runs-on: ${{ fromJSON(inputs.platform).runner }}', job)
             self.assertIn('./.github/actions/setup-native-build', job)
             self.assertIn('./.github/actions/setup-macos-native-cache', job)
             self.assertIn('./.github/actions/prepare-macos-native-sdk', job)
             self.assertLess(job.index('./.github/actions/setup-native-build'),
                             job.index('./.github/actions/prepare-macos-native-sdk'))
-        self.assertIn("sdk-only: 'false'", native)
-        self.assertIn("if: runner.os == 'macOS'\n        uses: ./.github/actions/prepare-macos-native-sdk", native)
-        self.assertNotIn('needs: macos-native-core', platform_workflow)
-        self.assertNotIn('needs: [macos-native-core, macos-native-sdk]', native)
-        self.assertNotIn('Download same-run prerequisite outputs', platform_workflow)
-        self.assertNotIn('Download same-run prerequisite outputs', action)
+        self.assertIn("phase: core", core)
+        self.assertIn("phase: sdk", sdk)
+        self.assertIn("phase: restore", native)
+        self.assertIn("core-artifact-id: ${{ needs.core.outputs.core_artifact_id }}", sdk)
+        self.assertIn("sdk-artifact-id: ${{ needs.macos-native-sdk.outputs.sdk_artifact_id }}", native)
+        self.assertIn('artifact-ids: ${{ inputs.core-artifact-id }}', action)
+        self.assertIn('artifact-ids: ${{ inputs.sdk-artifact-id }}', action)
+        self.assertIn('artifact-ids: ${{ inputs.cached-sdk-id }}', action)
+        self.assertLess(action.index('macos-native-stage.sh restore-staged core'),
+                        action.index('SKIP_DEPS=1 PANGROVA_NATIVE_BUILD_PHASE=prepared-velox'))
+        self.assertIn('macos-native-stage.sh restore-staged sdk', action)
         self.assertIn('PANGROVA_NATIVE_BUILD_PHASE=dependencies bash pangrova-velox/bin/setup-native-build-env.sh', action)
         self.assertLess(action.index('Build canonical prerequisite packages'),
                         action.index('Save completed macOS prerequisite compiler results'))
@@ -1063,10 +1095,20 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertEqual(action.count('if-no-files-found: error'), 4)
         self.assertIn('same_run_identity | diff -u', script)
         self.assertIn('shasum -a 256 -c prefix.sha256', script)
-        self.assertIn('local_prefix_identity | cmp -s', script)
+        # The exact complete manifest, not a streaming cmp implementation,
+        # is the gate. Both local verification and staged restore fail closed.
+        self.assertIn('local_prefix_identity > "$actual" || exit 1', script)
+        self.assertIn('zip_longest(expected, actual)', script)
+        self.assertIn('if sealed != restored:', script)
+        self.assertIn('sys.exit(1)', script)
+        local_gate = script.split('if [[ "$operation" == verify-local ]]; then', 1)[1]
+        self.assertIn('verify_local_prefix_identity', local_gate)
+        restore_gate = script.split('tar -xzpf "$bundle/prefix.tar.gz" -C "$root"', 1)[1]
+        self.assertIn('verify_local_prefix_identity', restore_gate)
+        self.assertIn('Restored stage members differ from the sealed prefix', restore_gate)
         self.assertIn('verify_outputs', script.split('if [[ "$operation" == verify-local ]]; then', 1)[1])
         self.assertNotIn('continue-on-error', action)
-        self.assertLess(native.index('Prepare verified Native SDK on the test runner'),
+        self.assertLess(native.index('Restore verified Native SDK on the test runner'),
                         native.index('export SKIP_DEPS=1 SKIP_VELOX=1'))
         self.assertLess(native.index('Save completed macOS Native compiler results'),
                         native.index('Run native tests (GTest via CTest)'))
@@ -1087,7 +1129,7 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('.workflow_run.head_branch == "main"', action)
         self.assertIn('.github/workflows/ci.yml|.github/workflows/native-deps-baseline.yml', action)
         self.assertIn("steps.cached-sdk.outputs.run == ''", action)
-        self.assertIn("steps.cached-sdk.outputs.run != ''", action)
+        self.assertIn("inputs.cached-sdk-run != ''", action)
         self.assertIn("name=macos-sdk-index-$PLATFORM-$key", action)
         self.assertIn("github.ref == 'refs/heads/main'", action)
         self.assertIn('macos-native-stage.sh restore-cached sdk', action)
@@ -1098,7 +1140,7 @@ class RuntimeScopeTest(unittest.TestCase):
                         action.index('Build canonical prerequisite packages'))
 
         platform_gate = workflow.split('  native-validation:\n', 1)[1]
-        self.assertIn('needs: native-build', platform_gate)
+        self.assertIn('needs: [macos-native-sdk, native-build, native-oss-linked]', platform_gate)
         self.assertIn('!cancelled() && !inputs.sdk-only', platform_gate)
         self.assertIn('[[ "$NATIVE_RESULT" != success ]]', platform_gate)
 
@@ -1137,15 +1179,15 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('pangrova-v1-velox-${{ matrix.platform.runner }}-${{ runner.arch }}-', baseline)
         linux, macos = baseline.split('  warm-macos:\n', 1)
         self.assertNotIn('macos-15', linux)
-        self.assertIn('uses: ./.github/workflows/native-platform.yml', macos)
+        self.assertIn('uses: ./.github/workflows/macos-native-sdk.yml', macos)
         self.assertIn('sdk-only: true', macos)
         platform = (WORKFLOWS / 'native-platform.yml').read_text()
         sdk, native = platform.split('  native-build:\n', 1)
         action = (ROOT / '.github/actions/prepare-macos-native-sdk/action.yml').read_text()
         self.assertIn('native-deps-${{ fromJSON(inputs.platform).name }}.tar.zst', action)
         self.assertIn("inputs.sdk-only == 'true'", action)
-        self.assertIn('if: inputs.sdk-only', sdk)
-        self.assertIn("sdk-only: 'true'", sdk)
+        self.assertIn("if: fromJSON(inputs.platform).os == 'osx'", sdk)
+        self.assertIn("sdk-only: ${{ inputs.sdk-only }}", sdk)
         self.assertIn('!cancelled() && !inputs.sdk-only', native)
 
     def test_dependency_baseline_consumers_are_opt_in(self):
@@ -1194,13 +1236,24 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('-am -DskipTests)', job)
         self.assertIn('python3 "$canonicalizer" "jmh-base/$jar" "$executables/base.jar"', job)
         self.assertIn('python3 "$canonicalizer" "$jar" "$executables/candidate.jar"', job)
-        self.assertIn('measure "$executables/base.jar" base', job)
-        self.assertIn('measure "$executables/candidate.jar" candidate', job)
-        self.assertIn('-foe true', job)
+        self.assertIn('run-jmh-paired.py', job)
+        self.assertIn('--base "$executables/base.jar" --candidate "$executables/candidate.jar"', job)
+        self.assertIn('--cpu "$cpu" --evidence-dir target/jmh', job)
+        self.assertIn('target/jmh/phase1-base.json target/jmh/phase4-base.json target/jmh/base.json', job)
+        self.assertIn('target/jmh/phase2-candidate.json target/jmh/phase3-candidate.json target/jmh/candidate.json', job)
+        paired = (ROOT / 'pangrova-testing/pangrova-testing-benchmark/scripts/run-jmh-paired.py').read_text()
+        self.assertIn('CASE_COUNT = 36', paired)
+        self.assertIn('"-f", "1", "-wi", "2", "-i", "3", "-t", "1", "-foe", "true"', paired)
+        self.assertIn('"-jvmArgsAppend", "-Xms512m -Xmx512m"', paired)
+        self.assertIn('record-jmh-resources.py', paired)
+        self.assertIn('PHASES = ("phase1-base", "phase2-candidate", "phase3-candidate", "phase4-base")', paired)
         self.assertIn('target/jmh/candidate.json target/jmh/base.json 0.10', job)
         self.assertIn('sha256sum "jmh-base/$jar" "$jar"', job)
         self.assertIn('--harnesses "$RUNNER_TEMP/jmh-executables/candidate.jar"', job)
         self.assertIn('path: target/jmh/', job)
+        measure = job.split('- name: Measure the base and candidate on the same runner', 1)[1]
+        measure = measure.split('- name: Check for regressions', 1)[0].split('run: |', 1)[1]
+        subprocess.run(['bash', '-n'], input=textwrap.dedent(measure), text=True, check=True)
 
     def test_jmh_base_is_verified_against_the_real_merge_graph(self):
         with tempfile.TemporaryDirectory() as repo:
@@ -1279,6 +1332,37 @@ class WorkflowPolicyTest(unittest.TestCase):
     def setUp(self):
         self.workflow = (ROOT / '.github/workflows/ci.yml').read_text()
 
+    def test_owner_mixed_dataset_methods_run_once_on_the_frozen_image(self):
+        # Surefire rewrites TEST-<suite>.xml for each Maven invocation. Keep
+        # independent mapped methods in a single class selector, not separate runs.
+        section = self.workflow.split("      - name: Run isolated Native runtime owner E2E", 1)[1]
+        section = section.split("      - name: Record owner image feature evidence", 1)[0]
+        suite = "IndependentMixedPhysicalDatasetE2ETest"
+        methods = (
+            "exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses",
+            "exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses",
+            "threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs",
+            "threeFormatMaterializationRetainsTheOriginalSelections",
+            "threeFormatGroupedMaterializationUsesRetainedShuffleProducers",
+        )
+        selectors = re.findall(r"'(IndependentMixedPhysicalDatasetE2ETest#[^']+)'", section)
+        self.assertEqual(len(selectors), 1)
+        self.assertCountEqual(selectors[0].split("#", 1)[1].split("+"), methods)
+        self.assertEqual(section.count(suite), 1)
+        for flag in ('-Dtest="$suite"', '-DfailIfNoTests=true', '-Dsurefire.failIfNoSpecifiedTests=true',
+                     '-Dpangrova.e2e.local.source-commit="$GITHUB_SHA"',
+                     '-Dpangrova.e2e.local.image-provenance="$PANGROVA_LOCAL_STAGE/image-provenance.properties"',
+                     '-Dpangrova.e2e.dataset.python="$PANGROVA_TESTED_PYTHON"',
+                     '-Dpangrova.acceptance.run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-image-owner"'):
+            self.assertIn(flag, section)
+        source = (ROOT / "pangrova-testing/pangrova-testing-integration-tests/src/test/java/"
+                  "org/pangrova/testing/integration/e2e/speculation" / (suite + ".java")).read_text()
+        for method in methods:
+            self.assertRegex(source, r"@Test\s+void " + re.escape(method) + r"\(")
+        ledger = (SCRIPTS / "record-feature-acceptance.py").read_text()
+        for method in methods:
+            self.assertIn('"' + method + '"', ledger)
+
     def test_golden_and_wiring_tests_stay_in_selected_maven_suites(self):
         pom = ET.parse(ROOT / 'pom.xml')
         ns = {'m': 'http://maven.apache.org/POM/4.0.0'}
@@ -1342,7 +1426,8 @@ class WorkflowPolicyTest(unittest.TestCase):
         jobs = {name: {'result': 'success'} for name in
                 ['change-scope', 'lint', 'website', 'lance-sdk',
                  'iceberg-sdk', 'static-analysis', 'linux-native', 'native-build', 'java-build', 'native-sanitizers',
-                 'production-image', 'production-regression', 'tpch-performance', 'jmh-benchmarks', 'python-sdk']}
+                 'production-image', 'production-regression', 'historical-production-image', 'historical-oss-linked',
+                 'tpch-performance', 'jmh-benchmarks', 'python-sdk']}
         jobs['change-scope']['outputs'] = {'runtime': runtime, 'performance': performance, 'website': website,
                                          'native': runtime if native is None else native,
                                          'lance_sdk': str(not pr).lower() if lance_sdk is None else lance_sdk,
@@ -1389,6 +1474,29 @@ class WorkflowPolicyTest(unittest.TestCase):
                 self.assertNotEqual(self.result(runtime='true', pr=False,
                                                 overrides={'production-regression': result}).returncode, 0)
 
+    def test_historical_upgrade_requires_exact_prior_artifacts_and_runtime(self):
+        prior = 'c45fc83a43efd22dd7f4dcdeb48ade33f9196d55'
+        production = self.workflow.split('  production-regression:\n', 1)[1].split('  tpch-performance:', 1)[0]
+        for job in ('historical-production-image', 'historical-oss-linked'):
+            self.assertIn(f"needs.{job}.result == 'success'", production)
+            self.assertIn(f'artifact-ids: ${{{{ needs.{job}.outputs.artifact-id }}}}', production)
+            self.assertNotEqual(self.result(runtime='true', absent=(job,)).returncode, 0)
+            self.assertNotEqual(self.result(runtime='true', overrides={job: 'skipped'}).returncode, 0)
+            self.assertEqual(self.result(overrides={job: 'skipped'}).returncode, 0)
+        self.assertIn('ref: ' + prior, production)
+        for label in ('Run full regression', 'Run isolated Native runtime owner E2E'):
+            actual = production.split('      - name: ' + label, 1)[1].split('      - name:', 1)[0]
+            for prop in ('lib-dir', 'native-lib', 'jar-manifest', 'image-provenance', 'image-id', 'source-commit'):
+                self.assertIn('-Dpangrova.e2e.historical.' + prop + '=', actual)
+        linked = (ROOT / '.pangrova/scripts/run-oss-materialized-qualification.sh').read_text()
+        for prop in ('linked-lib-dir', 'linked-native-lib', 'linked-jar-manifest', 'isolated-connector-candidate', 'oss.fixture-dir'):
+            self.assertIn('-Dpangrova.e2e.historical.' + prop + '=', linked)
+        self.assertIn('"${historical[@]}"', linked)
+        self.assertIn('stage-historical-production-runtime.sh', production)
+        self.assertIn('stage-historical-linked-runtime.sh', production)
+        self.assertIn('compile-historical-oss-fixture.sh', production)
+        self.assertIn('digest-mismatch: error', production)
+
     def test_repository_gates_share_a_runner_and_remain_mandatory(self):
         lint = self.workflow.split('  lint:\n', 1)[1].split('  lance-sdk:\n', 1)[0]
         self.assertEqual(lint.count('actions/checkout@'), 1)
@@ -1424,13 +1532,14 @@ class WorkflowPolicyTest(unittest.TestCase):
     def test_docs_can_skip_only_unselected_checks(self):
         result = self.result(overrides={'iceberg-sdk': 'skipped', 'linux-native': 'skipped', 'native-build': 'skipped',
                                        'java-build': 'skipped', 'production-image': 'skipped',
-                                       'production-regression': 'skipped'})
+                                       'production-regression': 'skipped', 'historical-production-image': 'skipped',
+                                       'historical-oss-linked': 'skipped'})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotEqual(self.result(overrides={'lint': 'skipped'}).returncode, 0)
 
     def test_selected_checks_cannot_fail_cancel_or_disappear(self):
         for name in ['iceberg-sdk', 'linux-native', 'native-build', 'java-build', 'native-sanitizers',
-                     'production-image', 'production-regression']:
+                     'production-image', 'production-regression', 'historical-production-image', 'historical-oss-linked']:
             for outcome in ['failure', 'cancelled', 'skipped']:
                 with self.subTest(name=name, outcome=outcome):
                     self.assertNotEqual(self.result(runtime='true', overrides={name: outcome}).returncode, 0)

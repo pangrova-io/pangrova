@@ -96,7 +96,9 @@ public final class CapabilityInventoryCodec {
         }
         if (capacity > 0 && inventory.getCapabilitiesList().stream().noneMatch(descriptor ->
                 CapabilityIdentities.matches(descriptor.getRef(),
-                        BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef()))) {
+                        BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef())
+                        || CapabilityIdentities.matches(descriptor.getRef(),
+                                BuiltInCapabilityCatalog.historicalGeneratedValuesOverlayPlanRef()))) {
             throw new IllegalArgumentException(
                     "Immutable artifact cache capacity requires the exact overlay readiness capability");
         }

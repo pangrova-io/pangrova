@@ -13,7 +13,8 @@ import torch
 
 TESTS = Path(__file__).resolve().parents[1] / "tests"
 sys.path.insert(0, str(TESTS))
-from test_trainer_rank_example import EXAMPLES, RankAssignment, RankCursors, RankLayout, TrainerRankFixture
+from test_trainer_rank_example import (EXAMPLES, RankAssignment, RankCursors, RankLayout,
+                                       TrainerRankExampleTest, TrainerRankFixture)
 
 
 class TrainerTorchRankContract(TrainerRankFixture):
@@ -45,7 +46,10 @@ class TrainerTorchRankContract(TrainerRankFixture):
 
 if __name__ == "__main__":
     print("External PyTorch version:", torch.__version__, flush=True)
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TrainerTorchRankContract)
+    suite = unittest.TestSuite((
+        unittest.defaultTestLoader.loadTestsFromTestCase(TrainerRankExampleTest),
+        unittest.defaultTestLoader.loadTestsFromTestCase(TrainerTorchRankContract),
+    ))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
-    if not result.wasSuccessful() or result.skipped or result.testsRun != 1:
+    if not result.wasSuccessful() or result.skipped or result.testsRun != 13:
         raise SystemExit("External PyTorch rank contract failed or skipped")

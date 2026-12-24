@@ -70,6 +70,20 @@ public final class PostgresGenerationTransactionAuthority implements GenerationT
         modelAuthority.requireCurrent(connection, principal, List.of());
     }
 
+    @Override
+    public void requireGeneratedAnnReader(Connection connection, String tenant, String principal,
+            DeferredAuthorizationScope originalSource, DeferredAuthorizationScope.TablePermission read)
+            throws SQLException {
+        publicationLock.lockPublication(connection);
+        var table = originalSource.definitionSnapshot().orElseThrow().declaration().table();
+        if (!table.equals(read.table())) {
+            throw new SecurityException("Generated ANN read must use the original source table");
+        }
+        // Tenant resolution uses the original authenticated source scope; only SELECT is checked here.
+        tenantAuthority.requireCurrent(connection, principal, tenant, originalSource);
+        tableAuthority.requireRawSelect(connection, principal, read);
+    }
+
     private Set<String> requireScope(Connection connection, GenerationDispatchSpec spec) throws SQLException {
         tenantAuthority.requireCurrent(connection, spec.principal(), spec.tenantId(), spec.authorizationScope());
         Set<String> roles = tableAuthority.requireCurrent(connection, spec.principal(), spec.authorizationScope());

@@ -1,4 +1,5 @@
 """Exercise the real stage archive and identity contract, not a Native build."""
+import errno
 import hashlib
 import json
 import os
@@ -8,7 +9,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import unittest
+import unicodedata
 
 ROOT = Path(__file__).resolve().parents[3]
 STAGE = ROOT / ".pangrova/scripts/macos-native-stage.sh"
@@ -24,6 +27,7 @@ class MacOSNativeStageTest(unittest.TestCase):
         self.bin = self.temp / "bin"
         self.bundle = self.temp / "bundle"
         self.llvm = self.temp / "llvm"
+        self.flex = self.temp / "flex"
         for path in (self.home, self.bin, self.llvm / "bin"):
             path.mkdir(parents=True)
         (self.bin / "python3").symlink_to(sys.executable)
@@ -46,10 +50,16 @@ fi
 echo "openssl@3 ${TEST_OPENSSL_VERSION:-3.5.1}"
 echo "libevent ${TEST_LIBEVENT_VERSION:-2.1.12}"
 """)
+        (self.flex / "bin").mkdir(parents=True)
+        (self.flex / "include").mkdir()
+        (self.flex / "lib").mkdir()
+        self.executable(self.flex / "bin/flex", 'echo "flex 2.7.21"')
+        (self.flex / "include/FlexLexer.h").write_text("fixture header\n")
+        (self.flex / "lib/libfl.a").write_text("fixture archive\n")
         self.executable(self.llvm / "bin/clang++", 'echo "clang version ${TEST_CLANG_VERSION:-18.1.8}"')
         self.env = dict(os.environ, HOME=str(self.home),
                         PATH=f"{self.bin}{os.pathsep}{os.defpath}",
-                        PANGROVA_LLVM_PREFIX=str(self.llvm),
+                        PANGROVA_LLVM_PREFIX=str(self.llvm), PANGROVA_FLEX_PREFIX=str(self.flex),
                         PANGROVA_HOME=str(self.root),
                         SDKROOT="/test/MacOSX.sdk", MACOSX_DEPLOYMENT_TARGET="13.0",
                         GITHUB_RUN_ID="12",
@@ -144,6 +154,210 @@ echo "libevent ${TEST_LIBEVENT_VERSION:-2.1.12}"
         self.assertEqual((self.root / "velox/_build/release/lib/libvelox.a").read_text(), "fixture\n")
         self.assertTrue((self.root / "native-deps/lib/libarrow_flight.dylib").is_symlink())
 
+    def test_scheduled_staged_core_preserves_baseline_package_inputs(self):
+        self.prepare()
+        self.create("velox/archive-cache/source.tar.gz", "pinned source")
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1",
+                                      PANGROVA_MACOS_STAGE_ARCHIVES="1"))
+        self.fresh()
+        self.assert_ok(self.run_stage("restore-staged", "core", PANGROVA_MACOS_STAGE_ARCHIVES="1"))
+        self.assertEqual((self.root / "velox/archive-cache/source.tar.gz").read_text(), "pinned source")
+        # Simulate the SDK build outputs, then execute the actual baseline packaging step.
+        self.create("velox/_build/release/_deps/generated.h")
+        action = (ROOT / ".github/actions/prepare-macos-native-sdk/action.yml").read_text()
+        step = action.split("- name: Package dependency baseline (macOS)\n", 1)[1].split("\n\n", 1)[0]
+        command = textwrap.dedent(step.split("run: |\n", 1)[1])
+        if not shutil.which("zstd"):
+            self.skipTest("zstd is required for real baseline fixture packaging")
+        result = subprocess.run(["bash", "-eu", "-c", command], text=True, capture_output=True,
+                                env=dict(self.env, PATH=os.environ["PATH"], RUNNER_TEMP=str(self.temp),
+                                         PLATFORM="osx-x86_64"))
+        self.assert_ok(result)
+        members = subprocess.check_output(["tar", "--zstd", "-tf",
+                                           str(self.temp / "native-deps-osx-x86_64.tar.zst")], text=True)
+        for member in ("native-deps/bin/protoc", "velox/deps-install/lib/libfolly.a",
+                       "velox/archive-cache/source.tar.gz", "velox/_build/release/_deps/generated.h"):
+            self.assertIn(member, members)
+
+    def test_staged_core_and_sdk_verify_actual_members_on_fresh_prefix(self):
+        for stage in ("core", "sdk"):
+            with self.subTest(stage=stage):
+                self.prepare(sdk=stage == "sdk")
+                self.assert_ok(self.run_stage("pack", stage, PANGROVA_MACOS_LOCAL_STAGE="1"))
+                self.fresh()
+                self.assert_ok(self.run_stage("restore-staged", stage))
+                self.fresh()
+
+    def test_staged_restore_preserves_sealed_modes_under_consumer_umask(self):
+        self.prepare()
+        directory = self.root / "velox/deps-install/lib"
+        directory.chmod(0o775)
+        payload = self.create("velox/deps-install/lib/vendor-mode.a")
+        payload.chmod(0o664)
+        (directory / "vendor-alias.a").symlink_to(payload.name)
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
+        self.fresh()
+        result = subprocess.run(
+            ["bash", str(STAGE), "restore-staged", "core", str(self.bundle)],
+            env=self.env, text=True, capture_output=True, umask=0o077)
+        self.assert_ok(result)
+        self.assertEqual(directory.stat().st_mode & 0o777, 0o775)
+        self.assertEqual(payload.stat().st_mode & 0o777, 0o664)
+        self.assertTrue((directory / "vendor-alias.a").is_symlink())
+
+    def repackage_decomposed_archive(self):
+        # Model the macOS archive handoff where the original name is preserved
+        # by APFS but the restored archive uses a canonically equivalent form.
+        archive = self.bundle / "prefix.tar.gz"
+
+        def decomposed(member):
+            member.name = unicodedata.normalize("NFD", member.name)
+            return member
+
+        with tarfile.open(archive, "w:gz", format=tarfile.PAX_FORMAT) as tar:
+            for directory in ("native-deps", "velox"):
+                tar.add(self.root / directory, arcname=directory, filter=decomposed)
+        receipt = self.bundle / "prefix.sha256"
+        receipt.write_text("".join(
+            hashlib.sha256(archive.read_bytes()).hexdigest() + "  prefix.tar.gz\n"
+            if "prefix.tar.gz" in line else line
+            for line in receipt.read_text().splitlines(keepends=True)))
+
+    def test_staged_handoff_accepts_only_canonically_equivalent_member_names(self):
+        self.prepare()
+        self.create("velox/resources/ascii.txt")
+        self.create("velox/resources/Å Éxample.txt", "exact original bytes")
+        self.create("velox/resources/Édir/Åfile", "nested exact bytes")
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
+        self.repackage_decomposed_archive()
+        self.fresh()
+        self.assert_ok(self.run_stage("restore-staged", "core"))
+        restored = self.root / unicodedata.normalize("NFD", "velox/resources/Å Éxample.txt")
+        self.assertEqual(restored.read_text(), "exact original bytes")
+        restored = self.root / unicodedata.normalize("NFD", "velox/resources/Édir/Åfile")
+        self.assertEqual(restored.read_text(), "nested exact bytes")
+
+    def test_unicode_name_equivalence_does_not_hide_changed_data_mode_or_target(self):
+        for changed in ("data", "mode", "target", "case"):
+            with self.subTest(changed=changed):
+                self.prepare()
+                path = self.create("velox/resources/Å Éxample.txt", "exact bytes")
+                link = path.parent / "link"
+                link.symlink_to(path.name)
+                self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
+                if changed == "data":
+                    path.write_text("wrong bytes")
+                elif changed == "mode":
+                    path.chmod(0o755)
+                elif changed == "target":
+                    link.unlink()
+                    link.symlink_to(unicodedata.normalize("NFD", path.name))
+                else:
+                    path.rename(path.with_name("å Éxample.txt"))
+                self.repackage_decomposed_archive()
+                self.fresh()
+                result = self.run_stage("restore-staged", "core")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Restored stage members differ", result.stderr)
+                self.fresh()
+
+    def test_ambiguous_normalized_siblings_refuse_sealing(self):
+        self.prepare()
+        original = self.create("velox/resources/Å Éxample.txt", "exact bytes")
+        alias = original.with_name(unicodedata.normalize("NFD", original.name))
+        try:
+            with alias.open("x") as stream:
+                stream.write("different bytes")
+        except FileExistsError:
+            # A normalization-insensitive source filesystem rejects the second
+            # name itself. No collision can reach that filesystem's tree walk.
+            self.assertTrue(alias.samefile(original))
+            return
+        result = self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Ambiguous normalized stage member", result.stderr)
+        self.assertFalse((self.bundle / "prefix.sha256").exists())
+
+    def test_non_utf8_stage_name_refuses_sealing(self):
+        self.prepare()
+        raw = os.fsencode(self.root / "velox") + b"/invalid-\xff"
+        try:
+            with open(raw, "xb") as stream:
+                stream.write(b"exact bytes")
+        except OSError as error:
+            # Darwin normally rejects non-Unicode filenames at creation.
+            if error.errno not in (errno.EILSEQ, errno.EINVAL):
+                raise
+            return
+        result = self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("UnicodeEncodeError", result.stderr)
+        self.assertFalse((self.bundle / "prefix.sha256").exists())
+
+    def test_previous_raw_name_identity_versions_cannot_be_reused(self):
+        for operation, member, current, previous in (
+                ("restore-staged", "identity.txt", "pangrova-macos-native-stage-v4",
+                 "pangrova-macos-native-stage-v3"),
+                ("restore-cached", "cache-identity.txt", "pangrova-macos-sdk-cache-v2",
+                 "pangrova-macos-sdk-cache-v1")):
+            with self.subTest(operation=operation):
+                self.prepare(sdk=True)
+                self.assert_ok(self.run_stage("pack", "sdk", PANGROVA_MACOS_LOCAL_STAGE="1"))
+                identity = self.bundle / member
+                self.assertIn(current, identity.read_text())
+                identity.write_text(identity.read_text().replace(current, previous))
+                receipt = self.bundle / "prefix.sha256"
+                receipt.write_text("".join(
+                    hashlib.sha256(identity.read_bytes()).hexdigest() + f"  {member}\n"
+                    if line.endswith(f"  {member}\n") else line
+                    for line in receipt.read_text().splitlines(keepends=True)))
+                self.fresh()
+                result = self.run_stage(operation, "sdk")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertRegex(result.stderr, r"(does|do) not match")
+                self.assertFalse(self.root.exists())
+
+    def test_staged_handoff_rejects_different_run_revision_and_image(self):
+        self.prepare()
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
+        self.fresh()
+        for override in ({"GITHUB_RUN_ID": "43"}, {"GITHUB_SHA": "b" * 40},
+                         {"ImageVersion": "different-image"}, {"TEST_ARCH": "x86_64"}):
+            with self.subTest(override=override):
+                result = self.run_stage("restore-staged", "core", **override)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.root.exists())
+
+    def test_staged_handoff_rejects_missing_inner_receipt(self):
+        self.prepare()
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
+        self.fresh()
+        receipt = self.bundle / "prefix.sha256"
+        receipt.write_text("".join(line for line in receipt.read_text().splitlines(keepends=True)
+                                   if "local-prefix.identity" not in line))
+        result = self.run_stage("restore-staged", "core")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.root.exists())
+
+    def test_staged_handoff_rejects_changed_archive_even_with_new_archive_checksum(self):
+        self.prepare()
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
+        self.create("velox/extra-file", "not a sealed member")
+        archive = self.bundle / "prefix.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(self.root / "native-deps", arcname="native-deps")
+            tar.add(self.root / "velox", arcname="velox")
+        receipt = self.bundle / "prefix.sha256"
+        receipt.write_text("".join(
+            hashlib.sha256(archive.read_bytes()).hexdigest() + "  prefix.tar.gz\n"
+            if "prefix.tar.gz" in line else line for line in receipt.read_text().splitlines(keepends=True)))
+        self.fresh()
+        result = self.run_stage("restore-staged", "core")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Restored stage members differ", result.stderr)
+        self.assertIn("Stage identity record ", result.stderr)
+        self.assertNotIn("BrokenPipeError", result.stderr)
+
     def test_core_round_trip_preserves_executable_and_package_config(self):
         self.prepare()
         self.assert_ok(self.run_stage("pack", "core"))
@@ -180,16 +394,40 @@ echo "libevent ${TEST_LIBEVENT_VERSION:-2.1.12}"
         self.assertFalse((self.root / "velox/_build/release/temporary.o").exists())
         self.assertFalse((self.root / "velox/archive-cache").exists())
 
-    def test_cached_sdk_reuses_matching_dependencies_across_revisions_and_runs(self):
+    def test_cached_sdk_without_full_local_seal_is_not_reusable(self):
         self.prepare(sdk=True)
         self.assert_ok(self.run_stage("pack", "sdk"))
+        self.fresh()
+        result = self.run_stage("restore-cached", "sdk", GITHUB_RUN_ID="42")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.root.exists())
+
+    def test_cached_sdk_reuses_matching_dependencies_across_revisions_and_runs(self):
+        self.prepare(sdk=True)
+        self.assert_ok(self.run_stage("pack", "sdk", PANGROVA_MACOS_LOCAL_STAGE="1"))
         self.fresh()
         self.assert_ok(self.run_stage("restore-cached", "sdk", GITHUB_RUN_ID="42", GITHUB_SHA="b" * 40))
         self.assertTrue((self.root / "velox/_build/release/lib/libvelox.a").is_file())
 
+    def test_exact_flex_header_and_runtime_changes_reject_staged_restore(self):
+        self.prepare()
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
+        self.fresh()
+        for member in ("bin/flex", "include/FlexLexer.h", "lib/libfl.a"):
+            path = self.flex / member
+            original = path.read_bytes()
+            try:
+                with path.open("ab") as stream:
+                    stream.write(b"changed\n")
+                result = self.run_stage("restore-staged", "core")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.root.exists())
+            finally:
+                path.write_bytes(original)
+
     def test_cached_sdk_rejects_runner_image_and_toolchain_changes_before_extraction(self):
         self.prepare(sdk=True)
-        self.assert_ok(self.run_stage("pack", "sdk"))
+        self.assert_ok(self.run_stage("pack", "sdk", PANGROVA_MACOS_LOCAL_STAGE="1"))
         self.fresh()
         for overrides in ({"ImageVersion": "different-image"}, {"TEST_CLANG_VERSION": "19.1.0"},
                           {"TEST_LIBEVENT_VERSION": "2.1.13"}, {"TEST_ARCH": "x86_64"}):

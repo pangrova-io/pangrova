@@ -69,6 +69,11 @@ and replay instructions.
   streaming results and interactive data exploration. See the
   [Roadmap](docs/getting-started/roadmap.md#qualification-goals) for production
   qualification boundaries.
+- **Optional ML data consumption:** Development adapters for PyTorch, Ray
+  Data and Daft use the original authorized Python Dataset/Arrow contracts.
+  The [Python ecosystem guide](docs/getting-started/clients/python-ecosystem.md)
+  separates qualified development fixtures from pending distributed and
+  production acceptance; the frameworks remain external consumers.
 
 ## Architecture
 
@@ -91,9 +96,12 @@ boundaries and execution details.
 1. Follow the [Quickstart](docs/getting-started/quickstart.md) to build from
    source, configure, and start a local Standalone instance.
 2. Run the [first query](docs/getting-started/quickstart.md#run-your-first-query).
-3. Run the [one-command Iceberg trial](docs/getting-started/quickstart.md#run-the-iceberg-trial-in-one-command)
-   against an isolated, configured local instance. The trial verifies
-   `click=2, purchase=1` and cleans up its temporary data on success.
+Optional: Run the [one-command Iceberg trial](docs/getting-started/quickstart.md#run-the-iceberg-trial-in-one-command)
+against a separately provisioned, disposable local Standalone instance with
+OAuth2 and multi-tenancy enabled. The basic `NOOP` instance above is not a
+trial target. The script connects over plain HTTP on loopback only and does not
+support a TLS-only Coordinator. It verifies `click=2, purchase=1` and cleans
+up its temporary data on success.
 
 The first Native build compiles external dependencies. Standalone mode is for
 development and evaluation; use the [deployment guide](docs/deployment/planning.md)

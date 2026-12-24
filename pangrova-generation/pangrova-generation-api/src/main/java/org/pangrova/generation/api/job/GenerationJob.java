@@ -58,6 +58,7 @@ public record GenerationJob(
             throw new IllegalArgumentException(
                     "artifact dependencies must pin the primary source snapshot");
         }
+        dependencySet.requireNativeGeneratedVectorArtifactScope(artifactType, executionKind, sourceId, sourceSnapshot);
         requireText(stagingUri, "stagingUri");
         requireText(formatId, "formatId");
         requireText(schemaSha256, "schemaSha256");

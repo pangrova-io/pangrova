@@ -24,6 +24,7 @@
 #include "capabilities/artifact/VectorCandidateRescorer.h"
 #include "engine/resource/OwnerMemoryResource.h"
 #include "vector/ann/RawVectorSidecar.h"
+#include "vector/diskann/VamanaGraph.h"
 #include "vector/hnsw/HnswIndex.h"
 #include "vector/ivfpq/IvfPqIndex.h"
 
@@ -185,6 +186,40 @@ struct IvfPqPolicy {
     const size_t probes = budget == 2 ? 8 : budget == 0 ? 1 : 4;
     std::vector<int64_t> nodes;
     for (const auto& item : index.search(query.data(), limit, probes)) nodes.push_back(item.node_id);
+    return nodes;
+  }
+};
+
+// Reuse the same exact physical-row oracle for the persisted Vamana graph.
+// This test adapter does not replace the production DiskANN loader or planner.
+struct DiskAnnPolicy {
+  class Index final {
+   public:
+    explicit Index(diskann::VamanaConfig config) : graph(config, "") {}
+    bool save(const std::string& path) const { return graph.saveToDisk(path); }
+    bool load(const std::string& path, uint64_t limit) { return graph.loadFromDisk(path, limit); }
+    int64_t size() const { return graph.numVectors(); }
+    diskann::VamanaIndex graph;
+  };
+  static diskann::VamanaConfig config(size_t dimension, size_t) {
+    diskann::VamanaConfig result;
+    result.dimension = static_cast<int64_t>(dimension);
+    result.maxDegree = 12;
+    result.searchListSize = 64;
+    result.pqSubvectors = 4;
+    result.pqBitsPerCode = 4;
+    return result;
+  }
+  static void build(Index& index, const SourceObject& object, size_t dimension) {
+    index.graph.build(object.values.data(), object.positions.size(), dimension);
+  }
+  static std::vector<int64_t> discover(const Index& index, std::span<const float> query,
+                                        size_t k, size_t budget, size_t n) {
+    const size_t limit = budget == 2 ? n : std::min(n, budget == 0 ? k : 4 * k);
+    const size_t expanded = budget == 2 ? n : std::min(n, std::max(limit, budget == 0 ? size_t{32} : size_t{64}));
+    std::vector<int64_t> nodes;
+    for (const auto& item : index.graph.searchCandidates(query.data(), limit, expanded,
+        resource::standaloneHeapResource(), [] {})) nodes.push_back(item.nodeId);
     return nodes;
   }
 };

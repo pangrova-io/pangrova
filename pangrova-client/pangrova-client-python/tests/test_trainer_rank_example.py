@@ -1,5 +1,7 @@
 """Rank-owned application cursor coverage over real PyArrow Flight loopback."""
 import json
+import os
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import subprocess
@@ -9,7 +11,7 @@ import unittest
 from pathlib import Path
 from threading import Thread
 
-from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeRequest
+from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeRequest, DatasetReadError
 from pangrova.dataset_client import get_materialized_dataset_manifest, iter_dataset_range
 from test_dataset_client import FixtureFlight, FixtureRest
 
@@ -180,6 +182,109 @@ class TrainerRankExampleTest(TrainerRankFixture):
         self.assertEqual(8, self.flight.calls)
         self.assertEqual([[], []], launch("resume"))
         self.assertEqual(8, self.flight.calls)
+
+    def test_actual_replacement_fences_original_rank_and_has_one_sqlite_owner(self):
+        layout = RankLayout(0, 2, 2)
+        old = RankCursors(layout, self.requests, self.folder.name)
+        replacement = RankCursors(layout, self.requests, self.folder.name, resume=True)
+        self.assertEqual(old.cursors, replacement.cursors)
+        self.assertTrue(all(after.generation == before.generation + 1
+                            for before, after in zip(old.checkpoints, replacement.checkpoints, strict=True)))
+        with self.assertRaisesRegex(DatasetReadError, "fenced"):
+            old.consumed(0, 0, 2)
+        replacement.consumed(0, 0, 2)
+        reopened = RankCursors(layout, self.requests, self.folder.name, resume=True)
+        self.assertEqual(reopened.cursors[0].next_position, 2)
+        self.assertEqual(reopened.cursors[1].next_position, 4)
+        self.assertEqual([item.name for item in Path(self.folder.name).iterdir()], ["rank-0.sqlite3"])
+        with sqlite3.connect(reopened.path) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM application_rank_assignment").fetchone(), (1,))
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM pangrova_application_checkpoint").fetchone(), (2,))
+
+    def test_obsolete_json_and_incomplete_sqlite_are_never_adopted(self):
+        layout = RankLayout(0, 2, 2)
+        folder = Path(self.folder.name)
+        obsolete = folder / "rank-0.json"
+        obsolete.write_bytes(b'{"cursors":"obsolete"}')
+        for resume in (False, True):
+            with self.assertRaisesRegex(ValueError, "Obsolete rank JSON"):
+                RankCursors(layout, self.requests, folder, resume=resume)
+        self.assertEqual(obsolete.read_bytes(), b'{"cursors":"obsolete"}')
+        self.assertFalse((folder / "rank-0.sqlite3").exists())
+        # A partial initialization is not a valid published assignment.
+        with tempfile.TemporaryDirectory() as partial:
+            from pangrova.integrations import LocalCheckpointStore
+            incomplete = Path(partial) / "rank-0.sqlite3"
+            LocalCheckpointStore(incomplete)
+            with self.assertRaisesRegex(ValueError, "Checkpoint layout"):
+                RankCursors(layout, self.requests, partial, resume=True)
+        with tempfile.TemporaryDirectory() as altered:
+            owner = RankCursors(layout, self.requests, altered)
+            with sqlite3.connect(owner.path) as con:
+                con.execute("ALTER TABLE application_rank_assignment ADD COLUMN extra TEXT")
+            with self.assertRaisesRegex(ValueError, "Checkpoint layout"):
+                RankCursors(layout, self.requests, altered, resume=True)
+
+    def test_explicit_nonlocal_range_change_cannot_resume_unchanged_local_slots(self):
+        layout = RankLayout(0, 2, 2)
+        RankCursors(layout, self.requests, self.folder.name)
+        changed = self.requests[:2] + (replace(self.requests[2], stop=11), self.requests[3])
+        with self.assertRaisesRegex(ValueError, "Checkpoint layout"):
+            RankCursors(layout, changed, self.folder.name, resume=True)
+
+    def test_actual_explicit_example_ranges_use_original_standard_reader_and_exact_bigint_values(self):
+        from unittest.mock import patch
+        import torch
+        from pytorch_arrow import DatasetOrdinalBatches
+
+        env = {"PANGROVA_URL": f"http://127.0.0.1:{self.rest.http.server_port}",
+               "PANGROVA_TOKEN": "fixture-rank-client", "PANGROVA_ALLOW_INSECURE": "1", "WORLD_SIZE": "2"}
+        ranges = ((0, 3), (10, 16))
+        for rank in range(2):
+            with patch.dict(os.environ, {**env, "RANK": str(rank)}):
+                dataset = DatasetOrdinalBatches(self.requests[0].manifest, ranges, ("id",), max_batch_rows=2)
+                values = []
+                for start, stop, ids in torch.utils.data.DataLoader(dataset, num_workers=0, batch_size=None):
+                    self.assertEqual(ids.dtype, torch.int64)
+                    self.assertEqual(ids.numel(), stop - start)
+                    self.assertLessEqual(ids.numel(), 2)
+                    values.extend(ids.tolist())
+                self.assertEqual(values, list(range(*ranges[rank])))
+        self.assertEqual(self.flight.calls, 2)
+
+    def test_actual_example_two_rank_processes_use_standard_reader_and_restart_without_flight(self):
+        import pickle
+        from unittest.mock import patch
+        from pytorch_arrow import DatasetOrdinalBatches
+
+        # A spawned dataset payload contains immutable read drafts, not the
+        # rank's durable owner or a live client. This is inspectable locally
+        # even when the host cannot qualify multiprocessing or Gloo.
+        with patch.dict(os.environ, {"RANK": "0", "WORLD_SIZE": "2"}):
+            with tempfile.TemporaryDirectory() as folder:
+                data = DatasetOrdinalBatches(self.requests[0].manifest, None, ("id",),
+                                              checkpoint_dir=folder, slots=1)
+                serialized = pickle.loads(pickle.dumps(data))
+                self.assertIsNone(serialized.progress)
+                self.assertEqual(serialized.read_checkpoints, tuple(data.progress.checkpoints))
+
+        env = {key: value for key, value in os.environ.items() if not key.startswith("PANGROVA_")}
+        env.update(PANGROVA_URL=f"http://127.0.0.1:{self.rest.http.server_port}",
+                   PANGROVA_TOKEN="fixture-rank-client", PANGROVA_ALLOW_INSECURE="1")
+        for resume in (False, True):
+            for rank in range(2):
+                process_env = {**env, "RANK": str(rank), "WORLD_SIZE": "2"}
+                cmd = [sys.executable, str(EXAMPLES / "pytorch_arrow.py"), "--dataset", "lake.training.samples",
+                       "--version", "7", "--column", "id", "--workers", "0", "--checkpoint-dir", self.folder.name]
+                result = subprocess.run(cmd + (["--resume"] if resume else []), env=process_env,
+                                        capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if resume:
+                    self.assertEqual(result.stdout, "")
+            self.assertEqual(self.flight.calls, 2)
+        self.assertEqual(sorted((event[2]["start"], event[2]["stop"]) for event in self.rest.events
+                                if event[:2] == ("POST", "/v1/training-datasets/open-range")),
+                         [(0, 8), (8, 16)])
 
     def test_restart_requires_existing_exact_topology(self):
         layout = RankLayout(0, 2, 2)

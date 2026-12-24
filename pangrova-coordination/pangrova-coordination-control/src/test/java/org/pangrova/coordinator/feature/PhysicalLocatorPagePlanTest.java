@@ -357,6 +357,107 @@ class PhysicalLocatorPagePlanTest {
     }
 
     @Test
+    void typedMaterializedQualificationNeverBorrowsOrdinaryEvidenceOrAnotherInventory() {
+        String artifact = "1".repeat(64);
+        var formats = Set.of(Set.of(org.pangrova.connector.api.enums.ConnectorFormat.ICEBERG));
+        var typed = new DatasetPhysicalServingPolicy.Qualification(artifact, "2".repeat(64), "3".repeat(64), formats);
+        var old = new DatasetPhysicalServingPolicy.Qualification(artifact, "4".repeat(64), "5".repeat(64), formats);
+        var one = List.of(new TrainingDatasetStatementService.SourceVersion("lake.db.docs", "ICEBERG", "7"));
+        var absent = DatasetPhysicalServingPolicy.unavailable().withQualifiedSingletonTerminalExport(artifact, old);
+        assertThat(absent.typedMaterializedEnabled()).isFalse();
+        assertThat(absent.typedMaterializedInventory(one)).isEmpty();
+        var policy = absent.withQualifiedTypedMaterialized(artifact, typed);
+        assertThat(policy.typedMaterializedInventory(one)).contains(typed.nativeInventorySha256());
+        assertThat(policy.terminalExportInventory(one)).contains(old.nativeInventorySha256());
+        assertThat(policy.publicMaterializedInventory(one)).isEmpty();
+        assertThat(policy.typedMaterializedInventory(List.of(one.get(0), one.get(0)))).isEmpty();
+        assertThat(policy.typedMaterializedInventory(List.of(
+                new TrainingDatasetStatementService.SourceVersion("lake.db.docs", "LANCE", "7")))).isEmpty();
+        assertThatThrownBy(() -> absent.withQualifiedTypedMaterialized(artifact, old))
+                .hasMessageContaining("independent release");
+        assertThatThrownBy(() -> absent.withQualifiedTypedMaterialized("6".repeat(64), typed))
+                .hasMessageContaining("same-release");
+    }
+
+    @Test
+    void typedIndependentTargetCannotBorrowLegacyCohortOrGrantLegacyOutput() {
+        String artifact = "1".repeat(64);
+        var format = org.pangrova.connector.api.enums.ConnectorFormat.ICEBERG;
+        var one = List.of(new TrainingDatasetStatementService.SourceVersion("lake.db.docs", "ICEBERG", "7"));
+        var base = DatasetPhysicalServingPolicy.unavailable();
+        var legacy = new DatasetPhysicalServingPolicy.Qualification(artifact, "2".repeat(64),
+                "3".repeat(64), Set.of(Set.of(format)));
+        var paired = new DatasetPhysicalServingPolicy.Qualification(artifact, "4".repeat(64),
+                "5".repeat(64), Set.of(), Set.of(format));
+        assertThat(base.withQualifiedTypedMaterialized(artifact, legacy).typedIndependentS3Inventory(one)).isEmpty();
+        var policy = base.withQualifiedTypedMaterialized(artifact, paired);
+        assertThat(policy.typedIndependentS3Inventory(one)).contains("5".repeat(64));
+        assertThat(policy.typedMaterializedInventory(one)).isEmpty();
+        assertThat(policy.typedIndependentS3Inventory(List.of(one.get(0), one.get(0)))).isEmpty();
+        assertThat(policy.typedIndependentS3Inventory(List.of(new TrainingDatasetStatementService.SourceVersion(
+                "lake.db.docs", "LANCE", "7")))).isEmpty();
+        assertThatThrownBy(() -> base.withQualifiedSingletonTerminalExport(artifact, paired))
+                .hasMessageContaining("another role");
+    }
+
+    @Test
+    void independentOssTargetOnlyAdmitsItsExactSignedWorkerCohort() {
+        String artifact = "1".repeat(64);
+        var format = org.pangrova.connector.api.enums.ConnectorFormat.ICEBERG;
+        var one = List.of(new TrainingDatasetStatementService.SourceVersion("lake.db.docs", "ICEBERG", "7"));
+        var proof = new DatasetPhysicalServingPolicy.Qualification(artifact, "2".repeat(64), "3".repeat(64),
+                Set.of(), Set.of(), java.util.Map.of(format, Set.of("worker-a", "worker-b")));
+        var policy = DatasetPhysicalServingPolicy.unavailable().withQualifiedTypedMaterialized(artifact, proof);
+        assertThat(policy.typedIndependentOssInventory(one)).contains("3".repeat(64));
+        assertThat(policy.typedIndependentOssWorkers(one)).containsExactlyInAnyOrder("worker-a", "worker-b");
+        assertThat(policy.typedIndependentS3Inventory(one)).isEmpty();
+        assertThat(policy.typedMaterializedInventory(one)).isEmpty();
+        assertThat(policy.typedIndependentOssWorkers(List.of(new TrainingDatasetStatementService.SourceVersion(
+                "lake.db.docs", "LANCE", "7")))).isEmpty();
+        assertThat(policy.typedIndependentOssWorkers(List.of(one.get(0), one.get(0)))).isEmpty();
+    }
+
+    @Test
+    void signedPhysicalIcebergOssSourceDoesNotQualifyAnyOtherProviderPair() {
+        var format = org.pangrova.connector.api.enums.ConnectorFormat.ICEBERG;
+        String artifact = "1".repeat(64);
+        var proof = new DatasetPhysicalServingPolicy.Qualification(artifact, "2".repeat(64), "3".repeat(64),
+                Set.of(), Set.of(), java.util.Map.of(), Set.of("source-worker"));
+        var policy = DatasetPhysicalServingPolicy.unavailable().withQualifiedTypedMaterialized(artifact, proof);
+        var one = List.of(new TrainingDatasetStatementService.SourceVersion("lake.db.docs", format.formatName(), "7"));
+        assertThat(policy.typedIcebergOssInventory(one)).contains("3".repeat(64));
+        assertThat(policy.typedIcebergOssWorkers(one)).containsExactly("source-worker");
+        assertThat(policy.typedIndependentOssInventory(one)).isEmpty();
+        assertThat(policy.typedIndependentS3Inventory(one)).isEmpty();
+        assertThat(policy.typedMaterializedInventory(one)).isEmpty();
+        assertThat(policy.typedIcebergOssInventory(List.of(new TrainingDatasetStatementService.SourceVersion(
+                "lake.db.docs", "PAIMON", "7")))).isEmpty();
+    }
+
+    @Test
+    void observedTypedCandidateIsNotSignedPublicMaterialization() {
+        String artifact = "1".repeat(64);
+        String inventory = "3".repeat(64);
+        var format = org.pangrova.connector.api.enums.ConnectorFormat.ICEBERG;
+        var base = DatasetPhysicalServingPolicy.unavailable();
+        var observed = base.withObservedTypedCandidate(artifact, inventory, Set.of(format));
+        var source = List.of(new TrainingDatasetStatementService.SourceVersion("lake.db.docs", "ICEBERG", "7"));
+        assertThat(observed.observedTypedInventory()).contains(inventory);
+        assertThat(observed.matchesObservedTypedCandidate(inventory, "ICEBERG")).isTrue();
+        assertThat(observed.matchesObservedTypedCandidate("4".repeat(64), "ICEBERG")).isFalse();
+        assertThat(observed.matchesObservedTypedCandidate(inventory, "LANCE")).isFalse();
+        assertThat(observed.typedMaterializedEnabled()).isFalse();
+        assertThat(observed.typedMaterializedInventory(source)).isEmpty();
+        var signed = new DatasetPhysicalServingPolicy.Qualification(artifact, "2".repeat(64), inventory,
+                Set.of(Set.of(format)));
+        assertThatThrownBy(() -> observed.withQualifiedTypedMaterialized(artifact, signed))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> base.withQualifiedTypedMaterialized(artifact, signed)
+                .withObservedTypedCandidate(artifact, inventory, Set.of(format)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void publicMaterializedReleaseUsesIndependentComputeTerminalAndReadEvidence() {
         var sources = List.of(new TrainingDatasetStatementService.SourceVersion("lake.raw.events", "PAIMON", "4"),
                 new TrainingDatasetStatementService.SourceVersion("media.raw.events", "LANCE", "7"));

@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.coordinator.query.statement.StatementTestSessions;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -117,7 +118,8 @@ class NativeInitialIndexRecoveryIntegrationTest {
             registry.register(new CatalogDescriptor("cat", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
                     Map.of(), "", Set.of(TENANT)));
             var pins = new org.pangrova.connector.iceberg.IcebergMetadata(catalog, "cat")
-                    .getIndexSupport().orElseThrow().getSnapshotPinProvider().orElseThrow();
+                            .getScopedIndexSupport(StatementTestSessions.connector("cat", "db"))
+                            .orElseThrow().getSnapshotPinProvider().orElseThrow();
             try {
                 String pinPrincipal = "builder";
                 if (evidence == InitialEvidence.REVOKED_PIN_WITH_REGISTRATION) {

@@ -141,6 +141,13 @@ final class LeafStageDispatcher {
 
     java.util.function.Supplier<List<DAGDispatchEngine.PartitionDispatch>> prepareLeafDispatch(
             LeafDispatch input, DurablePartitionRequest.StageRequestPlan durablePlan, boolean allowCapacityDeferral) {
+        var temporal = org.pangrova.protocol.substrait.TemporalResourceAdmission.sections(
+                parseTemporalPlan(input.boundPlan().planBytes()));
+        if (!temporal.isEmpty()) {
+            var edge = input.dag().findDownstreamEdge(input.plan().stageId());
+            org.pangrova.protocol.substrait.TemporalResourceAdmission.requirePublication(
+                    remoteShuffle, localShuffle, edge != null && edge.requireComplete());
+        }
         if (input.planEpoch() <= 0) {
             throw new IllegalArgumentException("planEpoch must be positive");
         }
@@ -157,6 +164,14 @@ final class LeafStageDispatcher {
         return () -> dispatchPrepared(input, prepared, allowCapacityDeferral);
     }
 
+    private static io.substrait.proto.Plan parseTemporalPlan(byte[] bytes) {
+        try {
+            return org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(bytes);
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed canonical stage plan", malformed);
+        }
+    }
+
     private List<DAGDispatchEngine.PartitionDispatch> dispatchPrepared(
             LeafDispatch input, PreparedDispatch prepared, boolean allowCapacityDeferral) {
         List<DAGDispatchEngine.PartitionDispatch> dispatches = new ArrayList<>();
@@ -171,7 +186,7 @@ final class LeafStageDispatcher {
         for (int first = 0; first < prepared.taskCount();) {
             int last = first + Math.min(QueryStateJournal.MAX_TASK_ISSUANCE_BATCH, prepared.taskCount() - first);
             var taskBindings = prepared.hasArtifacts()
-                    ? materializeArtifactBindings(input.session().tenantId(), templates,
+                    ? materializeArtifactBindings(input.execution(), templates,
                             prepared.partitionedSplits().subList(first, last))
                     : java.util.Collections.nCopies(last - first, templates);
             dispatchPreparedWindow(input, prepared, dispatches, first, last, taskBindings, allowCapacityDeferral);
@@ -597,6 +612,17 @@ final class LeafStageDispatcher {
             return Optional.of(worker -> retainedReadPlacement.supportsIcebergEqualityRead(
                     original, input.session().tenantId(), worker));
         }
+        if (splits.stream().anyMatch(org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec::isCandidate)) {
+            if (input.writeConfig() != null || input.indexReadWorker().isPresent()
+                    || !input.boundPlan().operatorBindings().isEmpty()
+                    || !(input.execution() instanceof StageExecutionContext.Live)
+                    || splits.stream().anyMatch(split ->
+                            !org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec.isCandidate(split))) {
+                throw new IllegalArgumentException("Original extent requires a separate ordinary selected stage");
+            }
+            return Optional.of(worker -> splits.stream().allMatch(split ->
+                    retainedReadPlacement.supportsExtentRead(split, input.session().tenantId(), worker)));
+        }
         if (splits.stream().anyMatch(org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract::isCandidate)) {
             if (input.writeConfig() != null || input.indexReadWorker().isPresent()
                     || !input.boundPlan().operatorBindings().isEmpty()
@@ -684,16 +710,19 @@ final class LeafStageDispatcher {
 
     private Optional<java.util.function.Predicate<WorkerInfo>> nativeIndexPlacement(
             LeafDispatch input, List<OperatorBinding> bindings) {
-        if (bindings.stream().flatMap(binding -> binding.getArtifactsList().stream())
-                .noneMatch(org.pangrova.protocol.v2.ArtifactBinding::hasOriginalIndexStorage)) {
-            return Optional.empty();
-        }
+        boolean index = bindings.stream().flatMap(binding -> binding.getArtifactsList().stream())
+                .anyMatch(org.pangrova.protocol.v2.ArtifactBinding::hasOriginalIndexStorage);
+        boolean generated = bindings.stream().anyMatch(
+                org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement::requiresRole);
+        if (!index && !generated) return Optional.empty();
         if (input.writeConfig() != null || input.indexReadWorker().isPresent()
                 || input.synchronousInsert().isPresent()) {
-            throw new IllegalArgumentException("Native index retrieval cannot borrow another task's placement");
+            throw new IllegalArgumentException("Versioned artifact retrieval cannot borrow another task's placement");
         }
         return Optional.of(worker ->
-                retainedReadPlacement.supportsNativeIndexRead(input.session().tenantId(), bindings, worker));
+                (!index || retainedReadPlacement.supportsNativeIndexRead(input.session().tenantId(), bindings, worker))
+                && (!generated || retainedReadPlacement.supportsGeneratedValuesRead(
+                        input.session().tenantId(), bindings, worker)));
     }
 
     private Optional<java.util.function.Predicate<WorkerInfo>> originalOssReplacement(LeafDispatch input) {
@@ -777,11 +806,14 @@ final class LeafStageDispatcher {
         boolean lanceOssRead = taskSplits.stream().anyMatch(split ->
                 org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract.isCandidate(split)
                         || org.pangrova.protocol.catalog.ExternalLanceReadQualification.isCandidate(split));
-        if (lanceOssRead && !retainedFormatPlacement(input, prepared, partition).orElseThrow().test(selectedWorker)) {
+        boolean extentRead = taskSplits.stream().anyMatch(
+                org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec::isCandidate);
+        if ((lanceOssRead || extentRead)
+                && !retainedFormatPlacement(input, prepared, partition).orElseThrow().test(selectedWorker)) {
             throw new IllegalStateException("Original OSS target Worker is no longer qualified");
         }
-        var grant = lanceOssRead ? limit.toBuilder().clearObjectStoreWriteBytes().build() : limit;
-        return stampMaterialization(input.execution(), TaskRequestFactory.buildLeafTaskRequest(
+        var grant = lanceOssRead || extentRead ? limit.toBuilder().clearObjectStoreWriteBytes().build() : limit;
+        var result = stampMaterialization(input.execution(), TaskRequestFactory.buildLeafTaskRequest(
                 new TaskRequestFactory.LeafTask(
                         input.execution(), prepared.stagePlan(),
                         new TaskStage(input.plan().stageId(), TaskPurpose.valueOf(input.plan().taskType())),
@@ -792,6 +824,10 @@ final class LeafStageDispatcher {
                         attempt, taskBindings,
                         shuffleHandle(input.dag(), input.plan().stageId()),
                         resultColumnTypes(input, taskSplits)), input.buildKeyOrdinals()));
+        if (extentRead) {
+            org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec.requireTask(result.taskRequest());
+        }
+        return result;
     }
 
     private static List<ResultColumnLogicalType> resultColumnTypes(LeafDispatch input, List<DataSplit> taskSplits) {
@@ -878,11 +914,15 @@ final class LeafStageDispatcher {
     }
 
     private List<List<OperatorBinding>> materializeArtifactBindings(
-            String tenantId, List<OperatorBinding> bindings, List<List<DataSplit>> taskSplits) {
+            StageExecutionContext execution, List<OperatorBinding> bindings, List<List<DataSplit>> taskSplits) {
         if (artifactBindingResolver == null) {
             throw new IllegalStateException("artifact retrieval plan has no durable metadata resolver");
         }
-        return artifactBindingResolver.materializeForTasks(tenantId, bindings, taskSplits).stream()
+        var anchor = execution instanceof StageExecutionContext.Live live
+                ? live.queryAnchor().map(value -> new PublishedGenerationBindingResolver.LiveRead(
+                        value, live.principal()))
+                : Optional.<PublishedGenerationBindingResolver.LiveRead>empty();
+        return artifactBindingResolver.materializeForTasks(execution.tenantId(), anchor, bindings, taskSplits).stream()
                 .map(GenerationPartitionResources::bind).toList();
     }
 

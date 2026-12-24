@@ -4,6 +4,11 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.NativeDatasetScanPage;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.connector.api.metadata.OriginalInputDefinitionScope;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 
 import java.security.MessageDigest;
 import java.util.Arrays;
@@ -29,19 +34,25 @@ final class LanceSnapshotResolver {
 
     record Selection(LanceTableHandle table,
             Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> publication,
-            Optional<NativeDatasetScanPage> firstPage) {
+            Optional<NativeDatasetScanPage> firstPage, boolean extent) {
         Selection {
             Objects.requireNonNull(table, "table");
             Objects.requireNonNull(publication, "publication");
             Objects.requireNonNull(firstPage, "firstPage");
-            if (publication.isEmpty() && firstPage.isPresent()) {
+            if (publication.isEmpty() && (firstPage.isPresent() || extent)) {
                 throw new IllegalArgumentException("A first manifest page requires an accepted publication");
             }
         }
 
         Selection(LanceTableHandle table,
                 Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> publication) {
-            this(table, publication, Optional.empty());
+            this(table, publication, Optional.empty(), false);
+        }
+
+        Selection(LanceTableHandle table,
+                Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> publication,
+                Optional<NativeDatasetScanPage> firstPage) {
+            this(table, publication, firstPage, false);
         }
 
         long workUnits() {
@@ -129,8 +140,12 @@ final class LanceSnapshotResolver {
         }
         var historical = selection.table();
         var evidence = selection.publication().orElseThrow();
-        var page = control.orElseThrow(() -> new IllegalStateException("Lance snapshot requires Native control"))
-                .scanPartitions(session, evidence, OptionalLong.empty(), 1, budget);
+        var nativeControl = control.orElseThrow(
+                () -> new IllegalStateException("Lance snapshot requires Native control"));
+        var page = selection.extent()
+                ? nativeControl.scanOriginalExtentPartitions(session, key(historical), evidence,
+                        OptionalLong.empty(), 1, budget)
+                : nativeControl.scanPartitions(session, evidence, OptionalLong.empty(), 1, budget);
         if (page.version() != historical.version()
                 || !MessageDigest.isEqual(page.schemaFingerprint(), historical.schemaFence())
                 || !MessageDigest.isEqual(page.manifestSha256(), evidence.manifestSha256())) {
@@ -140,7 +155,7 @@ final class LanceSnapshotResolver {
         budget.check(0);
         // The first exact immutable page is useful to split enumeration too.
         // Keep the validated probe instead of requesting it again from the start.
-        return new Selection(historical, selection.publication(), Optional.of(page));
+        return new Selection(historical, selection.publication(), Optional.of(page), selection.extent());
     }
 
     record DeclaredSelection(Selection selection, NativeDatasetControlPlane.RetainedReadWorker worker) {}
@@ -151,10 +166,14 @@ final class LanceSnapshotResolver {
             return Optional.empty();
         }
         budget.check(0);
-        var exact = exactCatalogSelection(session, selector);
+        var typed = typedExtentSelection(session, selector);
+        var exact = typed.orElseGet(() -> exactLegacyCatalogSelection(session, selector));
         if (LanceRealtimeTableDeclaration.declared(exact.table().properties())) return Optional.empty();
-        var worker = exact.publication()
-                .flatMap(publication -> control.orElseThrow().retainedPartitionDeclarationWorker(session, publication));
+        var worker = typed.isPresent()
+                ? control.orElseThrow().retainedExtentDeclarationWorker(session, key(exact.table()),
+                        exact.publication().orElseThrow(), exact.table().tableIdentity().orElseThrow())
+                : exact.publication().flatMap(publication ->
+                        control.orElseThrow().retainedPartitionDeclarationWorker(session, publication));
         budget.check(0);
         return worker.map(target -> new DeclaredSelection(exact, target));
     }
@@ -165,15 +184,19 @@ final class LanceSnapshotResolver {
             org.pangrova.connector.api.index.SnapshotPinOwner owner, SplitPlanningBudget budget) {
         if (!owner.isTrainingDataset() || !selector.datasetUri().startsWith("oss://")) return Optional.empty();
         budget.check(0);
-        var exact = exactCatalogSelection(session, selector);
+        var typed = typedExtentSelection(session, selector);
+        var exact = typed.orElseGet(() -> exactLegacyCatalogSelection(session, selector));
         if (exact.publication().isEmpty() || LanceRealtimeTableDeclaration.declared(exact.table().properties())) {
             return Optional.empty();
         }
         var source = exact.publication().orElseThrow();
-        var key = new org.pangrova.connector.api.metadata.SourceTableKey(
-                exact.table().tenantId(), exact.table().table());
+        var key = key(exact.table());
+        var typedWorker = typed.map(ignored -> control.orElseThrow().retainedExtentDeclarationWorker(
+                session, key, source, exact.table().tableIdentity().orElseThrow())
+                .orElseThrow(() -> new IllegalStateException("Original typed retained partition Worker unavailable")));
         return control.flatMap(nativeControl -> nativeControl.openRetainedPartitionCursor(session, key, owner, source))
                 .map(cursor -> {
+                    typedWorker.ifPresent(cursor::requireWorker);
                     var page = cursor.page(OptionalLong.empty(), 1, budget);
                     if (page.version() != exact.table().version()
                             || !MessageDigest.isEqual(page.schemaFingerprint(), exact.table().schemaFence())
@@ -183,8 +206,48 @@ final class LanceSnapshotResolver {
                     requireFirstPage(exact.table(), page);
                     budget.check(page.totalPartitions());
                     return new HeldSelection(
-                            new Selection(exact.table(), exact.publication(), Optional.of(page)), cursor);
+                            new Selection(exact.table(), exact.publication(), Optional.of(page), exact.extent()),
+                            cursor);
                 });
+    }
+
+    /** Direct SQL proves its exact typed source from metadata before the ordinary scan or OSS legacy definition. */
+    Optional<Selection> originalTypedBlobReadSelection(ConnectorSession session, LanceTableHandle table, long version) {
+        if (version <= 0 || !LanceManagedBlobDeclaration.declared(table.properties())) return Optional.empty();
+        LanceOriginalInputDefinitions.require(session, table.catalog(), table.tenantId(), table.table());
+        return typedExtentSelection(session,
+                (LanceTableHandle) table.withTimeTravelSnapshot(Long.toString(version)));
+    }
+
+    private Optional<Selection> typedExtentSelection(ConnectorSession session, LanceTableHandle selector) {
+        if (selector.version() <= 0
+                || !(selector.datasetUri().startsWith("oss://") || selector.datasetUri().startsWith("s3://"))
+                || !LanceManagedBlobDeclaration.declared(selector.properties())
+                || !(store.get().retentionAuthority() instanceof SourceExactClosureAuthority exact)) {
+            return Optional.empty();
+        }
+        requireSelectorScope(session, selector);
+        var query = session.getQueryAuthority().filter(owner -> !owner.isClosed());
+        if (query.isEmpty()) return Optional.empty();
+        var scope = new OriginalInputDefinitionScope(query.orElseThrow().queryId(), selector.tenantId(),
+                new QualifiedTableName(selector.catalog(), selector.table().schema(), selector.table().table()));
+        // The generic historical snapshot uses the ordinary S3 scope resolver. Observe the actual
+        // typed OSS accepted publication first; never try a legacy snapshot for a known extent.
+        return exact.retainedExtentTrainingDeclaration(scope, selector.version(),
+                selector.tableIdentity().orElseThrow()).map(held -> {
+                    var source = held.snapshot();
+                    var historical = LanceCatalogStore.decode(source.table());
+                    requireHistoricalIdentity(historical, selector);
+                    if (!historical.tableIdentity().equals(selector.tableIdentity())
+                            || !SourceRetentionIdentity.from(source.reference()).equals(held.closure().publication())) {
+                        throw new IllegalStateException("Typed retained partition differs from its exact history");
+                    }
+                    return new Selection(historical, Optional.of(source.reference()), Optional.empty(), true);
+                });
+    }
+
+    private static SourceTableKey key(LanceTableHandle table) {
+        return new SourceTableKey(table.tenantId(), table.table());
     }
 
     static void requireFirstPage(LanceTableHandle table, NativeDatasetScanPage page) {
@@ -263,10 +326,18 @@ final class LanceSnapshotResolver {
     }
 
     private Selection exactCatalogSelection(ConnectorSession session, LanceTableHandle selector) {
+        return typedExtentSelection(session, selector).orElseGet(() -> exactLegacyCatalogSelection(session, selector));
+    }
+
+    private void requireSelectorScope(ConnectorSession session, LanceTableHandle selector) {
         if (!catalog.equals(selector.catalog()) || !selector.datasetUri().startsWith(warehouse + "/")) {
             throw new IllegalArgumentException("Lance snapshot belongs to another catalog or warehouse");
         }
         LanceSessionIdentity.requireTenant(session, selector.tenantId());
+    }
+
+    private Selection exactLegacyCatalogSelection(ConnectorSession session, LanceTableHandle selector) {
+        requireSelectorScope(session, selector);
         var authority = store.get();
         if (selector.datasetUri().startsWith("oss://") && selector.supportsStableRowUpdate()) {
             var admitted = currentOssMutationTarget(session, selector.table());

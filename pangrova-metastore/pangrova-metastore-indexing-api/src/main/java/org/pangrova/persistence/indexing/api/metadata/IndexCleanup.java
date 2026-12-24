@@ -94,13 +94,19 @@ public interface IndexCleanup {
         return false;
     }
 
-    /** Empty Optional means the original retirement is not currently eligible. */
+    /** Discover only; the exact page still needs original route authorization and a durable reclaim handoff. */
     default Optional<List<NativeRetiredOutput>> readPendingNativeOutputs(NativeRetiredPublication publication,
             int limit, Runnable requireCurrent) {
         return Optional.empty();
     }
 
-    /** Record a complete current page; no provider access takes place in the database transaction. */
+    /** Reserve the exact current output page after route authorization. This is not a provider absence receipt. */
+    default boolean reserveNativeOutputReclaim(NativeRetiredPublication publication, int limit,
+            List<NativeRetiredOutput> outputs, Runnable requireCurrent) {
+        return false;
+    }
+
+    /** Record a complete reserved current page; no provider access takes place in the database transaction. */
     default boolean recordNativeOutputAbsence(NativeRetiredPublication publication, int limit,
             List<NativeOutputAbsence> observations, Instant now, Runnable requireCurrent) {
         return false;

@@ -1,6 +1,7 @@
 package org.pangrova.execution.authority;
 
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import java.util.Optional;
 import org.pangrova.generation.api.page.GenerationLease;
 import org.pangrova.generation.api.execution.GenerationExecutionOwner;
@@ -32,18 +33,29 @@ public sealed interface StageExecutionContext permits StageExecutionContext.Live
     }
 
     record Live(QuerySession session, Optional<MaterializationScanScope> materializationScan,
-            Optional<OriginalSdkWritePlan> sdkWrite)
+            Optional<OriginalSdkWritePlan> sdkWrite, Optional<ExecutionAnchor> queryAnchor)
             implements StageExecutionContext {
         public Live {
             Objects.requireNonNull(session, "session");
             Objects.requireNonNull(materializationScan, "materializationScan");
             Objects.requireNonNull(sdkWrite, "sdkWrite");
+            Objects.requireNonNull(queryAnchor, "queryAnchor");
+            queryAnchor.ifPresent(anchor -> {
+                if (!session.queryId().equals(anchor.executionId()) || session.userIdentity() == null) {
+                    throw new IllegalArgumentException("Live query anchor differs from its authenticated session");
+                }
+            });
             if (materializationScan.isPresent() && sdkWrite.isPresent()) {
                 throw new IllegalArgumentException("Ordinary SDK writes cannot carry a materialization grant");
             }
             sdkWrite.ifPresent(plan -> plan.requireQuery(session.queryId(), session.tenantId()));
             materializationScan.ifPresent(scope -> scope.requireSession(session));
         }
+        public Live(QuerySession session, Optional<MaterializationScanScope> materializationScan,
+                Optional<OriginalSdkWritePlan> sdkWrite) {
+            this(session, materializationScan, sdkWrite, Optional.empty());
+        }
+
         public Live(QuerySession session, Optional<MaterializationScanScope> materializationScan) {
             this(session, materializationScan, Optional.empty());
         }

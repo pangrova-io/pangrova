@@ -1,4 +1,5 @@
 #include <type_traits>
+#include "lance/LanceClosureProfile.h"
 #include "lance/LanceDatasetPublication.h"
 #include "lance/RetainedBlobWindowPlan.h"
 #include "lance/LanceBlobCandidateVersion.h"
@@ -597,6 +598,9 @@ proto::DatasetPlanPartitionReadResult LanceDatasetPublication::planPartitionRead
       canonical(partition.physical_schema_sha256()) == canonical(accepted.physical_schema_sha256()),
       "Partition read planning requires its exact accepted catalog membership");
   const auto& receipts = partition.exact_read_receipts();
+  const bool typedScalar = !blob && pangrova::lance::closure_profile::extentScalarPartition(partition, false);
+  require(pangrova::lance::closure_profile::legacy(partition) || typedScalar,
+      "Extent-pack partition requires the original qualified scalar planning route");
   require(receipts.has_manifest() && receipts.objects_size() == 0 && receipts.physical_projection_size() == 0 &&
       text(receipts.manifest().relative_path()) &&
       receipts.manifest().relative_path() == accepted.manifest_relative_path() &&
@@ -621,7 +625,7 @@ proto::DatasetPlanPartitionReadResult LanceDatasetPublication::planPartitionRead
         [](const uint8_t* input, size_t len, LanceCJoinedReadOwner* owners, size_t count, LanceCBuffer* output) {
           if (count != 1) return int32_t{-1};
           return lance_ffi_plan_oss_selected_manifest_from_joined(input, len, owners, output);
-        });
+        }, nullptr, typedScalar);
     parsed = result.ParseFromString(response);
   } else if (request.has_original_oss_blob_owner()) {
     const auto& owner = request.original_oss_blob_owner();
@@ -685,6 +689,7 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
       request.page_size() > 0 && request.page_size() <= 256 && checksum(request.physical_schema_sha256()),
       "Dataset scan requires a bounded immutable manifest partition request");
   const auto& accepted = request.accepted_snapshot();
+  require(pangrova::lance::closure_profile::legacy(accepted), "Extent-pack snapshot requires a qualified original reader");
   require(request.has_accepted_snapshot() && canonical(accepted.catalog()) == canonical(request.catalog()) &&
       accepted.tenant_id() == request.security().tenant_id() && accepted.dataset_uri() == request.dataset_uri() &&
       accepted.version() == request.version() && accepted.table_generation() > 0 && text(accepted.table_id()) &&
@@ -720,6 +725,7 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
   if (request.has_delete_selection()) {
     const auto& selection = request.delete_selection();
     const auto& receipts = selection.receipts();
+    require(pangrova::lance::closure_profile::legacy(receipts), "Extent-pack receipts require a qualified original reader");
     require((selection.all_visible() || (selection.has_bigint_equality() &&
                 text(selection.bigint_equality().field_name()))) &&
             canonical(receipts.manifest()) == canonical(request.retained_manifest()) &&
@@ -1120,6 +1126,9 @@ void validateBlobSelection(const Request& request) {
   validateDeadline(request.deadline_epoch_ms());
   const auto& selection = request.selection();
   const auto& accepted = selection.accepted_snapshot();
+  const bool extent = pangrova::lance::closure_profile::extentSelection(selection);
+  require(pangrova::lance::closure_profile::legacy(selection) || extent,
+      "Extent-pack Blob selection requires a qualified original reader");
   const bool oss = accepted.dataset_uri().starts_with("oss://");
   require(oss == request.has_original_oss_blob_target(),
       "Original OSS Blob requires its independent registered read target");
@@ -1135,12 +1144,12 @@ void validateBlobSelection(const Request& request) {
       accepted.version() > 0 && accepted.exact_revision_scope_sha256().size() == 32 &&
       text(request.execution_id()) && selection.field_id() >= 0 &&
       selection.descriptor_objects_size() > 0 && selection.descriptor_objects_size() <= 3 &&
-      selection.complete_data_objects() >= static_cast<uint64_t>(selection.descriptor_objects_size()) &&
+      (extent || selection.complete_data_objects() >= static_cast<uint64_t>(selection.descriptor_objects_size())) &&
       selection.metadata_budget_bytes() > 0 && selection.metadata_budget_bytes() <= 64 * 1024 * 1024 &&
       selection.decoded_byte_budget() > 0 && selection.decoded_byte_budget() <= 64 * 1024 * 1024 &&
       selection.object_read_budget_bytes() > 0 && selection.object_read_budget_bytes() <= 128 * 1024 * 1024 &&
       checksum(selection.semantic_schema_sha256()) && checksum(selection.selected_membership_sha256()) &&
-      checksum(selection.complete_membership_sha256()),
+      (extent || checksum(selection.complete_membership_sha256())),
       "Blob command requires its exact original selected retained scope");
 }
 
@@ -1205,8 +1214,11 @@ Result ossBlobCommand(const Request& request, const std::string& storageBinding,
   const auto& selection = request.selection();
   const auto members = blobReadRoster(selection, payload);
   const auto bytes = canonical(request);
-  const auto response = runQualifiedOssBlobRead(selection.accepted_snapshot(), members, request.security(),
-      request.deadline_epoch_ms(), selection.object_read_budget_bytes(), bytes, sha256(bytes), storageBinding, call);
+  const auto response = pangrova::lance::closure_profile::extentSelection(selection)
+      ? runQualifiedOssExtentBlobRead(selection.accepted_snapshot(), members, request.security(),
+          request.deadline_epoch_ms(), selection.object_read_budget_bytes(), bytes, sha256(bytes), storageBinding, call, false)
+      : runQualifiedOssBlobRead(selection.accepted_snapshot(), members, request.security(),
+          request.deadline_epoch_ms(), selection.object_read_budget_bytes(), bytes, sha256(bytes), storageBinding, call);
   Result result;
   require(result.ParseFromString(response), "Original OSS Blob returned an invalid bounded result");
   validateKnownFields(result);
@@ -1221,6 +1233,9 @@ Result joinedRetainedBlobCommand(const Request& request, const std::string& stor
   proto::ObjectStoreExecutionBinding storage;
   const auto& selection = request.selection();
   const auto& accepted = selection.accepted_snapshot();
+  const bool extent = pangrova::lance::closure_profile::extentSelection(selection);
+  require(pangrova::lance::closure_profile::legacy(selection) || extent,
+      "Extent-pack Blob selection requires a qualified original reader");
   const bool oss = request.has_original_oss_blob_target();
   require(live && !live->stopped() && live->tenantId() == accepted.tenant_id() &&
       storage.ParseFromString(storageBinding) && storage.has_oss() == oss && storage.has_s3() != oss,
@@ -1228,9 +1243,11 @@ Result joinedRetainedBlobCommand(const Request& request, const std::string& stor
   const auto members = blobReadRoster(selection, payload);
   if (oss) {
     const auto bytes = canonical(request);
-    const auto response = runQualifiedOssBlobResultRead(accepted, members, request.security(),
-        request.deadline_epoch_ms(), selection.object_read_budget_bytes(), bytes, sha256(bytes),
-        storageBinding, call, live);
+    const auto response = extent
+        ? runQualifiedOssExtentBlobRead(accepted, members, request.security(), request.deadline_epoch_ms(),
+            selection.object_read_budget_bytes(), bytes, sha256(bytes), storageBinding, call, false, live, true)
+        : runQualifiedOssBlobResultRead(accepted, members, request.security(),
+            request.deadline_epoch_ms(), selection.object_read_budget_bytes(), bytes, sha256(bytes), storageBinding, call, live);
     Result result;
     require(result.ParseFromString(response), "Retained OSS Blob returned an invalid bounded result");
     validateKnownFields(result);
@@ -1282,6 +1299,102 @@ void validateBlobReadResult(const proto::LanceBlobReadRequest& request, const pr
 }
 } // namespace
 
+proto::LanceBlobExtentProofResult LanceDatasetPublication::proveBlobExtent(
+    const proto::LanceBlobExtentProofRequest& request, const std::string& storageBinding) {
+  validateKnownFields(request);
+  validateCatalog(request.catalog());
+  validateSecurity(request.security());
+  validateDeadline(request.deadline_epoch_ms());
+  const bool manifestMode = request.has_manifest_plan();
+  const bool dependencies = request.successor_dependencies();
+  require(request.has_current() && request.current().has_snapshot() && request.current().has_root() &&
+      (manifestMode ? !dependencies && !request.current().has_pack() && request.ancestors_size() == 0 &&
+                          request.relative_path().empty()
+                    : request.current().has_pack() && request.ancestors_size() <= 128 &&
+                          (dependencies ? request.relative_path().empty() : text(request.relative_path(), 1024))) &&
+      text(request.execution_id()) && request.has_execution_owner() && request.control_epoch() > 0 &&
+      request.extent_role_sha256().size() == 32,
+      "Original selected extent proof envelope differs");
+  const auto& accepted = request.current().snapshot();
+  const bool oss = accepted.dataset_uri().starts_with("oss://");
+  require(accepted.closure_profile() == proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
+      (oss || accepted.dataset_uri().starts_with("s3://")) && oss == request.has_original_oss_blob_target() &&
+      canonical(accepted.catalog()) == canonical(request.catalog()) && accepted.tenant_id() == request.security().tenant_id() &&
+      accepted.exact_revision_scope_sha256().size() == 32,
+      "Original extent proof requires its exact selected provider scope");
+  if (oss) {
+    const auto& target = request.original_oss_blob_target();
+    require(text(target.worker_id()) && target.has_worker() && text(target.worker().admission_domain_id()) &&
+        text(target.worker().incarnation_id()), "Original OSS extent proof target is incomplete");
+  }
+  std::vector<const proto::LanceReadObjectReceipt*> members;
+  uint64_t total = 0;
+  const auto add = [&](const proto::LanceBlobExtentPackReference& reference) {
+    const auto& snapshot = reference.snapshot();
+    const auto& pack = reference.pack();
+    const auto& root = reference.root();
+    require(reference.has_snapshot() && reference.has_pack() && reference.has_root() && pack.has_revision() &&
+        snapshot.closure_profile() == proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
+        snapshot.dataset_uri() == accepted.dataset_uri() && snapshot.tenant_id() == accepted.tenant_id() &&
+        canonical(snapshot.catalog()) == canonical(accepted.catalog()) &&
+        snapshot.exact_revision_scope_sha256() == accepted.exact_revision_scope_sha256() &&
+        root.version() == snapshot.version() && root.pack_bytes() == pack.revision().size_bytes() &&
+        root.pack_bytes() > 0 && root.pack_bytes() <= 1024 * 1024 &&
+        root.pack_bytes() <= 8 * 1024 * 1024 - total, "Original extent pack cohort exceeds the exact grant");
+    total += root.pack_bytes();
+    members.push_back(&pack);
+  };
+  if (manifestMode) {
+    const auto& mode = request.manifest_plan();
+    const auto& manifest = mode.manifest();
+    require(mode.has_manifest() && manifest.has_revision() &&
+        manifest.relative_path() == accepted.manifest_relative_path() &&
+        manifest.revision().size_bytes() == accepted.size_bytes() && accepted.size_bytes() <= 8 * 1024 * 1024 &&
+        checksum(manifest.content_sha256()) && checksum(accepted.manifest_sha256()) &&
+        manifest.content_sha256().digest() == accepted.manifest_sha256().digest(),
+        "Typed extent manifest mode requires its original exact immutable receipt");
+    members.push_back(&manifest);
+  } else {
+    add(request.current());
+    for (const auto& reference : request.ancestors()) add(reference);
+  }
+  const auto bytes = canonical(request);
+  proto::LanceBlobExtentProofResult result;
+  if (oss) {
+    ensureRuntime();
+    uint64_t consumed = 0;
+    const auto response = runQualifiedOssExtentBlobRead(accepted,members,request.security(),
+        request.deadline_epoch_ms(),8*1024*1024,bytes,sha256(bytes),storageBinding,
+        lance_ffi_blob_extent_proof_from_joined,!manifestMode, {}, false, manifestMode ? &consumed : nullptr);
+    require(result.ParseFromString(response), "Original OSS extent proof returned an invalid envelope");
+    if (manifestMode) {
+      require(result.has_manifest_plan() && result.manifest_plan().has_scan() &&
+          !result.manifest_plan().scan().has_retained_metadata_read_bytes(),
+          "Original OSS extent manifest has no independent joined byte receipt");
+      result.mutable_manifest_plan()->mutable_scan()->set_retained_metadata_read_bytes(consumed);
+    }
+  } else {
+    result = blobCommand<proto::LanceBlobExtentProofRequest,proto::LanceBlobExtentProofResult>(
+        request,storageBinding,lance_ffi_blob_extent_proof);
+  }
+  validateKnownFields(result);
+  require(result.sdk_joined() && equal(sha256(bytes),result.request_sha256()) &&
+      (static_cast<int>(result.has_member()) + static_cast<int>(result.has_prior()) +
+          static_cast<int>(result.absent()) + static_cast<int>(result.has_manifest_plan()) +
+          static_cast<int>(result.dependencies_complete()) == 1) &&
+      result.has_manifest_plan() == manifestMode &&
+      (dependencies ? result.has_prior() || result.dependencies_complete() : !result.dependencies_complete()),
+      "Original extent proof result differs from request");
+  if (manifestMode) {
+    const auto& scan = result.manifest_plan().scan();
+    require(result.manifest_plan().has_scan() && scan.has_retained_metadata_read_bytes() &&
+        scan.retained_metadata_read_bytes() > 0 && scan.retained_metadata_read_bytes() >= accepted.size_bytes() &&
+        scan.retained_metadata_read_bytes() <= 8*1024*1024,
+        "Original extent manifest differs from its actual joined byte grant");
+  }
+  return result;
+}
+
 proto::LanceBlobPlanResult LanceDatasetPublication::planBlob(
     const proto::LanceBlobPlanRequest& request, const std::string& storageBinding) {
   validateBlobSelection(request);
@@ -1298,6 +1411,9 @@ proto::LanceBlobReadResult LanceDatasetPublication::readBlob(
     const proto::LanceBlobReadRequest& request, const std::string& storageBinding) {
   validateBlobSelection(request);
   validateBlobPlan(request.selection(), request.original_plan());
+  require(pangrova::lance::closure_profile::extentSelection(request.selection())
+      ? request.has_payload_member_proof() : !request.has_payload_member_proof(),
+      "Original typed Blob range requires its exact payload proof");
   const auto& descriptor = request.original_plan().blob_descriptor();
   require(!request.original_plan().is_null() && request.has_payload() &&
       request.payload().relative_path() == descriptor.relative_path() &&
@@ -1387,6 +1503,7 @@ std::optional<RetainedBlobWindowValue> LanceDatasetPublication::readRetainedBlob
       equal(sha256(canonical(read.payload())), original.blob_descriptor().retained_receipt_sha256().digest()),
       "External Blob result differs from its original retained receipt");
   *request.mutable_payload() = read.payload();
+  if (read.has_payload_member_proof()) *request.mutable_payload_member_proof() = read.payload_member_proof();
   request.set_range_offset(read.range_offset());
   request.set_range_length(read.range_length());
   validateBlobSelection(request);
@@ -1399,6 +1516,11 @@ std::optional<RetainedBlobWindowValue> LanceDatasetPublication::readRetainedBlob
 proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandidate(
     const proto::LanceBlobCandidateObserveRequest& request, const std::string& storageBinding) {
   validateKnownFields(request);
+  const bool successor = pangrova::lance::closure_profile::extentSuccessorObserver(request);
+  const bool extent = successor || pangrova::lance::closure_profile::firstExtentObserver(request) ||
+      pangrova::lance::closure_profile::extentCreateObserver(request);
+  require(pangrova::lance::closure_profile::legacy(request) || extent,
+      "Extent-pack candidate requires its qualified original observer");
   const auto& stage = request.stage();
   const auto& selection = request.selection();
   const auto& inventory = selection.inventory();
@@ -1430,10 +1552,10 @@ proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandi
       inventory.semantic_schema_sha256().size() == 32 && inventory.blob_field_ids_size() == 1 &&
       inventory.blob_field_ids(0) >= 0 &&
       originalBlobCandidateVersionMatches(inventory.version(), append, baseVersion) &&
-      inventory.rows() > 0 && inventory.rows() <= 4096 &&
+      inventory.rows() > 0 && inventory.rows() <= (successor ? (1ULL << 32) : 4096) &&
       selection.retirement_response_sha256().size() == 32 && selection.metadata_budget_bytes() >= 64 * 1024 &&
       selection.metadata_budget_bytes() <= 8 * 1024 * 1024 && selection.data_and_media_size() > 0 &&
-      selection.data_and_media_size() <= 256 && inventory.members_size() == selection.data_and_media_size() + 2,
+      selection.data_and_media_size() <= 256 && inventory.members_size() == selection.data_and_media_size() + 2 + (selection.has_segment_manifest() ? 1 : 0) + (extent ? 1 : 0),
       "Blob candidate observation requires bounded original retained stage");
   proto::LanceBlobCandidateObserveResult result;
   if (stage.dataset_uri().starts_with("oss://")) {
@@ -1455,7 +1577,10 @@ proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandi
       result.semantic_schema_sha256() == inventory.semantic_schema_sha256() &&
       result.rows() == inventory.rows() && result.field_rows_size() == inventory.blob_field_ids_size() &&
       result.field_rows(0).has_field_id() && result.field_rows(0).field_id() == inventory.blob_field_ids(0) &&
-      result.field_rows(0).rows_sha256().size() == 32,
+      (extent ? result.closure_profile() == stage.closure_profile() && result.field_rows(0).has_extent_root() &&
+          canonical(result.field_rows(0).extent_root()) == canonical(inventory.producer_extent_root()) &&
+          result.field_rows(0).rows_sha256().empty() && !result.field_rows(0).has_segment_seal() && !result.field_rows(0).has_tree_seal()
+          : result.closure_profile() == proto::LANCE_SOURCE_CLOSURE_PROFILE_LEGACY && result.field_rows(0).rows_sha256().size() == 32),
       "Blob candidate observation differs from original exact retained selection");
   return result;
 }

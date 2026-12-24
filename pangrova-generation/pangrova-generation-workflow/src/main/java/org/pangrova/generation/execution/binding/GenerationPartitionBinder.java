@@ -99,7 +99,7 @@ public final class GenerationPartitionBinder {
         var templates = frozen.requireStage(stage, spec.stageGraph().modelSnapshots());
         var splits = GenerationDispatchProtocolValidator.parseSplits(job, lease.splits(), stage.sourceKeys());
         var materialized = PublishedGenerationBindingResolver.materializePrepared(templates,
-                splits, prepared.publications());
+                splits, prepared.publications(), java.util.Optional.of(prepared.authority().executionAnchor()));
         List<OperatorBinding> bindings = bindAttempt(job, spec, lease, now,
                 GenerationPartitionResources.bind(materialized), prepared.dependencyOutputs());
         return new BoundPartition(bindings, splits);

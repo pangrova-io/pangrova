@@ -155,6 +155,42 @@ class OriginalArrowInputTaskPlanTest {
         }
     }
 
+    @Test
+    void originalHeldFileKeepsItsOrdinarySourceForTypedDestinationAppend() {
+        var fixture = fixture();
+        var initial = fixture.initial();
+        var write = initial.getExecutionOptions().getWrite();
+        var lance = write.getOutputBinding().getLance();
+        var scope = java.util.HexFormat.of().formatHex(fixture.authority().getExactRevisionScopeSha256().toByteArray());
+        var parent = snapshot("table", "b".repeat(64), scope, lance);
+        var source = snapshot("source", "c".repeat(64), scope, lance);
+        var file = heldFile(source, lance.getCatalog(), "payload");
+        var append = write.getOutputBinding().toBuilder().setLance(lance.toBuilder()
+                .setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND).setExpectedReadVersion(1)
+                .setBaseSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encodeExtent(parent, lance.getCatalog()))
+                .setOriginalInputAllocation(fixture.input().toBuilder().setMaximumRows(1))).build();
+        var attached = OriginalArrowInputAllocationCodec.attachRetainedFile(append, file);
+        var bound = attached.getLance();
+        var retained = bound.getOriginalInputAllocation();
+        assertThat(retained.getRetainedFile().getSourceSnapshot().getClosureProfileValue()).isZero();
+        assertThat(bound.getBaseSnapshot().getClosureProfileValue()).isEqualTo(2);
+        var task = initial.toBuilder().setResourceGrant(initial.getResourceGrant().toBuilder()
+                        .setSpillBytes(TOTAL_BYTES + file.revision().sizeBytes())
+                        .setObjectStoreReadBytes(file.revision().sizeBytes()))
+                .setExecutionOptions(initial.getExecutionOptions().toBuilder()
+                        .setWrite(write.toBuilder().setOutputBinding(attached))).build();
+        var request = OriginalArrowInputTaskPlan.bind(task, retained, fixture.authority());
+        assertThat(OriginalArrowInputTaskPlan.require(request).getTaskAttempt()).isEqualTo(fixture.attempt());
+        var typedSource = retained.getRetainedFile().toBuilder()
+                .setSourceSnapshot(retained.getRetainedFile().getSourceSnapshot().toBuilder().setClosureProfileValue(2));
+        assertThatThrownBy(() -> OriginalArrowInputAllocationCodec.requireRetainedFile(
+                bound.toBuilder().setOriginalInputAllocation(retained.toBuilder().setRetainedFile(typedSource)).build(),
+                "execution", "tenant")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OriginalArrowInputAllocationCodec.requireRetainedFile(
+                bound.toBuilder().setBaseSnapshot(bound.getBaseSnapshot().toBuilder().setClosureProfileValue(99)).build(),
+                "execution", "tenant")).isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot(
             String table, String fingerprint, String scope, LanceWriteBinding lance) {
         var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment("catalog", "incarnation", 1);

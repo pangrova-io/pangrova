@@ -90,6 +90,38 @@ class ColumnMaskApplierTest {
     }
 
     @Test
+    void temporalUnprojectedOrderFieldsUseTheSameAuthorizedScanMask() {
+        var mask = new ColumnMask(
+                42L, "mask_sequence", "default", "default", "orders",
+                "sequence_id", "0", List.of("analysts"), List.of(), true, null);
+        var applier = new ColumnMaskApplier(buildAccessControlWithMasks(List.of(mask)));
+        String sql = """
+                SELECT a.department
+                FROM orders a LEFT ASOF JOIN orders b
+                   MATCH_CONDITION (a.id >= b.id) ON a.sequence_id = b.sequence_id
+                   TOLERANCE_NS 5 TIE_BREAK BY (b.sequence_id, b.id)
+                """;
+        var original = COMPILER.compileForPolicyApplication(sql).toPlannedQuery();
+        var masked = original.applyColumnMasks(applier, testIdentity("analyst", Set.of("analysts")));
+        var nativeMatch = findTemporalMatch(masked.plan());
+        assertThat(nativeMatch).isNotNull();
+        var projectedMask = findMaskProject(nativeMatch.getRight());
+        assertThat(projectedMask.getProjects().get(5).toString()).startsWith("0");
+        assertThat(nativeMatch.getRight().getRowType().getFieldNames()).containsExactly(
+                "id", "department", "region", "status", "amount", "sequence_id");
+        assertThat(nativeMatch.getHints()).isNotEmpty();
+    }
+
+    private static org.apache.calcite.rel.logical.LogicalAsofJoin findTemporalMatch(RelNode node) {
+        if (node instanceof org.apache.calcite.rel.logical.LogicalAsofJoin match) return match;
+        for (var input : node.getInputs()) {
+            var match = findTemporalMatch(input);
+            if (match != null) return match;
+        }
+        return null;
+    }
+
+    @Test
     void varcharColumnMaskApplied() {
         ColumnMask mask = new ColumnMask(
                 1L, "mask_dept", "default", "default", "orders",
@@ -248,6 +280,7 @@ class ColumnMaskApplierTest {
                         .add("region", SqlTypeName.VARCHAR, 50)
                         .add("status", SqlTypeName.VARCHAR, 50)
                         .add("amount", SqlTypeName.DECIMAL, 10, 2)
+                        .add("sequence_id", SqlTypeName.BIGINT)
                         .build();
             }
         });

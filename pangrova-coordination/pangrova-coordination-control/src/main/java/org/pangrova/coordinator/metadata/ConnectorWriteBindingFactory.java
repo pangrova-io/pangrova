@@ -44,6 +44,9 @@ public final class ConnectorWriteBindingFactory {
         if (ordinaryFile.isPresent() && (allocation.isEmpty() || originalInput.isPresent())) {
             throw new IllegalArgumentException("Ordinary file requires its own Dataset allocation");
         }
+        if (outputHandle.acceptedWriteBaseExtent() && originalInput.isEmpty()) {
+            throw new IllegalArgumentException("Typed extent base requires the original eager input allocation");
+        }
         if (originalInput.isPresent() && allocation.isEmpty()) {
             throw new IllegalArgumentException("Original Arrow input requires its exact Dataset allocation");
         }
@@ -55,7 +58,8 @@ public final class ConnectorWriteBindingFactory {
         }
         if (allocation.isPresent()) {
             var output = lance(catalogBinding(descriptor), serialized, allocation.orElseThrow(),
-                    outputHandle.acceptedWriteBaseSnapshot(), outputHandle.nativeDatasetSchemaProfile());
+                    outputHandle.acceptedWriteBaseSnapshot(), outputHandle.nativeDatasetSchemaProfile(),
+                    outputHandle.acceptedWriteBaseExtent());
             if (originalInput.isPresent()) {
                 return output.toBuilder().setLance(output.getLance().toBuilder().setOriginalInputAllocation(
                         OriginalArrowInputAllocationCodec.encode(originalInput.orElseThrow()))).build();
@@ -86,7 +90,7 @@ public final class ConnectorWriteBindingFactory {
     private static WriteOutputBinding lance(CatalogExecutionBinding catalog,
             SerializedConnectorOutputHandle serialized, NativeWriteAllocation nativeOutput,
             java.util.Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> baseSnapshot,
-            org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile) {
+            org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile, boolean extent) {
         if (!nativeOutput.writeColumnNames().equals(serialized.getWriteColumnNamesList())) {
             throw new IllegalArgumentException("Native allocation columns differ from connector handle");
         }
@@ -102,6 +106,9 @@ public final class ConnectorWriteBindingFactory {
             }
         });
         LanceWriteOperation operation = LanceWriteOperationCodec.encode(nativeOutput.operation());
+        if (extent && (baseSnapshot.isEmpty() || operation != LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND)) {
+            throw new IllegalArgumentException("Typed extent source requires its original positive APPEND");
+        }
         if (profile == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.REALTIME_EVENT
                 && operation != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE) {
             throw new IllegalArgumentException("Realtime event schema is reserved for the original empty CREATE");
@@ -119,8 +126,9 @@ public final class ConnectorWriteBindingFactory {
                 .setTransactionStagingPrefix(nativeOutput.stagingPrefix())
                 .setAllocationStagingPrefix(nativeOutput.stagingPrefix())
                 .addAllWriteColumnNames(nativeOutput.writeColumnNames());
-        baseSnapshot.ifPresent(base -> binding.setBaseSnapshot(
-                org.pangrova.protocol.source.SourceSnapshotCodec.encode(base, catalog)));
+        baseSnapshot.ifPresent(base -> binding.setBaseSnapshot(extent
+                ? org.pangrova.protocol.source.SourceSnapshotCodec.encodeExtent(base, catalog)
+                : org.pangrova.protocol.source.SourceSnapshotCodec.encode(base, catalog)));
         return WriteOutputBinding.newBuilder().setLance(binding).build();
     }
 

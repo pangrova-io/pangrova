@@ -15,9 +15,11 @@ from time import monotonic, sleep
 from uuid import uuid4
 from urllib.parse import quote, urlencode
 from urllib.error import URLError
+from weakref import WeakSet
 
 from .media import MediaRef, resolve_media
 from ._flight import FlightBatchStream, DEFAULT_FLIGHT_MESSAGE_BYTES, MAXIMUM_FLIGHT_MESSAGE_BYTES
+from ._file_worker_http import FileWorkerHttp
 from .catalog import (CatalogCollectionLimits, CatalogMetadataCursor, ExtendedColumnDescription,
                       DEFAULT_COLLECTION_LIMITS, MAX_SCHEMA_NAMES, MAX_SCHEMA_BYTES,
                       collect, remaining, require_schema_bounds, sorted_unique)
@@ -183,6 +185,7 @@ class Client:
                 self._defaults[key] = value
         self._branch_routes: dict[str, str | None] = {}
         self._streams: set[FlightBatchStream] = set()
+        self._file_transports: WeakSet[FileWorkerHttp] = WeakSet()
         self._stream_lock = Lock()
         self._closed = False
 
@@ -202,6 +205,13 @@ class Client:
         with self._stream_lock:
             self._streams.discard(stream)
 
+    def _adopt_file_transport(self, transport: FileWorkerHttp) -> None:
+        with self._stream_lock:
+            if self._closed:
+                transport.close()
+                raise PangrovaError("Client is closed")
+            self._file_transports.add(transport)
+
     def close(self) -> None:
         # Closing the owner and adopting a successfully opened stream are
         # mutually exclusive. Never hold the registry lock during native
@@ -211,14 +221,16 @@ class Client:
                 return
             self._closed = True
             active_streams = tuple(self._streams)
+            file_transports = tuple(self._file_transports)
+            self._file_transports.clear()
         failures = []
-        for stream in active_streams:
+        for resource in (*file_transports, *active_streams):
             try:
-                stream.close()
+                resource.close()
             except Exception as exc:
                 failures.append(exc)
         if failures:
-            raise PangrovaError("One or more Flight streams could not be closed") from failures[0]
+            raise PangrovaError("One or more Client connections or streams could not be closed") from failures[0]
 
     def _request_json(self, method: str, path: str, *, body: dict | None = None,
                       headers: dict[str, str] | None = None,
@@ -241,6 +253,14 @@ class Client:
         if response_limit is None:
             return transport.request(method, path, body, effective, headers, accepted)
         return transport.request(method, path, body, effective, headers, accepted, response_limit=response_limit)
+
+    def _post_binary(self, path: str, *, body: dict, timeout: float | None,
+                     content_type: str, response_limit: int) -> bytes:
+        self._require_open()
+        if self._rest not in self._transports or not path.startswith("/v1/"):
+            raise ValueError("REST request must target an approved Coordinator API")
+        effective = self.timeout if timeout is None else min(self.timeout, _positive(timeout, "timeout"))
+        return self._rest.post_bytes(path, body, effective, content_type, response_limit)
 
     def server_info(self) -> dict:
         """Check the service's advertised REST API compatibility."""
@@ -1206,6 +1226,20 @@ class QueryBatchStream:
             _close_preserving(self.close, primary)
             raise
         return batch
+
+    def _require_drained(self) -> QueryStatus:
+        """Observe physical retirement of the same already-consumed query."""
+        terminal = self._terminal
+        if terminal is None:
+            raise ProtocolError("Result has no original terminal receipt")
+        if not terminal.drained:
+            observed = self._query._wait_deadline("DRAINED", self._deadline)
+            _require_success(observed)
+            if observed.disposition != terminal.disposition or observed.endpoint != terminal.endpoint:
+                raise ProtocolError("Original result drain differs from its admitted terminal receipt")
+            self._terminal = observed
+            return observed
+        return terminal
 
     def close(self) -> None:
         if not self._closed:

@@ -74,7 +74,8 @@ class IcebergMetadataSnapshotPinningTest {
         metadata.beginQuery(query("q-2").authority());
 
         // Populate boundsCache via the nativeIndexEvaluator
-        var evaluator = metadata.getNativeIndexEvaluator().orElseThrow();
+        var evaluator = metadata.getScopedIndexSupport(query("q-2").session("test_catalog", "db")).orElseThrow()
+                .getNativeIndexEvaluator().orElseThrow();
         var icebergEvaluator = (org.pangrova.connector.iceberg.index.IcebergNativeIndexEvaluator) evaluator;
         icebergEvaluator.cacheBounds("file1.parquet",
                 new org.pangrova.connector.iceberg.index.IcebergNativeIndexEvaluator.FileBounds(

@@ -604,6 +604,7 @@ fn official_schema_rename_drop_and_historical_reads_via_c_abi() {
     let selected = membership(&uri, &scope, &member);
     let original = Retained {
         reference: AcceptedSourceSnapshotRef {
+            closure_profile: 0,
             catalog: Some(catalog), table_id: "schema-fixture".into(), table_generation: 1,
             dataset_uri: uri, version: 1, manifest_relative_path: manifest.relative_path.clone(),
             manifest_sha256: manifest.content_sha256.clone(), physical_schema_sha256: Some(source_hash),
@@ -612,6 +613,7 @@ fn official_schema_rename_drop_and_historical_reads_via_c_abi() {
             exact_revision_scope_sha256: scope.to_vec(),
         },
         receipts: LancePartitionReadReceipts {
+            closure_profile: 0, extent_root: None, extent_pack: None, member_proofs: vec![], extent_role_sha256: vec![],
             manifest: Some(manifest), complete_data_objects: 1, objects: vec![member],
             complete_membership_sha256: Some(selected.clone()), selected_membership_sha256: Some(selected),
             physical_projection: Vec::new(),
@@ -653,7 +655,7 @@ fn official_schema_rename_drop_and_historical_reads_via_c_abi() {
     // Independently exercise the actual official ABI36 exact member opener
     // and selected partition cursor on original and evolved historical S3
     // snapshots, without changing ordinary reader/task admission.
-    assert_eq!(crate::ffi::reader::lance_ffi_abi_version(), 47);
+    assert_eq!(crate::ffi::reader::lance_ffi_abi_version(), 49);
     verify_original_members(&fixture, &original);
     assert_eq!(read_selected(&fixture, &original, &["id", "value"]), expected);
     assert_eq!(read_selected(&fixture, &renamed, &["id", "category"]), expected);

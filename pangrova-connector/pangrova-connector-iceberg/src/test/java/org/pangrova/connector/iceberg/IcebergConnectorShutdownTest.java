@@ -43,7 +43,8 @@ class IcebergConnectorShutdownTest {
         var connector = new IcebergConnector("index", new HadoopCatalog(conf, warehouse.toString()),
                 io, java.util.Set.of());
         try {
-            var support = connector.getMetadata(null).getIndexSupport().orElseThrow();
+            var support = connector.getMetadata(null)
+                    .getScopedIndexSupport(IcebergIndexTestSessions.scoped("index", "index")).orElseThrow();
             try (var first = support.getFileSystemAccessor().orElseThrow();
                  var second = support.getFileSystemAccessor().orElseThrow()) {
                 try (var out = first.openOutputStream(directory.resolve("part").toString())) { out.write(42); }

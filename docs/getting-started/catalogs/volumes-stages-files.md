@@ -149,6 +149,28 @@ identical selection may be replayed without starting a different import; a
 different selection requires a new UUID. No object URI, credentials, or
 provider access grants belong in the request.
 
+## Paged Stage import intake
+
+For an explicit large source list, use the same import ID for these requests:
+
+1. Sort the complete source selection by `relativePath` (Java string order). Split it into pages of 128 sources,
+   except the last page, which contains the remainder. The complete selection still has a 4,096-source limit.
+2. Compute `selectionSha256` as lowercase SHA-256 of compact UTF-8 JSON for the **complete** selection.
+   The exact field order is `mode`, `sources`; each source uses `relativePath`, `immutableVersionId`, `sizeBytes`
+   in that order. Use literal JSON `null` for absent expectations and do not ASCII-escape Unicode. Java callers
+   can use `StageSourceSelection.intakeSha256()`.
+3. Send `PUT /v1/stage-imports/{importId}/intake/{ordinal}`, starting at ordinal 0. Each request has
+   `stageId`, `destinationTableId`, `sourceCount`, `selectionSha256`, and that page's typed `selection`. The body
+   must not exceed 512 KiB. Retries of identical pages are idempotent. Existing page content cannot be replaced.
+4. Send `POST /v1/stage-imports/{importId}/seal-intake` with no body. Only a complete, ordered, authorized selection
+   matching the commitment enters the original import queue. Continue with the ordinary metadata progress endpoint.
+
+Before sealing, no Worker HEAD, write grant, or import dispatch is made for the draft; a page is an expectation, not
+a provider receipt. This protocol batches logical metadata, not object bytes. Reuse the original ID after a dropped
+connection. An unsealed intake expires 24 hours after its first accepted page; retries do not extend it.
+Expired pages are discarded without any object-store operation, and the old import ID stays closed. Use a new import
+ID for a different selection or after expiration. A sealed import is not affected by intake expiration.
+
 ## Stage import metadata progress
 
 When the explicitly configured Stage import runtime is available, the submitting
@@ -400,11 +422,22 @@ qualification and the indexed Directory Table remain outstanding.
 
 Single-request uploads are capped at 5 GiB. Larger objects use multipart:
 
-1. `multipart/begin` returns an upload id and a recommended 64 MiB part size.
+1. `multipart/begin` returns an upload id and the maximum 64 MiB part size.
 2. Upload each part with a 1-based `partNumber`; the response carries the
    provider ETag.
 3. `multipart/complete` lists every part with its ETag and returns the final
    object metadata.
+
+Each Worker admits up to 16 active multipart parts, of which at most 4 can
+belong to one tenant. It reserves a slot before any provider call and releases
+it when that call has finished, including on failure. Capacity refusal is HTTP
+429; an oversized part is HTTP 413. Different declared and HTTP body lengths
+are rejected before transfer. These limits apply to individual parts, not the
+total object size. The SDKs restore the previous durable part receipt only for
+the authorized Worker's explicit `FILE-0008` pre-provider refusal. The caller
+may retry the same part with a fresh grant and the same receipt. A generic 429,
+connection failure, or missing or malformed refusal remains an uncertain
+outcome; neither SDK automatically retries it.
 
 LOCAL multipart parts use SHA-256 ETags. Retrying a part replaces it atomically;
 a truncated, oversized, or interrupted request preserves the previous accepted
@@ -490,6 +523,14 @@ Closing the stream retires its timer; stopping the endpoint closes active bodies
 before provider clients and preserves cleanup failures. This does not impose a
 deadline on HEAD/body-open calls, provide an idle-read timeout, or actively revoke
 an otherwise unexpired ticket after an RBAC change.
+
+The Python SDK's exact `open_range` path additionally treats the received grant
+expiry as a monotonic deadline. After dispatching the range request, it can
+interrupt a blocked HTTP or TLS header/body read even if each individual socket
+receive remains within its idle timeout. This does not change the configured
+socket idle timeout or the negotiated transfer chunk size. Early close and
+expiry retire only the original non-reusable range connection; no retry or
+replacement grant is implicit.
 
 `version` is a provider-version precondition, not an HTTP entity tag or a request
 for historical content. A stale version returns `412`. Every download also pins

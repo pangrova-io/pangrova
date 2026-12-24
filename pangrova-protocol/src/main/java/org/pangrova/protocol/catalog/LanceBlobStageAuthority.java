@@ -6,6 +6,8 @@ import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
+import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import java.util.List;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 
 import java.util.Objects;
@@ -122,6 +124,150 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
     /** Reopens the exact elected, versioned input cohort for canonical stage dispatch. */
     LanceOriginalInputCohort.InputRequest originalBlobInputRequest(SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected expected);
+
+    /** Original durable closure profile; absence/legacy does not activate the extent candidate. */
+    default int originalClosureEnrollment(SourcePublicationReservation reservation) {
+        return 0;
+    }
+
+    /** Controlled original owner must explicitly enroll before the normal producer sees profile two. */
+    default void enrollOriginalExtentConversion(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected expected) {
+        throw new UnsupportedOperationException("Original Blob extent enrollment is unavailable");
+    }
+
+    /** Separate explicit original CREATE enrollment, never an APPEND conversion. */
+    default void enrollOriginalExtentCreation(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected expected) {
+        throw new UnsupportedOperationException("Original Blob extent CREATE enrollment is unavailable");
+    }
+
+    /** The original elected request and its explicit CREATE or retained APPEND origin. */
+    record ExtentInput(LanceOriginalInputCohort.InputRequest request, LanceBlobExtentStageSeal.Origin origin) {
+        public ExtentInput {
+            Objects.requireNonNull(request);
+            Objects.requireNonNull(origin);
+            var wire = request.wireRequest();
+            if (wire.getClosureProfileValue() != 2 || !wire.hasAllocation()
+                    || (wire.getAllocation().hasRetainedMedia() && wire.getAllocation().hasRetainedFile())
+                    || ((wire.getAllocation().hasRetainedFile() || wire.getAllocation().hasRetainedMedia())
+                            && (wire.getRows() != 1 || wire.getWinnersCount() != 1
+                                    || wire.getAppendBase().getClosureProfileValue() != 2))
+                    || (origin instanceof LanceBlobExtentStageSeal.Genesis creation
+                            ? !wire.hasCreateReservation() || wire.hasAppendBase()
+                                    || wire.getAllocation().hasRetainedFile()
+                                    || wire.getAllocation().hasRetainedMedia()
+                                    || !wire.getCreateReservation().equals(creation.reservation())
+                                    || !request.datasetUri().equals(creation.datasetUri())
+                                    || !wire.getAllocation().getDatasetSchemaFenceSha256().getDigest()
+                                            .equals(creation.physicalSchema())
+                            : !wire.hasAppendBase() || wire.hasCreateReservation())) {
+                throw new IllegalArgumentException("Extent input requires its exact original CREATE or APPEND");
+            }
+        }
+    }
+
+    /** The original durable prefix and, if present, the one exact terminal inventory. Not a publication grant. */
+    record ExtentPrefix(LanceBlobExtentStageSeal.Initial initial,
+            List<CatalogObjectMembership.ExactReceipt> verified, Optional<LanceBlobStageInventory> terminal) {
+        public ExtentPrefix {
+            Objects.requireNonNull(initial);
+            verified = List.copyOf(verified);
+            Objects.requireNonNull(terminal);
+        }
+    }
+
+    /** Explicit private profile only; existing production callers remain legacy. */
+    default ExtentInput originalExtentBlobInputRequest(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected expected) {
+        throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
+    }
+
+    /** Private typed parent witness under the existing PREPARING write reservation, not a Query read pin. */
+    default SourceExactClosureAuthority.ExtentReadSnapshot originalExtentAppendParent(
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant) {
+        throw new UnsupportedOperationException("Original extent append parent witness is unavailable");
+    }
+
+    /** Resolve bounded exact selected tail receipts only through their original accepted member owner. */
+    default SourceExactClosureAuthority.ExtentSelectedMembers selectOriginalExtentAppendMembers(
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant,
+            List<org.pangrova.protocol.v2.LanceBlobMemberProof> proofs) {
+        throw new UnsupportedOperationException("Original extent append member witness is unavailable");
+    }
+
+    /** Resolve an authenticated prior pack link within the same original write owner. */
+    default org.pangrova.protocol.v2.LanceBlobExtentPackReference resolveOriginalExtentAppendAncestor(
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant,
+            org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
+            org.pangrova.protocol.v2.LanceBlobExtentPriorNeed need) {
+        throw new UnsupportedOperationException("Original extent append ancestor witness is unavailable");
+    }
+
+    default StageGrant issueExtentBlobStage(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected expected, String workerEndpoint, byte[] requestSha256) {
+        throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
+    }
+
+    default Optional<StageGrant> reopenExtentBlobStage(SourcePublicationReservation reservation) {
+        throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
+    }
+
+    default LanceBlobExtentStageSeal.Initial observeExtentBlobInitial(SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] originalResponse) {
+        throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
+    }
+
+    default Optional<LanceBlobStageInventory> reopenExtentBlobInventory(SourcePublicationReservation reservation) {
+        throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
+    }
+
+    default ExtentPrefix verifiedExtentBlobPrefix(SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation) {
+        throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
+    }
+
+    default LanceBlobStageInventory finalizeExtentBlobStage(SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] originalResponse) {
+        throw new UnsupportedOperationException("Original Blob extent authority is unavailable");
+    }
+
+    default byte[] retireExtentBlobStage(SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] originalRetirement) {
+        throw new UnsupportedOperationException("Original Blob extent retirement is unavailable");
+    }
+
+    default Optional<byte[]> reopenExtentBlobRetirement(SourcePublicationReservation reservation) {
+        throw new UnsupportedOperationException("Original Blob extent retirement is unavailable");
+    }
+
+    default LanceBlobCandidateCodec.OriginalSelection originalExtentCandidateSelection(
+            SourcePublicationReservation reservation) {
+        throw new UnsupportedOperationException("Original Blob extent observer is unavailable");
+    }
+
+    default ObserverGrant issueExtentBlobCandidateObserver(SourcePublicationReservation reservation,
+            LanceBlobCandidateCodec.OriginalObserverCall call, String endpoint) {
+        throw new UnsupportedOperationException("Original Blob extent observer is unavailable");
+    }
+
+    default Optional<ObserverGrant> reopenExtentBlobCandidateObserver(SourcePublicationReservation reservation) {
+        throw new UnsupportedOperationException("Original Blob extent observer is unavailable");
+    }
+
+    default LanceBlobCandidateObserveResult observeExtentBlobCandidate(SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, LanceBlobCandidateCodec.OriginalObserverCall call, byte[] response) {
+        throw new UnsupportedOperationException("Original Blob extent observer is unavailable");
+    }
+
+    default Optional<LanceBlobCandidateObserveResult> reopenExtentBlobCandidate(
+            SourcePublicationReservation reservation) {
+        throw new UnsupportedOperationException("Original Blob extent observer is unavailable");
+    }
+
+    default PreparedSourcePublication prepareExtentBlobPublication(SourcePublicationReservation reservation) {
+        throw new UnsupportedOperationException("Original Blob extent publication is unavailable");
+    }
 
     StageGrant issueBlobStage(SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,
             String workerEndpoint, byte[] requestSha256);

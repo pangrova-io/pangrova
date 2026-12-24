@@ -136,6 +136,45 @@ class TabularOutputCohortContractTest {
     }
 
     @Test
+    void typedOutputDependencyAndNativeReportCannotBeOmittedOrBorrowedFromAnotherDimension() {
+        var logical = org.pangrova.protocol.type.VectorLogicalType.create(7);
+        var typed = org.pangrova.protocol.v2.ResultColumnLogicalType.newBuilder()
+                .setColumnIndex(0).setLogicalType(logical).build();
+        var schema = target().getTabularOutputSchema().toBuilder().setStruct(
+                target().getTabularOutputSchema().getStruct().toBuilder().setTypes(0, logical.getSubstraitType()))
+                .build();
+        var digest = org.pangrova.protocol.type.TabularVectorSchemaContract.commitment(schema, List.of(typed));
+        String physical = Sha256Digests.sha256Hex(schema.toByteArray());
+        var original = target().toBuilder().setTabularOutputSchema(schema).addTabularOutputLogicalTypes(typed);
+        var dependencies = org.pangrova.generation.api.dependency.GenerationDependencySet
+                .sourceSnapshotsWithTypedOutputSchema(java.util.Map.of("lake.raw.source", "42"), physical,
+                        HexFormat.of().formatHex(digest.toByteArray()));
+        assertThat(dependencies.hasOutputSchema("lake.raw.source", "42", physical)).isFalse();
+        original.clearDependencies().setDependencySetChecksum(Checksum.newBuilder()
+                .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                .setDigest(ByteString.copyFrom(HexFormat.of().parseHex(dependencies.sha256()))));
+        dependencies.dependencies().forEach(dep -> original.addDependencies(
+                org.pangrova.protocol.v2.ArtifactDependency.newBuilder().setKind(dep.kind())
+                        .setId(dep.id()).setVersion(dep.version())));
+        var contract = TabularOutputCohortContract.fromBinding(original.build()).orElseThrow();
+        var report = org.pangrova.protocol.v2.ArtifactWorkReport.newBuilder()
+                .setTabularOutputSchemaSha256(ByteString.copyFrom(HexFormat.of().parseHex(physical)))
+                .setTabularOutputLogicalTypesSha256(digest).build();
+        contract.requireReportSchema(report);
+        assertThatThrownBy(() -> contract.requireReportSchema(report.toBuilder()
+                .clearTabularOutputLogicalTypesSha256().build())).hasMessageContaining("VECTOR logical schema");
+        assertThatThrownBy(() -> contract.requireReportSchema(report.toBuilder()
+                .setTabularOutputLogicalTypesSha256(ByteString.copyFrom(new byte[32])).build()))
+                .hasMessageContaining("VECTOR logical schema");
+        assertThatThrownBy(() -> TabularOutputCohortContract.fromBinding(original.clone()
+                .setTabularOutputLogicalTypes(0, typed.toBuilder().setLogicalType(
+                        org.pangrova.protocol.type.VectorLogicalType.create(8)).build()).build()))
+                .hasMessageContaining("VECTOR logical schema dependency");
+        assertThatThrownBy(() -> TabularOutputCohortContract.fromBinding(original.clone()
+                .clearTabularOutputLogicalTypes().build())).hasMessageContaining("VECTOR logical schema dependency");
+    }
+
+    @Test
     void retainsOriginalTypedReceiptAndReplaysLegacyProjectionForTheSameCohort() {
         var frozen = target().toBuilder();
         frozen.getStorageAuthorityBuilder().setExactRevisionScopeSha256(

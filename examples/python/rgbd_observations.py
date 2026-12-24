@@ -7,11 +7,14 @@ import struct
 from pangrova.dataset import DatasetRangeRequest
 from pangrova.dataset_client import iter_dataset_range
 from rgbd_episode import COLUMNS, RGBDFrame, read_frame
+from rgbd_metadata import nonnegative_i64, require_intrinsics, require_telemetry
+from rgbd_normalization import NormalizationManifest, NormalizedObservation, PROVENANCE_COLUMNS
 
 SENSORS = ("frame_id", "camera_id", "label", "action_code", "joint_millirad",
            "ax_mm_s2", "ay_mm_s2", "az_mm_s2", "gx_mrad_s", "gy_mrad_s", "gz_mrad_s",
            "fx_mpx", "fy_mpx", "cx_mpx", "cy_mpx")
 OBSERVATION_COLUMNS = COLUMNS + SENSORS
+NORMALIZED_OBSERVATION_COLUMNS = OBSERVATION_COLUMNS + PROVENANCE_COLUMNS
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,7 @@ class Observation:
     acceleration_mm_s2: tuple[int, int, int]
     angular_velocity_mrad_s: tuple[int, int, int]
     intrinsics_mpx: tuple[int, int, int, int]
+    normalization: NormalizedObservation | None = None
 
     def center_feature(self):
         """A deterministic four-component feature at the calibrated principal point."""
@@ -34,33 +38,39 @@ class Observation:
         return (*self.frame.rgb8[3 * pixel:3 * pixel + 3], depth)
 
 
-def observation(files, space, row):
+def observation(files, space, row, *, normalization=None):
     """Reject incomplete telemetry or invalid calibration before requesting media."""
-    frame_id, camera, label, action, joint, *values = (row[name] for name in SENSORS)
-    if (not all(type(value) is int for value in (frame_id, action, joint, *values))
-            or frame_id < 0 or not all(isinstance(value, str) and value.strip() for value in (camera, label))):
-        raise ValueError("Missing or invalid synchronized telemetry")
-    fx, fy, cx, cy = values[6:]
-    if (type(row["width"]) is not int or type(row["height"]) is not int or min(fx, fy) <= 0
-            or not 0 <= cx < row["width"] * 1000 or not 0 <= cy < row["height"] * 1000):
-        raise ValueError("Invalid millipixel camera calibration")
+    frame_id, camera, label, action, joint, *values = (row.get(name) for name in SENSORS)
+    if (not nonnegative_i64(frame_id)
+            or not all(type(value) is str and value.strip() for value in (camera, label))):
+        raise ValueError("Missing or invalid synchronized observation identity")
+    require_telemetry(action, joint, values[:6])
+    require_intrinsics(row.get("width"), row.get("height"), values[6:])
+    provenance = None
+    if normalization is not None or any(name in row for name in PROVENANCE_COLUMNS):
+        if not isinstance(normalization, NormalizationManifest):
+            raise ValueError("An exact independent normalization manifest is required for provenance-bearing rows")
+        provenance = normalization.verify(row)
     frame = read_frame(files, space, *(row[name] for name in COLUMNS))
     return Observation(frame, frame_id, camera, label, action, joint, tuple(values[:3]),
-                       tuple(values[3:6]), (fx, fy, cx, cy))
+                       tuple(values[3:6]), tuple(values[6:]), provenance)
 
 
 @contextmanager
-def observations(factory, files, space, request):
+def observations(factory, files, space, request, *, normalization=None):
     """Keep one projected Arrow batch and one verified media frame live while iterating."""
-    if not isinstance(request, DatasetRangeRequest) or request.columns != OBSERVATION_COLUMNS:
+    if normalization is not None and not isinstance(normalization, NormalizationManifest):
+        raise ValueError("An exact independent normalization manifest is required")
+    expected = NORMALIZED_OBSERVATION_COLUMNS if normalization is not None else OBSERVATION_COLUMNS
+    if not isinstance(request, DatasetRangeRequest) or request.columns != expected:
         raise ValueError("An exact synchronized observation projection is required")
     with iter_dataset_range(factory, request) as batches:
         def stream():
             for start, _, batch in batches:
-                columns = [batch.column(name) for name in OBSERVATION_COLUMNS]
+                columns = [batch.column(name) for name in expected]
                 for ordinal, cells in enumerate(zip(*columns), start):
-                    row = {name: cell.as_py() for name, cell in zip(OBSERVATION_COLUMNS, cells)}
-                    yield ordinal, observation(files, space, row)
+                    row = {name: cell.as_py() for name, cell in zip(expected, cells)}
+                    yield ordinal, observation(files, space, row, normalization=normalization)
         rows = stream()
         try:
             yield rows

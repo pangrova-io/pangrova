@@ -1,9 +1,13 @@
 package org.pangrova.common.client.stage;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import org.pangrova.common.file.StageSourceSelection;
+import org.pangrova.common.crypto.Sha256Digests;
 
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -22,6 +26,23 @@ public record StageImportRequest(
         Objects.requireNonNull(stageId, "stage ID");
         Objects.requireNonNull(destinationTableId, "destination table ID");
         Objects.requireNonNull(selection, "Stage source selection");
+    }
+
+    /** Identity of the original caller request, not a manifest, grant or physical receipt. */
+    @JsonIgnore
+    public String requestSha256() {
+        var digest = Sha256Digests.sha256();
+        for (String field : List.of("pangrova.stage-import-request.v1", importId.toString(),
+                stageId.toString(), destinationTableId.toString(), selection.mode().name(),
+                Integer.toString(selection.sources().size()))) {
+            Sha256Digests.updateUtf8Frame(digest, field);
+        }
+        for (var source : selection.sources()) {
+            Sha256Digests.updateUtf8Frame(digest, source.relativePath());
+            Sha256Digests.updateUtf8Frame(digest, source.immutableVersionId());
+            Sha256Digests.updateUtf8Frame(digest, source.sizeBytes() == null ? null : source.sizeBytes().toString());
+        }
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     /** Reads the sole canonical request shape with exact UUIDs and a typed source selection. */

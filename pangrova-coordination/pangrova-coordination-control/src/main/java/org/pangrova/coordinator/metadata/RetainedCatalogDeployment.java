@@ -47,9 +47,12 @@ public final class RetainedCatalogDeployment {
                 RetainedCatalogScope.PAIMON_AUTHORITATIVE_METADATA);
     }
 
-    /** A null requested digest is used only by pre-enrollment legacy versions or for the initial capture. */
+    /** Reopening a registered source requires its original exact deployment, never an initial capture. */
     public RetainedCatalogDeployment requireExpected(String expected) {
-        if (expected != null && !expected.equals(fingerprint)) {
+        if (!Sha256Digests.isSha256Hex(expected)) {
+            throw new IllegalArgumentException("Retained source requires its original catalog deployment digest");
+        }
+        if (!expected.equals(fingerprint)) {
             throw new IllegalStateException("Retained source catalog differs from its admitted deployment");
         }
         return this;

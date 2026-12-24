@@ -100,6 +100,31 @@ public final class ManagedBlobQualificationMain {
         }
     }
 
+    /** Explicit test-only restart of the same OSS owner at its exact accepted head. */
+    public record ExtentContinuation(String parentFingerprint, int parentVersion, boolean heldMedia) {
+        public ExtentContinuation(String parentFingerprint, int parentVersion) {
+            this(parentFingerprint, parentVersion, false);
+        }
+        public ExtentContinuation {
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(parentFingerprint, "fixture parent");
+            if (parentVersion < 1 || parentVersion > 2 || (heldMedia && parentVersion != 2)) {
+                throw new IllegalArgumentException("Fixture continuation requires original version 1 or 2");
+            }
+        }
+    }
+
+    /** Test scheduling evidence only; current authorization still comes from the real original owner. */
+    public record GenesisDefinition(String catalogIncarnation, long catalogRevision, String tenant,
+            String tableId, long generation, long revision, String datasetUri, String schemaSha256) {
+        public GenesisDefinition {
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(schemaSha256, "fixture schema");
+            if (catalogIncarnation == null || catalogRevision <= 0 || tenant == null || tableId == null
+                    || generation <= 0 || revision <= 0 || datasetUri == null || !datasetUri.startsWith("oss://")) {
+                throw new IllegalArgumentException("Fixture requires its exact allocated original OSS definition");
+            }
+        }
+    }
+
     public record OssHeldGenerations(InitialOss initial, InitialOss appended, InitialOss referenced) {}
 
     public static final long HELD_OSS_OFFSET = 17;
@@ -112,7 +137,7 @@ public final class ManagedBlobQualificationMain {
         PangrovaCoordinatorMain.coordinatorValidator().validate(properties);
         var config = PangrovaCoordinatorMain.buildBootstrapConfig(properties);
         PangrovaCoordinatorMain.validateProductionInternalAuth(config);
-        var bootstrap = PangrovaCoordinatorMain.configuredBootstrap(properties, config);
+        var bootstrap = configuredFixtureBootstrap(args, properties, config);
         Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdown, "coordinator-shutdown"));
         try {
             bootstrap.start();
@@ -123,12 +148,28 @@ public final class ManagedBlobQualificationMain {
         }
     }
 
+    private static CoordinatorBootstrap configuredFixtureBootstrap(String[] args,
+            org.pangrova.config.PangrovaConfiguration properties, CoordinatorBootstrapConfig config)
+            throws Exception {
+        // The prior runtime uses its independently verified pinned launcher. Current
+        // fixture roles (including dataset-only historical reads) always use the actual
+        // packaged Coordinator release loader. No signed role args means unavailable roles.
+        var artifact = org.pangrova.server.bootstrap.VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class);
+        var release = PangrovaCoordinatorMain.loadRelease(args, artifact);
+        var bootstrap = PangrovaCoordinatorMain.configuredBootstrap(properties, config,
+                Optional.empty(), Optional.empty(), release);
+        CoordinatorBlobExtentDeployment.load(args, artifact).ifPresent(bootstrap::configureBlobExtent);
+        return bootstrap;
+    }
+
     private static void qualify(CoordinatorBootstrap bootstrap, CoordinatorBootstrapConfig config, Path directory)
             throws Exception {
         Path request = directory.resolve("input.json");
         await(() -> Files.isRegularFile(request), "catalog and versioned object store");
         var input = JsonMapperFactory.shared().readValue(request.toFile(), Input.class);
-        try (var custody = input.ossHeldRead() == null ? null : startHeldCustody(bootstrap, config, input.ossHeldRead())) {
+        boolean readOnly = Files.isRegularFile(directory.resolve("historical-public-read-only"));
+        try (var custody = readOnly || input.ossHeldRead() == null
+                ? null : startHeldCustody(bootstrap, config, input.ossHeldRead())) {
             qualify(bootstrap, directory, input);
         }
     }
@@ -139,6 +180,35 @@ public final class ManagedBlobQualificationMain {
                 new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
+        if (Files.isRegularFile(directory.resolve("historical-public-read-only"))) {
+            observeCurrentHistoricalPublicSelection(bootstrap, directory, input, caller);
+            return;
+        }
+        if (Files.isRegularFile(directory.resolve("extent-read-only"))) {
+            return;
+        }
+        if (Files.isRegularFile(directory.resolve("extent-continuation.json"))) {
+            continueExtentFixture(bootstrap, directory, input, caller);
+            return;
+        }
+        if (Files.isRegularFile(directory.resolve("genesis-definition-only"))) {
+            if (!input.initialOssOnly() || input.ossAppend() || input.ossHeldRead() != null) {
+                throw new IllegalArgumentException("Original genesis setup must be metadata-only");
+            }
+            createDefinition(bootstrap, caller, true);
+            Path ready = Files.writeString(directory.resolve("definition-ready.staging"), "original definition allocated");
+            Files.move(ready, directory.resolve("definition-ready"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            return;
+        }
+        if (Files.isRegularFile(directory.resolve("genesis-resume.json"))) {
+            requireOriginalGenesisDefinition(bootstrap, directory, input);
+            var initial = submitWrite(bootstrap, caller, input.tenant(), 1, Optional.empty());
+            Path staged = directory.resolve("receipt.staging");
+            JsonMapperFactory.shared().writeValue(staged.toFile(),
+                    new InitialOss(initial.queryId(), initial.commitFingerprint()));
+            Files.move(staged, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            return;
+        }
         // Trusted fixture setup only. The private definition uses the actual connector/Native port,
         // the ordinary table-registration path and durable tenant metadata, not SQL bypass flags.
         createDefinition(bootstrap, caller, input.initialOssOnly());
@@ -283,6 +353,102 @@ public final class ManagedBlobQualificationMain {
 
     private record LocalHeldCustody(com.sun.net.httpserver.HttpsServer server) implements AutoCloseable {
         @Override public void close() { server.stop(0); }
+    }
+
+    private static void observeCurrentHistoricalPublicSelection(CoordinatorBootstrap bootstrap, Path directory,
+            Input input, QuerySession caller) throws Exception {
+        if (!input.stagePublicOss() || !input.initialOssOnly() || !input.ossAppend()) {
+            throw new IllegalArgumentException("Current historical observation requires its real prior OSS fixture");
+        }
+        String reader = Files.readString(directory.resolve("historical-public-read-only"));
+        if (reader.isBlank()) throw new IllegalArgumentException("Historical OSS reader identity is absent");
+        var generations = JsonMapperFactory.shared().readValue(directory.resolve("receipt.json").toFile(),
+                OssHeldGenerations.class);
+        var ledger = directory.getParent().resolve("admission-" + reader);
+        var before = org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger);
+        var current = awaitReplacementAdmission(ledger, before);
+        var cohort = selectedOssCohort(bootstrap, caller, generations.appended().fingerprint(), 2, current);
+        var staged = Files.writeString(directory.resolve("selected-cohort.staging"), cohort);
+        Files.move(staged, directory.resolve("selected-cohort.txt"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private static void requireOriginalGenesisDefinition(CoordinatorBootstrap bootstrap, Path directory, Input input)
+            throws Exception {
+        var expected = JsonMapperFactory.shared().readValue(
+                directory.resolve("genesis-resume.json").toFile(), GenesisDefinition.class);
+        if (!input.initialOssOnly() || input.ossAppend() || input.ossHeldRead() != null
+                || !expected.tenant().equals(input.tenant())) {
+            throw new IllegalArgumentException("Original genesis continuation requires its actual private definition");
+        }
+        try (var db = bootstrap.metadataDataSource().getConnection(); var query = db.prepareStatement("""
+                SELECT h.catalog_incarnation,d.revision,h.tenant_id,h.table_id,h.generation,h.revision,
+                       h.dataset_uri,encode(h.schema_sha256,'hex'),h.visible_version,h.row_count,
+                       (SELECT count(*) FROM managed_source_publications p
+                        WHERE p.catalog_name=h.catalog_name AND p.catalog_incarnation=h.catalog_incarnation
+                          AND p.tenant_id=h.tenant_id AND p.table_id=h.table_id AND p.generation=h.generation)
+                  FROM managed_source_heads h JOIN catalog_definitions d
+                    ON d.name=h.catalog_name AND d.incarnation_id=h.catalog_incarnation AND d.state='ACTIVE'
+                 WHERE h.catalog_name=? AND h.schema_name=? AND h.table_name=? AND h.tenant_id=?
+                """)) {
+            query.setString(1, CATALOG);
+            query.setString(2, SCHEMA);
+            query.setString(3, TABLE);
+            query.setString(4, input.tenant());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Original genesis definition disappeared");
+                var actual = new GenesisDefinition(row.getString(1), row.getLong(2), row.getString(3), row.getString(4),
+                        row.getLong(5), row.getLong(6), row.getString(7), row.getString(8));
+                if (!actual.equals(expected) || row.getLong(9) != 0 || row.getLong(10) != 0
+                        || row.getLong(11) != 0 || row.next()) {
+                    throw new IllegalStateException("Original genesis continuation differs from its exact empty head");
+                }
+            }
+        }
+    }
+
+    private static void continueExtentFixture(CoordinatorBootstrap bootstrap, Path directory, Input input,
+            QuerySession caller) throws Exception {
+        if (!input.initialOssOnly() || input.ossAppend() || input.ossHeldRead() != null || input.stagePublicOss()) {
+            throw new IllegalArgumentException("Extent continuation requires the original private OSS fixture");
+        }
+        var continuation = JsonMapperFactory.shared().readValue(
+                directory.resolve("extent-continuation.json").toFile(), ExtentContinuation.class);
+        try (var db = bootstrap.metadataDataSource().getConnection(); var query = db.prepareStatement("""
+                SELECT p.published_version,p.row_count,p.dataset_uri
+                  FROM managed_source_publications p JOIN managed_source_heads h
+                    ON h.catalog_name=p.catalog_name AND h.catalog_incarnation=p.catalog_incarnation
+                   AND h.tenant_id=p.tenant_id AND h.schema_name=p.schema_name AND h.table_name=p.table_name
+                   AND h.table_id=p.table_id AND h.generation=p.generation AND h.dataset_uri=p.dataset_uri
+                   AND h.schema_sha256=p.schema_sha256 AND h.visible_version=p.published_version
+                   AND h.row_count=p.row_count
+                 WHERE p.fingerprint=? AND p.state='ACCEPTED' AND p.tenant_id=? AND p.catalog_name=?
+                   AND p.schema_name=? AND p.table_name=?
+                """)) {
+            query.setString(1, continuation.parentFingerprint());
+            query.setString(2, input.tenant());
+            query.setString(3, CATALOG);
+            query.setString(4, SCHEMA);
+            query.setString(5, TABLE);
+            try (var row = query.executeQuery()) {
+                if (!row.next() || row.getInt(1) != continuation.parentVersion()
+                        || row.getInt(2) != continuation.parentVersion() || !row.getString(3).startsWith("oss://")
+                        || row.next()) {
+                    throw new IllegalStateException("Continuation has no original exact accepted OSS head");
+                }
+            }
+        }
+        Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell> media =
+                continuation.heldMedia()
+                        ? Optional.of(new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell(
+                                "payload", 0, 0, 0,
+                                acceptedFieldId(bootstrap, continuation.parentFingerprint(), continuation.parentVersion()),
+                                HELD_OSS_OFFSET, HELD_OSS_BYTES))
+                        : Optional.empty();
+        var next = submitWrite(bootstrap, caller, input.tenant(), continuation.parentVersion() + 1, media);
+        Path staged = directory.resolve("receipt.staging");
+        JsonMapperFactory.shared().writeValue(staged.toFile(),
+                new InitialOss(next.queryId(), next.commitFingerprint()));
+        Files.move(staged, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
 
     private static WriteCommitReceipt submitWrite(CoordinatorBootstrap bootstrap, QuerySession caller,

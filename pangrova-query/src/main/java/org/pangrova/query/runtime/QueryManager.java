@@ -280,6 +280,30 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         return startSubmission(queryId, diagnosticLabel, session, null, read).receipt().minimalCompletionStage();
     }
 
+    /**
+     * Private readback borrows the original durable parent's admitted capacity, not a new tenant slot.
+     * The callback remains server-authored and uses the ordinary execution and drain owner.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public CompletionStage<QuerySubmissionResult> submitAdmittedQualityRead(String queryId, String diagnosticLabel,
+            QuerySession session, ExecutionAnchor parentGrant, QueryExecutionPort.AdmittedRead read) {
+        java.util.Objects.requireNonNull(parentGrant, "parentGrant");
+        java.util.Objects.requireNonNull(read, "read");
+        if (queryId.equals(parentGrant.executionId())) {
+            throw new IllegalArgumentException("Original readback requires a distinct child execution");
+        }
+        return startSubmission(queryId, diagnosticLabel, session, null, new OriginalWitnessChildRead(read),
+                null, false, null, parentGrant).receipt().minimalCompletionStage();
+    }
+
+    private record OriginalWitnessChildRead(QueryExecutionPort.AdmittedRead read)
+            implements QueryExecutionPort.AdmittedRead {
+        @Override
+        public CompletionStage<QueryDispatchOutcome> dispatch(QueryStateMachine state, QuerySession session) {
+            return read.dispatch(state, session);
+        }
+    }
+
     /** Internal server-authored write through ordinary tenant, journal and query ownership admission. */
     @org.pangrova.common.api.annotation.Internal
     public CompletionStage<QuerySubmissionResult> submitAdmittedWrite(String queryId, String diagnosticLabel,
@@ -587,6 +611,9 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             }
             QueryAsyncSubmission.Pending pending = asyncSubmission != null
                     && !(admittedOperation instanceof InternalQueryWrite)
+                    // A parent is already waiting inside the regular async executor; do not queue
+                    // its private child behind itself or other waiting parents in that same pool.
+                    && !(admittedOperation instanceof OriginalWitnessChildRead)
                     ? asyncSubmission.start(queryId, sql, enriched, sm, admittedOperation)
                     : executeQuerySync(queryId, sql, enriched, sm, admittedOperation);
             return new StartedSubmission(pending, operation, null);

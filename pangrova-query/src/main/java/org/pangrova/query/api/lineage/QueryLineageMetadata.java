@@ -1,6 +1,7 @@
 package org.pangrova.query.api.lineage;
 
 import org.pangrova.governance.api.enums.ColumnDerivationKind;
+import org.pangrova.governance.api.lineage.ExternalMediaInputReadReceipt;
 import org.pangrova.governance.api.lineage.SourceSnapshot;
 
 import org.pangrova.common.api.annotation.Experimental;
@@ -14,6 +15,9 @@ public record QueryLineageMetadata(List<Dataset> inputs, List<Dataset> outputs) 
     public QueryLineageMetadata {
         inputs = List.copyOf(inputs);
         outputs = List.copyOf(outputs);
+        if (outputs.stream().anyMatch(output -> output.inputReadReceipt() != null)) {
+            throw new IllegalArgumentException("Read receipts name inputs, never lineage outputs");
+        }
     }
 
     public static QueryLineageMetadata empty() {
@@ -27,11 +31,18 @@ public record QueryLineageMetadata(List<Dataset> inputs, List<Dataset> outputs) 
      *                       producing boundary does not pin one
      */
     public record Dataset(String namespace, String name, List<Column> columns,
-            SourceSnapshot sourceSnapshot) {
+            SourceSnapshot sourceSnapshot, ExternalMediaInputReadReceipt inputReadReceipt) {
+        public Dataset(String namespace, String name, List<Column> columns, SourceSnapshot sourceSnapshot) {
+            this(namespace, name, columns, sourceSnapshot, null);
+        }
+
         public Dataset {
             Objects.requireNonNull(namespace, "namespace");
             Objects.requireNonNull(name, "name");
             columns = List.copyOf(columns);
+            if (inputReadReceipt != null) {
+                inputReadReceipt.requireSnapshot(sourceSnapshot);
+            }
         }
     }
 

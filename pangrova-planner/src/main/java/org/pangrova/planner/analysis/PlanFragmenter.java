@@ -40,6 +40,7 @@ import org.apache.calcite.rel.core.Window;
 import org.apache.calcite.rel.logical.LogicalAggregate;
 import org.apache.calcite.rel.logical.LogicalCorrelate;
 import org.apache.calcite.rel.logical.LogicalFilter;
+import org.apache.calcite.rel.logical.LogicalAsofJoin;
 import org.apache.calcite.rel.logical.LogicalJoin;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.pangrova.planner.extension.GenerateSeriesRelDetail;
@@ -336,6 +337,16 @@ final class PlanFragmenter {
                 if (changed) {
                     node = node.copy(node.getTraitSet(), inputs);
                 }
+            }
+            if (node instanceof LogicalAsofJoin join) {
+                var temporal = materializeTemporalInputs(join);
+                boolean v2 = join.getHints().stream().anyMatch(hint -> hint.hintName.equals(
+                        org.pangrova.planner.sqlnode.ExplicitTemporalJoin.PLANNER_HINT)
+                        && (hint.listOptions.size() == 6 || hint.listOptions.size() == 7));
+                // A V2 relation never publishes a direct result from a match task, even if
+                // the partition count is one. The existing external Shuffle generation
+                // seals every successful producer before its downstream may run.
+                return v2 ? enforceDistribution(temporal, PangrovaDistribution.SINGLETON) : temporal;
             }
             if (!supportsBroadcastExchange && node instanceof PangrovaBroadcastJoin join) {
                 var build = exchangeBoundary(join.getRight());
@@ -708,12 +719,30 @@ final class PlanFragmenter {
             if (boundaries.isEmpty()) {
                 return computeDynamicParallelism(root);
             }
-            return boundaries.stream()
+            int estimated = boundaries.stream()
                     .filter(boundary -> boundary.distribution().type()
                             != DistributionType.BROADCAST)
                     .mapToInt(boundary -> computeDynamicParallelism(boundary.input()))
                     .max()
                     .orElseGet(() -> computeDynamicParallelism(root));
+            // Explicit time-bucket ASOF is useful even for one immutable source file.
+            // The source scan stays once; only the actual matched buckets are distributed.
+            return hasTemporalHaloMatch(root) ? Math.max(2, estimated) : estimated;
+        }
+
+        private static boolean hasTemporalHaloMatch(RelNode node) {
+            if (exchangeBoundary(node) != null) return false;
+            if (node instanceof LogicalAsofJoin join) {
+                var observation = exchangeBoundary(join.getRight());
+                return observation != null && containsTemporalHaloSeries(observation.input());
+            }
+            return node.getInputs().stream().anyMatch(FragmentContext::hasTemporalHaloMatch);
+        }
+
+        private static boolean containsTemporalHaloSeries(RelNode node) {
+            if (exchangeBoundary(node) != null) return false;
+            return node instanceof TemporalHaloSeries
+                    || node.getInputs().stream().anyMatch(FragmentContext::containsTemporalHaloSeries);
         }
 
         private static boolean hasOnlyLocalSourceLeaves(RelNode node) {
@@ -889,6 +918,44 @@ final class PlanFragmenter {
             }
 
             return materializeHashJoin(join, join.getRight());
+        }
+
+        private RelNode materializeTemporalInputs(LogicalAsofJoin join) {
+            var left = join.getLeft();
+            var right = join.getRight();
+            var keys = join.analyzeCondition();
+            var halo = TemporalHaloPlanning.explicit(join);
+            boolean compatible = liveRead && maxParallelism > SINGLE_PARALLELISM
+                    && sessionParallelismOverride != SINGLE_PARALLELISM
+                    && (halo.isPresent() || hasParallelJoinInput(join))
+                    && !hasOnlyLocalSourceLeaves(left) && !hasOnlyLocalSourceLeaves(right)
+                    && PartitionLocalPlanInspector.isIndependent(left)
+                    && PartitionLocalPlanInspector.isIndependent(right)
+                    && PartitionLocalPlanInspector.supportsTemporalHashPartitioning(join, keys);
+            if (halo.isPresent()) {
+                if (!compatible) {
+                    throw new IllegalArgumentException("ASOF time buckets require original distributed HASH inputs");
+                }
+                var expanded = TemporalHaloPlanning.expand(join, halo.orElseThrow());
+                var match = expanded.match();
+                var expandedKeys = match.analyzeCondition();
+                var partitioned = match.copy(match.getTraitSet(), List.of(
+                        enforceDistribution(match.getLeft(), PangrovaDistribution.hash(expandedKeys.leftKeys)),
+                        enforceDistribution(match.getRight(), PangrovaDistribution.hash(expandedKeys.rightKeys))));
+                return expanded.project(partitioned);
+            }
+            if (compatible) {
+                // Both exact group-key lists are hashed into the same downstream owner count.
+                // Never broadcast an observation or split a single temporal group by time here.
+                return join.copy(join.getTraitSet(), List.of(
+                        enforceDistribution(left, PangrovaDistribution.hash(keys.leftKeys)),
+                        enforceDistribution(right, PangrovaDistribution.hash(keys.rightKeys))));
+            }
+            return join.copy(join.getTraitSet(), List.of(
+                    hasOnlyLocalSourceLeaves(left) ? left
+                            : enforceDistribution(left, PangrovaDistribution.SINGLETON),
+                    hasOnlyLocalSourceLeaves(right) ? right
+                            : enforceDistribution(right, PangrovaDistribution.SINGLETON)));
         }
 
         private static RelNode materializeHashJoin(Join join, RelNode buildInput) {

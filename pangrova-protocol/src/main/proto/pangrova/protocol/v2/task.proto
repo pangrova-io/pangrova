@@ -153,6 +153,32 @@ message TaskRequest {
   bytes source_manifest_sha256 = 26;
   // Worker -> JNI only. Reject on network admission and exclude from creation identity.
   WorkerLocalRetainedFile worker_local_retained_file = 27;
+  // Original durable public typed OSS Dataset read; no provider credentials.
+  LanceOssTensorSnapshotAdmission lance_oss_tensor_snapshot = 28;
+  // Worker -> JNI only, after the independently confirmed original generated read.
+  WorkerLocalGeneratedInputWitnessRead worker_local_generated_input_witness_read = 29;
+}
+
+message WorkerLocalGeneratedInputWitnessRead {
+  bytes task_sha256 = 1;
+  bytes detail_sha256 = 2;
+  string original_generation_root = 3;
+  uint64 object_read_bytes = 4;
+  uint64 row_count = 5;
+  // Only the independently enrolled private versioned witness role projects this exact scope.
+  bytes original_remote_scope_sha256 = 6;
+}
+
+// One ordinary read stage over a single original Dataset hold. The canonical task
+// digest additionally binds the exact attempt, coordinator owner, plan, catalog,
+// accepted source, selected receipts, resource budget and Worker incarnation.
+message LanceOssTensorSnapshotAdmission {
+  bytes dataset_manifest_sha256 = 1;
+  string dataset_pin_owner = 2;
+  string read_lease_id = 3;
+  bytes tensor_acceptance_sha256 = 4;
+  string source_id = 5;
+  bytes selected_split_roster_sha256 = 6;
 }
 
 // The exact, immutable metadata-only admission for one Worker compaction stage.
@@ -309,11 +335,23 @@ message ObjectStoreExecutionBinding {
   QualifiedExternalLanceRead qualified_external_lance_read = 19;
   // Worker-local only. Never authorizes an external registration, write, or retained export.
   QualifiedManagedOssParquetRead qualified_managed_oss_parquet_read = 20;
+  // Worker-local only, from the independently enrolled original generated-value output role.
+  // Never grants Native index, source data or ordinary write permissions.
+  QualifiedGeneratedValueOutput qualified_generated_value_output = 21;
+  // Independently signed, Worker-local generated-value ordinary overlay reads only.
+  repeated QualifiedGeneratedValuesRead qualified_generated_values_reads = 22;
 }
 
 // Original managed Iceberg or append-only Paimon file admission. The data
 // scope and catalog encryption settings let Native independently verify
 // the source and the separately scoped index artifacts before any GET.
+message QualifiedGeneratedValuesRead {
+  string plan_node_id = 1;
+  bytes task_sha256 = 2;
+  bytes scope_sha256 = 3;
+  uint64 exact_object_read_bytes = 4;
+}
+
 message QualifiedManagedOssParquetRead {
   bytes task_sha256 = 1;
   bytes scope_sha256 = 2;
@@ -357,6 +395,12 @@ message QualifiedNativeIndexRead {
   uint64 object_store_read_bytes = 4;
 }
 
+message QualifiedGeneratedValueOutput {
+  bytes task_sha256 = 1;
+  bytes scope_sha256 = 2;
+  uint64 object_store_write_bytes = 3;
+}
+
 message QualifiedNativeIndexOutput {
   bytes task_sha256 = 1;
   bytes scope_sha256 = 2;
@@ -383,6 +427,8 @@ message QualifiedLanceOssSelectedRead {
   bytes scope_sha256 = 3;
   OrdinaryOssWritePolicy.ServerSideEncryption server_side_encryption = 4;
   string kms_key_id = 5;
+  // Worker-local only: independently verified public tensor role, not a network authorization.
+  bytes tensor_acceptance_sha256 = 6;
 }
 
 message QualifiedPaimonOssLogicalRead {
@@ -482,11 +528,6 @@ message OssExecutionSettings {
   string secret_key = 6;
   string security_token = 7;
   AddressingMode addressing_mode = 8;
-}
-
-message ResultColumnLogicalType {
-  uint32 column_index = 1;
-  LogicalType logical_type = 2;
 }
 
 message WriteTaskOptions {
@@ -626,6 +667,8 @@ message OriginalArrowRetainedMediaInput {
   string execution_id = 9;
   // Explicit S3 same-parent reference. False always materializes the selected bytes.
   bool external_reference = 10;
+  // Detached MEDIA member of the original accepted extent; never a descriptor DATA proof.
+  LanceBlobMemberProof payload_member_proof = 11;
 }
 
 // One attempt's fixed, originally reserved immutable object slots. The

@@ -109,13 +109,43 @@ class NativeDatasetControlServiceTest extends DatasetControlTestBase {
     }
 
     @Test
+    void previouslyIssuedUntypedCleanupCannotReachCatalogOrNative() throws Exception {
+        try (var fixture = controlFixture()) {
+            var schema = schemaCommand(false).getPayload().unpack(DatasetSchemaFingerprintRequest.class);
+            var oldObject = new org.pangrova.connector.api.metadata.SourceObjectPage.ObjectReference(
+                    "_pangrova/staged/old.txn", 7,
+                    org.pangrova.connector.api.enums.SourceObjectPurpose.WINNER_SIDECAR, "original-v1");
+            byte[] oldDigest = org.pangrova.connector.api.metadata.SourceObjectPage.digest(java.util.List.of(oldObject));
+            var request = org.pangrova.protocol.v2.CleanupSourceObjectsRequest.newBuilder()
+                    .setCatalog(schema.getCatalog()).setSecurity(schema.getSecurity()).setExecutionId("historical-execution")
+                    .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("original-owner")
+                            .setOwnerIncarnation("original-instance").setFencingToken(1))
+                    .setCommitFingerprint("a".repeat(64)).setCleanupId("b".repeat(32)).setControlEpoch(1)
+                    .setDatasetUri("s3://warehouse/datasets/table.lance")
+                    .setDeadlineEpochMs(System.currentTimeMillis() + 60_000)
+                    .setObjectsSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                            .setDigest(com.google.protobuf.ByteString.copyFrom(oldDigest)))
+                    .addObjects(org.pangrova.protocol.v2.PreparedSourceObject.newBuilder()
+                            .setRelativePath("_pangrova/staged/old.txn").setSizeBytes(7).setS3VersionId("original-v1")
+                            .setPurpose(org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_WINNER_SIDECAR))
+                    .build();
+            var command = RuntimeCommand.newBuilder().setProtocol(CanonicalProtocolIdentity.current())
+                    .setCommandType(RuntimeCommandType.RUNTIME_COMMAND_TYPE_CLEANUP_SOURCE_OBJECTS)
+                    .setPayload(Any.pack(request)).build();
+            assertThatThrownBy(() -> execute(fixture.control(), command))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("original typed byte receipt");
+            assertThat(fixture.fetchCount()).isZero();
+        }
+    }
+
+    @Test
     void recoveryKeepsOriginalWinnerOwnerSeparateFromCurrentPublicationAuthority() throws Exception {
         try (var fixture = controlFixture()) {
             var tasks = fixture.tasks();
             var control = fixture.control();
             tasks.requireControlEpochHandshake();
             tasks.observeControlEpoch(2);
-            var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(stateStoreDataSource());
+            var anchors = new JdbcExecutionAnchorStore(stateStoreDataSource());
             String execution = "control-recovery-" + java.util.UUID.randomUUID();
             var previous = anchors.tryAcquire(execution, "control-original", java.util.UUID.randomUUID().toString(),
                     java.time.Duration.ofSeconds(60)).orElseThrow();
@@ -124,7 +154,8 @@ class NativeDatasetControlServiceTest extends DatasetControlTestBase {
                     java.time.Duration.ofSeconds(60)).orElseThrow();
             try {
                 assertThat(recovered.fencingToken()).isGreaterThan(previous.fencingToken());
-                var original = owner(previous); var current = owner(recovered);
+                var original = owner(previous);
+                var current = owner(recovered);
                 var request = recovery(execution, original, current);
                 var forged = request.toBuilder().setFragments(0, request.getFragments(0).toBuilder()
                         .setTaskAttempt(request.getFragments(0).getTaskAttempt().toBuilder().setExecutionOwner(current)));
@@ -134,7 +165,9 @@ class NativeDatasetControlServiceTest extends DatasetControlTestBase {
                 assertThatThrownBy(() -> execute(control, prepareCommand(request)))
                         .isInstanceOf(SecurityException.class).hasMessageContaining("Tenant");
                 assertThat(fixture.fetchCount()).isEqualTo(1);
-            } finally { assertThat(anchors.release(recovered)).isTrue(); }
+            } finally {
+                assertThat(anchors.release(recovered)).isTrue();
+            }
         }
     }
 

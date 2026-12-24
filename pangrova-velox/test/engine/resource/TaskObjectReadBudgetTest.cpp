@@ -468,5 +468,30 @@ TEST_F(TaskObjectReadBudgetTest, DrainWaitsForTheActualReadAttemptOwnerRatherTha
   EXPECT_THROW(owner->begin(1), std::runtime_error);
 }
 
+// Exact object membership is not the total logical read allowance: repeated ranges and cache hits still consume it.
+TEST_F(TaskObjectReadBudgetTest, RepeatedExactRangeAndCacheHitConsumeTheSameLogicalGrant) {
+  auto uniqueOnly = std::make_shared<TaskObjectReadBudget>(8);
+  {
+    auto first = uniqueOnly->begin(8);
+    first.startCall();
+    first.completeCall(8);
+  }
+  EXPECT_THROW(uniqueOnly->begin(1), ObjectReadRejected);
+  auto boundedLogical = std::make_shared<TaskObjectReadBudget>(12);
+  {
+    auto first = boundedLogical->begin(8);
+    first.startCall();
+    first.completeCall(8);
+  }
+  {
+    auto cache = boundedLogical->begin(4);
+    cache.parquetRangeServed(4, false);
+  }
+  EXPECT_EQ(boundedLogical->snapshot().requested_bytes, 12);
+  EXPECT_EQ(boundedLogical->snapshot().returned_bytes, 8);
+  EXPECT_EQ(boundedLogical->snapshot().parquet_range_hit_bytes, 4);
+  EXPECT_THROW(boundedLogical->begin(1), ObjectReadRejected);
+}
+
 }  // namespace
 }  // namespace pangrova::resource::test

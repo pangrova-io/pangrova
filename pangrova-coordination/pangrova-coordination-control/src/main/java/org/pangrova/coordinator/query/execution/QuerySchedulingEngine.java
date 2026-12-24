@@ -344,16 +344,19 @@ final class QuerySchedulingEngine {
                             : java.util.Optional.empty());
             session.stageImportWrite().ifPresent(permit -> requireStageTarget(permit, dmlCtx, catalogHandle,
                     metadata, connectorSession, tableHandle));
-            var admittedInput = originalInput.or(() -> tableHandle.sqlOriginalInputLimits().map(limits -> {
-                if (materialization.isPresent() || observation.declaration().hasGeneratedColumns()
-                        || !observation.writePrivileges().equals(java.util.Set.of(
-                                org.pangrova.security.api.enums.Privilege.INSERT))) {
-                    throw new IllegalArgumentException("Original Arrow input requires an ordinary protected INSERT");
-                }
-                var input = new OriginalInputInsertAdmission(queryId, session.tenantId(), qualifiedName, limits);
-                input.require(session, targetTable, dmlCtx.writeMode(), dmlCtx.partitionSpec());
-                return input;
-            }));
+            var admittedInput = originalInput.or(() -> metadata.sqlOriginalInputLimits(connectorSession, tableHandle)
+                    .map(limits -> {
+                        if (materialization.isPresent() || observation.declaration().hasGeneratedColumns()
+                                || !observation.writePrivileges().equals(java.util.Set.of(
+                                        org.pangrova.security.api.enums.Privilege.INSERT))) {
+                            throw new IllegalArgumentException(
+                                    "Original Arrow input requires an ordinary protected INSERT");
+                        }
+                        var input = new OriginalInputInsertAdmission(
+                                queryId, session.tenantId(), qualifiedName, limits);
+                        input.require(session, targetTable, dmlCtx.writeMode(), dmlCtx.partitionSpec());
+                        return input;
+                    }));
             boolean sdkWrite = stableUpdate.isEmpty() && materialization.isEmpty() && admittedInput.isEmpty()
                     && qualifiedOriginalWrite(session, dmlCtx, catalogHandle, metadata, connectorSession, tableHandle);
             if (dmlCtx.realtimeCreate().isPresent()
@@ -801,7 +804,8 @@ final class QuerySchedulingEngine {
         }
         var dagQueryContext = new QueryExecutionScope(
                 new org.pangrova.execution.authority.StageExecutionContext.Live(session, materialization,
-                        originalSdkPlan(sm, session, writeConfig)),
+                        originalSdkPlan(sm, session, writeConfig),
+                        session.userIdentity() == null ? Optional.empty() : Optional.ofNullable(sm.journalGrant())),
                 ctx.snapshotOverrides(), ctx.originalSql(),
                 ctx.preOptColumnNames(), writeConfig,
                 artifactIntents,

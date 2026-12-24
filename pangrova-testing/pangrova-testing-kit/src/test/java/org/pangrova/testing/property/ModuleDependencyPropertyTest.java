@@ -228,10 +228,8 @@ class ModuleDependencyPropertyTest {
     @Test
     void tableAndStreamingProductionClosuresKeepMaintenanceOwnershipSeparate() {
         assertProductionClosureExcludes("pangrova-table",
-                Set.of("pangrova-streaming-api", "pangrova-streaming-pipeline", "pangrova-streaming-worker"));
-        for (String artifact : List.of("pangrova-streaming-pipeline", "pangrova-streaming-worker")) {
-            assertProductionClosureExcludes(artifact, Set.of("pangrova-table"));
-        }
+                Set.of("pangrova-streaming-api", "pangrova-streaming-pipeline", "pangrova-server-worker"));
+        assertProductionClosureExcludes("pangrova-streaming-pipeline", Set.of("pangrova-table"));
     }
 
     @Test
@@ -326,9 +324,16 @@ class ModuleDependencyPropertyTest {
             assertStreamingBoundary(artifact, ordinaryForbidden);
         }
 
-        // The dedicated Worker adapter is intentionally allowed to consume Worker contracts.
-        assertStreamingBoundary("pangrova-streaming-worker", Set.of("pangrova-coordination-control",
-                "pangrova-server-coordinator", "pangrova-planner", "pangrova-metadata-catalog"));
+        String workerRole = "pangrova-server-worker";
+        String coordinatorRole = "pangrova-server-coordinator";
+        assertStreamingBoundary(workerRole, Set.of("pangrova-coordination-control",
+                coordinatorRole, "pangrova-planner", "pangrova-metadata-catalog"));
+        assertThat(MODEL.mainPackages(workerRole)).contains("org.pangrova.streaming.worker");
+        assertThat(MODEL.pomDependencies(coordinatorRole)).doesNotContainKey(workerRole);
+        assertThat(MODEL.importedTypes(coordinatorRole, "test")).noneMatch(type ->
+                isUnder(type, "org.pangrova.streaming.worker"));
+        assertThat(MODEL.pomDependencies("pangrova-testing-integration-tests"))
+                .containsEntry(workerRole, "test");
     }
 
     private static void assertStreamingBoundary(String artifact, Set<String> forbidden) {
@@ -337,6 +342,19 @@ class ModuleDependencyPropertyTest {
                 .as("Actual production source references for %s", artifact)
                 .isNotEmpty().doesNotContainAnyElementsOf(forbidden);
         assertProductionClosureExcludes(artifact, forbidden);
+    }
+
+    @Test
+    void defaultSchedulerProviderRemainsOnTheCoordinatorRoleOnly() {
+        String policy = "pangrova-scheduler-policy";
+        assertThat(MODEL.providers(policy))
+                .containsEntry("org.pangrova.scheduler.api.placement.WorkerSelectionStrategyFactory",
+                        List.of("org.pangrova.scheduler.strategies.placement.LoadBalancedStrategyFactory"));
+        assertThat(MODEL.pomDependencies("pangrova-server-coordinator")).containsEntry(policy, "compile");
+        for (String isolated : List.of("pangrova-worker", "pangrova-server-worker",
+                "pangrova-client-http", "pangrova-client-jdbc", "pangrova-connector-runtime")) {
+            assertProductionClosureExcludes(isolated, Set.of(policy));
+        }
     }
 
     @Test
@@ -353,17 +371,42 @@ class ModuleDependencyPropertyTest {
     void operationalPoliciesAreAssembledByServerNotCoordinationCore() {
         String core = "pangrova-coordination-control";
         String server = "pangrova-server-coordinator";
-        String operations = "pangrova-operations";
-        assertThat(MODEL.imports(core).get("main")).doesNotContain(operations);
-        assertProductionClosureExcludes(core, Set.of(operations));
-        assertThat(MODEL.pomDependencies(server)).containsEntry(operations, "compile");
-        assertThat(MODEL.imports(server).get("main")).contains(operations);
+        assertThat(MODEL.imports(core).get("main")).doesNotContain(server);
+        assertProductionClosureExcludes(core, Set.of(server));
+        assertThat(MODEL.mainPackages(server)).contains("org.pangrova.server.coordinator.recovery");
+    }
+
+    @Test
+    void domainStorePortsStayPrivateToTheirExistingProductionOwners() {
+        assertMainPortConsumers("org.pangrova.persistence.materialization.api",
+                Set.of("pangrova-materialization-api", "pangrova-materialization-lifecycle",
+                        "pangrova-metastore-materialization-postgresql", "pangrova-coordination-control",
+                        "pangrova-server-coordinator"));
+        assertMainPortConsumers("org.pangrova.persistence.catalog.api",
+                Set.of("pangrova-metadata-api", "pangrova-metadata-catalog", "pangrova-coordination-control",
+                        "pangrova-metastore-catalog-postgresql", "pangrova-metastore-generation-postgresql",
+                        "pangrova-metastore-indexing-postgresql", "pangrova-metastore-workflow-api",
+                        "pangrova-metastore-workflow-postgresql", "pangrova-server-coordinator",
+                        "pangrova-testing-kit"));
+        assertProductionClosureExcludes("pangrova-materialization-api",
+                Set.of("pangrova-metastore-materialization-postgresql", "pangrova-materialization-lifecycle"));
+        assertProductionClosureExcludes("pangrova-metadata-api",
+                Set.of("pangrova-metastore-catalog-postgresql", "pangrova-metadata-catalog"));
+    }
+
+    private static void assertMainPortConsumers(String packagePrefix, Set<String> allowed) {
+        for (String artifact : MODEL.policies().keySet()) {
+            if (MODEL.importedTypes(artifact, "main").stream().anyMatch(type -> isUnder(type, packagePrefix))) {
+                assertThat(allowed).as("%s must not access the internal ports %s", artifact, packagePrefix)
+                        .contains(artifact);
+            }
+        }
     }
 
     @Test
     void workerProductionClosureExcludesCoordinatorPlannerAndOperationalPolicies() {
         Set<String> forbidden = Set.of("pangrova-server-coordinator", "pangrova-coordination-control",
-                "pangrova-planner", "pangrova-operations");
+                "pangrova-planner");
         assertProductionClosureExcludes("pangrova-worker", forbidden);
         assertProductionClosureExcludes("pangrova-server-worker", forbidden);
     }

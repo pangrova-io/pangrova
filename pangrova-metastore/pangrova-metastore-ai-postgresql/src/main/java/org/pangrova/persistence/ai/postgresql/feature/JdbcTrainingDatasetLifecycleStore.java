@@ -9,9 +9,18 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import org.pangrova.ai.control.enums.CatalogExportKind;
 import org.pangrova.ai.control.exception.AiControlException;
 import org.pangrova.ai.control.feature.CatalogExportRequest;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
+import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
+import org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration;
+import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority;
+import org.pangrova.ai.control.feature.DatasetDerivedMediaOutput;
+import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
+import org.pangrova.ai.control.feature.DatasetDefinitionJson;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.ai.control.feature.DatasetPhysicalSourceVector;
@@ -38,6 +47,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
@@ -60,6 +71,7 @@ public final class JdbcTrainingDatasetLifecycleStore
             """;
     private static final String SELECT_VERSION = "SELECT d.*," + HAS_PRIMARY_HOLD
             + " AS has_primary_hold FROM training_dataset_lifecycle d";
+    private final AtomicInteger metadataReclaimTurn = new AtomicInteger();
     private final ConnectionSource connections;
     private final GenerationJobSubmissionTransactions jobs;
     private final GenerationTransactionAuthority authority;
@@ -79,6 +91,12 @@ public final class JdbcTrainingDatasetLifecycleStore
     public Version createWithSources(TrainingDatasetVersion catalogVersion, Definition definition,
             List<DatasetSourceHold> input, boolean ifNotExists, Instant now) {
         var holds = DatasetSourceHold.validate(input, definition, catalogVersion.sourceSnapshots());
+        var multiMedia = org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.multi(
+                CanonicalJsonMapper.readValueUnchecked(catalogVersion.definitionJson(),
+                        com.fasterxml.jackson.databind.JsonNode.class));
+        if (multiMedia && !definition.publicSnapshotVector()) {
+            throw new IllegalArgumentException("Multi-source external media requires its original public vector");
+        }
         if (!definition.key().equals(new Key(catalogVersion.id(), catalogVersion.version()))
                 || !definition.retentionUntil().isAfter(now)) {
             throw new IllegalArgumentException("Training Dataset definition and source identity differ or expired");
@@ -93,6 +111,8 @@ public final class JdbcTrainingDatasetLifecycleStore
                 JdbcFeatureCatalogStore.insertTrainingDataset(connection, catalogVersion);
                 JdbcDatasetDefinitions.insertDefinition(connection, definition, now);
                 JdbcDatasetSourceHolds.insert(connection, definition.key(), holds);
+                JdbcDatasetExternalMediaRoots.stageInlineDeclaration(
+                        connection, definition.key(), catalogVersion.definitionJson());
                 return require(connection, definition.key(), false);
             });
         } catch (AiControlException possibleRace) {
@@ -103,6 +123,299 @@ public final class JdbcTrainingDatasetLifecycleStore
             }
             throw possibleRace;
         }
+    }
+
+    @Override
+    public DatasetMediaPageDeclaration.Progress mediaDeclarationProgress(Key key, String principal, Instant now) {
+        return transaction(connection -> {
+            var version = require(connection, key, false);
+            requireUnexpired(version, now);
+            var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+            if (!principal.equals(logical.ownerPrincipal())) {
+                throw new IllegalStateException("Paged media progress requires its original Dataset owner");
+            }
+            var header = pagedHeader(connection, key);
+            boolean qualityRequired = DatasetPagedMediaQualityDeclaration.isPaged(
+                    CanonicalJsonMapper.readValueUnchecked(
+                            logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class)
+                            .get("external_media_quality"));
+            try (var query = connection.prepareStatement(
+                    "SELECT state,media_declared_pages,media_proved_pages,media_authority_generation,"
+                            + "media_authority_checked_pages,media_quality_proved_pages,media_quality_scanned_members "
+                            + "FROM training_dataset_lifecycle"
+                            + WHERE_KEY)) {
+                bindKey(query, key, 1);
+                try (var rows = query.executeQuery()) {
+                    if (!rows.next()) throw new IllegalStateException("Original media declaration is unavailable");
+                    return new DatasetMediaPageDeclaration.Progress(
+                            header, rows.getInt(2), rows.getInt(3), rows.getString(1), rows.getLong(4), rows.getInt(5),
+                            rows.getInt(6), qualityRequired, rows.getInt(7),
+                            JdbcDatasetDerivedMediaAuthority.progress(connection, key));
+                }
+            }
+        });
+    }
+
+    private static DatasetMediaPageDeclaration.Header pagedHeader(Connection connection, Key key)
+            throws SQLException {
+        var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+        var definition = CanonicalJsonMapper.readValueUnchecked(logical.definitionJson(),
+                com.fasterxml.jackson.databind.JsonNode.class);
+        return DatasetMediaPageDeclaration.readHeader(definition.get("external_media"));
+    }
+
+    private Version requirePagedProofOwner(Connection connection, Key key, Intent intent, Instant now)
+            throws SQLException {
+        authorize(connection, key, intent);
+        var version = require(connection, key, true);
+        requireIntent(version, intent);
+        requireUnexpired(version, now);
+        if (version.state() != TrainingDatasetState.PUBLISHING || version.pinState() != TrainingDatasetPinState.PINNED
+                || version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT) {
+            throw new IllegalStateException("Paged media proof requires the original publishing retained source");
+        }
+        return version;
+    }
+
+    private static void requireDerivedOutputPage(Connection connection, Key key,
+            DatasetMediaPageDeclaration.Header header, DatasetExternalMediaManifest.Declaration declaration,
+            DatasetExternalMediaManifest proof) throws SQLException {
+        var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+        var document = CanonicalJsonMapper.readValueUnchecked(logical.definitionJson(),
+                com.fasterxml.jackson.databind.JsonNode.class);
+        var recipe = document.get("external_media_derivation");
+        if (recipe != null) {
+            DatasetDerivedMediaOutput.requireHeader(recipe, header);
+            DatasetDerivedMediaOutput.requireCompletePage(declaration);
+            if (proof != null) DatasetDerivedMediaOutput.requireProofPage(proof);
+        }
+    }
+
+    @Override
+    public DatasetMediaPageDeclaration.AuthorityCheck beginPagedMediaAuthority(
+            Key key, Intent intent, String subjectSha256, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            requirePagedProofOwner(connection, key, intent, now);
+            return JdbcDatasetPagedMediaAuthorization.begin(connection, key, subjectSha256);
+        });
+    }
+
+    @Override
+    public DatasetMediaPageDeclaration.Page pagedMediaAuthorityPage(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck expected, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            requirePagedProofOwner(connection, key, intent, now);
+            var current = JdbcDatasetPagedMediaAuthorization.require(connection, key, expected);
+            if (current.checkedPages() >= current.provedPages()) {
+                throw new IllegalStateException("No original proved page needs a current Stage check");
+            }
+            return JdbcDatasetExternalMediaRoots.pagedDeclaration(connection, key, pagedHeader(connection, key),
+                    current.checkedPages()).orElseThrow();
+        });
+    }
+
+    @Override
+    public DatasetMediaPageDeclaration.AuthorityCheck recordPagedMediaAuthority(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck expected, int ordinal, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requirePagedProofOwner(connection, key, intent, now);
+            var page = JdbcDatasetExternalMediaRoots.pagedDeclaration(
+                    connection, key, pagedHeader(connection, key), ordinal).orElseThrow();
+            requireOriginalPagedSourceAssociation(connection, key, page.declaration());
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, version.definition().source(),
+                    version.definition().pinOwner(), page.declaration());
+            return JdbcDatasetPagedMediaAuthorization.record(connection, key, expected, ordinal);
+        });
+    }
+
+    @Override
+    public Optional<DatasetPagedMediaQualityDeclaration.ProofPage> nextPagedQualityProof(
+            Key key, Intent intent, DatasetMediaPageDeclaration.AuthorityCheck currentAuthority, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requirePagedProofOwner(connection, key, intent, now);
+            var checkedAuthority = JdbcDatasetPagedMediaAuthorization.require(connection, key, currentAuthority);
+            int ordinal = JdbcDatasetPagedMediaQualityProof.provedPages(connection, key);
+            if (ordinal >= checkedAuthority.provedPages()) return Optional.empty();
+            if (ordinal >= checkedAuthority.checkedPages()) {
+                throw new IllegalStateException("Original Stage authority must cover the exact quality proof page");
+            }
+            return Optional.of(qualityProofPage(connection, key, version, ordinal));
+        });
+    }
+
+    @Override
+    public int recordPagedQualityProof(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck currentAuthority, int ordinal,
+            java.util.Map<String, String> verifiedSlices, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requirePagedProofOwner(connection, key, intent, now);
+            var checkedAuthority = JdbcDatasetPagedMediaAuthorization.require(connection, key, currentAuthority);
+            if (ordinal < 0 || ordinal >= checkedAuthority.checkedPages()) {
+                throw new IllegalStateException("Original Stage authority must cover the exact quality proof page");
+            }
+            var page = qualityProofPage(connection, key, version, ordinal);
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, version.definition().source(),
+                    version.definition().pinOwner(), page.declaration().declaration());
+            return JdbcDatasetPagedMediaQualityProof.record(connection, key, checkedAuthority, page, verifiedSlices);
+        });
+    }
+
+    @Override
+    public DatasetMediaPageDeclaration.AuthorityCheck beginPublishedQualityAuthority(
+            Key key, String root, String principal, String subject, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            requirePublishedQualityOwner(connection, key, root, principal, now);
+            return JdbcDatasetPagedMediaAuthorization.begin(connection, key, subject);
+        });
+    }
+
+    @Override
+    public DatasetMediaPageDeclaration.AuthorityCheck recordPublishedQualityAuthority(Key key, String root,
+            String principal, DatasetMediaPageDeclaration.AuthorityCheck expected, int ordinal, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requirePublishedQualityOwner(connection, key, root, principal, now);
+            var page = qualityProofPage(connection, key, version, ordinal);
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, version.definition().source(),
+                    version.definition().pinOwner(), page.declaration().declaration());
+            return JdbcDatasetPagedMediaAuthorization.record(connection, key, expected, ordinal);
+        });
+    }
+
+    private Version requirePublishedQualityOwner(Connection connection, Key key, String root,
+            String principal, Instant now) throws SQLException {
+        var version = require(connection, key, true);
+        requireUnexpired(version, now);
+        var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+        if (!principal.equals(logical.ownerPrincipal()) || version.state() != TrainingDatasetState.PUBLISHED
+                || version.pinState() != TrainingDatasetPinState.PINNED
+                || JdbcDatasetExternalMediaRoots.quality(connection, key).filter(
+                        receipt -> receipt.algorithm().equals(DatasetExternalMediaQualityDecision.EXACT_MEDIA_V2)
+                            && receipt.proofRootSha256().equals(root)).isEmpty()) {
+            throw new IllegalStateException("Published paged quality requires its original retained owner");
+        }
+        return version;
+    }
+
+    @Override
+    public boolean advancePagedQualityScan(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck currentAuthority, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            requirePagedProofOwner(connection, key, intent, now);
+            JdbcDatasetPagedMediaAuthorization.requireSeal(connection, key, currentAuthority);
+            return JdbcDatasetPagedMediaQualityProof.advanceScan(connection, key);
+        });
+    }
+
+    private static DatasetPagedMediaQualityDeclaration.ProofPage qualityProofPage(
+            Connection connection, Key key, Version version, int ordinal) throws SQLException {
+        var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+        var definition = CanonicalJsonMapper.readValueUnchecked(
+                logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+        var header = DatasetMediaPageDeclaration.readHeader(definition.get("external_media"));
+        var quality = DatasetPagedMediaQualityDeclaration.readHeader(definition.get("external_media_quality"), header);
+        return JdbcDatasetExternalMediaRoots.pagedQualityProofPage(connection, key, header, quality, ordinal,
+                logical.definitionSha256(), version.definition().retentionUntil());
+    }
+
+    @Override
+    public Optional<DatasetMediaPageDeclaration.Page> nextPagedMediaProof(Key key, Intent intent, Instant now) {
+        return transaction(connection -> {
+            requirePagedProofOwner(connection, key, intent, now);
+            var header = pagedHeader(connection, key);
+            int ordinal = JdbcDatasetExternalMediaRoots.provedPages(connection, key);
+            if (ordinal == header.pageCount()) return Optional.empty();
+            return Optional.of(JdbcDatasetExternalMediaRoots.pagedDeclaration(connection, key, header, ordinal)
+                    .orElseThrow());
+        });
+    }
+
+    @Override
+    public void requirePagedMediaPublicationCustody(Key key, Intent intent, int ordinal, Instant now) {
+        transaction(connection -> {
+            var version = requirePagedProofOwner(connection, key, intent, now);
+            var page = JdbcDatasetExternalMediaRoots.pagedDeclaration(
+                    connection, key, pagedHeader(connection, key), ordinal).orElseThrow();
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, version.definition().source(),
+                    version.definition().pinOwner(), page.declaration());
+            return null;
+        });
+    }
+
+    @Override
+    public void recordPagedMediaProof(Key key, Intent intent, int ordinal,
+            DatasetExternalMediaManifest proof, Instant now) {
+        transaction(connection -> {
+            var version = requirePagedProofOwner(connection, key, intent, now);
+            var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+            var header = pagedHeader(connection, key);
+            var page = JdbcDatasetExternalMediaRoots.pagedDeclaration(connection, key, header, ordinal).orElseThrow();
+            if (!Sha256Digests.equalSha256(logical.definitionSha256(), proof.definitionSha256())
+                    || !version.definition().retentionUntil().equals(proof.retainThrough())) {
+                throw new IllegalStateException("Media proof differs from its immutable original Dataset");
+            }
+            requireOriginalPagedSourceAssociation(connection, key, page.declaration());
+            page.declaration().require(proof);
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, version.definition().source(),
+                    version.definition().pinOwner(), page.declaration());
+            requireDerivedOutputPage(connection, key, header, page.declaration(), proof);
+            JdbcDatasetExternalMediaRoots.commitPagedProof(connection, key, ordinal, proof);
+            return null;
+        });
+    }
+
+    private static void requireOriginalPagedSourceAssociation(Connection connection, Key key,
+            DatasetExternalMediaManifest.Declaration declaration) throws SQLException {
+        var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+        var document = CanonicalJsonMapper.readValueUnchecked(logical.definitionJson(),
+                com.fasterxml.jackson.databind.JsonNode.class);
+        org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.requirePage(document, declaration);
+    }
+
+    @Override
+    public Optional<DatasetMediaPageDeclaration.Page> externalMediaDeclarationPage(Key key, int ordinal) {
+        return transaction(connection -> JdbcDatasetExternalMediaRoots.pagedDeclaration(
+                connection, key, pagedHeader(connection, key), ordinal));
+    }
+
+    @Override
+    public Optional<Integer> externalMediaDeclarationOrdinal(Key key, String memberId) {
+        return transaction(connection -> JdbcDatasetExternalMediaRoots.declarationOrdinal(connection, key, memberId));
+    }
+
+    @Override
+    public void appendMediaDeclarationPage(Key key, String definitionSha256, String principal,
+            DatasetMediaPageDeclaration.Page page, Instant now) {
+        transaction(connection -> {
+            var version = require(connection, key, true);
+            requireUnexpired(version, now);
+            var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+            if (version.state() != TrainingDatasetState.DEFINED || !principal.equals(logical.ownerPrincipal())
+                    || !Sha256Digests.equalSha256(definitionSha256, logical.definitionSha256())) {
+                throw new IllegalStateException("Dataset declaration intake requires its original unsealed owner");
+            }
+            var definition = CanonicalJsonMapper.readValueUnchecked(logical.definitionJson(),
+                    com.fasterxml.jackson.databind.JsonNode.class);
+            var header = DatasetMediaPageDeclaration.readHeader(definition.get("external_media"));
+            org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.requirePage(
+                    definition, page.declaration());
+            var qualityNode = definition.get("external_media_quality");
+            var quality = qualityNode == null ? null
+                    : DatasetPagedMediaQualityDeclaration.readHeader(qualityNode, header);
+            if ((page.quality() == null) != (quality == null)) {
+                throw new IllegalStateException("Quality declaration requires its original exact media page");
+            }
+            requireDerivedOutputPage(connection, key, header, page.declaration(), null);
+            JdbcDatasetExternalMediaRoots.appendPagedDeclaration(connection, key, header, page, quality);
+            return null;
+        });
     }
 
     @Override
@@ -254,6 +567,16 @@ public final class JdbcTrainingDatasetLifecycleStore
                 }
                 return List.copyOf(objects);
             }
+        });
+    }
+
+    @Override
+    public boolean reserveArtifactReclaim(Key key, ArtifactReclaim receipt, ExactObjectRevision revision, Instant now) {
+        return transaction(connection -> {
+            Version version = require(connection, key, true);
+            return canReclaim(connection, version, now)
+                    && version.export().orElseThrow().jobId().equals(receipt.jobId())
+                    && JdbcDatasetArtifactReclaimReceipts.reserve(connection, version, receipt, revision, now);
         });
     }
 
@@ -646,7 +969,14 @@ public final class JdbcTrainingDatasetLifecycleStore
     @Override
     public int reclaimRetiredPhysicalManifests(int limit) {
         if (limit <= 0 || limit > 32) throw new IllegalArgumentException("Invalid retired physical reclaim limit");
-        return transaction(connection -> JdbcRetiredDatasetManifestReclamation.reclaim(connection, limit));
+        return transaction(connection -> {
+            boolean mediaFirst = (metadataReclaimTurn.getAndIncrement() & 1) == 0;
+            int reclaimed = mediaFirst ? JdbcRetiredDatasetManifestReclamation.reclaimUnprovedMedia(connection, limit)
+                    : JdbcRetiredDatasetManifestReclamation.reclaim(connection, limit);
+            if (reclaimed != 0) return reclaimed;
+            return mediaFirst ? JdbcRetiredDatasetManifestReclamation.reclaim(connection, limit)
+                    : JdbcRetiredDatasetManifestReclamation.reclaimUnprovedMedia(connection, limit);
+        });
     }
 
     private record HistoryOwner(DatasetRealtimeHistorySelector selector, DatasetSourceHold hold) {}
@@ -813,9 +1143,18 @@ public final class JdbcTrainingDatasetLifecycleStore
             }
             requireIntent(version, new Intent(dispatch.principal(), dispatch.authorizationScope()));
             requireUnexpired(version, now);
-            var expected = JdbcDatasetDefinitions.requireLogical(connection, key).sourceSnapshots();
-            if (!job.dependencySet().hasOutputSchema(expected, version.definition().outputSchemaSha256())) {
-                throw new IllegalArgumentException("Training Dataset export differs from its frozen source vector");
+            var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+            var typed = org.pangrova.ai.control.feature.DatasetTabularLogicalSchema.require(version.definition(),
+                    logical.schemaJson(), logical.sourceSnapshots(), job.dependencySet());
+            if (!typed.isEmpty()) {
+                var terminals = dispatch.stageGraph().stages().stream()
+                        .filter(stage -> stage.publicationOutput()).toList();
+                if (terminals.size() != 1) {
+                    throw new IllegalArgumentException("Typed Dataset requires its exact ordered terminal stage");
+                }
+                org.pangrova.generation.codec.format.TabularOutputCohortContract.fromFrozenStage(terminals.get(0),
+                        job.artifactId(), job.stagingGeneration(), job.sourceId(), job.sourceSnapshot())
+                        .orElseThrow().requireJob(job);
             }
             JdbcDatasetSourceHolds.requireExportInputs(connection, version, job.dependencySet(), true);
             var export = new Export(job.artifactId(), job.stagingGeneration(), job.jobId(), storageAuthorityBase64);
@@ -883,7 +1222,234 @@ public final class JdbcTrainingDatasetLifecycleStore
 
     @Override
     public Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now) {
+        return markSnapshotPublished(key, publication, intent, Optional.empty(), Optional.empty(), null, null, now);
+    }
+
+    @Override
+    public Version markSnapshotPublishedWithExternalMedia(Key key, SnapshotPublication publication, Intent intent,
+            DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
+            Instant now) {
+        return markSnapshotPublished(key, publication, intent, Optional.of(manifest), quality, null, null, now);
+    }
+
+    private Version requireDerivedAuthorityOwner(Connection connection, Key key, Intent intent, Instant now)
+            throws SQLException {
+        authorize(connection, key, intent);
+        var version = require(connection, key, true);
+        requireIntent(version, intent);
+        requireUnexpired(version, now);
+        if ((version.state() != TrainingDatasetState.PUBLISHING && version.state() != TrainingDatasetState.PUBLISHED)
+                || version.pinState() != TrainingDatasetPinState.PINNED
+                || version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT) {
+            throw new IllegalStateException("Derived Stage checks require their original retained publication owner");
+        }
+        return version;
+    }
+
+    @Override
+    public DatasetDerivedMediaAuthority beginDerivedMediaAuthority(
+            Key key, Intent intent, String subjectSha256, Instant now) {
         return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requireDerivedAuthorityOwner(connection, key, intent, now);
+            JdbcDatasetMediaApprovalChain.lockRows(connection, key);
+            return JdbcDatasetDerivedMediaAuthority.begin(connection, key, version, subjectSha256, now);
+        });
+    }
+
+    @Override
+    public DatasetDerivedMediaAuthority recordDerivedMediaAuthority(Key key, Intent intent,
+            DatasetDerivedMediaAuthority expected, DatasetDerivedMediaAuthority.Cursor cursor, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requireDerivedAuthorityOwner(connection, key, intent, now);
+            JdbcDatasetMediaApprovalChain.lockRows(connection, key);
+            return JdbcDatasetDerivedMediaAuthority.record(connection, key, version, expected, cursor, now);
+        });
+    }
+
+    @Override
+    public void requirePublishedDerivedMediaAuthority(Key key, String subjectSha256, Instant now) {
+        transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requireShared(connection, key);
+            requireUnexpired(version, now);
+            JdbcDatasetMediaApprovalChain.lockRows(connection, key);
+            JdbcDatasetDerivedMediaAuthority.requirePublished(connection, key, version, subjectSha256, now);
+            return null;
+        });
+    }
+
+    @Override
+    public void requireCurrentPublishedDerivedMediaAuthority(Key key,
+            org.pangrova.security.api.identity.UserIdentity subject, DatasetDerivedMediaAuthority expected,
+            Instant now) {
+        transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requireShared(connection, key);
+            requireUnexpired(version, now);
+            var intent = version.intent().orElseThrow();
+            if (!intent.principal().equals(subject.principal())) {
+                throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                        "Derived Dataset reader differs from its original owner");
+            }
+            authorize(connection, key, intent);
+            JdbcDatasetMediaApprovalChain.lockRows(connection, key);
+            try {
+                JdbcDatasetDerivedMediaAuthority.requireReadAncestry(connection, key, version,
+                        DatasetDerivedMediaAuthority.subjectSha256(subject), expected, now);
+            } catch (JdbcDatasetDerivedMediaAuthority.AuthorityUnavailable denied) {
+                throw new org.pangrova.security.api.exception.AuthorizationDeniedException(denied.getMessage());
+            }
+            return null;
+        });
+    }
+
+    @Override
+    public Version markSnapshotPublishedWithDerivedMedia(Key key, SnapshotPublication publication, Intent intent,
+            DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
+            DatasetDerivedMediaAuthority derivedWitness, Instant now) {
+        return markSnapshotPublished(key, publication, intent, Optional.of(manifest), quality, null,
+                java.util.Objects.requireNonNull(derivedWitness), now);
+    }
+
+    @Override
+    public DatasetExternalMediaAnnotation.Event appendExternalMediaAnnotation(Key key,
+            DatasetExternalMediaAnnotation.Command command, String actor, Instant now) {
+        return transaction(connection ->
+                JdbcDatasetExternalMediaAnnotationEvents.append(connection, key, command, actor, now));
+    }
+
+    @Override
+    public boolean externalMediaApprovalChainAvailable(Key key, String manifestSha256, Instant now) {
+        return transaction(connection -> JdbcDatasetMediaApprovalChain.available(connection, key, manifestSha256, now));
+    }
+
+    @Override
+    public void requireManagedExternalMediaPublication(Key key, Intent intent, String definitionSha256, Instant now) {
+        transaction(connection -> {
+            authorize(connection, key, intent);
+            var version = require(connection, key, false);
+            requireIntent(version, intent);
+            requireUnexpired(version, now);
+            if (version.state() != TrainingDatasetState.PUBLISHING
+                    || version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                    || version.pinState() != TrainingDatasetPinState.PINNED) {
+                throw new IllegalStateException(
+                        "Managed media proof requires its original pending snapshot publication");
+            }
+            var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+            if (!Sha256Digests.equalSha256(logical.definitionSha256(), definitionSha256)) {
+                throw new IllegalStateException("Managed media proof differs from the frozen definition");
+            }
+            var definition = CanonicalJsonMapper.readValueUnchecked(
+                    logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+            var declaration = DatasetExternalMediaManifest.Declaration.readExact(
+                    definition.required("external_media").toString());
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                    connection, key, version.definition().source(), version.definition().pinOwner(), declaration);
+            return null;
+        });
+    }
+
+    @Override
+    public void requireExternalMediaCustody(Key key, String manifestSha256, String mediaRootSha256,
+            Set<String> selectedMembers, Instant now) {
+        if (selectedMembers.isEmpty() || selectedMembers.size() > DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS) {
+            throw new IllegalArgumentException("The managed media read must identify bounded original members");
+        }
+        transaction(connection -> {
+            var version = require(connection, key, false);
+            requireUnexpired(version, now);
+            if (version.state() != TrainingDatasetState.PUBLISHED
+                    || version.pinState() != TrainingDatasetPinState.PINNED
+                    || version.readManifestSha256()
+                            .filter(digest -> Sha256Digests.equalSha256(digest, manifestSha256)).isEmpty()) {
+                throw new IllegalStateException("Managed media read lost its exact retained Dataset version");
+            }
+            var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+            var definition = CanonicalJsonMapper.readValueUnchecked(
+                    logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+            if (DatasetMediaPageDeclaration.isPaged(definition.required("external_media"))) {
+                var header = DatasetMediaPageDeclaration.readHeader(definition.required("external_media"));
+                var pages = new java.util.HashMap<Integer, Set<String>>();
+                for (String member : selectedMembers) {
+                    int ordinal = JdbcDatasetExternalMediaRoots.declarationOrdinal(
+                            connection, key, member).orElseThrow();
+                    pages.computeIfAbsent(ordinal, ignored -> new java.util.HashSet<>()).add(member);
+                }
+                for (var selected : pages.entrySet()) {
+                    var root = JdbcDatasetExternalMediaRoots.findPage(connection, key, selected.getKey()).orElseThrow();
+                    if (!Sha256Digests.equalSha256(root.rootSha256(), mediaRootSha256)
+                            || !Sha256Digests.equalSha256(root.definitionSha256(), logical.definitionSha256())) {
+                        throw new IllegalStateException("Managed paged media differs from its original committed root");
+                    }
+                    var declarationPage = JdbcDatasetExternalMediaRoots.pagedDeclaration(
+                            connection, key, header, selected.getKey()).orElseThrow().declaration();
+                    if (!declarationPage.managedPublications().keySet().containsAll(selected.getValue())) {
+                        throw new IllegalStateException("Managed media lookup differs from its declared page");
+                    }
+                    JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key,
+                            version.definition().source(), version.definition().pinOwner(), declarationPage,
+                            selected.getValue());
+                }
+                return null;
+            }
+            var declaration = DatasetExternalMediaManifest.Declaration.readExact(
+                    definition.required("external_media").toString());
+            var indexes = declaration.managedPublications().keySet();
+            if (!indexes.containsAll(selectedMembers)) {
+                throw new IllegalStateException(
+                        "Managed media selection differs from the original Dataset declaration");
+            }
+            var root = JdbcDatasetExternalMediaRoots.findPage(connection, key, 0).orElseThrow();
+            if (!Sha256Digests.equalSha256(root.rootSha256(), mediaRootSha256)
+                    || !Sha256Digests.equalSha256(root.definitionSha256(), logical.definitionSha256())) {
+                throw new IllegalStateException("Managed media proof differs from the original committed root");
+            }
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, version.definition().source(),
+                    version.definition().pinOwner(), declaration, selectedMembers);
+            return null;
+        });
+    }
+
+    @Override
+    public Optional<DatasetExternalMediaQualityDecision> externalMediaQuality(Key key) {
+        return transaction(connection -> JdbcDatasetExternalMediaRoots.quality(connection, key));
+    }
+
+    @Override
+    public Optional<DatasetExternalMediaManifest> externalMedia(Key key) {
+        return transaction(connection -> JdbcDatasetExternalMediaRoots.find(connection, key));
+    }
+
+    @Override
+    public Optional<DatasetExternalMediaManifest.Page> externalMediaPage(Key key, int ordinal) {
+        return transaction(connection -> JdbcDatasetExternalMediaRoots.findPage(connection, key, ordinal));
+    }
+
+    @Override
+    public Version markPagedSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck expected, Instant now) {
+        return markSnapshotPublished(key, publication, intent, Optional.empty(), Optional.empty(),
+                Objects.requireNonNull(expected), null, now);
+    }
+
+    @Override
+    public Version markPagedDerivedSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck outputAuthority, DatasetDerivedMediaAuthority sourceAuthority,
+            Instant now) {
+        return markSnapshotPublished(key, publication, intent, Optional.empty(), Optional.empty(),
+                Objects.requireNonNull(outputAuthority), sourceAuthority, now);
+    }
+
+    private Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
+            Optional<DatasetExternalMediaManifest> media, Optional<DatasetExternalMediaQualityDecision> quality,
+            DatasetMediaPageDeclaration.AuthorityCheck mediaAuthority, DatasetDerivedMediaAuthority derivedAuthority,
+            Instant now) {
+        boolean paged = mediaAuthority != null;
+        return transaction(connection -> {
+            if (paged || derivedAuthority != null) JdbcDatasetPagedMediaAuthorization.lock(connection);
             authorize(connection, key, intent);
             var version = require(connection, key, true);
             requireIntent(version, intent);
@@ -899,12 +1465,91 @@ public final class JdbcTrainingDatasetLifecycleStore
                 throw new IllegalStateException("Dataset snapshot publication differs from its retained source");
             }
             JdbcDatasetSnapshotPlanning.requirePublishedManifest(connection, version, publication, intent, members);
+            var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+            var definition = CanonicalJsonMapper.readValueUnchecked(
+                    logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+            var declared = definition.get("external_media");
+            var association = org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.require(definition);
+            if (org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.multi(definition)) {
+                if (!version.definition().publicSnapshotVector()) {
+                    throw new IllegalStateException("Multi-source external media requires its original public vector");
+                }
+                var owners = members.stream().map(member -> member.hold().source().id())
+                        .collect(java.util.stream.Collectors.toUnmodifiableSet());
+                if (!owners.equals(logical.sourceSnapshots().keySet()) || !owners.containsAll(association.values())) {
+                    throw new IllegalStateException("External media differs from its complete frozen source owners");
+                }
+            }
+            var expectedQuality = definition.get("external_media_quality");
+            var derivation = JdbcDatasetExternalMediaRoots.DerivationReceipt.from(definition);
+            if (derivation.isPresent()) {
+                if (media.isEmpty() && !paged) {
+                    throw new IllegalStateException("Derived Dataset requires its original immutable proof root");
+                }
+                if (paged) {
+                    var recipe = definition.required("external_media_derivation");
+                    DatasetDerivedMediaOutput.requireHeader(recipe, DatasetMediaPageDeclaration.readHeader(declared));
+                    DatasetDerivedMediaOutput.requireSchema(recipe, version.definition().outputSchemaSha256());
+                }
+                // Protect the entire immutable data ancestry, including approvals on a
+                // remote ancestor. The target's existing exclusive lock is already held.
+                JdbcDatasetMediaApprovalChain.lockRows(connection, key);
+                requireOriginalDerivedMediaCustody(connection, key, version, definition, paged, derivedAuthority, now);
+            }
+            if (!paged && ((expectedQuality != null) != quality.isPresent()
+                    || (quality.isPresent() && media.isEmpty()))) {
+                throw new IllegalStateException(
+                        "Declared Dataset media quality requires its passing publication decision");
+            }
+            if (paged != DatasetMediaPageDeclaration.isPaged(declared) || (paged && media.isPresent())) {
+                throw new IllegalStateException("Dataset publication changed its immutable media declaration format");
+            }
+            if (!paged && (declared != null) != media.isPresent()) {
+                throw new IllegalStateException("Dataset snapshot requires its declared external-media proof root");
+            }
+            if (paged) {
+                if (version.state() != TrainingDatasetState.PUBLISHED) {
+                    JdbcDatasetPagedMediaAuthorization.requireSeal(connection, key, mediaAuthority);
+                }
+                JdbcDatasetExternalMediaRoots.sealPaged(
+                        connection, key, DatasetMediaPageDeclaration.readHeader(declared),
+                        logical.definitionSha256(), version.definition().retentionUntil(), derivation, now);
+            } else if (media.isPresent()) {
+                var root = media.orElseThrow();
+                var declaration = DatasetExternalMediaManifest.Declaration.readExact(declared.toString());
+                declaration.require(root);
+                JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                        connection, key, version.definition().source(), version.definition().pinOwner(), declaration);
+                if (!root.definitionSha256().equals(logical.definitionSha256())
+                        || !root.retainThrough().equals(version.definition().retentionUntil())) {
+                    throw new IllegalStateException(
+                            "External media proof differs from its original Dataset definition");
+                }
+                quality.ifPresent(decision -> {
+                    decision.require(logical.definitionSha256(), root.sha256(),
+                            DatasetDefinitionJson.fragmentSha256(expectedQuality), root.members().size());
+                    decision.requirePolicy(expectedQuality);
+                });
+                if (version.state() == TrainingDatasetState.PUBLISHED) {
+                    var stored = JdbcDatasetExternalMediaRoots.find(connection, key).orElseThrow();
+                    if (!stored.equals(root)) throw new IllegalStateException("Published media proof identity changed");
+                    if (!JdbcDatasetExternalMediaRoots.quality(connection, key).equals(quality)) {
+                        throw new IllegalStateException("Published Dataset media quality decision changed");
+                    }
+                    if (!JdbcDatasetExternalMediaRoots.derivation(connection, key).equals(derivation)) {
+                        throw new IllegalStateException("Published Dataset media derivation receipt changed");
+                    }
+                } else {
+                    JdbcDatasetExternalMediaRoots.insert(connection, key, root, quality, derivation, now);
+                }
+            }
             if (version.state() == TrainingDatasetState.PUBLISHED) {
                 if (!version.snapshot().orElseThrow().manifestSha256().equals(publication.manifestSha256())
                         || !version.snapshot().orElseThrow().sourceReadIdentity()
                                 .equals(publication.sourceReadIdentity())) {
                     throw new IllegalStateException("Published snapshot Dataset identity changed");
                 }
+                requireOriginalMediaApprovalChain(connection, key, publication, derivation, now);
                 return version;
             }
             if (version.state() != TrainingDatasetState.PUBLISHING) {
@@ -922,8 +1567,71 @@ public final class JdbcTrainingDatasetLifecycleStore
                 bindKey(statement, key, 5);
                 one(statement, "publish retained snapshot Dataset");
             }
+            requireOriginalMediaApprovalChain(connection, key, publication, derivation, now);
             return require(connection, key, false);
         });
+    }
+
+    private static void requireOriginalDerivedMediaCustody(Connection connection, Key target, Version targetVersion,
+            com.fasterxml.jackson.databind.JsonNode definition, boolean pagedOutput,
+            DatasetDerivedMediaAuthority derivedAuthority, Instant now) throws SQLException {
+        var original = definition.required("external_media_derivation").required("original");
+        var version = original.required("version");
+        if (!version.isIntegralNumber() || !version.canConvertToLong()) {
+            throw new IllegalStateException("Derived Dataset requires its exact original input version");
+        }
+        var input = new Key(new TrainingDatasetId(target.id().tenantId(), original.required("catalog").asText(),
+                original.required("schema").asText(), original.required("dataset").asText()), version.longValue());
+        if (input.equals(target)) {
+            throw new IllegalStateException("Derived Dataset cannot read its own unpublished media");
+        }
+        var source = requireShared(connection, input);
+        requireUnexpired(source, now);
+        if (source.state() != TrainingDatasetState.PUBLISHED || source.pinState() != TrainingDatasetPinState.PINNED
+                || source.readManifestSha256().filter(original.required("manifestSha256").asText()::equals).isEmpty()) {
+            throw new IllegalStateException("Derived Dataset lost its exact published retained input");
+        }
+        var logical = JdbcDatasetDefinitions.requireLogical(connection, input);
+        var sourceDefinition = CanonicalJsonMapper.readValueUnchecked(
+                logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+        var mediaDefinition = sourceDefinition.required("external_media");
+        if (org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.multi(sourceDefinition)) {
+            // The bounded ordinary paged original can only be used by the paged
+            // single-source output. The exact current original vector and every
+            // committed leaf are proved by the existing derived owner below.
+            // Inline, managed multi-source and Native generated paths are not admitted.
+            if (!pagedOutput || targetVersion.definition().publicSnapshotVector()
+                    || !DatasetMediaPageDeclaration.isPaged(mediaDefinition)
+                    || derivedAuthority == null || derivedAuthority.inputPages() == 0) {
+                throw new IllegalStateException("Derived media cannot borrow the multi-source association cohort");
+            }
+        }
+        var root = JdbcDatasetExternalMediaRoots.findPage(connection, input, 0).orElseThrow();
+        if (!root.rootSha256().equals(original.required("mediaRootSha256").asText())
+                || !root.definitionSha256().equals(logical.definitionSha256())) {
+            throw new IllegalStateException("Derived Dataset lost its exact published retained input");
+        }
+        if (!DatasetMediaPageDeclaration.isPaged(mediaDefinition)) {
+            var declaration = DatasetExternalMediaManifest.Declaration.readExact(mediaDefinition.toString());
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                    connection, input, source.definition().source(), source.definition().pinOwner(), declaration);
+        }
+        if (derivedAuthority != null || JdbcDatasetDerivedMediaAuthority.requires(connection, target)) {
+            // This is the same original seal, not an independent admission. It
+            // revalidates all retained owners and current per-page progress in
+            // the original locked transaction before the output root can exist.
+            JdbcDatasetDerivedMediaAuthority.requireSeal(connection, target, targetVersion, derivedAuthority, now);
+        }
+    }
+
+    private static void requireOriginalMediaApprovalChain(Connection connection, Key key,
+            SnapshotPublication publication, Optional<JdbcDatasetExternalMediaRoots.DerivationReceipt> derivation,
+            Instant now) throws SQLException {
+        if (derivation.isPresent()
+                && !JdbcDatasetMediaApprovalChain.available(connection, key, publication.manifestSha256(), now)) {
+            throw new IllegalStateException(
+                    "Derived Dataset publication cannot satisfy its retained media lineage and approval contract");
+        }
     }
 
     @Override
@@ -982,6 +1690,20 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
+    public void requireDerivedSnapshotAncestryQualification(ReadRequest request, Intent intent,
+            org.pangrova.security.api.identity.UserIdentity authenticatedSubject,
+            DatasetDerivedMediaAuthority expected, Instant now) {
+        reads.requireDerivedSnapshotAncestryQualification(request, intent, authenticatedSubject, expected, now);
+    }
+
+    @Override
+    public ReadLease prepareDerivedSnapshotRead(ReadRequest request, Intent intent,
+            org.pangrova.security.api.identity.UserIdentity authenticatedSubject,
+            DatasetDerivedMediaAuthority expected, Instant now) {
+        return reads.prepareDerivedSnapshotRead(request, intent, authenticatedSubject, expected, now);
+    }
+
+    @Override
     public ReadLease prepareRead(ReadRequest request, Intent intent, Instant now) {
         return reads.prepare(request, intent, now);
     }
@@ -1029,6 +1751,11 @@ public final class JdbcTrainingDatasetLifecycleStore
     @Override
     public ReadLease requireCurrentSnapshotRead(ReadRequest request, Instant now) {
         return reads.requireCurrentSnapshot(request, now);
+    }
+
+    @Override
+    public Optional<ReadLease> requestCloseIfAuthorizationRevoked(ReadRequest request, Instant now) {
+        return reads.closeIfAuthorizationRevoked(request, now);
     }
 
     @Override

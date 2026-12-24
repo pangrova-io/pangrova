@@ -41,18 +41,84 @@ public interface StageImportJobStore {
     }
     /** Read exact job under a current parent anchor. */
     Job owned(UUID importId, ExecutionAnchor anchor);
+    /** One fenced polling view. Unsealed jobs do not need the previous positive discovery receipts. */
+    PollState poll(UUID importId, ExecutionAnchor anchor);
+
+    sealed interface PollState permits DiscoveryStep, Job {}
+
+    /** One original discovery decision; a missing path means the complete roster still needs sealing. */
+    record DiscoveryStep(Submission submission, Optional<String> nextPath, boolean cancelRequested)
+            implements PollState {
+        public DiscoveryStep {
+            Objects.requireNonNull(submission);
+            Objects.requireNonNull(nextPath);
+            nextPath.ifPresent(submission.selection()::requireSource);
+            if (cancelRequested && nextPath.isPresent()) {
+                throw new IllegalArgumentException("Cancelled Stage discovery cannot select new work");
+            }
+        }
+    }
+
+    /** Record the exact HEAD checkpoint without projecting the entire previous discovery roster. */
+    void checkpointDiscovery(UUID importId, StageImportManifest.Source source, ExecutionAnchor anchor,
+            Runnable reauthorize);
+
     /** Persist a single exact HEAD result without replacing an earlier checkpoint. */
     Job discover(UUID importId, StageImportManifest.Source source, ExecutionAnchor anchor);
+    /** Enrollment-time authorization evaluated inside the PostgreSQL checkpoint fence. */
+    default Job discover(UUID importId, StageImportManifest.Source source, ExecutionAnchor anchor,
+            Runnable reauthorize) {
+        reauthorize.run();
+        return discover(importId, source, anchor);
+    }
     /** Retains a successful HEAD that cannot satisfy immutable source discovery before any physical work. */
     Job rejectDiscovery(UUID importId, FileStat observed, ExecutionAnchor anchor);
+    /** Rejects an observed candidate only while the same original subject is authorized. */
+    default Job rejectDiscovery(UUID importId, FileStat observed, ExecutionAnchor anchor, Runnable reauthorize) {
+        reauthorize.run();
+        return rejectDiscovery(importId, observed, anchor);
+    }
     /** Freeze discovery time and immutable manifest before V160 seal. */
     Job sealDiscovery(UUID importId, ExecutionAnchor anchor);
+    /** Freezes the root only under original checkpoint ownership and current authority. */
+    default Job sealDiscovery(UUID importId, ExecutionAnchor anchor, Runnable reauthorize) {
+        reauthorize.run();
+        return sealDiscovery(importId, anchor);
+    }
     /** Durably reserves exact bound child submission only while cancellation is absent. */
     boolean allowChildSubmission(UUID importId, ExecutionAnchor anchor);
     /** Records an authoritative terminal barrier, not a caller's success guess. */
     Job finish(UUID importId, StageImportTerminal terminal, ExecutionAnchor anchor);
     /** Defer a temporarily blocked job without losing its immutable progress. */
     void defer(UUID importId, ExecutionAnchor anchor);
+
+    /** One bounded contribution to the same Stage intake owner, not a verified provider observation. */
+    record IntakePage(int ordinal, int sourceCount, String selectionSha256, StageSourceSelection selection) {
+        public IntakePage {
+            Sha256Digests.requireSha256(selectionSha256, "Stage intake selection");
+            Objects.requireNonNull(selection);
+            if (sourceCount < 1 || sourceCount > StageImportManifest.MAX_SOURCES
+                    || ordinal < 0 || ordinal >= (sourceCount + MAX_PAGE_SOURCES - 1) / MAX_PAGE_SOURCES
+                    || selection.sources().size()
+                            != Math.min(MAX_PAGE_SOURCES, sourceCount - ordinal * MAX_PAGE_SOURCES)) {
+                throw new IllegalArgumentException("Invalid Stage intake page");
+            }
+        }
+    }
+
+    /** Logical bounded progress, deliberately excluding source versions, paths and Worker credentials. */
+    record IntakeReceipt(UUID importId, int pagesReceived, int pagesExpected, boolean sealed) {}
+
+    /** Reserves the original import ID or appends an exact page, under current authority. */
+    default IntakeReceipt intake(Submission submission, IntakePage page, Runnable reauthorize) {
+        throw new IllegalStateException("Stage intake is not available");
+    }
+
+    /** Atomically replaces the unsealed draft with the original canonical Stage submission. */
+    default Job sealIntake(UUID importId, String tenantId, String principal,
+            java.util.function.Consumer<Submission> reauthorize) {
+        throw new IllegalStateException("Stage intake is not available");
+    }
 
     int MAX_PAGE_SOURCES = 128;
 
@@ -173,6 +239,12 @@ public interface StageImportJobStore {
                             && expected.sizeBytes().longValue() == observed.sizeBytes()).orElse(true);
         }
 
+        /** Reuses the exact authorized import header while sealing its complete canonical selection. */
+        public Submission withSelection(StageSourceSelection sources) {
+            return new Submission(importId, tenantId, principal, stageId, stageRevision, profileName,
+                    profileIncarnation, profileRevision, destination, backendSha256, publicationMode, sources);
+        }
+
         public String executionId() { return "stage-import:" + importId; }
 
         /** Freezes the complete exact discovery set without substituting source paths. */
@@ -216,7 +288,7 @@ public interface StageImportJobStore {
 
     record Job(Submission submission, List<StageImportManifest.Source> discovered,
                Optional<StageImportManifest> manifest, boolean cancelRequested, boolean childSubmissionStarted,
-               Optional<StageImportTerminal> terminal, Failure failure) {
+               Optional<StageImportTerminal> terminal, Failure failure) implements PollState {
         public Job(Submission submission, List<StageImportManifest.Source> discovered,
                 Optional<StageImportManifest> manifest, boolean cancelRequested, boolean childSubmissionStarted,
                 Optional<StageImportTerminal> terminal) {

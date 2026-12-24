@@ -106,6 +106,7 @@ impl Inputs<'_> {
 
 fn check_members(accepted: &AcceptedSourceSnapshotRef, receipts: &LancePartitionReadReceipts,
         count: usize, observation: bool) -> Result<Path> {
+    crate::table::managed_reference::require_legacy_receipts(receipts)?;
     let root = exact_managed_oss_root(accepted)?;
     let scope = &accepted.exact_revision_scope_sha256;
     let manifest = receipts.manifest.as_ref().ok_or("Missing accepted OSS manifest")?;

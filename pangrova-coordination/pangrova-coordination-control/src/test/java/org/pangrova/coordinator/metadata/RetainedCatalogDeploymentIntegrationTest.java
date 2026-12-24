@@ -49,6 +49,14 @@ class RetainedCatalogDeploymentIntegrationTest extends ContainerTestBase {
             ReadBindingSdkFixture.write(fixture.create("retained"), 3);
             var registry = fixture.bootstrap.catalogRegistry();
             var captured = RetainedCatalogDeployment.open(registry, "bound", "tenant");
+            assertThat(Sha256Digests.isSha256Hex(captured.fingerprint())).isTrue();
+            assertThat(captured.requireExpected(captured.fingerprint())).isSameAs(captured);
+            assertThatThrownBy(() -> captured.requireExpected(null))
+                    .hasMessageContaining("original catalog deployment digest");
+            assertThatThrownBy(() -> captured.requireExpected("unregistered"))
+                    .hasMessageContaining("original catalog deployment digest");
+            assertThatThrownBy(() -> captured.requireExpected(Sha256Digests.sha256Hex("another-deployment")))
+                    .hasMessageContaining("differs from its admitted deployment");
             var binding = new PlanningReadBindingResolver(registry, fixture.session)
                     .resolve("bound", "db", "retained").orElseThrow();
             long snapshot = binding.snapshotId().orElseThrow();

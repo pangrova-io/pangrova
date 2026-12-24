@@ -615,28 +615,33 @@ Each worker opens its own authenticated clients and emits bounded tensors,
 preserving BIGINT IDs as int64. Only the rank's **consuming process** records
 progress, after the example has printed its batch. Reading, tensor conversion,
 queueing and prefetch do not acknowledge consumption. To restart, rerun the
-same command with `--resume` against the same per-rank files. Complete
-ranges open no Flight stream; unacknowledged data is replayed. New runs
-refuse to overwrite existing state. Use a dedicated persistent POSIX directory
-per job/epoch with hard-link and atomic-replace support, one active writer
-per global rank, and storage visible to its replacement. Elastic world size
-or loader-slot reassignment is unsupported. The example does **not** make a
-training update and a JSON file one transaction. For training, persist the
-confirmed per-slot cursors with the corresponding model/optimizer and rank
-checkpoint under the trainer's own coordinated protocol. Plain SQL inputs
-do not provide this restart guarantee.
+same command with `--resume` against the same per-rank SQLite databases
+(`rank-N.sqlite3`). The example uses the SDK's single application checkpoint
+owner, exact immutable assignment marker and per-shard compare-and-swap.
+A replacement fences each prior local shard; stop or drain the previous
+rank before restarting. Completed ranges open no Flight stream; unacknowledged
+data is replayed. New runs refuse to overwrite existing state, and an obsolete
+rank JSON file is rejected without importing or overwriting it. Use a
+dedicated persistent local application directory per job/epoch, one active
+consumer per global rank and the corresponding durable SQLite file available
+to its replacement; this is not shared multi-host SQLite. Elastic world size
+or loader-slot reassignment is unsupported by this fixed-layout example.
+Its confirmation follows printed delivery, not a training update. For real
+training, atomically persist the confirmed per-slot cursors with the
+corresponding model/optimizer and RNG state under the application's existing
+collective checkpoint protocol. Plain SQL inputs do not provide this restart
+guarantee.
 
 Choose batch limits compatible with the deployment. Interleaved DataLoader
 output is not global delivery order. The independent high-volume real Arrow
 and PyTorch gate in [Live Python SDK acceptance](python-acceptance.md#high-volume-arrow-and-external-pytorch-consumer)
 validates every row and exact per-range projection against the retained
 materialization; running the example alone does not qualify production.
-A local independent-process run used the installed SDK wheel, PyTorch 2.5.1,
-two ranks and two spawned workers per rank. Each slot confirmed one row before
-restart. The resumed readers returned the remaining 12 of 16 rows with their
-original INT64 and INT32 values. Restarting from the completed cursors returned
-zero rows. The separate high-volume gate requires its approved Torch wheelhouse,
-retained source, published Dataset and authenticated deployment.
+The installed-wheel rank/restart qualification independently launches two
+ranks and two spawned workers per rank, compares all original ranges and
+requires a completed restart to open no Flight stream. It is separate from
+the high-volume gate, which requires its approved Torch wheelhouse, retained
+source, published Dataset and authenticated deployment.
 
 A direct snapshot SQL read does not promise global order or restart ordinals. Image/audio/document
 bytes should be streamed through the authorized FILE chunk reader into a
@@ -743,7 +748,7 @@ commands separately when available. With a projected lidar image, zero depth
 means no return. Select the nearest measured pixel to the principal point
 before deriving the four-component RGB and depth feature.
 
-For example, the [KITTI raw data](https://www.cvlibs.net/datasets/kitti/raw_data.php)
+For optional format compatibility, the [KITTI raw data](https://www.cvlibs.net/datasets/kitti/raw_data.php)
 sequence `2011_09_26_drive_0005_sync` pairs rectified `image_02` frames with
 Velodyne returns, OXTS measurements and tracklet labels. Use the calibration
 for the recording date. Transform forward points to rectified camera
@@ -753,7 +758,11 @@ out-of-frame and unrepresentable returns. Keep the original sensor timestamps
 at nanosecond precision and the time zone used for conversion. Record OXTS
 forward velocity and angular velocity about the up axis as the measured
 motion. Associate each frame with the set of active tracklet classes.
-Obtain the data directly from KITTI under its terms.
+Obtain the data directly from KITTI only with authorization for the intended
+use. KITTI is not a mandatory production training-data source; the
+[required multi-sensor driving case](multimodal-pilot.md#required-industry-cases-and-source-eligibility)
+can use a lawfully authorized real equivalent with the same sensor, time,
+calibration, pose, projection and split guarantees.
 
 Create an empty Lance table with `frame_id BIGINT, embedding VECTOR(4)`
 dedicated to this Dataset version. Use a unique frame ID across all cameras.
@@ -923,52 +932,234 @@ readback and a SQLite application receipt/checkpoint transaction. A fresh
 reader following a committed shard opens only the remaining Dataset range.
 This is not a deployed Native Worker or a distributed training benchmark.
 
-## Ray Data from an ordered materialized range
 
-The external example `examples/python/ray_dataset.py` builds a Ray Data
-`Datasource` over an existing `DatasetRangeRequest`. Install the same SDK
-wheel with Arrow support and make the example module importable on each
-Ray worker. The application provides Ray Data. The SDK has no Ray runtime
-dependency.
+### Declare nested sample arrays and named structures
 
-Use a top-level factory that obtains authentication and transport settings
-inside the worker. Keep credentials and live clients out of serialized tasks.
-In this example each worker has its own configured environment. Run the driver
-with a frozen `manifest` obtained as shown under
-[ordered materialized range](#ordered-materialized-range).
+Declare a projected scalar array explicitly in the Training Dataset definition,
+for example `"schema": {"sample_id": "BIGINT", "point_xyz": "ARRAY(ARRAY(DOUBLE))"}`.
+For detection windows, use `ARRAY(STRUCT(time_ns BIGINT, confidence DOUBLE))`.
+The declaration must match the SQL plan and serialized physical type, including
+nested field names and field order.
+The rest of the Dataset flow is unchanged: define, publish, acquire an
+authorized read, and open the published Arrow stream through the Python SDK.
+
+The published physical schema binds the array and element nullability as
+planned by SQL. Treat a missing array, an empty array and an array with a null
+element as three different observations; do not replace nulls with numeric
+zeros unless the training application explicitly requires that policy.
+Arrays do not encode tensor axis order, units or shape constraints; keep those
+as data fields and validate them in the consumer. This contract allows up to
+eight levels of arrays or named structures with unparameterized scalar leaves
+and at most 32 fields per structure. Maps, FILE, vector and the managed-Blob
+lookalike are not admitted through the generic nested route. Deployments must
+qualify each connector and read strategy against their actual Arrow/Native path.
+
+### Qualify complete typed industry samples from the original snapshot
+
+The fixed/variable tensor examples qualify their own binary contracts. For a
+full sample that contains detection boxes, point geometry, audio and RGB-D,
+do not correlate independently reopened unordered SNAPSHOT streams by row
+position. Reuse the same protected Arrow row and the original stable sample
+ID when comparing all these values.
+
+Prepare a small independent Arrow IPC **file** from the original producer
+data (at most 4,096 rows and 64 MiB). It must have the independently expected
+full physical Arrow schema, including named nested fields, integer widths,
+nullability and metadata. Do not generate an oracle by exporting the
+unverified Dataset which is being qualified. The producer declares the
+following logical fields using the existing SQL Dataset definition:
+
+```sql
+sample_id BIGINT, time_ns BIGINT,
+detections ARRAY(STRUCT(time_ns BIGINT, confidence DOUBLE, bbox ARRAY(DOUBLE))),
+point_cloud ARRAY(ARRAY(DOUBLE)),
+point_values VARBINARY, point_shape ARRAY(INTEGER),
+audio_pcm VARBINARY, audio_shape ARRAY(INTEGER),
+audio_start_sample BIGINT, audio_stop_sample BIGINT,
+rgb VARBINARY, depth VARBINARY
+```
+
+Use the existing retained single-source SNAPSHOT publication for the actual
+Lance, Iceberg or Paimon source version. Preserve the original declared
+tensor metadata via `tensor_columns` and `variable_tensor_columns` in the
+Dataset definition; for the qualification input, provide the independently
+expected wire layouts, source identity and the exact published manifest and
+schema digests. For example, a two-by-two RGB-D sample has these layout fields
+inside the private `typed-contract.json`:
+
+```json
+{
+  "dataset": {"catalog": "lake", "schema": "training", "name": "samples", "version": 7,
+    "manifestSha256": "<exact published manifest sha256>",
+    "schemaSha256": "<exact published schema sha256>"},
+  "source": {"sourceId": "lake.raw.samples", "format": "LANCE", "snapshot": "12"},
+  "oracleSha256": "<independent Arrow IPC file sha256>",
+  "fixedTensorColumns": [
+    {"column":"rgb","dtype":"uint8","shape":[2,2,3],"axes":["height","width","channel"],
+      "byteOrder":"little","unit":"1","byteLength":12},
+    {"column":"depth","dtype":"uint16","shape":[2,2],"axes":["height","width"],
+      "byteOrder":"little","unit":"mm","byteLength":8}
+  ],
+  "variableTensorColumns": [
+    {"column":"audio_pcm","shapeColumn":"audio_shape","dtype":"int16","axes":["sample"],
+      "byteOrder":"little","unit":"pcm"},
+    {"column":"point_values","shapeColumn":"point_shape","dtype":"float32","axes":["point","coordinate"],
+      "byteOrder":"big","unit":"m"}
+  ]
+}
+```
+
+Replace the placeholders with the actual original immutable identities and
+use the source's actual image dimensions, units and byte order. The original
+audio interval is in sample units and half-open. A non-null variable point
+tensor has shape `[N,3]`, including `[0,3]`; null shape and null payload remain
+distinct from zero length. It does not imply that a separate nested point
+cloud containing missing point elements can be reconstructed by silently
+dropping those elements.
+
+With the installed same-source SDK, PyArrow and NumPy, the existing qualified
+deployment evidence and authorized client environment:
+
+```bash
+export PANGROVA_ACCEPTANCE_REVISION="$(git rev-parse HEAD)"
+python pangrova-client/pangrova-client-python/acceptance/multimodal_typed_snapshot.py \
+  --contract typed-contract.json --oracle original-samples.arrow \
+  --deployment-evidence deployment.json --report typed-verified.json
+```
+
+It reads the actual published snapshot once and compares its stable IDs,
+complete per-row values, logical nested offsets/validity and immutable
+readonly tensor views with the independent source. It fails on changed
+schema, layout, source, missing/repeated rows, changed PCM interval, altered
+association between modalities, or unsuccessful terminal Flight. Repeat from
+a fresh installed SDK process, with a new report file, for each actual
+connector and deployment route; no physical qualification is inferred from
+a source-format label. The local mandatory fixture uses real PyArrow
+Parquet/IPC and TLS REST/Flight and exercises each of the three manifest
+source-format declarations. That does not establish real backend connector
+storage, metadata-only media-read counts, production throughput or source
+license qualification. The existing independent connector/Native tests and
+deployed storage counters remain separate gates.
+
+### Stream a retained Dataset Blob across bounded Flight windows
+
+For an authorized single-source Lance Dataset with the retained Blob Flight
+capability, reopen the exact published manifest and use the source manifest
+commitment, original cell length and stable row ID from trusted release
+evidence. Each window obtains and closes its own authorized read, then confirms
+physical drain on that exact original query before returning bytes or opening
+the next window. An accepted close alone is not evidence of physical drain.
 
 ```python
-import os
-import ray.data
-from pangrova import Client
-from pangrova.dataset import DatasetRangeRequest
-from ray_dataset import datasource, ORDINAL
+from pangrova.dataset_blob import iter_dataset_blob_range_flight
 
-def connect():
-    return Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"],
-                  max_batch_bytes=8 * 1024 * 1024)
+for chunk in iter_dataset_blob_range_flight(
+    client, published_snapshot, "payload", stable_row_id,
+    start=first_offset, stop=last_offset,
+    expected_size_bytes=recorded_cell_size,
+    source_manifest_sha256=recorded_source_manifest,
+):
+    consume_exact_window(chunk.start, chunk.stop, chunk.data)
+```
 
-request = DatasetRangeRequest(manifest, 0, manifest.row_count, ("id", "label"))
-source = datasource(connect, request, timeout=120, max_block_bytes=16 * 1024 * 1024)
-dataset = ray.data.read_datasource(source, override_num_blocks=8, concurrency=2)
+Offsets are half-open and each window is at most 64 KiB. No REST fallback or
+re-resolution of the current object is permitted. A revoked subsequent lease
+or a different source commitment stops the stream before that window is
+released. Bind application acknowledgements and an independently computed byte
+digest to your own durable outputs. This iterator does not make ordinary
+Stage media historical and does not acquire new retention holds.
+
+### Read a batch of independently verified media slices
+
+When a reviewed sample manifest supplies the exact current FILE identity,
+half-open byte offsets and SHA-256 of each slice, use the public Python
+client to validate a small batch before decoding it. Compute the expected
+hash from the original slice at ingestion, not from the read being verified.
+
+```python
+from pangrova.files import FileVersion, VerifiedFileRangeRequest
+
+# recorded_members is a verified manifest page. Each file value is a
+# FileVersion.to_dict() receipt saved at intake, not freshly resolved metadata.
+requests = [
+    VerifiedFileRangeRequest(
+        member["sample_id"],
+        FileVersion.from_dict(member["file"]),
+        member["start"],
+        member["stop"],
+        member["slice_sha256"],
+    )
+    for member in recorded_members
+]
+for result in files.iter_verified_ranges(requests, byte_budget=4 * 1024 * 1024):
+    consume_sample_slice(result.request.request_id, result.data)
+```
+
+The client rejects duplicate IDs and oversized batches before obtaining any
+Worker grant. A batch may contain at most 256 intervals and 8 MiB total;
+a caller may choose a lower limit. Every slice uses its own authorized,
+version-conditional request and is delivered only after its length and hash
+match. An authorization, identity, truncation or digest failure stops at
+that slice. The method does not commit progress, cache, or fetch past versions
+of ordinary Stage objects. Commit samples only after application processing;
+use the existing retained Dataset Blob path when historical media is required.
+
+## Ray Data from an ordered materialized range
+
+The independent optional `pangrova-ray` package builds a Ray Data
+`Datasource` over the original immutable Dataset selection. Install its
+wheel (Ray Data 2.60.1) and the matching Pangrova SDK on each worker.
+The base SDK does not import or depend on Ray. For the separately configured
+live RGB-D fixture, install the adapter wheel and Ray Data 2.60.1 in the
+interpreter supplied as `pangrova.e2e.ray.python`; the test rejects a missing
+or mismatched package. This adapter's full
+framework and multi-node qualification remains a separate release gate.
+
+Install a trusted worker-local module (for example `my_worker.py`) on each
+worker, with a no-argument `connect()` that constructs an authorized Pangrova
+Client from that worker's local workload identity and transport settings.
+Only its module/function name is serialized; never serialize credentials,
+a Client, a grant or live Flight reader. Use the published manifest and
+the exact projected Arrow schema of your source.
+
+```python
+import pyarrow as pa
+from pangrova.integrations._input import InputSelection, ReadBudget, WorkerClientFactory
+from pangrova_ray import RayReadPlan, read_dataset, ORDINAL
+
+# Example projection contract: verify types, nullability and metadata
+# against the actual immutable published source schema.
+expected_schema = pa.schema([("id", pa.int64()), ("label", pa.string())])
+selection = InputSelection(manifest, "MATERIALIZED", ("id", "label"),
+                           ReadBudget(100_000, 64 * 1024 * 1024, 16, 2, 120),
+                           0, manifest.row_count)
+plan = RayReadPlan(selection, WorkerClientFactory("my_worker", "connect"),
+                   expected_schema, logical_shards=8, max_block_bytes=16 * 1024 * 1024)
+dataset = read_dataset(plan, concurrency=2)
 for block in dataset.iter_batches(batch_format="pyarrow", batch_size=256, prefetch_batches=0):
     print(block.column(ORDINAL), block.column("id"))
 ```
 
-Choose a nonempty interval and 1 to 4,096 tasks. The SDK partitions that
-interval into disjoint ranges. Each task opens its own Flight reads with a
-single observation timeout and emits typed Arrow tables with a signed 64-bit
-`__pangrova_ordinal` column. Reserve that name outside the input projection.
+Choose a fixed logical roster of 1 to 4,096 shards, independent of Ray's
+runtime parallelism. Each ordered task opens its own bounded Flight
+reads and emits a signed 64-bit global `__pangrova_ordinal`; reserve
+that name outside the projection. Logical SNAPSHOT reads are unordered
+and use one task, without invented offsets. Qualified physical reads
+discover one original bounded member page at a time using
+`discover_ray_physical_plans`; metadata continuation is not a consumption
+checkpoint. Physical output and snapshots do not manufacture stable ordinals.
+
 A block whose retained Arrow buffers plus ordinals exceed the configured
-limit fails before delivery. Ray's object store, task scheduling, transformed
-data and application memory have separate budgets.
+limit fails before delivery. Configure Ray's object store, task scheduling,
+transformed data and application memory separately.
 
 Ray can reorder or re-execute tasks. Keep transformations free of writes.
-Commit outputs and progress together using the immutable version, manifest,
-projection and ordinal. A retry can return the same ordinal again. The
-`ray_rgbd.py` acceptance driver uses two local CPUs, checks a bounded set of
-12 positions and frame IDs, then writes features from the driver and queries
-Lance. Its in-process duplicate check is scoped to this single execution.
+Only the consuming application may atomically commit durable outputs and
+progress. A retry can return the same ordinal; arrival or read completion
+is not application consumption. The existing `ray_rgbd.py` acceptance driver
+checks a bounded set of 12 positions and frame IDs, then uses its fixture's
+ordinary SQL output and retrieval path after tasks finish. This one
+in-process duplicate check is not a distributed sink or exactly-once claim.
 
 ## External typed Parquet interchange
 

@@ -42,14 +42,21 @@ final class TrainingDatasetReadPlan {
 
     private TrainingDatasetReadPlan() { }
 
-    record ReadPlan(byte[] bytes, long objectBytes) {
+    record ReadPlan(byte[] bytes, long objectBytes,
+            List<org.pangrova.protocol.v2.ResultColumnLogicalType> projectedLogicalTypes) {
         ReadPlan {
             bytes = bytes.clone();
+            projectedLogicalTypes = List.copyOf(projectedLogicalTypes);
         }
 
         @Override
         public byte[] bytes() {
             return bytes.clone();
+        }
+
+        @Override
+        public List<org.pangrova.protocol.v2.ResultColumnLogicalType> projectedLogicalTypes() {
+            return List.copyOf(projectedLogicalTypes);
         }
     }
 
@@ -95,7 +102,9 @@ final class TrainingDatasetReadPlan {
         boolean candidate = admission == MaterializedReadAdmission.QUALIFICATION;
         boolean oss = org.pangrova.protocol.storage.ArtifactStorageAuthorityContract.isOssCandidate(
                 read.getStorageAuthority());
-        if (oss && (!candidate || !publication.version().definition()
+        boolean publicTypedOss = !candidate && oss && !publication.typedOssWorkers().isEmpty()
+                && !publication.logicalTypes().isEmpty() && publication.qualifiedNativeInventory().isPresent();
+        if (oss && !publicTypedOss && (!candidate || !publication.version().definition()
                 .privateMaterializedVector(publication.sourceSnapshots().size()))) {
             throw new IllegalArgumentException("OSS materialized Dataset requires private retained qualification");
         }
@@ -105,8 +114,11 @@ final class TrainingDatasetReadPlan {
             read.addObjectRanges(TrainingReadObjectRange.newBuilder().setObject(object(range.output(), oss))
                     .setStartRow(range.start()).setStopRow(range.stop()));
         }
+        var types = publication.logicalTypes();
+        read.addAllSourceLogicalTypes(types).setSourceLogicalTypesSha256(
+                org.pangrova.protocol.type.TabularVectorSchemaContract.commitment(source, types));
         var detail = read.build();
-        var validatedOutput = candidate ? TrainingReadContract.validateQualifiedCandidate(detail)
+        var validatedOutput = candidate || publicTypedOss ? TrainingReadContract.validateQualifiedCandidate(detail)
                 : TrainingReadContract.validate(detail);
         if (TrainingReadContract.objectBytes(detail) != page.fullObjectBytes()) {
             throw new IllegalStateException("Training page bytes differ from verified object ranges");
@@ -117,7 +129,8 @@ final class TrainingDatasetReadPlan {
         var plan = Plan.newBuilder().setVersion(SubstraitProtocolVersion.build())
                 .addRelations(PlanRel.newBuilder().setRoot(RelRoot.newBuilder()
                         .setInput(leaf).addAllNames(validatedOutput.getNamesList()))).build();
-        return new ReadPlan(plan.toByteArray(), page.fullObjectBytes());
+        return new ReadPlan(plan.toByteArray(), page.fullObjectBytes(),
+                org.pangrova.protocol.type.TabularVectorSchemaContract.project(source, types, columns));
     }
 
     private static TabularExportManifestCodec.Page verifiedPage(
@@ -155,14 +168,20 @@ final class TrainingDatasetReadPlan {
                     publication.version().definition().outputSchemaBase64()));
             String schemaSha256 = Sha256Digests.sha256Hex(source.toByteArray());
             if (!SubstraitRelationLayout.topLevelNames(source).equals(publication.version().definition().columns())
-                    || !publication.manifest().dependencySet()
-                            .hasOutputSchema(publication.sourceSnapshots(), schemaSha256)
                     || !Sha256Digests.equalSha256(schemaSha256,
                             publication.version().definition().outputSchemaSha256())
                     || !Sha256Digests.equalSha256(schemaSha256,
                             publication.version().published().orElseThrow().schemaSha256())) {
                 throw new IllegalArgumentException(
                         "Training read differs from its retained source vector or output schema");
+            }
+            try {
+                org.pangrova.ai.control.feature.DatasetTabularLogicalSchema.requireDependency(source,
+                        publication.logicalTypes(), publication.sourceSnapshots(), schemaSha256,
+                        publication.manifest().dependencySet());
+            } catch (IllegalArgumentException mismatch) {
+                throw new IllegalArgumentException(
+                        "Training read differs from its retained source vector or output schema", mismatch);
             }
             return source;
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {

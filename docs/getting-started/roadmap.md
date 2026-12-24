@@ -1,6 +1,6 @@
 ---
 title: "Roadmap"
-description: "Planned production, open-format storage, clients, versioned datasets, multimodal data, retrieval and performance work"
+description: "Integrated roadmap for production qualification, protocol and architecture, open-format storage, multimodal datasets, AI ecosystem and performance"
 ---
 
 # Roadmap
@@ -198,6 +198,295 @@ cleanup. Compare correctness, latency, throughput, I/O, resource usage,
 retrieval quality and coverage separately on equivalent workloads. Run the
 affected Java/Native/JNI/protocol and deployment checks; update public docs
 alongside each supported workflow.
+
+## Integrated engineering roadmap
+
+The following 14 architecture milestones are the parent roadmap. The 12
+protocol packages and 32 ecosystem tasks are assigned to those milestones,
+not additional parallel implementations. The existing eight multimodal groups,
+eight current mandatory original-source case qualifications (11 historical)
+and 12 existing synthetic compatibility
+recipes remain separately tracked. Stable
+identifiers support issue and PR traceability. **Planned** means not yet
+implemented; **in progress** includes source changes, fixtures or draft PRs
+without final acceptance; **completed** requires the specified evidence.
+Merged code, successful compilation and local test evidence must not be
+reported as production qualification.
+
+### Architecture constraints
+
+- Preserve one Coordinator/Worker execution chain, original domain authority
+  (catalog, task, publish, lease, index and retention), and a single internal
+  wire epoch after a qualified cutover. Do not introduce a second execution
+  engine, ledger or online dual protocol.
+- Separate domain API/SPI and generated wire structures. The goal is to
+  replace Pangrova-owned PB with FlatBuffers plus a typed internal plan IR,
+  not wrap the old PB plan or copy all messages into one central schema.
+  Keep external JDBC/REST, Arrow Flight/Flight SQL, OTLP and official
+  format/SDK interoperability standards.
+- Use Arrow IPC/C Data for column buffers, and exact original object ranges
+  for media. FlatBuffers handles control metadata, grants, identities and
+  receipts, not duplicate payload encoding.
+- Keep PostgreSQL as transactional metadata and control authority, not as
+  storage for business rows, media, embeddings or training buffers. Preserve
+  CAS, leases, durable history and original physical revision identity.
+- Preserve Connector API/SPI, official SDK and classloader/ABI boundaries.
+  Worker must not depend on a Metastore implementation. Move shared
+  abstractions to their actual owners, not indiscriminately into common.
+- PyTorch, Ray and Daft are external framework consumers. JuiceFS/Alluxio are
+  optional filesystem/access acceleration layers, not new format, metastore,
+  commit or garbage-collection authorities. Original S3/OSS and table
+  manifests remain authoritative. Qualify reads, writes, indexes and
+  maintenance separately; a supported provider API is not format parity.
+
+### Master milestones
+
+| ID | Priority and state | Owner / implementation | Dependencies | Acceptance |
+|---|---|---|---|---|
+| A01 | P0, planned | Freeze merged source tree; inventory 21 internal schemas, module dependencies and domain/persistence owners; keep existing acceptance backlog. | Start | Exact field/consumer/history/test and dependency inventory, no duplicated authority. |
+| A02 | P0, planned | Domain API/SPI cleanup: typed identity, immutable splits, resource and publication contracts in original API owners. | A01 | Static and runtime dependency checks; plugin bootstrap; no new cycles or generated-wire types in unrelated business APIs. |
+| A03 | P0, planned | FlatBuffers toolchain, Java/C++/Rust codegen, executable codec/transport/JNI proof. | A01 | Cross-language golden vectors, malformed input verification, actual gRPC/JNI transfer and measured builder/verification/access cost. |
+| A04 | P0, planned | Base schema/capability/security: roots, epoch, presence/defaults, signature transcript, original admission. | A02,A03 | Exact typed parity and bounded validation; invalid role/epoch/root/signature rejected. |
+| A05 | P0, planned | Calcite→typed internal Plan IR→Native Velox conversion, original types/expressions/relations and extensions. | A04 | One SQL-to-Velox chain; original positive/negative plans, resource grants and cancellation; no internal PB passthrough. |
+| A06 | P0, planned | Coordinator/Worker task/runtime/result and private HTTP: network/task-local roots and single dispatcher. | A04,A05 | Real lifecycle/multi-process task, wrong lease/role/epoch, late receipt, exact drain and recovery tests. |
+| A07 | P0, in progress with current wire; migration planned | Connector, filesystem, Lance FFI, exact S3/OSS version and six format/provider combinations. | A04,A05 for new wire | Official SDK, Native, Flight and installed-client nested/tensor reads; qualify write/index/maintenance separately. |
+| A08 | P0, current lifecycle in progress; migration planned | Metastore, FILE/Blob/Dataset retention, publication, index/CDC/quality/lineage and durable history. | A01,A02,A04 | Real PG/provider races, immutable historical proof, exact pin/cleanup, zero duplicate publish and premature deletion; migration rollback. |
+| A09 | P0, planned | Nine private Shuffle FBS RPCs on existing gRPC + Arrow payload; original credit and receipt owners. | A05,A06 | Multi-Worker stream, backpressure, retry/mTLS, exact coverage/terminal; retire old private service. |
+| A10 | P1, in progress | Native/scheduler budgets, time-series/adaptive execution, bounded network I/O and measured performance. | Existing runtime; A05,A06,A09 for new wire | Equal results, resource/spill/cancel/failure recovery, no reliable measured regression. |
+| A11 | P1, planned after evidence | Narrow Metastore and common dependencies, safe history/manifest/cache optimization; storage acceleration. | A01,A07,A08 | Real lock and WAL/IO evidence, exact cache and role isolation; avoid arbitrary module consolidation. |
+| A12 | P1, cases in progress; new adapters planned | Multimodal cases and external framework/FS integration; use E tasks below. | A07,A08,A10 | Exact inputs and derived results, process/node failure, installed framework, authorization, recovery and case evidence. |
+| A13 | P0, in progress | CI, contributor tooling, docs, release qualification and old internal protocol removal. | A01 onward; final retirement requires A04–A12 | Exact source/build artifacts, existing performance/security/Native/SDK gates, short affected checks and docs. |
+| A14 | P0, planned | Single-epoch release cutover, production scale, long stability, upgrade/rollback and operator handoff. | A01–A13 | Four native platforms, true provider/format/operation and cross-host workloads, historic acceptance and real rollback. |
+
+A01 precedes A02/A03 and A04. A05–A09 form the migration critical path;
+independent A10–A12 work may proceed against stable original contracts and
+must be requalified under the new wire. A13 is continuous. A14 is the
+production gate, not a substitute for earlier evidence.
+
+### Internal protocol replacement (FlatBuffers)
+
+Re-freeze the inventory after merging in-flight work. The initial scope
+comprises 21 Pangrova-owned Proto files, five official Substrait imports and
+nine private Shuffle RPCs. All 12 packages below are **planned** for migration,
+even where the current PB behavior already exists.
+
+| ID | Parent | Implementation and independent acceptance |
+|---|---|---|
+| F01 | A01 | Inventory messages, fields, oneof/optional/default, enums, roots, callers, durable records, signatures and RPCs. Capture exact original goldens and negative behaviors, distinguish external standards. |
+| F02 | A03 | Pin flatc/runtime/Maven/CMake/Cargo; identical Java/C++/Rust code generation, root/epoch/manifest, real unary/stream gRPC, JNI lifetime, sanitizer and A/A/A/B performance proof. |
+| F03 | A04 | Base common types, catalog, capabilities, authority, schema manifest and canonical signed transcript. Verify evolution, explicit presence, false/zero/empty/absent, invalid tags/root/epoch/offset and bounded validation. |
+| F04 | A05 | Calcite lowering into unique typed internal Plan IR: full relational/expression/type/function/extension graph, sorting, distribution and nullability. Preserve official Substrait conversion only at real external boundary; no PB payload fallback. |
+| F05 | A05 | Native/JNI/C++ direct IR reader and Velox PlanNode/expression conversion, runtime command/result and callback ownership; exact ABI, cancellation, memory and full supported operator/error parity. |
+| F06 | A06 | Task/Connector/execution binding, private HTTP Task/COPY, network vs local roots, dispatch DAG, lease/grant/fence, terminal and drain; verify invalid attempt, root, role and late callback. |
+| F07 | A07 | Migrate native filesystem/Lance Rust C ABI internal control. Keep official SDKs. Test exact version/scope/schema/read/write/range/cancellation in three formats × two providers, four platform bundle. |
+| F08 | A08 | FILE multipart/ordinary publication, exact cleanup, index/official search/realtime, model references, Dataset/Blob/temporal/CDC. Original owner and receipts, replay, unknown result, pin/GC and approval withdrawal. |
+| F09 | A09 | Migrate all nine Shuffle RPCs using same gRPC transport and Arrow payload, typed marshalling, strict mTLS/role/epoch, backpressure, ordered partition coverage, commit/finalize/observe and retry. |
+| F10 | A08 | Offline migration and verifier for durable old PB: preserve original bytes, hashes, signatures, schema/manifest and evidence; new semantic identity mapping, real PG/object inventory reconciliation and rollback rehearsal. |
+| F11 | A13 | Remove old internal Proto, generator, serializers/stubs, private service and plan fallback once conversion and all parity evidence pass. Scan source/bytecode/native/Cargo/registered services; external allowlist and full regression. |
+| F12 | A14 | Drain and fence old roles. Same-version release and single internal epoch, independent Native/Worker/provider/client and historical/scale qualification. Test rollback; no permanent dual online codec. |
+
+| Owned schema files | Target typed domains |
+|---|---|
+| common.proto, catalog.proto, capability.proto, protocol_manifest.proto | Exact identity/types, catalog references, capability inventory, root manifest |
+| connector.proto, execution_binding.proto | Split/source, version, authority, resource binding |
+| task.proto, runtime.proto, result.proto | Network/local tasks, lifecycle commands, terminal/coverage/receipt |
+| plan_extension.proto, model.proto | Plan relations/extensions, model references and governed invocation |
+| index.proto, lance_index.proto, lance_official_index.proto, lance_official_search.proto | Index generation, original SDK qualification and search |
+| lance_realtime.proto, lance_realtime_control.proto | Event slots, initialization, merge and retention |
+| remote_shuffle.proto | Private RPCs, partition/stream/receipt framing |
+| http/generation_multipart.proto, http/ordinary_publication.proto, http/task_submit.proto | FILE/ordinary publication and task admission roots |
+
+Each root has a manifest, identifier, bounds validator and semantic validator
+before authorization. Maintain explicit field/union ID evolution and original
+signed identity transcript. Third-party Flight, OTLP, Substrait if used as an
+external standard, and official Lance/Iceberg/Paimon format requirements must
+remain interoperable; do not claim removal of all transitive third-party PB.
+
+### External framework and storage acceleration roadmap
+
+The following 32 task IDs are the original eight ecosystem batches mapped to
+the master milestones. Development implementations and qualification
+fixtures exist for parts of the roadmap; these are not production release
+claims. Reuse the original Python Dataset/FILE/physical reader/Arrow APIs
+and existing commit owners. See the [Python ecosystem guide](clients/python-ecosystem.md)
+for exact usage, tested scope and unsupported operations, and the
+[storage acceleration qualification](../architecture/storage-acceleration-qualification.md)
+for authorization and provider boundaries.
+
+| Batch | Implemented development contract | Additional acceptance required |
+|---|---|---|
+| E1 | Exact selection, stable shards, worker-local factory, bounded logical/physical readers and same-row local application CAS checkpoint. Optional independent packages. | Cross-host application checkpoint authority and original production service qualification. |
+| E2 | PyTorch adapter, exact sample/shape/null checks, rank assignment and CPU model/optimizer/RNG local checkpoint reference. | Pinned hosted CPU DDP plus genuinely independent hosts, GPU, elastic global application commit, measured throughput. |
+| E3 | Independent pinned Ray Data adapter, exact ordered/physical read tasks, original TLS fixture and receipt-only sink. Ray Train and map_batches actual pinned local CPU two-rank fixture with independent model/source oracle. | Multi-node Data/Train failure recovery, GPU deployment, distributed performance and authorized production workloads. |
+| E4 | Independent pinned Daft DataSource, async owning-thread read, exact projection/qualified physical reader and receipt-only sink; actual pinned local Ray-backed distributed runner on exact TLS/Flight rows. | Multi-host behavior, additional representable Arrow types and distributed performance; original binary/list tensor layout is explicitly unqualified in pinned Daft; unsupported pushdowns remain explicit refusals. |
+| E5 | Reference exact authorized read-cache path and read-only synthetic mount preflight. | Real JuiceFS/Alluxio deployment, version/ACL/metrics/cold-warm attribution and fault qualification. Enterprise/expanded paths are not enabled. |
+| E6 | Known-positive original FILE ACK/reopen/content verification, Stage exact request GET recovery, pending attempt in the existing local CAS row and Ray/Daft receipt-only validation; bounded ordinary non-paged Stage-to-derived Dataset publication and protected output readback fixture. | Unknown FILE and Dataset SQL outcomes, automatic payload sink, real deployed lineage/approval/revocation and distributed commit remain unresolved. |
+| E7 | Exact optional wheels, original mandatory SDK suite, isolated framework qualification, common exact TLS BIGINT fixture across all three adapters, exact variable-tensor bytes in Ray/PyTorch, strict Daft unsupported-schema admission, and migrated example paths. | Complete original CI, additional cross-framework typed and failure matrix, release and security acceptance. |
+| E8 | Existing original bounded FILE observation/receipt campaign and performance-comparison tools, documented in [production acceptance](../testing/production-acceptance.md). | Actual six format/store combinations, multiple deployment hosts, 1 TB/10 TB/100 TB/PB workload, fault recovery, 24h/72h/7-day evidence and rollback. No production tier inferred from local fixtures. |
+
+The fixed task rows below remain the acceptance checklist, not a count of
+implemented or passed production capabilities.
+
+| ID | Parent | Task | Dependency and exit gate |
+|---|---|---|---|
+| E1-01 | A01 | Freeze current source; inventory Dataset/FILE/physical reader modes, examples, owners. | Exact baseline, capability and gap matrix; no duplicate authority. |
+| E1-02 | A02,A12 | Common input contract with immutable manifest, selection, shard and budgets. | E1-01; invalid mode/version/auth rejected, no new wire. |
+| E1-03 | A12 | Stable logical shards, paging, feature admission, worker-local ClientFactory and cancel/close. | E1-02; zero/one/many, no overlap, bounded Flight, no credential leak. |
+| E1-04 | A08,A12 | Application-confirmed cursor, checkpoint/replay and generation fencing. | E1-02; prefetch/read is not consumption, crash/reopen and two-owner race. |
+| E1-05 | A13 | Optional extras, version compatibility locks and independent builds. | E1-01; fresh minimal SDK no ML framework deps; isolated framework imports. |
+| E2-01 | A12 | Formal PyTorch adapter reusing reader/example, ordered/qualified physical modes. | E1; identical existing output, one code path. |
+| E2-02 | A07,A12 | Numeric/dense/nullable/binary/fixed/variable tensor, media batches and collate. | E2-01; dtype/shape/endianness/null/budget, real decoding and negatives. |
+| E2-03 | A12 | Stable rank/loader shards, seed/epoch, explicit DDP step policy. | E2-01; no hidden duplicates/padding/loss; empty shard opens no stream. |
+| E2-04 | A12 | Joint model/optimizer and cursor checkpoint, elastic ownership. | E1-04,E2-03; fault before/after prefetch, step, save; no incorrect commit. |
+| E2-05 | A14 | Two-host PyTorch and actual GPU qualification. | E2-02–04; real ranks/loaders, failures, measured GPU idle and effective rate. |
+| E3-01 | A12 | Ray Data Datasource/ReadTask, projection, limit, schema and ordinal. | E1; real Ray context, bounded blocks, no driver full materialization. |
+| E3-02 | A10,A12 | Stable physical/ordered shards, task/actor retries, backpressure budgets. | E3-01; kill/reopen, memory and exact results, spill and replay. |
+| E3-03 | A12 | Ray Train and map_batches CPU/GPU inference recipe. | E3-01–02; one layer sharding, source/result identity reconciliation. |
+| E3-04 | A14 | Real multi-node Ray Data/Train. | E3-02–03; two Ray nodes and two Pangrova workers, failures/recovery. |
+| E4-01 | A12 | Optional Daft dependency, Arrow PyCapsule/Reader and typed schema. | E1-05; real pinned import/read/lifetime/copy checks. |
+| E4-02 | A12 | Daft DataSource, async get_tasks, bounded DataSourceTask.read. | E1,E4-01; actual streaming/cancel/close, task credential isolation. |
+| E4-03 | A05,A12 | Projection, predicate capability and residual, count/limit/clustering. | E4-02; equal SQL results; unsupported pushdown residual or reject. |
+| E4-04 | A14 | Daft local/distributed runner, API version/failure matrix. | E4-02–03; same output digest, network and memory limits/recovery. |
+| E5-01 | A11 | Common controlled cache identity, tenant/grant/lease, range checksum and state; existing cache first. | E1/FILE; both hit and miss authorized; no new version authority. |
+| E5-02 | A11 | JuiceFS CE authorized POSIX replica; Alluxio exact-read miss qualification. | E5-01; immutable version, ACL, publish visibility and bounded prewarm/reclaim; read only. |
+| E5-03 | A10,A11 | Direct vs existing cache vs extra acceleration cold/warm same-condition benchmark. | E5-02; fill cost/auth/revoke/negative/failure; true source GET/HEAD and CPU/RSS/copy. |
+| E5-04 | A11 | Optional enterprise JuiceFS import or Alluxio DORA, shared cross-node Native/Java/Rust read qualification. | E5-03; licensed environment, exact versions, isolation, node failure; disable unqualified capabilities. |
+| E6-01 | A08,A12 | Unified staging writer through original scoped API, transform input identity. | E1,E3,E4; frozen source and unreadable draft before publish. |
+| E6-02 | A08,A12 | Ray DataSink/Daft DataSink use existing publication owner. | E6-01; commit receipt, idempotence, conflicting/lost response. |
+| E6-03 | A08,A12 | Derived Dataset, approval, lineage and revocation; preserve original GC identity. | E6-02 plus M25/M26; conflict, failure, re-open and withdrawal. |
+| E6-04 | A12 | Batch inference, embodied/spatial/multimodal derivation E2E. | E6-03; original input, output, transform/model/parameters and versions reconciled. |
+| E7-01 | A02,A13 | Module dependencies, role isolation, packaging, affected CI. | E2–E6; Python core independent, no server ML scheduler, original gates. |
+| E7-02 | A12,A13 | PyTorch/Ray/Daft exact cross-framework data and failure matrix. | E2–E6; same immutable source and result, int64/ragged/null, order, restart/authorization. |
+| E7-03 | A13 | Version compatibility docs, actual examples, release checklist and repeatable commands. | E7-01–02; fresh install and verified vs planned support. |
+| E8-01 | A14 | Six format/store combinations and true multi-Worker first production tier (1 TB). | E1–E7 and M27; 1M files/samples, 8 concurrent consumers. |
+| E8-02 | A14 | 10 TB/100 TB, cross-host stability, fault injection and cost. | E8-01; 10M/32 and 100M/128, actual 24h/72h/7-day tests. |
+| E8-03 | A14 | Independent PB-scale, capacity planning, rolling upgrade and recovery/rollback handoff. | E8-02; actual workload and provenance, no extrapolation. |
+
+Freeze source before dispatch, assign shards independently of parallelism,
+and advance the application cursor only after confirmed consumption. Flight
+EOF and resource drain do not mean the trainer committed a step. A task may
+not serialize cloud tokens in closures or read underlying physical data
+outside original permissions. Tests cover type precision and null/empty
+differences, exact coverage, cancellation, recovery and result equivalence.
+
+#### Acceleration boundaries
+
+| Layer | Responsibility |
+|---|---|
+| Java metadata cache | Original metadata TTL/generation only, not payload storage. |
+| Existing Native memory/SSD cache | Reuse actual eligible exact Parquet range cache before adding another tier; preserve lookup authorization and byte accounting. |
+| Optional Alluxio | Shared read-through on a proven exact Worker miss, not a versioned object authority or replacement S3 service. |
+| Optional JuiceFS | Explicitly authorized POSIX/FS hot replicas and local workspace. Do not assume a mount preserves original object version and revocation. |
+| S3/OSS and official format SDKs | Authoritative immutable objects/manifests and original write/retention/retirement roles. Cache eviction is not authoritative delete. |
+
+Cache keys must bind true tenant/scope/version/range and content evidence;
+read eligibility is verified before hits and misses. Count first fill cost,
+maintenance, authorization, cache miss and failure recovery. Source bytes,
+logical bytes, cache traffic, GET/HEAD and decoded/GPU transfer are separate.
+Do not enlarge authorized ranges to prefetch. Use the existing
+[cache design](../architecture/caching.md) rather than a second registry.
+
+### Current multimodal foundation
+
+Keep the original eight groups visible and independently accepted before
+marking the whole feature complete. Format interoperability is not feature
+parity: Iceberg/Paimon can contain tabular features, tensors or labels;
+Lance is the multimodal-native focus for Blob and retrieval workloads.
+
+| Group | Scope and qualification |
+|---|---|
+| M19–M20 retention/revocation/GC | Exact source/provider/version and original owner, shared/sibling/ancestor pins; late read/publication/cleanup races, cancellation and drain; no premature delete or uncertain retirement success. |
+| M21 typed data | Nested/fixed/variable tensors, nulls, byte order and schema; Iceberg/Paimon/Lance × S3/OSS, official SDK and exact historical Native→Flight→installed client; distinct operations independently qualified. |
+| M22–M23 spatiotemporal | Timestamp/clock/frame/coordinate layout, nearest/as-of ties/partition, original bounded task resources, spill, skew/cross-Worker recovery, reject over-budget without partial publication. |
+| M24 data supply | Exact FILE/Blob windows, bounded streaming/deadline/retry, multipart thresholds/receipts and performance, source authorization and failure recovery, real full-size and deployed load benchmarks. |
+| M25 quality | Frozen membership, labels/split, actual slice hash and near-duplicate evidence, independent exact ANN recall/coverage, quality report thresholds, producer attestation distinct from authorized validation/model execution. |
+| M26 annotation/derivative/feedback | Original and derived owner, exact transform/source and approval versions, withdrawn ancestry denied through public SQL/Flight and FILE; managed Stage/Lance custody and intact original readability. |
+| Cases (8 current required real-source cases; 11 historical) | The original C08/C09 capabilities form one historical full multi-sensor driving source target. C09 remains an optional compatibility identifier, not a second production requirement. Each lawful actual source, synthetic compatibility recipe and formal deployment run is separately recorded with provenance, exact byte/row/metadata validation, public consumption, recovery and negatives. |
+| M27 production | Genuine cross-host storage tiers, high-load concurrency, bounded consumption, long-running stability, fault injection, restart, upgrade/rollback and production handoff. |
+
+| Case | Detailed minimum contract |
+|---|---|
+| C01 text/SFT | Original docs and span citations, exact source bytes, frozen sample/selection and replay, wrong span/identity denied. |
+| C02 image/text | Lawful original pixels, labels/caption and metadata; independent decode dimensions and exact sample mapping. |
+| C03 OCR/document | Original page/PDF, page/region geometry, text and independent renderer; invalid page/region refused. |
+| C04 audio | Original container/sample clock/rate/channel, independently decoded PCM and exact half-open segment. |
+| C05 video | Original version/codec timebase and clip PTS/frame oracle; truncated or misaligned range rejected. |
+| C06 LeRobot | Real episode, sensor/media/action and timestamps/sequence, exact schema, sample and split replay. |
+| C07 ROS2/MCAP | Lawful recorded or explicitly labeled simulated same-source RGB, depth and joints, topic/message/time/CRC proof and exact episode consumption. |
+| C08 multi-sensor driving (includes former C09 capabilities) | Lawfully authorized real, synchronized multi-camera/LiDAR samples, source sensor timestamps, calibration/extrinsics, ego pose, labels, membership and reproducible split; exact synchronized read and independently validated projection/coordinate transforms. KITTI and nuScenes remain optional format-compatibility targets, not required datasets. |
+| C10 industrial visual inspection | Lawfully authorized real normal and defect images paired with exact nonempty pixel mask/category, original source/split, shape and pixel integrity, and train/test leakage rejection. MVTec AD remains optional format compatibility; a lawful equivalent such as VisA may qualify. |
+| C11 EuroSAT | Two original Forest/River 13-band TIFFs; CRS and independent 16×16 spectral windows, wrong band/CRS/replacement/truncation rejected. |
+| C12 DICOM | Authorized anonymous/non-personal physical CT phantom, exact pixels/series/geometry, privacy and license admission. |
+
+Synthetic corpus tests, lawful actual source cases, and formal deployment
+cases are distinct evidence tiers. A candidate PR does not establish a
+released feature. Track current qualification in the existing matrices and
+actual PR test results. Never use restricted or privacy-uncertain datasets
+or unrelated substitutes as completed cases. The historical mandatory industry-case
+set was C01–C08 and C10–C12 (11). VisA PCB3 original-source qualification
+and two independent local FILE/TLS restores brought the historical local
+count to 8/11, production 0/11. The current mandatory original-source set
+is C01–C06 and C10–C11 (8), local 8/8 and formal production 0/8.
+C07, C08 and C12 were excluded after bounded eligibility/source attempts;
+none passed. C09 remains optional. All 12 synthetic compatibility selectors
+and original strict minimum contracts are preserved. Restore any excluded
+real-source target only after lawful complete equivalent source qualification,
+license/privacy admission and original-byte/semantic replay.
+
+### File transfer, Native performance and engineering
+
+A continuous evidence-driven workstream supplements A10/A13. It does not
+require multipart for every object, claim theoretical zero-copy for the full
+network/device path, or tune away safety.
+
+| ID | Work package | Independent qualification |
+|---|---|---|
+| P01 | Profile actual upload/download/part/commit, TLS, CRC and buffers. | CPU/alloc/copy/I/O/lock/phase baseline, correct receipts and negatives. |
+| P02 | Single streaming PUT vs bounded multipart, optimal private draft/cache buffer, reduce repeated local copy/syscalls. | Same bytes/CPU/TLS/provider, repeated A/A+A/B/BA; checksum/ACK, short/extra part, abort/retry; small and large sizes. |
+| P03 | Exact FILE/Blob ranges and deadlines, backpressure, cancellation. | Framing/truncation/slow responses, concurrent unrelated read unaffected, bounded memory, socket/lifecycle released. |
+| P04 | Arrow/Flight/Shuffle payload, vector and memory ownership. | Actual copy count, throughput/tail, CPU/RSS, credit, failure and data equivalence. |
+| P05 | Native eligible cache and external read-only FS if qualified. | Cold fill + warm, direct baseline, miss/eviction, scope/auth/version, actual GET/HEAD/network/cost. |
+| P06 | Temporal/adaptive execution with original grants and bounded spill. | Skew/hot groups/limits, stage/Worker failure, exact row/receipt and drain, no silent cap increase. |
+| P07 | Optimize Native/Java/Rust/SDK build graph, trusted artifact/cache and CI critical path. | Same SHA/compiler/flags/ABI, cold/warm, affected/full coverage; unchanged sanitizer, JMH, deployment standards. |
+| P08 | Contributor feedback and production engineering. | Fast affected-only static/docs/schema tests; honest queue/build/test/upload times, no unproven full-native five-minute claim. |
+
+Use [storage performance methodology](../testing/storage-performance-benchmark-methodology.md).
+Pre-register workload, sizes, concurrency, CPU/hardware, region, versions,
+config and warm-up; measure equivalence, P50/P95/P99, CPU, allocations, RSS,
+syscalls, network/storage bytes, failure/recovery and sample count. A/A
+instability must be diagnosed, not ignored. A local warm-page copy or sparse
+logical FILE test is not cloud full-upload throughput. Do not reduce TLS,
+CRC, authorization, retention, JMH correctness/qualification or coverage to
+get a favorable result. Retain original cold/failed runs and reject
+credible regressions.
+
+### Execution and release sequence
+
+1. Preserve and finish the in-progress feature and CI backlog on the
+   original contracts. Freeze existing correct owners, actual behaviors and
+   evidence; verify the latest merged tree before claiming completion.
+2. A01→A02/A03→A04/F01–F03. Require actual generator/runtime/verification
+   feasibility, versioned semantic identity and exact ownership before
+   broad migration.
+3. F04–F09 after the boundary freeze; design and test F10 evidence conversion
+   from the first schema. Independent performance and framework integration
+   can advance on stable existing contracts, with combined requalification
+   under the new wire. One writer per schema/lock and overlapping provider.
+4. Finish ecosystem/cases/engine and CI acceptance; apply F11 legacy cleanup
+   only after every original domain and private RPC has parity.
+5. A14/F12 release migration through a single epoch, full deployment and
+   scale/long running/rollback evidence. Track qualification rather than
+   asserting completion based on the count of submitted changes.
+
+Each issue/PR should carry the stable ID, exact base/head/merge commit,
+component owner, implementation change, affected paths/roles, test selectors,
+source/pin/artifact identity, hashes and raw evidence, status and residual
+risk. Distinguish code complete, local fixture, formal CI, independent
+deployment and production qualification within the three roadmap states.
+Pull latest code and deduplicate before verified batches; use normal push,
+verify the remote commit and start the next independent batch. Preserve
+history, original gates and external compatibility throughout.
+
 
 ## Other open work
 

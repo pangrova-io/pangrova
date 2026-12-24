@@ -288,7 +288,8 @@ class RGBDEpisodeTest(unittest.TestCase):
     def test_invalid_extents_rejected_before_io(self):
         space = FileSpace("stages", "lake", "robot", "recordings")
         row = dict(zip(COLUMNS, ("unit7", 0, 2, 1, "rgbd/data.bin", "v1", 10, None, 0, "0" * 64)))
-        for changes in ({"width": MAX_FRAME_BYTES}, {"height": -1}, {"frame_offset": 1}, {"timestamp_ns": None}):
+        for changes in ({"width": MAX_FRAME_BYTES}, {"height": -1}, {"frame_offset": 1}, {"timestamp_ns": None}, {"timestamp_ns": 2**63},
+                        {"timestamp_ns": True}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 read_frame(None, space, *(row | changes).values())
 

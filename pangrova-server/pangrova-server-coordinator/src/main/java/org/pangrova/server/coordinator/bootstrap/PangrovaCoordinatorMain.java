@@ -82,11 +82,19 @@ public final class PangrovaCoordinatorMain {
                     .map(role -> new IcebergOriginalSdkWriteDeployment(role.qualification()::supports,
                             role.drafts(), 1024L * 1024 * 1024));
             CoordinatorBootstrap bootstrap = configuredBootstrap(pangrovaConfig, config, paimon, iceberg, release);
+            var localWitness = CoordinatorGeneratedInputWitnessDeployment.load(args, coordinatorArtifact);
+            var versionedWitness = CoordinatorGeneratedInputWitnessVersionedDeployment.load(args, coordinatorArtifact);
+            org.pangrova.server.bootstrap.GeneratedInputWitnessVersionedDeployment.requireExclusivePrivateMode(
+                    localWitness.isPresent(), versionedWitness.isPresent());
+            localWitness.ifPresent(bootstrap::configureGeneratedInputWitness);
+            versionedWitness.ifPresent(bootstrap::configureGeneratedInputWitness);
             DatasetReleaseDeployment.loadBlobFlight(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class), release.datasets())
                     .ifPresent(bootstrap::configureBlobFlight);
             release.datasets().publicOssBlobRead().ifPresent(bootstrap::configureOssBlobRest);
             release.datasets().publicOssBlobFlight().ifPresent(bootstrap::configureOssBlobFlight);
+            DatasetReleaseDeployment.loadOssTensor(args, coordinatorArtifact, release.datasets())
+                    .ifPresent(bootstrap::configureOssTensor);
             configureRetainedStageFile(args, bootstrap);
             var originalResult = CoordinatorOriginalResultRelease.load(args, coordinatorArtifact);
             originalResult.ifPresent(bootstrap::configureOriginalResultContinuation);
@@ -95,9 +103,18 @@ public final class PangrovaCoordinatorMain {
             configureLanceOssStableMutation(args, bootstrap, coordinatorArtifact, release.datasets());
             configureLanceOssOverwrite(args, bootstrap,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class));
+            CoordinatorGeneratedValuesOutputDeployment.load(args, coordinatorArtifact)
+                    .ifPresent(bootstrap::configureGeneratedValuesOutput);
             CoordinatorNativeIndexOutputDeployment.load(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
                     .ifPresent(bootstrap::configureNativeIndexOutput);
+            CoordinatorGeneratedAnnModelDeployment.load(args, coordinatorArtifact)
+                    .ifPresent(bootstrap::configureGeneratedAnnModel);
+            configureBlobExtent(args, bootstrap);
+            VerifiedRoleDeployment.icebergOssGeneratedSource(args, coordinatorArtifact, java.util.Optional.empty())
+                    .ifPresent(bootstrap::configureIcebergOssGeneratedSource);
+            CoordinatorGeneratedValuesReadDeployment.load(args, coordinatorArtifact)
+                    .ifPresent(bootstrap::configureGeneratedValuesRead);
             CoordinatorNativeIndexReadDeployment.load(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
                     .ifPresent(bootstrap::configureNativeIndexRead);
@@ -127,6 +144,15 @@ public final class PangrovaCoordinatorMain {
         CoordinatorRetainedStageFileDeployment.load(args,
                 VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
                 .ifPresent(bootstrap::configureRetainedStageFileRead);
+    }
+
+    /** Packaged and embedded hosts verify the identical source-scoped extent release and running artifact. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void configureBlobExtent(String[] args, CoordinatorBootstrap bootstrap)
+            throws java.io.IOException, java.net.URISyntaxException {
+        CoordinatorBlobExtentDeployment.load(args,
+                VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
+                .ifPresent(bootstrap::configureBlobExtent);
     }
 
     private static void configureLanceOssStableMutation(String[] args, CoordinatorBootstrap bootstrap,
@@ -281,7 +307,8 @@ public final class PangrovaCoordinatorMain {
                 release.datasets().singletonTerminalExport(),
                 release.datasets().terminalExport(),
                 release.datasets().computeExport(),
-                release.datasets().publicMaterialized(), release.retainedHistory(),
+                release.datasets().publicMaterialized(), release.datasets().typedMaterialized(),
+                release.retainedHistory(),
                 release.realtimeEvents().initializeS3(), release.realtimeEvents().initializeOss(),
                 release.realtimeEvents().publishS3()).flatMap(java.util.Optional::stream).forEach(other -> {
                     if (!accepted.release().equals(other.acceptance().release())
@@ -306,7 +333,8 @@ public final class PangrovaCoordinatorMain {
                 datasets.physicalVector(), datasets.physicalSingleton(), datasets.publicS3BlobRead(),
                 datasets.singletonTerminalExport(),
                 datasets.terminalExport(),
-                datasets.computeExport(), datasets.publicMaterialized(), datasets.paimonOssLogicalRead(),
+                datasets.computeExport(), datasets.publicMaterialized(), datasets.typedMaterialized(),
+                datasets.paimonOssLogicalRead(),
                 datasets.externalPaimonRead(), datasets.externalLanceRead(), datasets.retainedOssBlob(),
                 datasets.scalarPublication().map(pair -> pair.producer()),
                 datasets.scalarRead(), datasets.searchPublication().map(pair -> pair.producer()), datasets.searchRead(),
@@ -328,7 +356,8 @@ public final class PangrovaCoordinatorMain {
         java.util.stream.Stream.of(synchronous, datasets.physicalVector(), datasets.physicalSingleton(),
                 datasets.publicS3BlobRead(),
                 datasets.singletonTerminalExport(), datasets.terminalExport(),
-                datasets.computeExport(), datasets.publicMaterialized()).flatMap(java.util.Optional::stream)
+                datasets.computeExport(), datasets.publicMaterialized(), datasets.typedMaterialized())
+                .flatMap(java.util.Optional::stream)
                 .forEach(other -> {
                     String coordinator = history.observedArtifacts().coordinatorSha256();
                     if (!history.acceptance().release().equals(other.acceptance().release())
@@ -467,7 +496,11 @@ public final class PangrovaCoordinatorMain {
                 config.getLong(CoordinatorOptions.TRAINING_DATASET_SOURCE_READ_BYTES_PER_TASK),
                 new CoordinatorBootstrapConfig.RealtimeEventIoBudget(
                         config.getLong(CoordinatorOptions.REALTIME_EVENT_READ_BYTES_PER_TASK),
-                        config.getLong(CoordinatorOptions.REALTIME_EVENT_WRITE_BYTES_PER_TASK)));
+                        config.getLong(CoordinatorOptions.REALTIME_EVENT_WRITE_BYTES_PER_TASK)),
+                new org.pangrova.config.DatasetMediaCacheSettings(
+                        config.get(CoordinatorOptions.DATASET_MEDIA_CACHE_MODE),
+                        config.getOptional(CoordinatorOptions.DATASET_MEDIA_CACHE_PRIVATE_ROOT)
+                                .filter(root -> !root.isEmpty()).map(Path::of)));
         try {
             CoordinatorShuffleProviders.validate(bootstrap);
         } catch (IllegalArgumentException invalid) {

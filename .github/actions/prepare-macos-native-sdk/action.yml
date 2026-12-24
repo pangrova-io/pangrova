@@ -1,7 +1,7 @@
-name: Prepare the verified macOS Native SDK on this runner
+name: Prepare or restore the verified macOS Native SDK
 description: >-
   Build the exact pinned prerequisites and SDK, or restore a compatible
-  retained SDK, on the same runner that owns the Native tests.
+  retained SDK, using independently bounded jobs and exact artifact handoffs.
 
 inputs:
   platform:
@@ -12,13 +12,74 @@ inputs:
     required: false
     default: 'false'
 
+  phase:
+    description: core, sdk, or restore
+    required: true
+  core-artifact-id:
+    description: Verified same-run prerequisite artifact ID
+    required: false
+  sdk-artifact-id:
+    description: Verified same-run SDK artifact ID
+    required: false
+  cached-sdk-run:
+    description: Trusted default-branch source run
+    required: false
+  cached-sdk-revision:
+    description: Trusted default-branch source revision
+    required: false
+  cached-sdk-id:
+    description: Exact retained SDK artifact ID
+    required: false
+
+outputs:
+  core_artifact_id:
+    description: Exact same-run core artifact
+    value: ${{ steps.core-upload.outputs.artifact-id }}
+  sdk_artifact_id:
+    description: Exact same-run SDK artifact
+    value: ${{ steps.sdk-upload.outputs.artifact-id }}
+  cached_sdk_run:
+    description: Trusted cached SDK run
+    value: ${{ steps.cached-sdk.outputs.run }}
+  cached_sdk_revision:
+    description: Trusted cached SDK revision
+    value: ${{ steps.cached-sdk.outputs.revision }}
+  cached_sdk_id:
+    description: Trusted cached SDK artifact ID
+    value: ${{ steps.cached-sdk.outputs.artifact_id }}
+
 runs:
   using: composite
   steps:
 
+    - name: Require an unambiguous stage handoff
+      shell: bash
+      env:
+        PHASE: ${{ inputs.phase }}
+        CORE: ${{ inputs.core-artifact-id }}
+        SDK: ${{ inputs.sdk-artifact-id }}
+        CACHE_RUN: ${{ inputs.cached-sdk-run }}
+        CACHE_REV: ${{ inputs.cached-sdk-revision }}
+        CACHE_ID: ${{ inputs.cached-sdk-id }}
+      run: |
+        set -euo pipefail
+        case "$PHASE" in
+          core) [[ -z "$CORE$SDK$CACHE_RUN$CACHE_REV$CACHE_ID" ]] ;;
+          sdk) [[ "$CORE" =~ ^[0-9]+$ && -z "$SDK$CACHE_RUN$CACHE_REV$CACHE_ID" ]] ;;
+          restore)
+            [[ -z "$CORE" ]]
+            if [[ -n "$CACHE_RUN" ]]; then
+              [[ "$CACHE_RUN" =~ ^[0-9]+$ && "$CACHE_REV" =~ ^[0-9a-f]{40}$ &&
+                 "$CACHE_ID" =~ ^[0-9]+$ && -z "$SDK" ]]
+            else
+              [[ "$SDK" =~ ^[0-9]+$ && -z "$CACHE_REV$CACHE_ID" ]]
+            fi ;;
+          *) exit 1 ;;
+        esac
+
     - name: Find a compatible SDK from the default branch
       id: cached-sdk
-      if: inputs.sdk-only != 'true'
+      if: inputs.phase == 'core' && inputs.sdk-only != 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
@@ -61,6 +122,7 @@ runs:
           if [[ "$archive" =~ ^[0-9]+$ ]]; then
             echo "run=$run" >> "$GITHUB_OUTPUT"
             echo "revision=$revision" >> "$GITHUB_OUTPUT"
+            echo "artifact_id=$archive" >> "$GITHUB_OUTPUT"
             echo "SDK inputs and toolchain match the retained artifact from run $run."
             exit 0
           fi
@@ -69,21 +131,21 @@ runs:
 
 
     - name: Download the selected Native SDK
-      if: steps.cached-sdk.outputs.run != ''
+      if: inputs.phase == 'restore' && inputs.cached-sdk-run != ''
       uses: actions/download-artifact@v8
       with:
-        name: macos-sdk-${{ fromJSON(inputs.platform).name }}
+        artifact-ids: ${{ inputs.cached-sdk-id }}
         path: ${{ runner.temp }}/macos-sdk
         github-token: ${{ github.token }}
-        run-id: ${{ steps.cached-sdk.outputs.run }}
+        run-id: ${{ inputs.cached-sdk-run }}
         digest-mismatch: error
 
     - name: Verify and restore the selected Native SDK
-      if: steps.cached-sdk.outputs.run != ''
+      if: inputs.phase == 'restore' && inputs.cached-sdk-run != ''
       shell: bash
       env:
-        SOURCE_RUN: ${{ steps.cached-sdk.outputs.run }}
-        SOURCE_REVISION: ${{ steps.cached-sdk.outputs.revision }}
+        SOURCE_RUN: ${{ inputs.cached-sdk-run }}
+        SOURCE_REVISION: ${{ inputs.cached-sdk-revision }}
       run: |
         set -euo pipefail
         sdk="$RUNNER_TEMP/macos-sdk"
@@ -98,12 +160,12 @@ runs:
         bash .pangrova/scripts/macos-native-stage.sh restore-cached sdk "$RUNNER_TEMP/macos-sdk"
 
     - name: Release local cached SDK archive after verified restore
-      if: steps.cached-sdk.outputs.run != ''
+      if: inputs.phase == 'restore' && inputs.cached-sdk-run != ''
       shell: bash
       run: rm -rf -- "${RUNNER_TEMP:?}/macos-sdk"
 
     - name: Cache macOS prerequisite compiler results
-      if: steps.cached-sdk.outputs.run == ''
+      if: inputs.phase == 'core' && steps.cached-sdk.outputs.run == ''
       id: core-compiler-cache
       uses: actions/cache/restore@v6
       with:
@@ -113,14 +175,14 @@ runs:
           pangrova-macos-core-ccache-v1-${{ runner.arch }}-
 
     - name: Cache macOS prerequisite source archives
-      if: steps.cached-sdk.outputs.run == ''
+      if: inputs.phase == 'core' && steps.cached-sdk.outputs.run == ''
       uses: actions/cache@v6
       with:
         path: ~/.pangrova/velox/archive-cache
         key: pangrova-v1-archives-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt') }}
 
     - name: Build canonical prerequisite packages
-      if: steps.cached-sdk.outputs.run == ''
+      if: inputs.phase == 'core' && steps.cached-sdk.outputs.run == ''
       uses: ./.github/actions/run-native-step
       with:
         log: macos-native-core
@@ -128,14 +190,14 @@ runs:
         command: PANGROVA_NATIVE_BUILD_PHASE=dependencies bash pangrova-velox/bin/setup-native-build-env.sh
 
     - name: Save completed macOS prerequisite compiler results
-      if: steps.cached-sdk.outputs.run == '' && steps.core-compiler-cache.outputs.cache-hit != 'true'
+      if: inputs.phase == 'core' && steps.cached-sdk.outputs.run == '' && steps.core-compiler-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:
         path: ~/.cache/ccache
         key: ${{ steps.core-compiler-cache.outputs.cache-primary-key }}
 
     - name: Package same-run prerequisite outputs
-      if: steps.cached-sdk.outputs.run == ''
+      if: inputs.phase == 'core' && steps.cached-sdk.outputs.run == ''
       env:
         PANGROVA_MACOS_LOCAL_STAGE: '1'
         PANGROVA_MACOS_STAGE_ARCHIVES: ${{ inputs.sdk-only == 'true' && '1' || '0' }}
@@ -143,14 +205,15 @@ runs:
       run: bash .pangrova/scripts/macos-native-stage.sh pack core "$RUNNER_TEMP/macos-core"
 
     - name: Verify same-run prerequisite outputs in place
-      if: steps.cached-sdk.outputs.run == ''
+      if: inputs.phase == 'core' && steps.cached-sdk.outputs.run == ''
       shell: bash
       env:
         PANGROVA_MACOS_STAGE_ARCHIVES: ${{ inputs.sdk-only == 'true' && '1' || '0' }}
       run: bash .pangrova/scripts/macos-native-stage.sh verify-local core "$RUNNER_TEMP/macos-core"
 
     - name: Upload macOS prerequisite outputs
-      if: steps.cached-sdk.outputs.run == ''
+      id: core-upload
+      if: inputs.phase == 'core' && steps.cached-sdk.outputs.run == ''
       uses: actions/upload-artifact@v7
       with:
         name: macos-core-${{ fromJSON(inputs.platform).name }}
@@ -161,12 +224,44 @@ runs:
         retention-days: 1
 
     - name: Release local prerequisite archive after verification
-      if: steps.cached-sdk.outputs.run == ''
+      if: inputs.phase == 'core' && steps.cached-sdk.outputs.run == ''
       shell: bash
       run: rm -rf -- "${RUNNER_TEMP:?}/macos-core"
 
+    - name: Download exact same-run prerequisite artifact
+      if: inputs.phase == 'sdk'
+      uses: actions/download-artifact@v8
+      with:
+        artifact-ids: ${{ inputs.core-artifact-id }}
+        path: ${{ runner.temp }}/macos-core
+        digest-mismatch: error
+
+    - name: Verify and restore same-run prerequisites
+      if: inputs.phase == 'sdk'
+      shell: bash
+      env:
+        PANGROVA_MACOS_STAGE_ARCHIVES: ${{ inputs.sdk-only == 'true' && '1' || '0' }}
+      run: |
+        bash .pangrova/scripts/macos-native-stage.sh restore-staged core "$RUNNER_TEMP/macos-core"
+        rm -rf -- "${RUNNER_TEMP:?}/macos-core"
+
+    - name: Download exact same-run Native SDK
+      if: inputs.phase == 'restore' && inputs.cached-sdk-run == ''
+      uses: actions/download-artifact@v8
+      with:
+        artifact-ids: ${{ inputs.sdk-artifact-id }}
+        path: ${{ runner.temp }}/macos-sdk
+        digest-mismatch: error
+
+    - name: Verify and restore same-run SDK
+      if: inputs.phase == 'restore' && inputs.cached-sdk-run == ''
+      shell: bash
+      run: |
+        bash .pangrova/scripts/macos-native-stage.sh restore-staged sdk "$RUNNER_TEMP/macos-sdk"
+        rm -rf -- "${RUNNER_TEMP:?}/macos-sdk"
+
     - name: Cache macOS SDK compiler results
-      if: steps.cached-sdk.outputs.run == ''
+      if: inputs.phase == 'sdk'
       id: sdk-compiler-cache
       uses: actions/cache/restore@v6
       with:
@@ -176,7 +271,7 @@ runs:
           pangrova-macos-sdk-ccache-v1-${{ runner.arch }}-
 
     - name: Build Velox and Arrow Flight from verified prerequisites
-      if: steps.cached-sdk.outputs.run == ''
+      if: inputs.phase == 'sdk'
       uses: ./.github/actions/run-native-step
       with:
         log: macos-native-sdk
@@ -184,26 +279,27 @@ runs:
         command: SKIP_DEPS=1 PANGROVA_NATIVE_BUILD_PHASE=prepared-velox bash pangrova-velox/bin/setup-native-build-env.sh
 
     - name: Save completed macOS SDK compiler results
-      if: steps.cached-sdk.outputs.run == '' && (steps.sdk-compiler-cache.outputs.cache-hit != 'true')
+      if: inputs.phase == 'sdk' && (steps.sdk-compiler-cache.outputs.cache-hit != 'true')
       uses: actions/cache/save@v6
       with:
         path: ~/.cache/ccache
         key: ${{ steps.sdk-compiler-cache.outputs.cache-primary-key }}
 
     - name: Package the Native SDK
-      if: steps.cached-sdk.outputs.run == ''
+      if: inputs.phase == 'sdk'
       shell: bash
       env:
         PANGROVA_MACOS_LOCAL_STAGE: '1'
       run: bash .pangrova/scripts/macos-native-stage.sh pack sdk "$RUNNER_TEMP/macos-sdk"
 
     - name: Verify the same-run Native SDK in place
-      if: steps.cached-sdk.outputs.run == ''
+      if: inputs.phase == 'sdk'
       shell: bash
       run: bash .pangrova/scripts/macos-native-stage.sh verify-local sdk "$RUNNER_TEMP/macos-sdk"
 
     - name: Upload macOS Native SDK outputs
-      if: steps.cached-sdk.outputs.run == ''
+      id: sdk-upload
+      if: inputs.phase == 'sdk'
       uses: actions/upload-artifact@v7
       with:
         name: macos-sdk-${{ fromJSON(inputs.platform).name }}
@@ -214,7 +310,7 @@ runs:
         retention-days: ${{ github.ref == 'refs/heads/main' && 14 || 1 }}
 
     - name: Record the reusable SDK input fingerprint
-      if: steps.cached-sdk.outputs.run == '' && (github.ref == 'refs/heads/main')
+      if: inputs.phase == 'sdk' && (github.ref == 'refs/heads/main')
       id: sdk-index
       shell: bash
       env:
@@ -224,7 +320,7 @@ runs:
         echo "name=macos-sdk-index-$PLATFORM-$key" >> "$GITHUB_OUTPUT"
 
     - name: Index the retained SDK for compatible runs
-      if: steps.cached-sdk.outputs.run == '' && (github.ref == 'refs/heads/main')
+      if: inputs.phase == 'sdk' && (github.ref == 'refs/heads/main')
       uses: actions/upload-artifact@v7
       with:
         name: ${{ steps.sdk-index.outputs.name }}
@@ -234,7 +330,7 @@ runs:
         retention-days: 14
 
     - name: Package dependency baseline (macOS)
-      if: steps.cached-sdk.outputs.run == '' && (inputs.sdk-only == 'true')
+      if: inputs.phase == 'sdk' && (inputs.sdk-only == 'true')
       env:
         PLATFORM: ${{ fromJSON(inputs.platform).name }}
       shell: bash
@@ -248,7 +344,7 @@ runs:
         du -h "$archive"
 
     - name: Upload dependency baseline artifact (macOS)
-      if: steps.cached-sdk.outputs.run == '' && (inputs.sdk-only == 'true')
+      if: inputs.phase == 'sdk' && (inputs.sdk-only == 'true')
       uses: actions/upload-artifact@v7
       with:
         name: native-deps-${{ fromJSON(inputs.platform).name }}
@@ -258,7 +354,7 @@ runs:
         retention-days: 14
 
     - name: Release local SDK archive after publication
-      if: steps.cached-sdk.outputs.run == ''
+      if: inputs.phase == 'sdk'
       shell: bash
       run: rm -rf -- "${RUNNER_TEMP:?}/macos-sdk"
 

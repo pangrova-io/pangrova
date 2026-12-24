@@ -8,6 +8,7 @@ import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.storage.NativeIndexOutputStorageContract;
+import org.pangrova.protocol.storage.GeneratedValueOutputStorageContract;
 import org.pangrova.protocol.v2.ArtifactObject;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.ArtifactWorkReport;
@@ -33,6 +34,7 @@ public final class GenerationArtifactReportEvidence {
 
     /** Verified metadata, not a storage receipt or an authorization to reclaim objects. */
     public record VerifiedReport(int stageId, int partitionId, int attemptId, String tabularOutputSchemaSha256,
+                                 String tabularOutputLogicalTypesSha256,
                                  java.util.Optional<TabularWireSchema> wireSchema, long spillBytes,
                                  long objectStoreWriteBytes, List<GenerationOutput> outputs) {
         public VerifiedReport {
@@ -73,7 +75,8 @@ public final class GenerationArtifactReportEvidence {
         }
         VerifiedReport report = verify(bytes, reportSha256, expected, object -> output(object,
                 java.util.Optional.of(NativeIndexOutputStorageContract.requireReceiptForPage(
-                        frozenOutput, expected.pageId(), expected.fence(), object))));
+                        frozenOutput, expected.pageId(), expected.fence(), object))),
+                work -> GeneratedAnnReportEvidence.requireFrozen(work, frozenOutput));
         if (report.outputs().isEmpty()) {
             throw invalid("Native index report has no original immutable output");
         }
@@ -108,6 +111,82 @@ public final class GenerationArtifactReportEvidence {
         }
     }
 
+    /** Generated value pages always replay their original dispatch before projecting versioned receipts. */
+    public static boolean requiresOriginalGeneratedOutput(String artifactType) {
+        return org.pangrova.generation.api.constants.GenerationOutputTypeIds.GENERATED_COLUMN_VALUES
+                .equals(artifactType);
+    }
+
+    private static ArtifactWriteBinding originalGeneratedOutput(String artifactId,
+            String artifactType, byte[] originalStageBindings) {
+        try {
+            var targets = org.pangrova.protocol.v2.OperatorBindingSet.parseFrom(originalStageBindings)
+                    .getBindingsList().stream().filter(org.pangrova.protocol.v2.OperatorBinding::hasOutputArtifact)
+                    .map(org.pangrova.protocol.v2.OperatorBinding::getOutputArtifact).toList();
+            if (!requiresOriginalGeneratedOutput(artifactType) || targets.size() != 1
+                    || !artifactId.equals(targets.get(0).getArtifactId())
+                    || !artifactType.equals(targets.get(0).getArtifactType())) {
+                throw invalid("Stored generated stage differs from its original job");
+            }
+            return targets.get(0);
+        } catch (InvalidProtocolBufferException badBinding) {
+            throw invalid("Stored generated stage binding is malformed");
+        }
+    }
+
+    /** Original nullable legacy scope stays key-only; a qualified template must return its precise typed pair. */
+    public static VerifiedReport verifyStoredGeneratedOutput(byte[] bytes, String reportSha256, Identity expected,
+            String artifactId, String artifactType, byte[] originalStageBindings) {
+        var output = originalGeneratedOutput(artifactId, artifactType, originalStageBindings);
+        requireGeneratedIdentity(output, expected.generation(), expected.sourceId(), expected.sourceSnapshot());
+        return verify(bytes, reportSha256, expected, object -> projectGeneratedOutput(
+                output, expected.pageId(), expected.fence(), object), work ->
+                        requireGeneratedPair(output, expected.pageId(), expected.fence(), work.getOutputsList()));
+    }
+
+    /** Project received facts only against the same original authorized graph used by durable replay. */
+    public static List<GenerationOutput> projectStoredGeneratedOutputs(String artifactId, String artifactType,
+            String generation, String source, String snapshot, byte[] originalStageBindings,
+            ArtifactWorkReport work) {
+        var output = originalGeneratedOutput(artifactId, artifactType, originalStageBindings);
+        requireGeneratedIdentity(output, generation, source, snapshot);
+        if (!generation.equals(work.getStagingGeneration()) || !source.equals(work.getSourceId())
+                || !snapshot.equals(work.getSourceSnapshot())) {
+            throw invalid("Generated report differs from its original exact source");
+        }
+        requireWorkChecksum(work);
+        requireGeneratedPair(output, work.getPageId(), work.getFencingToken(), work.getOutputsList());
+        return work.getOutputsList().stream().map(object -> projectGeneratedOutput(
+                output, work.getPageId(), work.getFencingToken(), object)).toList();
+    }
+
+    private static void requireGeneratedIdentity(ArtifactWriteBinding output,
+            String generation, String source, String snapshot) {
+        if (!generation.equals(output.getGeneration()) || !source.equals(output.getSourceId())
+                || !snapshot.equals(output.getSourceSnapshot())) {
+            throw invalid("Generated output differs from its original immutable source");
+        }
+    }
+
+    private static void requireGeneratedPair(ArtifactWriteBinding output, String page, long fence,
+            List<ArtifactObject> objects) {
+        if (GeneratedValueOutputStorageContract.requiresVersionedOutput(output)) {
+            GeneratedValueOutputStorageContract.requirePair(output, page, fence, objects);
+        }
+    }
+
+    private static GenerationOutput projectGeneratedOutput(ArtifactWriteBinding output, String page, long fence,
+            ArtifactObject object) {
+        if (GeneratedValueOutputStorageContract.requiresVersionedOutput(output)) {
+            return output(object, java.util.Optional.of(
+                    GeneratedValueOutputStorageContract.requireReceiptForPage(output, page, fence, object)));
+        }
+        if (object.hasExactRevision()) {
+            throw invalid("Generated output cannot acquire provider authority from a report");
+        }
+        return output(object);
+    }
+
     /** Replay an ordered report under its frozen storage authority without exposing a wire type to persistence. */
     @org.pangrova.common.api.annotation.Internal
     public static VerifiedReport verifyOrderedReport(byte[] bytes, String reportSha256, Identity expected,
@@ -131,6 +210,12 @@ public final class GenerationArtifactReportEvidence {
 
     private static VerifiedReport verify(byte[] bytes, String reportSha256, Identity expected,
             java.util.function.Function<ArtifactObject, GenerationOutput> projection) {
+        return verify(bytes, reportSha256, expected, projection, ignored -> {});
+    }
+
+    private static VerifiedReport verify(byte[] bytes, String reportSha256, Identity expected,
+            java.util.function.Function<ArtifactObject, GenerationOutput> projection,
+            java.util.function.Consumer<ArtifactWorkReport> requireOutput) {
         if (bytes == null || bytes.length == 0 || bytes.length > MAX_REPORT_BYTES) {
             throw invalid("Artifact report exceeds its durable metadata budget");
         }
@@ -146,9 +231,11 @@ public final class GenerationArtifactReportEvidence {
         requireExactReportIdentity(report, expected);
         var work = report.getArtifactWork();
         requireWorkChecksum(work);
+        requireOutput.accept(work);
         var attempt = report.getAttempt();
         return new VerifiedReport(attempt.getStageId(), attempt.getPartitionId(), attempt.getAttemptId(),
                 HexFormat.of().formatHex(work.getTabularOutputSchemaSha256().toByteArray()),
+                HexFormat.of().formatHex(work.getTabularOutputLogicalTypesSha256().toByteArray()),
                 TabularWireSchema.from(work), work.getUsage().getSpillBytes(),
                 work.getUsage().getObjectStoreWriteBytes(),
                 work.getOutputsList().stream().map(projection).toList());

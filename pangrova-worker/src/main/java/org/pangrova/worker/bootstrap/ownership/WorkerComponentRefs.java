@@ -196,15 +196,32 @@ public final class WorkerComponentRefs {
 
     private org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment retainedBlobEnrollment;
 
+    /** A public provider role can use typed Flight only with the same independently enrolled typed source. */
     public java.util.Optional<org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment>
             retainedBlobEnrollment() {
-        return java.util.Optional.ofNullable(retainedBlobEnrollment);
+        return java.util.Optional.ofNullable(retainedBlobEnrollment).map(original ->
+                retainedBlobExtentEnrollment().filter(extent -> extent.cohort().startsWith("LANCE:OSS:")
+                        ? original.ossAcceptanceSha256().isPresent() : original.s3AcceptanceSha256().isPresent())
+                        .map(original::withExtent).orElse(original));
     }
 
     public void setRetainedBlobEnrollment(
             org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment enrolled) {
         if (retainedBlobEnrollment != null) throw new IllegalStateException("Retained Blob Flight already enrolled");
         retainedBlobEnrollment = java.util.Objects.requireNonNull(enrolled);
+    }
+
+    private org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.ExtentEnrollment retainedBlobExtent;
+
+    public java.util.Optional<org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.ExtentEnrollment>
+            retainedBlobExtentEnrollment() {
+        return java.util.Optional.ofNullable(retainedBlobExtent);
+    }
+
+    public void setRetainedBlobExtentEnrollment(
+            org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.ExtentEnrollment enrolled) {
+        if (retainedBlobExtent != null) throw new IllegalStateException("Original extent Worker already enrolled");
+        retainedBlobExtent = java.util.Objects.requireNonNull(enrolled);
     }
 
     /** Install the existing independently qualified history read owner. */
@@ -242,6 +259,26 @@ public final class WorkerComponentRefs {
             throw new IllegalStateException("Original OSS Dataset read is already qualified");
         }
         originalOssSelectedQualification = java.util.Optional.of(qualification);
+    }
+
+    private java.util.Optional<org.pangrova.protocol.catalog.LanceOssTensorReadQualification>
+            originalOssTensorQualification = java.util.Optional.empty();
+
+    public java.util.Optional<org.pangrova.protocol.catalog.LanceOssTensorReadQualification>
+            originalOssTensorQualification() { return originalOssTensorQualification; }
+
+    /**
+     * Installs the separate public tensor role over the already verified exact source-reader role.
+     *
+     * @param role independently qualified tensor read role
+     */
+    public void installOriginalOssTensorQualification(
+            org.pangrova.protocol.catalog.LanceOssTensorReadQualification role) {
+        if (originalOssTensorQualification.isPresent()
+                || originalOssSelectedQualification.filter(role.selected()::equals).isEmpty()) {
+            throw new IllegalStateException("OSS tensor requires its exact installed selected role");
+        }
+        originalOssTensorQualification = java.util.Optional.of(role);
     }
 
     private java.util.Optional<WorkerFrozenStageReadDeployment> frozenStageRead = java.util.Optional.empty();
@@ -357,6 +394,58 @@ public final class WorkerComponentRefs {
         icebergMixedRead = java.util.Optional.of(role);
     }
 
+    private java.util.Optional<GeneratedValuesWriteEnrollment> generatedValuesWrite = java.util.Optional.empty();
+
+    public java.util.Optional<GeneratedValuesWriteEnrollment> generatedValuesWrite() {
+        return generatedValuesWrite;
+    }
+
+    /** Independent signed generated-value output enrollment, installed before task admission. */
+    public void installGeneratedValuesWrite(GeneratedValuesWriteEnrollment enrollment) {
+        if (generatedValuesWrite.isPresent()) throw new IllegalStateException("Generated values already configured");
+        generatedValuesWrite = java.util.Optional.of(enrollment);
+    }
+
+    public record GeneratedValuesWriteEnrollment(String workerId, String inventorySha256,
+            org.pangrova.worker.catalog.NativeGeneratedValueWriteQualification.OriginalOutputResolver originalOutput) {
+        public GeneratedValuesWriteEnrollment {
+            if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Missing Worker identity");
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(inventorySha256, "registered Native inventory");
+            java.util.Objects.requireNonNull(originalOutput);
+        }
+
+        public void requireRegistered(String process, String encoded) {
+            requireRegisteredArtifactRole(workerId, inventorySha256, process, encoded);
+        }
+    }
+
+    private java.util.Optional<GeneratedValuesReadEnrollment> generatedValuesRead = java.util.Optional.empty();
+
+    public java.util.Optional<GeneratedValuesReadEnrollment> generatedValuesRead() {
+        return generatedValuesRead;
+    }
+
+    /** Only verified independent reader enrollment can install this role before admission. */
+    public void installGeneratedValuesRead(GeneratedValuesReadEnrollment enrollment) {
+        if (generatedValuesRead.isPresent()) {
+            throw new IllegalStateException("Generated values reader already configured");
+        }
+        generatedValuesRead = java.util.Optional.of(enrollment);
+    }
+
+    public record GeneratedValuesReadEnrollment(String workerId, String inventorySha256,
+            org.pangrova.worker.catalog.NativeGeneratedValuesReadQualification.OriginalReadResolver originalRead) {
+        public GeneratedValuesReadEnrollment {
+            if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Missing Worker identity");
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(inventorySha256, "registered Native inventory");
+            java.util.Objects.requireNonNull(originalRead);
+        }
+
+        public void requireRegistered(String process, String encoded) {
+            requireRegisteredArtifactRole(workerId, inventorySha256, process, encoded);
+        }
+    }
+
     private java.util.Optional<NativeIndexWriteEnrollment> nativeIndexWrite = java.util.Optional.empty();
 
     public java.util.Optional<NativeIndexWriteEnrollment> nativeIndexWrite() {
@@ -380,8 +469,47 @@ public final class WorkerComponentRefs {
         }
 
         public void requireRegistered(String process, String encoded) {
-            requireRegisteredNativeIndex(workerId, inventorySha256, process, encoded);
+            requireRegisteredArtifactRole(workerId, inventorySha256, process, encoded);
         }
+    }
+
+    private java.util.Optional<org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole> generatedInputWitness =
+            java.util.Optional.empty();
+
+    public java.util.Optional<org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole> generatedInputWitness() {
+        return generatedInputWitness;
+    }
+
+    public record GeneratedInputWitnessVersionedEnrollment(
+            org.pangrova.protocol.catalog.GeneratedInputWitnessVersionedRole role,
+            java.util.function.Supplier<org.pangrova.protocol.v2.ObjectStoreExecutionBinding> storage) {
+        public GeneratedInputWitnessVersionedEnrollment {
+            java.util.Objects.requireNonNull(role);
+            java.util.Objects.requireNonNull(storage);
+        }
+    }
+
+    private java.util.Optional<GeneratedInputWitnessVersionedEnrollment> generatedInputWitnessVersioned =
+            java.util.Optional.empty();
+
+    public java.util.Optional<GeneratedInputWitnessVersionedEnrollment> generatedInputWitnessVersioned() {
+        return generatedInputWitnessVersioned;
+    }
+
+    /** Only a verified independent remote startup may install the private read. */
+    public void installGeneratedInputWitnessVersioned(GeneratedInputWitnessVersionedEnrollment enrollment) {
+        if (generatedInputWitness.isPresent() || generatedInputWitnessVersioned.isPresent()) {
+            throw new IllegalStateException("Generated witness already configured");
+        }
+        generatedInputWitnessVersioned = java.util.Optional.of(java.util.Objects.requireNonNull(enrollment));
+    }
+
+    /** Trusted startup only; ordinary source/index roles never install this proof. */
+    public void installGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole role) {
+        if (generatedInputWitness.isPresent() || generatedInputWitnessVersioned.isPresent()) {
+            throw new IllegalStateException("Generated witness already configured");
+        }
+        generatedInputWitness = java.util.Optional.of(java.util.Objects.requireNonNull(role));
     }
 
     private java.util.Optional<NativeIndexReadEnrollment> nativeIndexRead = java.util.Optional.empty();
@@ -407,11 +535,11 @@ public final class WorkerComponentRefs {
         }
 
         public void requireRegistered(String process, String encoded) {
-            requireRegisteredNativeIndex(workerId, inventorySha256, process, encoded);
+            requireRegisteredArtifactRole(workerId, inventorySha256, process, encoded);
         }
     }
 
-    private static void requireRegisteredNativeIndex(String workerId, String inventorySha256,
+    private static void requireRegisteredArtifactRole(String workerId, String inventorySha256,
             String process, String encoded) {
         var inventory = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(encoded);
         if (!workerId.equals(process)
@@ -419,7 +547,7 @@ public final class WorkerComponentRefs {
                         .equals(inventory.getProtocol())
                 || !org.pangrova.common.crypto.Sha256Digests.equalSha256(inventorySha256,
                 org.pangrova.common.crypto.Sha256Digests.sha256Hex(inventory.toByteArray()))) {
-            throw new IllegalStateException("Native index role differs from its enrolled Worker inventory");
+            throw new IllegalStateException("Native artifact role differs from its enrolled Worker inventory");
         }
     }
 

@@ -88,6 +88,11 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void spatialIndexReopensExactS3LeavesWithoutLosingMixedBoundaryRows(@TempDir Path reports) throws Exception {
+        verifyInstalledFormats(reports, Fleet.RTREE);
+    }
+
+    @Test
     void sharedListenerAdmitsBothRewritesOnTheSameWorkerProcesses(@TempDir Path reports) throws Exception {
         verifyInstalledFormats(reports, Fleet.SHARED);
     }
@@ -149,7 +154,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
     }
 
-    private enum Fleet { ICEBERG, SHARED, CONCURRENT, RECOVERY, FINAL_PAGE, INDEX, REFRESH, RANGES, SSD_RANGES }
+    private enum Fleet { ICEBERG, SHARED, CONCURRENT, RECOVERY, FINAL_PAGE, INDEX, REFRESH, RANGES, SSD_RANGES, RTREE }
 
     private static void verifyInstalledFormats(Path reports, Fleet fleet) throws Exception {
         verifyInstalledFormats(reports, fleet, ignored -> { });
@@ -164,7 +169,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
             try {
                 configure.accept(processes);
                 processes.allowCatalog("lake", "db");
-                if (fleet == Fleet.INDEX) processes.configureIcebergScalarArtifacts();
+                if (fleet == Fleet.INDEX || fleet == Fleet.RTREE) processes.configureIcebergScalarArtifacts();
                 if (mixed) processes.allowCatalog("keyed", "db");
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
@@ -197,6 +202,22 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                                     "keyed", paimonReport)));
                 } else {
                     processes.enrollIcebergWrites("lake", icebergReport);
+                }
+                if (fleet == Fleet.RTREE) {
+                    try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
+                            .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
+                                    AwsBasicCredentials.create("minioadmin", "minioadmin"))).build()) {
+                        RemoteRTreeQualification.verify(processes, org.pangrova.common.enums.StorageType.S3,
+                                revisions -> {
+                                    for (var revision : revisions) {
+                                        var written = objects.putObject(request -> request.bucket(BUCKET)
+                                                        .key(revision.objectKey()),
+                                                software.amazon.awssdk.core.sync.RequestBody.fromBytes(new byte[]{1}));
+                                        assertThat(written.versionId()).isNotBlank().isNotEqualTo(revision.versionId());
+                                    }
+                                }, null);
+                    }
+                    return;
                 }
                 var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
                 processes.command(fleet == Fleet.REFRESH
@@ -742,6 +763,11 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
     }
 
     private static void declareCatalog(IndependentLocalProcesses processes, URI endpoint) throws Exception {
+        declareCatalog(processes, endpoint, "lake", "warehouse");
+    }
+
+    static void declareCatalog(IndependentLocalProcesses processes, URI endpoint, String catalog,
+            String prefix) throws Exception {
         var db = processes.metadataDataSource();
         String database;
         String schema;
@@ -749,10 +775,10 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
             database = connection.getMetaData().getURL().split("\\?", 2)[0];
             schema = connection.getSchema();
         }
-        processes.command("CREATE CATALOG lake WITH ('connector'='iceberg','type'='jdbc',"
+        processes.command("CREATE CATALOG " + catalog + " WITH ('connector'='iceberg','type'='jdbc',"
                 + "'uri'='" + database.replace("'", "''") + "','jdbc.user'='pangrova',"
                 + "'jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
-                + "'jdbc.currentSchema'='" + schema + "','warehouse'='s3://fixture-bucket/warehouse',"
+                + "'jdbc.currentSchema'='" + schema + "','warehouse'='s3://fixture-bucket/" + prefix + "',"
                 + "'native.storage.s3.endpoint'='" + endpoint + "','native.storage.s3.region'='us-east-1',"
                 + "'native.storage.s3.path-style-access'='true','native.storage.s3.tls-enabled'='false',"
                 + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')",

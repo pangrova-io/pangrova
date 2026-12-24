@@ -44,7 +44,7 @@ public record TrustedRealtimeEventRelease(Optional<TrustedReleaseEvidence.Verifi
         synchronous.ifPresent(role -> requireSameCoordinator(first, role));
         retainedHistory.ifPresent(role -> requireSameCoordinator(first, role));
         for (var slot : List.of(datasets.physicalVector(), datasets.terminalExport(),
-                datasets.computeExport(), datasets.publicMaterialized())) {
+                datasets.computeExport(), datasets.publicMaterialized(), datasets.typedMaterialized())) {
             slot.ifPresent(role -> requireSameCoordinator(first, role));
         }
         initializeS3.ifPresent(role -> requireRole(role, TrustedReleaseRole.REALTIME_EVENT_INITIALIZATION,

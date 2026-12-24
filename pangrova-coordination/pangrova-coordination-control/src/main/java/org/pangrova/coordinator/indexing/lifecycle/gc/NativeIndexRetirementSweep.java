@@ -79,20 +79,16 @@ public final class NativeIndexRetirementSweep {
         }
         requireCurrent.run();
         var route = Objects.requireNonNull(authority.requireOriginal(publication));
+        validateRoute(page, route);
+        if (!store.reserveNativeOutputReclaim(publication, OUTPUTS_PER_PAGE, page, requireCurrent)) return;
         List<NativeOutputAbsence> receipts = observe(publication, page, route, requireCurrent);
         store.recordNativeOutputAbsence(publication, OUTPUTS_PER_PAGE, receipts, Instant.now(), requireCurrent);
     }
 
     static List<NativeOutputAbsence> observe(NativeRetiredPublication publication, List<NativeRetiredOutput> page,
             ObjectLocation route, Runnable requireCurrent) {
+        validateRoute(page, route);
         var profile = route.profile();
-        var prefix = profile.type().name().toLowerCase(Locale.ROOT) + "://" + profile.bucket() + "/";
-        for (var output : page) {
-            route.requireRevisionPath(profile.type(), output.revision());
-            if (!output.opaqueUri().equals(prefix + output.revision().objectKey())) {
-                throw new SecurityException("Original Native index object differs from its immutable retirement route");
-            }
-        }
         requireCurrent.run();
         var receipts = new ArrayList<NativeOutputAbsence>();
         try (var owner = ObjectStoreProviders.openExplicit(profile)) {
@@ -108,5 +104,16 @@ public final class NativeIndexRetirementSweep {
         }
         requireCurrent.run();
         return List.copyOf(receipts);
+    }
+
+    private static void validateRoute(List<NativeRetiredOutput> page, ObjectLocation route) {
+        var profile = route.profile();
+        var prefix = profile.type().name().toLowerCase(Locale.ROOT) + "://" + profile.bucket() + "/";
+        for (var output : page) {
+            route.requireRevisionPath(profile.type(), output.revision());
+            if (!output.opaqueUri().equals(prefix + output.revision().objectKey())) {
+                throw new SecurityException("Original Native index object differs from its immutable retirement route");
+            }
+        }
     }
 }

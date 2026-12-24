@@ -1,5 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration;
 import org.pangrova.protocol.catalog.enums.PaimonStagedObjectKind;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -49,6 +51,8 @@ final class JdbcPaimonStagedObjects {
             long bytes, String sha, UUID compactionEvent, boolean preparation, PaimonStagedObjectKind kind)
             throws SQLException {
         var slot = new PaimonStagedObject(UUID.randomUUID(), plan, uri, bytes, sha, kind);
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(c, java.util.List.of(
+                new PackRegistration(slot.provider().name(), slot.objectKey(), null)));
         try (var query = c.prepareStatement("SELECT 1 FROM paimon_catalog_members WHERE md5(uri)=md5(?) AND uri=?")) {
             query.setString(1, uri);
             query.setString(2, uri);
@@ -118,6 +122,8 @@ final class JdbcPaimonStagedObjects {
             }
         }
         var slot = issued(ordinal == null ? event : UUID.randomUUID(), plan, receipt);
+        JdbcObjectVersionCustodyFence.requireExtentPackAvailable(c, java.util.List.of(
+                new PackRegistration(slot.provider().name(), slot.objectKey(), receipt.revision().versionId())));
         try (var insert = c.prepareStatement("""
                 INSERT INTO paimon_reserved_append_objects
                 (reservation,fingerprint,table_uuid,branch,parent_revision,parent_snapshot,provider,storage_scope,
@@ -256,7 +262,9 @@ final class JdbcPaimonStagedObjects {
 
     /** Validate the retained rows as a set, in the same transaction as the closure seal. */
     static void requireProvenance(Connection c, PaimonCatalogProposal p) throws SQLException {
-        if (!Sha256Digests.isSha256Hex(p.scope().namespaceId())) return; // Unrouted legacy fixtures only.
+        if (!Sha256Digests.isSha256Hex(p.scope().namespaceId())) {
+            throw new IllegalArgumentException("Paimon publication requires its exact provider revision scope");
+        }
         try (var query = c.prepareStatement("""
                 SELECT EXISTS (
                   SELECT 1 FROM paimon_catalog_members m WHERE m.fingerprint=?

@@ -57,6 +57,19 @@ class ConnectorPluginInventoryTest {
     @TempDir Path root;
     private final ClassLoader parent = getClass().getClassLoader();
 
+    private static org.pangrova.connector.api.session.ConnectorSession indexSession() {
+        return new org.pangrova.connector.api.session.ConnectorSession() {
+            @Override public String getUser() { return "runtime-test"; }
+            @Override public java.util.Optional<String> getCatalog() { return java.util.Optional.of("runtime"); }
+            @Override public java.util.Optional<String> getSchema() { return java.util.Optional.of("schema"); }
+            @Override public java.util.Map<String, String> getProperties() {
+                return java.util.Map.of("tenant_id", "test-tenant");
+            }
+            @Override public java.util.Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority>
+                    getQueryAuthority() { return java.util.Optional.empty(); }
+        };
+    }
+
     @Test
     void externalFactoryExecutesWithItsOwnResourcesAndRestoresTheCallingThread() throws Exception {
         writePluginJar("external", true);
@@ -168,9 +181,13 @@ class ConnectorPluginInventoryTest {
                 assertThat(splits.isFinished()).isTrue();
                 splits.close();
 
-                var evaluator = metadata.getNativeIndexEvaluator().orElseThrow();
+                var evaluator = metadata
+                        .getScopedIndexSupport(indexSession())
+                        .orElseThrow().getNativeIndexEvaluator().orElseThrow();
                 assertThat(evaluator.evaluate("file", List.of(), List.of())).isEqualTo(IndexEvalResult.UNKNOWN);
-                try (var accessor = metadata.getFileSystemAccessor().orElseThrow()) {
+                try (var accessor = metadata
+                        .getScopedIndexSupport(indexSession())
+                        .orElseThrow().getFileSystemAccessor().orElseThrow()) {
                     assertThat(accessor.exists("file")).isTrue();
                     assertThatThrownBy(() -> accessor.exists("unavailable"))
                             .isInstanceOf(IOException.class).hasMessage("fixture IO failure");
@@ -375,7 +392,9 @@ class ConnectorPluginInventoryTest {
         var connector = factory.create("runtime", Map.of(), null);
         var metadata = connector.getMetadata(null);
         var discovery = metadata.discoverRead(null, new SchemaTableName("schema", "table"));
-        var accessor = metadata.getFileSystemAccessor().orElseThrow();
+        var accessor = metadata
+                .getScopedIndexSupport(indexSession())
+                .orElseThrow().getFileSystemAccessor().orElseThrow();
         var input = accessor.openInputStream("retry-close");
         var output = accessor.openOutputStream("output");
         var page = connector.getPageSourceProvider().createPageSource(null, null, null,
@@ -414,7 +433,9 @@ class ConnectorPluginInventoryTest {
         try (var plugins = open(ConnectorRole.COORDINATOR)) {
             var connector = plugins.registry().require("test-plugin").create("runtime-retry-shutdown", Map.of(), null);
             var metadata = connector.getMetadata(null);
-            var reader = metadata.getIndexSupport().orElseThrow().getColumnValueReader(null, List.of()).orElseThrow();
+            var reader = metadata
+                    .getScopedIndexSupport(indexSession())
+                    .orElseThrow().getColumnValueReader(null, List.of()).orElseThrow();
             var cursor = reader.readColumns("retry-cursor", List.of());
             assertThat(cursor.isDrained()).isFalse();
             assertThatThrownBy(connector::shutdown).hasMessageContaining("2 resources");
@@ -472,7 +493,9 @@ class ConnectorPluginInventoryTest {
         ClassLoader caller = Thread.currentThread().getContextClassLoader();
         try (var plugins = open(ConnectorRole.COORDINATOR)) {
             var connector = plugins.registry().require("test-plugin").create("runtime", Map.of(), null);
-            try (var accessor = connector.getMetadata(null).getFileSystemAccessor().orElseThrow();
+            try (var accessor = connector.getMetadata(null)
+                    .getScopedIndexSupport(indexSession())
+                    .orElseThrow().getFileSystemAccessor().orElseThrow();
                     var input = accessor.openInputStream("file")) {
                 var entered = new CountDownLatch(1);
                 var release = new CountDownLatch(1);

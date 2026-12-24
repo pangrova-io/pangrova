@@ -144,6 +144,11 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL = 56;
   RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE = 57;
   RUNTIME_COMMAND_TYPE_LANCE_REALTIME_MERGE = 58;
+  // Finalize the same live original P2 stage after every original prefix receipt is VERIFIED.
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_FINALIZE_EXTENT = 59;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT = 60;
+  // Original typed accepted extent member proof, no provider grant.
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_EXTENT_PROOF = 61;
 }
 
 // Read-only format observation of an already selected immutable external manifest.
@@ -1024,6 +1029,62 @@ message LanceBlobReadRequest {
   uint64 range_offset = 10;
   uint32 range_length = 11;
   LanceOssBlobReadTarget original_oss_blob_target = 12;
+  LanceBlobMemberProof payload_member_proof = 13;
+}
+// Original exact accepted extent pack, not a new storage authority.
+message LanceBlobExtentPackReference {
+  AcceptedSourceSnapshotRef snapshot = 1;
+  LanceBlobExtentRoot root = 2;
+  LanceReadObjectReceipt pack = 3;
+}
+message LanceBlobExtentPriorNeed {
+  uint64 version = 1;
+  bytes receipt_sha256 = 2;
+  uint64 offset = 3;
+  uint32 length = 4;
+  bytes page_sha256 = 5;
+}
+// Exact accepted manifest-only observation: a page or one physical Blob
+// candidate. Descriptor requirements do not grant object access.
+message LanceBlobExtentManifestPlan {
+  LanceReadObjectReceipt manifest = 1;
+  optional uint64 stable_row_id = 2;
+  uint32 page_size = 3;
+  bool has_cursor = 4;
+  uint64 after_partition_id = 5;
+  uint32 max_fragments = 6;
+}
+message LanceBlobExtentManifestResult {
+  DatasetScanPartitionsResult scan = 1;
+  repeated LancePartitionObjectRequirement descriptor_objects = 2;
+  bytes semantic_schema_sha256 = 3;
+  string blob_field_name = 4;
+}
+// One bounded path-proof request under the original pinned Query owner.
+message LanceBlobExtentProofRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string execution_id = 3;
+  ExecutionOwnerIdentity execution_owner = 4;
+  uint64 control_epoch = 5;
+  uint64 deadline_epoch_ms = 6;
+  LanceBlobExtentPackReference current = 7;
+  repeated LanceBlobExtentPackReference ancestors = 8;
+  string relative_path = 9;
+  LanceOssBlobReadTarget original_oss_blob_target = 10;
+  LanceBlobExtentManifestPlan manifest_plan = 11;
+  bytes extent_role_sha256 = 12;
+  bool successor_dependencies = 13;
+}
+// Exactly one of member, prior, or absent. Absence is not read authority.
+message LanceBlobExtentProofResult {
+  bytes request_sha256 = 1;
+  LanceBlobMemberProof member = 2;
+  LanceBlobExtentPriorNeed prior = 3;
+  bool absent = 4;
+  bool sdk_joined = 5;
+  LanceBlobExtentManifestResult manifest_plan = 6;
+  bool dependencies_complete = 7;
 }
 message LanceBlobReadResult {
   Checksum selection_sha256 = 1;
@@ -1041,6 +1102,31 @@ message LanceBlobReadResult {
 // Original accepted managed Blob APPEND base. Identical full retained
 // membership is independently reopened by the stage and candidate observer.
 // This is evidence selected by the existing source owner, not a new grant.
+// Optional V2 content commitment in the original bounded independently observed
+// field receipt. No segments or provider payloads are persisted here.
+message LanceBlobRowSegmentSeal {
+  uint32 format_version = 1;  // Exactly 2.
+  uint32 segment_count = 2;   // ceil(original stable rows / 256).
+  bytes root_sha256 = 3;
+}
+
+// Optional V3 root-only corroboration of the same already-bounded complete
+// stable-row population. Existing V1/V2 checks and exact V427 metadata remain
+// mandatory. This is not a larger-row or hierarchical storage profile.
+message LanceBlobRowTreeSeal {
+  uint32 format_version = 1;  // Exactly 3.
+  uint32 peak_count = 2;      // Canonical complete peaks + optional partial tail.
+  bytes root_sha256 = 3;
+}
+
+// One existing legacy normalized membership row and its actual original accepted creator.
+message LanceBlobLegacyMemberOrigin {
+  string relative_path = 1;
+  uint32 role = 2; // DATA=3 or MEDIA=4.
+  uint64 created_version = 3;
+  bytes created_intent_sha256 = 4;
+}
+
 message LanceBlobAppendBase {
   AcceptedSourceSnapshotRef snapshot = 1;
   LancePartitionReadReceipts receipts = 2;
@@ -1048,10 +1134,24 @@ message LanceBlobAppendBase {
   bytes semantic_schema_sha256 = 4;
   optional int32 blob_field_id = 5;
   bytes field_rows_sha256 = 6; // Original independently observed stable-row media facts.
+  LanceBlobRowSegmentSeal field_segment_seal = 7;
+  LanceReadObjectReceipt segment_manifest = 8; // Exact original metadata sidecar, not DATA.
+  LanceBlobRowTreeSeal field_tree_seal = 9; // Optional original corroboration, never replaces V1/V2.
+  LanceSourceClosureProfile closure_profile = 10;
+  LanceBlobExtentRoot extent_root = 11;
+  LanceReadObjectReceipt extent_pack = 12;
+  // Full bounded first legacy conversion only; never emitted by a flat reader.
+  repeated LanceBlobLegacyMemberOrigin legacy_origins = 13;
 }
 
 // Original elected input set reopened from the write and task journals.
 // Its canonical bytes bind the V269 stage dispatch to the actual receipts.
+// Exact original accepted parent tail and authenticated ancestor packs.
+message LanceBlobExtentSuccessorWitness {
+  repeated LanceReadObjectReceipt tail_receipts = 1;
+  repeated LanceBlobMemberProof tail_proofs = 2;
+  repeated LanceBlobExtentPackReference ancestors = 3;
+}
 message LanceBlobStageInputRequest {
   bytes publication_intent_sha256 = 1;
   bytes transaction_uuid = 2;
@@ -1064,6 +1164,9 @@ message LanceBlobStageInputRequest {
   uint64 input_object_bytes = 9;
   // Absent for original CREATE; APPEND requires this exact accepted cohort.
   LanceBlobAppendBase append_base = 10;
+  LanceSourceClosureProfile closure_profile = 11;
+  // P2 initial CREATE only: exact original version-zero allocation, never an accepted parent.
+  SourcePublicationReservation create_reservation = 12;
 }
 
 // Private control of an already-issued V269 stage. PREPARE alone includes
@@ -1082,7 +1185,17 @@ message LanceBlobStageControlRequest {
   bytes retirement_response_sha256 = 11;
   string dataset_uri = 12;
   bytes exact_revision_scope_sha256 = 13;
+  LanceSourceClosureProfile closure_profile = 14;
+  LanceBlobExtentFinalizeInput extent_finalize = 15;
+  LanceBlobExtentSuccessorWitness extent_successor_witness = 16;
 }
+
+// Only actual verified original prefix receipts, never a predicted provider version.
+message LanceBlobExtentFinalizeInput {
+  bytes initial_inventory_sha256 = 1;
+  repeated LanceReadObjectReceipt verified_prefix = 2;
+}
+
 message LanceBlobStageControlResult {
   enum State {
     UNSPECIFIED = 0;
@@ -1137,6 +1250,11 @@ message LanceBlobCandidateSelection {
   OriginalArrowRetainedMediaInput retained_media = 8;
   // Independently check the copied row against the original held FILE witness.
   OriginalArrowRetainedFileInput retained_file = 9;
+  LanceReadObjectReceipt segment_manifest = 10; // Same original elected and independently reopened sidecar.
+  LanceReadObjectReceipt extent_pack = 11;
+  LanceSourceClosureProfile closure_profile = 12;
+  // Independently reconstructed from the same original P2 CREATE allocation.
+  SourcePublicationReservation create_reservation = 13;
 }
 // The candidate observation has a separate existing source invocation owner.
 message LanceBlobObserverInvocation {
@@ -1162,10 +1280,14 @@ message LanceBlobCandidateObserveResult {
     // SDK manifest field ID is not a schema ordinal; zero is valid.
     optional int32 field_id = 1;
     bytes rows_sha256 = 2;  // Original stable-row fact framing for this field.
+    LanceBlobRowSegmentSeal segment_seal = 3;
+    LanceBlobRowTreeSeal tree_seal = 4; // Independently reproduced only when original producer elected it.
+    LanceBlobExtentRoot extent_root = 5;
   }
   // One independent seal per original inventory field, in original schema order.
   repeated FieldRows field_rows = 8;
   LanceBlobObserverInvocation original_observer = 9;
+  LanceSourceClosureProfile closure_profile = 10;
 }
 
 message LanceBlobStageInventory {
@@ -1176,6 +1298,8 @@ message LanceBlobStageInventory {
       TRANSACTION = 2;
       DATA = 3;
       MEDIA = 4;
+      SEGMENT_MANIFEST = 5;
+      EXTENT_PACK = 6;
     }
     Role role = 1;
     string relative_path = 2;
@@ -1198,6 +1322,17 @@ message LanceBlobStageInventory {
   // Stable official field IDs in the exact original manifest schema order.
   // The existing qualified publication producer still requires one field.
   repeated int32 blob_field_ids = 12;
+  // Original producer's locally reopened root, independently checked by the
+  // retained provider observer. V1 member digest framing is unchanged.
+  LanceBlobRowSegmentSeal producer_segment_seal = 13;
+  LanceBlobRowTreeSeal producer_tree_seal = 14; // Optional corroboration under the existing row grant.
+  LanceSourceClosureProfile closure_profile = 15;
+  LanceBlobExtentRoot producer_extent_root = 16;
+  // P2 initial proof freezes the row root independent of provider versions.
+  bytes producer_extent_row_root_sha256 = 17;
+  // P2 final only: the original canonical raw inventory and verified receipts are bound.
+  bytes original_initial_inventory_sha256 = 18;
+  bytes verified_prefix_receipts_sha256 = 19;
 }
 
 message PrepareRealtimeEventInitializationRequest {

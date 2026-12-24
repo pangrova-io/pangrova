@@ -1,0 +1,111 @@
+name: macOS Native SDK stages
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: Exact macOS platform descriptor
+        required: true
+        type: string
+      sdk-only:
+        description: Warm and publish the scheduled dependency baseline
+        type: boolean
+        default: false
+    outputs:
+      sdk_artifact_id:
+        value: ${{ jobs.sdk.outputs.sdk_artifact_id }}
+      cached_sdk_run:
+        value: ${{ jobs.core.outputs.cached_sdk_run }}
+      cached_sdk_revision:
+        value: ${{ jobs.core.outputs.cached_sdk_revision }}
+      cached_sdk_id:
+        value: ${{ jobs.core.outputs.cached_sdk_id }}
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CCACHE_COMPILERCHECK: content
+
+jobs:
+  core:
+    name: Resolve SDK or build macOS prerequisites
+    runs-on: ${{ fromJSON(inputs.platform).runner }}
+    timeout-minutes: 360
+    outputs:
+      core_artifact_id: ${{ steps.stage.outputs.core_artifact_id }}
+      cached_sdk_run: ${{ steps.stage.outputs.cached_sdk_run }}
+      cached_sdk_revision: ${{ steps.stage.outputs.cached_sdk_revision }}
+      cached_sdk_id: ${{ steps.stage.outputs.cached_sdk_id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/setup-native-build
+      - uses: ./.github/actions/setup-macos-native-cache
+      - id: stage
+        uses: ./.github/actions/prepare-macos-native-sdk
+        with:
+          platform: ${{ inputs.platform }}
+          sdk-only: ${{ inputs.sdk-only }}
+          phase: core
+
+  sdk:
+    name: Build and seal macOS SDK
+    needs: core
+    if: needs.core.outputs.cached_sdk_run == ''
+    runs-on: ${{ fromJSON(inputs.platform).runner }}
+    timeout-minutes: 360
+    outputs:
+      sdk_artifact_id: ${{ steps.stage.outputs.sdk_artifact_id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/setup-native-build
+      - uses: ./.github/actions/setup-macos-native-cache
+      - id: stage
+        uses: ./.github/actions/prepare-macos-native-sdk
+        with:
+          platform: ${{ inputs.platform }}
+          sdk-only: ${{ inputs.sdk-only }}
+          phase: sdk
+          core-artifact-id: ${{ needs.core.outputs.core_artifact_id }}
+
+
+  qualification:
+    name: Require an exact macOS SDK handoff
+    needs: [core, sdk]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: Require complete cold or cached SDK identity
+        shell: bash
+        env:
+          CORE_RESULT: ${{ needs.core.result }}
+          SDK_RESULT: ${{ needs.sdk.result }}
+          CORE: ${{ needs.core.outputs.core_artifact_id }}
+          SDK: ${{ needs.sdk.outputs.sdk_artifact_id }}
+          CACHE_RUN: ${{ needs.core.outputs.cached_sdk_run }}
+          CACHE_REV: ${{ needs.core.outputs.cached_sdk_revision }}
+          CACHE_ID: ${{ needs.core.outputs.cached_sdk_id }}
+        run: |
+          set -euo pipefail
+          [[ "$CORE_RESULT" == success ]]
+          if [[ -n "$CACHE_RUN" ]]; then
+            [[ "$SDK_RESULT" == skipped && -z "$CORE$SDK" &&
+               "$CACHE_RUN" =~ ^[0-9]+$ && "$CACHE_REV" =~ ^[0-9a-f]{40}$ &&
+               "$CACHE_ID" =~ ^[0-9]+$ ]]
+          else
+            [[ "$SDK_RESULT" == success && "$CORE" =~ ^[0-9]+$ &&
+               "$SDK" =~ ^[0-9]+$ && -z "$CACHE_REV$CACHE_ID" ]]
+          fi

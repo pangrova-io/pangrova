@@ -64,6 +64,7 @@ const sidebars: SidebarsConfig = {
       items: [
         {type: 'doc', id: 'getting-started/catalogs/volumes-stages-files', label: 'Volumes, Stages & Files'},
         {type: 'doc', id: 'getting-started/clients/python-training', label: 'Python Dataset Reader'},
+        {type: 'doc', id: 'getting-started/clients/python-ecosystem', label: 'Python Ecosystem Integrations'},
         {type: 'ref', id: 'sql-reference/ddl', label: 'Create & Manage Tables'},
         {type: 'ref', id: 'sql-reference/dml', label: 'Load & Modify Data'},
         {type: 'ref', id: 'sql-reference/versioning', label: 'Snapshots & Versioning'},
@@ -327,6 +328,7 @@ const sidebars: SidebarsConfig = {
             {type: 'doc', id: 'architecture/resource-management', label: 'Resource Management'},
             {type: 'doc', id: 'architecture/resilience', label: 'Resilience'},
             {type: 'doc', id: 'architecture/caching', label: 'Caching (Target)'},
+            {type: 'doc', id: 'architecture/storage-acceleration-qualification', label: 'Storage Acceleration Qualification'},
             {type: 'doc', id: 'architecture/observability', label: 'Observability'},
             {type: 'doc', id: 'architecture/security', label: 'Security'},
             {type: 'doc', id: 'architecture/multi-tenancy', label: 'Multi-Tenancy'},

@@ -122,6 +122,7 @@ public final class NativeDatasetReadReceiptCodec {
 
     static SelectedReadReceipts decodeSelection(LancePartitionReadReceipts wire,
             AcceptedSourceSnapshot snapshot, Optional<List<Required>> required) {
+        LanceBlobExtentProfile.requireLegacyReceipts(wire);
         if (!wire.getUnknownFields().asMap().isEmpty() || !wire.hasManifest()
                 || wire.getObjectsCount() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS
                 || wire.getCompleteDataObjects() < wire.getObjectsCount()

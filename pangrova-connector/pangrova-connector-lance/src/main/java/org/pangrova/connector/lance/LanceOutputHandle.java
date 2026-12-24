@@ -20,8 +20,16 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
         org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase,
         @JsonInclude(JsonInclude.Include.NON_NULL) NativeOriginalArrowInputAllocation originalInput,
         @JsonInclude(JsonInclude.Include.NON_NULL) ExactObjectRevision ordinaryBaseManifestRevision,
-        @JsonInclude(JsonInclude.Include.NON_NULL) NativeDatasetFileLimits ordinaryLimits)
+        @JsonInclude(JsonInclude.Include.NON_NULL) NativeDatasetFileLimits ordinaryLimits,
+        @JsonInclude(JsonInclude.Include.NON_NULL) Boolean extentBase)
         implements ConnectorOutputTableHandle {
+    public LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation allocation, String mode,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase,
+            NativeOriginalArrowInputAllocation originalInput, ExactObjectRevision ordinaryBaseManifestRevision,
+            NativeDatasetFileLimits ordinaryLimits) {
+        this(table, allocation, mode, acceptedBase, originalInput, ordinaryBaseManifestRevision, ordinaryLimits, null);
+    }
+
     public LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation allocation, String mode,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase) {
         this(table, allocation, mode, acceptedBase, null, null, null);
@@ -38,6 +46,12 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
     }
 
     public LanceOutputHandle {
+        if (extentBase != null && (!extentBase || acceptedBase == null || originalInput == null
+                || allocation.operation() != NativeWriteOperation.APPEND || ordinaryBaseManifestRevision != null
+                || ordinaryLimits != null || !LanceManagedBlobDeclaration.declared(table.properties())
+                || StorageObjectScope.remoteProvider(table.datasetUri()).isEmpty())) {
+            throw new IllegalArgumentException("Typed extent base requires an original eager Blob APPEND");
+        }
         if (ordinaryLimits != null && (ordinaryLimits.maximumFileBytes() > 64L * 1024 * 1024
                 || ordinaryLimits.maximumTransactionBytes() > 1024 * 1024
                 || originalInput != null
@@ -87,8 +101,20 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
     }
     /** Only a private connector allocation already observed through Native may attach this companion. */
     LanceOutputHandle withOriginalInput(NativeOriginalArrowInputAllocation input) {
+        return withOriginalInput(input, acceptedWriteBaseExtent());
+    }
+
+    /** Only the same qualified original accepted owner can select the typed allocation marker. */
+    LanceOutputHandle withOriginalInput(NativeOriginalArrowInputAllocation input, boolean extent) {
+        if (acceptedWriteBaseExtent() && !extent) {
+            throw new IllegalArgumentException("Cannot downgrade the original typed APPEND handle");
+        }
         return new LanceOutputHandle(table, allocation, mode, acceptedBase,
-                java.util.Objects.requireNonNull(input));
+                java.util.Objects.requireNonNull(input), null, null, extent ? Boolean.TRUE : null);
+    }
+
+    @Override public boolean acceptedWriteBaseExtent() {
+        return Boolean.TRUE.equals(extentBase);
     }
 
     @Override public Optional<NativeOriginalArrowInputAllocation> nativeOriginalArrowInputAllocation() {

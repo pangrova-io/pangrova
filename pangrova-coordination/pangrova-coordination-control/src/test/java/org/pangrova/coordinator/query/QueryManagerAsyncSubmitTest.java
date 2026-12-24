@@ -153,6 +153,23 @@ class QueryManagerAsyncSubmitTest {
     }
 
     @Test
+    void privateWitnessChildCannotReuseParentIdentityOrBypassDurableTenantAdmission() {
+        var now = java.time.Instant.now();
+        var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(
+                "original-parent", "coordinator", "incarnation", 1, now, now.plusSeconds(60));
+        var called = new java.util.concurrent.atomic.AtomicBoolean();
+        org.pangrova.query.lifecycle.QueryExecutionPort.AdmittedRead callback = (state, session) -> {
+            called.set(true);
+            return CompletableFuture.completedFuture(org.pangrova.query.lifecycle.QueryDispatchOutcome.none());
+        };
+        assertThatThrownBy(() -> queryManager.submitAdmittedQualityRead("original-parent", "PRIVATE WITNESS",
+                testSession("original-parent"), anchor, callback)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> queryManager.submitAdmittedQualityRead("child-witness", "PRIVATE WITNESS",
+                testSession("child-witness"), anchor, callback));
+        assertThat(called).isFalse();
+    }
+
+    @Test
     void serverOwnedReadUsesNormalAdmissionAndPublishesOnlyItsRealDispatchOutcome() throws Exception {
         var endpoint = new ResultEndpoint("localhost", 9090, "training-range", "grpc");
         var entered = new CountDownLatch(1);

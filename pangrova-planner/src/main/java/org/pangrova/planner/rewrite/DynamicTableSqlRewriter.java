@@ -142,7 +142,7 @@ public final class DynamicTableSqlRewriter {
                     query.from().stream().map(ref -> replacements.getOrDefault(ref, ref)).toList(),
                     query.joins().stream().map(join -> new JoinClause(join.joinType(),
                             replacements.getOrDefault(join.right(), join.right()),
-                            join.condition(), join.usingColumns())).toList(),
+                            join.condition(), join.usingColumns(), join.temporalMatch())).toList(),
                     query.where(), query.groupBy(), query.having(), query.qualify(), query.windowDefinitions(),
                     query.orderBy(), query.rerankBy(), query.limit(), query.offset());
         }

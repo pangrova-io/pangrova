@@ -32,6 +32,7 @@ import org.pangrova.query.api.session.QuerySession;
 public final class NativeReadReceiptPorts {
     private volatile Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> resolver;
     private final NativeWritePlacement writePlacement = new NativeWritePlacement();
+    private volatile Function<String, CatalogDescriptor> extentCatalogLookup;
 
     private record FileCopy(Function<String, ExecutionAnchor> executions,
             Function<SourceCatalogDeployment, StageFileSnapshotAuthority> catalogs) {}
@@ -81,6 +82,25 @@ public final class NativeReadReceiptPorts {
                         worker.capabilityInventory());
     }
 
+    void bindExtentCatalogLookup(Function<String, CatalogDescriptor> catalogs) {
+        extentCatalogLookup = Objects.requireNonNull(catalogs);
+    }
+
+    boolean supportsExtentRead(org.pangrova.protocol.v2.DataSplit split, String tenant, WorkerInfo worker) {
+        var source = org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec.requireSelected(
+                split.getFileDetail().getScanPartition()).snapshot();
+        if (!source.tenant().equals(tenant)
+                || worker.healthState() != org.pangrova.scheduler.api.enums.HealthState.ACTIVE
+                || worker.workerExecutionIdentity() == null || worker.capabilityInventory() == null) return false;
+        var identity = worker.workerExecutionIdentity();
+        var target = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
+                worker.workerId(), identity.admissionDomainId(), identity.incarnationId(),
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()));
+        var catalogs = extentCatalogLookup;
+        return catalogs != null && forCatalog(catalogs.apply(source.deployment().catalog()))
+                .filter(port -> port.supportsOriginalExtentPartitionWorker(split, target)).isPresent();
+    }
+
     /** Binds only operation-specific signed OSS row mutations to their terminal writer. */
     public void bindPrivateOssStableMutation(
             org.pangrova.protocol.catalog.LanceOssStableMutationQualification qualification,
@@ -109,6 +129,19 @@ public final class NativeReadReceiptPorts {
     }
 
     private volatile NativeIndexPlacement nativeIndexRead;
+    private final org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement generatedReads =
+            new org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement();
+
+    /** Same ordinary placement port, independently signed generated overlay readers only. */
+    public void bindPrivateGeneratedValuesRead(
+            org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment enrollment) {
+        generatedReads.install(enrollment);
+    }
+
+    boolean supportsGeneratedValuesRead(String tenant,
+            java.util.List<org.pangrova.protocol.v2.OperatorBinding> bindings, WorkerInfo worker) {
+        return generatedReads.matches(tenant, bindings, worker);
+    }
 
     public synchronized void bindPrivateNativeIndexRead(NativeIndexPlacement placement) {
         if (nativeIndexRead != null) throw new IllegalStateException("Native index read placement already installed");

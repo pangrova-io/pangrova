@@ -13,6 +13,9 @@ if [[ "${1:-}" == --consumer ]]; then
 elif [[ "${1:-}" == --large-file ]]; then
     driver=file_consumer.py
     shift
+elif [[ "${1:-}" == --fixed-tensor ]]; then
+    driver=fixed_tensor.py
+    shift
 elif [[ "${1:-}" == --managed-blob ]]; then
     driver=managed_blob.py
     shift
@@ -86,6 +89,8 @@ export PANGROVA_ACCEPTANCE_WHEEL_SHA
 PANGROVA_ACCEPTANCE_WHEEL_SHA="$("$python" -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "${wheels[0]}")"
 if [[ "$driver" == file_consumer.py ]]; then
     "$python" -m pip install --no-deps "${wheels[0]}"
+elif [[ "$driver" == fixed_tensor.py ]]; then
+    "$python" -m pip install "${wheels[0]}[tensor]"
 else
     "$python" -m pip install "${wheels[0]}[arrow]"
 fi

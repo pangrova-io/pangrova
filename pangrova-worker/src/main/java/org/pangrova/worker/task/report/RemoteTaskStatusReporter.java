@@ -548,6 +548,18 @@ public final class RemoteTaskStatusReporter implements TaskStatusReporter, AutoC
                 (path, body) -> postRequest(file.origin() + path, body)));
     }
 
+    /** Original generated witness proof, on the existing enrolled read-only task transport. */
+    public java.util.Optional<org.pangrova.worker.catalog.NativeGeneratedInputWitnessQualification.HeldReadOwner>
+            generatedInputWitnessOwner() {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(new GeneratedInputWitnessProofClient(file.client().httpClient(),
+                () -> !progressClosed && fileTransport == file,
+                (path, body) -> postRequest(file.origin() + path, body)));
+    }
+
     /** Separate read-only Paimon port on the established registered private task transport. */
     public java.util.Optional<org.pangrova.protocol.catalog.PaimonTaskReadAccess> paimonOriginalReadAccess() {
         var file = fileTransport;

@@ -268,6 +268,11 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
         return taskIdentityStore.liveReadTarget(taskId, queryId);
     }
 
+    /** The exact entered, undrained source-free generated witness leaf, never an ordinary or Blob read. */
+    public IssuedTask enteredGeneratedWitnessReadTarget(String queryId, String taskId) {
+        return taskIdentityStore.liveGeneratedWitnessTarget(taskId, queryId);
+    }
+
     /** Returns the most recently started task identity, when available. */
     public String getLatestStartedTaskId(String queryId) {
         Set<String> taskIds = getTaskIds(queryId);
@@ -640,8 +645,13 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
             }
             if (!split.getFileDetail().hasScanPartition()
                     || !split.getFileDetail().getScanPartition().hasAcceptedSnapshot()) continue;
-            addManagedSourceRead(memberships, org.pangrova.protocol.source.SourceSnapshotCodec.decode(
-                    split.getFileDetail().getScanPartition().getAcceptedSnapshot(), split.getCatalog()), tenant);
+            var partition = split.getFileDetail().getScanPartition();
+            var accepted = org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec.isCandidate(split)
+                    ? org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec.requireSelected(partition)
+                            .snapshot()
+                    : org.pangrova.protocol.source.SourceSnapshotCodec.decode(partition.getAcceptedSnapshot(),
+                            split.getCatalog());
+            addManagedSourceRead(memberships, accepted, tenant);
         }
         // A direct Blob result has no file split. Its exact accepted version still
         // belongs to the issued task until the physical read owner drains.
@@ -656,8 +666,33 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
         var write = request.getExecutionOptions().getWrite().getOutputBinding();
         if (write.hasLance() && write.getLance().hasBaseSnapshot()) {
             var lance = write.getLance();
-            addManagedSourceRead(memberships, org.pangrova.protocol.source.SourceSnapshotCodec.decode(
-                    lance.getBaseSnapshot(), lance.getCatalog()), tenant);
+            var base = lance.getBaseSnapshot();
+            final org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted;
+            if (base.getClosureProfileValue() == 2) {
+                if (request.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE
+                        || !lance.hasOriginalInputAllocation() || !lance.hasOriginalInputTask()
+                        || lance.hasOrdinaryFile()
+                        || lance.getOperation()
+                                != org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                        || lance.getExpectedReadVersion() != base.getVersion() || base.getVersion() == 0
+                        || !lance.getDatasetUri().equals(base.getDatasetUri())
+                        || !lance.getSchemaFenceSha256().equals(base.getPhysicalSchemaSha256())
+                        || (lance.getOriginalInputAllocation().hasRetainedMedia()
+                                && lance.getOriginalInputAllocation().hasRetainedFile())
+                        || (lance.getOriginalInputAllocation().hasRetainedFile()
+                                && !lance.getDatasetUri().startsWith("s3://"))) {
+                    throw new IllegalArgumentException("Typed original write requires its exact supported APPEND base");
+                }
+                if (lance.getOriginalInputAllocation().hasRetainedFile()
+                        || lance.getOriginalInputAllocation().hasRetainedMedia()) {
+                    // The original singleton producer must retain its exact accepted source roots.
+                    org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.require(request);
+                }
+                accepted = org.pangrova.protocol.source.SourceSnapshotCodec.decodeExtent(base, lance.getCatalog());
+            } else {
+                accepted = org.pangrova.protocol.source.SourceSnapshotCodec.decode(base, lance.getCatalog());
+            }
+            addManagedSourceRead(memberships, accepted, tenant);
             if (lance.getOriginalInputAllocation().hasRetainedFile()) {
                 // The Worker opens this FILE in the original write task. Its physical drain must cover both roots.
                 org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.requireRetainedFile(

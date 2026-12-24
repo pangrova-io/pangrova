@@ -5,11 +5,16 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ArtifactRec
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.common.file.ExactObjectRevision;
 
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.ObjectVersion;
+
+import java.net.URI;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.List;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 
@@ -39,6 +44,35 @@ final class JdbcDatasetArtifactReclaimReceipts {
                 WHERE j.tenant_id=o.tenant_id AND j.job_id=o.job_id) AS export_state
             """;
 
+    static boolean reserve(Connection connection, Version version, ArtifactReclaim receipt,
+            ExactObjectRevision revision, Instant now) throws SQLException {
+        var uri = URI.create(receipt.uri());
+        if (!revision.matchesArtifact(uri, receipt.sizeBytes(), receipt.s3VersionId())
+                || (receipt.exactRevision().isPresent() && !receipt.exactRevision().orElseThrow().equals(revision))
+                || uri.getHost() == null || uri.getRawPath().indexOf('%') >= 0
+                || !revision.objectKey().equals(uri.getPath().substring(1))) {
+            return false;
+        }
+        var physical = List.of(new ObjectVersion(
+                revision.provider().name(), revision.objectKey(), revision.versionId()));
+        JdbcObjectVersionCustodyFence.lock(connection, physical, true);
+        if (JdbcObjectVersionCustodyFence.activeDatasetMedia(connection, revision.provider().name(),
+                uri.getAuthority(), physical)) {
+            return false;
+        }
+        try (var query = connection.prepareStatement("""
+                UPDATE artifact_build_outputs o
+                SET training_reclaim_reserved_at=COALESCE(training_reclaim_reserved_at,?)
+                WHERE o.training_reclaimed_at IS NULL AND
+                """ + IDENTITY + " RETURNING o.*," + EXPORT_STATE)) {
+            setInstant(query, 1, now);
+            bind(query, 2, version, receipt);
+            try (var rows = query.executeQuery()) {
+                return requireOriginal(connection, version, receipt, rows);
+            }
+        }
+    }
+
     static boolean current(Connection connection, Version version, ArtifactReclaim receipt) throws SQLException {
         try (var query = connection.prepareStatement("SELECT o.*," + EXPORT_STATE
                 + " FROM artifact_build_outputs o WHERE " + IDENTITY + " AND o.training_reclaimed_at IS NULL")) {
@@ -55,7 +89,7 @@ final class JdbcDatasetArtifactReclaimReceipts {
                 UPDATE artifact_build_outputs o SET training_reclaimed_at=COALESCE(training_reclaimed_at,?),
                     training_reclaim_observation=COALESCE(training_reclaim_observation,?),
                     training_reclaim_absence_reason=COALESCE(training_reclaim_absence_reason,?)
-                WHERE (o.training_reclaimed_at IS NULL OR
+                WHERE (o.training_reclaimed_at IS NULL AND o.training_reclaim_reserved_at IS NOT NULL OR
                     (o.training_reclaim_observation=? AND o.training_reclaim_absence_reason=?))
                 AND
                 """ + IDENTITY + " RETURNING o.*," + EXPORT_STATE)) {

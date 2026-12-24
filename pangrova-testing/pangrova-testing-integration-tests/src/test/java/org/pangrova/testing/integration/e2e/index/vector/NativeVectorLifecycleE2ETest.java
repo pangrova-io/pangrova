@@ -88,7 +88,7 @@ class NativeVectorLifecycleE2ETest extends ContainerTestBase {
         var current = segments(next);
         assertThat(current).hasSize(base.size() + 1).containsAllEntriesOf(base);
         var all = scope.executeObserved("SELECT id, embedding FROM " + TABLE);
-        assertDatasetSnapshot(all, next);
+        checks.assertPublishedOraclePopulation(next, all);
         var stored = all.rows().stream().collect(Collectors.toMap(
                 row -> ((Number) row.getRaw("id")).longValue(),
                 row -> ((ColumnValue.VectorValue) row.get("embedding")).value()));
@@ -140,7 +140,7 @@ class NativeVectorLifecycleE2ETest extends ContainerTestBase {
                 + "(embedding) USING VECTOR WITH ('algorithm'='" + algorithm + "','metric'='L2'," + options + ")");
         var published = checks.awaitPublishedVectorIndex(index, TABLE);
         assertThat(published.descriptor().properties()).containsEntry("algorithm", algorithm);
-        assertDatasetSnapshot(baseline, published);
+        checks.assertPublishedOraclePopulation(published, baseline);
         var manifest = published.manifest();
         LOG.info("event=vector_published algorithm={} snapshot={} manifest={} job={} baselineQuery={} rows={}",
                 algorithm, manifest.sourceSnapshot(), manifest.manifestSha256(), manifest.jobId(), queryId(baseline),

@@ -2,36 +2,39 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
+from itertools import islice
 from operator import index
 import re
 from typing import BinaryIO
-from urllib.error import HTTPError, URLError
+from time import monotonic
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from uuid import UUID
-from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 from http.client import HTTPException
 import ssl
 
 from ._file_identity import bounded_identity_text, file_space_name, relative_object_path
-from ._http import _NoRedirect, _read_bounded, RestTransport
+from ._file_worker_http import FileWorkerHttp
+from ._http import _read_bounded, RestTransport
 from .client import Client, _positive
 from .errors import ConnectionError, PangrovaError, ProtocolError, RequestError, _close_preserving
 from .models import integer, text
 from .dataset import _epoch_ms
 
 _MAX_CHUNK_BYTES = 8 * 1024 * 1024
+_WORKER_REQUEST_BLOCK_BYTES = 64 * 1024
 _MAX_PART_BYTES = 64 * 1024 * 1024
 _MAX_PARTS = 10_000
 _MAX_CONTROL_BYTES = 4 * 1024 * 1024
 _MAX_SINGLE_PUT_BYTES = 5 * 1024 * 1024 * 1024
 _MAX_CHECKPOINT_RANGE_BYTES = 64 * 1024 * 1024
+_MAX_VERIFIED_RANGE_REQUESTS = 256
 _MAX_I64 = (1 << 63) - 1
 
 
@@ -214,6 +217,35 @@ class FileVersion:
 
 
 @dataclass(frozen=True, slots=True)
+class VerifiedFileRangeRequest:
+    """One exact current-version byte interval with an independently known digest."""
+
+    request_id: str
+    version: FileVersion
+    start: int
+    stop: int
+    sha256: str
+
+    def __post_init__(self) -> None:
+        if type(self.request_id) is not str or not bounded_identity_text(self.request_id):
+            raise ValueError("A bounded FILE range request ID is required")
+        if (not isinstance(self.version, FileVersion)
+                or type(self.start) is not int or type(self.stop) is not int
+                or not 0 <= self.start < self.stop <= self.version.size):
+            raise ValueError("Invalid nonempty half-open FILE range")
+        if type(self.sha256) is not str or re.fullmatch("[0-9a-f]{64}", self.sha256) is None:
+            raise ValueError("A canonical lowercase SHA-256 digest is required")
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedFileRange:
+    """A completed result, verified against its request before any bytes are exposed."""
+
+    request: VerifiedFileRangeRequest
+    data: bytes
+
+
+@dataclass(frozen=True, slots=True)
 class FileRangeCheckpoint:
     """Application-confirmed byte progress within one observed FILE range.
 
@@ -289,6 +321,14 @@ class FileRangeCheckpoint:
             raise ValueError("Malformed FILE checkpoint") from exc
 
 
+def _validate_immutable_version(provider_version, immutable_version):
+    """The original FILE metadata contract treats immutable identity as optional, never contradictory."""
+    if immutable_version is not None and (
+            type(immutable_version) is not str or not immutable_version.strip()
+            or immutable_version == "null" or immutable_version != provider_version):
+        raise ProtocolError("Immutable FILE version differs from provider metadata")
+
+
 @dataclass(frozen=True, slots=True)
 class FileEntry:
     """Observed metadata; a provider version may be absent from listings."""
@@ -315,9 +355,7 @@ class FileEntry:
             if any(value is not None and not bounded_identity_text(value) for value in values):
                 raise ProtocolError("Invalid FILE metadata field")
             immutable = body.get("immutableVersionId")
-            if immutable is not None and (type(immutable) is not str or not immutable.strip()
-                                          or immutable == "null" or immutable != values[2]):
-                raise ProtocolError("Immutable FILE version differs from provider metadata")
+            _validate_immutable_version(values[2], immutable)
             return cls(location, size, text(body.get("lastModified"), "FILE modification time"), *values,
                        head_observed, immutable)
         except ValueError as exc:
@@ -393,7 +431,8 @@ class FileClient:
             raise ValueError("FILE chunk size must be between 1 byte and 8 MiB")
         self._chunk_bytes = chunk_bytes
         context = ssl.create_default_context(cafile=ca_file)
-        self._opener = build_opener(ProxyHandler({}), _NoRedirect(), HTTPSHandler(context=context))
+        self._worker_http = FileWorkerHttp(context, min(chunk_bytes, _WORKER_REQUEST_BLOCK_BYTES))
+        client._adopt_file_transport(self._worker_http)
 
     def _grant(self, location: FileLocation | _ListingPrefix, operation: str) -> _Grant:
         _, payload = self._client._request_json("POST", location.access_path,
@@ -412,44 +451,82 @@ class FileClient:
         self._remaining(grant)
         return grant
 
-    def _remaining(self, grant: _Grant) -> float:
+    def _remaining(self, grant: _Grant, range_deadline: float | None = None) -> float:
         remaining = (grant.expires_at - datetime.now(timezone.utc)).total_seconds()
+        if range_deadline is not None:
+            remaining = min(remaining, range_deadline - monotonic())
         if remaining <= 0:
-            raise TimeoutError("FILE access grant expired; obtain a new authorized read")
+            raise TimeoutError("FILE access grant expired; obtain a new authorized read") from None
         return min(self._timeout, remaining)
 
     @contextmanager
     def _request(self, grant: _Grant, resource: str, method: str, *,
                  query: dict[str, str] | None = None, headers: dict[str, str] | None = None,
-                 data=None, query_grant: bool = True):
+                 data=None, query_grant: bool = True, range_deadline: float | None = None):
         fields = {"descriptor": grant.descriptor, "signature": grant.signature} if query_grant else {}
         if query:
             fields.update(query)
-        url = grant.origin + "/v1/file-space/" + resource
+        path = "/v1/file-space/" + resource
         if fields:
-            url += "?" + urlencode(fields)
-        req = Request(url, method=method, headers=headers or {}, data=data)
-        try:
-            response = self._opener.open(req, timeout=self._remaining(grant))
-        except HTTPError as exc:
-            exc.close()
-            raise RequestError(exc.code, None, "FILE Worker rejected authorized operation") from None
-        except (URLError, HTTPException, OSError) as exc:
-            raise ConnectionError("FILE Worker request could not complete") from None
-        primary = None
-        try:
-            yield response
-        except BaseException as exc:
-            primary = exc
-            raise
-        finally:
-            _close_preserving(response.close, primary)
+            path += "?" + urlencode(fields)
+        multipart = resource == "multipart" or resource.startswith("multipart/")
+        bounded_write = multipart or (resource == "object" and method == "PUT")
+        bounded_control = resource in {"head", "list"} and method == "POST"
+        bound_lifetime = bounded_write or bounded_control
+        reuse_ack = multipart and method in {"POST", "PUT"}
+        if bound_lifetime:
+            # Bound the entire authorized transfer, not only consecutive idle
+            # socket operations; a late ACK or read observation is not valid.
+            range_deadline = monotonic() + self._remaining(grant)
+        timeout = self._remaining(grant, range_deadline)
+        with ExitStack() as stack:
+            try:
+                response = stack.enter_context(self._worker_http.request(
+                    grant.origin, path, method, headers or {}, data, timeout, reuse_ack=reuse_ack,
+                    range_deadline=range_deadline))
+            except (HTTPException, OSError):
+                if range_deadline is not None:
+                    self._remaining(grant, range_deadline)
+                raise ConnectionError("FILE Worker request could not complete") from None
+            if range_deadline is not None:
+                self._remaining(grant, range_deadline)
+            if not 200 <= response.status < 300:
+                code = self._admission_refusal_code(response, resource, method)
+                if bound_lifetime:
+                    self._remaining(grant, range_deadline)
+                raise RequestError(response.status, code, "FILE Worker rejected authorized operation")
+            try:
+                yield response
+            except (ConnectionError, HTTPException, OSError, ProtocolError):
+                if bound_lifetime:
+                    # A watchdog shutdown may surface as a short TLS body, not a socket
+                    # exception. Classify it by the original operation deadline, preserving
+                    # any genuine protocol error before that deadline.
+                    self._remaining(grant, range_deadline)
+                raise
+            if bound_lifetime:
+                self._remaining(grant, range_deadline)
 
     @staticmethod
-    def _read(response, limit: int) -> bytes:
+    def _admission_refusal_code(response, resource: str, method: str) -> str | None:
+        if response.status != 429 or resource != "multipart/part" or method != "PUT":
+            return None
+        try:
+            detail = RestTransport._decode(_read_bounded(response, 1024, "FILE Worker admission"))
+            if (set(detail) == {"error_code", "error_type", "message"}
+                    and detail["error_code"] == "FILE-0008" and detail["error_type"] == "USER_ERROR"
+                    and type(detail["message"]) is str):
+                return "FILE-0008"
+        except (ProtocolError, HTTPException, OSError):
+            pass  # Absence of complete Worker admission evidence remains ambiguous.
+        return None
+
+    def _read(self, response, limit: int, grant: _Grant, range_deadline: float) -> bytes:
         try:
             return response.read(limit)
         except (HTTPException, OSError):
+            # Report an expired grant rather than the watchdog's socket failure.
+            self._remaining(grant, range_deadline)
             # Do not chain URLs or signed descriptor-bearing exceptions.
             raise ConnectionError("FILE Worker stream could not complete") from None
 
@@ -496,6 +573,7 @@ class FileClient:
         token = payload.get("nextPageToken")
         if token is not None and (type(token) is not str or not token or len(token) > 8192 or token == page_token):
             raise ProtocolError("Invalid FILE listing continuation")
+        self._remaining(grant)
         return FilePage(tuple(entries), token)
 
     def delete(self, version: FileVersion) -> None:
@@ -568,7 +646,9 @@ class FileClient:
         """Single-request bounded binary upload (up to 5 GiB; MIME octet-stream).
 
         Larger/non-generic MIME payloads use the explicit multipart interface.
-        No retry of an uncertain write; reconcile provider evidence instead.
+        The connected transfer and acknowledgement use the original absolute
+        request/grant deadline. Timeout is an uncertain write, not proof of
+        absence; do not retry without reconciling provider evidence.
         """
         if type(size) is not int or not 0 <= size <= _MAX_SINGLE_PUT_BYTES:
             raise ValueError("Single PUT size must be between zero and 5 GiB")
@@ -608,32 +688,40 @@ class FileClient:
         if start == end and version.size != 0:
             raise ValueError("FILE range must be nonempty")
         grant = self._grant(version.location, "read")
+        # Convert the admitted wall-clock expiry to one monotonic deadline.
+        # An idle receive timeout cannot extend the admitted grant lifetime.
+        range_deadline = monotonic() + (grant.expires_at - datetime.now(timezone.utc)).total_seconds()
         headers = {"Accept": "application/octet-stream", "Accept-Encoding": "identity"}
         expected = end - start
         if version.strong_etag is not None:
             headers["If-Match"] = version.strong_etag
         if version.size:
             headers["Range"] = f"bytes={start}-{end - 1}"
-        with self._request(grant, "object", "GET", query={"version": version.version}, headers=headers) as response:
+        with self._request(grant, "object", "GET", query={"version": version.version}, headers=headers,
+                           range_deadline=range_deadline) as response:
             if version.size:
                 if (response.status != 206
-                        or response.headers.get("Content-Range") != f"bytes {start}-{end - 1}/{version.size}"):
+                        or response.headers.get_all("Content-Range", ()) != [f"bytes {start}-{end - 1}/{version.size}"]):
                     raise ProtocolError("FILE Worker did not deliver the exact requested range")
-            elif response.status != 200:
-                raise ProtocolError("Unexpected status for empty FILE")
-            if response.headers.get("Content-Length") != str(expected):
-                raise ProtocolError("FILE response length differs from exact range")
-            if response.headers.get("Content-Encoding", "identity") != "identity":
+            elif response.status != 200 or response.headers.get_all("Content-Range"):
+                raise ProtocolError("Unexpected status or range header for empty FILE")
+            # Use the complete header roster: a first-value lookup can hide
+            # conflicting duplicates, and Transfer-Encoding changes framing.
+            if (response.headers.get_all("Content-Length", ()) != [str(expected)]
+                    or response.headers.get_all("Transfer-Encoding")):
+                raise ProtocolError("FILE response length or framing differs from exact range")
+            if response.headers.get_all("Content-Encoding", []) not in ([], ["identity"]):
                 raise ProtocolError("FILE range must not be transformed")
-            if version.strong_etag is not None and response.headers.get("ETag") != version.strong_etag:
+            if (version.strong_etag is not None
+                    and response.headers.get_all("ETag", ()) != [version.strong_etag]):
                 raise ProtocolError("FILE response entity identity differs from observed version")
 
             def chunks():
                 remaining = expected
                 while remaining:
-                    self._remaining(grant)
-                    data = self._read(response, min(self._chunk_bytes, remaining))
-                    self._remaining(grant)
+                    self._remaining(grant, range_deadline)
+                    data = self._read(response, min(self._chunk_bytes, remaining), grant, range_deadline)
+                    self._remaining(grant, range_deadline)
                     if not data:
                         raise ProtocolError("FILE stream ended before declared range")
                     remaining -= len(data)
@@ -644,6 +732,40 @@ class FileClient:
                 yield stream
             finally:
                 stream.close()
+
+    def iter_verified_ranges(self, requests: Iterable[VerifiedFileRangeRequest], *,
+                             byte_budget: int = _MAX_CHUNK_BYTES) -> Iterator[VerifiedFileRange]:
+        """Read a bounded batch with no unverified payload delivery.
+
+        Preflight every request before I/O. Each result has its own fresh FILE
+        authorization and exact conditional GET; no ranges are coalesced across
+        requests. Results are streamed in request order, one bounded interval
+        at a time. A fault stops iteration without retry, substituting the
+        current version, or yielding that interval. Earlier completed results
+        remain valid; application progress must be committed by the caller.
+        """
+        if type(byte_budget) is not int or not 1 <= byte_budget <= _MAX_CHUNK_BYTES:
+            raise ValueError("FILE batch byte budget must be between 1 byte and 8 MiB")
+        batch = tuple(islice(iter(requests), _MAX_VERIFIED_RANGE_REQUESTS + 1))
+        if not 1 <= len(batch) <= _MAX_VERIFIED_RANGE_REQUESTS:
+            raise ValueError("FILE batch requires between 1 and 256 ranges")
+        if any(not isinstance(request, VerifiedFileRangeRequest) for request in batch):
+            raise ValueError("FILE batch requires verified range requests")
+        if len({request.request_id for request in batch}) != len(batch):
+            raise ValueError("FILE range request IDs must be unique")
+        if sum(request.stop - request.start for request in batch) > byte_budget:
+            raise ValueError("FILE batch exceeds its exact byte budget")
+
+        for request in batch:
+            digest = hashlib.sha256()
+            payload = bytearray()
+            with self.open_range(request.version, start=request.start, stop=request.stop) as chunks:
+                for chunk in chunks:
+                    digest.update(chunk)
+                    payload.extend(chunk)
+            if len(payload) != request.stop - request.start or digest.hexdigest() != request.sha256:
+                raise ProtocolError("FILE byte range did not match its expected digest and length")
+            yield VerifiedFileRange(request, bytes(payload))
 
     @contextmanager
     def open_checkpoint(self, checkpoint: FileRangeCheckpoint, *,
@@ -789,6 +911,18 @@ class FileClient:
             accepted = replace(receipt, parts=receipt.parts + (part,))
             persist(accepted)
             return accepted
+        except RequestError as exc:
+            if exc.status == 429 and exc.code == "FILE-0008":
+                try:
+                    source.seek(receipt.accepted_bytes)
+                    if source.tell() != receipt.accepted_bytes:
+                        raise ValueError("Could not return the upload source to its acknowledged offset")
+                    persist(receipt)
+                except Exception as restore:
+                    raise MultipartOutcomeUncertain("Prior receipt could not be restored after admission refusal",
+                                                    attempted) from restore
+                raise MultipartPartNotAdmitted(receipt) from None
+            raise MultipartOutcomeUncertain("Multipart part acknowledgement is uncertain", attempted) from exc
         except Exception as exc:
             # A provider write may have happened; do not blindly repeat it.
             raise MultipartOutcomeUncertain("Multipart part acknowledgement is uncertain", attempted) from exc
@@ -1017,9 +1151,11 @@ class SeekableFileReader(io.RawIOBase):
 def _version_from_stat(location: FileLocation, body: dict) -> FileVersion:
     if body.get("path") != location.path:
         raise ProtocolError("FILE metadata path differs from authorized path")
+    provider_version = text(body.get("providerVersion"), "FILE provider version")
+    _validate_immutable_version(provider_version, body.get("immutableVersionId"))
     try:
-        return FileVersion(location, text(body.get("providerVersion"), "FILE provider version"),
-                           integer(body.get("size"), "FILE size"), body.get("etag"), body.get("contentType"))
+        return FileVersion(location, provider_version, integer(body.get("size"), "FILE size"),
+                           body.get("etag"), body.get("contentType"))
     except ValueError as exc:
         raise ProtocolError("FILE backend did not prove a current conditional version") from exc
 
@@ -1225,6 +1361,14 @@ class MultipartReceipt:
         return cls(FileLocation(**location), value["uploadId"], value["totalBytes"], value["partSize"],
                    value["expiresAtEpochMillis"], value["contentType"], tuple(parts),
                    value["completionAttempted"], value["partAttempted"], manifest)
+
+
+class MultipartPartNotAdmitted(PangrovaError):
+    """The authorized Worker refused the part before provider I/O; the prior receipt can resume."""
+
+    def __init__(self, receipt: MultipartReceipt):
+        super().__init__("Worker did not admit the multipart part")
+        self.receipt = receipt
 
 
 class MultipartOutcomeUncertain(PangrovaError):

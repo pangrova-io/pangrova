@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
+import org.pangrova.testing.integration.catalog.DatasetProducerConsistencyFixture;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import java.net.URI;
@@ -187,6 +188,7 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
     }
 
     record ManifestRow(String name, long records, long bytes, long files, Long deleted) {}
+
     record Oracle(List<ManifestRow> files, List<ManifestRow> partitions, String manifestKey,
             String manifestVersion) {
         static Oracle capture(FileStoreTable source, String key, String version) throws Exception {
@@ -355,11 +357,11 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 var retention = Instant.now().plus(Duration.ofMinutes(3));
                 String query = "SELECT p.id AS id FROM " + SOURCE + " p JOIN " + ICEBERG_SOURCE
                         + " i ON p.id=i.id JOIN " + LANCE_SOURCE + " l ON p.id=l.id";
-                String definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
+                String definition = JsonMapperFactory.shared().writeValueAsString(DatasetProducerConsistencyFixture.attest(Map.of(
                         "source_snapshots", snapshots, "source_query", query, "schema", Map.of("id", "BIGINT"),
                         "lineage", List.copyOf(snapshots.keySet()),
                         "retention_until_epoch_ms", retention.toEpochMilli(),
-                        "read_strategy", "SNAPSHOT"));
+                        "read_strategy", "SNAPSHOT")));
                 processes.query("CREATE TRAINING DATASET " + DATASET + " VERSION 1 AS '"
                         + definition.replace("'", "''") + "'", FLIGHT);
                 processes.query("ALTER TRAINING DATASET " + DATASET + " PUBLISH VERSION 1", FLIGHT);
@@ -738,10 +740,10 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 : Map.of(SOURCE, snapshot, ICEBERG_SOURCE, icebergSnapshot);
         String sql = icebergSnapshot == null ? "SELECT id FROM " + SOURCE
                 : "SELECT p.id AS id FROM " + SOURCE + " p JOIN " + ICEBERG_SOURCE + " i ON p.id=i.id";
-        String definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
+        String definition = JsonMapperFactory.shared().writeValueAsString(DatasetProducerConsistencyFixture.attest(Map.of(
                 "source_snapshots", sourceSnapshots, "source_query", sql,
                 "schema", Map.of("id", "BIGINT"), "lineage", List.copyOf(sourceSnapshots.keySet()),
-                "retention_until_epoch_ms", until.toEpochMilli(), "read_strategy", "SNAPSHOT"));
+                "retention_until_epoch_ms", until.toEpochMilli(), "read_strategy", "SNAPSHOT")));
         processes.query("CREATE TRAINING DATASET " + DATASET + " VERSION " + version + " AS '"
                 + definition.replace("'", "''") + "'", FLIGHT);
         processes.query("ALTER TRAINING DATASET " + DATASET + " PUBLISH VERSION " + version, FLIGHT);
@@ -761,7 +763,7 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         }
     }
 
-    private static long activeOwners(DataSource db, String fingerprint) throws Exception {
+    static long activeOwners(DataSource db, String fingerprint) throws Exception {
         try (var c = db.getConnection(); var q = c.prepareStatement("""
                 SELECT count(*) FROM paimon_retained_publication_owners
                 WHERE tenant_id=? AND fingerprint=? AND owner_id LIKE 'training-dataset:%' AND revoked_at IS NULL

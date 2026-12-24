@@ -28,6 +28,7 @@ from pangrova import Client
 from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeRequest
 from pangrova.dataset_client import get_materialized_dataset_manifest, iter_dataset_range
 from pangrova.files import FileClient, FileLocation, FileSpace, FileVersion
+from rgbd_metadata import nonnegative_i64
 
 COLUMNS = ("episode_id", "timestamp_ns", "width", "height", "object_path", "object_version",
            "object_size", "object_etag", "frame_offset", "frame_sha256")
@@ -46,7 +47,7 @@ class RGBDFrame:
 
 
 def read_frame(files, space, episode, timestamp, width, height, path, version, size, etag, offset, sha256):
-    if (not isinstance(episode, str) or not episode or type(timestamp) is not int or timestamp < 0
+    if (not isinstance(episode, str) or not episode or not nonnegative_i64(timestamp)
             or type(width) is not int or type(height) is not int or min(width, height) <= 0
             or not isinstance(sha256, str) or re.fullmatch("[0-9a-f]{64}", sha256) is None):
         raise ValueError("Invalid RGB-D observation metadata")
@@ -62,6 +63,8 @@ def read_frame(files, space, episode, timestamp, width, height, path, version, s
     with files.open_range(source, start=offset, stop=offset + length) as chunks:
         for chunk in chunks:
             end = copied + len(chunk)
+            if end > length:
+                raise ValueError("RGB-D stream exceeded its declared extent")
             frame[copied:end] = chunk
             digest.update(chunk)
             copied = end

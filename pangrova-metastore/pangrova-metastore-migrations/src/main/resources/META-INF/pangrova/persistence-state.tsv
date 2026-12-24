@@ -134,6 +134,10 @@ public	managed_file_verified_write_inventories	table	file	control
 public	managed_file_write_admissions	table	file	control
 public	managed_file_write_blob_roots	table	file	object-manifest
 public	managed_file_write_coverage	view	file	derived-view
+public	managed_lance_blob_absences	table	catalog	control
+public	managed_lance_blob_expirable_members	view	catalog	derived-view
+public	managed_lance_blob_retention	table	catalog	control
+public	managed_lance_blob_retirable	view	catalog	derived-view
 public	managed_lance_blob_stage_members	table	catalog	object-manifest
 public	managed_lance_blob_stages	table	catalog	control
 public	managed_lance_btree_invalidations	view	catalog	derived-view
@@ -206,6 +210,7 @@ public	query_state_journal	table	query-execution	control
 public	retired_physical_write_issuance	table	query-execution	control
 public	row_policy	table	security	control
 public	scalar_index_artifact_intents	table	indexing	control
+public	scalar_index_object_revisions	table	indexing	object-manifest
 public	schema_metadata	table	catalog	rebuildable
 public	security_grants	table	security	control
 public	security_privilege_mutations	table	security	control
@@ -234,6 +239,7 @@ public	stage_import_exact_publication_reservations	table	file	shared-transfer
 public	stage_import_exact_publication_verifications	table	file	shared-transfer
 public	stage_import_exact_receipt_issuances	table	file	shared-transfer
 public	stage_import_job_discovery	table	file	control
+public	stage_import_job_intake_pages	table	file	control
 public	stage_import_jobs	table	file	control
 public	stage_import_manifest_sources	table	file	object-manifest
 public	stage_import_manifests	table	file	control
@@ -260,7 +266,14 @@ public	tenant_concurrency_slots	table	coordination	control
 public	tenant_user_memberships	table	security	control
 public	tenants	table	security	control
 public	training_dataset_cleanup_holds	view	data-catalog	derived-view
+public	training_dataset_external_media_annotation_events	table	data-catalog	control
+public	training_dataset_external_media_pages	table	data-catalog	control
+public	training_dataset_external_media_proof_nodes	table	data-catalog	control
+public	training_dataset_external_media_roots	table	data-catalog	control
 public	training_dataset_lifecycle	table	data-catalog	control
+public	training_dataset_paged_quality_cohorts	table	data-catalog	control
+public	training_dataset_paged_quality_members	table	data-catalog	control
+public	training_dataset_paged_validator_coverage	table	data-catalog	control
 public	training_dataset_read_leases	table	data-catalog	control
 public	training_dataset_read_segments	table	data-catalog	object-manifest
 public	training_dataset_reclaim_headers	table	data-catalog	control
