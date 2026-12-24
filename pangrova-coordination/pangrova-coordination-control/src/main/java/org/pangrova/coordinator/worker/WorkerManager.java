@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.worker;
 import org.pangrova.coordination.api.enums.WorkerHeartbeatStatus;
+import org.pangrova.coordination.api.membership.WorkerRegistrationIdentity;
+import org.pangrova.common.file.StagePreparationCapability;
 
 import org.pangrova.scheduler.api.enums.HealthState;
 import java.time.Duration;
@@ -169,31 +171,19 @@ public final class WorkerManager {
         workers.compute(expected.workerId(), (id, existing) -> {
             var accepted = registry.heartbeat(expected, toHeartbeatSnapshot(data));
             if (accepted.isEmpty()) {
-                var current = registry.getWorker(id);
-                if (current.isPresent() && !current.orElseThrow().registrationIdentity().equals(expected)) {
-                    status.set(org.pangrova.coordination.api.enums.WorkerHeartbeatStatus.FENCED);
-                    if (existing == null || !toSnapshot(existing).registrationIdentity()
-                            .equals(current.orElseThrow().registrationIdentity())) {
-                        dropTenantUsage(id);
-                        changed.set(true);
-                        return supportsShuffle(current.orElseThrow().shuffleDeployment())
-                                ? inventoryPool.share(fromSnapshot(current.orElseThrow())) : null;
-                    }
-                }
-                return existing;
+                return reconcileRejectedHeartbeat(id, existing, expected, status, changed);
             }
-            if (!supportsShuffle(accepted.orElseThrow().shuffleDeployment())) {
+            var snapshot = accepted.orElseThrow();
+            if (!supportsShuffle(snapshot.shuffleDeployment())) {
                 dropTenantUsage(id);
                 changed.set(existing != null);
                 return null;
             }
-            boolean same = existing != null && toSnapshot(existing).registrationIdentity().equals(expected)
-                    && java.util.Objects.equals(existing.shuffleDeployment(),
-                            accepted.orElseThrow().shuffleDeployment())
-                    && existing.cdcIngestSupported() == accepted.orElseThrow().cdcIngestSupported();
-            WorkerInfo base = same ? existing : inventoryPool.share(fromSnapshot(accepted.orElseThrow()));
-            WorkerInfo next = buildUpdatedWorker(base, accepted.orElseThrow(), data.cacheSummary());
-            changed.set(!same || base.healthState() != next.healthState());
+            boolean sameProcess = sameProcess(existing, snapshot);
+            var next = reconcileRegistration(existing, snapshot, data.cacheSummary());
+            if (!sameProcess) dropTenantUsage(id);
+            changed.set(existing == null || !sameRegistration(existing, snapshot)
+                        || existing.healthState() != next.healthState());
             ClusterTenantUsageAggregator aggregator = tenantUsageAggregator;
             if (aggregator != null) aggregator.updateWorkerUsage(id, data.tenantUsage());
             status.set(org.pangrova.coordination.api.enums.WorkerHeartbeatStatus.ACCEPTED);
@@ -201,6 +191,42 @@ public final class WorkerManager {
         });
         if (changed.get()) fireTopologyChanged();
         return status.get();
+    }
+
+    private WorkerInfo reconcileRejectedHeartbeat(String id, WorkerInfo existing,
+            WorkerRegistrationIdentity expected, AtomicReference<WorkerHeartbeatStatus> status,
+            AtomicBoolean changed) {
+        // A rejected heartbeat does not imply absence. Read the actual registry, propagating
+        // backend failure; only an authoritative absent or unqualified row removes the projection.
+        var current = registry.getWorker(id);
+        if (current.isEmpty()) {
+            if (existing != null) {
+                dropTenantUsage(id);
+                changed.set(true);
+            }
+            return null;
+        }
+        var snapshot = current.orElseThrow();
+        if (!snapshot.registrationIdentity().equals(expected)) {
+            status.set(WorkerHeartbeatStatus.FENCED);
+        }
+        if (!supportsShuffle(snapshot.shuffleDeployment())) {
+            if (existing != null) {
+                dropTenantUsage(id);
+                changed.set(true);
+            }
+            return null;
+        }
+        var next = reconcileRegistration(existing, snapshot, snapshot.cacheSummary());
+        if (next.healthState() != HealthState.DECOMMISSIONING) {
+            // No heartbeat was accepted. Do not turn a stale registry sample into a fresh admission.
+            next = next.withHealthState(classifyHealth(
+                    System.currentTimeMillis() - snapshot.lastHeartbeatMs()));
+        }
+        if (!sameProcess(existing, snapshot)) dropTenantUsage(id);
+        changed.set(existing == null || !sameRegistration(existing, snapshot)
+                || existing.healthState() != next.healthState());
+        return next;
     }
 
     /**
@@ -266,9 +292,27 @@ public final class WorkerManager {
         long heartbeat = candidate.lastHeartbeat().toEpochMilli();
         long now = System.currentTimeMillis();
         var current = workers.get(candidate.workerId());
-        return current != null && current.healthState() == HealthState.ACTIVE
-                && current.workerExecutionIdentity().equals(candidate.workerExecutionIdentity())
-                && heartbeat >= recoveryStartedMs && heartbeat <= now && heartbeat > now - suspectThresholdMs;
+        if (current == null || current.healthState() != HealthState.ACTIVE
+                || !registration(current).equals(registration(candidate))
+                || !freshControlHeartbeat(heartbeat, now)
+                || !freshControlHeartbeat(current.lastHeartbeat().toEpochMilli(), now)) {
+            return false;
+        }
+        // This private capability check must use the selected durable registry, not an older peer's
+        // cache. Absence denies; backend failure propagates. The generic placement snapshot stays local.
+        var authoritative = registry.getWorker(candidate.workerId());
+        long observedAt = System.currentTimeMillis();
+        var latest = workers.get(candidate.workerId());
+        return latest != null && latest.healthState() == HealthState.ACTIVE
+                && registration(latest).equals(registration(candidate))
+                && freshControlHeartbeat(heartbeat, observedAt)
+                && freshControlHeartbeat(latest.lastHeartbeat().toEpochMilli(), observedAt)
+                && authoritative.filter(snapshot -> sameRegistration(candidate, snapshot)
+                        && freshControlHeartbeat(snapshot.lastHeartbeatMs(), observedAt)).isPresent();
+    }
+
+    private boolean freshControlHeartbeat(long heartbeat, long now) {
+        return heartbeat >= recoveryStartedMs && heartbeat <= now && heartbeat > now - suspectThresholdMs;
     }
 
     public List<WorkerInfo> getAllWorkers() {
@@ -410,23 +454,59 @@ public final class WorkerManager {
         }
     }
 
-    private static WorkerInfo buildUpdatedWorker(WorkerInfo existing, WorkerSnapshot snapshot,
+    /** The complete immutable placement projection; soft metrics and local drain state are not identity. */
+    private record RegisteredPlacement(WorkerRegistrationIdentity identity, String host, int httpPort,
+            int transportPort, int resultServerPort, int protocolVersion, String rackId, List<String> dataLocality,
+            String capabilityInventory, int copyTaskTlsPort, WorkerShuffleDeployment shuffleDeployment,
+            boolean cdcIngestSupported, StagePreparationCapability stagePreparation) {}
+
+    private static WorkerRegistrationIdentity processIdentity(WorkerInfo worker) {
+        return new WorkerRegistrationIdentity(worker.workerId(), worker.workerExecutionIdentity().admissionDomainId(),
+                worker.workerExecutionIdentity().incarnationId());
+    }
+
+    private RegisteredPlacement registration(WorkerInfo worker) {
+        return new RegisteredPlacement(processIdentity(worker), worker.host(), worker.httpPort(),
+                worker.transportPort(), worker.resultServerPort(), worker.protocolVersion(), worker.rackId(),
+                worker.dataLocality(), inventoryPool.encode(worker.admittedInventory()), worker.copyTaskTlsPort(),
+                worker.shuffleDeployment(), worker.cdcIngestSupported(), worker.stagePreparation());
+    }
+
+    private static RegisteredPlacement registration(WorkerSnapshot snapshot) {
+        return new RegisteredPlacement(snapshot.registrationIdentity(), snapshot.host(), snapshot.httpPort(),
+                snapshot.transportPort(), snapshot.resultServerPort(), snapshot.protocolVersion(), snapshot.rackId(),
+                snapshot.dataLocality(), snapshot.capabilityInventory(), snapshot.copyTaskTlsPort(),
+                snapshot.shuffleDeployment(), snapshot.cdcIngestSupported(), snapshot.stagePreparation());
+    }
+
+    private static boolean sameProcess(WorkerInfo existing, WorkerSnapshot snapshot) {
+        return existing != null && processIdentity(existing).equals(snapshot.registrationIdentity());
+    }
+
+    private boolean sameRegistration(WorkerInfo existing, WorkerSnapshot snapshot) {
+        return existing != null && registration(existing).equals(registration(snapshot));
+    }
+
+    private WorkerInfo reconcileRegistration(WorkerInfo existing, WorkerSnapshot snapshot,
             CacheCatalogSummary cacheSummary) {
-        return new WorkerInfo(
-                existing.workerId(), existing.host(),
-                existing.httpPort(), existing.transportPort(),
-                existing.resultServerPort(),
-                existing.healthState() == HealthState.DECOMMISSIONING
-                        ? HealthState.DECOMMISSIONING : HealthState.ACTIVE,
+        WorkerInfo base = sameProcess(existing, snapshot) ? existing : inventoryPool.share(fromSnapshot(snapshot));
+        var inventory = base.admittedInventory();
+        if (!inventoryPool.encode(inventory).equals(snapshot.capabilityInventory())) {
+            inventory = new WorkerInfo.AdmittedInventory(
+                    CapabilityInventoryCodec.decode(snapshot.capabilityInventory()));
+        }
+        var next = new WorkerInfo(
+                snapshot.workerId(), snapshot.host(), snapshot.httpPort(), snapshot.transportPort(),
+                snapshot.resultServerPort(),
+                base.healthState() == HealthState.DECOMMISSIONING ? HealthState.DECOMMISSIONING : HealthState.ACTIVE,
                 MemoryPressure.valueOf(snapshot.memoryPressure()), snapshot.cpuUtilization(),
                 snapshot.inFlightTaskCount(), snapshot.availableMemoryBytes(),
                 Instant.ofEpochMilli(snapshot.lastHeartbeatMs()),
-                existing.performanceScore(), existing.resourcePoolId(),
-                existing.protocolVersion(),
-                existing.rackId(), existing.dataLocality(),
-                cacheSummary != null ? cacheSummary : existing.cacheSummary(),
-                existing.admittedInventory(), existing.copyTaskTlsPort(), existing.workerExecutionIdentity(),
-                existing.shuffleDeployment(), existing.cdcIngestSupported(), existing.stagePreparation());
+                base.performanceScore(), base.resourcePoolId(), snapshot.protocolVersion(),
+                snapshot.rackId(), snapshot.dataLocality(), cacheSummary != null ? cacheSummary : base.cacheSummary(),
+                inventory, snapshot.copyTaskTlsPort(), base.workerExecutionIdentity(),
+                snapshot.shuffleDeployment(), snapshot.cdcIngestSupported(), snapshot.stagePreparation());
+        return inventory == base.admittedInventory() ? next : inventoryPool.share(next);
     }
 
     /**
@@ -445,18 +525,12 @@ public final class WorkerManager {
                     if (existing != null) dropTenantUsage(id);
                     return null;
                 }
-                if (existing != null && toSnapshot(existing).registrationIdentity().equals(
-                        current.registrationIdentity())
-                        && java.util.Objects.equals(existing.shuffleDeployment(), current.shuffleDeployment())
-                        && existing.cdcIngestSupported() == current.cdcIngestSupported()
-                        && java.util.Objects.equals(existing.stagePreparation(), current.stagePreparation())) {
-                    if (current.lastHeartbeatMs() < existing.lastHeartbeat().toEpochMilli()) {
-                        return existing;
-                    }
-                    return buildUpdatedWorker(existing, current, current.cacheSummary());
+                if (existing != null && sameRegistration(existing, current)
+                        && current.lastHeartbeatMs() < existing.lastHeartbeat().toEpochMilli()) {
+                    return existing;
                 }
-                if (existing != null) dropTenantUsage(id);
-                return inventoryPool.share(fromSnapshot(current));
+                if (existing != null && !sameProcess(existing, current)) dropTenantUsage(id);
+                return reconcileRegistration(existing, current, current.cacheSummary());
             });
         }
         fireTopologyChanged();
