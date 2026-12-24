@@ -58,8 +58,11 @@ jobs:
       - name: Set up Native fixture JDK
         uses: actions/setup-java@v6
         with:
-          java-version: '17'
-          distribution: temurin
+          # Dedicated ARM fixture JDK: the hosted arm64 image cannot resolve Temurin
+          # while Adoptium's metadata API is unavailable. Use the exact Corretto
+          # Java 17 release with setup-java's authoritative SHA-256 verification.
+          java-version: ${{ fromJSON(inputs.platform).name == 'linux-aarch_64' && '17.0.21.1.2' || '17' }}
+          distribution: ${{ fromJSON(inputs.platform).name == 'linux-aarch_64' && 'corretto' || 'temurin' }}
 
       - name: Set up function-contract Python
         uses: actions/setup-python@v7
