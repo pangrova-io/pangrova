@@ -281,6 +281,9 @@ class FeatureAcceptanceTest(unittest.TestCase):
             "Temporal V2 untouched compute recovery": (
                 "OriginalRemoteResultRecoveryE2ETest",
                 "sameAuthenticatedRetryRecoversOnlyUntouchedTemporalV2BucketsUnderSuccessorFence"),
+            "Temporal V2 untouched time-halo compute recovery": (
+                "OriginalRemoteResultRecoveryE2ETest",
+                "sameAuthenticatedRetryRecoversOnlyUntouchedTemporalV2HaloUnderSuccessorFence"),
         }
         mapped = {feature: (suite, method) for feature, _, suite, method, _ in capture.FEATURES
                   if feature in expected}

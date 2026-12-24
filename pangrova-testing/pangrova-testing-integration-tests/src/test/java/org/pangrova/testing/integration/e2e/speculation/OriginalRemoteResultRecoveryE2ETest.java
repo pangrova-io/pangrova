@@ -41,7 +41,7 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
     void sameAuthenticatedRetryStartsOnlyTheUntouchedAdaptiveComputeAndResult() throws Exception {
         try (var processes = IndependentLocalProcesses.remoteShuffle()) {
             try {
-                verifyUnissuedCompute(processes, false);
+                verifyUnissuedCompute(processes, false, false);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "Original adaptive recovery diagnostics: " + processes.retainDiagnostics()));
@@ -54,10 +54,23 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
     void sameAuthenticatedRetryRecoversOnlyUntouchedTemporalV2BucketsUnderSuccessorFence() throws Exception {
         try (var processes = IndependentLocalProcesses.remoteShuffle()) {
             try {
-                verifyUnissuedCompute(processes, true);
+                verifyUnissuedCompute(processes, true, false);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "Original temporal recovery diagnostics: " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
+    void sameAuthenticatedRetryRecoversOnlyUntouchedTemporalV2HaloUnderSuccessorFence() throws Exception {
+        try (var processes = IndependentLocalProcesses.remoteShuffle()) {
+            try {
+                verifyUnissuedCompute(processes, true, true);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Original temporal halo recovery diagnostics: " + processes.retainDiagnostics()));
                 throw failure;
             }
         }
@@ -75,9 +88,13 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
         }
     }
 
-    private record QueryCase(String sql, List<Long> values, boolean adaptiveJoin) {
+    private record QueryCase(String sql, List<List<Long>> rows, boolean adaptiveJoin) {
         QueryCase {
-            values = List.copyOf(values);
+            rows = rows.stream().map(List::copyOf).toList();
+        }
+
+        List<List<String>> textRows() {
+            return rows.stream().map(row -> row.stream().map(String::valueOf).toList()).toList();
         }
     }
 
@@ -87,7 +104,7 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
             for (long value = 1; value <= 12; value++) {
                 processes.command("INSERT INTO " + TABLE + " VALUES (" + value + ")", ResultProtocol.GRPC_TLS);
             }
-            return new QueryCase("SELECT COUNT(*), SUM(payload) FROM " + TABLE, List.of(12L, 78L), false);
+            return new QueryCase("SELECT COUNT(*), SUM(payload) FROM " + TABLE, List.of(List.of(12L, 78L)), false);
         }
         String left = TABLE + "_left";
         String right = TABLE + "_right";
@@ -95,7 +112,7 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
         RemoteShuffleSqlCoalescingE2ETest.seedJoinInput(processes, right, 200, 3);
         String sql = "SELECT COUNT(*), SUM(COALESCE(l.payload, 0) + COALESCE(r.payload, 0)) FROM "
                 + left + " l FULL OUTER JOIN " + right + " r ON l.id = r.id";
-        return new QueryCase(sql, List.of(8L, 1826L), true);
+        return new QueryCase(sql, List.of(List.of(8L, 1826L)), true);
     }
 
     private static void verify(IndependentLocalProcesses processes, boolean adaptiveJoin) throws Exception {
@@ -104,8 +121,8 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
         var selected = seedQuery(processes, adaptiveJoin);
         processes.startSecondWorker();
         var baseline = processes.query(selected.sql(), ResultProtocol.GRPC_TLS);
-        assertThat(RemoteShuffleSqlCoalescingE2ETest.resultRows(baseline.output())).containsExactly(
-                selected.values().stream().map(String::valueOf).toList());
+        assertThat(RemoteShuffleSqlCoalescingE2ETest.resultRows(baseline.output()))
+                .containsExactlyInAnyOrderElementsOf(selected.textRows());
         await("ordinary comparison query drained before isolated restart").atMost(WAIT).untilAsserted(() -> {
             assertThat(processes.status(baseline.queryId()).drained()).isTrue();
             assertThat(processes.activeTenantReservations()).isZero();
@@ -152,7 +169,7 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
         }
     }
 
-    private static QueryCase seedTemporalQuery(IndependentLocalProcesses processes) throws Exception {
+    private static QueryCase seedTemporalQuery(IndependentLocalProcesses processes, boolean halo) throws Exception {
         String frames = TABLE + "_temporal_frames";
         String observations = TABLE + "_temporal_observations";
         var protocol = ResultProtocol.GRPC_TLS;
@@ -166,21 +183,36 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
             processes.command("INSERT INTO " + observations + " VALUES (" + group + ",8,0," + id
                     + "),(" + group + ",12,0," + (id + 1) + "),(" + group + ",22,0," + (id + 2) + ")", protocol);
         }
-        String sql = "SELECT COUNT(*), SUM(COALESCE(o.obs_id,0)) FROM " + frames + " r LEFT ASOF JOIN "
-                + observations + " o MATCH_CONDITION (r.event_ns >= o.event_ns) ON r.episode = o.episode"
+        String relation = " FROM " + frames + " r LEFT ASOF JOIN " + observations
+                + " o MATCH_CONDITION (r.event_ns >= o.event_ns) ON r.episode = o.episode"
                 + " TOLERANCE_NS 5 TIE_BREAK BY (o.seq, o.obs_id) MODE NEAREST"
                 + " RESOURCE_BUDGET (100000, 83886080)";
-        return new QueryCase(sql, List.of(12L, 2008L), true);
+        if (halo) {
+            // References on home boundaries see the exact preceding and following halo;
+            // an equal-distance earlier match and a missing match are both observable.
+            var rows = new ArrayList<List<Long>>();
+            for (long group = 1; group <= 4; group++) {
+                long id = group * 100;
+                rows.add(List.of(id, id));
+                rows.add(List.of(id + 1, id + 2));
+                rows.add(List.of(id + 2, -1L));
+            }
+            return new QueryCase("SELECT r.id, COALESCE(o.obs_id,-1) AS matched" + relation
+                    + " TIME_BUCKET_NS 10", rows, true);
+        }
+        return new QueryCase("SELECT COUNT(*), SUM(COALESCE(o.obs_id,0))" + relation,
+                List.of(List.of(12L, 2008L)), true);
     }
 
-    private static void verifyUnissuedCompute(IndependentLocalProcesses processes, boolean temporal) throws Exception {
+    private static void verifyUnissuedCompute(IndependentLocalProcesses processes, boolean temporal, boolean halo)
+            throws Exception {
         processes.startCoordinatorAndFirstWorker();
         processes.createSourceCatalog();
-        var selected = temporal ? seedTemporalQuery(processes) : seedQuery(processes, true);
+        var selected = temporal ? seedTemporalQuery(processes, halo) : seedQuery(processes, true);
         processes.startSecondWorker();
         var baseline = processes.query(selected.sql(), ResultProtocol.GRPC_TLS);
-        assertThat(RemoteShuffleSqlCoalescingE2ETest.resultRows(baseline.output())).containsExactly(
-                selected.values().stream().map(String::valueOf).toList());
+        assertThat(RemoteShuffleSqlCoalescingE2ETest.resultRows(baseline.output()))
+                .containsExactlyInAnyOrderElementsOf(selected.textRows());
         await("baseline SQL releases its own Worker resources").atMost(WAIT).untilAsserted(() -> {
             assertThat(processes.status(baseline.queryId()).drained()).isTrue();
             assertThat(processes.activeTenantReservations()).isZero();
@@ -188,7 +220,7 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
         });
         var report = processes.originalResultFixtureReport(Map.of(
                 "fixtureOnly", true, "baselineQuery", baseline.queryId(), "transport", "GRPC_TLS",
-                "unissuedAdaptiveCompute", true, "exactTemporalV2", temporal));
+                "unissuedAdaptiveCompute", true, "exactTemporalV2", temporal, "exactTemporalHalo", halo));
         processes.qualifyOriginalResultForIsolatedRestart(report, true);
         processes.restartStageCoordinatorKeepingWorkers(() -> { });
         String key = "fixture-" + UUID.randomUUID();
@@ -207,6 +239,8 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
                     .contains("local-worker-1", "local-worker-2");
             long fence = previous.get(0).ownerFence();
             assertThat(previous).allMatch(task -> task.ownerFence() == fence);
+            var retainedInputs = halo ? originalHaloInputPublications(database, id, previous)
+                    : List.<AdaptivePublication>of();
             processes.restartStageCoordinatorKeepingWorkers(() -> {
                 barrier.cancelBlockedIssuance();
                 await("old allocation transaction rolls back").atMost(WAIT)
@@ -217,6 +251,9 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
             int computeTasks = temporal ? 4 : 1;
             assertRecoveredStream(processes, database, selected, key, id, output, previous, fence, compute, computeTasks);
             assertThat(readAdaptivePublication(database, id, compute, computeTasks).commit()).isNotBlank();
+            if (halo) {
+                assertThat(originalHaloInputPublications(database, id, previous)).isEqualTo(retainedInputs);
+            }
         }
     }
 
@@ -244,14 +281,15 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
                     });
             assertThat(status.get().resultEndpoint().protocol()).isEqualTo(ResultProtocol.GRPC_TLS.value());
             assertRecoveredAdmissions(database, id, output, previous, previousFence, compute, computeTasks);
-            var values = new ArrayList<Number>();
+            var rows = new ArrayList<List<Long>>();
             try (var cursor = fresh.openResult(status.get().resultEndpoint(),
                     System.currentTimeMillis() + WAIT.toMillis())) {
-                assertThat(cursor.next()).isTrue();
-                for (int i = 0; i < 2; i++) values.add((Number) cursor.value(i));
-                assertThat(cursor.next()).isFalse();
+                while (cursor.next()) {
+                    assertThat(rows).hasSizeLessThan(selected.rows().size());
+                    rows.add(List.of(((Number) cursor.value(0)).longValue(), ((Number) cursor.value(1)).longValue()));
+                }
             }
-            assertThat(values.stream().map(Number::longValue)).containsExactlyElementsOf(selected.values());
+            assertThat(rows).containsExactlyInAnyOrderElementsOf(selected.rows());
         }
         await("complete result, task and remote object drain").atMost(WAIT).untilAsserted(() -> {
             var terminal = processes.status(id);
@@ -265,6 +303,21 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
     }
 
     private record AdaptivePublication(int stage, String registration, String commit) {}
+
+    private static List<AdaptivePublication> originalHaloInputPublications(DataSource database, String id,
+            List<OriginalStageIssuanceBarrier.Issuance> previous) throws Exception {
+        var stages = previous.stream().map(OriginalStageIssuanceBarrier.Issuance::stageId).distinct().sorted().toList();
+        // The untouched temporal compute consumes exactly its two complete
+        // original HASH producer registrations; successor must not replace either.
+        assertThat(stages).hasSize(2);
+        var inputs = new ArrayList<AdaptivePublication>(2);
+        for (int stage : stages) {
+            long producers = previous.stream().filter(task -> task.stageId() == stage)
+                    .map(OriginalStageIssuanceBarrier.Issuance::partitionId).distinct().count();
+            inputs.add(readAdaptivePublication(database, id, stage, Math.toIntExact(producers)));
+        }
+        return List.copyOf(inputs);
+    }
 
     private static AdaptivePublication observeAdaptiveJoin(IndependentLocalProcesses processes, DataSource database,
             String id, int output, List<OriginalStageIssuanceBarrier.Issuance> previous) throws Exception {
