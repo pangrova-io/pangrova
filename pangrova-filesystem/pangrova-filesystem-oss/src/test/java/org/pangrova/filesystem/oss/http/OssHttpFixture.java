@@ -118,6 +118,7 @@ final class OssHttpFixture implements AutoCloseable {
     volatile BodyBlock controlBlock;
     volatile BodyBlock retentionHeadBlock;
     volatile BodyBlock retentionBodyBlock;
+    volatile BodyBlock putAckBlock;
     volatile long retentionHeadDelayMillis;
     private TestTlsAuthority authority;
     private HttpsServer server;
@@ -155,6 +156,7 @@ final class OssHttpFixture implements AutoCloseable {
         if (controlBlock != null) controlBlock.close();
         if (retentionHeadBlock != null) retentionHeadBlock.close();
         if (retentionBodyBlock != null) retentionBodyBlock.close();
+        if (putAckBlock != null) putAckBlock.close();
         objects.clear();
         immutableVersions.clear();
         deletes.set(0);
@@ -226,6 +228,7 @@ final class OssHttpFixture implements AutoCloseable {
         controlBlock = null;
         retentionHeadBlock = null;
         retentionBodyBlock = null;
+        putAckBlock = null;
         retentionHeadDelayMillis = 0;
     }
 
@@ -323,6 +326,10 @@ final class OssHttpFixture implements AutoCloseable {
         } else {
             setStoredHeaders(exchange, object);
             gets.incrementAndGet();
+            var beforeHeaders = headerBlock;
+            if (beforeHeaders != null && exchange.getRequestURI().getPath().equals(headerBlockPath)) {
+                beforeHeaders.awaitRelease();
+            }
             String range = exchange.getRequestHeaders().getFirst("Range");
             if (filePlaneMode && range != null) {
                 if (!"standard".equals(exchange.getRequestHeaders().getFirst("x-oss-range-behavior"))) {
@@ -338,10 +345,6 @@ final class OssHttpFixture implements AutoCloseable {
                 exchange.sendResponseHeaders(forgedRangeStatus ? 200 : 206, slice.length);
                 exchange.getResponseBody().write(slice);
                 return;
-            }
-            var beforeHeaders = headerBlock;
-            if (beforeHeaders != null && exchange.getRequestURI().getPath().equals(headerBlockPath)) {
-                beforeHeaders.awaitRelease();
             }
             exchange.sendResponseHeaders(200, object.length() == 0 ? -1 : object.length());
             BodyBlock block = bodyBlock;
@@ -438,6 +441,7 @@ final class OssHttpFixture implements AutoCloseable {
     }
 
     private void sendPutAcknowledgement(HttpExchange exchange, String etag, CRC64 crc) throws IOException {
+        if (putAckBlock != null) putAckBlock.awaitRelease();
         var headers = exchange.getResponseHeaders();
         if (putVersion != null) headers.set("x-oss-version-id", putVersion);
         if (duplicatePutVersion != null) headers.add("x-oss-version-id", duplicatePutVersion);
@@ -770,6 +774,7 @@ final class OssHttpFixture implements AutoCloseable {
         if (controlBlock != null) controlBlock.close();
         if (retentionHeadBlock != null) retentionHeadBlock.close();
         if (retentionBodyBlock != null) retentionBodyBlock.close();
+        if (putAckBlock != null) putAckBlock.close();
         Throwable failure = null;
         for (AutoCloseable owner : new AutoCloseable[]{() -> { if (server != null) server.stop(0); },
                 () -> {

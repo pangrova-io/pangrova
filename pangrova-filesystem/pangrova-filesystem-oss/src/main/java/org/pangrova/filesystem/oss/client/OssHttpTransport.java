@@ -75,7 +75,7 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
     @Override
     public ResponseMessage send(RequestMessage request, RequestContext context) {
         HttpUriRequestBase outgoing = new HttpUriRequestBase(request.method(), request.uri());
-        var remaining = OssSdkClients.remainingRetentionNanos();
+        var remaining = OssSdkClients.remainingDeadlineNanos();
         outgoing.setConfig(retentionControlConfig(outgoing, request.uri(), context, remaining));
         request.headers().forEach((name, value) -> {
             if (!"Content-Length".equalsIgnoreCase(name)) outgoing.addHeader(name, value);
@@ -136,20 +136,24 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
     private RequestConfig retentionControlConfig(HttpUriRequestBase outgoing, java.net.URI uri,
             RequestContext context, OptionalLong remaining) {
         if (remaining.isEmpty()) return requestConfig;
-        // Only the exact version-qualified HEAD and retention control response
-        // may use this budget. A streamed body has its original independent
-        // cancellation lifecycle, and no provider mutation is admitted here.
+        // Each bounded operation has a separate exact request family. No generic deadline
+        // enables arbitrary provider mutations or alters original response-body ownership.
         String query = uri.getRawQuery();
-        boolean exactVersion = query != null && java.util.Arrays.stream(query.split("&"))
-                .anyMatch(parameter -> parameter.startsWith("versionId="));
-        boolean retention = query != null && java.util.Arrays.stream(query.split("&"))
-                .anyMatch(parameter -> "retention".equals(parameter) || parameter.startsWith("retention="));
-        if (!exactVersion || !("HEAD".equals(outgoing.getMethod())
-                || ("GET".equals(outgoing.getMethod()) && retention))
-                || RequestContext.HttpCompletionOption.ResponseHeadersRead.equals(
-                        context.get(RequestContext.Key.HTTP_COMPLETION_OPTION))) {
-            throw new IllegalStateException("Not an exact OSS retention control request");
-        }
+        boolean exactVersion = hasQuery(query, "versionId");
+        boolean retention = hasQuery(query, "retention");
+        boolean versioning = hasQuery(query, "versioning");
+        boolean streaming = RequestContext.HttpCompletionOption.ResponseHeadersRead.equals(
+                context.get(RequestContext.Key.HTTP_COMPLETION_OPTION));
+        String method = outgoing.getMethod();
+        boolean allowed = switch (OssSdkClients.deadlinePurpose()) {
+            case RETENTION -> exactVersion && !streaming
+                    && ("HEAD".equals(method) || ("GET".equals(method) && retention));
+            case RESERVED_STAT -> exactVersion && !streaming && "HEAD".equals(method);
+            case RESERVED_PUT -> !streaming && (("GET".equals(method) && versioning)
+                    || ("PUT".equals(method) && query == null));
+            case RANGE_OPEN -> streaming && exactVersion && "GET".equals(method) && !retention;
+        };
+        if (!allowed) throw new IllegalStateException("Not an admitted exact OSS deadline request");
         long millis = Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining.orElseThrow()));
         return RequestConfig.copy(requestConfig)
                 .setConnectionRequestTimeout(Timeout.ofMilliseconds(Math.min(millis,
@@ -159,14 +163,19 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
                 .setHardCancellationEnabled(true).build();
     }
 
+    private static boolean hasQuery(String query, String name) {
+        return query != null && java.util.Arrays.stream(query.split("&"))
+                .anyMatch(parameter -> parameter.equals(name) || parameter.startsWith(name + "="));
+    }
+
     private ScheduledFuture<?> scheduleRetentionCancellation(HttpUriRequestBase outgoing, boolean bounded) {
         if (!bounded) return null;
-        long remaining = OssSdkClients.remainingRetentionNanos().orElseThrow();
+        long remaining = OssSdkClients.remainingDeadlineNanos().orElseThrow();
         return retentionDeadlines.schedule(outgoing::cancel, remaining, TimeUnit.NANOSECONDS);
     }
 
     private static void checkpointRetention(ScheduledFuture<?> deadline) {
-        if (deadline != null) OssSdkClients.remainingRetentionNanos();
+        if (deadline != null) OssSdkClients.remainingDeadlineNanos();
     }
 
     private static void cancelDeadline(ScheduledFuture<?> deadline) {

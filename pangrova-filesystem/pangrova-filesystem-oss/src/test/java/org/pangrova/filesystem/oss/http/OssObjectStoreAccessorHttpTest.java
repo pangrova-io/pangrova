@@ -71,6 +71,67 @@ class OssObjectStoreAccessorHttpTest {
     }
 
     @Test
+    void boundedReservedPutStatAndOpenUseOriginalOneAttemptAndNoLatestHead() throws Exception {
+        var profile = profile("files");
+        var location = new ObjectLocation(profile, "files");
+        var budget = java.time.Duration.ofSeconds(5);
+        var shortBudget = java.time.Duration.ofMillis(600);
+        try (var provider = provider()) {
+            var accessor = provider.accessor(profile);
+            http.putVersion = "original-v1";
+            var original = accessor.putReservedRevision(location, "original", new ByteArrayInputStream(new byte[]{3}),
+                    1, null, budget);
+            assertThat(original).isEqualTo(location.exactRevision("original", "original-v1", 1));
+            assertThat(accessor.statReservedRevision(location, original, budget).size()).isOne();
+            try (var bytes = accessor.openRevisionRange(location, original, 0, 1, budget)) {
+                assertThat(bytes.readAllBytes()).containsExactly((byte) 3);
+            }
+            assertThat(http.puts).hasValue(1);
+            assertThat(http.lastHeadVersion).isEqualTo("original-v1");
+
+            try (var blocked = new OssHttpFixture.BodyBlock()) {
+                http.controlBlock = blocked;
+                assertThatThrownBy(() -> accessor.putReservedRevision(location, "new-attempt",
+                        new ByteArrayInputStream(new byte[]{4}), 1, null, shortBudget))
+                        .isInstanceOf(RuntimeException.class);
+                assertThat(blocked.entered.getCount()).isZero();
+                assertThat(http.puts).hasValue(1);
+            } finally {
+                http.controlBlock = null;
+            }
+            try (var blocked = new OssHttpFixture.BodyBlock()) {
+                http.putAckBlock = blocked;
+                assertThatThrownBy(() -> accessor.putReservedRevision(location, "unacknowledged",
+                        new ByteArrayInputStream(new byte[]{4}), 1, null, shortBudget))
+                        .isInstanceOf(RuntimeException.class);
+                assertThat(blocked.entered.getCount()).isZero();
+                assertThat(http.puts).hasValue(2);
+            } finally {
+                http.putAckBlock = null;
+            }
+            try (var blocked = new OssHttpFixture.BodyBlock()) {
+                http.retentionHeadBlock = blocked;
+                assertThatThrownBy(() -> accessor.statReservedRevision(location, original, shortBudget))
+                        .isInstanceOf(RuntimeException.class);
+                assertThat(blocked.entered.getCount()).isZero();
+            } finally {
+                http.retentionHeadBlock = null;
+            }
+            try (var blocked = new OssHttpFixture.BodyBlock()) {
+                http.headerBlock = blocked;
+                http.headerBlockPath = "/test-bucket/files/original";
+                assertThatThrownBy(() -> accessor.openRevisionRange(location, original, 0, 1, shortBudget))
+                        .isInstanceOf(RuntimeException.class);
+                assertThat(blocked.entered.getCount()).isZero();
+            } finally {
+                http.headerBlock = null;
+            }
+            assertThat(accessor.statReservedRevision(location, original, budget).size()).isOne();
+            assertThat(http.puts).hasValue(2);
+        }
+    }
+
+    @Test
     void reservedPutRequiresItsOwnImmutableVersionAndNeverHeadsLatest() throws Exception {
         var profile = profile("files");
         var location = new ObjectLocation(profile, "files");

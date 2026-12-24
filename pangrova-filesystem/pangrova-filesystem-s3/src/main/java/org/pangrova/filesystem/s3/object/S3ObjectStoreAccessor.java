@@ -302,6 +302,13 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     @Override
+    public FileStat statReservedRevision(ObjectLocation location, ExactObjectRevision receipt, Duration maxIo) {
+        var exact = headRevision(location, receipt, requireIoBudget(maxIo));
+        requireReservedEncryption(location.profile(), exact.response());
+        return exact.stat();
+    }
+
+    @Override
     public InputStream openRevisionRange(ObjectLocation location, ExactObjectRevision receipt,
             long offset, long length) throws IOException {
         requireExactProfile(location);
@@ -470,9 +477,16 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     private void requireVersionedBucket(ObjectLocation location) {
+        requireVersionedBucket(location, null);
+    }
+
+    private void requireVersionedBucket(ObjectLocation location, Duration maxIo) {
         try {
-            var versioning = client.getBucketVersioning(request -> request.bucket(location.profile().bucket())
-                    .expectedBucketOwner(location.profile().expectedBucketOwner()));
+            var versioning = client.getBucketVersioning(request -> {
+                request.bucket(location.profile().bucket())
+                        .expectedBucketOwner(location.profile().expectedBucketOwner());
+                if (maxIo != null) request.overrideConfiguration(config -> exactIo(config, maxIo));
+            });
             if (versioning.status() != software.amazon.awssdk.services.s3.model.BucketVersioningStatus.ENABLED) {
                 throw storageFailure("Exact S3 writes require enabled bucket versioning", null);
             }
@@ -498,12 +512,24 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
             long size, String contentType) throws IOException {
+        return putReservedRevisionWithin(location, path, data, size, contentType, null);
+    }
+
+    @Override
+    public ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
+            long size, String contentType, Duration maxIo) throws IOException {
+        return putReservedRevisionWithin(location, path, data, size, contentType, requireIoBudget(maxIo));
+    }
+
+    private ExactObjectRevision putReservedRevisionWithin(ObjectLocation location, String path, InputStream data,
+            long size, String contentType, Duration maxIo) throws IOException {
+        long started = System.nanoTime();
         var target = requireReservedPutTarget(location, path, size);
         var input = new ExactUploadStream(data, target.sizeBytes());
         var request = putRequest(location.profile(), target.objectKey(), target.sizeBytes(), contentType);
         S3ReservedEncryption.from(location.profile()).apply(request::serverSideEncryption, request::ssekmsKeyId);
-        requireVersionedBucket(location);
-        request.overrideConfiguration(S3ObjectStoreAccessor::singleAttempt);
+        requireVersionedBucket(location, remainingIo(started, maxIo));
+        request.overrideConfiguration(config -> exactIo(config, remainingIo(started, maxIo)));
         try {
             var result = client.putObject(request.build(), RequestBody.fromInputStream(input, target.sizeBytes()));
             input.requireConsumed();
@@ -511,10 +537,18 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
             if (result.sdkHttpResponse().statusCode() != HTTP_OK || version == null) {
                 throw precondition("Reserved S3 PUT returned no immutable authored version");
             }
+            remainingIo(started, maxIo);
             return target.acknowledged(version);
         } catch (SdkException failure) {
             throw storageFailure("Reserved S3 PUT lacks an acknowledged revision for '" + path + "'", failure);
         }
+    }
+
+    private static Duration remainingIo(long started, Duration budget) {
+        if (budget == null) return null;
+        long remaining = budget.toNanos() - (System.nanoTime() - started);
+        if (remaining <= 0) throw storageFailure("Reserved S3 provider deadline expired", null);
+        return Duration.ofNanos(remaining);
     }
 
     private static void requireReservedEncryption(StorageProfile profile, HeadObjectResponse response) {

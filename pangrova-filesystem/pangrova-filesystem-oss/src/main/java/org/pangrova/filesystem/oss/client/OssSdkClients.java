@@ -20,7 +20,7 @@ import org.pangrova.filesystem.api.profile.StorageProfile;
 /** Provider-local SDK setup. Both FILE and object owners close their own client. */
 public final class OssSdkClients {
     private static final ThreadLocal<Consumer<Runnable>> OPENING_READ_ABORT = new ThreadLocal<>();
-    private static final ThreadLocal<RetentionDeadline> RETENTION_DEADLINE = new ThreadLocal<>();
+    private static final ThreadLocal<ExactDeadline> EXACT_DEADLINE = new ThreadLocal<>();
     private static final Duration MAX_CONTROL_BUDGET = Duration.ofMillis(Integer.MAX_VALUE);
     private static final Set<String> KEYS = Set.of("access-key-id", "secret-access-key", "session-token");
 
@@ -68,40 +68,87 @@ public final class OssSdkClients {
         if (binder != null) binder.accept(abort);
     }
 
-    /** One absolute monotonic budget for the original synchronous exact retention HEAD and GET.
-     * The transport observes the same deadline, cancels its actual in-flight control request
-     * and never converts this into a streaming read or a provider mutation.
-     */
+    enum DeadlinePurpose { RETENTION, RESERVED_STAT, RESERVED_PUT, RANGE_OPEN }
+
+    /** One original absolute budget for the exact version HEAD and retention GET only. */
     public static <T> T withImmutableRetentionDeadline(Duration budget, Supplier<T> operation) {
-        Objects.requireNonNull(operation, "original exact retention operation");
-        if (budget == null || budget.isZero() || budget.isNegative()
-                || budget.compareTo(MAX_CONTROL_BUDGET) > 0) {
-            throw new IllegalArgumentException("Exact OSS retention requires a positive bounded budget");
-        }
-        if (RETENTION_DEADLINE.get() != null) throw new IllegalStateException("Nested OSS retention deadline");
-        RETENTION_DEADLINE.set(new RetentionDeadline(System.nanoTime(), budget.toNanos()));
+        return withExactDeadline(budget, DeadlinePurpose.RETENTION, operation);
+    }
+
+    /** Bounded original acknowledged version HEAD with encryption evidence. */
+    public static <T> T withReservedStatDeadline(Duration budget, Supplier<T> operation) {
+        return withExactDeadline(budget, DeadlinePurpose.RESERVED_STAT, operation);
+    }
+
+    /** Bounded original bucket versioning preflight and single reservation PUT only. */
+    public static <T> T withReservedPutDeadline(Duration budget, Supplier<T> operation) {
+        return withExactDeadline(budget, DeadlinePurpose.RESERVED_PUT, operation);
+    }
+
+    /** Bound the exact range header/open only. The original caller owns body cancellation. */
+    public static java.io.InputStream withExactRangeOpenDeadline(Duration budget,
+            Supplier<java.io.InputStream> operation) {
+        beginDeadline(budget, DeadlinePurpose.RANGE_OPEN);
+        java.io.InputStream stream = null;
         try {
-            remainingRetentionNanos();
-            T result = operation.get();
-            remainingRetentionNanos();
-            return result;
+            remainingDeadlineNanos();
+            stream = operation.get();
+            remainingDeadlineNanos();
+            return stream;
+        } catch (RuntimeException | Error failure) {
+            if (stream != null) {
+                try {
+                    stream.close();
+                } catch (java.io.IOException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            throw failure;
         } finally {
-            RETENTION_DEADLINE.remove();
+            EXACT_DEADLINE.remove();
         }
     }
 
-    static OptionalLong remainingRetentionNanos() {
-        var deadline = RETENTION_DEADLINE.get();
+    private static <T> T withExactDeadline(Duration budget, DeadlinePurpose purpose, Supplier<T> operation) {
+        Objects.requireNonNull(operation, "original exact provider operation");
+        beginDeadline(budget, purpose);
+        try {
+            remainingDeadlineNanos();
+            T result = operation.get();
+            remainingDeadlineNanos();
+            return result;
+        } finally {
+            EXACT_DEADLINE.remove();
+        }
+    }
+
+    private static void beginDeadline(Duration budget, DeadlinePurpose purpose) {
+        if (budget == null || budget.isZero() || budget.isNegative()
+                || budget.compareTo(MAX_CONTROL_BUDGET) > 0) {
+            throw new IllegalArgumentException("Exact OSS provider call requires a positive bounded budget");
+        }
+        if (EXACT_DEADLINE.get() != null) throw new IllegalStateException("Nested OSS provider deadline");
+        EXACT_DEADLINE.set(new ExactDeadline(System.nanoTime(), budget.toNanos(), purpose));
+    }
+
+    static DeadlinePurpose deadlinePurpose() {
+        var deadline = EXACT_DEADLINE.get();
+        if (deadline == null) throw new IllegalStateException("No exact OSS deadline");
+        return deadline.purpose();
+    }
+
+    static OptionalLong remainingDeadlineNanos() {
+        var deadline = EXACT_DEADLINE.get();
         if (deadline == null) return OptionalLong.empty();
         long remaining = deadline.budgetNanos() - (System.nanoTime() - deadline.openedAt());
         if (remaining <= 0) {
             throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
-                    "Exact OSS retention deadline expired");
+                    "Exact OSS provider deadline expired");
         }
         return OptionalLong.of(remaining);
     }
 
-    private record RetentionDeadline(long openedAt, long budgetNanos) {}
+    private record ExactDeadline(long openedAt, long budgetNanos, DeadlinePurpose purpose) {}
 
     /** Resolves only the explicit credentials from this profile; never falls back to the environment. */
     public static CredentialsProvider explicitCredentials(StorageProfile profile) {

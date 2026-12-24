@@ -172,6 +172,12 @@ public interface ObjectStoreAccessor {
         throw new UnsupportedOperationException("Reservation-addressed writes are unavailable");
     }
 
+    /** Same single submission, bounded by one provider-call budget including versioning preflight. */
+    default ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
+            long size, String contentType, Duration maxIo) throws IOException {
+        throw new UnsupportedOperationException("Deadline-bound reservation-addressed writes are unavailable");
+    }
+
     /** Qualified original-ACK multipart capability; generic multipart support does not imply it. */
     default boolean supportsReservedMultipart(ObjectLocation location) { return false; }
 
@@ -219,6 +225,11 @@ public interface ObjectStoreAccessor {
      */
     default FileStat statReservedRevision(ObjectLocation location, ExactObjectRevision receipt) {
         throw new UnsupportedOperationException("Reservation-addressed revision verification is unavailable");
+    }
+
+    /** Exact acknowledged version and configured encryption check within one provider-call budget. */
+    default FileStat statReservedRevision(ObjectLocation location, ExactObjectRevision receipt, Duration maxIo) {
+        throw new UnsupportedOperationException("Deadline-bound reserved revision verification is unavailable");
     }
 
     /** Writes a complete object and returns its observed metadata. */

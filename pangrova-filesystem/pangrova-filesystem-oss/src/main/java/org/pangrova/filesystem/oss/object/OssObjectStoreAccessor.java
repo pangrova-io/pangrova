@@ -207,6 +207,23 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
         return openPinnedRange(location, path, receipt.versionId(), receipt.sizeBytes(), offset, length);
     }
 
+    @Override
+    public InputStream openRevisionRange(ObjectLocation location, ExactObjectRevision receipt,
+            long offset, long length, Duration maxOpenIo) throws IOException {
+        String path = location.requireRevisionPath(storageType(), receipt);
+        try {
+            return OssSdkClients.withExactRangeOpenDeadline(maxOpenIo, () -> {
+                try {
+                    return openPinnedRange(location, path, receipt.versionId(), receipt.sizeBytes(), offset, length);
+                } catch (IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            });
+        } catch (java.io.UncheckedIOException failure) {
+            throw failure.getCause();
+        }
+    }
+
     private InputStream openPinnedRange(ObjectLocation location, String path, String versionId, long size,
             long offset, long length) throws IOException {
         requireVersion(versionId);
@@ -267,6 +284,22 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
         // PutObject acknowledges the encryption algorithm, but not the CMK id.
         // Preserve the original version even if later exact metadata verification is unavailable.
         return target.acknowledged(requireVersion(result.versionId()));
+    }
+
+    @Override
+    public ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
+            long size, String contentType, Duration maxIo) throws IOException {
+        try {
+            return OssSdkClients.withReservedPutDeadline(maxIo, () -> {
+                try {
+                    return putReservedRevision(location, path, data, size, contentType);
+                } catch (IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            });
+        } catch (java.io.UncheckedIOException failure) {
+            throw failure.getCause();
+        }
     }
 
     @Override
@@ -408,6 +441,11 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
             throw precondition("Reserved OSS revision size changed");
         }
         return observed;
+    }
+
+    @Override
+    public FileStat statReservedRevision(ObjectLocation location, ExactObjectRevision receipt, Duration maxIo) {
+        return OssSdkClients.withReservedStatDeadline(maxIo, () -> statReservedRevision(location, receipt));
     }
 
     @Override
