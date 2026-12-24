@@ -120,6 +120,18 @@ public final class LanceBlobStageControlCodec {
                         || !parent.permitsDelta(input.getRows())) {
                     throw new IllegalArgumentException("Extent stage differs from the original bounded APPEND parent");
                 }
+                if (input.getAllocation().hasRetainedFile()) {
+                    OriginalArrowInputAllocationCodec.requireFileAllocation(input.getAllocation(), parent.snapshot(),
+                            stage.getExecutionId(), stage.getSecurity().getTenantId());
+                    long bytes = input.getAllocation().getRetainedFile().getRevision().getSizeBytes();
+                    if (input.getRows() != 1 || input.getWinnersCount() != 1 || input.getInputObjectBytes() <= 0
+                            || input.getWinners(0).getRowsWritten() != 1
+                            || input.getWinners(0).getInputBytes() != input.getInputObjectBytes()
+                            || input.getInputObjectBytes() > input.getStageBytes()
+                            || bytes > input.getStageBytes() - input.getInputObjectBytes()) {
+                        throw new IllegalArgumentException("Retained FILE requires its singleton extent stage budget");
+                    }
+                }
                 requireExtentSuccessorWitness(stage, input.getAppendBase(), parent);
             }
         }

@@ -548,6 +548,91 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         return successor;
     }
 
+    @Test
+    void originalExtentRetainedFileFailsBeforeStageWithoutSeparateTaskReadRoot() throws Exception {
+        exerciseExtentFileRejection(MigratedPostgres.create(), true);
+    }
+
+    @Test
+    void originalExtentRetainedFileFailsBeforeStageWithoutItsExactRawReadColumn() throws Exception {
+        exerciseExtentFileRejection(MigratedPostgres.create(), false);
+    }
+
+    /** Actual original typed destination, elected Worker and pending journal; no fabricated source custody. */
+    static void exerciseExtentFileRejection(DataSource source, boolean authorized) throws Exception {
+        var created = fixture(true, false, source);
+        var journal = new JdbcWriteCommitJournal(source);
+        var genesis = journal.getEntry(EXECUTION).orElseThrow();
+        var destination = completeOriginalExtent(source, created.authority(), created.reservation(), created.catalog(),
+                created.owner(), null, genesis.fragments(), genesis, journal);
+        var execution = "fixture-original-extent-file-rejected";
+        var owner = new JdbcExecutionAnchorStore(source).tryAcquire(execution, "coordinator", "process",
+                Duration.ofMinutes(10)).orElseThrow();
+        var file = unheldFile(destination, owner, created.catalog());
+        var name = new QualifiedTableName(DEPLOYMENT.catalog(), KEY.table().schema(), KEY.table().table());
+        var declaration = new WriteDeclarationSnapshot(name, SCHEMA, SCHEMA, false);
+        var authorization = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(List.of(
+                new DeferredAuthorizationScope.TablePermission(name, Set.of(), Privilege.INSERT,
+                        AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty()),
+                new DeferredAuthorizationScope.TablePermission(file.source(),
+                        Set.of(authorized ? file.column() : "different"), Privilege.SELECT,
+                        AuthorizedReadMode.RAW_READ, DeferredAuthorizationScope.PolicySnapshot.empty())),
+                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of()))));
+        var authority = new JdbcManagedSourceCatalog(source, DEPLOYMENT, ignored -> owner,
+                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
+                    @Override public List<ModelSnapshot> observe(Connection connection, String principal,
+                            Set<String> names) { return List.of(); }
+                    @Override public void requireCurrent(Connection connection, String principal,
+                            List<ModelSnapshot> expected) { assertThat(expected).isEmpty(); }
+                }, (connection, principal, scope) -> {
+                    assertThat(principal).isEqualTo(PRINCIPAL);
+                    assertThat(scope.definitionSnapshot().orElseThrow().declaration()).isEqualTo(declaration);
+                    return Set.of("fixture-writer");
+                });
+        var input = originalFixture(source, owner, created.catalog(), destination.table().datasetUri(), execution,
+                Optional.of(destination.reference()), Optional.empty(), Optional.of(file), true, 1);
+        var fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
+                execution, TENANT, DEPLOYMENT.catalog(), KEY.table().toString(), "INSERT", 1, input.allocation(),
+                PRINCIPAL, authorization, null), input.fragments());
+        var entry = new WriteCommitEntry(execution, DEPLOYMENT.catalog(), KEY.table().toString(),
+                WriteCommitState.PENDING, System.currentTimeMillis(), input.fragments(), "INSERT", fingerprint,
+                TENANT, PRINCIPAL, authorization, 1, input.allocation(), fingerprint, owner.ownerId(),
+                owner.ownerIncarnation(), owner.fencingToken(), null, null, null);
+        journal.recordIntent(entry);
+        var reservation = authority.reserve(destination.table(), input.fragments(), entry.commitContext());
+        var grant = new LanceBlobStageEvidence.Expected(UUID.randomUUID(), 1234L, 65536, 2097152);
+        assertThatThrownBy(() -> authority.enrollOriginalExtentConversion(reservation, grant))
+                .isInstanceOf(authorized ? IllegalStateException.class : SecurityException.class)
+                .hasMessageContaining(authorized ? "missing its original held task root" : "original deferred SELECT");
+        assertThat(authority.originalClosureEnrollment(reservation)).isZero();
+        assertThat(authority.reopenExtentBlobStage(reservation)).isEmpty();
+        assertThat(journal.getEntry(execution).orElseThrow().state()).isEqualTo(WriteCommitState.PENDING);
+        authority.abort(reservation);
+        assertThat(journal.getEntry(execution).orElseThrow().state()).isEqualTo(WriteCommitState.ABORTED);
+    }
+
+    /** Structurally valid FILE metadata fixture, deliberately absent from PG source/copy roots. */
+    private static org.pangrova.protocol.catalog.OriginalRetainedFile unheldFile(SourceSnapshot destination,
+            ExecutionAnchor owner, CatalogExecutionBinding catalog) {
+        var parent = destination.reference();
+        String fingerprint = Sha256Digests.sha256Hex("unheld file snapshot");
+        var source = new AcceptedSourceSnapshot(DEPLOYMENT, TENANT, "unheld-file-source", 1,
+                "s3://bucket/warehouse/unheld-source.lance", 1,
+                "_pangrova/prepared/" + fingerprint + ".manifest", parent.manifestSha256(), parent.schemaSha256(),
+                parent.manifestSize(), "V2", fingerprint, DEPLOYMENT.revision(), parent.exactRevisionScopeSha256());
+        var key = new SourceTableKey(TENANT, new SchemaTableName(KEY.table().schema(), "unheld_file_source"));
+        var publication = UUID.randomUUID();
+        var sha = Sha256Digests.sha256Hex("fixture absent file bytes");
+        var uri = "pangrova-blob://exact/" + Sha256Digests.sha256Hex(TENANT) + "/" + publication + "/"
+                + UUID.randomUUID() + "/" + Sha256Digests.sha256Hex("fixture absent source") + "/" + sha;
+        var row = new org.pangrova.protocol.catalog.StageFileSnapshotAuthority.Selection(key, source, owner,
+                "attachment", publication, Sha256Digests.sha256Hex(uri), sha, 24, "application/octet-stream");
+        var revision = new ExactObjectRevision(StorageType.S3, parent.exactRevisionScopeSha256(),
+                "fixture/unheld-file", "immutable", 24);
+        return new org.pangrova.protocol.catalog.StageFileSnapshotAuthority.Publication(key, source, owner,
+                row.field(), publication, catalog, "payload").freeze(row, revision, uri);
+    }
+
     /** Real original elected task and catalog transaction; native/provider responses are synthetic protocol fixtures. */
     static SourceSnapshot exerciseExtentConversion(DataSource source, boolean oss) throws Exception {
         return exerciseExtentConversion(source, oss, 2);
@@ -1842,6 +1927,14 @@ class JdbcSourceJoinedPreparationIntegrationTest {
             CatalogExecutionBinding catalog, String dataset, String execution,
             Optional<AcceptedSourceSnapshot> parent,
             Optional<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput> media, boolean extent, int rows) {
+        return originalFixture(source, owner, catalog, dataset, execution, parent, media, Optional.empty(), extent, rows);
+    }
+
+    private static OriginalFixture originalFixture(DataSource source, ExecutionAnchor owner,
+            CatalogExecutionBinding catalog, String dataset, String execution,
+            Optional<AcceptedSourceSnapshot> parent,
+            Optional<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput> media,
+            Optional<org.pangrova.protocol.catalog.OriginalRetainedFile> file, boolean extent, int rows) {
         boolean oss = dataset.startsWith("oss://");
         long version = parent.map(AcceptedSourceSnapshot::version).orElse(0L);
         String suffix = execution.equals("fixture-original-extent-successor-publish") ? "-extent-successor-publish"
@@ -1877,14 +1970,21 @@ class JdbcSourceJoinedPreparationIntegrationTest {
             template = OriginalArrowInputAllocationCodec.attachRetainedMedia(template, media.orElseThrow());
             allocation = template.getLance().getOriginalInputAllocation();
         }
+        if (file.isPresent()) {
+            template = OriginalArrowInputAllocationCodec.attachRetainedFile(template, file.orElseThrow());
+            allocation = template.getLance().getOriginalInputAllocation();
+        }
+        boolean singleton = media.isPresent() || file.isPresent();
+        long retainedBytes = file.map(value -> value.revision().sizeBytes()).orElse(0L);
         var fragments = new java.util.ArrayList<byte[]>();
         var config = new StateJournalConfig("JDBC", null, 100, 16, 24, 1024);
         try (var journal = new JdbcQueryStateJournal(source, config)) {
             // Reverse arrival order, so deterministic cohort order must come from the elected partitions.
-            for (int partition : media.isPresent() ? List.of(0) : List.of(1, 0)) {
-                int taskRows = media.isPresent() ? 1 : rows / 2 + (partition == 0 ? rows % 2 : 0);
+            for (int partition : singleton ? List.of(0) : List.of(1, 0)) {
+                int taskRows = singleton ? 1 : rows / 2 + (partition == 0 ? rows % 2 : 0);
                 var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(execution).setTaskId("blob-" + partition + suffix)
-                        .setStageId(1).setPartitionId(partition).setPlanEpoch(1).setControlEpoch(1).setFencingToken(1)
+                        .setStageId(file.isPresent() ? 0 : 1).setPartitionId(partition).setPlanEpoch(1)
+                        .setControlEpoch(1).setFencingToken(1)
                         .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
                                 .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken()))
                         .setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder()
@@ -1894,8 +1994,8 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                         .setProtocol(CanonicalProtocolIdentity.current())
                         .setDeadlineEpochMs(System.currentTimeMillis() + 300_000)
                         .setSecurity(SecurityContext.newBuilder().setTenantId(TENANT).setPrincipal(PRINCIPAL))
-                        .setResourceGrant(StageResourceGrant.newBuilder().setSpillBytes(8192)
-                                .setObjectStoreWriteBytes(8192))
+                        .setResourceGrant(StageResourceGrant.newBuilder().setSpillBytes(8192 + retainedBytes)
+                                .setObjectStoreReadBytes(retainedBytes).setObjectStoreWriteBytes(8192))
                         .setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(WriteTaskOptions.newBuilder()
                                 .setTargetTable(DEPLOYMENT.catalog() + "." + KEY.table()).setOutputBinding(template)))
                         .build();

@@ -2590,7 +2590,7 @@ TEST(ParseTaskConfigTest, ParsesIssuedPrivateOriginalArrowProducerWithExactScope
 
   // The eager input producer only writes its original private Arrow slots.
   // An accepted P2 base uses the same producer, while the stage independently
-  // proves the actual extent successor. No ordinary/retained input may borrow it.
+  // proves the actual extent successor. Retained media and incomplete retained FILE stay closed.
   output->set_operation(proto::LANCE_WRITE_OPERATION_APPEND);
   output->set_expected_read_version(42);
   auto* base = output->mutable_base_snapshot();
@@ -2606,6 +2606,52 @@ TEST(ParseTaskConfigTest, ParsesIssuedPrivateOriginalArrowProducerWithExactScope
   EXPECT_EQ(parsed.write_config.lance_output->expected_read_version, 42);
   EXPECT_EQ(parsed.write_config.lance_output->accepted_base_snapshot, base->SerializeAsString());
   EXPECT_EQ(parsed.write_config.lance_output->original_input->SerializeAsString(), output->SerializeAsString());
+
+  // The original retained FILE source is still ordinary and independently
+  // held. Only the destination uses the accepted typed APPEND profile.
+  auto fileRequest = request;
+  auto* fileTarget = fileRequest.mutable_execution_options()->mutable_write()->mutable_output_binding()->mutable_lance();
+  auto* allocation = fileTarget->mutable_original_input_allocation();
+  allocation->set_maximum_rows(1);
+  fileTarget->mutable_base_snapshot()->set_table_id("original-blob-target");
+  auto* file = allocation->mutable_retained_file();
+  file->mutable_source_snapshot()->set_dataset_uri("s3://warehouse/db/original-file-source.lance");
+  file->mutable_source_snapshot()->set_table_id("original-file-source");
+  file->mutable_source_snapshot()->set_tenant_id(fileRequest.security().tenant_id());
+  file->mutable_source_snapshot()->set_version(1);
+  file->mutable_source_snapshot()->set_exact_revision_scope_sha256(std::string(32, 'i'));
+  file->set_execution_id(fileRequest.attempt().query_or_job_id());
+  file->set_source_hold_id("stage-file-read:" + file->execution_id());
+  file->set_file_publication_id("12345678-1234-1234-1234-123456789abc");
+  file->set_exact_locator("pangrova-blob://exact/fixture");
+  file->set_source_schema("db"); file->set_source_table("original-file-source");
+  file->set_source_column("file"); file->set_destination_column("id"); file->set_mime_type("application/octet-stream");
+  auto* revision = file->mutable_revision();
+  revision->set_provider(proto::ExactObjectRevisionRef::PROVIDER_S3);
+  revision->set_scope_sha256(std::string(32, 'v')); revision->set_object_key("fixture/file");
+  revision->set_version_id("retained-exact-version"); revision->set_size_bytes(3);
+  file->mutable_content_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  file->mutable_content_sha256()->set_digest(sha256("abc"));
+  auto* fileIssued = fileTarget->mutable_original_input_task();
+  fileIssued->mutable_logical_allocation_sha256()->set_digest(sha256(allocation->SerializeAsString()));
+  auto* local = fileRequest.mutable_worker_local_retained_file();
+  local->set_local_file_path("/tmp/retained-file-fixture/source.blob");
+  local->set_pre_native_read_bytes(3);
+  local->mutable_input_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  local->mutable_input_sha256()->set_digest(sha256(file->SerializeAsString()));
+  fileRequest.mutable_resource_grant()->set_spill_bytes(16384);
+  fileRequest.mutable_resource_grant()->set_object_store_read_bytes(16384);
+  auto fileParsed = parseTaskConfig(serializeRaw(fileRequest));
+  ASSERT_TRUE(fileParsed.write_config.lance_output.has_value());
+  EXPECT_EQ(fileParsed.write_config.lance_output->retained_file_path, local->local_file_path());
+  auto wrongFile = fileRequest;
+  auto* wrong = wrongFile.mutable_execution_options()->mutable_write()->mutable_output_binding()->mutable_lance();
+  wrong->mutable_original_input_allocation()->mutable_retained_file()->mutable_source_snapshot()->set_table_id(
+      wrong->base_snapshot().table_id());
+  EXPECT_THROW(parseTaskConfig(serializeRaw(wrongFile)), std::invalid_argument);
+  wrongFile = fileRequest;
+  wrongFile.clear_worker_local_retained_file();
+  EXPECT_THROW(parseTaskConfig(serializeRaw(wrongFile)), std::invalid_argument);
 
   const auto reject = [&](auto mutate) {
     auto bad = request;

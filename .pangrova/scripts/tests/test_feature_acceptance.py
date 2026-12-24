@@ -505,6 +505,27 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write()
         self.assertEqual(replay_status(), "observed-local")
 
+    def test_typed_stage_file_requires_its_own_two_worker_case(self):
+        feature = "Exact retained Stage FILE append to accepted typed Lance extent"
+        _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == feature)
+        self.name = capture.PACKAGE + suite
+        self.path = self.root / f"TEST-{self.name}.xml"
+
+        def status():
+            return next(row["status"] for row in capture.matrix(self.args)["features"]
+                        if row["feature"] == feature)
+
+        self.method = "originalPrivateNativeWorkerPublishesAndReplaysTheSameFileSnapshot"
+        self.write()
+        self.assertEqual(status(), "not-run")
+        self.method = method
+        self.write(roles=self.roles[:-1])
+        self.assertEqual(status(), "unverified-topology")
+        self.write(outcome="failure")
+        self.assertEqual(status(), "failed")
+        self.write()
+        self.assertEqual(status(), "observed-local")
+
     def test_remote_original_result_requires_its_own_native_case(self):
         self.name = capture.PACKAGE + "OriginalRemoteResultRecoveryE2ETest"
         self.path = self.root / f"TEST-{self.name}.xml"

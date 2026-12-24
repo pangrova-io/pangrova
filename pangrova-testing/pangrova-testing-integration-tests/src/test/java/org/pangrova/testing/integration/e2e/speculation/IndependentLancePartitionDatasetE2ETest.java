@@ -1152,7 +1152,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                         + " WITH ('lance.blob.managed'='true', 'lance.blob.column.payload'='true')", FLIGHT);
                 var db = processes.metadataDataSource();
                 var report = evidence.resolve("allocated-original-source.json");
-                String cohort = originalGenesisFixtureCohort(db, endpoint, report);
+                String cohort = originalGenesisFixtureCohort(db, CATALOG, endpoint, false, report);
                 processes.enrollBlobExtentFixture(cohort, report);
                 var insert = "INSERT INTO " + SOURCE + " SELECT ";
                 processes.command(insert + "CAST(101 AS BIGINT), ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR))",
@@ -1194,7 +1194,8 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     }
 
     /** Bind the test-only signed role to the real allocated head before any publication or reservation exists. */
-    private static String originalGenesisFixtureCohort(DataSource db, URI endpoint, Path report) throws Exception {
+    static String originalGenesisFixtureCohort(DataSource db, String catalog, URI endpoint, boolean tls,
+            Path report) throws Exception {
         try (var c = db.getConnection(); var query = c.prepareStatement("""
                 SELECT h.*,d.revision AS deployment_revision,
                        d.properties->>'native.storage.s3.endpoint' AS provider_endpoint,
@@ -1209,7 +1210,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     ON d.name=h.catalog_name AND d.incarnation_id=h.catalog_incarnation AND d.state='ACTIVE'
                  WHERE h.catalog_name=? AND h.schema_name='default' AND h.table_name='records'
                 """)) {
-            query.setString(1, CATALOG);
+            query.setString(1, catalog);
             try (var row = query.executeQuery()) {
                 assertThat(row.next()).isTrue();
                 assertThat(row.getLong("visible_version")).isZero();
@@ -1218,7 +1219,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 assertThat(row.getString("provider_endpoint")).isEqualTo(endpoint.toString());
                 assertThat(row.getString("provider_region")).isEqualTo("us-east-1");
                 assertThat(row.getString("path_style")).isEqualTo("true");
-                assertThat(row.getString("tls")).isEqualTo("false");
+                assertThat(row.getString("tls")).isEqualTo(Boolean.toString(tls));
                 var location = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
                         org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
                         org.pangrova.common.enums.StorageType.S3, row.getString("dataset_uri"),
@@ -1255,7 +1256,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         }
     }
 
-    private static org.pangrova.protocol.v2.LanceBlobExtentRoot requireDirectGenesisFixture(DataSource db,
+    static org.pangrova.protocol.v2.LanceBlobExtentRoot requireDirectGenesisFixture(DataSource db,
             String membership) throws Exception {
         try (var c = db.getConnection(); var query = c.prepareStatement("""
                 SELECT p.base_version,p.published_version,p.inherited_membership,p.exact_receipt_protocol,p.row_count,
@@ -1292,7 +1293,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         return root;
     }
 
-    private static org.pangrova.protocol.v2.LanceBlobExtentRoot extentFixtureRoot(DataSource db,
+    static org.pangrova.protocol.v2.LanceBlobExtentRoot extentFixtureRoot(DataSource db,
             String membership) throws Exception {
         try (var c = db.getConnection(); var query = c.prepareStatement("""
                 SELECT inventory_bytes,candidate_observation_bytes FROM managed_lance_blob_stages WHERE fingerprint=?
@@ -1454,7 +1455,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void requireExtentFixtureRowCount(DataSource db, String membership, String parent, long rows,
+    static void requireExtentFixtureRowCount(DataSource db, String membership, String parent, long rows,
             boolean extent) throws Exception {
         try (var c = db.getConnection(); var query = c.prepareStatement("""
                 SELECT p.row_count,p.inherited_membership,i.protocol,
@@ -1652,12 +1653,17 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
 
     private static org.pangrova.connector.api.metadata.AcceptedSourceSnapshot extentFixtureSnapshot(
             DataSource db, long version) throws Exception {
+        return extentFixtureSnapshot(db, CATALOG, version);
+    }
+
+    static org.pangrova.connector.api.metadata.AcceptedSourceSnapshot extentFixtureSnapshot(
+            DataSource db, String catalog, long version) throws Exception {
         try (var c = db.getConnection(); var query = c.prepareStatement("""
                 SELECT * FROM managed_source_publications
                  WHERE catalog_name=? AND schema_name='default' AND table_name='records'
                    AND state='ACCEPTED' AND published_version=?
                 """)) {
-            query.setString(1, CATALOG);
+            query.setString(1, catalog);
             query.setLong(2, version);
             try (var row = query.executeQuery()) {
                 assertThat(row.next()).isTrue();
@@ -1678,6 +1684,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
 
     private static void requireExactExtentFixtureObjects(DataSource db, String membership, S3Client s3,
             boolean extent) throws Exception {
+        requireExactExtentFixtureObjects(db, membership, s3, "fixture-bucket", extent);
+    }
+
+    static void requireExactExtentFixtureObjects(DataSource db, String membership, S3Client s3, String bucket,
+            boolean extent) throws Exception {
         try (var c = db.getConnection(); var query = c.prepareStatement("""
                 SELECT m.role,m.bytes,m.sha256,m.object_key,m.version_id,m.state,i.protocol
                   FROM managed_lance_blob_stage_members m
@@ -1694,7 +1705,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     assertThat(row.getInt("protocol")).isEqualTo(extent ? 2 : 1);
                     String version = row.getString("version_id");
                     assertThat(version).isNotBlank().isNotEqualTo("null");
-                    var object = s3.getObjectAsBytes(request -> request.bucket("fixture-bucket")
+                    var object = s3.getObjectAsBytes(request -> request.bucket(bucket)
                             .key(rowString(row, "object_key")).versionId(version));
                     byte[] bytes = object.asByteArray();
                     assertThat(object.response().versionId()).isEqualTo(version);
@@ -1720,7 +1731,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void requireExtentIndependentObservation(DataSource db, String membership) throws Exception {
+    static void requireExtentIndependentObservation(DataSource db, String membership) throws Exception {
         try (var c = db.getConnection(); var query = c.prepareStatement("""
                 SELECT producer.worker_endpoint,observer.worker_endpoint,producer.state,observer.state,
                        producer.response_sha256=sha256(s.retirement_bytes),

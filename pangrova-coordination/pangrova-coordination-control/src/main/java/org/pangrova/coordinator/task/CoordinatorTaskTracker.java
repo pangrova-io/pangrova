@@ -678,8 +678,13 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
                         || !lance.getDatasetUri().equals(base.getDatasetUri())
                         || !lance.getSchemaFenceSha256().equals(base.getPhysicalSchemaSha256())
                         || lance.getOriginalInputAllocation().hasRetainedMedia()
-                        || lance.getOriginalInputAllocation().hasRetainedFile()) {
-                    throw new IllegalArgumentException("Typed original write requires its exact eager APPEND base");
+                        || (lance.getOriginalInputAllocation().hasRetainedFile()
+                                && !lance.getDatasetUri().startsWith("s3://"))) {
+                    throw new IllegalArgumentException("Typed original write requires its exact supported APPEND base");
+                }
+                if (lance.getOriginalInputAllocation().hasRetainedFile()) {
+                    // The same issued singleton FILE task must reach the original two-root journal.
+                    org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.require(request);
                 }
                 accepted = org.pangrova.protocol.source.SourceSnapshotCodec.decodeExtent(base, lance.getCatalog());
             } else {

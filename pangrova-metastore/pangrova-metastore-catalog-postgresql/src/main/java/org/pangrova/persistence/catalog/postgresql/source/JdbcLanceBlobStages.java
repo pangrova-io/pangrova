@@ -636,9 +636,12 @@ final class JdbcLanceBlobStages {
                     input.request().wireRequest().getCreateReservation(), stage.issued().expected().metadataBytes(),
                     proof, receipts);
         }
+        var allocation = input.request().wireRequest().getAllocation();
+        var file = allocation.hasRetainedFile() ? Optional.of(allocation.getRetainedFile())
+                : Optional.<org.pangrova.protocol.v2.OriginalArrowRetainedFileInput>empty();
         return LanceBlobCandidateCodec.extentSelection(reservation.base().datasetUri(), inventory,
                 input.request().wireRequest().getAppendBase(), stage.issued().expected().metadataBytes(), proof,
-                receipts);
+                receipts, file);
     }
 
     static Optional<LanceBlobCandidateObserveResult> extentCandidate(Connection c,

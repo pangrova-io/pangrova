@@ -3003,15 +3003,21 @@ executor::WriteConfigInfo parseWriteOptions(
     throw std::invalid_argument("Original Arrow input requires its complete private retained task");
   }
   if (lance.has_base_snapshot() && !pangrova::lance::closure_profile::legacy(lance.base_snapshot())) {
-    // Eager Arrow input only spools new rows. The separately admitted stage
+    // Original Arrow input only spools new rows, including an already verified retained FILE. The separately admitted stage
     // and observer own the exact extent successor and reopen the accepted base.
     if (lance.base_snapshot().closure_profile() != proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK ||
         !originalInput || lance.operation() != proto::LANCE_WRITE_OPERATION_APPEND ||
         lance.expected_read_version() == 0 || lance.has_ordinary_file() ||
         lance.original_input_allocation().has_retained_media() ||
-        lance.original_input_allocation().has_retained_file() ||
+        (lance.original_input_allocation().has_retained_file() &&
+         (!lance.dataset_uri().starts_with("s3://") ||
+          !pangrova::lance::closure_profile::legacy(lance.original_input_allocation().retained_file().source_snapshot()) ||
+          lance.original_input_allocation().retained_file().source_snapshot().table_id().empty() ||
+          lance.base_snapshot().table_id().empty() ||
+          lance.original_input_allocation().retained_file().source_snapshot().table_id() == lance.base_snapshot().table_id() ||
+          lance.original_input_allocation().retained_file().source_snapshot().dataset_uri() == lance.dataset_uri())) ||
         lance.base_snapshot().exact_revision_scope_sha256().size() != 32) {
-      throw std::invalid_argument("Extent-pack base requires its original eager Arrow APPEND task");
+      throw std::invalid_argument("Extent-pack base requires its original eager or retained FILE Arrow APPEND task");
     }
   }
   const auto& catalog = lance.catalog();
@@ -3848,7 +3854,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
           if (original.has_base_snapshot() &&
               original.base_snapshot().closure_profile() == proto::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
               original.base_snapshot().tenant_id() != request.security().tenant_id()) {
-            throw std::invalid_argument("Extent-pack eager APPEND differs from its original tenant");
+            throw std::invalid_argument("Extent-pack Arrow APPEND differs from its original tenant");
           }
           if (request.task_kind() != proto::TASK_KIND_WRITE || config.resource_limit.max_object_store_write_bytes <= 0 ||
               config.resource_limit.max_spill_bytes <= 0 ||

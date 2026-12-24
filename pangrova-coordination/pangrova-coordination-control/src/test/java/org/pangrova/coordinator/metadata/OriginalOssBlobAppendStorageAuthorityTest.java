@@ -139,6 +139,24 @@ class OriginalOssBlobAppendStorageAuthorityTest {
         }
     }
 
+    @Test
+    void typedDestinationFileKeepsSeparateOriginalS3SourceAndRejectsWrongOwner() {
+        var fixture = extentFixture(StorageType.S3, 1);
+        var original = lance(fixture.task());
+        var file = OriginalRetainedFileTaskFixture.attach(original, fixture.task().getAttempt().getQueryOrJobId());
+        var task = bind(fixture.task(), file).toBuilder().setResourceGrant(fixture.task().getResourceGrant().toBuilder()
+                .setObjectStoreReadBytes(24).setSpillBytes(8192 + 24)).build();
+        var authority = OriginalArrowInputStorageAuthority.resolve(fixture.descriptor(), task);
+        var issued = OriginalArrowInputTaskPlan.bind(task, file.getOriginalInputAllocation(), authority);
+        assertThat(OriginalArrowInputTaskPlan.require(issued).getTaskAttempt()).isEqualTo(task.getAttempt());
+        assertThat(lance(issued).getOriginalInputAllocation().getRetainedFile().getSourceSnapshot()
+                .getClosureProfileValue()).isZero();
+        assertThat(lance(issued).getBaseSnapshot().getClosureProfileValue()).isEqualTo(2);
+        assertThatThrownBy(() -> OriginalArrowInputStorageAuthority.resolve(fixture.descriptor(),
+                bind(task, OriginalRetainedFileTaskFixture.attach(original, "foreign"))))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private record ExtentFixture(CatalogDescriptor descriptor, TaskRequest task, String region,
             Map<String, String> options) {}
 

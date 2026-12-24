@@ -559,10 +559,13 @@ fn require_extent_candidate_request(request:&LanceBlobCandidateObserveRequest)->
     if base.is_some()==create.is_some(){return Err("Original extent requires exactly one CREATE or APPEND authority".into())}
     if stage.closure_profile!=2 || selection.closure_profile!=2 || stage.extent_finalize.is_some()
         || selection.extent_pack.is_none() || selection.segment_manifest.is_some()
-        || selection.retained_file.is_some() || selection.retained_media.is_some()
+        || selection.retained_media.is_some()
         || inventory.producer_extent_root.is_none() || inventory.producer_segment_seal.is_some()
         || inventory.producer_tree_seal.is_some() || inventory.rows>1u64<<32 {
         return Err("Invalid original first extent conversion observer".into());
+    }
+    if let Some(file)=selection.retained_file.as_ref(){
+        require_extent_retained_file(stage,base.ok_or("Retained FILE extent requires its original APPEND parent")?,inventory.rows,file)?;
     }
     let successor=stage.extent_successor_witness.as_ref();
     let mut create_scope=None;
@@ -600,6 +603,84 @@ fn require_extent_candidate_request(request:&LanceBlobCandidateObserveRequest)->
         return Err("Original extent terminal descriptor differs from exact producer root".into());
     }
     Ok(true)
+}
+
+/// The separate original FILE source remains legacy and held by its existing
+/// owner. This cannot open it or grant a new read; only the exact new typed
+/// destination suffix is independently inspected below.
+fn require_extent_retained_file(stage:&crate::canonical::pangrova::protocol::v2::LanceBlobStageControlRequest,
+        base:&LanceBlobAppendBase,rows:u64,file:&crate::canonical::pangrova::protocol::v2::OriginalArrowRetainedFileInput)
+        ->Result<(),String>{
+    let destination=base.snapshot.as_ref().ok_or("Missing original retained FILE destination")?;
+    let source=file.source_snapshot.as_ref().ok_or("Missing original retained FILE source")?;
+    let security=stage.security.as_ref().ok_or("Missing retained FILE tenant")?;
+    let revision=file.revision.as_ref().ok_or("Missing original retained FILE revision")?;
+    let size=revision.size_bytes.ok_or("Missing original retained FILE size")?;
+    crate::table::managed_reference::validate(source,&source.dataset_uri,source.version)?;
+    digest32(file.content_sha256.as_ref())?;
+    if base.closure_profile!=2||destination.closure_profile!=2||base.extent_root.is_none()||base.extent_pack.is_none()
+        ||stage.extent_successor_witness.is_none()||!stage.dataset_uri.starts_with("s3://")
+        ||destination.dataset_uri!=stage.dataset_uri||!source.dataset_uri.starts_with("s3://")
+        ||source.table_id==destination.table_id||source.dataset_uri==destination.dataset_uri
+        ||source.exact_revision_scope_sha256.len()!=32||destination.tenant_id!=security.tenant_id
+        ||source.tenant_id!=security.tenant_id||base.rows.checked_add(1)!=Some(rows)
+        ||revision.provider!=Provider::S3 as i32||revision.scope_sha256.len()!=32||revision.object_key.is_empty()
+        ||!crate::ffi::source_version::valid_version(&revision.version_id)||!(1..=8*1024*1024).contains(&size)
+        ||stage.execution_id.is_empty()||file.execution_id!=stage.execution_id
+        ||file.source_hold_id!=format!("stage-file-read:{}",stage.execution_id)
+        ||file.file_publication_id.is_empty()||!file.exact_locator.starts_with("pangrova-blob://exact/")
+        ||file.mime_type.is_empty()||file.source_schema.is_empty()||file.source_table.is_empty()
+        ||file.source_column.is_empty()||file.destination_column.is_empty(){
+        return Err("Typed retained FILE differs from its independently held original source and exact APPEND destination".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod extent_retained_file_tests {
+    use super::*;
+    use crate::canonical::pangrova::protocol::v2::{LanceBlobStageControlRequest,
+        OriginalArrowRetainedFileInput,ExactObjectRevisionRef};
+    fn accepted(uri:&str,table:&str,profile:i32)->AcceptedSourceSnapshotRef{
+        let id="a".repeat(64);
+        AcceptedSourceSnapshotRef{catalog:Some(CatalogExecutionBinding{catalog_name:"lake".into(),
+            catalog_incarnation_id:"incarnation".into(),catalog_revision:3,..Default::default()}),table_id:table.into(),
+            table_generation:9,dataset_uri:uri.into(),version:1,manifest_relative_path:format!("_pangrova/prepared/{id}.manifest"),
+            manifest_sha256:Some(checksum(b"manifest")),physical_schema_sha256:Some(checksum(b"schema")),
+            size_bytes:64,naming_scheme:"V2".into(),membership_id:id,tenant_id:"tenant".into(),
+            accepted_origin_catalog_revision:3,exact_revision_scope_sha256:vec![1;32],closure_profile:profile}
+    }
+    #[test]
+    fn typed_file_append_keeps_independent_ordinary_source_and_one_exact_delta(){
+        let target=accepted("s3://bucket/db/blob","target",2);
+        let base=LanceBlobAppendBase{snapshot:Some(target.clone()),rows:42,closure_profile:2,
+            extent_root:Some(Default::default()),extent_pack:Some(Default::default()),..Default::default()};
+        let stage=LanceBlobStageControlRequest{dataset_uri:target.dataset_uri.clone(),execution_id:"query".into(),
+            security:Some(SecurityContext{tenant_id:"tenant".into(),..Default::default()}),
+            extent_successor_witness:Some(Default::default()),..Default::default()};
+        let file=OriginalArrowRetainedFileInput{source_snapshot:Some(accepted("s3://bucket/db/file","source",0)),
+            source_schema:"db".into(),source_table:"file".into(),source_column:"payload".into(),destination_column:"blob".into(),
+            execution_id:"query".into(),source_hold_id:"stage-file-read:query".into(),file_publication_id:"fixture".into(),
+            exact_locator:"pangrova-blob://exact/fixture".into(),mime_type:"application/octet-stream".into(),
+            content_sha256:Some(checksum(b"file bytes")),revision:Some(ExactObjectRevisionRef{provider:Provider::S3 as i32,
+                scope_sha256:vec![2;32],object_key:"fixture/file".into(),version_id:"exact-version".into(),size_bytes:Some(10)})};
+        assert!(require_extent_retained_file(&stage,&base,43,&file).is_ok());
+        assert!(require_extent_retained_file(&stage,&base,44,&file).is_err());
+        let mut legacy=base.clone();legacy.closure_profile=0;legacy.snapshot.as_mut().unwrap().closure_profile=0;
+        assert!(require_extent_retained_file(&stage,&legacy,43,&file).is_err());
+        let mut no_witness=stage.clone();no_witness.extent_successor_witness=None;
+        assert!(require_extent_retained_file(&no_witness,&base,43,&file).is_err());
+        let mut wrong=file.clone();wrong.source_snapshot.as_mut().unwrap().closure_profile=2;
+        assert!(require_extent_retained_file(&stage,&base,43,&wrong).is_err());
+        let mut wrong=file.clone();wrong.source_snapshot.as_mut().unwrap().table_id="target".into();
+        assert!(require_extent_retained_file(&stage,&base,43,&wrong).is_err());
+        let mut wrong=file.clone();wrong.source_snapshot.as_mut().unwrap().tenant_id="another".into();
+        assert!(require_extent_retained_file(&stage,&base,43,&wrong).is_err());
+        let mut wrong=file.clone();wrong.revision.as_mut().unwrap().version_id="null".into();
+        assert!(require_extent_retained_file(&stage,&base,43,&wrong).is_err());
+        let mut wrong=file.clone();wrong.source_hold_id="other".into();
+        assert!(require_extent_retained_file(&stage,&base,43,&wrong).is_err());
+    }
 }
 
 fn create_extent_authority(stage:&crate::canonical::pangrova::protocol::v2::LanceBlobStageControlRequest,

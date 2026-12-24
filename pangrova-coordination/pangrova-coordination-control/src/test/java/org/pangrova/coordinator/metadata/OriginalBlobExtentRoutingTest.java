@@ -107,4 +107,29 @@ class OriginalBlobExtentRoutingTest {
     private static Checksum checksum(ByteString value) {
         return Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256).setDigest(value).build();
     }
+    @Test
+    void originalFileOnlyExtendsAlreadyTypedS3AppendAndNoOtherInputKind() {
+        var typed = org.pangrova.protocol.v2.LanceWriteBinding.newBuilder()
+                .setOperation(org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND)
+                .setDatasetUri("s3://bucket/db/t").setExpectedReadVersion(1)
+                .setBaseSnapshot(org.pangrova.protocol.v2.AcceptedSourceSnapshotRef.newBuilder()
+                        .setClosureProfileValue(2).setVersion(1))
+                .setOriginalInputAllocation(org.pangrova.protocol.v2.OriginalArrowInputAllocation.newBuilder()
+                        .setRetainedFile(org.pangrova.protocol.v2.OriginalArrowRetainedFileInput.getDefaultInstance()))
+                .build();
+        assertThat(WorkerNativeDatasetControl.supportsOriginalExtentInput(typed)).isTrue();
+        assertThat(WorkerNativeDatasetControl.supportsOriginalExtentInput(
+                typed.toBuilder().setBaseSnapshot(typed.getBaseSnapshot().toBuilder().setClosureProfileValue(0))
+                        .build())).isFalse();
+        assertThat(WorkerNativeDatasetControl.supportsOriginalExtentInput(
+                typed.toBuilder().setDatasetUri("oss://bucket/db/t").build())).isFalse();
+        assertThat(WorkerNativeDatasetControl.supportsOriginalExtentInput(
+                typed.toBuilder().clearBaseSnapshot().setExpectedReadVersion(0)
+                        .setOperation(org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE)
+                        .build())).isFalse();
+        assertThat(WorkerNativeDatasetControl.supportsOriginalExtentInput(typed.toBuilder()
+                .setOriginalInputAllocation(typed.getOriginalInputAllocation().toBuilder().setRetainedMedia(
+                        org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput.getDefaultInstance())).build()))
+                .isFalse();
+    }
 }

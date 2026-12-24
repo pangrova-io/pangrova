@@ -767,9 +767,8 @@ final class PublishedLanceSchemaOracle {
         }
     }
 
-    static void verifyFileCopy(DataSource db, String catalog, IndependentStageStorage storage, Path root,
-            FrozenStagePublicationAssertions.Published source, String execution, byte[] expected, int published)
-            throws Exception {
+    static org.pangrova.protocol.v2.LanceWriteBinding requireOriginalHeldFileCopy(DataSource db,
+            FrozenStagePublicationAssertions.Published source, String execution, byte[] expected) throws Exception {
         var entry = OriginalBlobAdmissionEvidence.read(db, execution);
         var write = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(entry.writeOutputBinding()).getLance();
         var allocation = write.getOriginalInputAllocation();
@@ -816,6 +815,13 @@ final class PublishedLanceSchemaOracle {
                 assertThat(rows.next()).isFalse();
             }
         }
+        return write;
+    }
+
+    static void verifyFileCopy(DataSource db, String catalog, IndependentStageStorage storage, Path root,
+            FrozenStagePublicationAssertions.Published source, String execution, byte[] expected, int published)
+            throws Exception {
+        var write = requireOriginalHeldFileCopy(db, source, execution, expected);
         var journal = new org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal(db);
         var child = journal.getReceipt(execution).orElseThrow();
         assertThat(child.publication().publishedVersion()).isEqualTo(published);
@@ -853,7 +859,7 @@ final class PublishedLanceSchemaOracle {
                         finally:
                             blob.close()
                     """, directory.toString(), Integer.toString(version), Integer.toString(expected.length),
-                    held.contentSha256()).redirectErrorStream(true).redirectOutput(report.toFile()).start();
+                    Sha256Digests.sha256Hex(expected)).redirectErrorStream(true).redirectOutput(report.toFile()).start();
             checkedManifest(directory, report, process, false);
         }
     }

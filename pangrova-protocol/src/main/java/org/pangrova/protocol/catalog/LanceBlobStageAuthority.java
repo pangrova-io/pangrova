@@ -149,15 +149,18 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
             Objects.requireNonNull(origin);
             var wire = request.wireRequest();
             if (wire.getClosureProfileValue() != 2 || !wire.hasAllocation()
-                    || wire.getAllocation().hasRetainedMedia() || wire.getAllocation().hasRetainedFile()
+                    || wire.getAllocation().hasRetainedMedia()
+                    || (wire.getAllocation().hasRetainedFile() && (wire.getRows() != 1
+                            || wire.getWinnersCount() != 1 || wire.getAppendBase().getClosureProfileValue() != 2))
                     || (origin instanceof LanceBlobExtentStageSeal.Genesis creation
                             ? !wire.hasCreateReservation() || wire.hasAppendBase()
+                                    || wire.getAllocation().hasRetainedFile()
                                     || !wire.getCreateReservation().equals(creation.reservation())
                                     || !request.datasetUri().equals(creation.datasetUri())
                                     || !wire.getAllocation().getDatasetSchemaFenceSha256().getDigest()
                                             .equals(creation.physicalSchema())
                             : !wire.hasAppendBase() || wire.hasCreateReservation())) {
-                throw new IllegalArgumentException("Extent input requires its exact original eager CREATE or APPEND");
+                throw new IllegalArgumentException("Extent input requires its exact original CREATE or APPEND");
             }
         }
     }

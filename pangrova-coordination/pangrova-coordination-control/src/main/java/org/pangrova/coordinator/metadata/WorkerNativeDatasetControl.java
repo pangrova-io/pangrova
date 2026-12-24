@@ -3739,7 +3739,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private NativeWritePreparation prepareRetainedBlobCandidate(ConnectorSession session,
             ConnectorOutputTableHandle output, WriteCommitEntry intent, SourcePublicationReservation reservation) {
         long retainedBytes = 0;
-        boolean eagerInput;
+        boolean supportedExtentInput;
         boolean typedBase;
         boolean creation = reservation.base().version() == 0;
         try {
@@ -3761,9 +3761,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 throw new IllegalArgumentException("Unrecognized original Blob APPEND base profile");
             }
             typedBase = baseProfile == 2;
-            eagerInput = !original.getOriginalInputAllocation().hasRetainedMedia()
-                    && !original.getOriginalInputAllocation().hasRetainedFile();
-            if (creation && !eagerInput) {
+            boolean retainedMedia = original.getOriginalInputAllocation().hasRetainedMedia();
+            boolean retainedFile = original.getOriginalInputAllocation().hasRetainedFile();
+            supportedExtentInput = supportsOriginalExtentInput(original);
+            if (creation && (retainedMedia || retainedFile)) {
                 throw new IllegalArgumentException("Original retained input requires its exact APPEND parent");
             }
             if (original.getOriginalInputAllocation().hasRetainedMedia()) {
@@ -3797,7 +3798,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var qualified = qualifiedOriginalBlobExtent(reservation, catalogBinding(),
                 Objects.requireNonNull(dependencies.blobExtentQualification.get()));
         Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> publication;
-        if (selectOriginalBlobExtent(enrollment, typedBase, eagerInput, qualified.isPresent())) {
+        if (selectOriginalBlobExtent(enrollment, typedBase, supportedExtentInput, qualified.isPresent())) {
             publication = prepareQualifiedExtent(session, reservation, grant, dispatch, stages, enrollment, typedBase,
                     qualified.orElseThrow());
         } else {
@@ -3828,20 +3829,32 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         return signed.filter(role -> role.matches(creation));
     }
 
+    /** FILE uses only an already accepted typed S3 APPEND; the original P1 FILE path is unchanged. */
+    static boolean supportsOriginalExtentInput(org.pangrova.protocol.v2.LanceWriteBinding original) {
+        var allocation = original.getOriginalInputAllocation();
+        if (allocation.hasRetainedMedia()) return false;
+        return !allocation.hasRetainedFile() || (original.hasBaseSnapshot()
+                && original.getBaseSnapshot().getClosureProfileValue() == 2
+                && original.getExpectedReadVersion() > 0
+                && original.getOperation() == org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                && original.getDatasetUri().startsWith("s3://"));
+    }
+
     /** Select once from immutable input kind, accepted base profile and original durable enrollment. */
-    static boolean selectOriginalBlobExtent(int enrollment, boolean typedBase, boolean eagerInput, boolean qualified) {
+    static boolean selectOriginalBlobExtent(int enrollment, boolean typedBase, boolean supportedExtentInput,
+            boolean qualified) {
         if (enrollment < 0 || enrollment > 2) {
             throw new IllegalArgumentException("Unrecognized original Blob closure enrollment");
         }
         if (typedBase || enrollment == 2) {
-            if (enrollment == 1 || !eagerInput || !qualified) {
-                throw new IllegalStateException("Original Blob extent requires its eager input and current "
+            if (enrollment == 1 || !supportedExtentInput || !qualified) {
+                throw new IllegalStateException("Original Blob extent requires its supported exact input and current "
                         + "signed source qualification without a legacy enrollment");
             }
             return true;
         }
-        // Existing legacy attempts and special retained inputs never switch physical producers.
-        return enrollment == 0 && eagerInput && qualified;
+        // Existing legacy attempts and unqualified input kinds never switch physical producers.
+        return enrollment == 0 && supportedExtentInput && qualified;
     }
 
     private Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> prepareQualifiedExtent(

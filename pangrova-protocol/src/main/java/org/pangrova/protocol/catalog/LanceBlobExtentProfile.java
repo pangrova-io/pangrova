@@ -290,8 +290,11 @@ public final class LanceBlobExtentProfile {
             CatalogExecutionBinding catalog, String datasetUri, String scope) {
         if (input.getClosureProfileValue() != 2 || !input.hasAppendBase() || input.hasCreateReservation()
                 || !input.hasAllocation()
-                || input.getAllocation().hasRetainedMedia() || input.getAllocation().hasRetainedFile()
+                || input.getAllocation().hasRetainedMedia()
                 || input.getMetadataBytes() < MAX_PACK_BYTES) throw unsupported();
+        if (input.getAllocation().hasRetainedFile() && input.getAppendBase().getClosureProfileValue() != 2) {
+            throw new IllegalArgumentException("Retained FILE requires an already typed accepted APPEND parent");
+        }
         return requireExtentParent(input.getAppendBase(), catalog, datasetUri, scope);
     }
 

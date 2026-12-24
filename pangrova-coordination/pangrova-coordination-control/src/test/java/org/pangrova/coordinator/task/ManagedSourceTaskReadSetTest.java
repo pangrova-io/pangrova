@@ -191,6 +191,56 @@ class ManagedSourceTaskReadSetTest {
         }
     }
 
+    @Test
+    void typedRetainedFileJournalsBothOriginalSourceAndDestinationUntilPhysicalDrain() {
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("catalog").setConnectorProvider("lance")
+                .setCatalogIncarnationId("incarnation").setCatalogRevision(1)
+                .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[]{1})).build();
+        var sha = ProtocolChecksums.sha256(new byte[]{2});
+        var destination = new AcceptedSourceSnapshot(new SourceCatalogDeployment("catalog", "incarnation", 1),
+                "tenant", "table", 1, "s3://bucket/warehouse", 1,
+                "_pangrova/prepared/" + "a".repeat(64) + ".manifest", sha.getDigest().toByteArray(),
+                sha.getDigest().toByteArray(), 1024, "V2", "a".repeat(64), 1, "b".repeat(64));
+        var typed = LanceWriteBinding.newBuilder().setCatalog(catalog).setDatasetUri(destination.datasetUri())
+                .setExpectedReadVersion(1).setSchemaFenceSha256(sha)
+                .setWriteId("write").setGeneration("generation").setAllocationStagingPrefix("_pangrova/staging/write")
+                .setOutputHandle(org.pangrova.protocol.v2.SerializedConnectorOutputHandle.newBuilder()
+                        .setPayload(ByteString.copyFromUtf8("original"))
+                        .setPayloadChecksum(ProtocolChecksums.sha256(ByteString.copyFromUtf8("original"))))
+                .setOperation(org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND)
+                .setBaseSnapshot(SourceSnapshotCodec.encodeExtent(destination, catalog)).build();
+        var file = org.pangrova.coordinator.metadata.OriginalRetainedFileTaskFixture.attach(typed, "execution");
+        var attempt = TaskAttemptId.newBuilder().setTaskId("task").setQueryOrJobId("execution")
+                .setControlEpoch(1).setPlanEpoch(1).setFencingToken(1)
+                .setExecutionOwner(org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder()
+                        .setOwnerId("owner").setOwnerIncarnation("incarnation").setFencingToken(1)).build();
+        var task = writeTask(TaskRequest.newBuilder().setAttempt(attempt)
+                .setTaskKind(org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE)
+                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("writer"))
+                .setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
+                        .setSpillBytes(8192 + 24).setObjectStoreReadBytes(24).setObjectStoreWriteBytes(8192))
+                .build(), file);
+        String root = file.getDatasetUri() + "/"
+                + org.pangrova.protocol.catalog.NativeWriteBinder.attemptPrefix(file.getAllocationStagingPrefix(), attempt)
+                + "/original-arrow";
+        var storage = org.pangrova.protocol.v2.ArtifactStorageAuthority.newBuilder().setRootUri(root)
+                .setCatalog(catalog).setRequireS3Version(true)
+                .setExactRevisionScopeSha256(ByteString.fromHex("b".repeat(64))).build();
+        var bound = org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.bind(
+                task, file.getOriginalInputAllocation(), storage);
+        var entered = bound.getExecutionOptions().getWrite().getOutputBinding().getLance();
+        var retained = org.pangrova.protocol.source.SourceSnapshotCodec.decode(
+                file.getOriginalInputAllocation().getRetainedFile().getSourceSnapshot(), catalog);
+        assertThat(CoordinatorTaskTracker.managedSourceReads(writeTask(task, entered)).memberships())
+                .containsExactlyInAnyOrder(
+                        org.pangrova.query.api.journal.ManagedSourceReadSet.Membership.from(destination),
+                        org.pangrova.query.api.journal.ManagedSourceReadSet.Membership.from(retained));
+        assertThatThrownBy(() -> CoordinatorTaskTracker.managedSourceReads(writeTask(task,
+                entered.toBuilder().setOriginalInputAllocation(entered.getOriginalInputAllocation().toBuilder()
+                        .setRetainedFile(entered.getOriginalInputAllocation().getRetainedFile().toBuilder()
+                                .setExecutionId("wrong"))).build()))).isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static TaskRequest writeTask(TaskRequest request, LanceWriteBinding write) {
         return request.toBuilder().setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(
                 WriteTaskOptions.newBuilder().setOutputBinding(WriteOutputBinding.newBuilder().setLance(write))))

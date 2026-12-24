@@ -1,6 +1,15 @@
 package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.ByteString;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
+import org.apache.arrow.vector.types.pojo.Schema;
+import org.pangrova.connector.api.enums.NativeWriteOperation;
+import org.pangrova.connector.api.metadata.NativeWriteAllocation;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.v2.LanceOriginalArrowInputFragment;
+import org.pangrova.protocol.v2.OriginalArrowRetainedFileInput;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -35,6 +44,8 @@ import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 
 import java.net.URI;
+import java.time.Instant;
+import java.util.Map;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -106,6 +117,91 @@ class LanceBlobExtentSuccessorCodecTest {
                 RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
                 prepare(full, full.input().toBuilder().setRows(1).build())))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void retainedFileAppendUsesTheSameElectedInputAndIndependentCandidate() {
+        var f = fixture(StorageType.S3, 8193);
+        var file = retainedFile(f);
+        var allocation = fileAllocation(f, file);
+        var input = f.input().toBuilder().setRows(1).setAllocation(allocation)
+                .addWinners(LanceOriginalArrowInputFragment.newBuilder().setRowsWritten(1)
+                        .setInputBytes(f.input().getInputObjectBytes())).build();
+        var stage = prepare(f, input);
+        LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
+                stage);
+        var bound = new LanceBlobStageAuthority.ExtentInput(
+                new LanceOriginalInputCohort.InputRequest(input, f.reservation().base().datasetUri()),
+                f.parent().prior());
+        assertThat(bound.request().wireRequest().getAllocation().getRetainedFile()).isEqualTo(file);
+        var request = candidate(f, 1, input, Optional.of(file));
+        LanceBlobCandidateCodec.requireRequest(request);
+        assertThat(request.getSelection().getRetainedFile()).isEqualTo(file);
+        var legacy = input.getAppendBase().toBuilder().setClosureProfileValue(0).build();
+        var conversion = input.toBuilder().setAppendBase(legacy).build();
+        assertThatThrownBy(() -> LanceBlobStageControlCodec.requireRequest(
+                RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE, prepare(f, conversion)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("typed accepted APPEND parent");
+        assertThatThrownBy(() -> new LanceBlobStageAuthority.ExtentInput(
+                new LanceOriginalInputCohort.InputRequest(conversion, f.reservation().base().datasetUri()),
+                f.parent().prior())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireRequest(request.toBuilder()
+                .setSelection(request.getSelection().toBuilder().setAppendBase(legacy)).build()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("typed accepted APPEND parent");
+        for (var bad : List.of(input.toBuilder().setRows(2).build(), input.toBuilder().clearWinners().build(),
+                input.toBuilder().setStageBytes(input.getInputObjectBytes() + file.getRevision().getSizeBytes() - 1).build(),
+                input.toBuilder().setWinners(0, input.getWinners(0).toBuilder().setRowsWritten(2)).build(),
+                input.toBuilder().setWinners(0, input.getWinners(0).toBuilder().setInputBytes(17)).build(),
+                input.toBuilder().setAllocation(allocation.toBuilder().setMaximumRows(2)).build(),
+                input.toBuilder().setAllocation(allocation.toBuilder().setRetainedFile(file.toBuilder()
+                        .setSourceSnapshot(file.getSourceSnapshot().toBuilder().setClosureProfileValue(2)))).build(),
+                input.toBuilder().setAllocation(allocation.toBuilder().setRetainedMedia(
+                        OriginalArrowRetainedMediaInput.getDefaultInstance())).build())) {
+            assertThatThrownBy(() -> LanceBlobStageControlCodec.requireRequest(
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE, prepare(f, bad)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        var oss = fixture(StorageType.OSS, 8193);
+        var ossInput = oss.input().toBuilder().setRows(1).setAllocation(fileAllocation(oss, file))
+                .addWinners(input.getWinners(0)).build();
+        assertThatThrownBy(() -> LanceBlobStageControlCodec.requireRequest(
+                RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE, prepare(oss, ossInput)))
+                .isInstanceOf(IllegalArgumentException.class);
+        var nonSingleton = candidate(f);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireRequest(nonSingleton.toBuilder()
+                .setSelection(nonSingleton.getSelection().toBuilder().setRetainedFile(file)).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireRequest(request.toBuilder()
+                .setSelection(request.getSelection().toBuilder().setRetainedFile(file.toBuilder()
+                        .setExecutionId("different-owner"))).build())).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static OriginalArrowRetainedFileInput retainedFile(Fixture f) {
+        var source = new AcceptedSourceSnapshot(f.parent().snapshot().deployment(), "tenant", "files", 1,
+                "s3://bucket/db/files", 1, "_pangrova/prepared/" + PREVIOUS + ".manifest",
+                digest("file manifest").toByteArray(), SCHEMA.toByteArray(), 64, "V2", PREVIOUS, 3, SCOPE);
+        var owner = new ExecutionAnchor("execution", "owner", "incarnation", 1, Instant.EPOCH,
+                Instant.EPOCH.plusSeconds(5));
+        var key = new SourceTableKey("tenant", new SchemaTableName("db", "files"));
+        var publication = UUID.fromString("11111111-1111-1111-1111-111111111111");
+        var sha = Sha256Digests.sha256Hex("retained bytes");
+        String locator = "pangrova-blob://exact/" + Sha256Digests.sha256Hex("tenant") + "/" + publication
+                + "/22222222-2222-2222-2222-222222222222/" + "e".repeat(64) + "/" + sha;
+        var row = new StageFileSnapshotAuthority.Selection(key, source, owner, "content", publication,
+                Sha256Digests.sha256Hex(locator), sha, 24, "image/png");
+        var revision = new ExactObjectRevision(StorageType.S3, SCOPE, "files/original", "immutable", row.bytes());
+        return OriginalRetainedFile.freeze(row, f.catalog(), revision, locator, "payload").wire();
+    }
+
+    private static OriginalArrowInputAllocation fileAllocation(Fixture f, OriginalArrowRetainedFileInput file) {
+        var owner = new NativeWriteAllocation(f.reservation().base().datasetUri(), NativeWriteOperation.APPEND, 3,
+                SCHEMA.toByteArray(), "write", "_pangrova/write-staging/write", "generation", List.of("payload"));
+        var schema = new Schema(List.of(new Field("payload",
+                new FieldType(true, new ArrowType.Struct(), null, Map.of("ARROW:extension:name", "lance.blob.v2")),
+                List.of(new Field("data", FieldType.nullable(new ArrowType.LargeBinary()), List.of()),
+                        new Field("uri", FieldType.nullable(new ArrowType.Utf8()), List.of())))));
+        return OriginalArrowInputAllocationCodec.encode(OriginalArrowInputAllocationCodec.freeze(
+                owner, schema, 1, 4096, 65536, 1)).toBuilder().setRetainedFile(file).build();
     }
 
     @Test
@@ -272,11 +368,16 @@ class LanceBlobExtentSuccessorCodecTest {
     }
 
     private static LanceBlobCandidateObserveRequest candidate(Fixture f) {
+        return candidate(f, 2, f.input(), Optional.empty());
+    }
+
+    private static LanceBlobCandidateObserveRequest candidate(Fixture f, long delta,
+            LanceBlobStageInputRequest input, Optional<OriginalArrowRetainedFileInput> file) {
         var reservation = f.reservation();
         var prior = f.parent().prior();
         var prefix = LanceBlobStageInventory.newBuilder().setClosureProfileValue(2)
                 .setPublicationIntentSha256(ByteString.fromHex(NEXT)).setTransactionUuid(TX_BYTES)
-                .setTimestampNanos(GRANT.timestampNanos()).setVersion(4).setRows(prior.rows() + 2).addBlobFieldIds(0)
+                .setTimestampNanos(GRANT.timestampNanos()).setVersion(4).setRows(prior.rows() + delta).addBlobFieldIds(0)
                 .setPhysicalSchemaSha256(SCHEMA).setSemanticSchemaSha256(SEMANTIC)
                 .setProducerExtentRowRootSha256(digest("new rows")).setTotalBytes(20)
                 .addMembers(member(Member.Role.MANIFEST, reservation.manifestRelativePath(), 4))
@@ -290,7 +391,7 @@ class LanceBlobExtentSuccessorCodecTest {
             receipts.add(exact(f.provider(), reservation.base().datasetUri(), member.getRelativePath(),
                     member.getSizeBytes(), member.getSha256(), i));
         }
-        var root = LanceBlobExtentRoot.newBuilder().setFormatVersion(1).setVersion(4).setRows(prior.rows() + 2)
+        var root = LanceBlobExtentRoot.newBuilder().setFormatVersion(1).setVersion(4).setRows(prior.rows() + delta)
                 .setSourceScopeSha256(prior.stableScope()).setPublicationIntentSha256(ByteString.fromHex(NEXT))
                 .setBlobFieldId(0).setDataObjects(prior.objects() + 1).setDataBytes(2010)
                 .setRowRootSha256(digest("new rows"))
@@ -312,8 +413,8 @@ class LanceBlobExtentSuccessorCodecTest {
         receipts.add(exact(f.provider(), reservation.base().datasetUri(), pack.getRelativePath(),
                 pack.getSizeBytes(), pack.getSha256(), 3));
         var selection = LanceBlobCandidateCodec.extentSelection(reservation.base().datasetUri(), terminal,
-                f.parent().wire(), GRANT.metadataBytes(), new byte[]{1}, receipts);
-        return LanceBlobCandidateObserveRequest.newBuilder().setStage(prepare(f, f.input()).toBuilder().clearInput())
+                f.parent().wire(), GRANT.metadataBytes(), new byte[]{1}, receipts, file);
+        return LanceBlobCandidateObserveRequest.newBuilder().setStage(prepare(f, input).toBuilder().clearInput())
                 .setSelection(selection.wireSelection()).build();
     }
 

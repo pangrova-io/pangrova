@@ -267,7 +267,8 @@ public final class LanceBlobCandidateCodec {
         var inventory = LanceBlobExtentStageSeal.storedInventory(selection.getInventory().toByteArray());
         if (stage.getClosureProfileValue() != 2 || selection.hasAppendBase() == selection.hasCreateReservation()
                 || !selection.hasManifest() || !selection.hasTransaction() || !selection.hasExtentPack()
-                || selection.hasSegmentManifest() || selection.hasRetainedMedia() || selection.hasRetainedFile()
+                || selection.hasSegmentManifest() || selection.hasRetainedMedia()
+                || (selection.hasCreateReservation() && selection.hasRetainedFile())
                 || !selection.getUnknownFields().asMap().isEmpty()
                 || !inventory.hasProducerExtentRoot() || inventory.getBlobFieldIdsCount() != 1
                 || inventory.getBlobFieldIds(0) < 0 || inventory.getRows() <= 0
@@ -280,6 +281,9 @@ public final class LanceBlobCandidateCodec {
                 || inventory.getTransactionUuid().size() != 16 || inventory.getTimestampNanos() <= 0
                 || !inventory.getPublicationIntentSha256().equals(stage.getPublicationIntentSha256())) {
             throw new IllegalArgumentException("Invalid bounded original extent candidate");
+        }
+        if (selection.hasRetainedFile() && selection.getAppendBase().getClosureProfileValue() != 2) {
+            throw new IllegalArgumentException("Retained FILE requires an already typed accepted APPEND parent");
         }
         var root = inventory.getProducerExtentRoot();
         LanceBlobExtentStageSeal.Origin origin;
@@ -308,6 +312,17 @@ public final class LanceBlobCandidateCodec {
                     || !inventory.getPhysicalSchemaSha256().equals(
                             ByteString.copyFrom(append.snapshot().schemaSha256()))) {
                 throw new IllegalArgumentException("Extent candidate differs from its exact original APPEND parent");
+            }
+            if (selection.hasRetainedFile()) {
+                var file = OriginalRetainedFile.require(selection.getRetainedFile(), stage.getExecutionId(),
+                        stage.getSecurity().getTenantId());
+                if (!stage.getDatasetUri().startsWith("s3://")
+                        || append.snapshot().tableId().equals(file.snapshot().tableId())
+                        || append.snapshot().datasetUri().equals(file.snapshot().datasetUri())
+                        || root.getRows() != prior.rows() + 1) {
+                    throw new IllegalArgumentException(
+                            "Retained FILE candidate differs from the original extent APPEND");
+                }
             }
             origin = prior;
             parent = Optional.of(append);
@@ -412,8 +427,17 @@ public final class LanceBlobCandidateCodec {
     public static OriginalSelection extentSelection(String datasetUri, LanceBlobStageInventory inventory,
             org.pangrova.protocol.v2.LanceBlobAppendBase parent, long metadataBudget, byte[] retirement,
             java.util.List<CatalogObjectMembership.ExactReceipt> receipts) {
-        return extentSelection(datasetUri, inventory,
-                LanceBlobCandidateSelection.newBuilder().setAppendBase(parent), metadataBudget, retirement, receipts);
+        return extentSelection(datasetUri, inventory, parent, metadataBudget, retirement, receipts, Optional.empty());
+    }
+
+    /** Exact original separately held FILE, frozen with the APPEND candidate for the independent observer. */
+    public static OriginalSelection extentSelection(String datasetUri, LanceBlobStageInventory inventory,
+            org.pangrova.protocol.v2.LanceBlobAppendBase parent, long metadataBudget, byte[] retirement,
+            java.util.List<CatalogObjectMembership.ExactReceipt> receipts,
+            Optional<org.pangrova.protocol.v2.OriginalArrowRetainedFileInput> file) {
+        var builder = LanceBlobCandidateSelection.newBuilder().setAppendBase(parent);
+        file.ifPresent(builder::setRetainedFile);
+        return extentSelection(datasetUri, inventory, builder, metadataBudget, retirement, receipts);
     }
 
     /** Typed original CREATE selection with no fabricated accepted parent. */

@@ -81,7 +81,7 @@ public final class OriginalArrowInputStorageAuthority {
         var options = oss ? CatalogStorageRoutingContract.ordinaryOssWriteOptions(properties)
                 : Map.of("path-style-access", properties.get(prefix + "path-style-access"));
         if (typed) {
-            requireExtentParent(output, tenant, oss, properties, prefix, options);
+            requireExtentParent(output, task.getAttempt().getQueryOrJobId(), tenant, oss, properties, prefix, options);
         } else if (oss && output.hasBaseSnapshot()) {
             var accepted = SourceSnapshotCodec.decode(output.getBaseSnapshot(), output.getCatalog());
             var source = ObjectLocation.forRoot(
@@ -109,14 +109,14 @@ public final class OriginalArrowInputStorageAuthority {
     }
 
     /** Same original typed accepted source, never a generic flat or retained-media allocation. */
-    private static void requireExtentParent(LanceWriteBinding output, String tenant, boolean oss,
+    private static void requireExtentParent(LanceWriteBinding output, String executionId, String tenant, boolean oss,
             Map<String, String> properties, String prefix, Map<String, String> options) {
         var allocation = output.getOriginalInputAllocation();
         if (!output.getUnknownFields().asMap().isEmpty() || !allocation.getUnknownFields().asMap().isEmpty()
-                || output.hasOrdinaryFile() || allocation.hasRetainedMedia() || allocation.hasRetainedFile()
+                || output.hasOrdinaryFile() || allocation.hasRetainedMedia() || (oss && allocation.hasRetainedFile())
                 || output.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
                 || output.getExpectedReadVersion() < 1) {
-            throw new IllegalArgumentException("Original typed Blob input requires its exact eager APPEND");
+            throw new IllegalArgumentException("Original typed Blob input requires its exact supported APPEND");
         }
         var accepted = SourceSnapshotCodec.decodeExtent(output.getBaseSnapshot(), output.getCatalog());
         // Revalidate the original stable source and actual accepted provider route, not just the marker.
@@ -134,6 +134,10 @@ public final class OriginalArrowInputStorageAuthority {
             throw new IllegalArgumentException("Original typed Blob input differs from its accepted parent route");
         }
         OriginalArrowInputTaskPlan.requireUnissuedAllocation(output);
+        if (allocation.hasRetainedFile()) {
+            org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.requireRetainedFile(
+                    output, executionId, tenant);
+        }
     }
 
     private static LanceWriteBinding original(TaskRequest task) {

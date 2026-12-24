@@ -36,6 +36,13 @@ final class JdbcLanceOriginalInputs {
                 intent.catalogName() + "." + intent.tableName(), intent.writeOutputBinding(),
                 intent.fragments(), reservation, grant,
                 JdbcLanceBlobParents.original(c, reservation, intent.writeOutputBinding()));
+        return verifyElected(c, intent, reservation, elected);
+    }
+
+    /** Same original physical issuance and independent FILE source hold for both destination profiles. */
+    private static InputRequest verifyElected(Connection c, WriteCommitEntry intent,
+            SourcePublicationReservation reservation, LanceOriginalInputCohort.ElectedInputs elected)
+            throws SQLException {
         var retained = LanceOriginalInputCohort.retainedFile(
                 intent.writeOutputBinding(), intent.queryId(), intent.tenantId());
         for (var winner : elected.issuances()) {
@@ -61,16 +68,21 @@ final class JdbcLanceOriginalInputs {
     /** First conversion extends the same independently elected bounded legacy cohort, never a different write owner. */
     static LanceBlobStageAuthority.ExtentInput reopenExtent(Connection c, WriteCommitEntry intent,
             SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant) throws SQLException {
-        if (LanceOriginalInputCohort.retainedMedia(intent.writeOutputBinding()).isPresent()
-                || LanceOriginalInputCohort.retainedFile(intent.writeOutputBinding(),
-                        intent.queryId(), intent.tenantId()).isPresent()) {
-            throw new IllegalArgumentException("Extent first conversion requires its original eager APPEND input");
+        boolean media = LanceOriginalInputCohort.retainedMedia(intent.writeOutputBinding()).isPresent();
+        boolean file = LanceOriginalInputCohort.retainedFile(intent.writeOutputBinding(),
+                intent.queryId(), intent.tenantId()).isPresent();
+        if (media) {
+            throw new IllegalArgumentException("Extent stage requires an independently qualified retained media input");
         }
         if (reservation.base().version() == 0) {
+            if (file) throw new IllegalArgumentException("Extent CREATE cannot borrow a retained FILE");
             return reopenExtentCreation(c, intent, reservation, grant);
         }
         if (JdbcLanceBlobExtentParents.originalIsExtent(c, reservation)) {
             return reopenExtentSuccessor(c, intent, reservation, grant);
+        }
+        if (file) {
+            throw new IllegalArgumentException("Legacy retained FILE APPEND cannot silently convert its parent");
         }
         var original = reopen(c, intent, reservation, grant);
         var parent = original.appendParent().orElseThrow();
@@ -152,10 +164,8 @@ final class JdbcLanceOriginalInputs {
             var elected = LanceOriginalInputCohort.reopenExtentSuccessor(intent.tenantId(), intent.queryId(),
                     intent.catalogName() + "." + intent.tableName(), intent.writeOutputBinding(),
                     intent.fragments(), reservation, grant, parent);
-            for (var winner : elected.issuances()) {
-                JdbcOriginalWorkerIssuance.requireNativeInputEvent(c, winner);
-            }
-            return new LanceBlobStageAuthority.ExtentInput(elected.request(), parent.prior());
+            return new LanceBlobStageAuthority.ExtentInput(
+                    verifyElected(c, intent, reservation, elected), parent.prior());
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed original extent successor binding", malformed);
         }

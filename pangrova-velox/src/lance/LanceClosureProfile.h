@@ -51,6 +51,54 @@ inline bool legacy(const protocol::v2::LanceBlobStageInputRequest& value) {
       (!allocation.has_retained_file() || legacy(allocation.retained_file().source_snapshot()));
 }
 
+// The FILE source remains the independently held original ordinary source; only
+// the destination is a typed APPEND. The original Arrow writer materializes its
+// verified local bytes; this structural check never grants a source read.
+inline bool extentRetainedFile(const protocol::v2::OriginalArrowRetainedFileInput& file,
+    const protocol::v2::LanceBlobAppendBase& destination, const std::string& tenant,
+    const std::string& execution) {
+  using namespace protocol::v2;
+  const auto& source = file.source_snapshot();
+  const auto& target = destination.snapshot();
+  const auto& revision = file.revision();
+  return file.GetReflection()->GetUnknownFields(file).empty() && destination.has_snapshot() &&
+      destination.closure_profile() == LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
+      target.closure_profile() == LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
+      destination.has_extent_root() && destination.has_extent_pack() &&
+      file.has_source_snapshot() && legacy(source) && source.version() > 0 &&
+      source.dataset_uri().starts_with("s3://") && target.dataset_uri().starts_with("s3://") &&
+      !source.table_id().empty() && !target.table_id().empty() && source.table_id() != target.table_id() &&
+      source.dataset_uri() != target.dataset_uri() && !tenant.empty() && source.tenant_id() == tenant &&
+      target.tenant_id() == tenant && source.exact_revision_scope_sha256().size() == 32 &&
+      file.has_revision() && revision.provider() == ExactObjectRevisionRef::PROVIDER_S3 &&
+      revision.scope_sha256().size() == 32 && !revision.object_key().empty() && revision.has_size_bytes() &&
+      revision.size_bytes() > 0 && revision.size_bytes() <= 8ULL * 1024 * 1024 &&
+      !revision.version_id().empty() && revision.version_id() != "null" &&
+      !execution.empty() && file.execution_id() == execution && file.source_hold_id() == "stage-file-read:" + execution &&
+      !file.file_publication_id().empty() && file.exact_locator().starts_with("pangrova-blob://exact/") &&
+      !file.mime_type().empty() && !file.source_schema().empty() && !file.source_table().empty() &&
+      !file.source_column().empty() && !file.destination_column().empty() &&
+      file.content_sha256().algorithm() == Checksum::ALGORITHM_SHA256 && file.content_sha256().digest().size() == 32;
+}
+
+inline bool extentStageFile(const protocol::v2::LanceBlobStageInputRequest& value) {
+  return !value.allocation().has_retained_file() ||
+      (value.has_append_base() && value.rows() == 1 && value.winners_size() == 1 && value.allocation().maximum_rows() == 1 &&
+       !value.allocation().has_retained_media() && extentRetainedFile(value.allocation().retained_file(),
+          value.append_base(), value.append_base().snapshot().tenant_id(), value.winners(0).task_attempt().query_or_job_id()));
+}
+
+inline bool extentObserverFile(const protocol::v2::LanceBlobCandidateObserveRequest& value) {
+  const auto& selection = value.selection();
+  const auto& stage = value.stage();
+  const auto& base = selection.append_base();
+  return !selection.has_retained_file() ||
+      (selection.has_append_base() && stage.has_extent_successor_witness() && !selection.has_retained_media() &&
+       selection.inventory().rows() > base.rows() &&
+       selection.inventory().rows() - base.rows() == 1 && base.snapshot().dataset_uri() == stage.dataset_uri() &&
+       extentRetainedFile(selection.retained_file(), base, stage.security().tenant_id(), stage.execution_id()));
+}
+
 // Explicit first conversion retains the original complete legacy parent and
 // its actual creating-member provenance. Other P2 parents stay closed here.
 inline bool firstExtentMigration(const protocol::v2::LanceBlobStageInputRequest& value) {
@@ -92,7 +140,7 @@ inline bool successorWitness(const protocol::v2::LanceBlobAppendBase& base,
 inline bool extentSuccessor(const protocol::v2::LanceBlobStageInputRequest& value) {
   return value.closure_profile() == protocol::v2::LANCE_SOURCE_CLOSURE_PROFILE_EXTENT_PACK &&
       value.has_append_base() && !value.has_create_reservation() && successorParent(value.append_base()) &&
-      !value.allocation().has_retained_media() && !value.allocation().has_retained_file();
+      !value.allocation().has_retained_media() && extentStageFile(value);
 }
 
 inline bool createReservation(const protocol::v2::SourcePublicationReservation& value) {
@@ -166,7 +214,7 @@ inline bool extentSuccessorObserver(const protocol::v2::LanceBlobCandidateObserv
       !stage.has_input() && !stage.has_extent_finalize() && stage.has_extent_successor_witness() &&
       selection.has_append_base() && !selection.has_create_reservation() && successorWitness(base, stage.extent_successor_witness()) &&
       selection.has_extent_pack() && !selection.has_segment_manifest() && !selection.has_retained_media() &&
-      !selection.has_retained_file() && inventory.has_producer_extent_root() &&
+      extentObserverFile(value) && inventory.has_producer_extent_root() &&
       inventory.producer_extent_root().parent_pack_sha256() == base.extent_root().pack_sha256() &&
       inventory.rows() > base.rows() && inventory.rows() <= (1ULL << 32) && inventory.rows() - base.rows() <= 4096 &&
       inventory.members_size() >= 4 && inventory.members_size() <= 259 &&

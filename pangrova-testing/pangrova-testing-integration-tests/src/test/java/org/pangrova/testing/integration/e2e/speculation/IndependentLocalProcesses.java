@@ -101,6 +101,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private boolean physicalDatasetQualification;
     private List<String> workerReleaseArguments = List.of();
     private List<String> coordinatorReleaseArguments = List.of();
+    private List<String> blobExtentCoordinatorArguments = List.of();
     private int ordinaryReceiptPort;
     private CoordinatorQualification coordinatorQualification;
     private boolean canonicalFrozenStageCoordinator;
@@ -423,6 +424,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 acceptedWorkers.get(observer).request().workerExecutionIdentity())) {
             throw new IllegalStateException("Extent observer must be independent from producer");
         }
+        blobExtentCoordinatorArguments = List.copyOf(signed);
         var coordinatorArgs = new ArrayList<>(coordinatorReleaseArguments);
         coordinatorArgs.addAll(signed);
         coordinatorReleaseArguments = List.copyOf(coordinatorArgs);
@@ -2263,6 +2265,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                         "--exact-stage-coordinator-release", root.resolve("coordinator-release.json").toString(),
                         "--exact-stage-coordinator-settings", root.resolve("deployment.json").toString()));
             }
+            arguments.addAll(blobExtentCoordinatorArguments);
             coordinatorReleaseArguments = List.copyOf(arguments);
             coordinatorQualification = new CoordinatorQualification(FrozenStageCoordinatorFixtureMain.class,
                     FrozenStageCoordinatorFixtureMain.DIRECTORY_PROPERTY, root, List.of());
@@ -3273,7 +3276,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                         """.formatted(JsonMapperFactory.shared().writeValueAsString(
                                 dataPageDirectory(id).toString())) : "")
                 + aiWorkerYaml() + stageStorageYaml(id)
-                + (blobExtentWorkerPorts.containsKey(id)
+                + (stageStorage == null && blobExtentWorkerPorts.containsKey(id)
                         ? "worker.copy.task-tls-port: " + blobExtentWorkerPorts.get(id) + "\n" : "")
                 + (compactionWorkers.containsKey(id) ? compactionWorkers.get(id).yaml() : "")
                 + (ordinaryReceiptPort == 0 ? "" : "worker.task.file-custody.coordinator-tls-port: "
@@ -3286,7 +3289,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     private String stageStorageYaml(String workerId) throws IOException {
         if (stageStorage == null) return "";
-        var yaml = new StringBuilder("worker.copy.task-tls-port: " + availablePort() + "\n");
+        int port = blobExtentWorkerPorts.containsKey(workerId) ? blobExtentWorkerPorts.get(workerId) : availablePort();
+        var yaml = new StringBuilder("worker.copy.task-tls-port: " + port + "\n");
         var files = new org.pangrova.config.file.FileStorageConfig(
                 stageStorage.workerProperties(workspace.resolve(workerId + "-file-staging")));
         for (var setting : files.properties().entrySet()) {

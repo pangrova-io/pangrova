@@ -130,7 +130,11 @@ public final class OriginalArrowInputAllocationCodec {
                 || !write.getBaseSnapshot().getDatasetUri().equals(write.getDatasetUri())) {
             throw new IllegalArgumentException("Retained FILE requires its accepted S3 APPEND parent");
         }
-        var parent = SourceSnapshotCodec.decode(write.getBaseSnapshot(), write.getCatalog());
+        // Only the already issued destination APPEND may carry the typed extent marker.
+        // The separate held FILE source still goes through OriginalRetainedFile.require.
+        var parent = write.getBaseSnapshot().getClosureProfileValue() == 2
+                ? SourceSnapshotCodec.decodeExtent(write.getBaseSnapshot(), write.getCatalog())
+                : SourceSnapshotCodec.decode(write.getBaseSnapshot(), write.getCatalog());
         requireFileAllocation(write.getOriginalInputAllocation(), parent, executionId, tenantId);
     }
 
