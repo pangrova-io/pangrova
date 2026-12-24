@@ -7,6 +7,7 @@ import org.pangrova.coordinator.streaming.enums.EventWorkerCapacity;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;
+import org.pangrova.streaming.api.checkpoint.StreamOffsetStore;
 import org.pangrova.streaming.api.checkpoint.StreamStateStore;
 import org.pangrova.streaming.cdc.CdcRecordConverterRegistry;
 import org.pangrova.streaming.coordinator.CdcSourceRegistry;
@@ -21,7 +22,7 @@ import java.util.Optional;
 final class StreamingBootstrap {
     private final StreamDdlExecutor ddlExecutor;
     private final StreamStateStore stateStore;
-    private final JdbcStreamOffsetStore offsetStore;
+    private final StreamOffsetStore offsetStore;
     private final CdcSourceRegistry sources;
     private final CdcRecordConverterRegistry converters;
     private final CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget;
@@ -61,7 +62,7 @@ final class StreamingBootstrap {
 
     CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget() { return eventIoBudget; }
     StreamStateStore stateStore() { return stateStore; }
-    JdbcStreamOffsetStore offsetStore() { return offsetStore; }
+    StreamOffsetStore offsetStore() { return offsetStore; }
     CdcSourceRegistry sourceRegistry() { return sources; }
     CdcRecordConverterRegistry converterRegistry() { return converters; }
 

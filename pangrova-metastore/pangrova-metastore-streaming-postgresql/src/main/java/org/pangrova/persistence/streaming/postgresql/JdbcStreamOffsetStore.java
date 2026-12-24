@@ -7,6 +7,7 @@ import org.pangrova.common.cdc.CdcWatermarkPolicy;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.common.exception.StaleEpochException;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.streaming.api.checkpoint.StreamOffsetStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.exception.StreamingStoreException;
@@ -33,7 +34,7 @@ import java.util.Optional;
  * through the state foreign key. No caller-supplied progress or standalone reset.</p>
  */
 @ThreadSafe
-public final class JdbcStreamOffsetStore {
+public final class JdbcStreamOffsetStore implements StreamOffsetStore {
 
     private static final String ACKNOWLEDGE_OFFSETS = """
             WITH current_revision AS MATERIALIZED (
@@ -124,6 +125,7 @@ public final class JdbcStreamOffsetStore {
      * Acknowledge only the exact compact committed receipt while holding the current stream checkpoint row.
      * Returns the full authoritative offset snapshot, including progress already acknowledged by a peer.
      */
+    @Override
     public Map<TopicPartitionOffset, Long> acknowledgeCommitted(StreamState expected, String commitFingerprint) {
         Objects.requireNonNull(expected, "expected must not be null");
         if (!Sha256Digests.isSha256Hex(commitFingerprint)) {
@@ -158,6 +160,7 @@ public final class JdbcStreamOffsetStore {
      * An unknown historical checkpoint with progress cannot be reassociated.
      * Subsequent observations, including idle cycles, verify the original immutable identity.
      */
+    @Override
     public Map<TopicPartitionOffset, Long> freezeObservedPositions(StreamState expected,
             CdcSourceInventory inventory, Map<TopicPartitionOffset, CdcInitialPosition> observed) {
         Objects.requireNonNull(expected, "expected");
@@ -295,6 +298,7 @@ public final class JdbcStreamOffsetStore {
     }
 
     /** Internal qualified enrollment only. No SQL/REST registration or default policy. */
+    @Override
     public void enrollWatermarkPolicy(StreamState expected, CdcWatermarkPolicy policy) {
         Objects.requireNonNull(expected, "expected");
         Objects.requireNonNull(policy, "policy");
@@ -318,6 +322,7 @@ public final class JdbcStreamOffsetStore {
     }
 
     /** Internal original source policy; absence never qualifies a watermark. */
+    @Override
     public Optional<CdcWatermarkPolicy> watermarkEnrollment(StreamState stream) {
         try (var connection = dataSource.getConnection()) {
             return JdbcCdcWatermarkProgress.enrollment(connection, stream);
@@ -327,6 +332,7 @@ public final class JdbcStreamOffsetStore {
     }
 
     /** Internal exact status, separating the historical frontier from current eligibility. */
+    @Override
     public Optional<CdcWatermarkSnapshot> watermarkSnapshot(StreamState stream) {
         try (var connection = dataSource.getConnection()) {
             return JdbcCdcWatermarkProgress.snapshot(connection, stream);
@@ -467,6 +473,7 @@ public final class JdbcStreamOffsetStore {
      * that leaves offsets unchanged also leaves this order unchanged.
      * The exact current stream revision is checked; these keys never supply offset authority.
      */
+    @Override
     public List<TopicPartitionOffset> partitionAdvanceOrder(StreamState expected) {
         Objects.requireNonNull(expected, "expected stream");
         try (Connection connection = dataSource.getConnection()) {
@@ -504,6 +511,7 @@ public final class JdbcStreamOffsetStore {
     }
 
     /** Load the last durable next offsets, without advancing the checkpoint. */
+    @Override
     public Map<TopicPartitionOffset, Long> loadOffsets(String streamName) {
         Objects.requireNonNull(streamName, "streamName must not be null");
         try (Connection connection = dataSource.getConnection()) {

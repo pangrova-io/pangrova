@@ -29,7 +29,7 @@ import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.persistence.streaming.postgresql.JdbcRunningStreamFeed;
-import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
+import org.pangrova.streaming.api.checkpoint.StreamOffsetStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.StreamStateStore;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
@@ -80,7 +80,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
 
     private final StreamStateStore stateStore;
     private final JdbcRunningStreamFeed runningStreams;
-    private final JdbcStreamOffsetStore offsetStore;
+    private final StreamOffsetStore offsetStore;
     private final CdcSourceRegistry sources;
     private final CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget;
     private final CatalogRegistry catalogRegistry;
@@ -298,7 +298,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
     /** The caller has reconciled the original journal before obtaining its observed checkpoint. */
     static FrozenSourceCheckpoint freezeSourceCheckpoint(StreamState state, CdcSourceReader reader,
             CdcTaskPlanner.SourceOffsets observed, Map<TopicPartitionOffset, Long> starts,
-            JdbcStreamOffsetStore offsetStore, Runnable requireCurrent) {
+            StreamOffsetStore offsetStore, Runnable requireCurrent) {
         var uninitialized = observed.uninitialized(starts);
         Map<TopicPartitionOffset, CdcInitialPosition> positions = Map.of();
         if (!uninitialized.isEmpty()) {
