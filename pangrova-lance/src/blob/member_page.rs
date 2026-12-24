@@ -278,6 +278,172 @@ pub(super) fn verify_local_graph(scope:Hash,version:u64,intent:Hash,pages:&[Page
     (local.len()==pages.iter().map(|p|p.nodes.len()).sum::<usize>()).then_some(())
 }
 
+/// One immutable directory context. A retained receipt is the original accepted
+/// pack, not the current pack containing a reference to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SelectionContext {
+    pub scope: Hash,
+    pub version: u64,
+    pub intent: Hash,
+    pub receipt: Option<Hash>,
+}
+
+/// The caller must use its original exact pack authority to resolve these.
+/// Local continuations are relative to this context, including in older packs.
+/// A prior reference requires independently verified ancestor reachability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SelectionRequest {
+    Local { context: SelectionContext, page: u16 },
+    Prior(MemberPriorRef),
+}
+
+/// Decoded and authenticated immutable bytes from the caller's exact receipt
+/// and directory entry. A retained result preserves the original outer receipt
+/// and range identity; it cannot be substituted for the current local pack.
+pub(super) enum SelectionPage {
+    Current(Page),
+    Retained(PriorPage),
+}
+
+impl SelectionPage {
+    fn page(&self) -> &Page {
+        match self {
+            Self::Current(page) => page,
+            Self::Retained(prior) => &prior.page,
+        }
+    }
+
+    fn context(&self) -> SelectionContext {
+        let page = self.page();
+        SelectionContext { scope: page.scope, version: page.version, intent: page.intent,
+            receipt: match self { Self::Current(_) => None, Self::Retained(p) => Some(p.receipt) } }
+    }
+
+    fn matches_request(&self, request: &SelectionRequest) -> bool {
+        match request {
+            SelectionRequest::Local { context, page } => self.context() == *context
+                && self.page().index == *page,
+            SelectionRequest::Prior(expected) => match self {
+                Self::Retained(page) => page.verifies_prior(expected),
+                Self::Current(_) => false,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SelectionRoot {
+    pub scope: Hash,
+    pub version: u64,
+    pub intent: Hash,
+    pub count: u64,
+    pub bytes: u64,
+    pub commitment: Hash,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SelectionBudget {
+    // Measured distinct immutable page reads and encoded payload bytes. A
+    // callback receives the remaining byte limit before submitting any read.
+    pub pages: usize,
+    pub bytes: usize,
+}
+
+pub(super) struct SelectedMember {
+    pub member: Option<Member>,
+    pub proof: proof::Proof,
+    pub read_pages: usize,
+    pub read_bytes: usize,
+}
+
+/// Walk only the exact root-to-key path and produce the original canonical
+/// compressed sparse proof. No historical roster scan, no provider or grant
+/// creation. None means unqualified/error; Some with member=None proves absence.
+/// The callback must independently authenticate directory/range and prior
+/// reachability, and refuse a read exceeding the supplied remaining bytes.
+pub(super) fn select_member(root: SelectionRoot, root_link: &Link, path: &str, budget: SelectionBudget,
+        mut read: impl FnMut(&SelectionRequest, usize) -> Option<SelectionPage>) -> Option<SelectedMember> {
+    let key = proof::key(root.scope, path)?;
+    let tree = root_link.root_digest()?;
+    let max_nodes = usize::from(DEPTH) + 1;
+    if !matches!(root_link.location, Location::Local { .. }) || !root_link.canonical()
+        || proof::commitment_for(root.scope, root.version, root.intent, root.count, root.bytes, tree)
+            != Some(root.commitment)
+        || budget.pages == 0 || budget.pages > max_nodes || budget.bytes == 0
+        || budget.bytes > max_nodes.checked_mul(MAX_PAGE)? {
+        return None;
+    }
+    let mut context = SelectionContext { scope: root.scope, version: root.version, intent: root.intent,
+        receipt: None };
+    let mut link = root_link.clone();
+    let mut cached: Option<SelectionPage> = None;
+    let mut siblings = Vec::new();
+    let mut previous_depth = None;
+    let mut read_pages = 0usize;
+    let mut read_bytes = 0usize;
+    let member = loop {
+        if previous_depth.is_some_and(|depth| link.depth <= depth) {
+            return None;
+        }
+        previous_depth = Some(link.depth);
+        let (request, slot) = match link.location {
+            Location::Local { page, slot } => (SelectionRequest::Local { context, page }, slot),
+            Location::Prior { version, slot, .. } => {
+                if version >= context.version { return None; }
+                (SelectionRequest::Prior(link.prior_reference(root.scope)?), slot)
+            },
+        };
+        if !cached.as_ref().is_some_and(|page| page.matches_request(&request)) {
+            if read_pages >= budget.pages || read_bytes >= budget.bytes { return None; }
+            let remaining = budget.bytes.checked_sub(read_bytes)?;
+            let page = read(&request, remaining)?;
+            if !page.matches_request(&request) { return None; }
+            let charged = page.page().encode()?.len();
+            if charged > remaining { return None; }
+            read_pages = read_pages.checked_add(1)?;
+            read_bytes = read_bytes.checked_add(charged)?;
+            cached = Some(page);
+        }
+        let current = cached.as_ref()?;
+        if !current.page().matches(slot, &link) { return None; }
+        context = current.context();
+        let node = current.page().nodes.get(usize::from(slot))?;
+        // A mismatch within a compressed edge proves the whole committed
+        // subtree is the non-default sibling at the first differing bit.
+        let split = common(link.prefix, key, link.depth);
+        if split < link.depth {
+            let sibling = lift(link.prefix, link.depth, link.tree, split + 1)?;
+            siblings.push((split, sibling));
+            break None;
+        }
+        match node {
+            Node::Leaf(member) | Node::LegacyLeaf(member) => {
+                // A path hash match is not enough to substitute another
+                // relative path or an entry created after this accepted root.
+                if member.relative_path != path || member.created_version > context.version {
+                    return None;
+                }
+                break Some(member.clone());
+            },
+            Node::Branch { depth, left, right } => {
+                let (next, other) = if proof::bit(&key, usize::from(*depth)) {
+                    (right, left)
+                } else {
+                    (left, right)
+                };
+                siblings.push((*depth, lift(other.prefix, other.depth, other.tree, *depth + 1)?));
+                link = next.clone();
+            },
+        }
+    };
+    let proof = proof::Proof::from_siblings(siblings)?;
+    if !proof::verifies_selection(root.scope, root.version, root.intent, root.count, root.bytes,
+            root.commitment, tree, path, member.as_ref(), &proof) {
+        return None;
+    }
+    Some(SelectedMember { member, proof, read_pages, read_bytes })
+}
+
 #[derive(Clone)]
 pub(super) struct Plan { scope:Hash,version:u64,intent:Hash,pages:Vec<Page>,limit:usize,encoded_bytes:usize,
     new_members:u16,new_bytes:u64,last_root:Option<Link> }
@@ -592,4 +758,140 @@ fn compacted_graph_requires_exact_actual_local_edges_and_no_dead_nodes() {
         left.location=Location::Local{page,slot};
     }
     assert!(invalid[page as usize].encode().is_none()); // local self/cycle
+}
+
+#[test]
+fn selected_path_matches_independent_sparse_oracle_across_three_packs() {
+    use proof::Reference;
+    let scope = digest(b"selected scope");
+    let v1 = digest(b"selected v1");
+    let v2 = digest(b"selected v2");
+    let v3 = digest(b"selected v3");
+    let make = |path: String, version, intent| Member { receipt: digest(path.as_bytes()),
+        relative_path: path, role: 3, created_version: version, created_intent: intent, size: 64 };
+    let mut members = (0..48).map(|i| make(format!("data/{i:04}"), 1, v1)).collect::<Vec<_>>();
+    let mut plan = Plan::new(scope, 1, v1, MAX_PACK).unwrap();
+    let mut root = None;
+    for member in &members { root = Some(plan.insert(root, member, &[]).unwrap()); }
+    let (first_bytes, first_root) = plan.finalize(&root.unwrap()).unwrap();
+    assert!(first_bytes.len() > 1);
+    let mut old = Vec::new();
+    let first_receipt = digest(b"selected exact first receipt");
+    let mut offset = 128u64;
+    for (i, bytes) in first_bytes.iter().enumerate() {
+        old.push(PriorPage::reopen(first_receipt, offset, bytes, scope, 1, v1, i as u16,
+            digest(bytes)).unwrap());
+        offset += bytes.len() as u64;
+    }
+    let root = retain(&first_root, &old, first_receipt, scope, 1, v1).unwrap();
+    let second = make("data/new-two".into(), 2, v2);
+    let mut plan = Plan::new(scope, 2, v2, MAX_PACK).unwrap();
+    let root = plan.insert(Some(root), &second, &old).unwrap();
+    let (second_bytes, second_root) = plan.finalize(&root).unwrap();
+    members.push(second);
+    let second_receipt = digest(b"selected exact second receipt");
+    let mut offset = 256u64;
+    for (i, bytes) in second_bytes.iter().enumerate() {
+        old.push(PriorPage::reopen(second_receipt, offset, bytes, scope, 2, v2, i as u16,
+            digest(bytes)).unwrap());
+        offset += bytes.len() as u64;
+    }
+    let root = retain(&second_root, &old, second_receipt, scope, 2, v2).unwrap();
+    let third = make("data/new-three".into(), 3, v3);
+    let mut plan = Plan::new(scope, 3, v3, MAX_PACK).unwrap();
+    let root = plan.insert(Some(root), &third, &old).unwrap();
+    let (current_bytes, root) = plan.finalize(&root).unwrap();
+    members.push(third);
+    let reference = Reference::build(scope, 3, v3, &members).unwrap();
+    let accepted = SelectionRoot { scope, version: 3, intent: v3,
+        count: reference.root.count, bytes: reference.root.bytes, commitment: reference.root.commitment() };
+    let limit = SelectionBudget { pages: 64, bytes: MAX_PACK };
+    let saw_prior = std::cell::Cell::new(false);
+    let saw_prior_local = std::cell::Cell::new(false);
+    let mut saw_sparse = false;
+    let mut call = |request: &SelectionRequest, remaining: usize| -> Option<SelectionPage> {
+        match request {
+            SelectionRequest::Local { context, page } if context.receipt.is_none() => {
+                let bytes = current_bytes.get(usize::from(*page))?;
+                if bytes.len() > remaining { return None; }
+                Some(SelectionPage::Current(Page::decode(bytes, context.scope, context.version,
+                    context.intent, *page, digest(bytes))?))
+            },
+            SelectionRequest::Local { context, page } => {
+                saw_prior_local.set(true);
+                let prior = old.iter().find(|p| Some(p.receipt) == context.receipt
+                    && p.page.scope == context.scope && p.page.version == context.version
+                    && p.page.intent == context.intent && p.page.index == *page)?;
+                if prior.bytes as usize > remaining { return None; }
+                Some(SelectionPage::Retained(prior.clone()))
+            },
+            SelectionRequest::Prior(reference) => {
+                saw_prior.set(true);
+                let prior = old.iter().find(|p| p.verifies_prior(reference))?;
+                if prior.bytes as usize > remaining { return None; }
+                Some(SelectionPage::Retained(prior.clone()))
+            },
+        }
+    };
+    let paths = members.iter().map(|m| m.relative_path.clone())
+        .chain((0..16).map(|i| format!("data/missing-{i}"))).collect::<Vec<_>>();
+    for path in paths {
+        let selected = select_member(accepted, &root, &path, limit, &mut call).unwrap();
+        assert_eq!(selected.member.as_ref(), members.iter().find(|m| m.relative_path == path));
+        assert_eq!(selected.proof.encode(), reference.prove(&path).unwrap().encode());
+        assert!(selected.read_pages > 0 && selected.read_bytes > 0);
+        assert!(selected.read_pages <= limit.pages && selected.read_bytes <= limit.bytes);
+        saw_sparse |= selected.read_pages < current_bytes.len() + old.len();
+    }
+    assert!(saw_prior.get() && saw_prior_local.get() && saw_sparse);
+    let wrong = SelectionRoot { commitment: digest(b"wrong accepted root"), ..accepted };
+    let mut called = false;
+    assert!(select_member(wrong, &root, "data/new-three", limit, |_, _| { called = true; None }).is_none());
+    assert!(!called);
+    assert!(select_member(accepted, &root, "data/../escape", limit, |_, _| {
+        panic!("noncanonical path must fail before provider request")
+    }).is_none());
+    assert!(select_member(accepted, &root, "data/0001",
+        SelectionBudget { pages: 1, bytes: MAX_PACK }, &mut call).is_none());
+    assert!(select_member(accepted, &root, "data/new-three",
+        SelectionBudget { pages: 64, bytes: 1 }, &mut call).is_none());
+    assert!(select_member(accepted, &root, "data/0001", limit, |request, remaining| {
+        match request {
+            SelectionRequest::Prior(expected) => {
+                let mut wrong = old.iter().find(|p| p.verifies_prior(expected))?.clone();
+                wrong.receipt = digest(b"foreign prior receipt");
+                Some(SelectionPage::Retained(wrong))
+            },
+            _ => call(request, remaining),
+        }
+    }).is_none());
+}
+
+#[test]
+fn selected_member_single_page_budget_and_proven_absence() {
+    let scope = digest(b"small scope");
+    let intent = digest(b"small intent");
+    let member = Member { relative_path: "data/part=1.lance".into(), role: 3, created_version: 1,
+        created_intent: intent, size: 16, receipt: digest(b"original exact receipt") };
+    let mut plan = Plan::new(scope, 1, intent, MAX_PACK).unwrap();
+    let root = plan.insert(None, &member, &[]).unwrap();
+    let (bytes, root) = plan.finalize(&root).unwrap();
+    let tree = root.root_digest().unwrap();
+    let accepted = SelectionRoot { scope, version: 1, intent, count: 1, bytes: member.size,
+        commitment: proof::commitment_for(scope, 1, intent, 1, member.size, tree).unwrap() };
+    let budget = SelectionBudget { pages: 1, bytes: bytes[0].len() };
+    let mut read = |request: &SelectionRequest, remaining| {
+        let SelectionRequest::Local { context, page } = request else { return None; };
+        let raw = bytes.get(usize::from(*page))?;
+        assert!(raw.len() <= remaining);
+        Some(SelectionPage::Current(Page::decode(raw, scope, context.version, intent, *page, digest(raw))?))
+    };
+    let selected = select_member(accepted, &root, &member.relative_path, budget, &mut read).unwrap();
+    assert_eq!(selected.member.as_ref(), Some(&member));
+    assert_eq!((selected.read_pages, selected.read_bytes), (1, bytes[0].len()));
+    let absent = select_member(accepted, &root, "data/part=2.lance", budget, &mut read).unwrap();
+    assert!(absent.member.is_none());
+    assert!(proof::verifies_selection(scope, 1, intent, 1, member.size, accepted.commitment,
+        tree, "data/part=2.lance", None, &absent.proof));
+    assert!(select_member(accepted, &root, "data/part=2.lance", budget, |_, _| None).is_none());
 }

@@ -82,6 +82,11 @@ pub(super) fn empties() -> &'static [Hash; DEPTH+1] {
 pub(super) fn bit(key: &Hash, depth: usize) -> bool { key[depth/8] & (0x80 >> (depth%8)) != 0 }
 
 impl Proof {
+    pub(super) fn from_siblings(siblings: Vec<(u16, Hash)>) -> Option<Self> {
+        let proof = Self { siblings };
+        proof.canonical(empties()).then_some(proof)
+    }
+
     fn canonical(&self,e: &[Hash;DEPTH+1]) -> bool {
         self.siblings.len()<=DEPTH && !self.siblings.windows(2).any(|pair| pair[0].0>=pair[1].0)
             && !self.siblings.iter().any(|(d,h)| usize::from(*d)>=DEPTH || *h==e[usize::from(*d)+1])
@@ -143,6 +148,22 @@ impl Root {
             path: &str, proof: &Proof) -> bool {
         scope==self.scope && version==self.version && intent==self.intent && self.commitment()==expected
             && key(scope,path).and_then(|k| reconstruct(k,empties()[DEPTH],proof))==Some(self.tree)
+    }
+}
+
+/// Reconstruct the original authenticated sparse-root commitment from a selected
+/// path. A proven absence is distinct from a missing/unreadable immutable page.
+pub(super) fn verifies_selection(scope: Hash, version: u64, intent: Hash, count: u64,
+        bytes: u64, expected: Hash, tree: Hash, path: &str, member: Option<&Member>,
+        proof: &Proof) -> bool {
+    if commitment_for(scope, version, intent, count, bytes, tree) != Some(expected) {
+        return false;
+    }
+    let root = Root { scope, version, intent, count, bytes, tree };
+    match member {
+        Some(member) => member.relative_path == path
+            && root.verify(scope, version, intent, expected, member, proof),
+        None => root.absent(scope, version, intent, expected, path, proof),
     }
 }
 
