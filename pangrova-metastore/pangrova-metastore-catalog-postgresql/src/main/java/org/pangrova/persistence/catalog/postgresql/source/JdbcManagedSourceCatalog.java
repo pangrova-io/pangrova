@@ -6167,8 +6167,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 throw new IllegalStateException("Published source intent cannot be aborted");
             }
             if (reservation.base().version() > 0) {
-                var acceptedBase = exactSnapshot(connection, reservation.base(),
-                        JdbcLanceOrdinaryWinners.ordinary(intent)).reference();
+                var acceptedBase = (originalOssExtentAppend(intent)
+                        ? exactOriginalOssExtentSnapshot(connection, reservation.base())
+                        : originalOssBlob(intent) ? exactOriginalOssBlobSnapshot(connection, reservation.base())
+                        : exactSnapshot(connection, reservation.base(), JdbcLanceOrdinaryWinners.ordinary(intent)))
+                        .reference();
                 if (!sameReference(acceptedBase, reservation.baseSnapshot().orElseThrow())) {
                     throw new IllegalArgumentException("Abort accepted base differs from historical membership");
                 }

@@ -401,16 +401,16 @@ class JdbcSourceJoinedPreparationIntegrationTest {
 
     @Test
     void originalS3ExtentConversionCommitsThroughOriginalWriteJournal() throws Exception {
-        exerciseExtentConversion(MigratedPostgres.create(), false);
+        exerciseExtentSuccessor(MigratedPostgres.create(), false);
     }
 
     @Test
     void originalOssExtentConversionCommitsThroughOriginalWriteJournal() throws Exception {
-        exerciseExtentConversion(MigratedPostgres.create(), true);
+        exerciseExtentSuccessor(MigratedPostgres.create(), true);
     }
 
     /** Real original elected task and catalog transaction; native/provider responses are synthetic protocol fixtures. */
-    static void exerciseExtentConversion(DataSource source, boolean oss) throws Exception {
+    static SourceSnapshot exerciseExtentConversion(DataSource source, boolean oss) throws Exception {
         var previous = exerciseOriginalManagedBlob(true, oss, source);
         var name = new QualifiedTableName(DEPLOYMENT.catalog(), KEY.table().schema(), KEY.table().table());
         String execution = "fixture-original-extent-append";
@@ -437,6 +437,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 : authority.snapshot(authority.load(KEY).orElseThrow());
         assertThat(parent.reference().version()).isOne();
         assertThat(parent.table().rows()).isEqualTo(2);
+        exerciseUnissuedOriginalAppend(source, parent, false);
         var input = originalFixture(source, owner, previous.catalog(), parent.table().datasetUri(), execution,
                 Optional.of(parent.reference()), Optional.empty());
         String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
@@ -557,6 +558,86 @@ class JdbcSourceJoinedPreparationIntegrationTest {
             }
             connection.commit();
         }
+        return accepted;
+    }
+
+    /** Same actual elected task/owner path reopens a typed immediate parent without copying its old DATA roster. */
+    static void exerciseExtentSuccessor(DataSource source, boolean oss) throws Exception {
+        var accepted = exerciseExtentConversion(source, oss);
+        exerciseUnissuedOriginalAppend(source, accepted, true);
+    }
+
+    private static void exerciseUnissuedOriginalAppend(DataSource source, SourceSnapshot accepted, boolean extent)
+            throws Exception {
+        var name = new QualifiedTableName(DEPLOYMENT.catalog(), KEY.table().schema(), KEY.table().table());
+        String execution = extent ? "fixture-original-extent-successor" : "fixture-original-legacy-unissued-abort";
+        var owner = new JdbcExecutionAnchorStore(source).tryAcquire(execution, "coordinator", "process",
+                Duration.ofMinutes(10)).orElseThrow();
+        var declaration = new WriteDeclarationSnapshot(name, SCHEMA, SCHEMA, false);
+        var authorization = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(
+                List.of(new DeferredAuthorizationScope.TablePermission(name, Set.of(), Privilege.INSERT,
+                        AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())),
+                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of()))));
+        var authority = new JdbcManagedSourceCatalog(source, DEPLOYMENT, ignored -> owner,
+                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
+                    @Override public List<ModelSnapshot> observe(Connection connection, String principal,
+                            Set<String> names) { return List.of(); }
+                    @Override public void requireCurrent(Connection connection, String principal,
+                            List<ModelSnapshot> expected) { assertThat(expected).isEmpty(); }
+                }, (connection, principal, scope) -> {
+                    assertThat(principal).isEqualTo(PRINCIPAL);
+                    assertThat(scope.definitionSnapshot().orElseThrow().declaration()).isEqualTo(declaration);
+                    return Set.of("fixture-writer");
+                });
+        var catalog = WriteOutputBinding.parseFrom(new JdbcWriteCommitJournal(source)
+                .getEntry(extent ? "fixture-original-extent-append" : EXECUTION).orElseThrow().writeOutputBinding())
+                .getLance().getCatalog();
+        var input = originalFixture(source, owner, catalog, accepted.table().datasetUri(), execution,
+                Optional.of(accepted.reference()), Optional.empty(), extent);
+        var binding = WriteOutputBinding.parseFrom(input.allocation());
+        long version = accepted.reference().version();
+        assertThat(binding.getLance().getBaseSnapshot().getClosureProfileValue()).isEqualTo(extent ? 2 : 0);
+        String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
+                execution, TENANT, DEPLOYMENT.catalog(), KEY.table().toString(), "INSERT", version, input.allocation(),
+                PRINCIPAL, authorization, null), input.fragments());
+        var entry = new WriteCommitEntry(execution, DEPLOYMENT.catalog(), KEY.table().toString(),
+                WriteCommitState.PENDING, System.currentTimeMillis(), input.fragments(), "INSERT", fingerprint,
+                TENANT, PRINCIPAL, authorization, version, input.allocation(), fingerprint, owner.ownerId(),
+                owner.ownerIncarnation(), owner.fencingToken(), null, null, null);
+        var journal = new JdbcWriteCommitJournal(source);
+        journal.recordIntent(entry);
+        var reservation = authority.reserve(accepted.table(), input.fragments(), entry.commitContext());
+        var base = reservation.baseSnapshot().orElseThrow();
+        assertThat(extent ? SourceSnapshotCodec.encodeExtent(base, catalog) : SourceSnapshotCodec.encode(base, catalog))
+                .isEqualTo(binding.getLance().getBaseSnapshot());
+        assertThat(authority.originalClosureEnrollment(reservation)).isZero();
+        var expected = new LanceBlobStageEvidence.Expected(UUID.fromString("10203040-5060-8080-90a0-b0c0d0e0f003"),
+                101L, 65536, 2097152);
+        if (extent) {
+            authority.enrollOriginalExtentConversion(reservation, expected);
+            assertThat(authority.originalClosureEnrollment(reservation)).isEqualTo(2);
+            var original = authority.originalExtentBlobInputRequest(reservation, expected);
+            assertThat(original.request().rows()).isEqualTo(2);
+            var parent = original.request().wireRequest().getAppendBase();
+            assertThat(parent.getClosureProfileValue()).isEqualTo(2);
+            assertThat(parent.getSnapshot()).isEqualTo(binding.getLance().getBaseSnapshot());
+            assertThat(parent.getLegacyOriginsCount()).isZero();
+            assertThat(parent.getReceipts().getObjectsCount()).isZero();
+            assertThat(parent.hasExtentRoot()).isTrue();
+            assertThat(parent.hasExtentPack()).isTrue();
+            assertThat(original.prior().packSha256()).isEqualTo(parent.getExtentRoot().getPackSha256());
+            assertThat(authority.reopenExtentBlobStage(reservation)).isEmpty();
+        } else {
+            var original = authority.originalBlobInputRequest(reservation, expected);
+            assertThat(original.rows()).isEqualTo(2);
+            assertThat(original.appendParent().orElseThrow().members()).hasSize(2);
+            assertThat(authority.reopenBlobStage(reservation)).isEmpty();
+        }
+        // No producer or provider operation was issued for this successor.
+        authority.abort(reservation);
+        assertThat(journal.getEntry(execution).orElseThrow().state()).isEqualTo(WriteCommitState.ABORTED);
+        assertThat(fixtureHeadNumber(new Fixture(source, authority, reservation, catalog, owner),
+                "visible_version")).isEqualTo(version);
     }
 
     private static ExactReceipt confirmExtentFixtureMember(JdbcManagedSourceCatalog authority,
@@ -1351,9 +1432,18 @@ class JdbcSourceJoinedPreparationIntegrationTest {
             CatalogExecutionBinding catalog, String dataset, String execution,
             Optional<AcceptedSourceSnapshot> parent,
             Optional<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput> media) {
+        return originalFixture(source, owner, catalog, dataset, execution, parent, media, false);
+    }
+
+    private static OriginalFixture originalFixture(DataSource source, ExecutionAnchor owner,
+            CatalogExecutionBinding catalog, String dataset, String execution,
+            Optional<AcceptedSourceSnapshot> parent,
+            Optional<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput> media, boolean extent) {
         boolean oss = dataset.startsWith("oss://");
         long version = parent.map(AcceptedSourceSnapshot::version).orElse(0L);
-        String suffix = parent.isPresent() ? "-append" : "";
+        String suffix = extent ? "-extent-successor"
+                : execution.equals("fixture-original-legacy-unissued-abort") ? "-legacy-unissued-abort"
+                : parent.isPresent() ? "-append" : "";
         var output = new NativeWriteAllocation(dataset, parent.isPresent() ? NativeWriteOperation.APPEND
                 : NativeWriteOperation.CREATE, version, SCHEMA_BYTES,
                 "blob-write" + suffix, "_pangrova/write-staging/blob-write" + suffix,
@@ -1376,8 +1466,8 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .setSchemaFenceSha256(checksum(SCHEMA_BYTES)).setAllocationStagingPrefix(output.stagingPrefix())
                 .setTransactionStagingPrefix(output.stagingPrefix()).addAllWriteColumnNames(output.writeColumnNames())
                 .setOriginalInputAllocation(allocation);
-        parent.ifPresent(value -> lance.setBaseSnapshot(
-                org.pangrova.protocol.source.SourceSnapshotCodec.encode(value, catalog)));
+        parent.ifPresent(value -> lance.setBaseSnapshot(extent
+                ? SourceSnapshotCodec.encodeExtent(value, catalog) : SourceSnapshotCodec.encode(value, catalog)));
         var template = WriteOutputBinding.newBuilder().setLance(lance).build();
         if (media.isPresent()) {
             template = OriginalArrowInputAllocationCodec.attachRetainedMedia(template, media.orElseThrow());
