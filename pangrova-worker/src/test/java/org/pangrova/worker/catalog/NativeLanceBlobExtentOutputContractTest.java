@@ -20,7 +20,7 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-class NativeExtentOutputBindingTest {
+class NativeLanceBlobExtentOutputContractTest {
     @Test
     void actualWorkerRequiresExactConnectorTypedMarkerAndRejectsLegacyOrSpecializedMix() {
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setConnectorProvider("lance")
