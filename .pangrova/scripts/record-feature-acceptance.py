@@ -23,7 +23,9 @@ ANN_METHODS = {
 ANN_CASES = {(ANN_PACKAGE + suite, method) for suite, method in ANN_METHODS}
 ANN_ROLES = {"coordinator", "local-worker-1", "cli"}
 TYPED_SINGLETON_CASES = {(PACKAGE + "IndependentTypedMaterializedDatasetE2ETest",
-                          "actualPrivateTypedOutputQualifiesAnIndependentFreshPublicVersion")}
+                          "actualPrivateTypedOutputQualifiesAnIndependentFreshPublicVersion"),
+                         (PACKAGE + "IndependentTypedMaterializedDatasetE2ETest",
+                          "privateTypedS3OutputReadsOriginalVersionedOssGeneratedInput")}
 
 
 def suite_class(suite, method):
@@ -70,6 +72,9 @@ FEATURES = (
     ("Typed materialized Dataset on S3", "Versioned MinIO (fixture-signed)",
      "IndependentTypedMaterializedDatasetE2ETest", "actualPrivateTypedOutputQualifiesAnIndependentFreshPublicVersion",
      "Original generated VECTOR export, full and reordered Flight ranges, exact empty schema, fresh signed public role"),
+    ("Private typed S3 Dataset with OSS generated input", "Versioned MinIO and OSS wire fixture",
+     "IndependentTypedMaterializedDatasetE2ETest", "privateTypedS3OutputReadsOriginalVersionedOssGeneratedInput",
+     "Original S3 source and typed output; exact OSS generated values/locator history after latest replacement and cold Worker, private only"),
     ("Iceberg retained Tensor Dataset on S3", "Versioned MinIO", "IndependentDatasetSnapshotE2ETest",
      "icebergS3RetainedTensorValuesReachTheInstalledPythonWheel",
      "Exact installed tensor row-ID bytes; distinct non-overlapping original Native source ranges or partitions survive both role restarts"),

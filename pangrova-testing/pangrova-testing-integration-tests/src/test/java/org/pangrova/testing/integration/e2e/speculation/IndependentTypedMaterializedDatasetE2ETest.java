@@ -6,6 +6,7 @@ import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.common.client.dataset.DatasetRangeRequest;
 import org.pangrova.common.client.dataset.DatasetVersionId;
@@ -35,6 +36,7 @@ import java.util.Map;
 import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 /** Actual retained generated source, Native typed export and independent Worker Flight before signed public admission. */
@@ -53,16 +55,31 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
 
     @Test
     void actualPrivateTypedOutputQualifiesAnIndependentFreshPublicVersion() throws Exception {
+        qualifyTyped(null);
+    }
+
+    @Test
+    void privateTypedS3OutputReadsOriginalVersionedOssGeneratedInput(@TempDir Path scratch) throws Exception {
+        try (var oss = new GeneratedValuesOssObjects(scratch)) {
+            qualifyTyped(oss);
+        }
+    }
+
+    private static void qualifyTyped(GeneratedValuesOssObjects oss) throws Exception {
         try (var provider = new SharedAiProvider(); var storage = IndependentStageStorage.retainedMedia()) {
             try (var processes = IndependentLocalProcesses.indexed(provider.prepare())) {
                 try {
-                    // The current durable overlay contract admits only original local v3 artifacts.
-                    // Keep that producer local, but create and retain the physical source on actual S3.
-                    processes.configureStageStorage(storage);
-                    processes.enableOrdinaryWriteReceipts();
                     processes.allowCatalog(CATALOG);
-                    IndependentAiProcessesE2ETest.startGeneratedTables(processes, provider);
-                    processes.enrollOrdinaryWorkers();
+                    if (oss == null) {
+                        processes.configureStageStorage(storage);
+                        processes.enableOrdinaryWriteReceipts();
+                        IndependentAiProcessesE2ETest.startGeneratedTables(processes, provider);
+                        processes.enrollOrdinaryWorkers();
+                    } else {
+                        processes.configureGeneratedValuesOss(storage, oss);
+                        IndependentAiProcessesE2ETest.startGeneratedTablesWithConfiguredArtifactRoot(processes, provider);
+                        processes.enrollGeneratedValuesOss(oss);
+                    }
                     createS3SourceCatalog(processes, storage);
                     processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", FLIGHT);
                     processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, content VARCHAR, embedding VECTOR("
@@ -82,43 +99,39 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                     var snapshots = Map.of(SOURCE, generation.snapshot());
                     var expected = observeSource(processes, provider, generation.snapshot());
                     long before = provider.requestCount("/v1/embeddings");
-                    requireLocalPublishedArtifact(processes, generation.manifestDigest());
-                    Path directory = processes.startTypedMaterializationProbe(snapshots,
-                            "s3://" + storage.sourceBucket() + "/warehouse/dataset-artifacts");
+                    String outputRoot = "s3://" + storage.sourceBucket() + "/warehouse/dataset-artifacts";
+                    Path directory;
+                    if (oss == null) {
+                        requireLocalPublishedArtifact(processes, generation.manifestDigest());
+                        directory = processes.startTypedMaterializationProbe(snapshots, outputRoot);
+                    } else {
+                        replaceLatestOssInputPairs(processes, generation.manifestDigest(), oss);
+                        directory = processes.startTypedOssInputMaterializationProbe(snapshots, outputRoot);
+                        oss.clearRequestsAfterReplacement();
+                    }
                     String query = "SELECT id, embedding FROM " + SOURCE;
-                    var actor = processes.authenticatedFixtureActor();
-                    MaterializedDatasetQualificationMain.write(directory.resolve("rows/typed.json"),
-                            new MaterializedDatasetQualificationMain.TypedInput(actor, ProcessSecurityAuthority.TENANT,
-                                    snapshots, query, SCHEMA, COLUMNS, TEXT.size()));
-                    var full = consume(processes, directory.resolve("rows"), "full", COLUMNS, expected);
-                    var range = consume(processes, directory.resolve("rows"), "range", List.of("embedding", "id"), expected);
-                    assertThat(range.rows()).containsExactlyElementsOf(full.rows().subList(1, full.rows().size() - 1));
-                    assertThat(range.manifest()).isEqualTo(full.manifest());
-                    MaterializedDatasetQualificationMain.write(directory.resolve("empty/typed.json"),
-                            new MaterializedDatasetQualificationMain.TypedInput(actor, ProcessSecurityAuthority.TENANT,
-                                    snapshots, query + " WHERE id=999", SCHEMA, COLUMNS, 0));
-                    Path empty = directory.resolve("empty/empty.json");
-                    await("actual zero-row typed schema").atMost(MaterializedDatasetQualificationMain.TIMEOUT)
-                            .until(() -> Files.isRegularFile(empty));
-                    var emptyReceipt = JsonMapperFactory.shared().readValue(empty.toFile(),
-                            TrainingDatasetLifecycleStore.PublishedArrowSchema.class);
-                    byte[] emptyIpc = Base64.getDecoder().decode(emptyReceipt.ipcBase64());
-                    assertThat(Sha256Digests.sha256Hex(emptyIpc)).isEqualTo(emptyReceipt.ipcSha256());
-                    var emptyObserved = read(emptyIpc, COLUMNS, expected);
-                    assertThat(emptyObserved.rows()).isEmpty();
-                    assertThat(emptyObserved.schema()).isEqualTo(full.schema());
-                    Files.createFile(directory.resolve("empty/empty.consumed"));
-                    await("private typed observations completed").atMost(MaterializedDatasetQualificationMain.TIMEOUT)
-                            .until(() -> Files.isRegularFile(directory.resolve("complete")));
+                    var observation = observePrivateTyped(processes, directory, snapshots, query, expected);
+                    var full = observation.full();
+                    var range = observation.range();
                     var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
                     String privateUrl = "/v1/training-datasets/" + CATALOG + "/default/" + PRIVATE + "rows/versions/1";
                     assertThat(api.request("GET", privateUrl, null).statusCode()).isBetween(400, 599);
                     assertThat(provider.requestCount("/v1/embeddings")).isEqualTo(before);
+                    if (oss != null) {
+                        oss.requireOriginalNativeReads();
+                        requireExactS3TypedOutputs(processes, storage, full.manifest());
+                        // A private observation cannot issue a public typed Dataset role.
+                        assertThatThrownBy(() -> publish(processes, snapshots, query, 1))
+                                .hasMessageContaining("VECTOR requires");
+                        retirePrivate(processes);
+                        assertThat(processes.reports().forwardingFailures()).isEmpty();
+                        return;
+                    }
                     Path report = directory.resolve("typed-acceptance.json");
                     MaterializedDatasetQualificationMain.write(report, Map.of("source", snapshots,
                             "generatedManifest", generation.manifestDigest(), "typedManifest", full.manifest(),
                             "fullArrowSha256", full.arrowSha256(), "rangeArrowSha256", range.arrowSha256(),
-                            "emptyArrowSha256", emptyReceipt.ipcSha256(), "rows", full.rows(),
+                            "emptyArrowSha256", observation.emptyArrowSha256(), "rows", full.rows(),
                             "schema", full.schema().toJson()));
                     processes.restartWithTypedMaterializedAcceptance(report);
                     assertThat(new IndependentDatasetSnapshotE2ETest.Api(processes).request("GET", privateUrl, null)
@@ -127,10 +140,7 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                     publish(processes, snapshots, query + " WHERE id=999", 2);
                     verifyPublic(processes, expected, full);
                     assertThat(provider.requestCount("/v1/embeddings")).isEqualTo(before);
-                    for (String name : List.of(PRIVATE + "rows", PRIVATE + "empty")) {
-                        processes.query("ALTER TRAINING DATASET " + CATALOG + ".default." + name
-                                + " RETIRE VERSION 1", FLIGHT);
-                    }
+                    retirePrivate(processes);
                     for (int version : List.of(1, 2)) {
                         processes.query("ALTER TRAINING DATASET " + CATALOG + ".default." + PUBLIC
                                 + " RETIRE VERSION " + version, FLIGHT);
@@ -142,6 +152,43 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                     throw failure;
                 }
             }
+        }
+    }
+
+    private record TypedObservation(Observation full, Observation range, String emptyArrowSha256) {}
+
+    private static TypedObservation observePrivateTyped(IndependentLocalProcesses processes, Path directory,
+            Map<String, String> snapshots, String query, Map<Long, List<Integer>> expected) throws Exception {
+        var actor = processes.authenticatedFixtureActor();
+        MaterializedDatasetQualificationMain.write(directory.resolve("rows/typed.json"),
+                new MaterializedDatasetQualificationMain.TypedInput(actor, ProcessSecurityAuthority.TENANT,
+                        snapshots, query, SCHEMA, COLUMNS, TEXT.size()));
+        var full = consume(processes, directory.resolve("rows"), "full", COLUMNS, expected);
+        var range = consume(processes, directory.resolve("rows"), "range", List.of("embedding", "id"), expected);
+        assertThat(range.rows()).containsExactlyElementsOf(full.rows().subList(1, full.rows().size() - 1));
+        assertThat(range.manifest()).isEqualTo(full.manifest());
+        MaterializedDatasetQualificationMain.write(directory.resolve("empty/typed.json"),
+                new MaterializedDatasetQualificationMain.TypedInput(actor, ProcessSecurityAuthority.TENANT,
+                        snapshots, query + " WHERE id=999", SCHEMA, COLUMNS, 0));
+        Path empty = directory.resolve("empty/empty.json");
+        await("actual zero-row typed schema").atMost(MaterializedDatasetQualificationMain.TIMEOUT)
+                .until(() -> Files.isRegularFile(empty));
+        var emptyReceipt = JsonMapperFactory.shared().readValue(empty.toFile(),
+                TrainingDatasetLifecycleStore.PublishedArrowSchema.class);
+        byte[] emptyIpc = Base64.getDecoder().decode(emptyReceipt.ipcBase64());
+        assertThat(Sha256Digests.sha256Hex(emptyIpc)).isEqualTo(emptyReceipt.ipcSha256());
+        var emptyObserved = read(emptyIpc, COLUMNS, expected);
+        assertThat(emptyObserved.rows()).isEmpty();
+        assertThat(emptyObserved.schema()).isEqualTo(full.schema());
+        Files.createFile(directory.resolve("empty/empty.consumed"));
+        await("private typed observations completed").atMost(MaterializedDatasetQualificationMain.TIMEOUT)
+                .until(() -> Files.isRegularFile(directory.resolve("complete")));
+        return new TypedObservation(full, range, emptyReceipt.ipcSha256());
+    }
+
+    private static void retirePrivate(IndependentLocalProcesses processes) throws Exception {
+        for (String name : List.of(PRIVATE + "rows", PRIVATE + "empty")) {
+            processes.query("ALTER TRAINING DATASET " + CATALOG + ".default." + name + " RETIRE VERSION 1", FLIGHT);
         }
     }
 
@@ -176,6 +223,73 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                 assertThat(rows.next()).isFalse();
             }
         }
+    }
+
+    private static void replaceLatestOssInputPairs(IndependentLocalProcesses processes, String manifest,
+            GeneratedValuesOssObjects oss) throws Exception {
+        var pairs = new TreeMap<String, java.util.Set<String>>();
+        try (var connection = processes.metadataDataSource().getConnection(); var query = connection.prepareStatement("""
+                SELECT j.staging_uri,o.source_object_id,o.object_role,o.opaque_uri,o.size_bytes,o.checksum_sha256,
+                       o.exact_revision_provider,o.exact_revision_key,o.exact_revision_version
+                FROM generated_value_generation_manifests m JOIN artifact_build_jobs j
+                    ON j.tenant_id=m.tenant_id AND j.artifact_id=m.artifact_id
+                    AND j.staging_generation=m.generation AND j.source_snapshot=m.source_snapshot
+                JOIN artifact_build_outputs o ON o.tenant_id=j.tenant_id AND o.job_id=j.job_id
+                WHERE m.manifest_sha256=? AND m.format_major=3 AND j.state='PUBLISHED'
+                """)) {
+            query.setString(1, manifest);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    assertThat(rows.getString(1)).startsWith(oss.root() + "/");
+                    var roles = pairs.computeIfAbsent(rows.getString(2), ignored -> new java.util.HashSet<>());
+                    assertThat(roles.add(rows.getString(3))).isTrue();
+                    oss.readOriginalThenReplaceLatest(rows.getString(4), rows.getLong(5), rows.getString(6),
+                            rows.getString(7), rows.getString(8), rows.getString(9));
+                }
+            }
+        }
+        assertThat(pairs).hasSize(TEXT.size());
+        assertThat(pairs.values()).allSatisfy(roles ->
+                assertThat(roles).containsExactlyInAnyOrder("GENERATED_VALUES", "ROW_LOCATORS"));
+    }
+
+    /** Independently verify the separate original S3 output receipts, not the OSS input provider. */
+    private static void requireExactS3TypedOutputs(IndependentLocalProcesses processes,
+            IndependentStageStorage storage, String manifest) throws Exception {
+        long count = 0;
+        long outputRows = 0;
+        try (var connection = processes.metadataDataSource().getConnection(); var statement = connection.prepareStatement("""
+                SELECT o.opaque_uri,o.s3_version_id,o.size_bytes,o.checksum_sha256,o.row_count
+                FROM training_dataset_lifecycle d JOIN artifact_build_outputs o USING(tenant_id,job_id)
+                WHERE d.tenant_id=? AND d.catalog_name=? AND d.dataset_name=? AND d.version=1
+                    AND d.manifest_sha256=? AND d.state='PUBLISHED' AND o.object_role='TABULAR_DATA'
+                """)) {
+            statement.setString(1, ProcessSecurityAuthority.TENANT);
+            statement.setString(2, CATALOG);
+            statement.setString(3, PRIVATE + "rows");
+            statement.setString(4, manifest);
+            try (var rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    var uri = java.net.URI.create(rows.getString(1));
+                    assertThat(uri.getScheme()).isEqualTo("s3");
+                    assertThat(uri.getHost()).isEqualTo(storage.sourceBucket());
+                    assertThat(uri.getPath()).startsWith("/warehouse/dataset-artifacts/");
+                    String version = rows.getString(2);
+                    assertThat(version).isNotBlank().isNotEqualTo("null");
+                    long size = rows.getLong(3);
+                    assertThat(size).isBetween(1L, 4L * 1024 * 1024);
+                    var actual = storage.objects().getObjectAsBytes(request -> request.bucket(uri.getHost())
+                            .key(uri.getPath().substring(1)).versionId(version));
+                    assertThat(actual.response().versionId()).isEqualTo(version);
+                    assertThat(actual.asByteArray()).hasSize(Math.toIntExact(size));
+                    assertThat(Sha256Digests.sha256Hex(actual.asByteArray())).isEqualTo(rows.getString(4));
+                    outputRows += rows.getLong(5);
+                    count++;
+                }
+            }
+        }
+        assertThat(count).isPositive();
+        assertThat(outputRows).isEqualTo(TEXT.size());
     }
 
     private static void verifyPublic(IndependentLocalProcesses processes, Map<Long, List<Integer>> expected,

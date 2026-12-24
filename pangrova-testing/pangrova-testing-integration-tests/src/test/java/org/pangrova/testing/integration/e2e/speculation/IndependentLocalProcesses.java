@@ -1366,8 +1366,27 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     /** Keep original exact signed generated Worker bindings; only the disposable Coordinator fixture changes. */
     Path startTypedMaterializationProbe(Map<String, String> snapshots, String materializedRoot) throws Exception {
-        if (artifactRoot == null || !Path.of(artifactRoot).isAbsolute() || !materializedRoot.startsWith("s3://")) {
-            throw new IllegalArgumentException("Typed fixture requires original local generated artifacts and S3 output");
+        return startTypedMaterializationProbe(snapshots, materializedRoot, false);
+    }
+
+    /** Cold ordinary reader for the negative latest-key and exact historical OSS input observation. */
+    Path startTypedOssInputMaterializationProbe(Map<String, String> snapshots, String materializedRoot)
+            throws Exception {
+        if (remoteGeneratedValues == null || artifactRoot == null || !artifactRoot.startsWith("oss://")) {
+            throw new IllegalStateException("Typed remote fixture requires its original signed OSS generated values");
+        }
+        // Re-enroll the ordinary reader for a new Worker incarnation and a
+        // fresh exact cache namespace; no private generated-witness role is installed.
+        generatedWitnessCacheEpoch++;
+        restartGeneratedValuesVersionedWorker(null);
+        return startTypedMaterializationProbe(snapshots, materializedRoot, true);
+    }
+
+    private Path startTypedMaterializationProbe(Map<String, String> snapshots, String materializedRoot,
+            boolean originalOssInput) throws Exception {
+        if (artifactRoot == null || !materializedRoot.startsWith("s3://")
+                || (!originalOssInput && !Path.of(artifactRoot).isAbsolute())) {
+            throw new IllegalArgumentException("Typed fixture requires original generated artifacts and S3 output");
         }
         var initial = acceptedWorkers.get(workerId(1)).request();
         byte[] inventory = CapabilityInventoryCodec.decode(initial.capabilityInventory()).toByteArray();
@@ -1375,7 +1394,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         restartStageCoordinatorKeepingWorkers(() -> {
             coordinator = null;
             coordinatorQualification = null;
-            // Original generated input is already published with an immutable absolute local URI.
+            // Original generated input is already published with its own frozen local or OSS authority.
             // Switch only future tabular export output to its authorized S3 warehouse.
             artifactRoot = materializedRoot;
             Path directory = enableCoordinatorQualification(MaterializedDatasetQualificationMain.class,
@@ -1386,7 +1405,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                             LocalRuntimeArtifacts.hash(artifacts.roleArtifact("coordinator")), artifacts.manifestSha256(),
                             artifacts.nativeSha256(), initial.workerId(), LocalRuntimeArtifacts.hash(
                                     directory.resolve("registered-worker.pb")), snapshots,
-                            MaterializedDatasetQualificationMain.Probe.TYPED_SINGLETON));
+                            originalOssInput ? MaterializedDatasetQualificationMain.Probe.TYPED_SINGLETON_OSS_INPUT
+                                    : MaterializedDatasetQualificationMain.Probe.TYPED_SINGLETON));
             Files.createDirectory(directory.resolve("rows"));
             Files.createDirectory(directory.resolve("empty"));
             selected.set(directory);

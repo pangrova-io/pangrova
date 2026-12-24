@@ -70,7 +70,7 @@ public final class MaterializedDatasetQualificationMain {
 
     public record Publication(String manifest, long rows) {}
 
-    public enum Probe { TERMINAL, COMPUTE, SINGLETON_TERMINAL, TYPED_SINGLETON }
+    public enum Probe { TERMINAL, COMPUTE, SINGLETON_TERMINAL, TYPED_SINGLETON, TYPED_SINGLETON_OSS_INPUT }
 
     public record Preflight(String coordinator, String roles, String nativeLibrary, String worker, String inventory,
             Map<String, String> snapshots, Probe probe) {}
@@ -97,12 +97,27 @@ public final class MaterializedDatasetQualificationMain {
                 ? isolatedExportProbe(config, Path.of(properties.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
                         inventory, probe)
                 : PangrovaCoordinatorMain.configuredBootstrap(properties, config);
+        if (probe != null && probe.probe() == Probe.TYPED_SINGLETON_OSS_INPUT) {
+            // The normal separately signed ordinary generated-input reader is
+            // the only remote artifact role admitted to this private typed probe.
+            var reader = CoordinatorGeneratedValuesReadDeployment.load(args,
+                    VerifiedDatasetDeployment.runningArtifact(PangrovaCoordinatorMain.class)).orElseThrow(() ->
+                            new IllegalStateException("Private OSS generated input requires its signed ordinary reader"));
+            if (reader.geometry().provider() != org.pangrova.common.enums.StorageType.OSS
+                    || !reader.geometry().workerId().equals(probe.worker())
+                    || !Sha256Digests.equalSha256(reader.proof().observedArtifacts().inventorySha256(),
+                            probe.inventory())) {
+                throw new IllegalStateException("Private OSS generated input differs from its original observed Worker");
+            }
+            bootstrap.configureGeneratedValuesRead(reader);
+        }
         Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdown, "coordinator-shutdown"));
         try {
             bootstrap.start();
             if (probe == null) {
                 qualify(bootstrap, directory);
-            } else if (probe.probe() == Probe.TYPED_SINGLETON) {
+            } else if (probe.probe() == Probe.TYPED_SINGLETON
+                    || probe.probe() == Probe.TYPED_SINGLETON_OSS_INPUT) {
                 qualifyTyped(bootstrap, directory, probe);
             } else if (probe.probe() != Probe.SINGLETON_TERMINAL) {
                 qualifyMixed(bootstrap, directory, probe);
@@ -142,7 +157,8 @@ public final class MaterializedDatasetQualificationMain {
                             Set.of(Set.of(ConnectorFormat.ICEBERG))));
             case TERMINAL -> base.withQualifiedTerminalExport(coordinator, candidate);
             case COMPUTE -> base.withQualifiedComputeExport(coordinator, candidate);
-            case TYPED_SINGLETON -> base.withObservedTypedCandidate(coordinator, digest, Set.of(ConnectorFormat.ICEBERG));
+            case TYPED_SINGLETON, TYPED_SINGLETON_OSS_INPUT -> base.withObservedTypedCandidate(
+                    coordinator, digest, Set.of(ConnectorFormat.ICEBERG));
         };
         return new CoordinatorBootstrap(config, state, null, null, null,
                 new CoordinatorQueryReleasePolicies(Optional.empty(), Optional.of(privateOnly)));

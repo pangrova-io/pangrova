@@ -114,6 +114,26 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write(roles=sorted(capture.ANN_ROLES))
         self.assertEqual(status(), "not-run")
 
+    def test_private_typed_oss_input_never_substitutes_for_public_typed_s3(self):
+        private = "Private typed S3 Dataset with OSS generated input"
+        public = "Typed materialized Dataset on S3"
+        _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == private)
+        self.name = capture.PACKAGE + suite
+        self.path = self.root / f"TEST-{self.name}.xml"
+        self.method = method
+
+        def statuses():
+            return {row["feature"]: row["status"] for row in capture.matrix(self.args)["features"]}
+
+        self.write(roles=["coordinator", "cli"])
+        self.assertEqual(statuses()[private], "unverified-topology")
+        self.write(roles=sorted(capture.ANN_ROLES))
+        self.assertEqual(statuses()[private], "observed-local")
+        self.assertEqual(statuses()[public], "not-run")
+        self.write(roles=sorted(capture.ANN_ROLES), outcome="failure")
+        self.assertEqual(statuses()[private], "failed")
+        self.assertEqual(statuses()[public], "not-run")
+
     def test_qualified_oss_features_require_their_own_exact_client_case(self):
         for feature in ("Registered Iceberg on OSS", "Registered Paimon on OSS",
                         "Managed Iceberg scalar SQL on OSS", "Managed Paimon scalar SQL on OSS",
