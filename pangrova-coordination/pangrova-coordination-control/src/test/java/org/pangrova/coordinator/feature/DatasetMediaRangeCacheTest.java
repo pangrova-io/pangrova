@@ -295,6 +295,207 @@ class DatasetMediaRangeCacheTest {
         assertThat(cache.get(successor)).isNull();
     }
 
+    @Test
+    void blockedStoreDoesNotBlockIndependentHitOrDuplicateReservation() throws Exception {
+        var cacheKey = key("a", "1", "v1");
+        var independent = key("b", "2", "v1");
+        var sameTenant = key("a", "3", "v1");
+        var storeStarted = new CountDownLatch(1);
+        var releaseStore = new CountDownLatch(1);
+        var stores = new AtomicInteger();
+        var cache = new DatasetMediaRangeCache(System::nanoTime, 2050, 1025, exact -> {
+            if (stores.incrementAndGet() == 2) {
+                storeStarted.countDown();
+                await(releaseStore);
+            }
+            return new DatasetMediaRangeCache.Stored() {
+                @Override public JoinedWindow read() { return exact; }
+                @Override public void discard() {}
+            };
+        });
+        cache.put(independent, proof(independent));
+        var executor = Executors.newFixedThreadPool(3);
+        try {
+            var writer = executor.submit(() -> cache.put(cacheKey, proof(cacheKey)));
+            assertThat(storeStarted.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(executor.submit(() -> cache.get(independent)).get(3, TimeUnit.SECONDS)).isNotNull();
+            var duplicate = executor.submit(() -> cache.put(cacheKey, proof(cacheKey)));
+            duplicate.get(3, TimeUnit.SECONDS);
+            var successor = executor.submit(() -> cache.put(sameTenant, proof(sameTenant)));
+            successor.get(3, TimeUnit.SECONDS);
+            assertThat(cache.get(cacheKey)).isNull();
+            assertThat(cache.get(sameTenant)).isNull();
+            assertThat(stores.get()).isEqualTo(2);
+            releaseStore.countDown();
+            writer.get(3, TimeUnit.SECONDS);
+            assertThat(cache.get(cacheKey)).isNotNull();
+            assertThat(cache.get(independent)).isNotNull();
+            // An already completed competing reservation also needs no duplicate write.
+            cache.put(cacheKey, proof(cacheKey));
+            assertThat(stores.get()).isEqualTo(2);
+        } finally {
+            releaseStore.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void pendingStoresAcrossTenantsCannotOvercommitTheTotalBudget() throws Exception {
+        var left = key("a", "1", "v1");
+        var right = key("b", "2", "v1");
+        var overflow = key("c", "3", "v1");
+        var started = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        var stores = new AtomicInteger();
+        var cache = new DatasetMediaRangeCache(System::nanoTime, 2050, 1025, exact -> {
+            stores.incrementAndGet();
+            started.countDown();
+            await(release);
+            return new DatasetMediaRangeCache.Stored() {
+                @Override public JoinedWindow read() { return exact; }
+                @Override public void discard() {}
+            };
+        });
+        var executor = Executors.newFixedThreadPool(3);
+        try {
+            var first = executor.submit(() -> cache.put(left, proof(left)));
+            var second = executor.submit(() -> cache.put(right, proof(right)));
+            assertThat(started.await(3, TimeUnit.SECONDS)).isTrue();
+            executor.submit(() -> cache.put(overflow, proof(overflow))).get(3, TimeUnit.SECONDS);
+            assertThat(cache.get(overflow)).isNull();
+            assertThat(stores.get()).isEqualTo(2);
+            release.countDown();
+            first.get(3, TimeUnit.SECONDS);
+            second.get(3, TimeUnit.SECONDS);
+            assertThat(cache.get(left)).isNotNull();
+            assertThat(cache.get(right)).isNotNull();
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void evictionDisposalDoesNotBlockAnIndependentHitAndRetainsItsCapacity() throws Exception {
+        var original = key("a", "1", "v1");
+        var independent = key("b", "2", "v1");
+        var replacement = key("a", "3", "v1");
+        var overflow = key("a", "4", "v1");
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var stores = new AtomicInteger();
+        var cache = new DatasetMediaRangeCache(System::nanoTime, 2050, 1025, exact -> {
+            int sequence = stores.incrementAndGet();
+            return new DatasetMediaRangeCache.Stored() {
+                @Override public JoinedWindow read() { return exact; }
+
+                @Override
+                public void discard() throws IOException {
+                    if (sequence == 1) {
+                        started.countDown();
+                        await(release);
+                    }
+                }
+            };
+        });
+        cache.put(original, proof(original));
+        cache.put(independent, proof(independent));
+        var executor = Executors.newFixedThreadPool(3);
+        try {
+            var writer = executor.submit(() -> cache.put(replacement, proof(replacement)));
+            assertThat(started.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(executor.submit(() -> cache.get(independent)).get(3, TimeUnit.SECONDS)).isNotNull();
+            executor.submit(() -> cache.put(overflow, proof(overflow))).get(3, TimeUnit.SECONDS);
+            assertThat(cache.get(original)).isNull();
+            assertThat(cache.get(overflow)).isNull();
+            assertThat(stores.get()).isEqualTo(2);
+            release.countDown();
+            writer.get(3, TimeUnit.SECONDS);
+            assertThat(cache.get(replacement)).isNotNull();
+            assertThat(cache.get(independent)).isNotNull();
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void storeThatOutlivesTtlIsDiscardedAndCanBeReplacedUnderFreshAuthority() {
+        var ticks = new AtomicLong();
+        var stores = new AtomicInteger();
+        var discards = new AtomicInteger();
+        var checks = new AtomicInteger();
+        var key = key("a", "1", "v1");
+        var cache = new DatasetMediaRangeCache(ticks::get, 1025, 1025, exact -> {
+            if (stores.incrementAndGet() == 1) {
+                ticks.addAndGet(Duration.ofSeconds(30).toNanos());
+            }
+            return new DatasetMediaRangeCache.Stored() {
+                @Override public JoinedWindow read() { return exact; }
+                @Override public void discard() { discards.incrementAndGet(); }
+            };
+        });
+        cache.put(key, proof(key), () -> {}, checks::incrementAndGet);
+        assertThat(cache.get(key)).isNull();
+        assertThat(discards.get()).isOne();
+        assertThat(checks.get()).isEqualTo(2);
+        cache.put(key, proof(key), () -> {}, checks::incrementAndGet);
+        assertThat(cache.get(key)).isNotNull();
+        assertThat(stores.get()).isEqualTo(2);
+        assertThat(checks.get()).isEqualTo(3);
+    }
+
+    @Test
+    void unknownStoreOutcomeAndFailedUnauthorizedCleanupRetainCapacity() {
+        var first = key("a", "1", "v1");
+        var second = key("b", "2", "v1");
+        var third = key("c", "3", "v1");
+        var stores = new AtomicInteger();
+        var cache = new DatasetMediaRangeCache(System::nanoTime, 2050, 1025, exact -> {
+            if (stores.incrementAndGet() == 1) {
+                throw new IOException("unknown outcome");
+            }
+            return new DatasetMediaRangeCache.Stored() {
+                @Override public JoinedWindow read() { return exact; }
+                @Override public void discard() throws IOException { throw new IOException("unknown cleanup"); }
+            };
+        });
+        cache.put(first, proof(first));
+        assertThat(cache.get(first)).isNull();
+        assertThatThrownBy(() -> cache.put(second, proof(second), () -> {}, () -> {
+            throw new IllegalStateException("authority denied");
+        })).hasMessageContaining("authority denied").satisfies(failure ->
+                assertThat(failure.getSuppressed()).hasSize(1));
+        assertThat(cache.get(second)).isNull();
+        cache.put(third, proof(third));
+        assertThat(cache.get(third)).isNull();
+        assertThat(stores.get()).isEqualTo(2);
+    }
+
+    @Test
+    void definiteEmptyStoreReleasesOnlyItsOwnReservation() {
+        var first = key("a", "1", "v1");
+        var second = key("b", "2", "v1");
+        var stores = new AtomicInteger();
+        var cache = new DatasetMediaRangeCache(System::nanoTime, 1025, 1025, exact -> {
+            if (stores.incrementAndGet() == 1) {
+                return null;
+            }
+            return new DatasetMediaRangeCache.Stored() {
+                @Override public JoinedWindow read() { return exact; }
+                @Override public void discard() {}
+            };
+        });
+        cache.put(first, proof(first));
+        assertThat(cache.get(first)).isNull();
+        cache.put(second, proof(second));
+        assertThat(cache.get(second)).isNotNull();
+        assertThat(stores.get()).isEqualTo(2);
+    }
+
     private static void await(CountDownLatch latch) throws IOException {
         try {
             if (!latch.await(5, TimeUnit.SECONDS)) {

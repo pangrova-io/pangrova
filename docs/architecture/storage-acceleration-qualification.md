@@ -51,6 +51,35 @@ creates a fresh private directory with a cold index; no orphaned replica is
 implicitly trusted. Completed local eviction is not secure deletion and
 cannot revoke bytes previously delivered to clients.
 
+The Coordinator index now pins each immutable handle under its short
+bookkeeping lock and reads, verifies the digest, stores and discards outside
+that lock. A retiring handle is no longer eligible; a read crossing retirement
+or the original TTL is a miss. The last pinned read owns disposal. Tenant and
+total capacity stay charged until physical disposal succeeds, including
+retired handles, in-flight store reservations and uncertain backing outcomes.
+An unknown physical outcome cannot create a new eligible entry or silently
+release its capacity. This conservative in-process accounting may reduce
+available cache capacity after a backing failure.
+
+A new store reserves the exact window with its accounting overhead in the
+same index before any backing write. Same-key in-flight duplicates do not wait
+or issue a second store; a competing completed replica with the same verified
+digest can also be reused. A different eligible window is never substituted.
+The reservation TTL starts before backing I/O, not after it. Index publication
+requires the original current authority and still-live grant and TTL; an
+expired replica is discarded, and the caller receives only the original
+verified source result under the current original authority. Eviction makes
+only bounded attempts: a pending, retired or physically unresolved replica
+may prevent new admission rather than overcommit capacity.
+
+These are per-process cache invariants, not a distributed lease, persistent
+quarantine ledger, physical heap bound or remote provider timeout guarantee.
+The local reference backend still serializes its own filesystem operations.
+Concurrent backing implementations must independently guarantee immutable
+handles and safe lifecycle, bounded interruption and verified disposal. A
+process restart does not prove physical cleanup at a remote mount; no shared
+replica or persistent cached authority is re-admitted by this change.
+
 The reference backend assumes a trusted single process/local POSIX filesystem.
 It is deliberately not enabled for a remote or shared mount: atomic rename,
 private permissions, stable file identities, bounded I/O/deadlines, cleanup

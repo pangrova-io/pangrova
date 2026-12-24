@@ -9,6 +9,7 @@ import org.pangrova.file.api.access.StageObjectRetention.Window;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.function.LongSupplier;
 
@@ -26,6 +27,8 @@ final class DatasetMediaRangeCache {
 
     /** Only the same original authorization owner may supply or consume cached bytes. */
     interface Backend {
+        // A null result guarantees no retained backing bytes. An exception may leave an
+        // unknown physical outcome and must never silently release its reserved capacity.
         Stored store(JoinedWindow exact) throws IOException;
     }
 
@@ -64,6 +67,7 @@ final class DatasetMediaRangeCache {
     private final boolean externalBacking;
     private final LinkedHashMap<Key, Entry> entries = new LinkedHashMap<>(16, LRU_LOAD_FACTOR, true);
     private final HashMap<String, Integer> tenantWeights = new HashMap<>();
+    private final HashSet<Key> pending = new HashSet<>();
     private int used;
 
     DatasetMediaRangeCache() {
@@ -145,15 +149,15 @@ final class DatasetMediaRangeCache {
         return ticks.getAsLong() - entry.insertedAt >= TTL_NANOS;
     }
 
-    synchronized void put(Key key, JoinedWindow transfer) {
+    void put(Key key, JoinedWindow transfer) {
         put(key, transfer, () -> {});
     }
 
-    synchronized void put(Key key, JoinedWindow transfer, Runnable requireGrantLive) {
+    void put(Key key, JoinedWindow transfer, Runnable requireGrantLive) {
         put(key, transfer, requireGrantLive, () -> {});
     }
 
-    synchronized void put(Key key, JoinedWindow transfer, Runnable requireGrantLive,
+    void put(Key key, JoinedWindow transfer, Runnable requireGrantLive,
             Runnable requireOriginalAuthority) {
         var exact = transfer.require(key.object(), key.interval());
         requireGrantLive.run();
@@ -161,49 +165,105 @@ final class DatasetMediaRangeCache {
         if (weight > tenantBudget) {
             return;
         }
-        String tenant = key.identity().tenant();
-        remove(key);
-        // Select victims before updating counters; the budget is exact under the short lock.
-        while (tenantWeights.getOrDefault(tenant, 0) > tenantBudget - weight) {
-            var victim = entries.keySet().stream().filter(item -> item.identity().tenant().equals(tenant))
-                    .findFirst().orElse(null);
-            if (victim == null) {
-                return;
-            }
-            remove(victim);
-        }
-        while (used > totalBudget - weight) {
-            if (entries.isEmpty()) {
-                return;
-            }
-            remove(entries.keySet().iterator().next());
-        }
-        Stored stored;
-        try {
-            stored = backend.store(exact);
-        } catch (IOException unavailable) {
-            // A valid source read still succeeds only within the same live grant.
-            // An incomplete replica is never visible.
-            finishBacking(requireGrantLive, requireOriginalAuthority);
-            return;
-        }
-        if (stored == null) {
-            finishBacking(requireGrantLive, requireOriginalAuthority);
+        Long reservedAt = reserve(key, exact.windowSha256(), weight, requireGrantLive, requireOriginalAuthority);
+        if (reservedAt == null) {
             return;
         }
         try {
-            finishBacking(requireGrantLive, requireOriginalAuthority);
-        } catch (RuntimeException expired) {
+            Stored stored;
             try {
-                stored.discard();
-            } catch (IOException cleanup) {
-                expired.addSuppressed(cleanup);
+                stored = backend.store(exact);
+            } catch (IOException unavailable) {
+                // The attempt has unknown physical outcome; no new handle is eligible and
+                // its capacity remains charged. Return only under the original live authority.
+                finishBacking(requireGrantLive, requireOriginalAuthority);
+                return;
             }
-            throw expired;
+            if (stored == null) {
+                releaseWeight(key, weight);
+                finishBacking(requireGrantLive, requireOriginalAuthority);
+                return;
+            }
+
+            var entry = new Entry(stored, exact.windowSha256(), weight, reservedAt);
+            try {
+                finishBacking(requireGrantLive, requireOriginalAuthority);
+                synchronized (this) {
+                    if (!expired(entry)) {
+                        entries.put(key, entry);
+                        return;
+                    }
+                }
+            } catch (RuntimeException | Error failure) {
+                var cleanup = discard(key, entry);
+                if (cleanup != null) {
+                    failure.addSuppressed(cleanup);
+                }
+                throw failure;
+            }
+
+            // The replica itself expired before becoming eligible. Its disposal may also
+            // block; recheck the original grant and authority before returning source bytes.
+            discard(key, entry);
+            finishBacking(requireGrantLive, requireOriginalAuthority);
+        } finally {
+            synchronized (this) {
+                pending.remove(key);
+            }
         }
-        entries.put(key, new Entry(stored, exact.windowSha256(), weight, ticks.getAsLong()));
-        used += weight;
-        tenantWeights.merge(tenant, weight, Integer::sum);
+    }
+
+    private Long reserve(Key key, String digest, int weight, Runnable requireGrantLive,
+            Runnable requireOriginalAuthority) {
+        String tenant = key.identity().tenant();
+        // Each entry costs at least 1 KiB; bound eviction attempts even if other writers
+        // continually insert or retire replacement entries while disposal is unlocked.
+        int attempts = totalBudget / ENTRY_OVERHEAD_BYTES + 1;
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            Key victim;
+            Entry disposable;
+            synchronized (this) {
+                if (pending.contains(key)) {
+                    return null;
+                }
+                var current = entries.get(key);
+                if (current != null && !expired(current)
+                        && Sha256Digests.equalSha256(current.windowSha256, digest)) {
+                    // A competing caller may have completed while this one disposed a victim.
+                    // Do not rewrite an already eligible identical immutable replica.
+                    return null;
+                }
+                boolean tenantAvailable = tenantWeights.getOrDefault(tenant, 0) <= tenantBudget - weight;
+                boolean totalAvailable = used <= totalBudget - weight;
+                if (current == null && tenantAvailable && totalAvailable) {
+                    long now = ticks.getAsLong();
+                    pending.add(key);
+                    used += weight;
+                    tenantWeights.merge(tenant, weight, Integer::sum);
+                    return now;
+                }
+                if (current != null) {
+                    victim = key;
+                } else if (!tenantAvailable) {
+                    victim = entries.keySet().stream().filter(item -> item.identity().tenant().equals(tenant))
+                            .findFirst().orElse(null);
+                } else {
+                    victim = entries.keySet().stream().findFirst().orElse(null);
+                }
+                if (victim == null) {
+                    // Charged pending, retired or unknown bytes prevent new admission.
+                    return null;
+                }
+                disposable = retire(victim, entries.get(victim));
+            }
+            if (disposable != null) {
+                discard(victim, disposable);
+                if (externalBacking) {
+                    finishBacking(requireGrantLive, requireOriginalAuthority);
+                }
+            }
+        }
+        return null;
     }
 
     private void finishBacking(Runnable requireGrantLive, Runnable requireOriginalAuthority) {
@@ -211,16 +271,6 @@ final class DatasetMediaRangeCache {
         if (externalBacking) {
             requireOriginalAuthority.run();
             requireGrantLive.run();
-        }
-    }
-
-    private void remove(Key key) {
-        var entry = entries.get(key);
-        if (entry != null) {
-            var disposable = retire(key, entry);
-            if (disposable != null) {
-                discard(key, disposable);
-            }
         }
     }
 
@@ -235,18 +285,21 @@ final class DatasetMediaRangeCache {
         return entry.readers == 0 ? entry : null;
     }
 
-    private void discard(Key key, Entry entry) {
+    private IOException discard(Key key, Entry entry) {
         try {
             entry.bytes.discard();
         } catch (IOException unavailable) {
             // Unknown physical disposal must not free capacity. A failed reference removal also
             // disables further backing writes. No retired bytes are eligible for a cache hit.
-            return;
+            return unavailable;
         }
-        synchronized (this) {
-            used -= entry.weight;
-            tenantWeights.compute(key.identity().tenant(),
-                    (tenant, amount) -> amount == entry.weight ? null : amount - entry.weight);
-        }
+        releaseWeight(key, entry.weight);
+        return null;
+    }
+
+    private synchronized void releaseWeight(Key key, int weight) {
+        used -= weight;
+        tenantWeights.compute(key.identity().tenant(),
+                (tenant, amount) -> amount == weight ? null : amount - weight);
     }
 }

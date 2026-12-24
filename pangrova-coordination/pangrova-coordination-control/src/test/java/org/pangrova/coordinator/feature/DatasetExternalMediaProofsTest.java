@@ -418,6 +418,25 @@ class DatasetExternalMediaProofsTest {
                         .isEqualTo(original.stream().map(DatasetExternalMediaWindowBatch.Part::windowSha256).toList());
                 assertThat(observed.get()).isEqualTo(expiredBefore + 1);
 
+                // The exact Worker response remains valid, but a backing store crossing its
+                // cache TTL cannot be indexed. A fresh authorized read goes to the Worker again.
+                var storeExpiredRoot = new DatasetMediaRangeCache.Identity(
+                        TENANT, CALLER.principal(), "a".repeat(64), "5".repeat(64));
+                int expiredStoreBefore = observed.get();
+                backingDelay.set(() -> {
+                    cacheTicks.addAndGet(java.time.Duration.ofSeconds(30).toNanos());
+                    backingDelay.set(() -> {});
+                });
+                assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), () -> {}, storeExpiredRoot)).hasSize(2);
+                assertThat(observed.get()).isEqualTo(expiredStoreBefore + 1);
+                assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), () -> {}, storeExpiredRoot)).hasSize(2);
+                assertThat(observed.get()).isEqualTo(expiredStoreBefore + 2);
+                assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON, HORIZON,
+                        List.of(tail, head), () -> {}, storeExpiredRoot)).hasSize(2);
+                assertThat(observed.get()).isEqualTo(expiredStoreBefore + 2);
+
                 var deadlineRoot = new DatasetMediaRangeCache.Identity(
                         TENANT, CALLER.principal(), "a".repeat(64), "2".repeat(64));
                 int deadlineBefore = observed.get();
