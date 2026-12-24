@@ -415,7 +415,13 @@ pub(crate) mod tests{
   let enrollment=RootActorEnrollment{qualified_worker_pool_id:None,cluster_incarnation:place.cluster_incarnation.clone(),certificate_sha256:[7;32],role:RootActorRole::Administrator,logical_id:"root-admin".into(),process_incarnation:"admin-inc".into(),worker_admission_domain_id:None,root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![ROOT_DIRECTORY_SCOPE.to_vec()]};
   let budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:if snapshot.max_records>=4096{64}else{8},max_bytes:if snapshot.max_records>=4096{1024*1024}else{65536},used_count:0,used_bytes:0};
   let directory=DirectoryBudget{max_groups,max_scopes:if snapshot.max_records>=4096{8}else{2},max_transfers:1,max_actors:if snapshot.max_records>=4096{16}else{3},max_bytes:128*1024,groups:0,scopes:0,transfers:0,actors:0,bytes:0,reserved_group_bytes:0};
-  let body=RootGenesisBody{operator_signer_sha256:operator_pin,group:group.clone(),admin:enrollment.clone(),directory_budget:directory.clone(),receipt_budget:budget.clone(),max_group_records:snapshot.max_records,max_group_bytes:snapshot.max_stream_bytes,unreleased_max_log_entries:1024,unreleased_max_log_bytes:64*1024*1024,clock:t(2),
+  // Test fixture signs enough original unreleased capacity for its
+  // maximum test fixture 6MiB entry and complete current scope/voter
+  // recovery reserve. This is only a bound, not a disk allocation.
+  let repair_entries=directory.max_scopes.checked_mul(places.len()as u64+1).and_then(|v|v.checked_add(19)).and_then(|v|v.checked_add(max_groups.checked_sub(1)?.checked_mul(2)?)).unwrap();
+  let max_encoded=meta_protocol::entry_model::EntryLimits{max_entry_payload_bytes:6*1024*1024,max_command_bytes:6*1024*1024-256,membership:membership_limits,supported_features:snapshot.supported_features}.max_encoded_entry_bytes().unwrap()as u64;
+  let signed_log_bytes=repair_entries.checked_mul(max_encoded.checked_add(8).unwrap()).and_then(|v|v.checked_mul(2)).and_then(u64::checked_next_power_of_two).unwrap();
+  let body=RootGenesisBody{operator_signer_sha256:operator_pin,group:group.clone(),admin:enrollment.clone(),directory_budget:directory.clone(),receipt_budget:budget.clone(),max_group_records:snapshot.max_records,max_group_bytes:snapshot.max_stream_bytes,unreleased_max_log_entries:1024,unreleased_max_log_bytes:signed_log_bytes,clock:t(2),
    archive_namespace:meta_protocol::receipt_archive_model::transfer::ArchiveNamespace{provider:meta_protocol::immutable_root_ref::ObjectProvider::S3,scope_sha256:[9;32],key_prefix:"fixture/root".into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192};
   let dir_route=body.route(1).unwrap();let route=dir_route.binding().unwrap();let g=1;let mut records=Vec::new();
   let process=root_directory_model::RootActorProcess::for_actor(&enrollment).unwrap();
@@ -507,14 +513,15 @@ pub(crate) mod tests{
  pub(crate) async fn qualify_initial_root(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,member:MembershipLimits,apply:super::super::ApplyLimits,snapshot:SnapshotLimits)->QualifiedRootFixture{
   qualify_initial_root_replicated(db,sm,place,&mut [],member,apply,snapshot).await.0
  }
- pub(crate) async fn apply_replicated(states:&[&StateMachine],entries:&mut Vec<openraft::type_config::alias::EntryOf<MetaConfig>>,index:u64,command:TypedCommand)->TypedResponse{
+ #[inline(never)]
+ pub(crate) fn apply_replicated<'a>(states:&'a [&'a StateMachine],entries:&'a mut Vec<openraft::type_config::alias::EntryOf<MetaConfig>>,index:u64,command:TypedCommand)->::std::pin::Pin<Box<dyn ::std::future::Future<Output=TypedResponse>+Send+'a>>{Box::pin(async move{
   let apply=super::super::snapshot_admin_qualification::apply;
   if let Some(last)=entries.last(){assert_eq!(last.log_id.index+1,index);}
   let response=apply(states[0],index,command.clone()).await;
   for state in &states[1..]{assert_eq!(apply(state,index,command.clone()).await,response);}
   entries.push(openraft::type_config::alias::EntryOf::<MetaConfig>{log_id:super::super::snapshot_admin_qualification::id(index),payload:openraft::entry::EntryPayload::Normal(command)});
   response
- }
+ })}
  /// Controlled Ready prefix only; all later typed control/backup/release
  /// entries execute on every independently owned actual physical DB.
  pub(crate) async fn qualify_initial_root_replicated(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,
@@ -536,16 +543,18 @@ pub(crate) mod tests{
  pub(crate) async fn qualify_initial_root_replicated_at_with_signer(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,
      copies:&mut [(GroupPlacementIdentity,&mut StateMachine)],member:MembershipLimits,apply:super::super::ApplyLimits,snapshot:SnapshotLimits,base:InstantValue,operator_pin:[u8;32],max_groups:u64)
      ->(QualifiedRootFixture,Vec<openraft::type_config::alias::EntryOf<MetaConfig>>){
-  qualify_initial_root_with_manifest(db,sm,place,copies,member,apply,snapshot,base,operator_pin,max_groups,[8;32],false).await
+  let future=qualify_initial_root_with_manifest(db,sm,place,copies,member,apply,snapshot,base,operator_pin,max_groups,[8;32],false);assert!(std::mem::size_of_val(&future)<=64);future.await
  }
  pub(crate) fn fixture_genesis_body(place:&GroupPlacementIdentity,member:MembershipLimits,apply:super::super::ApplyLimits,snapshot:SnapshotLimits,base:InstantValue,operator_pin:[u8;32])->RootGenesisBody{
   let(_,_,_,_,_,entries)=ready_fixture(&[place.clone()],member,apply,snapshot,base,operator_pin,1,[8;32]);
   let openraft::entry::EntryPayload::Normal(TypedCommand::RootGenesis(command))=&entries[1].payload else{panic!("canonical fixture genesis")};command.body().unwrap()
  }
  #[allow(clippy::too_many_arguments)]
- pub(crate) async fn qualify_initial_root_with_manifest(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,copies:&mut [(GroupPlacementIdentity,&mut StateMachine)],member:MembershipLimits,apply:super::super::ApplyLimits,snapshot:SnapshotLimits,base:InstantValue,operator_pin:[u8;32],max_groups:u64,signed_manifest_sha256:[u8;32],real_signed_start:bool)
-     ->(QualifiedRootFixture,Vec<openraft::type_config::alias::EntryOf<MetaConfig>>){
+ #[inline(never)]
+ pub(crate) fn qualify_initial_root_with_manifest<'a,'b:'a>(db:&'a GroupDb,sm:&'a mut StateMachine,place:&'a GroupPlacementIdentity,copies:&'a mut [(GroupPlacementIdentity,&'b mut StateMachine)],member:MembershipLimits,apply:super::super::ApplyLimits,snapshot:SnapshotLimits,base:InstantValue,operator_pin:[u8;32],max_groups:u64,signed_manifest_sha256:[u8;32],real_signed_start:bool)
+     ->::std::pin::Pin<Box<dyn ::std::future::Future<Output=(QualifiedRootFixture,Vec<openraft::type_config::alias::EntryOf<MetaConfig>>)>+Send+'a>>{Box::pin(async move{
   assert!(operator_pin!=[0;32]&&max_groups>=1);
+  assert!(sm.current_read_core().run(|inner|Ok(inner.entry_limits.max_entry_payload_bytes<=6*1024*1024)).await.unwrap(),"actual fixture entry capacity exceeds signed sizing bound");
   assert_eq!(place.node_id,1);let t=move |n|fixture_time(base,n);
   let places=std::iter::once(place.clone()).chain(copies.iter().map(|(p,_)|p.clone())).collect::<Vec<_>>();
   let(records,membership,route,actor,evidence,mut entries)=ready_fixture(&places,member,apply,snapshot,base,operator_pin,max_groups,signed_manifest_sha256);
@@ -701,15 +710,16 @@ pub(crate) mod tests{
   for (_,state) in copies.iter_mut(){assert_eq!(state.applied_state().await.unwrap(),applied);assert_eq!(state.qualification_records().await.unwrap(),expected);}
   let original_provider=FixtureRecoveryProvider{facts:released,placement:place.clone(),peer:peer.clone(),manifest,content,proof,permits:Arc::new(tokio::sync::Semaphore::new(1))};
   (QualifiedRootFixture{active_scopes:vec![route.clone()],route,actor:original_actor,evidence,floor,next_index:i(27),peer,local,base,original_provider},entries)
- }
+ })}
  #[allow(clippy::too_many_arguments)]
  pub(crate) async fn begin_scope(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,root:&mut QualifiedRootFixture,spec:meta_protocol::root_scope_model::RootScopeSpec,operation_id:Vec<u8>)->meta_protocol::root_scope_model::ScopeRecoveryPending{
-  begin_scope_replicated(db,sm,place,&mut [],&mut Vec::new(),root,spec,operation_id).await
+  let mut copies=[];let mut entries=Vec::new();let future=begin_scope_replicated(db,sm,place,&mut copies,&mut entries,root,spec,operation_id);assert!(std::mem::size_of_val(&future)<=64);future.await
  }
  #[allow(clippy::too_many_arguments)]
- pub(crate) async fn begin_scope_replicated(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,
-     copies:&mut [(GroupPlacementIdentity,&mut StateMachine)],entries:&mut Vec<openraft::type_config::alias::EntryOf<MetaConfig>>,
-     root:&mut QualifiedRootFixture,spec:meta_protocol::root_scope_model::RootScopeSpec,operation_id:Vec<u8>)->meta_protocol::root_scope_model::ScopeRecoveryPending{
+ #[inline(never)]
+ pub(crate) fn begin_scope_replicated<'a,'b:'a>(db:&'a GroupDb,sm:&'a mut StateMachine,place:&'a GroupPlacementIdentity,
+     copies:&'a mut [(GroupPlacementIdentity,&'b mut StateMachine)],entries:&'a mut Vec<openraft::type_config::alias::EntryOf<MetaConfig>>,
+     root:&'a mut QualifiedRootFixture,spec:meta_protocol::root_scope_model::RootScopeSpec,operation_id:Vec<u8>)->::std::pin::Pin<Box<dyn ::std::future::Future<Output=meta_protocol::root_scope_model::ScopeRecoveryPending>+Send+'a>>{Box::pin(async move{
   let base=root.base;let t=move |n|fixture_time(base,n);
   use meta_protocol::{root_scope_model::{RootScopeIntent,RootScopeCommand,scope_recovery_pending_key,ScopeRecoveryPending},snapshot_admin_role::{RoleIntent,RoleAction,ScopedAdminRoleCommand,AdminOutcome,GrantIntent,GrantAction,GrantSnapshotInstallCommand},scope_recovery_slots::{RecoveryAttemptIdentity,RecoveryRoleSlots,RecoveryGrantSlots}};
   let g=state_model::decode_active_generation(&db.read(Family::HardState,state_model::ACTIVE_GENERATION_KEY).unwrap().unwrap()).unwrap();
@@ -735,14 +745,15 @@ pub(crate) mod tests{
   }
   let root_old_grant=RecoveryGrantSlots::decode(&db.read(Family::State,&snapshot_install_grant::grant_key(g,ROOT_DIRECTORY_SCOPE,place.node_id).unwrap()).unwrap().unwrap()).unwrap();assert!(root_old_grant.current.is_some());
   let staged=RecoveryRoleSlots::decode(&db.read(Family::State,&snapshot_admin_role::role_key(g,&scope).unwrap()).unwrap().unwrap()).unwrap();assert!(staged.current.is_none());assert!(staged.pending_for(&attempt).is_ok());root.next_index=next;pending
- }
+ })}
  pub(crate) async fn finish_scope(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,member:MembershipLimits,snapshot:SnapshotLimits,root:&mut QualifiedRootFixture,pending:meta_protocol::root_scope_model::ScopeRecoveryPending)->MetaScopeRoute{
-  finish_scope_replicated(db,sm,place,&mut [],&mut Vec::new(),member,snapshot,root,pending).await
+  let mut copies=[];let mut entries=Vec::new();let future=finish_scope_replicated(db,sm,place,&mut copies,&mut entries,member,snapshot,root,pending);assert!(std::mem::size_of_val(&future)<=64);future.await
  }
  #[allow(clippy::too_many_arguments)]
- pub(crate) async fn finish_scope_replicated(db:&GroupDb,sm:&mut StateMachine,place:&GroupPlacementIdentity,
-     copies:&mut [(GroupPlacementIdentity,&mut StateMachine)],entries:&mut Vec<openraft::type_config::alias::EntryOf<MetaConfig>>,
-     member:MembershipLimits,snapshot:SnapshotLimits,root:&mut QualifiedRootFixture,pending:meta_protocol::root_scope_model::ScopeRecoveryPending)->MetaScopeRoute{
+ #[inline(never)]
+ pub(crate) fn finish_scope_replicated<'a,'b:'a>(db:&'a GroupDb,sm:&'a mut StateMachine,place:&'a GroupPlacementIdentity,
+     copies:&'a mut [(GroupPlacementIdentity,&'b mut StateMachine)],entries:&'a mut Vec<openraft::type_config::alias::EntryOf<MetaConfig>>,
+     member:MembershipLimits,snapshot:SnapshotLimits,root:&'a mut QualifiedRootFixture,pending:meta_protocol::root_scope_model::ScopeRecoveryPending)->::std::pin::Pin<Box<dyn ::std::future::Future<Output=MetaScopeRoute>+Send+'a>>{Box::pin(async move{
   let base=root.base;let t=move |n|fixture_time(base,n);
   use meta_protocol::{root_scope_model::scope_recovery_pending_key,scope_recovery_release::{ScopeRecoveryReleaseProof,ScopeRecoveryReleaseCommand},scope_recovery_slots::RecoveryRoleSlots,root_genesis::RootRetentionRejection};
   let route=root.route.clone();let original_actor=root.actor.clone();let peer=root.peer.clone();let apply_command=apply_replicated;
@@ -800,7 +811,7 @@ pub(crate) mod tests{
   for (_,copy) in copies.iter_mut(){assert_eq!(copy.applied_state().await.unwrap(),actual);assert_eq!(copy.qualification_records().await.unwrap(),records);}
   pending.route
 
- }
+ })}
  #[tokio::test(flavor="multi_thread",worker_threads=2)]
  async fn actual_root_backup_three_physical_voters_and_exact_log_prefix(){
   use crate::{codec::MetaConfig,store_adapter::{CanonicalLogCodec,StoreAdapter,StoreLimits,StartupRelation}};
