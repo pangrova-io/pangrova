@@ -177,7 +177,12 @@ public final class DurableSourceReadPreparation {
 
     private boolean originalGeneratedSourceMatches(org.pangrova.protocol.v2.TaskRequest request,
             org.pangrova.coordinator.worker.WorkerInfo candidate) {
-        if (request.getTaskKind() != TaskKind.TASK_KIND_BACKGROUND_BUILD || request.getSplitsList().stream()
+        boolean sourceMap = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_BUILD;
+        boolean generatedExport = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                && request.getOperatorBindingsList().stream().anyMatch(binding -> binding.getCapability().equals(
+                        org.pangrova.protocol.capability.BuiltInCapabilityCatalog
+                                .generatedValuesBackgroundOverlayPlanRef()));
+        if ((!sourceMap && !generatedExport) || request.getSplitsList().stream()
                 .noneMatch(ExactSourceReadContract::isManagedOssParquetRead)) {
             return true;
         }
@@ -186,7 +191,11 @@ public final class DurableSourceReadPreparation {
                 || !installed.matches(candidate.workerId(), candidate.capabilityInventory().toByteArray())) {
             return false;
         }
-        installed.requireLocalOutput(request);
+        if (sourceMap) {
+            installed.requireLocalOutput(request);
+        } else {
+            installed.requireLocalInputs(request);
+        }
         return true;
     }
 

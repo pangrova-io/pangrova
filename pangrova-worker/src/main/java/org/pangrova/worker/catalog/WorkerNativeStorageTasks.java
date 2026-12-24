@@ -76,7 +76,11 @@ public final class WorkerNativeStorageTasks {
             if (catalogs.typedOssTarget().filter(TypedOssTargetRole::icebergOssSource).isEmpty()) {
                 throw new SecurityException("Typed Iceberg OSS export lacks its signed provider-pair Worker");
             }
-            CanonicalTaskRequests.requireTypedManagedOssExport(request);
+            if (request.getOperatorBindingsCount() > 1) {
+                catalogs.requireIcebergOssGeneratedSource().requireLocalInputs(request);
+            } else {
+                CanonicalTaskRequests.requireTypedManagedOssExport(request);
+            }
         }
         ManagedOssParquetRead.requireCurrent(request, owner);
         try (var lease = catalogs.leaseManagedOssRead(request)) {

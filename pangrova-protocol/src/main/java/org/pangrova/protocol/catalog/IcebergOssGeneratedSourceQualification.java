@@ -6,6 +6,7 @@ import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.storage.GeneratedValueOutputStorageContract;
 import org.pangrova.protocol.v2.ArtifactExecutionKind;
 import org.pangrova.protocol.v2.ArtifactWorkKind;
+import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.protocol.v2.TaskKind;
@@ -84,6 +85,43 @@ public record IcebergOssGeneratedSourceQualification(String workerId, String inv
         if (!stagingRoot(task.getSecurity().getTenantId(), output.getArtifactId(), output.getGeneration())
                 .equals(output.getStagingUri())) {
             throw mismatch();
+        }
+    }
+
+    /** Reuses the original local immutable publication and its exact v3 source-object pair. */
+    public void requireLocalInputs(TaskRequest task) {
+        CanonicalTaskRequests.requireTypedManagedOssExport(task);
+        var expected = task.getSplitsList().stream().map(DataSplit::getDataObjectId)
+                .collect(java.util.stream.Collectors.toSet());
+        for (var binding : task.getOperatorBindingsList()) {
+            if (!binding.getCapability().equals(BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef())) {
+                continue;
+            }
+            var artifact = binding.getArtifacts(0);
+            org.pangrova.protocol.generation.PublishedGenerationBindingChecksum.verify(artifact);
+            if (artifact.getSplitObjectsCount() == 0 || artifact.hasOriginalGeneratedValuesStorage()) throw mismatch();
+            var root = java.nio.file.Path.of(stagingRoot(task.getSecurity().getTenantId(),
+                    artifact.getArtifactId(), artifact.getGeneration()));
+            var actual = new java.util.HashMap<String, java.util.Set<String>>();
+            for (var object : artifact.getSplitObjectsList()) {
+                var path = java.nio.file.Path.of(object.getOpaqueUri());
+                if (!path.isAbsolute() || !path.normalize().equals(path)
+                        || !path.toString().equals(object.getOpaqueUri())
+                        || !path.startsWith(root) || path.equals(root)
+                        || object.hasExactRevision() || !object.getS3VersionId().isEmpty()
+                        || object.getSizeBytes() <= 0 || object.getRowCount() <= 0
+                        || object.getChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
+                        || object.getChecksum().getDigest().size() != 32
+                        || !expected.contains(object.getSourceObjectId())
+                        || !actual.computeIfAbsent(object.getSourceObjectId(), ignored -> new java.util.HashSet<>())
+                                .add(object.getObjectRole())) {
+                    throw mismatch();
+                }
+            }
+            if (!actual.keySet().equals(expected) || actual.values().stream().anyMatch(roles ->
+                    !roles.equals(java.util.Set.of("GENERATED_VALUES", "ROW_LOCATORS")))) {
+                throw mismatch();
+            }
         }
     }
 

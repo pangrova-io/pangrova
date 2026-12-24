@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.generation.read;
 
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+
 import org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.generation.api.job.GenerationJob;
@@ -46,6 +48,7 @@ public final class GeneratedValueGenerationBindingResolver {
     private final java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator;
     private final Optional<Enrollment>
             durableReader;
+    private final Optional<IcebergOssGeneratedSourceQualification> icebergOssGeneratedSource;
 
     /** Resolves generated templates through the same immutable artifact metadata and partition reader. */
     public GeneratedValueGenerationBindingResolver(
@@ -69,6 +72,16 @@ public final class GeneratedValueGenerationBindingResolver {
             java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator,
             Optional<Enrollment>
                     durableReader) {
+        this(metadataStore, buildStore, sourceValidator, durableReader, Optional.empty());
+    }
+
+    /** Original local generated source is independently installed; remote role remains unchanged. */
+    public GeneratedValueGenerationBindingResolver(GeneratedValueBuildMetadataStore metadataStore,
+            org.pangrova.persistence.generation.api.job.GenerationJobStore buildStore,
+            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator,
+            Optional<Enrollment> durableReader,
+            Optional<IcebergOssGeneratedSourceQualification> icebergOssGeneratedSource) {
+        this.icebergOssGeneratedSource = Objects.requireNonNull(icebergOssGeneratedSource);
         this.durableReader = Objects.requireNonNull(durableReader);
         this.metadataStore = Objects.requireNonNull(
                 metadataStore, "metadataStore must not be null");
@@ -137,6 +150,18 @@ public final class GeneratedValueGenerationBindingResolver {
                 !artifact.getSourceId().equals(split.getSourceId())
                         || !artifact.getSourceSnapshot().equals(split.getSourceSnapshot()))) {
             throw new IllegalStateException("Generated export requires one complete source cohort");
+        }
+        if (splits.stream().anyMatch(
+                org.pangrova.protocol.source.ExactSourceReadContract::isManagedOssParquetRead)) {
+            var qualified = icebergOssGeneratedSource.orElseThrow(() -> new IllegalStateException(
+                    "Generated OSS export requires the original independently enrolled local source"));
+            if (artifact.hasOriginalGeneratedValuesStorage() || splits.stream().anyMatch(split ->
+                    !split.hasIcebergExactTableRoot() || !org.pangrova.protocol.source.ExactSourceReadContract
+                            .isManagedOssParquetRead(split))
+                    || !job.stagingUri().equals(qualified.stagingRoot(
+                            tenantId, artifact.getArtifactId(), artifact.getGeneration()))) {
+                throw new IllegalStateException("Generated OSS export differs from its original local artifact root");
+            }
         }
         var remote = artifact.hasOriginalGeneratedValuesStorage()
                 ? Optional.of(durableReader.orElseThrow(() -> new IllegalStateException(
@@ -231,6 +256,13 @@ public final class GeneratedValueGenerationBindingResolver {
                 || bytes != read.resources().getObjectStoreReadBytes() || rows != read.resources().getFillKeys()) {
             throw new IllegalStateException("Durable generated original resource coverage changed");
         }
+    }
+
+    /** The local generated OSS producer and typed terminal must share the same signed registered Worker. */
+    public boolean supportsOriginalIcebergOssWorker(WorkerInfo worker) {
+        return worker != null && worker.workerExecutionIdentity() != null && icebergOssGeneratedSource
+                .filter(role -> role.matches(worker.workerId(), worker.capabilityInventory().toByteArray()))
+                .isPresent();
     }
 
     /** Preflight only; task claim still proves the original pin and exact materialized read receipt. */

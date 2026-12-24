@@ -354,4 +354,112 @@ class RetainedExportReadLayoutTest {
                 .hasMessageContaining("Iceberg OSS generated source");
     }
 
+    @Test
+    void actualGeneratedOverlayTypedIcebergOssTerminalUsesOnlyNamedLocalArtifactAndResidualSourceBudget() {
+        String root = "oss://source/warehouse/items";
+        long bytes = 200;
+        var sourceCatalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake")
+                .setCatalogRevision(1).setCatalogIncarnationId("source-deployment").setConnectorProvider("iceberg")
+                .setConfigurationFingerprint(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[32]));
+        var blank = org.pangrova.protocol.source.DataSplitProtoCodec.buildFileSplit(
+                new org.pangrova.protocol.source.DataSplitProtoCodec.FileSplitInput("iceberg", SOURCE, "1",
+                        root + "/data.parquet", root + "/data.parquet", 0, bytes, java.util.Map.of(),
+                        FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                                .setIceberg(org.pangrova.protocol.v2.IcebergSplitDetail.newBuilder()
+                                        .setSnapshotId(1).setDataFileSizeBytes(bytes).setReadMode(
+                                                org.pangrova.protocol.v2.IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT))
+                                .build())).toBuilder().setCatalog(sourceCatalog).build();
+        var revision = new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.OSS,
+                "b".repeat(64), "warehouse/items/data.parquet", "original-version", bytes);
+        var exact = org.pangrova.protocol.source.ExactSourceReadContract.attachIceberg(blank, revision, root);
+        var vector = org.pangrova.protocol.type.VectorLogicalType.create(3);
+        var logical = org.pangrova.protocol.v2.ResultColumnLogicalType.newBuilder().setColumnIndex(1)
+                .setLogicalType(vector).build();
+        var schema = NamedStruct.newBuilder().addNames("id").addNames("embedding")
+                .setStruct(Type.Struct.newBuilder().setNullability(Type.Nullability.NULLABILITY_REQUIRED)
+                        .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder()
+                                .setNullability(Type.Nullability.NULLABILITY_REQUIRED)))
+                        .addTypes(vector.getSubstraitType())).build();
+        var read = Rel.newBuilder().setRead(ReadRel.newBuilder().setBaseSchema(schema)
+                .setNamedTable(ReadRel.NamedTable.newBuilder().addAllNames(List.of("lake", "raw", "items"))));
+        var input = Plan.newBuilder().setVersion(SubstraitProtocolVersion.build()).addRelations(
+                PlanRel.newBuilder().setRoot(RelRoot.newBuilder().setInput(read).addNames("id").addNames("embedding")))
+                .build();
+        var role = new org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification(
+                "worker", "a".repeat(64), "/tmp/local-generated");
+        String artId = "generated-values-" + "a".repeat(64);
+        String generation = "c".repeat(64);
+        String artifactRoot = role.stagingRoot("tenant", artId, generation);
+        var artifact = org.pangrova.protocol.v2.ArtifactBinding.newBuilder().setArtifactId(artId)
+                .setGeneration(generation).setArtifactType(GenerationOutputTypeIds.GENERATED_COLUMN_VALUES)
+                .setSourceId(SOURCE).setSourceSnapshot("1")
+                .setFormat(org.pangrova.protocol.capability.BuiltInCapabilityCatalog.generatedValuesArtifactFormat())
+                .setRowLocator(org.pangrova.protocol.capability.BuiltInCapabilityCatalog.physicalRowLocatorContract());
+        for (String objectRole : List.of("GENERATED_VALUES", "ROW_LOCATORS")) {
+            artifact.addSplitObjects(org.pangrova.protocol.v2.ArtifactObject.newBuilder()
+                    .setObjectId(objectRole).setObjectRole(objectRole).setSourceObjectId(exact.getDataObjectId())
+                    .setOpaqueUri(artifactRoot + "/" + objectRole).setSizeBytes(25).setRowCount(1)
+                    .setChecksum(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[]{1})));
+        }
+        var overlay = OperatorBinding.newBuilder().setPlanNodeId("overlay")
+                .setCapability(org.pangrova.protocol.capability.BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef())
+                .addArtifacts(org.pangrova.protocol.generation.PublishedGenerationBindingChecksum.sign(artifact.build()))
+                .setResources(org.pangrova.protocol.v2.OperatorResourceRequirement.newBuilder()
+                        .setObjectStoreReadBytes(50)).build();
+        var bound = org.pangrova.protocol.generation.GeneratedValuesOverlayPlanBinder.resolve(input, sites -> List.of(
+                new org.pangrova.protocol.generation.GeneratedValuesOverlayPlanBinder.ReadOverlay(0,
+                        List.of("lake", "raw", "items"), "embedding", overlay)));
+        var plan = TabularExportPlanBuilder.build(bound.planBytes(), List.of(logical));
+        var target = org.pangrova.protocol.v2.ArtifactStorageAuthority.newBuilder()
+                .setCatalog(sourceCatalog.clone().setCatalogName("target").setCatalogIncarnationId("target-deployment"))
+                .setRootUri("s3://target/warehouse/exports").setRequireS3Version(true)
+                .setExactRevisionScopeSha256(ByteString.copyFrom(new byte[32]));
+        var sink = OperatorBinding.newBuilder().setPlanNodeId(plan.planNodeId()).setCapability(plan.capability())
+                .setResources(org.pangrova.protocol.v2.OperatorResourceRequirement.newBuilder()
+                        .setObjectStoreReadBytes(100))
+                .setOutputArtifact(ArtifactWriteBinding.newBuilder().setFormat(plan.format())
+                        .setArtifactType(GenerationOutputTypeIds.TABULAR_EXPORT).setTabularOutputSchema(schema)
+                        .addTabularOutputLogicalTypes(logical).setStorageAuthority(target)
+                        .setExecutionKind(ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_EXPORT)
+                        .setWorkKind(ArtifactWorkKind.ARTIFACT_WORK_KIND_RELATIONAL_PARTITION)
+                        .setTabularOutputCohort(
+                                org.pangrova.protocol.v2.TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1));
+        var task = TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_BACKGROUND_EXPORT).addSplits(exact)
+                .setSubstraitPlan(ByteString.copyFrom(plan.planBytes())).addOperatorBindings(overlay)
+                .addOperatorBindings(sink).setDeadlineEpochMs(NOW.plusSeconds(10).toEpochMilli());
+        task.getSecurityBuilder().setTenantId("tenant").setPrincipal("trainer");
+        task.getAttemptBuilder().setAttemptId(0).setControlEpoch(1).setFencingToken(1)
+                .getExecutionOwnerBuilder().setOwnerId("coordinator").setOwnerIncarnation("process").setFencingToken(1);
+        task.getResourceGrantBuilder().setObjectStoreReadBytes(bytes + 150).setObjectStoreWriteBytes(100)
+                .setNativeMemoryBytes(1024);
+        role.requireLocalInputs(task.build());
+        var projection = NativeDatasetReadPlanCodec.retainedExportProjection(task.build());
+        projection.requireBoundSource(exact);
+        assertThat(projection.requireHistorySource(SOURCE, exact.getCatalog()))
+                .containsExactly("id", "$pangrova$row_position");
+        var selected = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active("worker", "localhost", 1, 2);
+        var other = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active("other", "localhost", 1, 2);
+        var preparation = new DurableSourceReadPreparation(ignored -> {}, Clock.fixed(NOW, ZoneOffset.UTC),
+                (job, candidates) -> List.of());
+        assertThat(preparation.artifactOutputWorkerMatches("tenant", task.build(), selected)).isFalse();
+        preparation.installIcebergOssGeneratedSource(
+                new org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification("worker",
+                        org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                                selected.capabilityInventory().toByteArray()), "/tmp/local-generated"));
+        assertThat(preparation.artifactOutputWorkerMatches("tenant", task.build(), selected)).isTrue();
+        assertThat(preparation.artifactOutputWorkerMatches("tenant", task.build(), other)).isFalse();
+        task.getResourceGrantBuilder().setObjectStoreReadBytes(bytes + 149);
+        assertThatThrownBy(() -> role.requireLocalInputs(task.build())).hasMessageContaining("bounded exact-read grant");
+        task.getResourceGrantBuilder().setObjectStoreReadBytes(bytes + 150);
+        var outside = org.pangrova.protocol.generation.PublishedGenerationBindingChecksum.sign(
+                artifact.clone().setSplitObjects(0, artifact.getSplitObjects(0).toBuilder()
+                        .setOpaqueUri("/tmp/unrelated/file")).build());
+        assertThatThrownBy(() -> role.requireLocalInputs(task.clone().setOperatorBindings(0,
+                overlay.toBuilder().setArtifacts(0, outside)).build())).hasMessageContaining("Iceberg OSS generated source");
+        var remote = org.pangrova.protocol.generation.PublishedGenerationBindingChecksum.sign(
+                artifact.clone().setOriginalGeneratedValuesStorage(target).build());
+        assertThatThrownBy(() -> role.requireLocalInputs(task.clone().setOperatorBindings(0,
+                overlay.toBuilder().setArtifacts(0, remote)).build())).hasMessageContaining("local v3 publication");
+    }
+
 }

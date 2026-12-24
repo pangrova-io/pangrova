@@ -710,8 +710,7 @@ public final class TrainingDatasetStatementService {
                 && servingPolicy.typedIcebergOssSourceEnabled()
                 && ConnectorFormat.ICEBERG.connectorId().equals(contexts.get(0).deployment().descriptor().provider())
                 && contexts.get(0).deployment().descriptor().properties().getOrDefault("warehouse", "")
-                        .startsWith("oss://")
-                && !FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph());
+                        .startsWith("oss://");
         if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
             requireTypedCompilation(compiled, contexts.size(), physicalTypedOss);
         }
@@ -2510,8 +2509,7 @@ public final class TrainingDatasetStatementService {
         var output = validator.verifyCompiled(definition, compiled);
         if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
             boolean physicalTyped = DatasetTypedMaterializedQualification.independentTarget(candidate)
-                    .filter(DatasetTypedMaterializedQualification.IndependentTarget::ossSource).isPresent()
-                    && !FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph());
+                    .filter(DatasetTypedMaterializedQualification.IndependentTarget::ossSource).isPresent();
             requireTypedCompilation(compiled, contexts.size(), physicalTyped);
             requireTypedDefinitionInventory(candidate.definitionJson(), sources(stored),
                         version.definition().key());

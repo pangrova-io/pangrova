@@ -707,7 +707,7 @@ public final class CanonicalTaskRequests {
     /** Structural only; the installed signed provider-pair Worker remains the execution authority. */
     public static void requireTypedManagedOssExport(TaskRequest request) {
         if (request.getTaskKind() != TaskKind.TASK_KIND_BACKGROUND_EXPORT || request.getSplitsCount() == 0
-                || request.getOperatorBindingsCount() != 1 || request.getExchangeInputsCount() != 0
+                || request.getOperatorBindingsCount() == 0 || request.getExchangeInputsCount() != 0
                 || request.getExecutionOptions().hasWrite() || request.getExecutionOptions().getDirectResultOutput()
                 || request.hasWorkerLocalCopyInput() || request.hasCopySourceStagingCommandSha256()
                 || request.hasWorkerLocalRetainedFile() || !request.getSourceManifestSha256().isEmpty()
@@ -716,8 +716,32 @@ public final class CanonicalTaskRequests {
                 || request.getResourceGrant().getObjectStoreWriteBytes() <= 0) {
             throw new IllegalArgumentException("Managed Iceberg OSS typed export requires its original ordered task");
         }
-        var binding = request.getOperatorBindings(0);
+        var sinks = request.getOperatorBindingsList().stream().filter(OperatorBinding::hasOutputArtifact).toList();
+        if (sinks.size() != 1) throw new IllegalArgumentException("Typed OSS source requires one original sink");
+        var binding = sinks.get(0);
         var output = binding.getOutputArtifact();
+        var nodes = new java.util.HashSet<String>();
+        nodes.add(binding.getPlanNodeId());
+        for (var overlay : request.getOperatorBindingsList()) {
+            if (overlay.equals(binding)) continue;
+            if (!nodes.add(overlay.getPlanNodeId()) || overlay.hasModel() || overlay.hasOutputArtifact()
+                    || overlay.getArtifactsCount() != 1 || overlay.getResources().getObjectStoreWriteBytes() != 0
+                    || !overlay.getCapability().equals(
+                            org.pangrova.protocol.capability.BuiltInCapabilityCatalog
+                                    .generatedValuesBackgroundOverlayPlanRef())) {
+                throw new IllegalArgumentException("Typed OSS source requires its original local generated overlay");
+            }
+            var input = overlay.getArtifacts(0);
+            if (!input.getArtifactType().equals("GENERATED_COLUMN_VALUES") || input.hasOriginalGeneratedValuesStorage()
+                    || input.hasOriginalIndexStorage() || !input.getFormat().equals(
+                            org.pangrova.protocol.capability.BuiltInCapabilityCatalog.generatedValuesArtifactFormat())
+                    || !input.getRowLocator().equals(
+                            org.pangrova.protocol.capability.BuiltInCapabilityCatalog.physicalRowLocatorContract())
+                    || !input.getSourceId().equals(request.getSplits(0).getSourceId())
+                    || !input.getSourceSnapshot().equals(request.getSplits(0).getSourceSnapshot())) {
+                throw new IllegalArgumentException("Typed OSS source requires its exact original local v3 publication");
+            }
+        }
         var authority = output.getStorageAuthority();
         var first = request.getSplits(0);
         if (!binding.getCapability().equals(

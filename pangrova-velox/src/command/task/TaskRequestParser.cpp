@@ -873,10 +873,24 @@ bool qualifiedManagedOssParquetRead(const proto::TaskRequest& request, std::stri
   }
   if (typedExport) {
     auto* sink = retained::retainedTerminalSink(request);
-    if (!retainedTerminalExport(request) || sink == nullptr || request.operator_bindings_size() != 1 ||
+    if (!retainedTerminalExport(request) || sink == nullptr ||
         !pangrova::capability::isTypedTabularExport(sink->capability()) ||
         !request.exchange_inputs().empty() || grant.object_store_write_bytes() == 0) {
       throw std::invalid_argument("Managed Iceberg OSS source requires the original typed terminal export");
+    }
+    for (const auto& overlay : request.operator_bindings()) {
+      if (&overlay == sink) continue;
+      const auto& artifact = overlay.artifacts(0);
+      if (artifact.has_original_generated_values_storage() || artifact.has_original_index_storage() ||
+          artifact.source_id() != first.source_id() || artifact.source_snapshot() != first.source_snapshot()) {
+        throw std::invalid_argument("Typed OSS source requires its original local generated publication");
+      }
+      for (const auto& object : artifact.split_objects()) {
+        if (!object.opaque_uri().starts_with("/") || object.opaque_uri().starts_with("//") ||
+            object.has_exact_revision() || !object.s3_version_id().empty()) {
+          throw std::invalid_argument("Typed OSS source cannot borrow a remote generated read role");
+        }
+      }
     }
     const auto& output = sink->output_artifact();
     const auto& authority = output.storage_authority();

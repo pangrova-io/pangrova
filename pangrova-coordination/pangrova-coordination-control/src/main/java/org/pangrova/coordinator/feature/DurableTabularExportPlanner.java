@@ -322,12 +322,7 @@ final class DurableTabularExportPlanner {
         var sourcePlan = members.isEmpty() ? planFeatureSource(
                 source, sourceSnapshot, connectorSession, featureSource.orElseThrow())
                 : RetainedTrainingExportSources.plan(feature.tenantId(), requestedBy, compiled, members, splitPlanner);
-        if (ossSource) {
-            if (FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph())) {
-                throw validation("Iceberg OSS typed source currently requires original stored physical VECTOR");
-            }
-            requireOriginalOssIceberg(sourcePlan.splits().get(source.toString()));
-        }
+        if (ossSource) requireOriginalOssIceberg(sourcePlan.splits().get(source.toString()));
         if (materializedVector && !privateMaterialized) {
             validatePublicMaterializedCompilation(compiled);
             RetainedTrainingExportSources.requireExactPublicReaders(feature.tenantId(), members, sourcePlan);
@@ -438,7 +433,8 @@ final class DurableTabularExportPlanner {
         }
         OperatorBinding sink = sinkBuilder.build();
         generatedPreparation.ifPresent(generated ->
-                requireGeneratedWorker(feature.tenantId(), generated, sink, typedInventory, typedOssWorkers));
+                requireGeneratedWorker(feature.tenantId(), generated, sink, typedInventory,
+                        typedOssWorkers, ossSource));
         var prepared = FeatureExportStageGraph.prepare(compiled.stageGraph(), identity.jobId(), splits, sink,
                 MAX_ATTEMPTS, allocation, fixedAllocation, sourceReadBudget, generatedRelational);
         List<GenerationPage> pages = prepared.pages();
@@ -536,7 +532,7 @@ final class DurableTabularExportPlanner {
     }
 
     private void requireGeneratedWorker(String tenant, GeneratedPreparation generated, OperatorBinding sink,
-            Optional<String> typedInventory, java.util.Set<String> typedOssWorkers) {
+            Optional<String> typedInventory, java.util.Set<String> typedOssWorkers, boolean ossSource) {
         var bindings = new java.util.ArrayList<>(generated.relational().operatorBindings());
         if (bindings.stream().anyMatch(binding -> !binding.getCapability().equals(
                 BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef()))) {
@@ -547,6 +543,8 @@ final class DurableTabularExportPlanner {
         java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> admissible = worker ->
                 worker != null && worker.workerExecutionIdentity() != null && requiredBytes > 0
                         && (typedOssWorkers.isEmpty() || typedOssWorkers.contains(worker.workerId()))
+                        && (!ossSource || generatedExports.orElseThrow().resolver()
+                                .supportsOriginalIcebergOssWorker(worker))
                         && worker.capabilityInventory().getImmutableArtifactCacheCapacityBytes() >= requiredBytes
                         && typedInventory.map(digest -> Sha256Digests.matchesSha256(
                                 worker.capabilityInventory().toByteArray(), digest)).orElse(true)

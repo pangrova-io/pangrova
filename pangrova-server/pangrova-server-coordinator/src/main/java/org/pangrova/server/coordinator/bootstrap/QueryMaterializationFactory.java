@@ -165,7 +165,8 @@ final class QueryMaterializationFactory {
                         new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
                                 artifactStores.generatedPublications(dependencies.metadataDataSource()),
                                 dependencies.artifactBuildStore(), sourceValidator,
-                                java.util.Optional.ofNullable(generatedReader)),
+                                java.util.Optional.ofNullable(generatedReader),
+                                java.util.Optional.ofNullable(icebergOssGeneratedSource)),
                         workerSelector());
         return compiler -> new FeatureViewStatementService(
                 dependencies.dataCatalogStores().features(), exportService,
@@ -202,7 +203,8 @@ final class QueryMaterializationFactory {
                 dependencies.paimonSourceAuthority(),
                 new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
                         artifactStores.generatedPublications(database), dependencies.artifactBuildStore(),
-                        sourceValidator, java.util.Optional.ofNullable(generatedReader)),
+                        sourceValidator, java.util.Optional.ofNullable(generatedReader),
+                        java.util.Optional.ofNullable(icebergOssGeneratedSource)),
                 workerSelector());
     }
 
