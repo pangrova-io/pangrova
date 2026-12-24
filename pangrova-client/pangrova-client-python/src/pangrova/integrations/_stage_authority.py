@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Protocol, runtime_checkable
 
 from ._checkpoint import ApplicationCheckpoint, _candidate_for_intent
-from ._output import StageOutputIntent, submit_or_observe_stage_output
+from ._output import StageOutputIntent, require_published_stage_output, submit_or_observe_stage_output
 from ..dataset import DatasetReadError
 from ..stage import StageClient, StageImportStatus
 
@@ -62,3 +62,50 @@ def submit_stage_output_with_authority(authority: StageOutputAuthority,
         return first
 
     return submit_or_observe_stage_output(stage, intent, reserve)
+
+
+
+@runtime_checkable
+class StageOutputConfirmationAuthority(Protocol):
+    """The application's original atomic output-receipt and cursor owner.
+
+    Pending must compare the currently fenced exact checkpoint. The commit
+    hook runs only after the shared helper obtains complete authorized Stage
+    receipts; atomically compare the exact previous checkpoint and saved
+    intent, record the application's receipt and candidate, and return that
+    exact candidate only after durable success. No other submission authority
+    or independently committed cursor is introduced. On an unknown result,
+    only the application's own original durable receipt lookup can establish
+    whether the candidate committed.
+    """
+
+    def pending_stage_output(self, previous: ApplicationCheckpoint) -> StageOutputIntent | None: ...
+
+    def commit_verified_stage_output(self, previous: ApplicationCheckpoint, candidate: ApplicationCheckpoint,
+                                     intent: StageOutputIntent, status: StageImportStatus) -> ApplicationCheckpoint: ...
+
+
+def confirm_stage_output_with_authority(authority: StageOutputConfirmationAuthority,
+                                        previous: ApplicationCheckpoint, stage: StageClient,
+                                        intent: StageOutputIntent) -> ApplicationCheckpoint:
+    """Reconcile the exact receipt, then invoke one original application CAS.
+
+    Network proof is obtained before the CAS with current Stage authorization.
+    The original owner must fence any later handoff or changed pending intent.
+    This does not retry uncertainty, infer commit from a response or permit a
+    separate output and cursor transaction.
+    """
+    if (not isinstance(authority, StageOutputConfirmationAuthority)
+            or not callable(authority.pending_stage_output)
+            or not callable(authority.commit_verified_stage_output)):
+        raise TypeError("An original application Stage confirmation authority is required")
+    if not isinstance(previous, ApplicationCheckpoint) or not isinstance(intent, StageOutputIntent):
+        raise TypeError("An exact original checkpoint and Stage output intent are required")
+    if authority.pending_stage_output(previous) != intent:
+        raise DatasetReadError("Exact original saved Stage output attempt required")
+    candidate = _candidate_for_intent(previous, intent)
+    status = require_published_stage_output(stage, intent)
+    result = authority.commit_verified_stage_output(previous, candidate, intent, status)
+    if not isinstance(result, ApplicationCheckpoint) or result != candidate:
+        raise DatasetReadError("Application did not confirm the exact Stage output checkpoint")
+    return result

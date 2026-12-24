@@ -334,8 +334,17 @@ driver uses this shared dispatch helper without handing the authority to
 framework Workers. The application must supply its own transactions,
 durability and current owner fence. A replacement may only observe an exact
 saved attempt; unknown FILE must never be repeated or guessed from HEAD.
-Confirm a Stage output in the original application's CAS only after
-`require_published_stage_output` succeeds. Neither adapter creates an
+Confirm a Stage output using `StageOutputConfirmationAuthority` and
+`confirm_stage_output_with_authority(authority, previous, stage, intent)`.
+The shared helper checks the exact pending intent and every original
+published source receipt through `require_published_stage_output` before
+calling `commit_verified_stage_output(previous, candidate, intent, status)`
+exactly once on the original application owner. That hook atomically records
+the application receipt and cursor under the same current owner and pending
+intent; return only the exact durable candidate. An unknown commit result
+requires independent lookup of the original application receipt, never
+resubmission. `LocalCheckpointStore.confirm_stage_output` uses this same
+helper with its existing transaction-bound callback. No adapter creates an
 additional Pangrova service, production state store or provider authority.
 
 For a bounded multi-file output, construct `FileOutputRosterIntent(tuple(file_intents))`
@@ -351,9 +360,15 @@ or pass `None` once all ACKs are saved. All originals are conditionally
 reopened and digest-checked before a single existing Stage v1 submission.
 Once transitioned to v1, recover only with `pending_stage_output` and
 `submit_stage_output` on the original GET-only path; do not rerun
-`submit_file_outputs`. Confirm using the same `confirm_stage_output` receipt.
-This remains bounded local driver output, not multipart, framework-worker
-writing, cross-host CAS, exactly-once or provider authorship. No second
+`submit_file_outputs`. Confirm through the same original Stage receipt and application CAS.
+An external application uses `FileRosterOutputAuthority` and
+`submit_file_roster_with_authority(authority, previous, files, stage, roster, payloads)`.
+Implement the original exact `claim_file_roster_next`, `pending_file_roster_output`,
+`record_file_roster_ack` and `transition_file_roster_to_stage` transactions.
+Only available relative paths, not payload bytes, enter the claim CAS;
+actual bytes stay with the authenticated driver. The Local reference uses
+the same driver. The bounded driver does not provide framework-worker
+writing, distributed CAS, exactly-once or provider authorship. No second
 server authority is introduced.
 
 The same bounded driver can explicitly use the original FILE multipart owner
@@ -369,8 +384,15 @@ refusal can resume; unknown begin, part, completion or missing saved ACK
 permanently fails closed. Every completed value is conditionally reopened
 and fully digest-checked before the same Stage v1 request. After that
 transition, recover via the original `pending_stage_output` and
-`submit_stage_output` GET-only flow. This is bounded local driver output,
-not automatic unknown provider replay, arbitrary streaming or multi-host CAS.
+`submit_stage_output` GET-only flow. An external application uses
+`MultipartFileOutputAuthority` and `submit_multipart_file_output_with_authority`.
+Its original owner implements `reserve_multipart_file_output`,
+`pending_multipart_file_output`, `replace_multipart_file_attempt` and
+`transition_file_output_to_stage`; reuse `require_multipart_attempt_transition`
+for the exact session/receipt transition and persist it before dispatch.
+The Local reference uses the same bounded driver. Neither adapter provides
+a production cross-host CAS or actual provider qualification; unknown provider
+replay and arbitrary streaming are unsupported.
 
 These are adapters for already verified ordinary Stage output receipts,
 not framework payload writers. They do not infer FILE write success,

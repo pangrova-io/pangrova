@@ -10,9 +10,9 @@ from threading import Thread
 
 from pangrova.dataset import DatasetReadError, DatasetSourceVersion, MaterializedDatasetManifest
 from pangrova.files import FileSpace
-from pangrova.integrations import ApplicationCheckpoint, InputSelection, ReadBudget
-from pangrova.integrations._output import (StageOutputIntent, VerifiedStageArtifact,
-                                          require_published_stage_output)
+from pangrova.integrations import (ApplicationCheckpoint, InputSelection, ReadBudget,
+                                   confirm_stage_output_with_authority)
+from pangrova.integrations._output import StageOutputIntent, VerifiedStageArtifact
 from pangrova.stage import StageSource
 
 
@@ -162,12 +162,17 @@ class ExternalStageAuthorityFixture:
         return candidate
 
     def confirm_stage_output(self, previous, stage, intent):
-        # This application's receipt and progress are atomically confirmed only
-        # after a real authorized Stage status and exact source receipt proof.
-        status = require_published_stage_output(stage, intent)
-        candidate = previous.next(intent.candidate.cursor,
-                                  model_state_sha256=intent.candidate.model_state_sha256,
-                                  random_state_sha256=intent.candidate.random_state_sha256)
+        return confirm_stage_output_with_authority(self, previous, stage, intent)
+
+    def commit_verified_stage_output(self, previous, candidate, intent, status):
+        # The shared driver has already verified the actual complete authorized
+        # receipt. This is only this external application's original atomic CAS.
+        expected = previous.next(intent.candidate.cursor,
+                                 model_state_sha256=intent.candidate.model_state_sha256,
+                                 random_state_sha256=intent.candidate.random_state_sha256)
+        if candidate != expected or candidate != replace(
+                intent.candidate, owner=previous.owner, generation=previous.generation):
+            raise DatasetReadError("External application candidate differs")
         with closing(sqlite3.connect(self.path)) as con, con:
             con.execute("BEGIN IMMEDIATE")
             if self._owned(con, previous) != self._wire(intent):

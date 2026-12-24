@@ -722,13 +722,19 @@ class LocalCheckpointStore:
         proof is obtained first, with current Stage authorization; a later
         handoff or changed pending intent fences this transaction.
         """
-        from ._output import require_published_stage_output
+        from ._stage_authority import confirm_stage_output_with_authority
         if not callable(write):
             raise ValueError("Application receipt commit callback is required")
-        encoded = self._intent_wire(intent)
-        if self.pending_stage_output(previous) != intent:
-            raise DatasetReadError("Exact original saved Stage output attempt required")
-        candidate = self._intent_candidate(previous, intent)
-        status = require_published_stage_output(stage, intent)
-        return self._change(previous, candidate, lambda con, key: write(con, key, status),
-                            expected_pending=encoded)
+        store = self
+
+        # Bind this one original application callback to the shared confirmation
+        # helper. The Local store never exposes an unverified public mutation.
+        class _LocalConfirmation:
+            def pending_stage_output(self, original):
+                return store.pending_stage_output(original)
+
+            def commit_verified_stage_output(self, original, candidate, exact, status):
+                return store._change(original, candidate, lambda con, key: write(con, key, status),
+                                     expected_pending=store._intent_wire(exact))
+
+        return confirm_stage_output_with_authority(_LocalConfirmation(), previous, stage, intent)

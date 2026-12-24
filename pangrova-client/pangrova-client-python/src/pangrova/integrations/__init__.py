@@ -7,7 +7,8 @@ from ._output import (FileOutputAttempt, FileOutputIntent, FileOutputOutcomeUnce
                       StageOutputIntent, VerifiedStageArtifact, require_published_stage_output,
                       submit_or_observe_stage_output, verify_acknowledged_stage_artifact)
 from ._receipt_roster import StageReceiptRoster
-from ._stage_authority import StageOutputAuthority, submit_stage_output_with_authority
+from ._stage_authority import (StageOutputAuthority, StageOutputConfirmationAuthority,
+                               confirm_stage_output_with_authority, submit_stage_output_with_authority)
 from ._file_authority import (FileRosterOutputAuthority, MultipartFileOutputAuthority, SingleFileOutputAuthority,
                               require_multipart_attempt_transition, submit_multipart_file_output_with_authority,
                               submit_file_output_with_authority, submit_file_roster_with_authority)
@@ -21,6 +22,7 @@ __all__ = [
     "FileOutputRosterAttempt", "FileOutputRosterIntent", "MultipartFileOutputAttempt",
     "require_published_stage_output", "submit_or_observe_stage_output", "verify_acknowledged_stage_artifact",
     "StageOutputAuthority", "submit_stage_output_with_authority",
+    "StageOutputConfirmationAuthority", "confirm_stage_output_with_authority",
     "SingleFileOutputAuthority", "submit_file_output_with_authority",
     "FileRosterOutputAuthority", "submit_file_roster_with_authority",
     "MultipartFileOutputAuthority", "require_multipart_attempt_transition",
