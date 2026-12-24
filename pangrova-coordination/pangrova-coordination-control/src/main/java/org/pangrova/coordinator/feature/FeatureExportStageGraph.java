@@ -274,11 +274,20 @@ final class FeatureExportStageGraph {
     static BoundExecutionPlan prepareQualifiedGeneratedRelational(AuthorizedStageGraph.SerializedStage stage,
             String tenant, Map<String, List<DataSplit>> sourceSplits,
             GeneratedValueGenerationBindingResolver resolver) {
+        return prepareQualifiedGeneratedRelational(stage, tenant, sourceSplits, resolver,
+                artifact -> (source, bytes) -> {});
+    }
+
+    static BoundExecutionPlan prepareQualifiedGeneratedRelational(AuthorizedStageGraph.SerializedStage stage,
+            String tenant, Map<String, List<DataSplit>> sourceSplits, GeneratedValueGenerationBindingResolver resolver,
+            java.util.function.Function<org.pangrova.protocol.v2.ArtifactBinding,
+                    java.util.function.BiConsumer<String, Long>> budget) {
         var sources = selectedGeneratedSources(stage);
         try {
             var original = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(stage.serializedPlan().planBytes());
             var relational = GeneratedValuesOverlayPlanBinder.resolve(original, reads ->
-                    selectGeneratedStageOverlays(stage.stageId(), tenant, sourceSplits, resolver, sources, reads));
+                    selectGeneratedStageOverlays(stage.stageId(), tenant, sourceSplits, resolver,
+                            sources, reads, budget));
             if (!SubstraitRelationLayout.rootSchema(original.getRelations(0).getRoot()).equals(
                     SubstraitRelationLayout.rootSchema(org.pangrova.protocol.substrait.SubstraitPlanCodec
                             .parse(relational.planBytes()).getRelations(0).getRoot()))) {
@@ -306,7 +315,9 @@ final class FeatureExportStageGraph {
     private static List<ReadOverlay> selectGeneratedStageOverlays(int stageId, String tenant,
             Map<String, List<DataSplit>> sourceSplits, GeneratedValueGenerationBindingResolver resolver,
             Map<List<String>, org.pangrova.planner.analysis.SplitSourceDescriptor> sources,
-            List<GeneratedValuesOverlayPlanBinder.ReadSite> reads) {
+            List<GeneratedValuesOverlayPlanBinder.ReadSite> reads,
+            java.util.function.Function<org.pangrova.protocol.v2.ArtifactBinding,
+                    java.util.function.BiConsumer<String, Long>> budget) {
         var overlays = new ArrayList<ReadOverlay>();
         var publications = new java.util.HashMap<GeneratedStageInput,
                 GeneratedValueGenerationBindingResolver.ResolvedRead>();
@@ -325,7 +336,7 @@ final class FeatureExportStageGraph {
                         || !site.usesColumn(definition.getTargetColumn())) continue;
                 var input = new GeneratedStageInput(source.qualifiedName(), definition.getTargetColumn());
                 var prepared = publications.computeIfAbsent(input, key -> resolveGeneratedStageInput(
-                        tenant, key, source, sourceSplits, resolver));
+                        tenant, key, source, sourceSplits, resolver, budget));
                 String node = "generated-export:" + stageId + ":" + ordinal + ":" + input.column();
                 var binding = prepared.bind(node).toBuilder().setCapability(
                         org.pangrova.protocol.capability.BuiltInCapabilityCatalog
@@ -341,7 +352,9 @@ final class FeatureExportStageGraph {
 
     private static GeneratedValueGenerationBindingResolver.ResolvedRead resolveGeneratedStageInput(
             String tenant, GeneratedStageInput key, org.pangrova.planner.analysis.SplitSourceDescriptor source,
-            Map<String, List<DataSplit>> sourceSplits, GeneratedValueGenerationBindingResolver resolver) {
+            Map<String, List<DataSplit>> sourceSplits, GeneratedValueGenerationBindingResolver resolver,
+            java.util.function.Function<org.pangrova.protocol.v2.ArtifactBinding,
+                    java.util.function.BiConsumer<String, Long>> budget) {
         var splits = sourceSplits.get(key.source());
         if (splits == null || splits.isEmpty()) {
             throw new IllegalArgumentException("Durable generated export requires exact source splits");
@@ -354,7 +367,7 @@ final class FeatureExportStageGraph {
         var prepared = resolver.prepareDurableTemplate(tenant, key.source(), key.column(), snapshot, splits,
                 source.readBinding().orElseThrow()).orElseThrow(() ->
                         new IllegalStateException("Durable generated export has no retained publication"));
-        resolver.requireDurableOutput(tenant, prepared, splits);
+        resolver.requireDurableOutput(tenant, prepared, splits, budget.apply(prepared.artifact()));
         return prepared;
     }
 

@@ -157,6 +157,31 @@ public final class GeneratedExportTemplateFixture {
         var bindings = result.dispatch().stageGraph().requireStage(0).template().publicationReads();
         assertThat(bindings).hasSize(1);
         assertThat(result.pages()).isNotEmpty();
+        // The original complete generated artifact is 2,304 bytes: two independently assigned 1,152-byte pairs.
+        var two = new AuthorizedStageGraph.SerializedStage(stage.stageId(), 2, "OUTPUT", stage.serializedPlan(),
+                List.of(descriptor), List.of(column), List.of(), List.of(), 0, 0);
+        var twoGraph = new AuthorizedStageGraph(org.pangrova.planner.enums.StageTerminalPurpose.RELATIONAL_EXPORT,
+                List.of(two), List.of());
+        var parallel = new org.pangrova.planner.analysis.AuthorizedRelation(plan.toByteArray(),
+                List.of(descriptor), List.of(column), List.of("VECTOR"), "c".repeat(64), true,
+                Map.of(source, schema.toByteArray()), Map.of(source, policy), twoGraph);
+        var bounded = new DurableTabularExportPlanner(splitPlanner, "file:///warehouse/system", registry,
+                name -> Optional.empty(), 0, Optional.of(new DurableTabularExportPlanner.GeneratedExportAdmission(
+                        resolver, worker(true, 1500))));
+        assertThatThrownBy(() -> bounded.prepare(feature, snapshot, session, session.getUser(), read -> compiled))
+                .hasMessageContaining("required capability");
+        var partitioned = bounded.prepare(feature, snapshot, session, session.getUser(), read -> parallel);
+        assertThat(partitioned.pages()).hasSize(2).allSatisfy(page -> assertThat(page.splits()).hasSize(1));
+        var frozen = partitioned.dispatch().stageGraph().requireStage(0);
+        assertThat(frozen.template().publicationReads()).hasSize(1);
+        var retained = org.pangrova.generation.execution.template.GenerationStageTemplateCodec.read(frozen, List.of());
+        assertThat(retained.operatorBindings().stream().filter(binding -> binding.getArtifactsCount() > 0)
+                .mapToLong(binding -> binding.getResources().getObjectStoreReadBytes()).sum()).isEqualTo(2304);
+        var tooSmall = new DurableTabularExportPlanner(splitPlanner, "file:///warehouse/system", registry,
+                name -> Optional.empty(), 0, Optional.of(new DurableTabularExportPlanner.GeneratedExportAdmission(
+                        resolver, worker(true, 1000))));
+        assertThatThrownBy(() -> tooSmall.prepare(feature, snapshot, session, session.getUser(), read -> parallel))
+                .hasMessageContaining("required capability");
     }
 
     private static void verifyDatasetPlanner(DataSource db,
@@ -300,6 +325,10 @@ public final class GeneratedExportTemplateFixture {
 
     // Synthetic exact-current capability metadata, deliberately not an actual Native runtime capture.
     private static org.pangrova.coordinator.scheduler.placement.WorkerSelector worker(boolean background) {
+        return worker(background, 64L * 1024 * 1024);
+    }
+
+    private static org.pangrova.coordinator.scheduler.placement.WorkerSelector worker(boolean background, long capacity) {
         var actual = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory();
         var inventory = actual.toBuilder().clearCapabilities();
         var current = BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef();
@@ -309,7 +338,7 @@ public final class GeneratedExportTemplateFixture {
                     || descriptor.getRef().getCapabilityId().equals(read.getCapabilityId())) continue;
             inventory.addCapabilities(descriptor);
         }
-        inventory.setImmutableArtifactCacheCapacityBytes(64L * 1024 * 1024);
+        inventory.setImmutableArtifactCacheCapacityBytes(capacity);
         var overlay = org.pangrova.protocol.v2.CapabilityDescriptor.newBuilder()
                 .setRef(read.toBuilder().setImplementationBuildId(
                         org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID))

@@ -52,10 +52,18 @@ class GeneratedDurableRemoteInputTest {
         for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
             var fixture = new Fixture(provider, 257);
             var original = fixture.resolver(Optional.of(fixture.enrollment(65536)));
-            original.requireDurableOutput(TENANT, fixture.read, fixture.splits);
+            var observed = new java.util.HashMap<String, Long>();
+            original.requireDurableOutput(TENANT, fixture.read, fixture.splits, (source, bytes) ->
+                    assertThat(observed.putIfAbsent(source, bytes)).isNull());
+            assertThat(observed).hasSize(257);
+            assertThat(observed.values()).allMatch(bytes -> bytes == 200);
             assertThat(fixture.windows).containsExactly(128, 128, 1);
             var binding = fixture.read.bind("generated-export");
             assertThat(original.supportsDurableWorker(TENANT, List.of(binding), fixture.worker)).isTrue();
+            var small = fixture.resolver(Optional.of(fixture.enrollment(300)));
+            assertThat(small.supportsDurableWorker(TENANT, List.of(binding), fixture.worker)).isFalse();
+            assertThat(small.supportsDurableWorker(TENANT, List.of(binding), fixture.worker, 200)).isTrue();
+            assertThat(small.supportsDurableWorker(TENANT, List.of(binding), fixture.worker, 301)).isFalse();
             assertThat(original.supportsDurableWorker("another-tenant", List.of(binding), fixture.worker)).isFalse();
             assertThat(original.supportsDurableWorker(TENANT, List.of(binding), fixture.worker("successor"))).isFalse();
             assertThat(fixture.resolver(Optional.empty()).supportsDurableWorker(TENANT, List.of(binding), fixture.worker))

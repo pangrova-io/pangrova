@@ -115,6 +115,13 @@ public final class GeneratedValueGenerationBindingResolver {
 
     /** Qualifies original local or separately enrolled exact versioned v3 input, without issuing a read lease. */
     public void requireDurableOutput(String tenantId, ResolvedRead read, List<DataSplit> splits) {
+        requireDurableOutput(tenantId, read, splits, (source, bytes) -> {});
+    }
+
+    /** Reports only verified original pair sizes to an optional existing task-allocation accumulator. */
+    public void requireDurableOutput(String tenantId, ResolvedRead read, List<DataSplit> splits,
+            java.util.function.BiConsumer<String, Long> observedBytes) {
+        Objects.requireNonNull(observedBytes);
         var artifact = read.artifact();
         var manifest = buildStore.findPublishedGeneration(tenantId, artifact.getArtifactId(),
                 artifact.getGeneration(), artifact.getSourceSnapshot()).orElseThrow(() ->
@@ -136,10 +143,13 @@ public final class GeneratedValueGenerationBindingResolver {
                         "Durable generated input requires an independently enrolled remote reader")))
                 : Optional.<Enrollment>empty();
         if (remote.isPresent()) {
-            requireVersionedDurableOutput(tenantId, read, splits, manifest, job, byObject, remote.orElseThrow());
+            requireVersionedDurableOutput(tenantId, read, splits, manifest, job, byObject,
+                    remote.orElseThrow(), observedBytes);
             return;
         }
         var root = exactLocalPath(job.stagingUri());
+        long bytes = 0;
+        long rows = 0;
         for (int offset = 0; offset < byObject.size(); offset += DURABLE_OUTPUT_WINDOW) {
             var requested = java.util.Set.copyOf(byObject.subList(offset,
                     Math.min(offset + DURABLE_OUTPUT_WINDOW, byObject.size())));
@@ -159,13 +169,26 @@ public final class GeneratedValueGenerationBindingResolver {
                     !value.equals(java.util.Set.of("GENERATED_VALUES", "ROW_LOCATORS")))) {
                 throw new IllegalStateException("Generated export lacks the exact local generated output roles");
             }
+            var pairs = outputs.stream().collect(java.util.stream.Collectors.groupingBy(
+                    GenerationOutput::sourceObjectId));
+            for (var pair : pairs.entrySet()) {
+                var values = pair.getValue();
+                if (values.get(0).rowCount() != values.get(1).rowCount()) {
+                    throw new IllegalStateException("Generated local output roles cover different original rows");
+                }
+                long pairBytes = Math.addExact(values.get(0).sizeBytes(), values.get(1).sizeBytes());
+                bytes = Math.addExact(bytes, pairBytes);
+                rows = Math.addExact(rows, values.get(0).rowCount());
+                observedBytes.accept(pair.getKey(), pairBytes);
+            }
         }
+        requireTotalExtent(read, manifest, bytes, rows);
     }
 
     private void requireVersionedDurableOutput(String tenantId, ResolvedRead read, List<DataSplit> splits,
             GenerationManifest manifest,
             GenerationJob job, List<String> byObject,
-            Enrollment reader) {
+            Enrollment reader, java.util.function.BiConsumer<String, Long> observedBytes) {
         var artifact = read.artifact();
         reader.requireDurableTemplate(tenantId, artifact);
         var authority = artifact.getOriginalGeneratedValuesStorage();
@@ -185,8 +208,8 @@ public final class GeneratedValueGenerationBindingResolver {
             if (!pairs.keySet().equals(requested)) {
                 throw new IllegalStateException("Durable generated remote input lacks a complete original cohort");
             }
-            for (var pair : pairs.values()) {
-                var members = pair.stream().map(GenerationOutputWireCodec::encode)
+            for (var pair : pairs.entrySet()) {
+                var members = pair.getValue().stream().map(GenerationOutputWireCodec::encode)
                         .toList();
                 GeneratedValueOutputStorageContract.requirePublishedPair(authority, members);
                 long pairBytes = 0;
@@ -197,29 +220,47 @@ public final class GeneratedValueGenerationBindingResolver {
                 }
                 bytes = Math.addExact(bytes, pairBytes);
                 rows = Math.addExact(rows, members.get(0).getRowCount());
+                observedBytes.accept(pair.getKey(), pairBytes);
             }
         }
+        requireTotalExtent(read, manifest, bytes, rows);
+    }
+
+    private static void requireTotalExtent(ResolvedRead read, GenerationManifest manifest, long bytes, long rows) {
         if (bytes != manifest.totalBytes() || rows != manifest.rowCount()
                 || bytes != read.resources().getObjectStoreReadBytes() || rows != read.resources().getFillKeys()) {
-            throw new IllegalStateException("Durable generated remote original resource coverage changed");
+            throw new IllegalStateException("Durable generated original resource coverage changed");
         }
     }
 
     /** Preflight only; task claim still proves the original pin and exact materialized read receipt. */
-    public boolean supportsDurableWorker(String tenantId, List<OperatorBinding> bindings,
-            WorkerInfo worker) {
+    public boolean supportsDurableWorker(String tenantId, List<OperatorBinding> bindings, WorkerInfo worker) {
         long bytes = 0;
+        for (var binding : bindings) {
+            if (binding.getArtifactsList().stream().anyMatch(ArtifactBinding::hasOriginalGeneratedValuesStorage)) {
+                bytes = Math.addExact(bytes, binding.getResources().getObjectStoreReadBytes());
+            }
+        }
+        return supportsDurableWorker(tenantId, bindings, worker, bytes);
+    }
+
+    /** Exact maximum of the verified existing task allocation, not the whole generation or a dispatch grant. */
+    public boolean supportsDurableWorker(String tenantId, List<OperatorBinding> bindings, WorkerInfo worker,
+            long maximumRemoteTaskBytes) {
+        boolean remote = false;
         for (var binding : bindings) {
             for (var artifact : binding.getArtifactsList()) {
                 if (!artifact.hasOriginalGeneratedValuesStorage()) continue;
+                remote = true;
                 if (binding.getResources().getObjectStoreReadBytes() <= 0 || durableReader.isEmpty()
                         || !durableReader.orElseThrow().supportsDurableTemplate(tenantId, artifact, worker)) {
                     return false;
                 }
-                bytes = Math.addExact(bytes, binding.getResources().getObjectStoreReadBytes());
             }
         }
-        return bytes == 0 || bytes <= durableReader.orElseThrow().maximumBytes();
+        return remote ? maximumRemoteTaskBytes > 0
+                && maximumRemoteTaskBytes <= durableReader.orElseThrow().maximumBytes()
+                : maximumRemoteTaskBytes == 0;
     }
 
     private static java.nio.file.Path exactLocalPath(String value) {

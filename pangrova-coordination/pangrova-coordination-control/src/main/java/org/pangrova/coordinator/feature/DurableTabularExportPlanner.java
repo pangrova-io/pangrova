@@ -281,8 +281,9 @@ final class DurableTabularExportPlanner {
                 ? java.util.Optional.of(FeatureExportStageGraph.fixedAllocation(compiled.stageGraph(),
                         splits, generatedExport))
                 : java.util.Optional.<FeatureExportStageGraph.FixedAllocation>empty();
-        var generatedRelational = prepareGeneratedExport(feature.tenantId(), compiled, splits,
+        var generatedPreparation = prepareGeneratedExport(feature.tenantId(), compiled, splits,
                 fixedAllocation, allocation, generatedExport);
+        var generatedRelational = generatedPreparation.map(GeneratedPreparation::relational);
         String allocationDigest = fixedAllocation.map(FeatureExportStageGraph.FixedAllocation::sha256)
                 .orElseGet(() -> allocation.map(TrainingExportPartitionPlanner.Allocation::sha256)
                         .orElse("fixed-topology"));
@@ -363,7 +364,7 @@ final class DurableTabularExportPlanner {
                     .setObjectStoreWriteBytes(TabularOutputCohortContract.MAX_PAGE_WRITE_BYTES));
         }
         OperatorBinding sink = sinkBuilder.build();
-        generatedRelational.ifPresent(generated ->
+        generatedPreparation.ifPresent(generated ->
                 requireGeneratedWorker(feature.tenantId(), generated, sink, typedInventory));
         var prepared = FeatureExportStageGraph.prepare(compiled.stageGraph(), identity.jobId(), splits, sink,
                 MAX_ATTEMPTS, allocation, fixedAllocation, sourceReadBudget, generatedRelational);
@@ -403,7 +404,9 @@ final class DurableTabularExportPlanner {
         return Map.copyOf(result);
     }
 
-    private Optional<BoundExecutionPlan> prepareGeneratedExport(String tenant, AuthorizedRelation compiled,
+    private record GeneratedPreparation(BoundExecutionPlan relational, GeneratedExportPartitionBudget.Maxima budget) {}
+
+    private Optional<GeneratedPreparation> prepareGeneratedExport(String tenant, AuthorizedRelation compiled,
             Map<String, List<GenerationSplit>> splits, Optional<FeatureExportStageGraph.FixedAllocation> fixed,
             Optional<TrainingExportPartitionPlanner.Allocation> independent, boolean generatedExport) {
         if (!FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph())) return Optional.empty();
@@ -427,26 +430,23 @@ final class DurableTabularExportPlanner {
                 throw validation("Generated export has malformed original source splits");
             }
         }
+        var budget = new GeneratedExportPartitionBudget(pages);
         var prepared = FeatureExportStageGraph.prepareQualifiedGeneratedRelational(graph.stages().get(0),
-                tenant, Map.of(selected.getKey(), List.copyOf(decoded)), admission.resolver());
+                tenant, Map.of(selected.getKey(), List.copyOf(decoded)), admission.resolver(), budget::observe);
         if (prepared.operatorBindings().isEmpty()) {
             throw validation("Generated export has no qualified original publication binding");
         }
-        return Optional.of(prepared);
+        return Optional.of(new GeneratedPreparation(prepared, budget.finish(prepared.operatorBindings())));
     }
 
-    private void requireGeneratedWorker(String tenant, BoundExecutionPlan generated, OperatorBinding sink,
+    private void requireGeneratedWorker(String tenant, GeneratedPreparation generated, OperatorBinding sink,
             Optional<String> typedInventory) {
-        var bindings = new java.util.ArrayList<>(generated.operatorBindings());
+        var bindings = new java.util.ArrayList<>(generated.relational().operatorBindings());
         if (bindings.stream().anyMatch(binding -> !binding.getCapability().equals(
                 BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef()))) {
             throw validation("Generated export requires its exact Native background overlay role");
         }
-        long bytes = 0;
-        for (var binding : bindings) {
-            bytes = Math.addExact(bytes, binding.getResources().getObjectStoreReadBytes());
-        }
-        final long requiredBytes = bytes;
+        long requiredBytes = generated.budget().maximumCacheBytes();
         bindings.add(sink);
         java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> admissible = worker ->
                 worker != null && worker.workerExecutionIdentity() != null && requiredBytes > 0
@@ -454,7 +454,8 @@ final class DurableTabularExportPlanner {
                         && typedInventory.map(digest -> Sha256Digests.matchesSha256(
                                 worker.capabilityInventory().toByteArray(), digest)).orElse(true)
                         && WorkerCapabilityMatcher.supports(worker.capabilityInventory(), bindings)
-                        && generatedExports.orElseThrow().resolver().supportsDurableWorker(tenant, bindings, worker);
+                        && generatedExports.orElseThrow().resolver().supportsDurableWorker(tenant, bindings, worker,
+                                generated.budget().maximumRemoteBytes());
         var selected = generatedExports.orElseThrow().workers().selectMatching(tenant, admissible);
         if (!admissible.test(selected)) {
             throw validation("Generated export requires a Worker with the exact Native v3 overlay "
