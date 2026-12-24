@@ -7,8 +7,11 @@ import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority;
 import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority.Cursor;
 import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority.Role;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation;
+import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -17,6 +20,8 @@ import org.pangrova.common.json.CanonicalJsonMapper;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.WHERE_KEY;
 import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.bindKey;
@@ -29,7 +34,7 @@ final class JdbcDatasetDerivedMediaAuthority {
     private JdbcDatasetDerivedMediaAuthority() {}
 
     private record Original(Key key, Version version, DatasetMediaPageDeclaration.Header header,
-            String definition, String root) {
+            String definition, String root, Set<String> originalSourceOwners) {
         int count() { return header == null ? 0 : header.pageCount(); }
     }
 
@@ -180,6 +185,7 @@ final class JdbcDatasetDerivedMediaAuthority {
         var declared = JdbcDatasetExternalMediaRoots.pagedDeclaration(connection, source.key(), source.header(),
                 ordinal).orElseThrow(JdbcDatasetDerivedMediaAuthority::unavailable);
         declared.require(source.header());
+        DatasetExternalMediaSourceAssociation.requirePage(source.originalSourceOwners(), declared.declaration());
         var proof = JdbcDatasetExternalMediaRoots.findPage(connection, source.key(), ordinal)
                 .orElseThrow(JdbcDatasetDerivedMediaAuthority::unavailable);
         if (!proof.rootSha256().equals(source.root()) || !proof.definitionSha256().equals(source.definition())
@@ -229,15 +235,40 @@ final class JdbcDatasetDerivedMediaAuthority {
             throw unavailable();
         }
         var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
-        var media = CanonicalJsonMapper.readValueUnchecked(logical.definitionJson(), JsonNode.class)
-                .required("external_media");
+        var definition = CanonicalJsonMapper.readValueUnchecked(logical.definitionJson(), JsonNode.class);
+        var media = definition.required("external_media");
+        var owners = requireOriginalSourceOwners(connection, version, logical, definition);
         var page0 = JdbcDatasetExternalMediaRoots.findPage(connection, key, 0)
                 .orElseThrow(JdbcDatasetDerivedMediaAuthority::unavailable);
         String root = ref.required("mediaRootSha256").asText();
         if (!page0.rootSha256().equals(root) || !page0.definitionSha256().equals(logical.definitionSha256())
                 || !page0.retainThrough().equals(version.definition().retentionUntil())) throw unavailable();
         var header = DatasetMediaPageDeclaration.isPaged(media) ? DatasetMediaPageDeclaration.readHeader(media) : null;
-        return new Original(key, version, header, logical.definitionSha256(), root);
+        return new Original(key, version, header, logical.definitionSha256(), root, owners);
+    }
+
+    /**
+     * All enrolled sources, including label-only sources, are part of the immutable original
+     * authority. The caller holds the source lifecycle lock; child transitions acquire it
+     * first. Never turn the media association into a substitute for this complete vector.
+     * This is the durable metadata witness, not current caller Stage or connector admission.
+     */
+    private static Set<String> requireOriginalSourceOwners(Connection connection, Version version,
+            TrainingDatasetVersion logical, JsonNode definition) throws SQLException {
+        var association = DatasetExternalMediaSourceAssociation.require(definition);
+        if (!DatasetExternalMediaSourceAssociation.multi(definition)) return Set.of();
+        if (!version.definition().publicSnapshotVector()) throw unavailable();
+        var members = JdbcDatasetSourceHolds.find(connection, version.definition().key());
+        var holds = members.stream().map(member -> member.hold()).toList();
+        var canonical = DatasetSourceHold.validate(holds, version.definition(), logical.sourceSnapshots());
+        DatasetSourceHold.requireAuthority(canonical, version.definition(), version.intent().orElseThrow());
+        var owners = canonical.stream().map(member -> member.source().id()).collect(Collectors.toUnmodifiableSet());
+        if (!holds.equals(canonical)
+                || members.stream().anyMatch(member -> member.state() != TrainingDatasetPinState.PINNED)
+                || !owners.equals(logical.sourceSnapshots().keySet()) || !owners.containsAll(association.values())) {
+            throw unavailable();
+        }
+        return owners;
     }
 
     private static DatasetDerivedMediaAuthority require(Connection connection, Key target, Roster roster,

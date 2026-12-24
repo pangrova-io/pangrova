@@ -1652,6 +1652,51 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 .isFalse();
     }
 
+    /** Exercises the existing internal metadata witness only; public derived delivery stays denied. */
+    static void verifyOriginalMultiSourceWitness(DataSource db, Key sourceKey, TrainingDatasetVersion logical,
+            SnapshotPublication publication, Instant now) throws SQLException {
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        var source = store.find(sourceKey).orElseThrow();
+        var original = new QualityInput(sourceKey, logical, source.intent().orElseThrow(), publication,
+                source.definition().retentionUntil(), now);
+        String root = store.externalMediaPage(sourceKey, 0).orElseThrow().rootSha256();
+        var targetKey = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "multi_ancestor_target"), 1);
+        var output = pages(9, false, false, false, false, true);
+        var recipe = pagedDerivedRecipe(store, original, root, output.header());
+        recipe.put("outputSchemaSha256",
+                JdbcTrainingDatasetLifecycleStoreTest.definition(targetKey).outputSchemaSha256());
+        var target = preparePagedDerivedFixture(store, targetKey, output, recipe, false);
+        var initial = store.beginDerivedMediaAuthority(targetKey, target.intent(), "a".repeat(64), now);
+        assertThat(initial.inputPages()).isEqualTo(2);
+        assertThat(initial.predecessorPages()).isZero();
+        assertThatThrownBy(() -> store.recordDerivedMediaAuthority(targetKey, target.intent(), initial,
+                new DatasetDerivedMediaAuthority.Cursor(DatasetDerivedMediaAuthority.Role.INPUT, 1), now))
+                .hasMessageContaining("current paged source authorities");
+        var first = store.recordDerivedMediaAuthority(targetKey, target.intent(), initial, initial.next(), now);
+        assertThat(first.inputChecked()).isOne();
+        assertThat(store.recordDerivedMediaAuthority(targetKey, target.intent(), initial, initial.next(), now))
+                .isEqualTo(first);
+        try (var c = db.getConnection(); var statement = c.createStatement()) {
+            statement.executeUpdate("INSERT INTO pangrova_roles(role_name) VALUES('multi_ancestor_scope_changed')");
+        }
+        assertThatThrownBy(() -> store.recordDerivedMediaAuthority(
+                targetKey, target.intent(), first, first.next(), now))
+                .hasMessageContaining("current paged source authorities");
+        var reopened = JdbcDatasetReadBatchLookupTest.store(db);
+        var fresh = reopened.beginDerivedMediaAuthority(targetKey, target.intent(), "a".repeat(64), now);
+        assertThat(fresh.generation()).isEqualTo(first.generation() + 1);
+        assertThat(fresh.inputChecked()).isZero();
+        var complete = completeDerivedWitness(reopened, target, fresh);
+        assertThat(complete.complete()).isTrue();
+        assertThat(reopened.externalMediaPage(targetKey, 0)).isEmpty();
+        assertThat(reopened.find(targetKey).orElseThrow().state()).isEqualTo(TrainingDatasetState.PUBLISHING);
+        try (var c = db.getConnection()) {
+            assertThatThrownBy(() -> JdbcDatasetMediaApprovalChain.requireSupportedDelivery(c, targetKey))
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class)
+                    .hasMessageContaining("current original Stage ancestry qualification");
+        }
+    }
+
     private static DatasetDerivedMediaAuthority completeDerivedWitness(JdbcTrainingDatasetLifecycleStore store,
             QualityInput input, DatasetDerivedMediaAuthority witness) {
         while (!witness.complete()) {

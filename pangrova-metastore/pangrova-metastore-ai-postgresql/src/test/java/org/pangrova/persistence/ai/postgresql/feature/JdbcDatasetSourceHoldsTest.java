@@ -275,6 +275,55 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         assertThat(reopened.externalMediaPage(wrongTenant, 0)).isEmpty();
     }
 
+    @Test
+    void originalMultiSourceDerivedWitnessBindsLabelOnlyHoldsAndEveryCommittedLeaf() throws SQLException {
+        verifyMultiSourceDerivedWitness(MigratedPostgres.create());
+    }
+
+    static void verifyMultiSourceDerivedWitness(DataSource db) throws SQLException {
+        var first = new Source("cat.raw.a", "4", "ICEBERG", "uuid-a", "s3://bucket/a", "schema-a");
+        var second = new Source("cat.raw.b", "7", "LANCE", "uuid-b", "s3://bucket/b", "schema-b");
+        var members = java.util.stream.IntStream.range(0, 9).mapToObj(i -> {
+            var object = new ExactObjectRevision(StorageType.S3, SHA, "stage/witness-" + i, "v1", 10);
+            return new DatasetExternalMediaManifest.DeclaredMember("sample-" + i, java.util.UUID.randomUUID(),
+                    NOW, "media", java.util.UUID.randomUUID(), 1, "witness-" + i, object, SHA, 0, 10);
+        }).toList();
+        // The second source contributes labels but no Stage members. Its
+        // exact original hold and SELECT obligation must still be enrolled.
+        var pages = pagedMedia(members, first.id(), first.id());
+        var store = store(db);
+        var enrolled = enrollPagedMedia(store, "multi_ancestor_input", first, second, pages.header());
+        var key = enrolled.definition().key();
+        for (var page : pages.pages()) {
+            store.appendMediaDeclarationPage(key, enrolled.logical().definitionSha256(), "owner", page, NOW);
+        }
+        store.reservePublication(key, enrolled.intent(), NOW);
+        store.confirmSourceHold(key, enrolled.intent(), enrolled.holds().get(0), ignored -> {}, NOW);
+        assertThatThrownBy(() -> store.nextPagedMediaProof(key, enrolled.intent(), NOW))
+                .hasMessageContaining("retained");
+        store.confirmSourceHold(key, enrolled.intent(), enrolled.holds().get(1), ignored -> {}, NOW);
+        String manifest = TrainingDatasetLifecycleStore.publishedVectorManifest(
+                enrolled.definition(), enrolled.logical(), enrolled.intent(),
+                DeferredAuthorizationScopeCodec.sha256(enrolled.intent().authorizationScope()), enrolled.holds());
+        var publication = new SnapshotPublication(manifest, enrolled.holds().get(0).readIdentity(), NOW);
+        var witness = store.beginPagedMediaAuthority(key, enrolled.intent(), SHA, NOW);
+        for (var expected : pages.pages()) {
+            var page = store.nextPagedMediaProof(key, enrolled.intent(), NOW).orElseThrow();
+            assertThat(page).isEqualTo(expected);
+            var proof = new DatasetExternalMediaManifest(enrolled.logical().definitionSha256(),
+                    enrolled.definition().retentionUntil(), page.declaration().members().stream()
+                            .map(m -> m.prove(m.object(), m.objectSha256(), enrolled.definition().retentionUntil()))
+                            .toList());
+            store.recordPagedMediaProof(key, enrolled.intent(), page.ordinal(), proof, NOW);
+            witness = store.recordPagedMediaAuthority(key, enrolled.intent(), witness, page.ordinal(), NOW);
+        }
+        store.markPagedSnapshotPublished(key, publication, enrolled.intent(), witness, NOW);
+        assertThat(store.sourceHolds(key)).extracting(status -> status.hold().source().id())
+                .containsExactly(first.id(), second.id());
+        JdbcDatasetPagedMediaDeclarationTest.verifyOriginalMultiSourceWitness(
+                db, key, enrolled.logical(), publication, NOW);
+    }
+
     private record PagedMedia(DatasetMediaPageDeclaration.Header header,
             List<DatasetMediaPageDeclaration.Page> pages) {}
 
