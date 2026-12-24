@@ -344,7 +344,7 @@ mod concrete {
             db.commit(provision).unwrap();
             let mut store=StoreAdapter::<MetaConfig,_>::open(db.clone(),codec,bounds,permits.clone()).await.unwrap();
             append(&mut store,&ids[..2]).await.unwrap();
-            assert_eq!(store.startup_reader().unreleased_root_capacity().await.unwrap(),Some((2,first_two,max_count,max_bytes)));
+            assert_eq!(store.startup_reader().observed_retention_capacity().await.unwrap(),Some((2,first_two,max_count,max_bytes)));
             // Exact repeated entries do not double-charge bytes.
             append(&mut store,&ids[..2]).await.unwrap();
             let (tx,rx)=MetaConfig::oneshot::<io::Result<()>>();
@@ -353,12 +353,12 @@ mod concrete {
             assert_ids(&mut store,&ids[..2]).await.unwrap();
             assert!(store.purge(ids[0]).await.is_err());
             store.truncate_after(Some(ids[0])).await.unwrap();
-            assert_eq!(store.startup_reader().unreleased_root_capacity().await.unwrap(),Some((1,charge(0),max_count,max_bytes)));
+            assert_eq!(store.startup_reader().observed_retention_capacity().await.unwrap(),Some((1,charge(0),max_count,max_bytes)));
             append(&mut store,&ids[1..2]).await.unwrap();
             drop(store);drop(db);
             let db=GroupDb::open_existing(&directory,&identity,bounds.batch).unwrap();
             let mut reopened=StoreAdapter::<MetaConfig,_>::open(db.clone(),codec,bounds,permits.clone()).await.unwrap();
-            assert_eq!(reopened.startup_reader().unreleased_root_capacity().await.unwrap(),Some((2,first_two,max_count,max_bytes)));
+            assert_eq!(reopened.startup_reader().observed_retention_capacity().await.unwrap(),Some((2,first_two,max_count,max_bytes)));
             assert_ids(&mut reopened,&ids[..2]).await.unwrap();
             let (tx,rx)=MetaConfig::oneshot::<io::Result<()>>();
             assert!(reopened.append([EntryOf::<MetaConfig>::new_blank(ids[2])],IOFlushed::signal(tx)).await.is_err());

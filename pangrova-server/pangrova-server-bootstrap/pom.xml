@@ -11,6 +11,8 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-protocol</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-config</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-client</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-common</artifactId></dependency>
         <dependency><groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-databind</artifactId></dependency>
         <dependency><groupId>com.fasterxml.jackson.datatype</groupId><artifactId>jackson-datatype-jsr310</artifactId></dependency>

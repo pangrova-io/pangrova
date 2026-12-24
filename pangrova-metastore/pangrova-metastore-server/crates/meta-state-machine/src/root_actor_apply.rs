@@ -6,43 +6,13 @@ use std::io;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 fn need(view:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{view.read(family,key).map_err(err)?.ok_or_else(||err("root actor authority missing required state"))}
 fn prior(rev:u64,previous:u64)->io::Result<()>{if rev>previous{return Err(err("root actor record exceeds selected applied boundary"))}Ok(())}
-pub fn stage_root_actor(view:&ReadView<'_>,g:u64,previous:Option<u64>,revision:u64,cmd:&RootActorCommand,batch:&mut AtomicBatch)->io::Result<TypedResponse>{
+pub fn stage_root_actor(view:&ReadView<'_>,g:u64,previous:Option<meta_protocol::storage_model::PersistedLogId>,revision:u64,cmd:&RootActorCommand,batch:&mut AtomicBatch)->io::Result<TypedResponse>{
  cmd.validate().map_err(err)?;
  let op=&cmd.intent.operation_id;let digest=cmd.intent_sha256;let deadline=cmd.intent.absolute_deadline;
  let reject=|reason|TypedResponse::RootActorRejected{operation_id:op.clone(),intent_sha256:digest,applied_revision:revision,reason};
- let route_key=state_model::route_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?;
- let route_raw=view.read(Family::State,&route_key).map_err(err)?;
- batch.compare(Family::State,&route_key,route_raw.as_deref()).map_err(err)?;
- let Some(route_raw)=route_raw else{return Ok(reject(RootActorRejection::StaleRoute))};
- let prev=previous.ok_or_else(||err("root route before explicit applied baseline"))?;
- let genesis_key=meta_protocol::root_genesis::ROOT_GENESIS_KEY;
- let raw=need(view,Family::HardState,genesis_key)?;let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(err)?;
- if marker.committed_at.is_none_or(|id|id.index>prev){return Err(err("root actor command before exact committed signed genesis"))}
- batch.compare(Family::HardState,genesis_key,Some(&raw)).map_err(err)?;
 
- let(rr,route,activation)=state_model::decode_route(&route_raw).map_err(err)?;prior(rr,prev)?;
- if route!=cmd.route||activation!=cmd.activation_version{return Ok(reject(RootActorRejection::StaleRoute))}
- let directory_key=root_directory_model::scope_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?;
- let directory_raw=need(view,Family::State,&directory_key)?;
- let directory=ScopeRoute::decode(&directory_raw).map_err(err)?;prior(directory.directory_revision,prev)?;
- if directory.binding().map_err(err)?!=route||directory.state!=root_directory_model::RouteState::Active||directory.transfer_id.is_some(){return Ok(reject(RootActorRejection::StaleRoute))}
- batch.compare(Family::State,&directory_key,Some(&directory_raw)).map_err(err)?;
- // Actual current administrator on this same root scope, not an external
- // role bool or caller-authorized revision. Ingress binds cert to mTLS.
- let administrator_key=root_directory_model::actor_enrollment_key(g,cmd.intent.administrator_certificate).map_err(err)?;
- let administrator_raw=view.read(Family::State,&administrator_key).map_err(err)?;
- batch.compare(Family::State,&administrator_key,administrator_raw.as_deref()).map_err(err)?;
- let Some(administrator_raw)=administrator_raw else{return Ok(reject(RootActorRejection::PermissionDenied))};
- let(ar,admin)=RootActorEnrollment::decode(&administrator_raw).map_err(err)?;prior(ar,prev)?;
- if admin.certificate_sha256!=cmd.intent.administrator_certificate{return Err(err("root actor credential key mismatch"))}
- if ar!=cmd.intent.administrator_revision||!admin.active||admin.role!=RootActorRole::Administrator||admin.cluster_incarnation!=route.cluster_incarnation||admin.root_authority_epoch!=route.authority_epoch||admin.allowed_scopes.binary_search(&ROOT_DIRECTORY_SCOPE.to_vec()).is_err(){return Ok(reject(RootActorRejection::PermissionDenied))}
- let admin_process=RootActorProcess::for_actor(&admin).map_err(err)?;let admin_process_key=admin_process.key(g).map_err(err)?;
- let admin_process_raw=need(view,Family::State,&admin_process_key)?;let(pr,process)=RootActorProcess::decode(&admin_process_raw).map_err(err)?;prior(pr,prev)?;
- if process!=admin_process{return Err(err("root admin process index mismatch"))}
- batch.compare(Family::State,&admin_process_key,Some(&admin_process_raw)).map_err(err)?;
- let clock_key=state_model::clock_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?;
- let clock_raw=need(view,Family::State,&clock_key)?;let(cr,floor)=state_model::decode_clock(&clock_raw).map_err(err)?;prior(cr,prev)?;
- if cmd.observed_at<floor{return Ok(reject(RootActorRejection::ClockRegression))}
+ let current=match super::root_admin_apply::authorize(view,g,previous,&cmd.route,cmd.activation_version,cmd.intent.administrator_certificate,cmd.intent.administrator_revision,cmd.observed_at,batch)?{Ok(v)=>v,Err(reason)=>return Ok(reject(reason))};
+ let super::root_admin_apply::CurrentRootAdmin{previous:prev,route,clock_key,clock_raw,..}=current;
  let decision=super::archive_admission_apply::decide_selected(view,g,prev,super::archive_admission_apply::OperationIdentity{scope:ROOT_DIRECTORY_SCOPE,operation:op,kind:ReceiptKind::RootActor,intent_sha256:digest},cmd.archive_evidence.as_ref(),Some(batch))?;
  match decision{
   AdmissionDecision::ExactReplay(OperationReceipt::RootActor(r))=>{
@@ -58,16 +28,26 @@ pub fn stage_root_actor(view:&ReadView<'_>,g:u64,previous:Option<u64>,revision:u
  let target_raw=view.read(Family::State,&target_key).map_err(err)?;
  batch.compare(Family::State,&target_key,target_raw.as_deref()).map_err(err)?;
  let mut new_process=None;
+ let marker_raw=need(view,Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY)?;
+ let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&marker_raw).map_err(err)?;
+ if marker.retention_released.is_none(){
+  // Only the initial root backup provider credential may be enrolled or
+  // revoked before genuine all-voter recovery release. The same root admin
+  // gate already owns the exact marker preimage. No general actor growth
+  // consumes bootstrap-reserved log capacity.
+  let backup=match &cmd.intent.change{RootActorChange::Enroll(a)=>a.role==RootActorRole::BackupProvider,RootActorChange::Revoke{..}=>match target_raw.as_ref(){Some(raw)=>RootActorEnrollment::decode(raw).map_err(err)?.1.role==RootActorRole::BackupProvider,None=>false}};
+  if !backup{return Ok(reject(RootActorRejection::PermissionDenied))}
+ }
  let next=match &cmd.intent.change{
   RootActorChange::Enroll(actor)=>{
    if target_raw.is_some()||actor.cluster_incarnation!=route.cluster_incarnation||actor.root_authority_epoch!=route.authority_epoch{return Ok(reject(RootActorRejection::Conflict))}
-   let scope=match actor.role{RootActorRole::Coordinator=>meta_protocol::coordinator_model::COORDINATOR_REGISTRY_SCOPE,RootActorRole::Worker=>meta_protocol::worker_model::WORKER_REGISTRY_SCOPE,RootActorRole::Administrator=>ROOT_DIRECTORY_SCOPE,RootActorRole::AuthenticationIssuer=>root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE};
+   let scope=match actor.role{RootActorRole::Coordinator=>meta_protocol::coordinator_model::COORDINATOR_REGISTRY_SCOPE,RootActorRole::Worker=>meta_protocol::worker_model::WORKER_REGISTRY_SCOPE,RootActorRole::Administrator|RootActorRole::BackupProvider=>ROOT_DIRECTORY_SCOPE,RootActorRole::AuthenticationIssuer=>root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE};
    let registry_key=root_directory_model::scope_key(g,scope).map_err(err)?;
    let Some(registry_raw)=view.read(Family::State,&registry_key).map_err(err)?else{return Ok(reject(RootActorRejection::StaleRoute))};
    let registry=ScopeRoute::decode(&registry_raw).map_err(err)?;prior(registry.directory_revision,prev)?;
    if registry.cluster_incarnation!=route.cluster_incarnation||registry.stable_scope_id!=scope||registry.authority_epoch!=actor.registry_authority_epoch||!registry.permits_ordinary(&registry.binding().map_err(err)?).map_err(err)?{return Ok(reject(RootActorRejection::StaleRoute))}
    if scope!=ROOT_DIRECTORY_SCOPE{batch.compare(Family::State,&registry_key,Some(&registry_raw)).map_err(err)?;}
-   if matches!(actor.role,RootActorRole::Worker|RootActorRole::AuthenticationIssuer)&&actor.allowed_scopes.as_slice()!=[scope.to_vec()]||actor.role==RootActorRole::Administrator&&actor.allowed_scopes.binary_search(&ROOT_DIRECTORY_SCOPE.to_vec()).is_err(){return Ok(reject(RootActorRejection::PermissionDenied))}
+   if matches!(actor.role,RootActorRole::Worker|RootActorRole::AuthenticationIssuer|RootActorRole::BackupProvider)&&actor.allowed_scopes.as_slice()!=[scope.to_vec()]||actor.role==RootActorRole::Administrator&&actor.allowed_scopes.binary_search(&ROOT_DIRECTORY_SCOPE.to_vec()).is_err(){return Ok(reject(RootActorRejection::PermissionDenied))}
    for scope_id in &actor.allowed_scopes{
     if scope_id==ROOT_DIRECTORY_SCOPE||scope_id.as_slice()==scope{continue}
     let key=root_directory_model::scope_key(g,scope_id).map_err(err)?;

@@ -382,3 +382,358 @@ service WorkerRegistryService {
   rpc ListWorkers(ListWorkersRequest) returns (ListWorkersResponse);
   rpc WatchWorkers(WatchWorkersRequest) returns (stream WatchWorkersResponse);
 }
+
+// The original current root administrator is derived from verified mTLS
+// leaf DER and a fresh root quorum read, never a caller actor field.
+enum RootEnrollmentRole {
+  ROOT_ENROLLMENT_ROLE_UNSPECIFIED = 0;
+  ROOT_ENROLLMENT_ROLE_COORDINATOR = 1;
+  ROOT_ENROLLMENT_ROLE_WORKER = 2;
+  ROOT_ENROLLMENT_ROLE_ADMINISTRATOR = 3;
+  ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER = 4;
+  ROOT_ENROLLMENT_ROLE_BACKUP_PROVIDER = 5;
+}
+message RootEnrollActor {
+  bytes certificate_sha256 = 1;
+  RootEnrollmentRole role = 2;
+  string logical_id = 3;
+  string process_incarnation = 4;
+  optional string worker_admission_domain_id = 5;
+  repeated bytes allowed_scope_ids = 6;
+  optional uint64 registry_authority_epoch = 7;
+}
+message RootRevokeActor {
+  bytes certificate_sha256 = 1;
+  optional uint64 expected_enrollment_revision = 2;
+}
+message RootAcquireRecoveryAnchor {
+  optional int64 lease_millis = 1;
+}
+message RootRenewRecoveryAnchor {
+  optional int64 lease_millis = 1;
+  optional int64 expected_fencing_token = 2;
+}
+message RootRecoveryActorFence {
+  string execution_id = 1;
+  string owner_id = 2;
+  string owner_incarnation = 3;
+  optional int64 fencing_token = 4;
+}
+message RootSnapshotRoleIssue {
+  RootRecoveryActorFence anchor = 1;
+  optional uint32 capabilities = 2;
+  AnchorInstant expires_at = 3;
+}
+message RootSnapshotRoleRevoke {}
+message RootSnapshotRoleChange {
+  optional bytes expected_role_sha256 = 1;
+  oneof action {
+    RootSnapshotRoleIssue issue = 2;
+    RootSnapshotRoleRevoke revoke = 3;
+  }
+}
+message RootSnapshotTarget {
+  bytes cluster_incarnation = 1;
+  bytes group_id = 2;
+  optional uint64 node_id = 3;
+  optional uint64 storage_generation = 4;
+}
+message RootSnapshotGrantIssue {
+  RaftLogId maximum_target = 1;
+  AnchorInstant expires_at = 2;
+}
+message RootSnapshotGrantRevoke {}
+message RootSnapshotGrantChange {
+  RootSnapshotTarget target = 1;
+  RootRecoveryActorFence anchor = 2;
+  bytes expected_role_sha256 = 3;
+  optional bytes expected_grant_sha256 = 4;
+  oneof action {
+    RootSnapshotGrantIssue issue = 5;
+    RootSnapshotGrantRevoke revoke = 6;
+  }
+}
+message RootRecoveryMutationRequest {
+  ReadRoute route = 1;
+  // Required for actor and anchor operations. Scope-role and node-grant
+  // changes use their original exact selected preimage replay authority.
+  optional bytes operation_id = 2;
+  AnchorInstant absolute_deadline = 3;
+  oneof action {
+    RootEnrollActor enroll = 4;
+    RootRevokeActor revoke = 5;
+    RootAcquireRecoveryAnchor acquire = 6;
+    RootRenewRecoveryAnchor renew = 7;
+    RootSnapshotRoleChange role = 8;
+    RootSnapshotGrantChange grant = 9;
+  }  // Exact immutable original administrator identity from the self-only
+  // current root actor read. Mandatory for actor/anchor operation identity.
+  optional bytes original_admin_certificate_sha256 = 10;
+  optional uint64 original_admin_enrollment_revision = 11;
+}
+message RootActorMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  optional uint64 applied_revision = 3;
+  AnchorInstant original_deadline = 4;
+  bytes certificate_sha256 = 5;
+  optional bool active = 6;
+}
+message RootRecoveryAnchorMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  optional uint64 applied_revision = 3;
+  AnchorInstant original_deadline = 4;
+  CurrentExecutionAnchor anchor = 5;
+  optional int64 anchor_version = 6;
+}
+message RootSnapshotControlReceipt {
+  optional uint64 applied_revision = 1;
+  optional uint64 record_revision = 2;
+  bytes record_sha256 = 3;
+  optional bool replay = 4;
+}
+enum RootRecoveryUnavailableReason {
+  ROOT_RECOVERY_UNAVAILABLE_REASON_UNSPECIFIED = 0;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_NO_QUORUM = 1;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_STALE_ROUTE = 2;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_PERMISSION_DENIED = 3;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_DEADLINE = 4;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_CONFLICT = 5;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_CAPACITY = 6;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_ARCHIVE_UNAVAILABLE = 7;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_UNAVAILABLE = 8;
+}
+message RootRecoveryUnavailable {
+  RootRecoveryUnavailableReason reason = 1;
+}
+message RootRecoveryMutationResponse {
+  oneof result {
+    RootActorMutationReceipt actor = 1;
+    RootRecoveryAnchorMutationReceipt anchor = 2;
+    RootSnapshotControlReceipt snapshot = 3;
+    RootRecoveryUnavailable unavailable = 4;
+  }
+}
+message ResolveRootRecoveryOperationRequest {
+  // Exact original actor/anchor action, including its original mutation
+  // deadline and operation id. The current immutable actor enrollment
+  // reconstructs the same stable intent without admitting new work.
+  RootRecoveryMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message RootRecoveryOperationMissing {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  RaftLogId applied = 3;
+}
+message ResolveRootRecoveryOperationResponse {
+  oneof result {
+    RootActorMutationReceipt actor = 1;
+    RootRecoveryAnchorMutationReceipt anchor = 2;
+    RootRecoveryOperationMissing missing = 3;
+    RootRecoveryUnavailable unavailable = 4;
+  }
+}
+message ReadRootRecoveryActorRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+}
+message CurrentRootRecoveryActor {
+  ReadRoute route = 1;
+  bytes certificate_sha256 = 2;
+  optional uint64 enrollment_revision = 3;
+  string logical_id = 4;
+  string process_incarnation = 5;
+  RaftLogId applied = 6;
+  AnchorInstant observed_at = 7;
+}
+message ReadRootRecoveryActorResponse {
+  oneof result {
+    CurrentRootRecoveryActor actor = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+service RootRecoveryControlService {
+  rpc ReadRootRecoveryActor(ReadRootRecoveryActorRequest) returns (ReadRootRecoveryActorResponse);
+  rpc MutateRootRecovery(RootRecoveryMutationRequest) returns (RootRecoveryMutationResponse);
+  rpc ResolveRootRecoveryOperation(ResolveRootRecoveryOperationRequest) returns (ResolveRootRecoveryOperationResponse);
+}
+
+// Dedicated Meta backup provider transport. Messages are claims only: the
+// original current root authority, authenticated TLS peers, and committed
+// exact slot/grant are mandatory; no URI, user credential or generic file RPC.
+enum MetaBackupObjectProvider {
+  META_BACKUP_OBJECT_PROVIDER_UNSPECIFIED = 0;
+  META_BACKUP_OBJECT_PROVIDER_S3 = 1;
+  META_BACKUP_OBJECT_PROVIDER_OSS = 2;
+}
+enum MetaBackupSlot {
+  META_BACKUP_SLOT_UNSPECIFIED = 0;
+  META_BACKUP_SLOT_MANIFEST = 1;
+  META_BACKUP_SLOT_CONTENT = 2;
+}
+message MetaBackupObjectTarget {
+  MetaBackupObjectProvider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string object_key = 3;
+  optional int64 size_bytes = 4;
+  bytes content_sha256 = 5;
+}
+message MetaBackupObjectRevision {
+  MetaBackupObjectTarget target = 1;
+  string version_id = 2;
+}
+message MetaBackupOwner {
+  string execution_id = 1;
+  string owner_id = 2;
+  string owner_incarnation = 3;
+  optional int64 fencing_token = 4;
+  bytes certificate_sha256 = 5;
+  bytes scoped_role_sha256 = 6;
+}
+message MetaBackupSlotClaim {
+  ReadRoute route = 1;
+  optional uint64 sequence = 2;
+  MetaBackupSlot slot = 3;
+  MetaBackupObjectTarget target = 4;
+  MetaBackupOwner owner = 5;
+  AnchorInstant absolute_deadline = 6;
+}
+message MetaBackupPreflightRequest {
+  // Before reservation: root checks the exact current next sequence and
+  // canonical derived target; this pure check does not reserve or write.
+  MetaBackupSlotClaim claim = 1;
+  RaftLogId expected_applied = 2;
+}
+message MetaBackupPreflightResponse {
+  MetaBackupSlotClaim claim = 1;
+  RaftLogId observed_applied = 2;
+}
+message MetaBackupStartedClaim {
+  MetaBackupSlotClaim claim = 1;
+  RaftLogId started_at = 2;
+}
+message MetaBackupPutHeader {
+  MetaBackupStartedClaim started = 1;
+}
+message MetaBackupDataChunk {
+  optional uint64 offset = 1;
+  bytes data = 2;
+}
+message MetaBackupPutFrame {
+  oneof value {
+    MetaBackupPutHeader header = 1;
+    MetaBackupDataChunk chunk = 2;
+  }
+}
+message MetaBackupProviderAdmission {
+  RaftLogId started_at = 1;
+  RaftLogId admitted_at = 2;
+  bytes claim_id = 3;
+  bytes provider_certificate_sha256 = 4;
+  optional uint64 provider_enrollment_revision = 5;
+  bytes provider_enrollment_sha256 = 6;
+  bytes permanent_process_sha256 = 7;
+}
+message MetaBackupPutAck {
+  MetaBackupStartedClaim started = 1;
+  MetaBackupProviderAdmission admission = 2;
+  MetaBackupObjectRevision original = 3;
+}
+message MetaBackupVerifyRequest {
+  MetaBackupStartedClaim started = 1;
+  RaftLogId acknowledged_at = 2;
+  MetaBackupObjectRevision original = 3;
+  AnchorInstant required_through = 4;
+  MetaBackupProviderAdmission admission = 5;
+  MetaBackupOwner current_owner = 6; // Exact higher-fence recovery holder may verify known ACK.
+  AnchorInstant absolute_deadline = 7; // Current read-only verification deadline, never the expired START deadline.
+}
+message MetaBackupVerifyResponse {
+  MetaBackupVerifyRequest request = 1;
+  bytes observed_content_sha256 = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant retained_through = 4;
+}
+message MetaBackupReadClaim {
+  ReadRoute route = 1;
+  // Exact current recovery session/manifest and committed provider object
+  // membership (backup or authenticated archive object); not an arbitrary key.
+  bytes canonical_snapshot_manifest_sha256 = 2;
+  MetaBackupObjectRevision original = 3;
+  AnchorInstant absolute_deadline = 4;
+  optional uint64 offset = 5;
+  optional uint64 length = 6;
+  AnchorInstant required_through = 7;
+}
+message MetaBackupReadEnd {
+  optional uint64 next_offset = 1;
+  optional uint64 bytes_read = 2;
+  bytes range_sha256 = 3;
+  AnchorInstant observed_at = 4; // Current original exact-version provider COMPLIANCE observation.
+  AnchorInstant retained_through = 5;
+}
+message MetaBackupReadFrame {
+  oneof value {
+    MetaBackupDataChunk chunk = 1;
+    MetaBackupReadEnd end = 2;
+  }
+}
+// Provider-only reverse authority port at the actual root. Both the enrolled
+// provider and the original calling process are checked against the same
+// committed root authority. Caller certificate digest is derived from the
+// original provider listener TLS connection, never trusted by itself.
+message MetaBackupAuthorityRequest {
+  bytes original_peer_certificate_sha256 = 1;
+  oneof operation {
+    MetaBackupPreflightRequest preflight = 2;
+    MetaBackupVerifyRequest verify = 3;
+    MetaBackupReadClaim read = 4;
+    MetaBackupStartedClaim preview_put = 5; // Read-only; never permits provider PUT.
+  }
+}
+message MetaBackupProviderPreview {
+  bytes claim_id = 1;
+  bytes provider_certificate_sha256 = 2;
+  optional uint64 provider_enrollment_revision = 3;
+  bytes provider_enrollment_sha256 = 4;
+  bytes permanent_process_sha256 = 5;
+}
+message MetaBackupAuthorityObservation {
+  MetaBackupAuthorityRequest request = 1;
+  RaftLogId observed_applied = 2;
+  AnchorInstant expires_at = 3;
+  MetaBackupProviderPreview preview = 4; // Present exactly for preview_put.
+  string provider_logical_id = 5;
+  string provider_process_incarnation = 6; // Match this running Java process, not old cert possession.
+}
+// Exclusive one-time provider admission, a durable root slot transition,
+// not a read grant or an idempotent success response. On any unknown, neither
+// authority response replay nor another provider process may issue a PUT.
+message MetaBackupAdmitPutRequest {
+  MetaBackupStartedClaim started = 1;
+  bytes original_peer_certificate_sha256 = 2;
+  bytes claim_id = 3; // Exact root-derived claim; never a reusable success receipt.
+  optional uint64 provider_enrollment_revision = 4;
+}
+message MetaBackupAdmitPutResponse {
+  MetaBackupStartedClaim started = 1;
+  MetaBackupProviderAdmission admission = 2;
+  AnchorInstant expires_at = 3;
+  string provider_logical_id = 4;
+  string provider_process_incarnation = 5;
+}
+service MetaBackupOperationAuthorityService {
+  rpc ReadCurrentBackupAuthority(MetaBackupAuthorityRequest) returns (MetaBackupAuthorityObservation);
+  rpc AdmitBackupPut(MetaBackupAdmitPutRequest) returns (MetaBackupAdmitPutResponse);
+}
+service MetaBackupProviderService {
+  rpc PreflightBackupTarget(MetaBackupPreflightRequest) returns (MetaBackupPreflightResponse);
+  // Bounded stream staged and verified before the one successful admission;
+  // exactly one original provider PUT, ACK only, no HEAD/VERIFY or retry here.
+  rpc PutReservedBackup(stream MetaBackupPutFrame) returns (MetaBackupPutAck);
+  // Root persists exact original ACK before permitting this read-only call.
+  rpc VerifyReservedBackup(MetaBackupVerifyRequest) returns (MetaBackupVerifyResponse);
+  rpc ReadExactBackupRange(MetaBackupReadClaim) returns (stream MetaBackupReadFrame);
+}

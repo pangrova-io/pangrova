@@ -94,7 +94,7 @@ pub(crate) fn stage_worker(view:&ReadView<'_>,generation:u64,command:&WorkerComm
     let digest=existing.intent_sha256().map_err(ioerr)?;
     match existing{
       OperationReceipt::Worker(receipt)=>Some(receipt),
-      OperationReceipt::RootActor(_)=>return Err(err("root actor receipt in worker singleton scope")),
+      OperationReceipt::RootActor(_)|OperationReceipt::RootScope(_)|OperationReceipt::CoordinatorMembership(_)|OperationReceipt::RootRecoveryAnchor(_)=>return Err(err("foreign singleton receipt in worker registry scope")),
       OperationReceipt::Renewal(_)=>{
        if digest==command.intent_sha256{return Err(err("shared receipt digest has incorrect command kind"))}
        return Ok(WorkerReceipt{operation_id:command.intent.operation_id.clone(),intent_sha256:command.intent_sha256,

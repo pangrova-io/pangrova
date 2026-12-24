@@ -27,6 +27,39 @@ use meta_storage::{ArtifactStore,SnapshotData as PhysicalSnapshot,StagingFile};
 use super::snapshot_install_data::{SnapshotData,Provenance,SnapshotArchiveAuthority,SnapshotGrantIdentity,FinalGrantCheck};
 use meta_protocol::snapshot_install_grant::{self,SnapshotInstallGrant,FEATURE_SNAPSHOT_INSTALL_GRANT};
 use meta_state_machine::ApplyLimits;
+use crate::recovery_floor_guard::{self,Gate as RecoveryGate,GroupRecoveryRuntime};
+use super::{root_recovery_local::{RootCaptureFacts,RootRecoveryArchiveSession,read_released_floor_authority},read_deadline::ReadDeadline};
+use meta_protocol::receipt_archive_model::backup_proof::VerifiedBackupCoverage;
+
+struct FloorArtifact{
+    facts:RootCaptureFacts,grant:SnapshotGrantIdentity,session:Option<std::sync::Mutex<Box<dyn RootRecoveryArchiveSession>>>,deadline:ReadDeadline,
+    last_observed:meta_protocol::command_model::InstantValue,
+}
+struct CapturedSnapshot{data:PhysicalSnapshot,floor:Option<FloorArtifact>,already_selected:bool}
+enum CapturePlan{
+    Floor{context:GroupRecoveryRuntime,facts:RootCaptureFacts,apply:ApplyLimits},
+    Held,
+}
+pub(crate) struct FloorHydrationPlan{owner:Arc<SnapshotOwner>,context:GroupRecoveryRuntime,facts:RootCaptureFacts,apply:ApplyLimits,deadline:ReadDeadline}
+pub(crate) struct PreparedFloorArtifact{owner:Arc<SnapshotOwner>,capture:CapturedSnapshot}
+impl FloorHydrationPlan{
+    pub(crate) async fn execute(self)->io::Result<PreparedFloorArtifact>{
+        let Self{owner,context,facts,apply,deadline}=self;
+        let permit=tokio::time::timeout_at(deadline.end,context.authority.provider_io_permits().acquire_owned()).await.map_err(ioerr)?.map_err(ioerr)?;
+        tokio::time::timeout_at(deadline.end,tokio::task::spawn_blocking(move||{
+            let _permit=permit;
+            let mut capture=owner.hydrate_floor(context,facts,apply,deadline)?;
+            let floor=capture.floor.as_mut().ok_or_else(||err("actual floor hydration proof missing"))?;
+            let mut session=floor.session.take().ok_or_else(||err("floor provider session already consumed"))?.into_inner().map_err(|_|err("floor provider session poisoned"))?;
+            if session.local_grants()?.as_slice()!=[floor.grant.clone()]{return Err(err("floor current provider role changed before selection"))}
+            let now=session.current_clock()?;
+            if now.nano%1000!=0||now>=floor.facts.expires_at||floor.deadline.check(now,Some(floor.last_observed)).is_err(){return Err(err("floor provider authority expired before selection"))}
+            floor.last_observed=now;drop(session);
+            Ok(PreparedFloorArtifact{owner,capture})
+        })).await.map_err(ioerr)?.map_err(ioerr)?
+    }
+}
+
 
 fn err(s:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
 fn ioerr(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
@@ -157,6 +190,26 @@ impl SnapshotOwner {
         let key=state_model::clock_key(generation,scope).map_err(ioerr)?;
         let (_,clock)=state_model::decode_clock(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
         let applied=manifest.last_applied.ok_or_else(||err("archive scope without explicit applied boundary"))?;
+        if scope.as_slice()==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE{
+            use meta_protocol::receipt_archive_model::root_backup::{RootBackupTransfer,root_backup_key};
+            let (r,backup)=RootBackupTransfer::decode(&Self::get(view,Family::State,&root_backup_key(generation).map_err(ioerr)?)?).map_err(ioerr)?;
+            if r>applied.index{return Err(err("root backup revision beyond exact applied boundary"))}
+            backup.require_owner(&transfer).map_err(ioerr)?;backup.require_applied(r,applied).map_err(ioerr)?;
+            let history=meta_protocol::root_genesis::RootGenesisHistory::decode(&Self::get(view,Family::State,&meta_protocol::root_genesis::root_genesis_history_key(generation).map_err(ioerr)?)?).map_err(ioerr)?;
+            if history.marker.retention_released.is_some()&&backup.attempt.is_some(){return Err(err("initial root backup remains unresolved after retention release"))}
+            if let Some(a)=&backup.attempt{
+                a.capture.require_manifest(&a.canonical_manifest,self.limits,&self.cluster,&self.group).map_err(ioerr)?;
+                if !a.capture.applied.at_or_before(applied)||a.capture.applied.index>=r{return Err(err("root backup capture must precede original reservation"))}
+                let key=state_model::anchor_key(generation,scope,&a.holder.actor.execution_id).map_err(ioerr)?;
+                let (_,original)=meta_protocol::state_model::AnchorState::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
+                if original.anchor.fencing_token<a.holder.actor.fencing_token||(original.anchor.fencing_token==a.holder.actor.fencing_token&&(original.anchor.owner_id!=a.holder.actor.owner_id||original.anchor.owner_incarnation!=a.holder.actor.owner_incarnation)){return Err(err("root backup original holder highwater missing"))}
+            }
+            if let Some(c)=&backup.completed{
+                if !c.completed_at.at_or_before(applied){return Err(err("root backup completion beyond exact applied boundary"))}
+                c.proof.require(&self.cluster,&self.group,c.proof.applied().index,c.proof.required_horizon(),clock).map_err(ioerr)?;
+            }
+        }else if transfer.active.backup_sequence().is_some(){return Err(err("nonroot scope claims root backup reservation"))}
+
         if policy.scope_id!=*scope||root.scope_id!=*scope||transfer.scope_id!=*scope||transfer.cluster_incarnation!=self.cluster
             ||policy.safe_through_revision>applied.index||policy.safe_before>clock{return Err(err("archive scope/root/retention identity mismatch"))}
         // Initial explicit zero watermark has no admitted receipt before it;
@@ -168,7 +221,7 @@ impl SnapshotOwner {
             v.backup.require(&self.cluster,&self.group,v.safe_through_revision,v.required_archive_through,clock).map_err(ioerr)?;
             if let Some(r)=&v.recovery{
                 if r.sequence>transfer.highwater{return Err(err("archive recovery barrier exceeds original transfer highwater"));}
-                if let Some(active)=&transfer.active{if active.sequence==r.sequence&&(active.actor.actor.execution_id!=v.actor.actor.execution_id||active.actor.actor.fencing_token<v.actor.actor.fencing_token||(active.actor.actor.fencing_token==v.actor.actor.fencing_token&&active.actor!=v.actor)){return Err(err("archive recovery barrier current held actor lineage mismatch"));}}
+                if let Some(active)=transfer.active.receipt(){if active.sequence==r.sequence&&(active.actor.actor.execution_id!=v.actor.actor.execution_id||active.actor.actor.fencing_token<v.actor.actor.fencing_token||(active.actor.actor.fencing_token==v.actor.actor.fencing_token&&active.actor!=v.actor)){return Err(err("archive recovery barrier current held actor lineage mismatch"));}}
                 if transfer_revision==v.issued_at.index{
                     let raw=Self::get(view,Family::State,&state_model::archive_transfer_key(generation,scope).map_err(ioerr)?)?;
                     if r.rebound_transfer_sha256!=<sha2::Sha256 as sha2::Digest>::digest(&raw).as_slice(){return Err(err("archive recovery barrier exact staged transfer mismatch"));}
@@ -178,7 +231,7 @@ impl SnapshotOwner {
             let (_,actor)=meta_protocol::state_model::AnchorState::decode(&Self::get(view,Family::State,&key)?).map_err(ioerr)?;
             if actor.anchor.execution_id!=v.actor.actor.execution_id||actor.anchor.fencing_token<v.actor.actor.fencing_token||(actor.anchor.fencing_token==v.actor.actor.fencing_token&&(actor.anchor.owner_id!=v.actor.actor.owner_id||actor.anchor.owner_incarnation!=v.actor.actor.owner_incarnation)){return Err(err("archive safety barrier original actor highwater missing"))}
         }
-        if let Some(active)=&transfer.active{
+        if let Some(active)=transfer.active.receipt(){
             if active.root_commitment!=root.commitment(limits).map_err(ioerr)?{return Err(err("pending archive transfer differs from selected root"))}
             let key=state_model::receipt_key(generation,scope,&active.operation_id).map_err(ioerr)?;
             let raw=Self::get(view,Family::Auxiliary,&key)?;
@@ -347,6 +400,8 @@ impl SnapshotOwner {
                             RelativeValue::ArchiveRetention(_)=>max_encoded_envelope_bytes(512).map_err(ioerr)?,
                             RelativeValue::ArchiveTransfer(_)=>max_encoded_envelope_bytes(64*1024).map_err(ioerr)?,
                             RelativeValue::ArchiveSafety(_)=>max_encoded_envelope_bytes(32*1024).map_err(ioerr)?,
+                            RelativeValue::Directory(row) if matches!(&row.value,meta_protocol::root_directory_model::DirectoryRelativeValue::GroupRecoveryFloor(_))=>meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().map_err(ioerr)?,
+                            RelativeValue::RootBackup(_)=>meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes().map_err(ioerr)?,
                             RelativeValue::Watch(w) if matches!(&w.value,WatchRelativeValue::Watermark(_))=>max_encoded_envelope_bytes(128).map_err(ioerr)?,
                             _=>row.value.len(),
                         };
@@ -429,6 +484,10 @@ impl SnapshotOwner {
         future_bytes=future_bytes.checked_add(authority_bytes).ok_or_else(||err("authority capacity bytes overflow"))?;
         future_records=future_records.checked_add(worker_records).ok_or_else(||err("worker record capacity sum overflow"))?;
         future_bytes=future_bytes.checked_add(worker_bytes).ok_or_else(||err("worker byte capacity sum overflow"))?;
+        if let Some(raw)=view.read(Family::State,&meta_protocol::root_scope_model::group_capacity_key(generation).map_err(ioerr)?).map_err(ioerr)?{
+            let(_,cap)=meta_protocol::root_scope_model::GroupScopeCapacity::decode(&raw).map_err(ioerr)?;
+            if future_records>cap.reserved_records||future_bytes>cap.reserved_bytes||future_hot!=cap.reserved_hot_receipts||cap.max_records>self.limits.max_records||cap.max_bytes>self.limits.max_stream_bytes{return Err(err("actual complete group snapshot maxima exceed signed committed reservation"))}
+        }
         if future_records>self.limits.max_records||future_bytes>self.limits.max_stream_bytes{
             return Err(err("local snapshot capability cannot cover complete committed scope receipt budgets"))
         }
@@ -460,7 +519,28 @@ impl SnapshotOwner {
         // names as unselected. Live handles retain a lease independently.
         let current=self.selected_snapshot(inner)?;
         if selected.is_some()!=current.is_some(){return inner.corrupt("snapshot selection changed during artifact GC")}
-        self.artifacts.collect_unselected(selected.as_deref(),self.runtime.gc_records)
+        let view=inner.db.read_view().map_err(ioerr)?;let state=inner.selected(&view)?;
+        let mut active=None;
+        if view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(ioerr)?.is_some(){
+            let key=meta_protocol::receipt_archive_model::root_backup::root_backup_key(state.generation).map_err(ioerr)?;
+            // A fresh not-yet-Genesis root may have no root backup row. It
+            // cannot own any durable active capture yet.
+            if let Some(raw)=view.read(Family::State,&key).map_err(ioerr)?{
+                let(revision,backup)=meta_protocol::receipt_archive_model::root_backup::RootBackupTransfer::decode(&raw).map_err(ioerr)?;
+                let applied=state.applied.0.as_ref().map(log_from_library).ok_or_else(||err("root backup artifact custody lacks applied boundary"))?;
+                backup.require_applied(revision,applied).map_err(ioerr)?;
+                if let Some(attempt)=backup.attempt{
+                    attempt.capture.require_manifest(&attempt.canonical_manifest,self.limits,&self.cluster,&self.group).map_err(ioerr)?;
+                    active=Some(attempt.canonical_manifest);
+                }
+            }else{
+                let raw=view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(ioerr)?.ok_or_else(||err("root marker changed during GC"))?;
+                let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(ioerr)?;
+                if marker.committed_at.is_some(){return inner.corrupt("committed root lacks exact backup custody before artifact GC")}
+            }
+        }
+        let protected=selected.as_deref().into_iter().chain(active.as_deref()).collect::<Vec<_>>();
+        self.artifacts.collect_unselected(&protected,self.runtime.gc_records)
     }
 
     fn capture(&self,inner:&Inner)->io::Result<PhysicalSnapshot>{
@@ -481,6 +561,98 @@ impl SnapshotOwner {
         })
     }
 
+    // This is a physical metadata read within the existing state owner.
+    // No provider access while its gate is held.
+    fn floor_facts(&self,inner:&Inner,context:&GroupRecoveryRuntime)->io::Result<Option<RootCaptureFacts>>{
+        let view=inner.db.read_view().map_err(ioerr)?;
+        let selected=inner.selected(&view)?;
+        let cut=match recovery_floor_guard::selected(&view,Some(&context.placement),self.limits.membership)?{
+            RecoveryGate::Proven(cut) if cut.pending.is_none()=>cut,
+            RecoveryGate::Held|RecoveryGate::Historical(_)|RecoveryGate::Proven(_)=>return Ok(None),
+            RecoveryGate::Diagnostic=>return Err(err("live snapshot lacks durable recovery authority")),
+        };
+        let now=context.clock.now()?;cut.require_time(now)?;
+        let role_key=meta_protocol::snapshot_admin_role::role_key(selected.generation,meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE).map_err(ioerr)?;
+        let role=meta_protocol::snapshot_admin_role::SnapshotArchiveAdminRole::decode(&Self::get(&view,Family::State,&role_key)?).map_err(ioerr)?;
+        let facts=read_released_floor_authority(inner,&view,&selected,&context.placement,role.credential_sha256,now,self.limits.membership)?;
+        if facts.floor.as_ref()!=Some(&cut.floor)||!facts.group.replica_nodes.iter().any(|n|n.voter&&n.placement==context.placement&&
+            n.process_incarnation==context.local.process_incarnation&&n.peer_certificate_sha256==context.local.certificate_sha256){
+            return Err(err("current floor and actual local voter identity differ"))
+        }
+        Ok(Some(facts))
+    }
+    fn plan_capture(&self,inner:&Inner,force:bool)->io::Result<CapturePlan>{
+        if let Some(context)=inner.live_recovery.get(){
+            let Some(facts)=self.floor_facts(inner,context)?else{return Ok(CapturePlan::Held)};
+            let floor=facts.floor.as_ref().ok_or_else(||err("actual floor absent"))?;
+            if !force&&inner.db.read(Family::HardState,SNAPSHOT_SELECTION_KEY).map_err(ioerr)?.as_ref()
+                .is_some_and(|raw|floor.backup.require_selected_manifest(raw,self.limits).is_ok()){
+                return Ok(CapturePlan::Held)
+            }
+            self.collect_artifacts(inner)?;
+            return Ok(CapturePlan::Floor{context:context.clone(),facts,apply:inner.apply_limits})
+        }
+        Err(err("floor hydration requires actual live recovery context"))
+    }
+    // Actual current floor provider I/O, outside the serialized apply gate.
+    // Reuse an already sealed local exact artifact only after full immutable
+    // digest/length/canonical verification. Absent file alone allows one
+    // authorized original provider hydration; corrupt file is not overwritten.
+    fn hydrate_floor(&self,context:GroupRecoveryRuntime,facts:RootCaptureFacts,apply:ApplyLimits,deadline:ReadDeadline)->io::Result<CapturedSnapshot>{
+        use std::io::{Read,Seek,SeekFrom,Write};
+        let floor=facts.floor.as_ref().ok_or_else(||err("actual recovery floor absent"))?;
+        let now=context.clock.now()?;
+        let deadline=deadline.shorten_recovery_to(now,facts.expires_at).map_err(|_|err("actual floor recovery deadline"))?;
+        let grant=facts.local_grant_identity(&context.placement)?;
+        let mut session=context.authority.open_floor_recovery(&context.placement,&context.local,floor,deadline)?;
+        if session.local_grants()?.as_slice()!=[grant.clone()]{return Err(err("current floor provider session local grant differs"))}
+        let (manifest_ref,content_ref)=floor.backup.original_refs();
+        let manifest_bound=u64::try_from(max_encoded_envelope_bytes(self.limits.max_manifest_bytes).map_err(ioerr)?).map_err(ioerr)?;
+        manifest_ref.validate(manifest_bound).map_err(ioerr)?;content_ref.validate(self.limits.max_stream_bytes).map_err(ioerr)?;
+        let manifest=session.read_original(manifest_ref).map_err(ioerr)?;
+        floor.backup.require_selected_manifest(&manifest,self.limits).map_err(ioerr)?;
+        let required=floor.backup.minimum_retained_through();
+        if required<facts.required_horizon{return Err(err("original floor retention below current policy"))}
+        let m_retention=session.fixed_retention(manifest_ref,required).map_err(ioerr)?;
+        let c_retention=session.fixed_retention(content_ref,required).map_err(ioerr)?;
+        let observed=context.clock.now()?;
+        deadline.check(observed,Some(now)).map_err(|_|err("floor provider retention observation deadline"))?;
+        if m_retention.observed_at<now||c_retention.observed_at<now{return Err(err("floor provider retention observation stale before current session"))}
+        let archive=facts.archive_limits();
+        let verify=|file:&mut std::fs::File,raw:&[u8]|->io::Result<()>{
+            if raw!=manifest.as_slice(){return Err(err("local immutable floor manifest differs"))}
+            file.seek(SeekFrom::Start(0))?;self.validate_artifact(&mut *file,raw,apply)?;
+            file.seek(SeekFrom::Start(0))?;
+            let proof=VerifiedBackupCoverage::verify(raw,&self.cluster,&self.group,manifest_ref.clone(),m_retention.clone(),raw,
+                content_ref.clone(),c_retention.clone(),&mut *file,required,observed,self.limits,archive.max_receipt_payload,archive.max_roster_anchors)?;
+            if proof.applied()!=floor.floor()||proof.original_refs()!=floor.backup.original_refs()||
+                proof.minimum_retained_through()<floor.backup.minimum_retained_through(){return Err(err("rehydrated original floor proof differs"))}
+            Ok(())
+        };
+        let data=match self.artifacts.open_selected(manifest.clone(),self.limits.max_stream_bytes,verify){
+            Ok(data)=>data,
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{
+                let bytes=u64::try_from(content_ref.size_bytes).map_err(ioerr)?;
+                let cap=bytes.checked_add(1).ok_or_else(||err("floor exact content read bound overflow"))?;
+                let mut reader=session.open_exact_backup(content_ref,cap,deadline)?;
+                let mut stage=self.artifacts.new_stage(bytes)?;
+                let mut remaining=bytes;let mut buf=[0u8;65536];
+                while remaining>0{
+                    deadline.check(context.clock.now()?,Some(observed)).map_err(|_|err("floor content recovery deadline"))?;
+                    let n=remaining.min(buf.len() as u64) as usize;
+                    reader.read_exact(&mut buf[..n])?;stage.writer().write_all(&buf[..n])?;remaining-=n as u64;
+                }
+                if reader.read(&mut buf[..1])?!=0{return Err(err("floor original exact content has trailing bytes"))}
+                self.artifacts.seal(stage,manifest.clone(),self.limits.max_stream_bytes,verify)?
+            },
+            Err(e)=>return Err(e),
+        };
+        if session.local_grants()?.as_slice()!=[grant.clone()]{return Err(err("floor provider grant changed during exact recovery"))}
+        let completed=context.clock.now()?;let provider_now=session.current_clock()?;
+        if completed>=facts.expires_at||provider_now.nano%1000!=0||provider_now<observed||deadline.check(completed,Some(observed)).is_err()||
+            deadline.check(provider_now,Some(observed)).is_err(){return Err(err("floor actual provider recovery no longer live"))}
+        Ok(CapturedSnapshot{data,floor:Some(FloorArtifact{facts,grant,session:Some(std::sync::Mutex::new(session)),deadline,last_observed:completed.max(provider_now)}),already_selected:false})
+    }
     fn selected_snapshot(&self,inner:&Inner)->io::Result<Option<SnapshotOf<MetaConfig,SnapshotData>>>{
         let raw=inner.db.read(Family::HardState,SNAPSHOT_SELECTION_KEY).map_err(ioerr)?;
         raw.map(|manifest|{
@@ -492,7 +664,34 @@ impl SnapshotOwner {
         }).transpose()
     }
 
-    fn select_built(&self,inner:&Inner,data:PhysicalSnapshot)->io::Result<SnapshotOf<MetaConfig,SnapshotData>>{
+    fn select_built(&self,inner:&Inner,capture:CapturedSnapshot)->io::Result<SnapshotOf<MetaConfig,SnapshotData>>{
+        let CapturedSnapshot{data,floor,already_selected}=capture;
+        if already_selected{
+            let context=inner.live_recovery.get().ok_or_else(||err("selected physical floor context missing"))?;
+            let facts=self.floor_facts(inner,context)?.ok_or_else(||err("selected physical floor no longer qualified"))?;
+            facts.floor.as_ref().ok_or_else(||err("selected current floor absent"))?.backup.require_selected_manifest(data.manifest(),self.limits).map_err(ioerr)?;
+            if inner.db.read(Family::HardState,SNAPSHOT_SELECTION_KEY).map_err(ioerr)?.as_deref()!=Some(data.manifest()){
+                return Err(err("selected physical floor was superseded"))
+            }
+            let manifest=SnapshotManifest::decode(data.manifest(),self.limits).map_err(ioerr)?;
+            return Ok(SnapshotOf::<MetaConfig,SnapshotData>{meta:self.library_meta(&manifest)?,snapshot:SnapshotData::local(data,inner.db.clone())})
+        }
+        let proof_cut=if let Some(captured)=&floor{
+            if captured.session.is_some(){return Err(err("provider session cannot enter physical snapshot selector"))}
+            let context=inner.live_recovery.get().ok_or_else(||err("floor snapshot context missing"))?;
+            let facts=self.floor_facts(inner,context)?.ok_or_else(||err("current recovery floor no longer selectable"))?;
+            if !captured.facts.same_authority(&facts){return Err(err("current floor original role/authority changed after hydration"))}
+            let view=inner.db.read_view().map_err(ioerr)?;
+            let RecoveryGate::Proven(cut)=recovery_floor_guard::selected(&view,Some(&context.placement),self.limits.membership)? else{return Err(err("current floor CAS unavailable"))};
+            if !cut.permits_publish(facts.floor.as_ref().ok_or_else(||err("current floor missing"))?.floor()){return Err(err("new floor publication prohibited during scope recovery"))}
+            cut.floor.backup.require_selected_manifest(data.manifest(),self.limits).map_err(ioerr)?;
+            Some(cut)
+        }else{
+            let view=inner.db.read_view().map_err(ioerr)?;
+            if inner.live_recovery.get().is_some()||!matches!(recovery_floor_guard::selected(&view,None,self.limits.membership)?,RecoveryGate::Diagnostic){
+                return Err(err("unqualified local capture cannot select a physical recovery floor"))
+            }None
+        };
         let raw=data.manifest();
         let manifest=SnapshotManifest::decode(raw,self.limits).map_err(ioerr)?;
         let previous=inner.db.read(Family::HardState,SNAPSHOT_SELECTION_KEY).map_err(ioerr)?;
@@ -517,7 +716,20 @@ impl SnapshotOwner {
             let mut batch=AtomicBatch::new(inner.limits);
             batch.compare(Family::HardState,SNAPSHOT_SELECTION_KEY,previous.as_deref()).map_err(ioerr)?;
             batch.put(Family::HardState,SNAPSHOT_SELECTION_KEY,raw).map_err(ioerr)?;
-            if inner.db.commit(batch).map_err(ioerr)?!=CommitOutcome::Applied{return inner.corrupt("snapshot selection concurrently changed")}
+            let outcome=if let (Some(cut),Some(captured))=(&proof_cut,&floor){
+                cut.compare(&mut batch)?;
+                let clock=&inner.live_recovery.get().ok_or_else(||err("floor selection clock missing"))?.clock;
+                inner.db.commit_checked(batch,||{
+                    let now=clock.now().map_err(|_|meta_storage::GroupError::CommitAdmissionRejected)?;
+                    cut.require_time(now).map_err(|_|meta_storage::GroupError::CommitAdmissionRejected)?;
+                    if now>=captured.facts.expires_at||captured.deadline.check(now,Some(captured.last_observed)).is_err(){return Err(meta_storage::GroupError::CommitAdmissionRejected)}
+                    Ok(())
+                }).map_err(ioerr)?
+            }else{inner.db.commit(batch).map_err(ioerr)?};
+            if outcome!=CommitOutcome::Applied{
+                if proof_cut.is_some(){return Err(err("current recovery floor/membership changed before physical snapshot publication"))}
+                return inner.corrupt("snapshot selection concurrently changed")
+            }
         }
         Ok(SnapshotOf::<MetaConfig,SnapshotData>{meta:self.library_meta(&manifest)?,snapshot:SnapshotData::local(data,inner.db.clone())})
     }
@@ -746,7 +958,8 @@ impl SnapshotOwner {
         }
     }
     fn install(&self,inner:&Inner,expected:&SnapshotMetaOf<MetaConfig>,data:SnapshotData)->io::Result<()>{
-        let(mut data,mut provenance)=data.into_parts();
+        let(mut data,provenance)=data.into_parts();
+        if matches!(&provenance,Provenance::IncomingPending(_)){return Err(err("unqualified external snapshot proof cannot enter selector"))}
         if let Some(horizon)=inner.live.get(){
             if let Some(id)=expected.last_log_id.as_ref(){horizon.check_id(id)?;}
             if let Some(id)=expected.last_membership.log_id().as_ref(){horizon.check_id(id)?;}
@@ -774,8 +987,7 @@ impl SnapshotOwner {
             if existing!=manifest.content{return Err(err("same applied snapshot state content conflict"))}
             let selected_raw=view.read(Family::HardState,SNAPSHOT_SELECTION_KEY).map_err(ioerr)?;
             if selected_raw.as_deref()==Some(raw.as_slice()){
-                let mut final_check=if let Provenance::Incoming(proof)=provenance{
-                    let check=proof.consume(&raw,self.limits)?;
+                let mut final_check=if let Provenance::Incoming(check)=provenance{
                     let mut no_mutation=AtomicBatch::new(inner.limits);
                     let deadline=self.stage_install_grants(&view,&old,&manifest,&check.grants,check.observed_at,&mut no_mutation)?;
                     Some((check,deadline))
@@ -791,13 +1003,12 @@ impl SnapshotOwner {
                 return Ok(())
             }
         }
-        if let Provenance::Incoming(proof)=&mut provenance{
-            // Reject missing/stale local grant before generation allocation,
-            // artifact copy or retired-state collection. Repeat full check at
-            // final selector CAS after actual staging and role revalidation.
-            let(ids,now)=proof.precheck()?;
+        if let Provenance::Incoming(check)=&provenance{
+            // External proof already consumed outside this state gate.
+            // Reject stale local role/grant before allocation; compare the
+            // exact same selected authority in the final physical CAS.
             let mut no_mutation=AtomicBatch::new(inner.limits);
-            self.stage_install_grants(&view,&old,&manifest,ids,now,&mut no_mutation)?;
+            self.stage_install_grants(&view,&old,&manifest,&check.grants,check.observed_at,&mut no_mutation)?;
         }
         drop(view);
         if matches!(&provenance,Provenance::LocalCaptured(_)){return Err(err("local capture is not exact already-selected snapshot replay"))}
@@ -882,7 +1093,8 @@ impl SnapshotOwner {
         // grant/route/anchor/clock, and adds their CAS to the selector batch.
         let mut select=AtomicBatch::new(inner.limits);
         let mut final_check:Option<(FinalGrantCheck,Option<meta_protocol::command_model::InstantValue>)>=match provenance{
-            Provenance::Incoming(proof)=>{let check=proof.consume(&raw,self.limits)?;let deadline=self.stage_install_grants(&view,&old,&manifest,&check.grants,check.observed_at,&mut select)?;self.stage_root_history(&view,&old,next,&manifest,true,&mut select)?;Some((check,deadline))},
+            Provenance::Incoming(check)=>{let deadline=self.stage_install_grants(&view,&old,&manifest,&check.grants,check.observed_at,&mut select)?;self.stage_root_history(&view,&old,next,&manifest,true,&mut select)?;Some((check,deadline))},
+            Provenance::IncomingPending(_)=>return Err(err("unqualified external snapshot proof cannot activate a generation")),
             Provenance::LocalCaptured(_)=>return Err(err("local snapshot cannot activate a new generation")),
             #[cfg(test)] Provenance::Fixture(_)=>{self.require_empty_archive_fixture(&view,next,inner.apply_limits)?;self.stage_fixture_root_history(&view,&old,next,&manifest,inner.apply_limits,&mut select)?;None},
         };
@@ -921,6 +1133,74 @@ impl SnapshotOwner {
     }
 }
 
+/// One exact captured root backup's canonical preflight and subsequent
+/// deterministic command source. Private fields cannot be caller fabricated.
+#[derive(Clone)]
+pub struct RootBackupPlan{
+ facts:super::root_recovery_local::RootCaptureFacts,activation_version:u64,
+ capture:meta_protocol::receipt_archive_model::root_backup::BackupCapture,
+ manifest:Vec<u8>,sequence:u64,release_qualified:bool,
+}
+impl RootBackupPlan{
+ fn new(facts:super::root_recovery_local::RootCaptureFacts,activation_version:u64,raw:&[u8],sha:[u8;32],limits:SnapshotLimits,
+  deadline:super::read_deadline::ReadDeadline)->io::Result<Self>{
+  use meta_protocol::command_model::InstantValue;
+  let micros=|v:InstantValue|i128::from(v.epoch_second)*1_000_000+i128::from(v.nano/1000);
+  let bound=micros(facts.required_horizon).checked_add(micros(deadline.absolute_deadline())-micros(facts.observed_at)).ok_or_else(||err("root backup protection horizon overflow"))?;
+  let required=InstantValue{epoch_second:i64::try_from(bound.div_euclid(1_000_000)).map_err(ioerr)?,nano:u32::try_from(bound.rem_euclid(1_000_000)*1000).map_err(ioerr)?};
+  if required<=facts.required_horizon{return Err(err("root backup operation has no remaining protection margin"))}
+  let capture=meta_protocol::receipt_archive_model::root_backup::BackupCapture::from_manifest(raw,sha,required,limits,&facts.route.cluster_incarnation,&facts.route.group_id).map_err(ioerr)?;
+  let(sequence,_)=capture.preview_target(&facts.transfer,meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Manifest,facts.archive_limits().max_object_bytes).map_err(ioerr)?;
+  Ok(Self{facts,activation_version,capture,manifest:raw.to_vec(),sequence,release_qualified:true})
+ }
+ pub(super) fn resume(facts:super::root_recovery_local::RootCaptureFacts,activation_version:u64,limits:SnapshotLimits,release_qualified:bool)->io::Result<Self>{
+  let a=facts.backup.attempt.as_ref().ok_or_else(||err("original backup active attempt absent"))?;
+  a.capture.require_manifest(&a.canonical_manifest,limits,&facts.route.cluster_incarnation,&facts.route.group_id).map_err(ioerr)?;
+  let capture=a.capture.clone();let manifest=a.canonical_manifest.clone();let sequence=a.sequence;
+  Ok(Self{facts,activation_version,capture,manifest,sequence,release_qualified})
+ }
+ pub fn active(&self)->Option<&meta_protocol::receipt_archive_model::root_backup::RootBackupAttempt>{self.facts.backup.attempt.as_ref()}
+ pub fn release_qualified(&self)->bool{self.release_qualified}
+ pub fn needs_claim(&self)->bool{self.active().is_some_and(|a|a.holder!=self.owner())}
+ pub fn slot(&self,kind:meta_protocol::receipt_archive_model::root_backup::BackupSlotKind,deadline:super::read_deadline::ReadDeadline)->io::Result<crate::node::BackupSlotClaim>{
+  let(sequence,target)=if let Some(a)=self.active(){(a.sequence,match kind{
+    meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Manifest=>a.manifest.target().clone(),
+    meta_protocol::receipt_archive_model::root_backup::BackupSlotKind::Content=>a.content.target().clone()})}
+  else{self.capture.preview_target(&self.facts.transfer,kind,self.facts.archive_limits().max_object_bytes).map_err(ioerr)?};
+  if sequence!=self.sequence{return Err(err("root backup canonical sequence differs"))}
+  Ok(crate::node::BackupSlotClaim{route:self.facts.route.clone(),sequence,kind,target,owner:self.owner(),absolute_deadline:deadline.absolute_deadline()})
+ }
+ pub fn owner(&self)->meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{meta_protocol::receipt_archive_model::transfer::ArchiveAuthority{actor:self.facts.actor.clone(),credential_sha256:self.facts.credential,scoped_role_sha256:self.facts.role_sha256}}
+ pub fn manifest(&self)->&[u8]{&self.manifest}
+ pub fn capture(&self)->&meta_protocol::receipt_archive_model::root_backup::BackupCapture{&self.capture}
+ pub fn sequence(&self)->u64{self.sequence}
+ pub fn group(&self)->&meta_protocol::root_directory_model::GroupDescriptor{&self.facts.group}
+ pub fn expires_at(&self)->meta_protocol::command_model::InstantValue{self.facts.expires_at}
+ pub fn applied(&self)->meta_protocol::storage_model::PersistedLogId{self.facts.applied}
+ pub fn ready_at(&self)->meta_protocol::storage_model::PersistedLogId{self.facts.ready_at}
+ pub fn route(&self)->&meta_protocol::command_model::MetaScopeRoute{&self.facts.route}
+ pub fn archive_limits(&self)->meta_protocol::receipt_archive_model::ArchiveLimits{self.facts.archive_limits()}
+ pub(crate) fn command(&self,action:&meta_protocol::receipt_archive_model::root_backup::RootBackupAction,now:meta_protocol::command_model::InstantValue)->io::Result<meta_protocol::command_model::TypedCommand>{
+  use meta_protocol::receipt_archive_model::control::{ArchiveAction,ArchiveControlCommand};
+  Ok(meta_protocol::command_model::TypedCommand::ArchiveControl(ArchiveControlCommand::new(self.facts.route.clone(),self.activation_version,now,
+    self.facts.archive_root_sha256,self.facts.policy_sha256,&self.owner(),&ArchiveAction::RootBackup(action.clone()),self.facts.archive_limits()).map_err(ioerr)?))
+ }
+}
+pub struct RootRecoveryCapture{source:meta_storage::SnapshotTransferSource,plan:RootBackupPlan,buffer:std::io::Cursor<Vec<u8>>}
+impl RootRecoveryCapture{
+ pub fn plan(&self)->&RootBackupPlan{&self.plan}
+ pub fn expires_at(&self)->meta_protocol::command_model::InstantValue{self.plan.expires_at()}
+}
+impl io::Read for RootRecoveryCapture{
+ fn read(&mut self,out:&mut[u8])->io::Result<usize>{
+  if out.is_empty(){return Ok(0)}
+  if self.buffer.position()==self.buffer.get_ref().len() as u64{
+   let Some((_,chunk))=self.source.next_chunk()?else{return Ok(0)};self.buffer=std::io::Cursor::new(chunk);
+  }
+  self.buffer.read(out)
+ }
+}
+
 pub struct StateMachine{
     core:ApplyCore,
     snapshots:Arc<SnapshotOwner>,
@@ -928,12 +1208,13 @@ pub struct StateMachine{
 pub struct SnapshotBuilder{
     core:ApplyCore,
     snapshots:Arc<SnapshotOwner>,
-    captured:Option<io::Result<PhysicalSnapshot>>,
+    captured:Option<io::Result<CapturedSnapshot>>,
 }
 impl RaftSnapshotBuilder<MetaConfig> for SnapshotBuilder {
     type SnapshotData=SnapshotData;
     async fn build_snapshot(&mut self)->io::Result<SnapshotOf<MetaConfig,SnapshotData>>{
         let data=self.captured.take().ok_or_else(||err("snapshot builder already consumed"))??;
+        if data.floor.is_some(){return Err(err("external floor hydration cannot run inside Raft snapshot builder"))}
         let owner=self.snapshots.clone();
         self.core.run(move|inner|owner.select_built(inner,data)).await
     }
@@ -983,10 +1264,27 @@ fn require_configuration(batch:meta_storage::BatchLimits,entry:meta_protocol::en
             ||a.max_payload_bytes!=b.max_payload_bytes||entry.supported_features!=snapshot.supported_features{
             return Err(err("snapshot and actual entry canonical limits disagree"))
         }
+        // Exact physical floor publication: selected snapshot compare+put,
+        // active generation compare, recovery floor compare, full applied
+        // membership compare, all in the same one sync batch.
+        let selection_key=SNAPSHOT_SELECTION_KEY.len();
+        let manifest_value=max_encoded_envelope_bytes(snapshot.max_manifest_bytes).map_err(ioerr)?;
+        let floor_key=meta_protocol::group_recovery_floor::group_recovery_floor_key(1).map_err(ioerr)?.len();
+        let floor_value=meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().map_err(ioerr)?;
+        let member_key=meta_protocol::state_model::APPLIED_MEMBERSHIP_KEY.len();
+        let member_value=max_encoded_envelope_bytes(snapshot.membership.max_payload_bytes).map_err(ioerr)?;
+        let selector_key=meta_protocol::state_model::ACTIVE_GENERATION_KEY.len();
+        let selector_value=meta_protocol::state_model::encode_active_generation(1).map_err(ioerr)?.len();
+        let floor_publish_total=[selection_key,manifest_value,selection_key,manifest_value,floor_key,floor_value,member_key,member_value,selector_key,selector_value]
+            .into_iter().try_fold(0usize,|n,v|n.checked_add(v)).ok_or_else(||err("floor publication physical capacity overflow"))?;
+        if !batch.covers(5,selection_key.max(floor_key).max(member_key).max(selector_key),manifest_value.max(floor_value).max(member_value).max(selector_value),floor_publish_total){
+            return Err(err("physical batch cannot cover exact recovery floor publication"))
+        }
         let key=snapshot.max_key_bytes.checked_add(9).ok_or_else(||err("snapshot key bound overflow"))?;
         let mut min_value=state_model::max_state_value_bytes().map_err(ioerr)?
             .max(max_encoded_envelope_bytes(apply.max_receipt_bytes).map_err(ioerr)?);
         min_value=min_value.max(max_encoded_envelope_bytes(64*1024).map_err(ioerr)?);
+        if entry.supported_features&meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY!=0{min_value=min_value.max(meta_protocol::receipt_archive_model::root_backup::max_encoded_bytes().map_err(ioerr)?);}
         if worker_enabled{min_value=min_value.max(max_encoded_envelope_bytes(worker_model::MAX_WORKER_STATIC_PAYLOAD).map_err(ioerr)?);}
         let min_key=state_model::max_state_key_bytes().max(if worker_enabled{worker_model::max_worker_key_bytes()}else{0});
         let min_record=min_key.checked_add(min_value).ok_or_else(||err("snapshot record bound overflow"))?;
@@ -1084,13 +1382,13 @@ impl SnapshotReceive{
         }).await.map_err(ioerr)?
     }
     pub(crate) fn receiver(&self)->&SnapshotReceiver{&self.receiver}
-    pub(crate) async fn finish(self,target:meta_protocol::state_model::GroupPlacementIdentity,peer:crate::peer::VerifiedPeer,authority:Arc<dyn SnapshotArchiveAuthority>)->io::Result<SnapshotData>{
+    pub(crate) async fn finish(self,target:meta_protocol::state_model::GroupPlacementIdentity,peer:crate::peer::VerifiedPeer,authority:Arc<dyn SnapshotArchiveAuthority>,deadline:super::read_deadline::ReadDeadline)->io::Result<SnapshotData>{
         use sha2::Digest;
         if self.received!=self.bytes||<[u8;32]>::from(self.digest.finalize())!=self.expected_sha{
             return Err(err("peer snapshot incomplete or raw artifact digest mismatch"))
         }
         let permit=self.receiver.permits.clone().acquire_owned().await.map_err(ioerr)?;
-        tokio::task::spawn_blocking(move||{
+        let (sealed,receiver,owner)=tokio::task::spawn_blocking(move||{
             let _permit=permit;let receiver=self.receiver;receiver.db.check_healthy().map_err(ioerr)?;
             let owner=receiver.owner.clone();
             let sealed=owner.artifacts.seal(self.stage,self.manifest,owner.limits.max_stream_bytes,|file,manifest|{
@@ -1101,14 +1399,43 @@ impl SnapshotReceive{
                 if <[u8;32]>::from(reader.digest.finalize())!=self.expected_sha{return Err(err("sealed raw snapshot artifact digest mismatch"))}
                 Ok(())
             })?;
+            Ok::<_,io::Error>((sealed,receiver,owner))
+        }).await.map_err(ioerr)??;
+        // External provider verification cannot hold a consensus storage
+        // permit while reverse root ReadIndex itself needs that pool.
+        let provider_permit=authority.provider_io_permits().acquire_owned().await.map_err(ioerr)?;
+        let limits=owner.limits;
+        let data=tokio::task::spawn_blocking(move||{
+            let _permit=provider_permit;
             let budget=meta_protocol::receipt_archive_model::snapshot_proof::SnapshotArchiveBudget{max_scopes:owner.grant_scope_capacity,max_hot_records:owner.limits.max_records.min(meta_protocol::receipt_archive_model::snapshot_proof::MAX_HOT_PROOF_ROWS),max_hot_bytes:owner.limits.max_stream_bytes,max_page_reads:owner.limits.max_records.min(meta_protocol::receipt_archive_model::snapshot_proof::MAX_HOT_PROOF_ROWS).checked_mul(257).ok_or_else(||err("snapshot proof global I/O bound overflow"))?,max_page_bytes:owner.limits.max_records.min(meta_protocol::receipt_archive_model::snapshot_proof::MAX_HOT_PROOF_ROWS).checked_mul(257).and_then(|n|n.checked_mul(meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64)).ok_or_else(||err("snapshot proof global bytes overflow"))?};
-            SnapshotData::incoming(sealed,&target,&peer,authority.as_ref(),owner.limits,receiver.apply.max_receipt_bytes,receiver.apply.max_anchors,budget)
-        }).await.map_err(ioerr)?
+            SnapshotData::incoming(sealed,&target,&peer,authority.as_ref(),owner.limits,receiver.apply.max_receipt_bytes,receiver.apply.max_anchors,budget,deadline)
+        }).await.map_err(ioerr)??;
+        // This completes all remote proof and current authority before
+        // PeerIngress invokes actual Raft::install_full_snapshot, never
+        // inside the upstream serialized state worker callback.
+        data.qualify_for_install(limits).await
     }
 }
 /// Retains only a private same-owner startup progress capability across Raft::build.
 pub(crate) struct StartupStateReader(ApplyCore);
 impl StartupStateReader{
+    // Only capacity classification for a narrowly authenticated revoke.
+    // This does not authorize the mutation: Apply repeats actual actor,
+    // expected row revision and current root policy as before.
+    pub(crate) async fn qualified_backup_provider_for_revoke(&self,expected:GroupDb,certificate:[u8;32],revision:u64)->io::Result<bool>{
+        self.0.run(move|inner|{
+            use meta_protocol::root_directory_model::{self,RootActorEnrollment,RootActorRole};
+            if !inner.db.same_instance(&expected){return Err(err("state and log owners differ"))}
+            let view=inner.db.read_view().map_err(ioerr)?;
+            let selected=inner.selected(&view)?;
+            let Some(applied)=selected.applied.0.as_ref().map(log_from_library)else{return Ok(false)};
+            let key=root_directory_model::actor_enrollment_key(selected.generation,certificate).map_err(ioerr)?;
+            let Some(raw)=view.read(Family::State,&key).map_err(ioerr)?else{return Ok(false)};
+            let(rev,actor)=RootActorEnrollment::decode(&raw).map_err(ioerr)?;
+            if rev>applied.index||actor.certificate_sha256!=certificate{return inner.corrupt("root revoke classification original actor key/revision mismatch")}
+            Ok(rev==revision&&actor.active&&actor.role==RootActorRole::BackupProvider)
+        }).await
+    }
     pub(crate) async fn applied_for(&self,expected:GroupDb)->io::Result<Option<LogIdOf<MetaConfig>>>{
         self.0.run(move|inner|{
             if !inner.db.same_instance(&expected){return Err(err("state and log owners differ"))}
@@ -1190,13 +1517,60 @@ impl StartupStateReader{
     }
 }
 impl StateMachine{
+    pub(crate) async fn reopen_root_backup_capture(&self,placement:meta_protocol::state_model::GroupPlacementIdentity,plan:RootBackupPlan,clock:Arc<dyn super::TrustedReadClock>,deadline:super::read_deadline::ReadDeadline,chunk:usize)->io::Result<RootRecoveryCapture>{
+        let owner=self.snapshots.clone();
+        self.core.run(move|inner|{
+            if !plan.release_qualified()||plan.needs_claim(){return Err(err("old backup capture no longer qualifies new physical START"))}
+            let view=inner.db.read_view().map_err(ioerr)?;let selected=inner.selected(&view)?;
+            let now=clock.now()?;deadline.check(now,None).map_err(|_|err("root backup recovery deadline"))?;
+            let current=super::root_recovery_local::read_root_backup_authority(inner,&view,&selected,&placement,plan.facts.credential,now,owner.limits.membership,plan.capture.applied,Some(plan.sequence))?;
+            if current.backup!=plan.facts.backup||!current.can_continue_original_capture(plan.active().ok_or_else(||err("active backup absent"))?){return Err(err("exact original active backup changed before local reopen"))}
+            // Exact canonical persisted manifest only. Missing on a new
+            // leader is an explicit unavailable retained capture, not
+            // permission to capture newer FSM bytes for the old target.
+            let physical=owner.artifacts.open_selected(plan.manifest.clone(),owner.limits.max_stream_bytes,|file,raw|owner.validate_artifact(file,raw,inner.apply_limits).map(|_|()))?;
+            let source=meta_storage::SnapshotTransferSource::prepare(physical,owner.limits.max_stream_bytes,chunk)?;
+            if source.artifact_sha256()!=plan.capture.content_sha256||source.artifact_bytes()!=plan.capture.content_bytes{return Err(err("exact original local capture digest differs"))}
+            Ok(RootRecoveryCapture{source,plan,buffer:std::io::Cursor::new(Vec::new())})
+        }).await
+    }
+    pub(super) async fn capture_root_recovery(&self,placement:meta_protocol::state_model::GroupPlacementIdentity,credential:[u8;32],
+        original:super::root_recovery_local::RootCaptureFacts,clock:Arc<dyn super::TrustedReadClock>,deadline:super::read_deadline::ReadDeadline,
+        chunk:usize)->io::Result<RootRecoveryCapture>{
+        let owner=self.snapshots.clone();
+        self.core.run(move|inner|{
+            let view=inner.db.read_view().map_err(ioerr)?;let selected=inner.selected(&view)?;
+            let now=clock.now()?;
+            deadline.check(now,Some(original.observed_at)).map_err(|_|err("root recovery capture deadline or clock regression"))?;
+            let facts=super::root_recovery_local::read_root_capture_authority(inner,&view,&selected,&placement,credential,now,owner.limits.membership)?;
+            if facts.applied!=original.applied||!original.same_authority(&facts){
+                return Err(err("actual root recovery capture authority or exact applied frontier changed; obtain fresh barrier"))
+            }
+            drop(view);
+            // Same original physical capture method, same ApplyCore gate.
+            // Deliberately never call select_built or any Raft purge.
+            let physical=owner.capture(inner)?;
+            let completed=clock.now()?;
+            deadline.check(completed,Some(facts.observed_at)).map_err(|_|err("root recovery capture completed outside exact authority deadline"))?;
+            if completed>=facts.expires_at{return Err(err("root recovery capture authority expired"))}
+            let manifest=SnapshotManifest::decode(physical.manifest(),owner.limits).map_err(ioerr)?;
+            if manifest.last_applied!=Some(facts.applied){return inner.corrupt("root recovery artifact differs from captured applied frontier")}
+            let source=meta_storage::SnapshotTransferSource::prepare(physical,owner.limits.max_stream_bytes,chunk)?;
+            let raw=inner.db.read_view().map_err(ioerr)?.read(Family::State,&meta_protocol::state_model::route_key(selected.generation,meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE).map_err(ioerr)?).map_err(ioerr)?.ok_or_else(||err("original root capture selected route absent"))?;
+            let(_,route,activation_version)=meta_protocol::state_model::decode_route(&raw).map_err(ioerr)?;
+            if route!=facts.route{return inner.corrupt("root capture exact activated route differs")}
+            let plan=RootBackupPlan::new(facts,activation_version,source.manifest(),source.artifact_sha256(),owner.limits,deadline)?;
+            Ok(RootRecoveryCapture{source,plan,buffer:std::io::Cursor::new(Vec::new())})
+        }).await
+    }
     pub(crate) async fn snapshot_receiver(&self,max_chunk:u64)->io::Result<SnapshotReceiver>{
         if max_chunk==0||max_chunk>self.snapshots.limits.max_stream_bytes{return Err(err("invalid live snapshot chunk limit"))}
         let (db,apply)=self.core.run(|inner|Ok((inner.db.clone(),inner.apply_limits))).await?;
         Ok(SnapshotReceiver{owner:self.snapshots.clone(),core:self.core.clone(),db,apply,permits:self.core.host_permits(),max_chunk})
     }
     pub(crate) fn startup_reader(&self)->StartupStateReader{StartupStateReader(self.core.clone())}
-    pub(crate) async fn arm_live(&self,expected:GroupDb,horizon:crate::live_horizon::LiveHorizon)->io::Result<()>{
+    pub(crate) async fn arm_live(&self,expected:GroupDb,horizon:crate::live_horizon::LiveHorizon,
+        recovery:crate::recovery_floor_guard::GroupRecoveryRuntime)->io::Result<()>{
         let owner=self.snapshots.clone();
         self.core.run(move|inner|{
             if !inner.db.same_instance(&expected){return Err(err("state and log owners differ"))}
@@ -1208,6 +1582,8 @@ impl StateMachine{
                 if let Some(id)=snapshot.meta.last_log_id.as_ref(){horizon.check_id(id)?;}
                 if let Some(id)=snapshot.meta.last_membership.log_id().as_ref(){horizon.check_id(id)?;}
             }
+            if recovery.placement!=owner.placement||recovery.recovery_timeout.is_zero(){return Err(err("live state recovery context differs from actual placement"))}
+            inner.live_recovery.set(recovery).map_err(|_|err("live state recovery context already armed"))?;
             inner.live.set(horizon).map_err(|_|err("live Raft state horizon already armed"))
         }).await
     }
@@ -1362,24 +1738,46 @@ impl StateMachine{
             Ok(records)
         }).await
     }
-    // Initial signed root cannot compact until every exact original voter
-    // has applied genesis and the same original marker records release.
-    async fn root_snapshot_allowed(&self)->io::Result<bool>{
-        self.core.run(|inner|{
-            let view=inner.db.read_view().map_err(ioerr)?;
-            let Some(raw)=view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(ioerr)? else{return Ok(true)};
-            let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(ioerr)?;
-            Ok(marker.retention_released.is_some())
-        }).await
-    }
-    async fn builder(&self)->SnapshotBuilder{
+    /// Called by host outside the OpenRaft state-worker. The first actual
+    /// with_state_machine call only obtains a local immutable plan.
+    pub(crate) async fn plan_floor_hydration(&self,deadline:ReadDeadline)->io::Result<Option<FloorHydrationPlan>>{
         let owner=self.snapshots.clone();
-        let captured=match self.root_snapshot_allowed().await{
-            Ok(true)=>self.core.run(move|inner|owner.capture(inner)).await,
-            Ok(false)=>Err(err("initial root all-voter genesis retention barrier")),
-            Err(error)=>Err(error),
-        };
-        SnapshotBuilder{core:self.core.clone(),snapshots:self.snapshots.clone(),captured:Some(captured)}
+        let plan=self.core.run(move|inner|{
+            if inner.live_recovery.get().is_none(){return Err(err("floor hydration requires actual running host owner"))}
+            owner.plan_capture(inner,false)
+        }).await?;
+        match plan{
+            CapturePlan::Floor{context,facts,apply}=>{
+                let configured=tokio::time::Instant::now().checked_add(context.recovery_timeout).ok_or_else(||err("configured live recovery deadline overflow"))?;
+                let deadline=ReadDeadline{end:deadline.end.min(configured),..deadline};
+                Ok(Some(FloorHydrationPlan{owner:self.snapshots.clone(),context,facts,apply,deadline}))
+            },
+            CapturePlan::Held=>Ok(None),
+        }
+    }
+    pub(crate) async fn publish_floor_hydration(&self,prepared:PreparedFloorArtifact)->io::Result<()>{
+        if !Arc::ptr_eq(&self.snapshots,&prepared.owner){return Err(err("floor artifact belongs to another actual state owner"))}
+        let PreparedFloorArtifact{owner,capture}=prepared;
+        self.core.run(move|inner|owner.select_built(inner,capture).map(|_|())).await
+    }
+    async fn builder(&self,_force:bool)->io::Result<Option<SnapshotBuilder>>{
+        let owner=self.snapshots.clone();
+        let capture=self.core.run(move|inner|{
+            if let Some(context)=inner.live_recovery.get(){
+                let Some(facts)=owner.floor_facts(inner,context)?else{return Ok(None)};
+                let Some(floor)=facts.floor.as_ref()else{return Ok(None)};
+                let Some(current)=owner.selected_snapshot(inner)?else{return Ok(None)};
+                if floor.backup.require_selected_manifest(current.snapshot.manifest(),owner.limits).is_err(){return Ok(None)}
+                let (data,_)=current.snapshot.into_parts();
+                return Ok(Some(CapturedSnapshot{data,floor:None,already_selected:true}))
+            }
+            let view=inner.db.read_view().map_err(ioerr)?;
+            match recovery_floor_guard::selected(&view,None,owner.limits.membership)?{
+                RecoveryGate::Diagnostic=>{drop(view);Ok(Some(CapturedSnapshot{data:owner.capture(inner)?,floor:None,already_selected:false}))},
+                _=>Ok(None),
+            }
+        }).await?;
+        Ok(capture.map(|data|SnapshotBuilder{core:self.core.clone(),snapshots:self.snapshots.clone(),captured:Some(Ok(data))}))
     }
 }
 impl RaftStateMachine<MetaConfig> for StateMachine{
@@ -1392,14 +1790,22 @@ impl RaftStateMachine<MetaConfig> for StateMachine{
     where Strm:Stream<Item=Result<EntryResponder<MetaConfig>,io::Error>>+Unpin+OptionalSend{
         self.core.apply(entries).await
     }
-    async fn try_create_snapshot_builder(&mut self,_force:bool)->Option<Self::SnapshotBuilder>{
-        match self.root_snapshot_allowed().await{
-            Ok(false)=>None,
-            Ok(true)=>Some(self.builder().await),
-            Err(error)=>Some(SnapshotBuilder{core:self.core.clone(),snapshots:self.snapshots.clone(),captured:Some(Err(error))}),
+    async fn try_create_snapshot_builder(&mut self,force:bool)->Option<Self::SnapshotBuilder>{
+        match self.builder(force).await{
+            Ok(builder)=>builder,
+            // Actual provider/floor currently unavailable must not create a
+            // fake selected snapshot. Keep logs retained until legitimate
+            // recovery qualification; a forced request returns exact error.
+            Err(error)=>if force{Some(SnapshotBuilder{core:self.core.clone(),snapshots:self.snapshots.clone(),captured:Some(Err(error))})}else{None},
         }
     }
-    async fn get_snapshot_builder(&mut self)->Self::SnapshotBuilder{self.builder().await}
+    async fn get_snapshot_builder(&mut self)->Self::SnapshotBuilder{
+        match self.builder(true).await{
+            Ok(Some(builder))=>builder,
+            Ok(None)=>SnapshotBuilder{core:self.core.clone(),snapshots:self.snapshots.clone(),captured:Some(Err(err("actual group recovery floor not qualified for snapshot selection")))},
+            Err(error)=>SnapshotBuilder{core:self.core.clone(),snapshots:self.snapshots.clone(),captured:Some(Err(error))},
+        }
+    }
     async fn install_snapshot(&mut self,meta:&SnapshotMetaOf<MetaConfig>,data:Self::SnapshotData)->io::Result<()>{
         let owner=self.snapshots.clone();let meta=meta.clone();
         self.core.run(move|inner|owner.install(inner,&meta,data)).await

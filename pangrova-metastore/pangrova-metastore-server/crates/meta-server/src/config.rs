@@ -20,15 +20,27 @@ fn finite(ms:u64)->io::Result<Duration>{
 }
 fn nonzero(v:usize)->io::Result<usize>{if v==0{return Err(invalid("zero host/group quota"))}Ok(v)}
 pub struct ValidatedHost{
+    user_listener:Option<crate::runtime::UserListenerConfig>,
+    pub(crate) backup_provider:crate::root_provider_assembly::ProviderConfig,
     pub(crate) peer_bind:SocketAddr,pub(crate) tls:PeerTlsMaterial,
     pub(crate) groups:Vec<ValidatedGroup>,pub(crate) max_groups:usize,
     pub(crate) blocking_workers:usize,pub(crate) peer_requests:usize,pub(crate) max_per_connection:usize,
     pub(crate) connect:Duration,pub(crate) peer_rpc:Duration,pub(crate) startup:Duration,pub(crate) shutdown:Duration,
+    pub(crate) recovery_operation:Duration,pub(crate) ack_persistence:Duration,pub(crate) peer_recovery_requests:usize,pub(crate) peer_role_requests:usize,pub(crate) provider_io_workers:usize,
+}
+impl ValidatedHost{
+    pub fn startup_timeout(&self)->Duration{self.startup}
+    pub fn shutdown_timeout(&self)->Duration{self.shutdown}
+    pub fn recovery_timeout(&self)->Duration{self.recovery_operation}
+    pub fn take_user_listener(&mut self)->io::Result<crate::runtime::UserListenerConfig>{
+        self.user_listener.take().ok_or_else(||invalid("operator user listener already consumed"))
+    }
 }
 pub(crate) struct PeerTlsMaterial{pub ca:Vec<u8>,pub certificate:Vec<u8>,pub key:Vec<u8>}
 pub(crate) struct ValidatedGroup{pub placement:GroupPlacementIdentity,pub directory:GroupDirectory,pub storage:GroupStorageConfig,pub raft:Arc<Config>}
 
 impl OperatorConfig{
+    pub fn decode_identity_hex(text:&str)->io::Result<Vec<u8>>{hex(text)}
     pub fn load(path:&Path)->io::Result<Self>{Self::parse(&read_local(path,CONFIG_MAX,false)?)}
     pub fn validate(self)->io::Result<ValidatedHost>{
         let cluster=hex(&self.cluster_incarnation_hex)?;
@@ -36,7 +48,7 @@ impl OperatorConfig{
         if self.groups.is_empty()||self.groups.len()>nonzero(host.max_groups)?||self.peer_bind.port()==0{
             return Err(invalid("empty/oversized local group roster or zero peer endpoint"))
         }
-        for permits in [host.blocking_workers,host.peer_requests,host.max_per_connection]{
+        for permits in [host.blocking_workers,host.peer_requests,host.max_per_connection,host.peer_recovery_requests,host.peer_role_requests,host.provider_io_workers]{
             if nonzero(permits)?>Semaphore::MAX_PERMITS{return Err(invalid("host quota exceeds actual semaphore limit"))}
         }
         if host.max_per_connection>host.peer_requests{return Err(invalid("per-connection quota exceeds host peer quota"))}
@@ -68,15 +80,44 @@ impl OperatorConfig{
         // Host configured admission is conservative charged payload, not a
         // promise about exact process RSS/allocator or RocksDB cache memory.
         // Use the actual hard canonical frame cap, including snapshot/header.
-        let peer_bytes=host.peer_requests.checked_mul(meta_protocol::rpc::canonical_codec::MAX_WIRE_BYTES)
+        let peer_bytes=host.peer_requests.checked_add(host.peer_recovery_requests).and_then(|n|n.checked_mul(meta_protocol::rpc::canonical_codec::MAX_WIRE_BYTES))
+            .and_then(|n|n.checked_add(host.peer_role_requests.checked_mul(16*1024)?)).and_then(|n|n.checked_add(host.provider_io_workers.checked_mul(3*1024*1024+64*1024)?))
             .ok_or_else(||invalid("host peer buffered payload bound overflow"))?;
         buffered=buffered.checked_add(peer_bytes).ok_or_else(||invalid("host buffered payload bound overflow"))?;
+        let user=&self.user_listener;
+        if user.bind.port()==0||user.bind.port()==self.peer_bind.port()||user.requests==0||
+            user.requests>Semaphore::MAX_PERMITS||user.admin_requests==0||user.admin_requests>Semaphore::MAX_PERMITS||user.provider_control_requests==0||user.provider_control_requests>Semaphore::MAX_PERMITS||user.per_connection==0||user.per_connection>user.requests||
+            user.tls.certificate_pem==self.tls.certificate_pem||user.tls.private_key_pem==self.tls.private_key_pem{
+            return Err(invalid("distinct bounded user/peer listener required"))
+        }
+        let user_bytes=user.requests.checked_add(user.admin_requests).and_then(|n|n.checked_add(user.provider_control_requests)).and_then(|n|n.checked_mul(16*1024)).ok_or_else(||invalid("user buffer quota overflow"))?;
+        buffered=buffered.checked_add(user_bytes).ok_or_else(||invalid("host combined buffered payload quota overflow"))?;
         if queue_slots>host.max_raft_queue_slots||buffered>host.max_buffered_payload_bytes{
             return Err(invalid("aggregate group/peer resource reservation exceeds host budget"))
         }
         let tls=PeerTlsMaterial{ca:read_local(&self.tls.ca_pem,TLS_FILE_MAX,false)?,
             certificate:read_local(&self.tls.certificate_pem,TLS_FILE_MAX,false)?,key:read_local(&self.tls.private_key_pem,TLS_FILE_MAX,true)?};
-        Ok(ValidatedHost{peer_bind:self.peer_bind,tls,groups,max_groups:host.max_groups,
+        let user_tls=PeerTlsMaterial{ca:read_local(&user.tls.ca_pem,TLS_FILE_MAX,false)?,
+            certificate:read_local(&user.tls.certificate_pem,TLS_FILE_MAX,false)?,
+            key:read_local(&user.tls.private_key_pem,TLS_FILE_MAX,true)?};
+        if user_tls.certificate==tls.certificate||user_tls.key==tls.key{return Err(invalid("separate actual user/peer TLS identity required"))}
+        let user_listener=crate::runtime::UserListenerConfig{bind:user.bind,tls:user_tls,max_groups:host.max_groups,
+            requests:user.requests,admin_requests:user.admin_requests,provider_control_requests:user.provider_control_requests,per_connection:user.per_connection,max_message_bytes_total:user_bytes,startup:finite(host.startup_ms)?};
+        let p=self.backup_provider;
+        let cert:[u8;32]=hex(&p.certificate_sha256_hex)?.try_into().map_err(|_|invalid("exact provider SHA-256"))?;
+        if cert==[0;32]||p.https_uri.len()>512||p.dns_name.is_empty()||p.dns_name.len()>253{return Err(invalid("invalid fixed original provider endpoint"))}
+        let endpoint=tonic::transport::Endpoint::from_shared(p.https_uri.clone()).map_err(|_|invalid("invalid fixed original provider endpoint"))?;
+        if endpoint.uri().scheme_str()!=Some("https")||endpoint.uri().host()!=Some(p.dns_name.as_str())||endpoint.uri().path()!="/"||
+            endpoint.uri().query().is_some()||endpoint.uri().authority().is_none_or(|v|v.as_str().contains('@')){return Err(invalid("invalid fixed original provider HTTPS authority"))}
+        let provider_tls=PeerTlsMaterial{ca:read_local(&p.ca_pem,TLS_FILE_MAX,false)?,certificate:read_local(&p.admin_certificate_pem,TLS_FILE_MAX,false)?,
+             key:read_local(&p.admin_private_key_pem,TLS_FILE_MAX,true)?};
+        if provider_tls.certificate==tls.certificate||provider_tls.key==tls.key||provider_tls.certificate==user_listener.tls.certificate||provider_tls.key==user_listener.tls.key{
+            return Err(invalid("separate actual original backup admin TLS credential required"))
+        }
+        let backup_provider=crate::root_provider_assembly::ProviderConfig{https:p.https_uri,dns:p.dns_name,certificate:cert,admin:provider_tls};
+        let recovery_operation=finite(host.recovery_operation_ms)?;let ack_persistence=finite(host.ack_persistence_ms)?;
+        if recovery_operation<=finite(host.peer_rpc_ms)?||ack_persistence>recovery_operation{return Err(invalid("invalid recovery/ACK duration relative to ordinary peer bound"))}
+        Ok(ValidatedHost{user_listener:Some(user_listener),backup_provider,recovery_operation,ack_persistence,peer_recovery_requests:host.peer_recovery_requests,peer_role_requests:host.peer_role_requests,provider_io_workers:host.provider_io_workers,peer_bind:self.peer_bind,tls,groups,max_groups:host.max_groups,
             blocking_workers:host.blocking_workers,peer_requests:host.peer_requests,max_per_connection:host.max_per_connection,
             connect:finite(host.connect_ms)?,peer_rpc:finite(host.peer_rpc_ms)?,startup:finite(host.startup_ms)?,shutdown:finite(host.shutdown_ms)?})
     }
@@ -135,6 +176,14 @@ mod tests{
             options.open(&path).unwrap().write_all(b"local config bytes only").unwrap();
             fixture["tls"][field]=serde_json::json!(path);
         }
+        for (section,field,name) in [
+            ("user_listener","ca_pem","user-ca.pem"),("user_listener","certificate_pem","user-cert.pem"),("user_listener","private_key_pem","user-key.pem"),
+            ("backup_provider","ca_pem","provider-ca.pem"),("backup_provider","admin_certificate_pem","backup-admin-cert.pem"),("backup_provider","admin_private_key_pem","backup-admin-key.pem")]{
+            let path=root.join(name);let mut options=fs::OpenOptions::new();options.write(true).create_new(true);
+            #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
+            options.open(&path).unwrap().write_all(name.as_bytes()).unwrap();
+            if section=="user_listener"{fixture[section]["tls"][field]=serde_json::json!(path)}else{fixture[section][field]=serde_json::json!(path)}
+        }
         let validate=|value:&serde_json::Value|OperatorConfig::parse(&serde_json::to_vec(value).unwrap()).unwrap().validate();
         let valid=validate(&fixture).unwrap();
         assert_eq!(valid.groups.len(),1);assert_eq!(valid.groups[0].placement.node_id,0);
@@ -145,7 +194,7 @@ mod tests{
         assert!(validate(&low).is_err());
         let mut large=fixture.clone();large["groups"][0]["raft"]["max_payload_entries"]=serde_json::json!(100);
         assert!(validate(&large).is_err());
-        for name in ["ca.pem","cert.pem","key.pem"]{fs::remove_file(root.join(name)).unwrap();}
+        for name in ["ca.pem","cert.pem","key.pem","user-ca.pem","user-cert.pem","user-key.pem","provider-ca.pem","backup-admin-cert.pem","backup-admin-key.pem"]{fs::remove_file(root.join(name)).unwrap();}
         fs::remove_dir(root).unwrap();
     }
 }

@@ -236,9 +236,10 @@ impl ArtifactStore {
     /// current selection and active generation have been verified. Never
     /// unlink a selected artifact or a file with a live SnapshotData handle.
     /// Previous interrupted incoming files are not current authority.
-    pub fn collect_unselected(&self,selected:Option<&[u8]>,maximum:usize)->io::Result<usize>{
+    pub fn collect_unselected(&self,protected:&[&[u8]],maximum:usize)->io::Result<usize>{
         Root::validate(&self.root.path)?;
-        let selected_path=selected.map(|manifest|self.root.artifact_path(manifest));
+        if protected.len()>2{return Err(invalid("snapshot exact durable protected artifact roster bound"))}
+        let protected_paths:Vec<_>=protected.iter().map(|manifest|self.root.artifact_path(manifest)).collect();
         let mut registry=self.registry.lock().map_err(|_|invalid("snapshot artifact registry poisoned"))?;
         let mut removed=0usize;let mut visited=0usize;
         for row in fs::read_dir(&self.root.path)?{
@@ -250,7 +251,7 @@ impl ArtifactStore {
             let name=row.file_name();let name=name.to_str().ok_or_else(||invalid("unknown snapshot artifact name"))?;
             let(immutable,incoming)=artifact_kinds(name);
             if !immutable&&!incoming{return Err(invalid("unknown non-owned snapshot artifact; preserve"))}
-            if selected_path.as_ref()==Some(&path)||registry.artifacts.get(&path).and_then(Weak::upgrade).is_some()||registry.stages.get(&path).is_some_and(|r|r.lease.strong_count()>0){continue}
+            if protected_paths.contains(&path)||registry.artifacts.get(&path).and_then(Weak::upgrade).is_some()||registry.stages.get(&path).is_some_and(|r|r.lease.strong_count()>0){continue}
             if removed<maximum{
                 fs::remove_file(&path)?;
                 registry.artifacts.remove(&path);registry.stages.remove(&path);
@@ -258,7 +259,7 @@ impl ArtifactStore {
             }
         }
         if removed>0{self.root.sync()?}
-        registry.artifacts.retain(|path,weak|weak.strong_count()>0||selected_path.as_ref()==Some(path));
+        registry.artifacts.retain(|path,weak|weak.strong_count()>0||protected_paths.contains(path));
         registry.stages.retain(|_,r|r.lease.strong_count()>0);
         Ok(removed)
     }
@@ -361,11 +362,11 @@ mod tests{
         assert!(store.open_selected(b"exact".to_vec(),64,verify).is_ok());
         assert!(store.open_selected(b"unknown".to_vec(),64,verify).is_err());
         assert!(store.new_stage(1024).is_err());
-        assert!(store.collect_unselected(None,8).unwrap()>0); // known failed incoming only
+        assert!(store.collect_unselected(&[],8).unwrap()>0); // known failed incoming only
         assert!(store.open_selected(b"exact".to_vec(),64,verify).is_ok());
-        assert_eq!(store.collect_unselected(Some(b"exact"),8).unwrap(),0);
+        assert_eq!(store.collect_unselected(&[b"exact"],8).unwrap(),0);
         drop(artifact);
-        assert_eq!(store.collect_unselected(None,8).unwrap(),1);
+        assert_eq!(store.collect_unselected(&[],8).unwrap(),1);
         assert!(store.open_selected(b"exact".to_vec(),64,verify).is_err());
         drop(store);
         // Remove only files created inside this exact fresh disposable fixture.
@@ -392,7 +393,7 @@ mod tests{
         gate.wait();
         assert!(store.new_stage(1).is_err()); // actual 7 bytes != reserved128
         assert_eq!(store.collect_abandoned_stages().unwrap(),0);
-        assert_eq!(store.collect_unselected(None,4).unwrap(),0);
+        assert_eq!(store.collect_unselected(&[],4).unwrap(),0);
         gate.wait();worker.join().unwrap();
         let count=fs::read_dir(&root).unwrap().count();assert_eq!(count,1);
         drop(store);
@@ -407,8 +408,8 @@ mod tests{
         let data=store.seal(stage,b"exact".to_vec(),64,verify).unwrap();
         assert!(store.owns(&data).unwrap());
         assert_eq!(store.collect_abandoned_stages().unwrap(),0);
-        assert_eq!(store.collect_unselected(None,4).unwrap(),0);
-        drop(data);assert_eq!(store.collect_unselected(None,4).unwrap(),1);
+        assert_eq!(store.collect_unselected(&[],4).unwrap(),0);
+        drop(data);assert_eq!(store.collect_unselected(&[],4).unwrap(),1);
         fs::remove_dir(root).unwrap();
     }
 
@@ -427,13 +428,43 @@ mod tests{
         }).unwrap();
         assert_eq!(store.new_stage(64).err().unwrap().kind(),io::ErrorKind::StorageFull);
         assert_eq!(store.collect_abandoned_stages().unwrap(),0);
-        assert_eq!(store.collect_unselected(None,4).unwrap(),0); // live
+        assert_eq!(store.collect_unselected(&[],4).unwrap(),0); // live
         drop(data);
         assert_eq!(store.collect_abandoned_stages().unwrap(),0); // never immutable
-        assert_eq!(store.collect_unselected(Some(b"exact"),4).unwrap(),0); // selected
-        assert_eq!(store.collect_unselected(None,4).unwrap(),1); // exact unselected
+        assert_eq!(store.collect_unselected(&[b"exact"],4).unwrap(),0); // selected
+        assert_eq!(store.collect_unselected(&[],4).unwrap(),1); // exact unselected
         let next=store.new_stage(64).unwrap();drop(next);
         assert_eq!(store.collect_abandoned_stages().unwrap(),1);
+        fs::remove_dir(root).unwrap();
+    }
+    #[test] fn durable_active_capture_and_selected_snapshot_both_survive_gc_and_reopen(){
+        let root=std::env::temp_dir().join(format!("snapshot-active-capture-{}",std::process::id()));
+        let mut dir=fs::DirBuilder::new();
+        #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;dir.mode(0o700);}
+        dir.create(&root).unwrap();let root=fs::canonicalize(root).unwrap();
+        let verify=|file:&mut File,manifest:&[u8]|{
+            use std::io::Read;
+            let mut bytes=Vec::new();file.seek(SeekFrom::Start(0))?;file.read_to_end(&mut bytes)?;
+            if bytes!=manifest{return Err(invalid("fixture exact immutable bytes differ"))}Ok(())
+        };
+        {
+            let store=ArtifactStore::open_owned(&root,6,512).unwrap();
+            for raw in [b"selected".as_slice(),b"active-capture",b"orphan"]{
+                let mut stage=store.new_stage(64).unwrap();stage.writer().write_all(raw).unwrap();
+                drop(store.seal(stage,raw.to_vec(),64,verify).unwrap());
+            }
+        }
+        let store=ArtifactStore::open_owned(&root,6,512).unwrap();
+        assert_eq!(store.collect_unselected(&[b"selected",b"active-capture"],6).unwrap(),1);
+        assert!(store.open_selected(b"orphan".to_vec(),64,verify).is_err());
+        let selected=store.open_selected(b"selected".to_vec(),64,verify).unwrap();
+        let active=store.open_selected(b"active-capture".to_vec(),64,verify).unwrap();
+        assert_eq!(store.collect_unselected(&[b"selected"],6).unwrap(),0); // still live
+        drop(active);
+        assert_eq!(store.collect_unselected(&[b"selected"],6).unwrap(),1);
+        assert!(store.open_selected(b"active-capture".to_vec(),64,verify).is_err());
+        drop(selected);
+        assert_eq!(store.collect_unselected(&[],6).unwrap(),1);
         fs::remove_dir(root).unwrap();
     }
     #[test] fn actual_process_interrupted_stage_reopen(){
@@ -468,7 +499,7 @@ mod tests{
         assert!(store.new_stage(64).is_err()); // uncertain abandoned bytes counted
         assert_eq!(store.collect_abandoned_stages().unwrap(),1);
         let stage=store.new_stage(64).unwrap();drop(stage);
-        assert_eq!(store.collect_unselected(None,4).unwrap(),1);
+        assert_eq!(store.collect_unselected(&[],4).unwrap(),1);
         fs::remove_dir(root).unwrap();
     }
 

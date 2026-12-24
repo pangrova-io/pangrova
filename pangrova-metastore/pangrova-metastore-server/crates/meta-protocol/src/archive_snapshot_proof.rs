@@ -119,7 +119,7 @@ pub fn verify_hot_archive_disjoint<R:Read+Seek,P:AuthorizedSnapshotArchiveReader
   if root.scope_id!=*id||policy.scope_id!=*id||transfer.scope_id!=*id||transfer.cluster_incarnation!=cluster||scope.count!=current.used_count||scope.bytes!=current.used_bytes{return Err(invalid("snapshot archive scope or complete hot roster mismatch"))}
   if let Some(index)=&root.index{transfer.namespace.require_index_ref(cluster,id,transfer.prior_committed_sequence().map_err(err)?,&index.object,limits.max_object_bytes).map_err(err)?;}
   let commitment=root.commitment(limits).map_err(err)?;
-  if transfer.active.as_ref().is_some_and(|a|a.root_commitment!=commitment){return Err(invalid("snapshot current archive transfer differs from root"))}
+  if transfer.active.receipt().is_some_and(|a|a.root_commitment!=commitment){return Err(invalid("snapshot current archive transfer differs from root"))}
   provider.require_current_scope(route,root,manifest_sha256,last.ok_or_else(||invalid("scope has no full applied boundary"))?).map_err(err)?;
   digest.update((id.len() as u64).to_be_bytes());digest.update(id);digest.update(commitment);digest.update(scope.count.to_be_bytes());digest.update(scope.bytes.to_be_bytes());
  }

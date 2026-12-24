@@ -68,14 +68,19 @@ impl ArchiveGenesis{
  pub fn new(cluster:Vec<u8>,scope:Vec<u8>,namespace:super::transfer::ArchiveNamespace,clock:InstantValue,min_hot_replay_millis:u64,min_archive_protection_millis:u64,max_object_bytes:u64,max_leaf_bytes:u32)->Result<Self,CodecError>{
   let root=ArchiveRoot::empty(scope.clone())?;
   let retention=ArchiveRetentionPolicy{scope_id:scope.clone(),safe_through_revision:0,safe_before:retention_cutoff(clock,min_hot_replay_millis)?,max_object_bytes,max_leaf_bytes,min_hot_replay_millis,min_archive_protection_millis};
-  retention.payload()?;let transfer=super::transfer::ArchiveTransferState{cluster_incarnation:cluster,scope_id:scope,namespace,highwater:0,active:None};transfer.encode(0,max_object_bytes)?;let barrier=ArchiveSafetyBarrier{scope_id:root.scope_id.clone(),epoch:0,verified:None};barrier.encode(0,max_object_bytes)?;Ok(Self{root,retention,transfer,barrier})
+  retention.payload()?;let transfer=super::transfer::ArchiveTransferState{cluster_incarnation:cluster,scope_id:scope,namespace,highwater:0,active:crate::receipt_archive_model::transfer::ArchiveActiveTransfer::Idle};transfer.encode(0,max_object_bytes)?;let barrier=ArchiveSafetyBarrier{scope_id:root.scope_id.clone(),epoch:0,verified:None};barrier.encode(0,max_object_bytes)?;Ok(Self{root,retention,transfer,barrier})
  }
  /// Canonical explicit empty-root proof for the actually selected genesis.
  /// Caller must first obtain exact committed root/current authorization.
  pub fn empty_evidence(&self,budget:&ReceiptBudget)->Result<ArchiveAdmissionEvidence,CodecError>{
-  if self.root.count!=0||self.root.index.is_some(){return Err(CodecError::Inconsistent)}let limits=self.retention.limits(budget)?;
-  ArchiveAdmissionEvidence::from_proof(&ArchiveAdmissionProof{membership:ArchiveLookupProof{expected_root:self.root.commitment(limits)?,path:Proof::for_empty_tree(DOMAIN),leaf:None},archived_receipt_bytes:None},limits)
+  self.root.empty_admission_evidence(self.retention.limits(budget)?)
  }
+}
+impl ArchiveRoot{
+ /// Exact proof only for a caller's already selected, committed empty root.
+ /// A nonempty root requires actual authenticated immutable provider proof;
+ /// this helper never manufactures an empty root from missing state.
+ pub fn empty_admission_evidence(&self,limits:ArchiveLimits)->Result<ArchiveAdmissionEvidence,CodecError>{if self.count!=0||self.index.is_some(){return Err(CodecError::Inconsistent)}ArchiveAdmissionEvidence::from_proof(&ArchiveAdmissionProof{membership:ArchiveLookupProof{expected_root:self.commitment(limits)?,path:Proof::for_empty_tree(DOMAIN),leaf:None},archived_receipt_bytes:None},limits)}
 }
 #[derive(Clone,Debug)]
 pub struct ArchiveAdmissionProof{pub membership:ArchiveLookupProof,pub archived_receipt_bytes:Option<Vec<u8>>}
@@ -144,12 +149,14 @@ pub enum AdmissionDecision{ExactReplay(OperationReceipt),Conflict,NotAdmittedUna
 pub fn resolve_admission(root:&ArchiveRoot,scope:&[u8],operation:&[u8],kind:ReceiptKind,intent_sha256:Hash,
     hot_receipt:Option<&[u8]>,archive:Option<&ArchiveAdmissionProof>,limits:ArchiveLimits)->Result<AdmissionDecision,CodecError>{
  if root.scope_id!=scope{return Err(CodecError::Inconsistent)}root.commitment(limits)?;
- if kind==ReceiptKind::RootActor&&scope!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}
+ if kind==ReceiptKind::CoordinatorMembership&&scope!=crate::coordinator_model::COORDINATOR_REGISTRY_SCOPE{return Err(CodecError::Inconsistent)}
+ if matches!(kind,ReceiptKind::RootActor|ReceiptKind::RootScope|ReceiptKind::RootRecoveryAnchor)&&scope!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}
  if kind==ReceiptKind::Worker{crate::worker_model::require_worker_registry_scope(scope)?;}
  if let Some(bytes)=hot_receipt{
   let receipt=decode_operation_receipt(bytes,limits.max_receipt_payload,limits.max_roster_anchors)?;
   if receipt.operation_id()?!=operation||receipt.encode(limits.max_receipt_payload)?!=bytes{return Err(CodecError::Inconsistent)}
-  if matches!(&receipt,OperationReceipt::RootActor(_))&&scope!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}
+  if matches!(&receipt,OperationReceipt::CoordinatorMembership(_))&&scope!=crate::coordinator_model::COORDINATOR_REGISTRY_SCOPE{return Err(CodecError::Inconsistent)}
+  if matches!(&receipt,OperationReceipt::RootActor(_)|OperationReceipt::RootScope(_)|OperationReceipt::RootRecoveryAnchor(_))&&scope!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}
   if let OperationReceipt::Worker(_)=receipt{crate::worker_model::require_worker_registry_scope(scope)?;}
   if receipt.intent_sha256()?!=intent_sha256{return Ok(AdmissionDecision::Conflict)}
   if ReceiptKind::of(&receipt)!=kind{return Err(CodecError::Inconsistent)}return Ok(AdmissionDecision::ExactReplay(receipt));
@@ -186,7 +193,7 @@ pub fn plan_terminal_retirement(input:RetirementInput<'_>,revision:u64)->Result<
   ||policy.safe_through_revision>current_applied.index||policy.safe_before>committed_clock||leaf.applied_revision>policy.safe_through_revision
   ||leaf.absolute_deadline>=policy.safe_before{return Err(CodecError::Inconsistent)}
  let actual=leaf.verify_receipt_bytes(exact_hot_receipt,limits)?;
- match actual{OperationReceipt::Renewal(_)|OperationReceipt::Worker(_)=>(),OperationReceipt::RootActor(_)=>return Err(CodecError::Inconsistent)}
+ match actual{OperationReceipt::Renewal(_)|OperationReceipt::Worker(_)=>(),OperationReceipt::RootActor(_)|OperationReceipt::RootScope(_)|OperationReceipt::CoordinatorMembership(_)|OperationReceipt::RootRecoveryAnchor(_)=>return Err(CodecError::Inconsistent)}
  // Pure exact byte parity with the physically verified original chunk.
  // A leaf/range digest alone cannot prove the actual original provider body.
  let size=u64::try_from(verified_receipt_chunk.len()).map_err(|_|CodecError::Bounds)?;
@@ -209,7 +216,7 @@ mod tests{
  const SCOPE:&[u8]=b"scope";const OP:&[u8]=b"operation";
  fn time(n:i64)->InstantValue{InstantValue{epoch_second:n,nano:0}}
  fn object(key:&str,bytes:&[u8])->ImmutableObjectRef{ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[1;32],object_key:key.into(),version_id:"exact-v1".into(),size_bytes:bytes.len() as i64,content_sha256:sha(bytes)}}
- fn transfer(highwater:u64)->super::super::transfer::ArchiveTransferState{super::super::transfer::ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:SCOPE.to_vec(),namespace:super::super::transfer::ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive".into()},highwater,active:None}}
+ fn transfer(highwater:u64)->super::super::transfer::ArchiveTransferState{super::super::transfer::ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:SCOPE.to_vec(),namespace:super::super::transfer::ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive".into()},highwater,active:crate::receipt_archive_model::transfer::ArchiveActiveTransfer::Idle}}
  struct NoProvider;impl OriginalIndexReader for NoProvider{fn read_original(&mut self,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{panic!("explicit empty archive should not access provider")}}
  struct OnePage(ImmutableObjectRef,Vec<u8>);impl OriginalIndexReader for OnePage{fn read_original(&mut self,object:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{if object!=&self.0{return Err(CodecError::Inconsistent)}Ok(self.1.clone())}}
  struct Fixture{root:ArchiveRoot,policy:ArchiveRetentionPolicy,budget:ReceiptBudget,barrier:ArchiveSafetyBarrier,actor:ArchiveAuthority,leaf:ArchiveLeaf,raw:Vec<u8>,chunk:Vec<u8>,old_path:OriginalPath,page:Vec<u8>,index:ImmutableObjectRef}

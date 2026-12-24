@@ -45,11 +45,11 @@ impl RootGenesisBody{
  pub fn canonical_bytes(&self)->Result<Vec<u8>,CodecError>{
   self.group.validate()?;self.clock.validate()?;self.directory_budget.validate()?;self.receipt_budget.validate()?;
   if self.group.membership_log_id.term!=0||self.group.membership_log_id.index!=0||self.group.voter_configs.len()!=1||self.group.replica_nodes.iter().any(|n|!n.voter)||!self.group.voter_configs[0].contains(&self.group.membership_log_id.node_id)
-   ||self.group.capability_set&(FEATURE_ROOT_DIRECTORY|FEATURE_ARCHIVE|128)!=(FEATURE_ROOT_DIRECTORY|FEATURE_ARCHIVE|128)
+   ||self.group.capability_set&(FEATURE_ROOT_DIRECTORY|FEATURE_ARCHIVE|128|crate::command_model::FEATURE_RENEW_OWNED)!=(FEATURE_ROOT_DIRECTORY|FEATURE_ARCHIVE|128|crate::command_model::FEATURE_RENEW_OWNED)
    ||self.admin.cluster_incarnation!=self.group.cluster_incarnation||self.admin.role!=RootActorRole::Administrator||!self.admin.active||self.admin.root_authority_epoch!=1||self.admin.registry_authority_epoch!=1
    ||self.admin.allowed_scopes.as_slice()!=[ROOT_DIRECTORY_SCOPE.to_vec()]||self.clock.nano%1000!=0||self.max_group_records==0||self.max_group_bytes==0||self.unreleased_max_log_entries==0||self.unreleased_max_log_bytes==0
    ||self.directory_budget.groups!=0||self.directory_budget.scopes!=0||self.directory_budget.transfers!=0||self.directory_budget.actors!=0||self.directory_budget.bytes!=0
-   ||self.receipt_budget.used_count!=0||self.receipt_budget.used_bytes!=0||self.receipt_budget.max_receipt_payload<256||self.archive_namespace.scope_sha256==[0;32]{return Err(CodecError::Inconsistent)}
+   ||self.receipt_budget.used_count!=0||self.receipt_budget.used_bytes!=0||self.receipt_budget.max_receipt_payload<(crate::root_scope_model::RootScopeReceipt::MAX_PAYLOAD_BYTES.max(crate::root_recovery_anchor::RootRecoveryAnchorReceipt::MAX_PAYLOAD_BYTES) as u32)||self.archive_namespace.scope_sha256==[0;32]{return Err(CodecError::Inconsistent)}
   self.archive()?.retention.limits(&self.receipt_budget)?;
   let mut p=b"PANGROVA-META-ROOT-GENESIS-V1\0".to_vec();
   frame32(&mut p,&self.group.encode(1)?)?;frame32(&mut p,&self.admin.encode(1)?)?;
@@ -155,17 +155,38 @@ impl RootGenesisRecoveryAck{
  }
 }
 fn opaque_recovery(b:&[u8])->Result<(),CodecError>{crate::command_model::opaque(b)}
+pub const MAX_ROOT_RETENTION_PROOF_BYTES:usize=16*1024;
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub struct RootGenesisRetentionProof{pub acks:Vec<RootGenesisRecoveryAck>}
+pub struct RootGenesisRetentionProof{pub completed_at:PersistedLogId,pub backup:crate::receipt_archive_model::backup_proof::VerifiedBackupCoverage,pub acks:Vec<RootGenesisRecoveryAck>}
 impl RootGenesisRetentionProof{
- pub fn canonical_bytes(&self)->Result<Vec<u8>,CodecError>{if ![1,3,5].contains(&self.acks.len())||self.acks.windows(2).any(|w|w[0].node_id>=w[1].node_id){return Err(CodecError::Inconsistent)}let mut p=b"PANGROVA-META-ROOT-RECOVERY-GRANT-ALL-APPLIED-V1\0".to_vec();p.push(self.acks.len() as u8);for a in &self.acks{a.append(&mut p)?;}Ok(p)}
- pub fn decode(p:&[u8])->Result<Self,CodecError>{let domain=b"PANGROVA-META-ROOT-RECOVERY-GRANT-ALL-APPLIED-V1\0";let mut c=Cursor::new(p);if c.take(domain.len())?!=domain{return Err(CodecError::Schema)}let count=c.u8()?;if ![1,3,5].contains(&count){return Err(CodecError::Bounds)}let mut acks=Vec::with_capacity(count as usize);for _ in 0..count{acks.push(RootGenesisRecoveryAck::read(&mut c)?);}c.finish()?;let v=Self{acks};if v.canonical_bytes()?!=p{return Err(CodecError::NonCanonical)}Ok(v)}
+ pub fn canonical_bytes(&self)->Result<Vec<u8>,CodecError>{
+  if ![1,3,5].contains(&self.acks.len())||self.acks.windows(2).any(|w|w[0].node_id>=w[1].node_id)||self.backup.applied().index>=self.completed_at.index||!self.backup.applied().at_or_before(self.completed_at){return Err(CodecError::Inconsistent)}
+  let proof_sha=self.backup.commitment()?;let manifest_sha=self.backup.original_refs().0.content_sha256;
+  let mut p=b"PANGROVA-META-ROOT-RECOVERY-GRANT-ALL-APPLIED-V1\0".to_vec();self.completed_at.append_payload(&mut p);self.backup.append(&mut p)?;p.push(self.acks.len() as u8);
+  for a in &self.acks{if a.role_sha256!=self.acks[0].role_sha256||a.recoverable_snapshot_applied!=self.backup.applied()||a.snapshot_manifest_sha256!=manifest_sha||a.immutable_archive_proof_sha256!=proof_sha||!self.completed_at.at_or_before(a.local_applied)||a.retained_through<self.backup.required_horizon(){return Err(CodecError::Inconsistent)}a.append(&mut p)?;}
+  if p.len()>MAX_ROOT_RETENTION_PROOF_BYTES{return Err(CodecError::Bounds)}Ok(p)
+ }
+ pub fn decode(p:&[u8])->Result<Self,CodecError>{if p.len()>MAX_ROOT_RETENTION_PROOF_BYTES{return Err(CodecError::Bounds)}let domain=b"PANGROVA-META-ROOT-RECOVERY-GRANT-ALL-APPLIED-V1\0";let mut c=Cursor::new(p);if c.take(domain.len())?!=domain{return Err(CodecError::Schema)}let completed_at=PersistedLogId::read_payload(&mut c)?;let backup=crate::receipt_archive_model::backup_proof::VerifiedBackupCoverage::read(&mut c)?;let count=c.u8()?;if ![1,3,5].contains(&count){return Err(CodecError::Bounds)}let mut acks=Vec::with_capacity(count as usize);for _ in 0..count{acks.push(RootGenesisRecoveryAck::read(&mut c)?);}c.finish()?;let v=Self{completed_at,backup,acks};if v.canonical_bytes()?!=p{return Err(CodecError::NonCanonical)}Ok(v)}
  pub fn digest(&self)->Result<[u8;32],CodecError>{Ok(Sha256::digest(self.canonical_bytes()?).into())}
  pub fn require(&self,marker:&RootGenesisCommitment,group:&GroupDescriptor,previous:PersistedLogId)->Result<(),CodecError>{
   self.canonical_bytes()?;group.validate()?;let ready=marker.ready.as_ref().ok_or(CodecError::Inconsistent)?;
-  if group.voter_configs.len()!=1||group.replica_nodes.len()!=self.acks.len()||group.replica_nodes.iter().any(|n|!n.voter){return Err(CodecError::Inconsistent)}
+  if group.voter_configs.len()!=1||group.replica_nodes.len()!=self.acks.len()||group.replica_nodes.iter().any(|n|!n.voter)||!self.completed_at.at_or_before(previous)||!ready.ready_at.at_or_before(self.backup.applied()){return Err(CodecError::Inconsistent)}
+  let reads=self.backup.original_retention();let qualified_at=reads.0.observed_at.max(reads.1.observed_at);
+  self.backup.require(&group.cluster_incarnation,&group.group_id,ready.ready_at.index,self.backup.required_horizon(),qualified_at)?;
   for (n,a) in group.replica_nodes.iter().zip(&self.acks){if a.node_id!=n.placement.node_id||a.storage_generation!=n.placement.storage_generation||a.process_incarnation!=n.process_incarnation||a.peer_certificate_sha256!=n.peer_certificate_sha256||a.ready_at!=ready.ready_at||!a.local_applied.at_or_before(previous)||!a.recoverable_snapshot_applied.at_or_before(previous){return Err(CodecError::Inconsistent)}}Ok(())
  }
+}
+/// The trusted internal root supervisor proposes only authenticated exact
+/// current-voter proof. This byte format alone is never a caller authority.
+#[derive(Clone,Copy,Debug,Eq,PartialEq,serde::Serialize,serde::Deserialize)]
+pub enum RootRetentionRejection{NotReady,StaleProof,PermissionDenied,ClockRegression,Capacity}
+#[derive(Clone,Debug,Eq,PartialEq,serde::Serialize,serde::Deserialize)]
+pub struct RootGenesisRetentionCommand{pub canonical_proof:Vec<u8>,pub observed_at:InstantValue}
+impl RootGenesisRetentionCommand{
+ pub fn from_proof(proof:&RootGenesisRetentionProof,observed_at:InstantValue)->Result<Self,CodecError>{let v=Self{canonical_proof:proof.canonical_bytes()?,observed_at};v.proof()?;Ok(v)}
+ pub fn proof(&self)->Result<RootGenesisRetentionProof,CodecError>{self.observed_at.validate()?;if self.observed_at.nano%1000!=0{return Err(CodecError::NonCanonical)}RootGenesisRetentionProof::decode(&self.canonical_proof)}
+ pub fn encode_payload(&self,max:usize)->Result<Vec<u8>,CodecError>{self.proof()?;let mut p=Vec::new();self.observed_at.append(&mut p);frame32(&mut p,&self.canonical_proof)?;if p.len()>max{return Err(CodecError::Bounds)}Ok(p)}
+ pub fn decode_payload(p:&[u8],activation:u64,max:usize)->Result<Self,CodecError>{if activation!=RootGenesisCommand::ACTIVATION_VERSION||p.len()>max{return Err(CodecError::Bounds)}let mut c=Cursor::new(p);let observed_at=InstantValue::read(&mut c)?;let canonical_proof=take32(&mut c,MAX_ROOT_RETENTION_PROOF_BYTES)?.to_vec();c.finish()?;let v=Self{canonical_proof,observed_at};v.proof()?;Ok(v)}
 }
 /// Immutable signed Genesis body plus actual all-voter Ready proof; a
 /// committed-but-unreleased original voter can recover the exact release
@@ -203,13 +224,13 @@ impl RootGenesisHistory{
  }
  pub fn decode(bytes:&[u8])->Result<Self,CodecError>{
   let(rev,features,p)=decode(Kind::RootGenesisHistory,bytes,FEATURE_ROOT_DIRECTORY,384*1024)?;if features!=FEATURE_ROOT_DIRECTORY{return Err(CodecError::Feature)}
-  let mut c=Cursor::new(p);let v=Self{marker:RootGenesisCommitment::decode(take32(&mut c,RootGenesisCommitment::max_encoded_bytes()?)?)?,canonical_genesis:take32(&mut c,360*1024)?.to_vec(),canonical_ready:match c.u8()?{0=>None,1=>Some(take32(&mut c,4096)?.to_vec()),_=>return Err(CodecError::NonCanonical)},canonical_release:match c.u8()?{0=>None,1=>Some(take32(&mut c,4096)?.to_vec()),_=>return Err(CodecError::NonCanonical)}};c.finish()?;
+  let mut c=Cursor::new(p);let v=Self{marker:RootGenesisCommitment::decode(take32(&mut c,RootGenesisCommitment::max_encoded_bytes()?)?)?,canonical_genesis:take32(&mut c,360*1024)?.to_vec(),canonical_ready:match c.u8()?{0=>None,1=>Some(take32(&mut c,4096)?.to_vec()),_=>return Err(CodecError::NonCanonical)},canonical_release:match c.u8()?{0=>None,1=>Some(take32(&mut c,MAX_ROOT_RETENTION_PROOF_BYTES)?.to_vec()),_=>return Err(CodecError::NonCanonical)}};c.finish()?;
   if v.revision()?!=rev||v.encode()?!=bytes{return Err(CodecError::NonCanonical)}Ok(v)
  }
  pub fn max_encoded_bytes(&self)->Result<usize,CodecError>{
   // Exact fixed signed body plus maximum canonical marker and all-voter
   // proof (all 5 fixed bounded identities/IDs/digests).
-  crate::storage_model::max_encoded_envelope_bytes(4usize.checked_add(RootGenesisCommitment::max_encoded_bytes()?).and_then(|v|v.checked_add(4)).and_then(|v|v.checked_add(self.canonical_genesis.len())).and_then(|v|v.checked_add(2*(1+4+4096))).ok_or(CodecError::Bounds)?)
+  crate::storage_model::max_encoded_envelope_bytes(4usize.checked_add(RootGenesisCommitment::max_encoded_bytes()?).and_then(|v|v.checked_add(4)).and_then(|v|v.checked_add(self.canonical_genesis.len())).and_then(|v|v.checked_add((1+4+4096)+(1+4+MAX_ROOT_RETENTION_PROOF_BYTES))).ok_or(CodecError::Bounds)?)
  }
  pub fn require_applied(&self,applied:PersistedLogId)->Result<(),CodecError>{
   self.validate()?;if self.marker.committed_at.is_none_or(|v|!v.at_or_before(applied))||self.marker.ready.as_ref().is_some_and(|v|!v.ready_at.at_or_before(applied))||self.marker.retention_released.as_ref().is_some_and(|v|!v.released_at.at_or_before(applied)){return Err(CodecError::Inconsistent)}Ok(())
@@ -229,7 +250,7 @@ mod tests{
  use super::*;use crate::{state_model::GroupPlacementIdentity,root_directory_model::ReplicaNode,command_model::TypedCommand};
  fn body()->RootGenesisBody{
   let cluster=b"new-cluster".to_vec();let group=b"root".to_vec();
-  let descriptor=GroupDescriptor{cluster_incarnation:cluster.clone(),group_id:group.clone(),replica_nodes:vec![ReplicaNode{placement:GroupPlacementIdentity{cluster_incarnation:cluster.clone(),group_id:group,node_id:7,storage_generation:1},voter:true,failure_domain:"zone".into(),peer_endpoint:"localhost:7443".into(),peer_certificate_sha256:[2;32],process_incarnation:b"root-inc".to_vec()}],voter_configs:vec![vec![7]],membership_log_id:PersistedLogId{term:0,node_id:7,index:0},minimum_distinct_voter_domains:1,capability_set:FEATURE_ROOT_DIRECTORY|FEATURE_ARCHIVE|128};
+  let descriptor=GroupDescriptor{cluster_incarnation:cluster.clone(),group_id:group.clone(),replica_nodes:vec![ReplicaNode{placement:GroupPlacementIdentity{cluster_incarnation:cluster.clone(),group_id:group,node_id:7,storage_generation:1},voter:true,failure_domain:"zone".into(),peer_endpoint:"localhost:7443".into(),peer_certificate_sha256:[2;32],process_incarnation:b"root-inc".to_vec()}],voter_configs:vec![vec![7]],membership_log_id:PersistedLogId{term:0,node_id:7,index:0},minimum_distinct_voter_domains:1,capability_set:FEATURE_ROOT_DIRECTORY|FEATURE_ARCHIVE|128|crate::command_model::FEATURE_RENEW_OWNED};
   let admin=RootActorEnrollment{cluster_incarnation:cluster,certificate_sha256:[3;32],role:RootActorRole::Administrator,logical_id:"administrator".into(),process_incarnation:"admin-inc".into(),worker_admission_domain_id:None,root_authority_epoch:1,registry_authority_epoch:1,active:true,allowed_scopes:vec![ROOT_DIRECTORY_SCOPE.to_vec()]};
   RootGenesisBody{group:descriptor,admin,directory_budget:DirectoryBudget{max_groups:8,max_scopes:32,max_transfers:8,max_actors:32,max_bytes:1024*1024,groups:0,scopes:0,transfers:0,actors:0,bytes:0},receipt_budget:ReceiptBudget{max_roster_anchors:8,max_receipt_payload:4096,max_count:8,max_bytes:65536,used_count:0,used_bytes:0},max_group_records:1024,max_group_bytes:16*1024*1024,unreleased_max_log_entries:1024,unreleased_max_log_bytes:64*1024*1024,clock:InstantValue{epoch_second:100,nano:0},archive_namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[4;32],key_prefix:"root/archive".into()},min_hot_replay_millis:1000,min_archive_protection_millis:60000,max_object_bytes:1024*1024,max_leaf_bytes:8192}
  }

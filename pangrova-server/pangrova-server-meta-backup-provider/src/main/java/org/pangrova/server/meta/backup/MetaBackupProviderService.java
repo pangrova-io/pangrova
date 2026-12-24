@@ -1,0 +1,544 @@
+package org.pangrova.server.meta.backup;
+
+import com.google.protobuf.ByteString;
+import io.grpc.ServerServiceDefinition;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.stub.ServerCallStreamObserver;
+import io.grpc.stub.ServerCalls;
+import io.grpc.stub.StreamObserver;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.metastore.client.MetaBackupAuthorityClient;
+import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.MetaBackupAdmitPutRequest;
+import org.pangrova.protocol.meta.v1.MetaBackupAuthorityRequest;
+import org.pangrova.protocol.meta.v1.MetaBackupDataChunk;
+import org.pangrova.protocol.meta.v1.MetaBackupObjectRevision;
+import org.pangrova.protocol.meta.v1.MetaBackupObjectTarget;
+import org.pangrova.protocol.meta.v1.MetaBackupOwner;
+import org.pangrova.protocol.meta.v1.MetaBackupPreflightRequest;
+import org.pangrova.protocol.meta.v1.MetaBackupPreflightResponse;
+import org.pangrova.protocol.meta.v1.MetaBackupProviderServiceGrpc;
+import org.pangrova.protocol.meta.v1.MetaBackupPutAck;
+import org.pangrova.protocol.meta.v1.MetaBackupPutFrame;
+import org.pangrova.protocol.meta.v1.MetaBackupReadClaim;
+import org.pangrova.protocol.meta.v1.MetaBackupReadEnd;
+import org.pangrova.protocol.meta.v1.MetaBackupReadFrame;
+import org.pangrova.protocol.meta.v1.MetaBackupSlotClaim;
+import org.pangrova.protocol.meta.v1.MetaBackupStartedClaim;
+import org.pangrova.protocol.meta.v1.MetaBackupVerifyRequest;
+import org.pangrova.protocol.meta.v1.MetaBackupVerifyResponse;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/** The dedicated exact provider transfer RPCs; only the original root owns durable admission/receipts. */
+final class MetaBackupProviderService {
+    private static final int CONTROL_BYTES = 32 * 1024;
+    static final int FRAME_BYTES = 96 * 1024;
+    private static final int DATA_BYTES = 64 * 1024;
+    private static final int NANOS_PER_SECOND = 1_000_000_000;
+    private final org.pangrova.server.meta.backup.MetaBackupObjectProvider provider;
+    private final MetaBackupAuthorityClient authority;
+    private final ByteString providerLeaf;
+    private final Path staging;
+    private final Duration cap;
+    private final Semaphore operations;
+    private final AtomicBoolean spoolFailed = new AtomicBoolean();
+    private final ExecutorService executor;
+    private final ScheduledExecutorService cancellation;
+
+    MetaBackupProviderService(org.pangrova.server.meta.backup.MetaBackupObjectProvider provider,
+            MetaBackupAuthorityClient authority, ByteString providerLeaf, Path staging, Duration cap, int maxOperations,
+            ExecutorService executor, ScheduledExecutorService cancellation) {
+        this.provider = Objects.requireNonNull(provider);
+        this.authority = Objects.requireNonNull(authority);
+        this.providerLeaf = digest(providerLeaf);
+        if (cap.isZero() || cap.isNegative() || maxOperations <= 0) {
+            throw new IllegalArgumentException("Invalid exact backup service admission configuration");
+        }
+        this.staging = Objects.requireNonNull(staging);
+        this.cap = cap;
+        this.operations = new Semaphore(maxOperations);
+        this.executor = Objects.requireNonNull(executor);
+        this.cancellation = Objects.requireNonNull(cancellation);
+    }
+
+    ServerServiceDefinition bind() {
+        return ServerServiceDefinition.builder(MetaBackupProviderServiceGrpc.SERVICE_NAME)
+                .addMethod(MetaWireCodec.strictIncoming(MetaBackupProviderServiceGrpc.getPreflightBackupTargetMethod(),
+                        MetaBackupPreflightRequest.parser(), CONTROL_BYTES),
+                        ServerCalls.asyncUnaryCall(this::preflight))
+                .addMethod(MetaWireCodec.strictIncoming(MetaBackupProviderServiceGrpc.getPutReservedBackupMethod(),
+                        MetaBackupPutFrame.parser(), FRAME_BYTES), ServerCalls.asyncClientStreamingCall(this::put))
+                .addMethod(MetaWireCodec.strictIncoming(MetaBackupProviderServiceGrpc.getVerifyReservedBackupMethod(),
+                        MetaBackupVerifyRequest.parser(), CONTROL_BYTES), ServerCalls.asyncUnaryCall(this::verify))
+                .addMethod(MetaWireCodec.strictIncoming(MetaBackupProviderServiceGrpc.getReadExactBackupRangeMethod(),
+                        MetaBackupReadClaim.parser(), CONTROL_BYTES), ServerCalls.asyncServerStreamingCall(this::read))
+                .build();
+    }
+
+    private void preflight(MetaBackupPreflightRequest request, StreamObserver<MetaBackupPreflightResponse> out) {
+        final ByteString leaf;
+        final MetaCallDeadline deadline;
+        try {
+            leaf = MetaBackupPeer.originalLeaf();
+            requireClaim(request.getClaim(), leaf);
+            deadline = deadline(request.getClaim().getAbsoluteDeadline());
+        } catch (RuntimeException failure) {
+            out.onError(error(failure));
+            return;
+        }
+        run(out, () -> {
+            var observation = authority.read(MetaBackupAuthorityRequest.newBuilder()
+                    .setOriginalPeerCertificateSha256(leaf).setPreflight(request).build(), deadline);
+            provider.preflight(target(request.getClaim().getTarget()));
+            deadline.requireLive();
+            out.onNext(MetaBackupPreflightResponse.newBuilder().setClaim(request.getClaim())
+                    .setObservedApplied(observation.getObservedApplied()).build());
+        });
+    }
+
+    private StreamObserver<MetaBackupPutFrame> put(StreamObserver<MetaBackupPutAck> out) {
+        final ByteString leaf;
+        try {
+            leaf = MetaBackupPeer.originalLeaf();
+        } catch (RuntimeException failure) {
+            out.onError(error(failure));
+            return discardedPut();
+        }
+        if (spoolFailed.get() || !operations.tryAcquire()) {
+            out.onError(Status.RESOURCE_EXHAUSTED.asRuntimeException());
+            return discardedPut();
+        }
+        final PutSession session;
+        try {
+            session = new PutSession(leaf, (ServerCallStreamObserver<MetaBackupPutAck>) out);
+        } catch (RuntimeException failure) {
+            operations.release();
+            out.onError(error(failure));
+            return discardedPut();
+        }
+        try {
+            session.start();
+            return session;
+        } catch (RuntimeException failure) {
+            session.fail(failure);
+            return discardedPut();
+        }
+    }
+
+    private static StreamObserver<MetaBackupPutFrame> discardedPut() {
+        return new StreamObserver<>() {
+            @Override public void onNext(MetaBackupPutFrame ignored) {}
+            @Override public void onError(Throwable ignored) {}
+            @Override public void onCompleted() {}
+        };
+    }
+
+    private final class PutSession implements StreamObserver<MetaBackupPutFrame> {
+        private final ByteString leaf;
+        private final ServerCallStreamObserver<MetaBackupPutAck> out;
+        private final AtomicBoolean cancelled = new AtomicBoolean();
+        private final AtomicBoolean released = new AtomicBoolean();
+        private final MessageDigest content = Sha256Digests.sha256();
+        private final MetaCallDeadline deadline = MetaCallDeadline.start(Instant.now().plus(cap), cap);
+        private volatile ScheduledFuture<?> timeout;
+        private MetaBackupStartedClaim started;
+        private OutputStream staged;
+        private Path file;
+        private long bytes;
+        private boolean submitted;
+
+        PutSession(ByteString leaf, ServerCallStreamObserver<MetaBackupPutAck> out) {
+            this.leaf = leaf;
+            this.out = out;
+        }
+
+        private synchronized void start() {
+            timeout = cancellation.schedule(this::expire, deadline.remainingNanos(), TimeUnit.NANOSECONDS);
+            out.setOnCancelHandler(this::cancel);
+        }
+
+        @Override public synchronized void onNext(MetaBackupPutFrame frame) {
+            if (cancelled.get() || submitted) return;
+            try {
+                deadline.requireLive();
+                if (started == null) {
+                    if (!frame.hasHeader() || !frame.getHeader().hasStarted()) {
+                        throw new IllegalArgumentException("Backup PUT must start with the exact original header");
+                    }
+                    started = frame.getHeader().getStarted();
+                    requireClaim(started.getClaim(), leaf);
+                    deadline.limit(instant(started.getClaim().getAbsoluteDeadline()));
+                    // A bounded spool is also restricted to a current root-authenticated START.
+                    // Preview is read-only; fresh root admission is still required after whole bytes.
+                    preview();
+                    var scheduled = timeout;
+                    if (scheduled != null) scheduled.cancel(false);
+                    timeout = cancellation.schedule(this::expire, deadline.remainingNanos(), TimeUnit.NANOSECONDS);
+                    provider.preflight(target(started.getClaim().getTarget()));
+                    file = Files.createTempFile(staging, "meta-backup-", ".spool");
+                    staged = Files.newOutputStream(file);
+                } else {
+                    if (!frame.hasChunk()) throw new IllegalArgumentException("Duplicate backup PUT header");
+                    var chunk = frame.getChunk();
+                    long size = started.getClaim().getTarget().getSizeBytes();
+                    int length = chunk.getData().size();
+                    if (!chunk.hasOffset() || chunk.getOffset() != bytes || length <= 0 || length > DATA_BYTES
+                            || length > size - bytes) {
+                        throw new IllegalArgumentException("Noncontiguous bounded backup PUT chunk");
+                    }
+                    for (var buffer : chunk.getData().asReadOnlyByteBufferList()) content.update(buffer);
+                    chunk.getData().writeTo(staged);
+                    bytes += length;
+                }
+            } catch (IOException | RuntimeException failure) {
+                fail(failure);
+            }
+        }
+
+        @Override public synchronized void onCompleted() {
+            if (cancelled.get() || submitted) return;
+            try {
+                if (started == null || bytes != started.getClaim().getTarget().getSizeBytes()
+                        || !MessageDigest.isEqual(content.digest(), started.getClaim().getTarget()
+                                .getContentSha256().toByteArray())) {
+                    throw new IllegalArgumentException("Staged backup length or whole digest mismatch");
+                }
+                staged.close();
+                staged = null;
+                deadline.requireLive();
+                submitted = true;
+                executor.execute(this::submit);
+            } catch (IOException | RuntimeException failure) {
+                submitted = false;
+                fail(failure);
+            }
+        }
+
+        private void submit() {
+            try {
+                if (cancelled.get()) throw Status.CANCELLED.asRuntimeException();
+                var observation = preview();
+                var current = observation.getPreview();
+                var request = MetaBackupAdmitPutRequest.newBuilder().setStarted(started)
+                        .setOriginalPeerCertificateSha256(leaf).setClaimId(current.getClaimId())
+                        .setProviderEnrollmentRevision(current.getProviderEnrollmentRevision()).build();
+                if (cancelled.get()) throw Status.CANCELLED.asRuntimeException();
+                var admitted = authority.admit(request, observation, providerLeaf, deadline);
+                if (cancelled.get()) throw Status.CANCELLED.asRuntimeException();
+                try (var input = Files.newInputStream(file)) {
+                    var original = provider.putAdmitted(target(started.getClaim().getTarget()), input, deadline);
+                    var version = MetaBackupObjectRevision.newBuilder().setTarget(started.getClaim().getTarget())
+                            .setVersionId(original.versionId());
+                    deadline.requireLive();
+                    publish(MetaBackupPutAck.newBuilder().setStarted(started)
+                            .setAdmission(admitted.getAdmission()).setOriginal(version).build());
+                }
+            } catch (IOException | RuntimeException failure) {
+                fail(failure);
+            } finally {
+                release();
+            }
+        }
+
+        private org.pangrova.protocol.meta.v1.MetaBackupAuthorityObservation preview() {
+            var observation = authority.read(MetaBackupAuthorityRequest.newBuilder()
+                    .setOriginalPeerCertificateSha256(leaf).setPreviewPut(started).build(), deadline);
+            if (!MessageDigest.isEqual(observation.getPreview().getProviderCertificateSha256().toByteArray(),
+                    providerLeaf.toByteArray())) {
+                throw Status.PERMISSION_DENIED.asRuntimeException();
+            }
+            return observation;
+        }
+
+        private synchronized void publish(MetaBackupPutAck ack) {
+            deadline.requireLive();
+            if (cancelled.compareAndSet(false, true)) {
+                out.onNext(ack);
+                out.onCompleted();
+            }
+        }
+
+        private synchronized void expire() {
+            fail(Status.DEADLINE_EXCEEDED.asRuntimeException());
+        }
+
+        @Override public void onError(Throwable failure) { cancel(); }
+
+        private synchronized void cancel() {
+            cancelled.set(true);
+            if (!submitted) release();
+        }
+
+        private synchronized void fail(Throwable failure) {
+            try {
+                if (cancelled.compareAndSet(false, true) && !out.isCancelled()) out.onError(error(failure));
+            } finally {
+                if (!submitted) release();
+            }
+        }
+
+        private void release() {
+            if (!released.compareAndSet(false, true)) return;
+            var scheduled = timeout;
+            if (scheduled != null) scheduled.cancel(false);
+            try {
+                if (staged != null) staged.close();
+            } catch (IOException failure) {
+                spoolFailed.set(true);
+            } finally {
+                try {
+                    if (file != null) Files.deleteIfExists(file);
+                } catch (IOException failure) {
+                    // Stop allocating new spool files instead of silently leaking the bounded capacity.
+                    spoolFailed.set(true);
+                } finally {
+                    operations.release();
+                }
+            }
+        }
+    }
+
+    private void verify(MetaBackupVerifyRequest request, StreamObserver<MetaBackupVerifyResponse> out) {
+        final ByteString leaf;
+        final MetaBackupSlotClaim claim;
+        final MetaCallDeadline deadline;
+        try {
+            leaf = MetaBackupPeer.originalLeaf();
+            claim = request.getStarted().getClaim();
+            requireClaim(claim);
+            // A later exact current owner may verify a known original acknowledgement.
+            // The START and admission remain immutable, never relabel or re-PUT the old object.
+            if (!request.hasCurrentOwner()) throw new IllegalArgumentException("Missing current verification owner");
+            requireOwner(request.getCurrentOwner(), leaf);
+            if (!request.getOriginal().getTarget().equals(claim.getTarget())) {
+                throw new IllegalArgumentException("Original ACK target differs from backup start");
+            }
+            if (!request.hasAbsoluteDeadline()) {
+                throw new IllegalArgumentException("Missing current immutable-ACK verification deadline");
+            }
+            deadline = deadline(request.getAbsoluteDeadline());
+        } catch (RuntimeException failure) {
+            out.onError(error(failure));
+            return;
+        }
+        run(out, () -> {
+            var proof = MetaBackupAuthorityRequest.newBuilder().setOriginalPeerCertificateSha256(leaf)
+                    .setVerify(request).build();
+            authority.read(proof, deadline);
+            var verified = provider.verifyAcknowledged(revision(request.getOriginal()),
+                    hex(claim.getTarget().getContentSha256()), instant(request.getRequiredThrough()), deadline);
+            authority.read(proof, deadline);
+            deadline.requireLive();
+            out.onNext(MetaBackupVerifyResponse.newBuilder().setRequest(request)
+                    .setObservedContentSha256(ByteString.copyFrom(HexFormat.of().parseHex(verified.sha256())))
+                    .setObservedAt(at(verified.observedAt()))
+                    .setRetainedThrough(at(verified.retainedThrough())).build());
+        });
+    }
+
+    private void read(MetaBackupReadClaim request, StreamObserver<MetaBackupReadFrame> output) {
+        final ByteString leaf;
+        final ServerCallStreamObserver<MetaBackupReadFrame> out;
+        final ReadGate gate;
+        final MetaCallDeadline deadline;
+        try {
+            leaf = MetaBackupPeer.originalLeaf();
+            out = (ServerCallStreamObserver<MetaBackupReadFrame>) output;
+            digest(request.getCanonicalSnapshotManifestSha256());
+            if (!request.hasOffset() || !request.hasLength()) {
+                throw new IllegalArgumentException("Missing backup range");
+            }
+            deadline = deadline(request.getAbsoluteDeadline());
+            gate = new ReadGate(out);
+            out.setOnCancelHandler(gate::cancel);
+            out.setOnReadyHandler(gate::signal);
+        } catch (RuntimeException failure) {
+            output.onError(error(failure));
+            return;
+        }
+        run(out, () -> {
+            var proof = MetaBackupAuthorityRequest.newBuilder().setOriginalPeerCertificateSha256(leaf)
+                    .setRead(request).build();
+            authority.read(proof, deadline);
+            var verified = provider.readRetained(revision(request.getOriginal()), request.getOffset(),
+                    request.getLength(), instant(request.getRequiredThrough()), deadline, gate::opened,
+                    (offset, data, length) -> {
+                        gate.ready(deadline);
+                        out.onNext(MetaBackupReadFrame.newBuilder().setChunk(MetaBackupDataChunk.newBuilder()
+                                .setOffset(offset).setData(ByteString.copyFrom(data, 0, length))).build());
+                    });
+            authority.read(proof, deadline);
+            gate.ready(deadline);
+            out.onNext(MetaBackupReadFrame.newBuilder().setEnd(MetaBackupReadEnd.newBuilder()
+                    .setNextOffset(Math.addExact(request.getOffset(), request.getLength()))
+                    .setBytesRead(request.getLength()).setRangeSha256(ByteString.copyFrom(
+                            HexFormat.of().parseHex(verified.sha256())))
+                    .setObservedAt(at(verified.observedAt()))
+                    .setRetainedThrough(at(verified.retainedThrough()))).build());
+        });
+    }
+
+    private static final class ReadGate {
+        private final ServerCallStreamObserver<?> out;
+        private boolean cancelled;
+        private InputStream body;
+
+        ReadGate(ServerCallStreamObserver<?> out) { this.out = out; }
+
+        synchronized void signal() { notifyAll(); }
+
+        void opened(InputStream original) {
+            boolean close;
+            synchronized (this) {
+                body = original;
+                close = cancelled;
+            }
+            if (close) closeBody(original);
+        }
+
+        void cancel() {
+            InputStream original;
+            synchronized (this) {
+                cancelled = true;
+                original = body;
+                notifyAll();
+            }
+            if (original != null) closeBody(original);
+        }
+
+        synchronized void ready(MetaCallDeadline deadline) throws IOException {
+            while (!cancelled && !out.isCancelled() && !out.isReady()) {
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(this, deadline.remainingNanos());
+                } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Backup stream interrupted", failure);
+                }
+            }
+            deadline.requireLive();
+            if (cancelled || out.isCancelled()) throw new IOException("Backup stream cancelled");
+        }
+
+        private static void closeBody(InputStream original) {
+            try {
+                original.close();
+            } catch (IOException failure) {
+                throw new java.io.UncheckedIOException(failure);
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface Operation {
+        void run() throws IOException;
+    }
+
+    private void run(StreamObserver<?> out, Operation operation) {
+        if (!operations.tryAcquire()) {
+            out.onError(Status.RESOURCE_EXHAUSTED.asRuntimeException());
+            return;
+        }
+        try {
+            executor.execute(() -> {
+                try {
+                    operation.run();
+                    out.onCompleted();
+                } catch (IOException | RuntimeException failure) {
+                    out.onError(error(failure));
+                } finally {
+                    operations.release();
+                }
+            });
+        } catch (RuntimeException failure) {
+            operations.release();
+            out.onError(error(failure));
+        }
+    }
+
+    private static RuntimeException error(Throwable failure) {
+        if (failure instanceof StatusRuntimeException status) return status;
+        if (failure instanceof IllegalArgumentException) {
+            return Status.INVALID_ARGUMENT.withDescription("Invalid exact backup transfer").asRuntimeException();
+        }
+        return Status.UNAVAILABLE.withDescription("Backup provider outcome unavailable").asRuntimeException();
+    }
+
+    private MetaCallDeadline deadline(AnchorInstant requested) {
+        return MetaCallDeadline.start(instant(requested), cap);
+    }
+
+    private static void requireClaim(MetaBackupSlotClaim claim, ByteString leaf) {
+        requireClaim(claim);
+        requireOwner(claim.getOwner(), leaf);
+    }
+
+    private static void requireClaim(MetaBackupSlotClaim claim) {
+        if (!claim.hasSequence() || claim.getSequence() == 0 || !claim.hasOwner() || !claim.hasTarget()
+                || !claim.hasAbsoluteDeadline()) {
+            throw new IllegalArgumentException("Missing exact original backup claim");
+        }
+        target(claim.getTarget());
+    }
+
+    private static void requireOwner(MetaBackupOwner owner, ByteString leaf) {
+        if (!MessageDigest.isEqual(digest(owner.getCertificateSha256()).toByteArray(), leaf.toByteArray())) {
+            throw Status.PERMISSION_DENIED.withDescription("Original backup owner identity differs")
+                    .asRuntimeException();
+        }
+    }
+
+    private static ExactObjectRevision.Target target(MetaBackupObjectTarget target) {
+        StorageType storage = switch (target.getProvider()) {
+            case META_BACKUP_OBJECT_PROVIDER_S3 -> StorageType.S3;
+            case META_BACKUP_OBJECT_PROVIDER_OSS -> StorageType.OSS;
+            default -> throw new IllegalArgumentException("Unsupported backup object provider");
+        };
+        digest(target.getContentSha256());
+        if (!target.hasSizeBytes()) throw new IllegalArgumentException("Missing exact backup object size");
+        return new ExactObjectRevision.Target(storage, hex(target.getProviderScopeSha256()),
+                target.getObjectKey(), target.getSizeBytes());
+    }
+
+    private static ExactObjectRevision revision(MetaBackupObjectRevision revision) {
+        return target(revision.getTarget()).acknowledged(revision.getVersionId());
+    }
+
+    private static ByteString digest(ByteString digest) {
+        if (digest.size() != 32) throw new IllegalArgumentException("Invalid exact backup digest");
+        return digest;
+    }
+
+    private static String hex(ByteString value) { return HexFormat.of().formatHex(digest(value).toByteArray()); }
+
+    private static Instant instant(AnchorInstant value) {
+        if (!value.hasEpochSecond() || !value.hasNano() || value.getNano() < 0 || value.getNano() >= NANOS_PER_SECOND) {
+            throw new IllegalArgumentException("Invalid exact backup instant");
+        }
+        return Instant.ofEpochSecond(value.getEpochSecond(), value.getNano());
+    }
+
+    private static AnchorInstant at(Instant time) {
+        return AnchorInstant.newBuilder().setEpochSecond(time.getEpochSecond()).setNano(time.getNano()).build();
+    }
+}

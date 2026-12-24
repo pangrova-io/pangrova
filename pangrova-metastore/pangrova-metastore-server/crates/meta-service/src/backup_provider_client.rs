@@ -1,0 +1,201 @@
+//! Exact original backup provider transport. No retry or status-to-PUT
+//! conversion. A current committed provider enrollment is re-resolved
+//! around every call; the endpoint is pinned operator configuration, not
+//! a URI supplied by a request.
+use std::{future::Future,io,sync::Arc,time::Duration};
+use meta_protocol::{rpc as wire,command_model::InstantValue};
+use meta_raft::state_machine::{TrustedReadClock,read_deadline::ReadDeadline};
+use rustls::{RootCertStore,crypto::CryptoProvider};
+use sha2::{Digest,Sha256};
+use tonic::{Request,transport::{Channel,ClientTlsConfig,Endpoint,Identity}};
+use super::{peer_tls::PinnedPeerVerifier,anchor_service::time};
+const CONTROL:usize=16*1024;
+const CHUNK:usize=1024*1024;
+const WIRE:usize=CHUNK+CONTROL;
+type Client=wire::meta_backup_provider_service_client::MetaBackupProviderServiceClient<Channel>;
+use meta_protocol::receipt_archive_model::root_backup::ProviderIdentity;
+/// The actual root reader must resolve the current committed role/process.
+/// A configured address by itself is never a current role grant.
+pub trait CurrentProviderResolver:Send+Sync+'static{
+ fn current(&self,deadline:ReadDeadline)->impl Future<Output=io::Result<ProviderIdentity>>+Send;
+}
+/// One actual root owner and its original current peer network factory.
+/// Follower leadership/descriptor are discovery only. Neither can grant a
+/// provider operation without the current root leader's fresh ReadIndex.
+pub struct RootProviderResolver{
+ root:Arc<meta_raft::node::RunningGroup>,network:Arc<dyn super::peer_network::RootRecoveryPeerClient>,
+ certificate:[u8;32],clock:Arc<dyn TrustedReadClock>,
+}
+impl RootProviderResolver{
+ pub fn new(root:Arc<meta_raft::node::RunningGroup>,network:Arc<dyn super::peer_network::RootRecoveryPeerClient>,
+  certificate:[u8;32],clock:Arc<dyn TrustedReadClock>)->io::Result<Self>{
+  if certificate==[0;32]{return Err(invalid())}Ok(Self{root,network,certificate,clock})
+ }
+}
+impl CurrentProviderResolver for RootProviderResolver{
+ async fn current(&self,deadline:ReadDeadline)->io::Result<ProviderIdentity>{
+  let leader=self.root.observed_leader().await.ok_or_else(invalid)?;
+  let p=if leader==self.root.placement().node_id{
+   self.root.current_backup_provider(self.certificate,deadline,self.clock.clone()).await?.1
+  }else{
+   let descriptor=self.root.local_root_peer_descriptor().await?;
+   let remote=descriptor.replica_nodes.iter().find(|n|n.voter&&n.placement.node_id==leader).ok_or_else(invalid)?;
+   self.network.provider_role(remote,descriptor.membership_log_id,self.certificate,deadline).await?
+  };
+  if self.root.observed_leader().await!=Some(leader)||p.certificate_sha256!=self.certificate{return Err(invalid())}
+  check(self.clock.as_ref(),deadline)?;Ok(p)
+ }
+}
+/// Only the actual sealed physical capture or its exact bounded manifest.
+pub(super) enum SealedBackupSource{Manifest(std::io::Cursor<Vec<u8>>),Capture(meta_raft::state_machine::RootRecoveryCapture)}
+impl std::io::Read for SealedBackupSource{
+ fn read(&mut self,out:&mut[u8])->io::Result<usize>{match self{Self::Manifest(v)=>v.read(out),Self::Capture(v)=>v.read(out)}}
+}
+fn full_id(v:&wire::RaftLogId)->io::Result<(u64,u64,u64)>{Ok((required(v.term)?,required(v.node_id)?,required(v.index)?))}
+struct Settings<R>{endpoint:Endpoint,dns:String,identity:Identity,roots:Arc<RootCertStore>,crypto:Arc<CryptoProvider>,
+ resolver:R,clock:Arc<dyn TrustedReadClock>,connect_timeout:Duration,max_object:u64}
+pub struct BackupProviderClient<R>(Arc<Settings<R>>);
+impl<R> Clone for BackupProviderClient<R>{fn clone(&self)->Self{Self(self.0.clone())}}
+fn invalid()->io::Error{io::Error::other("original provider transport rejected or outcome unknown")}
+fn required<T>(v:Option<T>)->io::Result<T>{v.ok_or_else(invalid)}
+fn check(clock:&dyn TrustedReadClock,deadline:ReadDeadline)->io::Result<()>{
+ deadline.check(clock.now()?,None).map_err(|_|invalid())
+}
+impl<R:CurrentProviderResolver> BackupProviderClient<R>{
+ pub fn new(https:String,dns:String,identity:Identity,roots:Arc<RootCertStore>,crypto:Arc<CryptoProvider>,resolver:R,
+  clock:Arc<dyn TrustedReadClock>,connect_timeout:Duration,max_object:u64)->io::Result<Self>{
+  let endpoint=Endpoint::from_shared(https).map_err(|_|invalid())?;
+  if endpoint.uri().scheme_str()!=Some("https")||endpoint.uri().host()!=Some(&dns)||endpoint.uri().path()!="/"||
+   endpoint.uri().query().is_some()||endpoint.uri().authority().is_none_or(|a|a.as_str().contains('@'))||
+   roots.is_empty()||connect_timeout.is_zero()||max_object==0{return Err(invalid())}
+  Ok(Self(Arc::new(Settings{endpoint,dns,identity,roots,crypto,resolver,clock,connect_timeout,max_object})))
+ }
+ async fn current(&self,deadline:ReadDeadline)->io::Result<ProviderIdentity>{
+  check(self.0.clock.as_ref(),deadline)?;
+  let p=self.0.resolver.current(deadline).await?;
+  if p.certificate_sha256==[0;32]||p.enrollment_revision==0||p.enrollment_sha256==[0;32]||p.process_sha256==[0;32]{return Err(invalid())}
+  check(self.0.clock.as_ref(),deadline)?;Ok(p)
+ }
+ async fn connect(&self,deadline:ReadDeadline)->io::Result<(ProviderIdentity,Client)>{
+  let p=self.current(deadline).await?;
+  let pin=PinnedPeerVerifier::new(self.0.roots.clone(),p.certificate_sha256,self.0.crypto.clone())?;
+  let tls=ClientTlsConfig::new().domain_name(self.0.dns.clone()).identity(self.0.identity.clone());
+  let channel=self.0.endpoint.clone().connect_timeout(self.0.connect_timeout.min(deadline.remaining_monotonic()))
+   .tls_config_with_verifier(tls,pin).map_err(|_|invalid())?.connect().await.map_err(|_|invalid())?;
+  self.require_current(&p,deadline).await?;
+  Ok((p,Client::new(channel).max_encoding_message_size(WIRE).max_decoding_message_size(WIRE)))
+ }
+ async fn require_current(&self,p:&ProviderIdentity,deadline:ReadDeadline)->io::Result<()>{
+  if &self.current(deadline).await?!=p{return Err(invalid())}Ok(())
+ }
+ pub async fn preflight(&self,input:wire::MetaBackupPreflightRequest,deadline:ReadDeadline)->io::Result<wire::MetaBackupPreflightResponse>{
+  tokio::time::timeout_at(deadline.monotonic_end(),async{
+   let claim=required(input.claim.as_ref())?;
+   if time(required(claim.absolute_deadline)?).map_err(|_|invalid())?!=deadline.absolute_deadline(){return Err(invalid())}
+   let expected=full_id(required(input.expected_applied.as_ref())?)?;
+   let(p,mut c)=self.connect(deadline).await?;
+   let mut req=Request::new(input.clone()); req.set_timeout(deadline.remaining_monotonic());
+   let out=c.preflight_backup_target(req).await.map_err(|_|invalid())?.into_inner();
+   let observed=full_id(required(out.observed_applied.as_ref())?)?;
+   if out.claim!=input.claim||expected.2>observed.2||(expected.0,expected.1)>(observed.0,observed.1)||(expected.2==observed.2&&expected!=observed){return Err(invalid())}
+   self.require_current(&p,deadline).await?;Ok(out)
+  }).await.map_err(|_|invalid())?
+ }
+ /// Called exactly once after actual durable START. The provider independently
+ /// performs the one-use durable admission before its one SDK PUT.
+ /// A returned original ACK is validated locally and returned for immediate
+ /// durable recording: never perform another network operation first.
+ pub(super) async fn put_once(&self,started:wire::MetaBackupStartedClaim,mut source:SealedBackupSource,deadline:ReadDeadline,permit:tokio::sync::OwnedSemaphorePermit)
+  ->io::Result<wire::MetaBackupPutAck>{
+  tokio::time::timeout_at(deadline.monotonic_end(),async{
+   use wire::meta_backup_put_frame::Value;use std::io::Read;
+   let permit=Arc::new(permit);let producer_permit=permit.clone();
+   let claim=required(started.claim.as_ref())?;
+   let target=required(claim.target.as_ref())?;
+   let size=u64::try_from(required(target.size_bytes)?).map_err(|_|invalid())?;
+   let expected:[u8;32]=target.content_sha256.as_slice().try_into().map_err(|_|invalid())?;
+   if size==0||size>self.0.max_object||expected==[0;32]||
+    time(required(claim.absolute_deadline)?).map_err(|_|invalid())?!=deadline.absolute_deadline(){return Err(invalid())}
+   let(p,mut c)=self.connect(deadline).await?;
+   let (tx,rx)=tokio::sync::mpsc::channel(1);
+   let header=started.clone();
+   let clock=self.0.clock.clone();
+   let producer=tokio::task::spawn_blocking(move||->io::Result<()>{
+    let _permit=producer_permit;
+    tx.blocking_send(wire::MetaBackupPutFrame{value:Some(Value::Header(wire::MetaBackupPutHeader{started:Some(header)}))}).map_err(|_|invalid())?;
+    let mut offset=0;let mut sha=Sha256::new();
+    while offset<size{
+     check(clock.as_ref(),deadline)?;
+     let mut data=vec![0;((size-offset).min(CHUNK as u64)) as usize];source.read_exact(&mut data)?;
+     sha.update(&data);let n=data.len() as u64;
+     tx.blocking_send(wire::MetaBackupPutFrame{value:Some(Value::Chunk(wire::MetaBackupDataChunk{offset:Some(offset),data}))}).map_err(|_|invalid())?;
+     offset+=n;
+    }
+    let mut extra=[0];if source.read(&mut extra)?!=0||<[u8;32]>::from(sha.finalize())!=expected{return Err(invalid())}Ok(())
+   });
+   let mut req=Request::new(tokio_stream::wrappers::ReceiverStream::new(rx));req.set_timeout(deadline.remaining_monotonic());
+   let out=c.put_reserved_backup(req).await.map_err(|_|invalid())?.into_inner();
+   producer.await.map_err(|_|invalid())??;
+   let admission=required(out.admission.as_ref())?;
+   let original=required(out.original.as_ref())?;
+   let start=required(started.started_at.as_ref())?;let applied=required(admission.admitted_at.as_ref())?;
+   let a=full_id(start)?;let b=full_id(applied)?;
+   if out.started.as_ref()!=Some(&started)||admission.started_at.as_ref()!=Some(start)||a.2>=b.2||(a.0,a.1)>(b.0,b.1)||
+    admission.provider_certificate_sha256!=p.certificate_sha256||admission.provider_enrollment_revision!=Some(p.enrollment_revision)||
+    admission.provider_enrollment_sha256!=p.enrollment_sha256||admission.permanent_process_sha256!=p.process_sha256||
+    admission.claim_id.len()!=32||admission.claim_id==[0;32]||original.target.as_ref()!=Some(target)||original.version_id.is_empty(){return Err(invalid())}
+   // A valid original ACK is not permission for any new I/O. Preserve
+   // exactly these facts even if owner/provider changes before recording.
+   Ok(out)
+  }).await.map_err(|_|invalid())?
+ }
+ pub async fn verify_known(&self,input:wire::MetaBackupVerifyRequest,deadline:ReadDeadline)->io::Result<wire::MetaBackupVerifyResponse>{
+  tokio::time::timeout_at(deadline.monotonic_end(),async{
+   if time(required(input.absolute_deadline)?).map_err(|_|invalid())?!=deadline.absolute_deadline(){return Err(invalid())}
+   let(p,mut c)=self.connect(deadline).await?;
+   let mut req=Request::new(input.clone());req.set_timeout(deadline.remaining_monotonic());
+   let out=c.verify_reserved_backup(req).await.map_err(|_|invalid())?.into_inner();
+   let target=required(required(input.original.as_ref())?.target.as_ref())?;
+   let minimum=time(required(input.required_through)?).map_err(|_|invalid())?;
+   let observed=time(required(out.observed_at)?).map_err(|_|invalid())?;
+   let retained=time(required(out.retained_through)?).map_err(|_|invalid())?;
+   if out.request.as_ref()!=Some(&input)||out.observed_content_sha256!=target.content_sha256||retained<minimum||retained<=observed||observed>self.0.clock.now()?||observed.nano%1000!=0{return Err(invalid())}
+   self.require_current(&p,deadline).await?;
+   deadline.check(self.0.clock.now()?,None).map_err(|_|invalid())?;Ok(out)
+  }).await.map_err(|_|invalid())?
+ }
+ /// One strictly bounded range and its original immutable retention
+ /// observation. No bytes escape before exact terminal + EOF + current role.
+ pub async fn read_range(&self,input:wire::MetaBackupReadClaim,deadline:ReadDeadline)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
+  tokio::time::timeout_at(deadline.monotonic_end(),async{
+   use wire::meta_backup_read_frame::Value;
+   let length=required(input.length)?;let offset=required(input.offset)?;
+   let target=required(required(input.original.as_ref())?.target.as_ref())?;
+   let size=u64::try_from(required(target.size_bytes)?).map_err(|_|invalid())?;
+   if length==0||length>CHUNK as u64||size>self.0.max_object||offset.checked_add(length).is_none_or(|v|v>size){return Err(invalid())}
+   if time(required(input.absolute_deadline)?).map_err(|_|invalid())?!=deadline.absolute_deadline(){return Err(invalid())}
+   let minimum=time(required(input.required_through)?).map_err(|_|invalid())?;
+   let(p,mut c)=self.connect(deadline).await?;
+   let mut req=Request::new(input);req.set_timeout(deadline.remaining_monotonic());
+   let mut stream=c.read_exact_backup_range(req).await.map_err(|_|invalid())?.into_inner();
+   let mut data=Vec::with_capacity(length as usize);let mut sha=Sha256::new();
+   loop{check(self.0.clock.as_ref(),deadline)?;
+    match required(required(stream.message().await.map_err(|_|invalid())?)?.value)?{
+     Value::Chunk(chunk)=>{
+      if chunk.offset!=Some(offset+data.len() as u64)||chunk.data.is_empty()||chunk.data.len()>CHUNK||
+       (data.len() as u64).checked_add(chunk.data.len() as u64).is_none_or(|n|n>length){return Err(invalid())}
+      sha.update(&chunk.data);data.extend(chunk.data);
+     }
+     Value::End(end)=>{
+      let digest:[u8;32]=sha.finalize().into();
+      let observed=time(required(end.observed_at)?).map_err(|_|invalid())?;
+      let retained=time(required(end.retained_through)?).map_err(|_|invalid())?;
+      if data.len() as u64!=length||end.next_offset!=Some(offset+length)||end.bytes_read!=Some(length)||end.range_sha256!=digest||
+       retained<minimum||retained<=observed||observed>self.0.clock.now()?||observed.nano%1000!=0||stream.message().await.map_err(|_|invalid())?.is_some(){return Err(invalid())}
+      self.require_current(&p,deadline).await?;return Ok((data,observed,retained))
+     }
+    }
+   }
+  }).await.map_err(|_|invalid())?
+ }
+}

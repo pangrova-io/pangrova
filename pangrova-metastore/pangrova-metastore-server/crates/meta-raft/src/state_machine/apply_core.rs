@@ -25,6 +25,7 @@ impl Clone for ApplyCore {fn clone(&self)->Self{Self(self.0.clone())}}
 pub(super) struct Inner {
     pub(super) db: GroupDb,
     pub(super) live:OnceLock<crate::live_horizon::LiveHorizon>,
+    pub(super) live_recovery:OnceLock<crate::recovery_floor_guard::GroupRecoveryRuntime>,
     pub(super) limits: BatchLimits,
     pub(super) entry_limits: EntryLimits,
     pub(super) apply_limits: meta_state_machine::ApplyLimits,
@@ -118,6 +119,8 @@ impl Inner {
                 &view,selected.generation,command,log_from_library(&id),&stored_from_library(&selected.applied.1),&mut batch,self.apply_limits,self.snapshot_limits)?,
             EntryPayload::Normal(meta_protocol::command_model::TypedCommand::RootGenesisReady(command))=>meta_state_machine::root_genesis_apply::stage_ready(
                 &view,selected.generation,command,log_from_library(&id),selected.applied.0.as_ref().map(log_from_library),&stored_from_library(&selected.applied.1),&mut batch,self.snapshot_limits)?,
+            EntryPayload::Normal(meta_protocol::command_model::TypedCommand::RootGenesisRetention(command))=>meta_state_machine::root_genesis_apply::stage_retention(
+                &view,selected.generation,command,log_from_library(&id),selected.applied.0.as_ref().map(log_from_library),&stored_from_library(&selected.applied.1),&mut batch,self.snapshot_limits)?,
             EntryPayload::Normal(command)=>meta_state_machine::stage(
                 &view,selected.generation,command,log_from_library(&id),selected.applied.0.as_ref().map(log_from_library),
                 &mut batch,self.apply_limits,self.snapshot_limits)?,
@@ -139,7 +142,7 @@ impl ApplyCore {
         db.require_limits(limits).map_err(ioerr)?;
         apply_limits.require_physical(limits,entry_limits.membership.max_payload_bytes)?;
         db.claim_state_owner().map_err(ioerr)?;
-        let result=Self(Arc::new(Inner{db,live:OnceLock::new(),limits,entry_limits,apply_limits,snapshot_limits,permits,gate:Mutex::new(())}));
+        let result=Self(Arc::new(Inner{db,live:OnceLock::new(),live_recovery:OnceLock::new(),limits,entry_limits,apply_limits,snapshot_limits,permits,gate:Mutex::new(())}));
         // Fail closed before serving against an unprovisioned/invalid generation.
         let view=result.0.db.read_view().map_err(ioerr)?;
         result.0.selected(&view)?;

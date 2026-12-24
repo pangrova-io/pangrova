@@ -1,0 +1,39 @@
+//! Actual local voter recovery evidence and one-shot release through the
+//! same root proposal owner. No public network submission of arbitrary proof.
+use super::RunningGroup;
+use std::{io,sync::Arc};
+use crate::{peer::{VerifiedPeer,PeerRole},state_machine::{LocalRootRecoveryIdentity,SnapshotArchiveAuthority,TrustedReadClock,read_deadline::ReadDeadline}};
+use meta_protocol::{root_genesis::{RootGenesisRecoveryAck,RootGenesisRetentionProof,RootGenesisRetentionCommand},
+    receipt_archive_model::backup_proof::VerifiedBackupCoverage,storage_model::PersistedLogId,command_model::{TypedCommand,TypedResponse}};
+fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
+impl RunningGroup{
+    pub async fn qualify_local_root_recovery(&self,local:LocalRootRecoveryIdentity,completed:PersistedLogId,
+        backup:&VerifiedBackupCoverage,manifest:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,
+        clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<RootGenesisRecoveryAck>{
+        let descriptor=self.local_root_peer_descriptor().await?;
+        let member=descriptor.replica_nodes.iter().find(|n|n.placement==self.placement&&n.voter).ok_or_else(||err("actual local root voter absent"))?;
+        if member.process_incarnation!=local.process_incarnation||member.peer_certificate_sha256!=local.certificate_sha256{return Err(err("actual host root process identity differs"))}
+        let peer=VerifiedPeer{placement:self.placement.clone(),process_incarnation:member.process_incarnation.clone(),role:PeerRole::Voter,membership_log_id:descriptor.membership_log_id};
+        let selected=crate::state_machine::read_completed_root_backup(&self.raft,self.placement.clone(),local.clone(),peer.clone(),
+            completed,backup.commitment().map_err(err)?,self.limits.snapshot,clock.clone(),deadline).await?;
+        if &selected!=backup{return Err(err("actual local selected backup differs from requested current completion"))}
+        let result=crate::state_machine::qualify_root_recovery(&self.raft,self.placement.clone(),local,peer,selected,manifest,authority,
+            self.limits.snapshot,clock.clone(),deadline).await?;
+        let now=clock.now()?;
+        if now.nano%1000!=0||now>=result.expires||deadline.check(now,Some(result.observed)).is_err(){return Err(err("actual local recovery evidence expired before collection"))}
+        Ok(result.ack)
+    }
+    /// Internal trusted host collector only; deterministic apply rechecks
+    /// every current actual original voter/grant/root backup and floor CAS.
+    pub async fn declare_root_recovery_retention(&self,proof:RootGenesisRetentionProof,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)
+        ->io::Result<PersistedLogId>{
+        let now=clock.now()?;deadline.check(now,None).map_err(|_|err("root recovery release deadline"))?;
+        let expected=proof.completed_at;
+        let command=RootGenesisRetentionCommand::from_proof(&proof,now).map_err(err)?;
+        let(id,response)=self.submit_root_control_with_id(TypedCommand::RootGenesisRetention(command),deadline,clock).await.map_err(|e|err(format!("original root retention outcome unavailable: {e:?}")))?;
+        if !matches!(response,TypedResponse::ControlApplied{applied_revision} if applied_revision==id.index)||!expected.at_or_before(id)||expected.index>=id.index{
+            return Err(err("actual root retention proof not committed"))
+        }
+        Ok(id)
+    }
+}

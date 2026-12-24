@@ -5,18 +5,26 @@ import io.grpc.Status;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.function.Supplier;
+import java.util.function.LongSupplier;
 
 /** One monotonic transport cap for the original absolute request deadline. */
-final class MetaCallDeadline {
-    private final Instant absolute;
+@org.pangrova.common.api.annotation.Internal
+public final class MetaCallDeadline {
+    private Instant absolute;
     private final long started;
-    private final long budget;
+    private long budget;
     private Instant lastWall;
+    private boolean failed;
+    private final Supplier<Instant> wallClock;
+    private final LongSupplier monotonicClock;
 
-    private MetaCallDeadline(Instant absolute, Duration cap) {
+    private MetaCallDeadline(Instant absolute, Duration cap, Supplier<Instant> wallClock, LongSupplier monotonicClock) {
         this.absolute = Objects.requireNonNull(absolute);
-        started = System.nanoTime();
-        lastWall = Instant.now();
+        this.wallClock = Objects.requireNonNull(wallClock);
+        this.monotonicClock = Objects.requireNonNull(monotonicClock);
+        started = monotonicClock.getAsLong();
+        lastWall = wallClock.get();
         Duration remaining = Duration.between(lastWall, absolute);
         if (remaining.isNegative() || remaining.isZero() || cap.isNegative() || cap.isZero()) {
             throw Status.DEADLINE_EXCEEDED.asRuntimeException();
@@ -24,19 +32,46 @@ final class MetaCallDeadline {
         budget = (remaining.compareTo(cap) > 0 ? cap : remaining).toNanos();
     }
 
-    static MetaCallDeadline start(Instant absolute, Duration cap) {
-        return new MetaCallDeadline(absolute, cap);
+    /** One actual absolute deadline and monotonic cap. */
+    public static MetaCallDeadline start(Instant absolute, Duration cap) {
+        return new MetaCallDeadline(absolute, cap, Instant::now, System::nanoTime);
     }
 
-    long remainingNanos() {
-        Instant now = Instant.now();
-        long elapsed = System.nanoTime() - started;
-        if (elapsed < 0 || elapsed >= budget || now.isBefore(lastWall) || !now.isBefore(absolute)) {
+    /** Remaining monotonic time; reject a wall rollback or absolute expiry. */
+    public synchronized long remainingNanos() {
+        Instant now = wallClock.get();
+        long elapsed = monotonicClock.getAsLong() - started;
+        if (failed || elapsed < 0 || elapsed >= budget || now.isBefore(lastWall) || !now.isBefore(absolute)) {
+            failed = true;
             throw Status.DEADLINE_EXCEEDED.asRuntimeException();
         }
         lastWall = now;
+        long remaining = budget - elapsed;
+        Duration wallRemaining = Duration.between(now, absolute);
+        if (wallRemaining.compareTo(Duration.ofNanos(remaining)) < 0) {
+            // A wall jump may shorten the remaining operation, never lengthen the original monotonic cap.
+            budget = elapsed + wallRemaining.toNanos();
+        }
         return budget - elapsed;
     }
 
-    void requireLive() { remainingNanos(); }
+    public void requireLive() { remainingNanos(); }
+
+    /** Shrinks the same budget to an authenticated narrower authority expiry; never reanchors it. */
+    public synchronized void limit(Instant expiry) {
+        Objects.requireNonNull(expiry);
+        long remaining = remainingNanos();
+        if (expiry.isBefore(absolute)) {
+            var narrowed = Duration.between(lastWall, expiry);
+            if (narrowed.isNegative() || narrowed.isZero()) {
+                failed = true;
+                throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+            }
+            if (narrowed.compareTo(Duration.ofNanos(remaining)) < 0) {
+                budget -= remaining - narrowed.toNanos();
+            }
+            absolute = expiry;
+        }
+        requireLive();
+    }
 }

@@ -2,7 +2,7 @@
 //! The physical storage crate remains format-neutral. An incoming artifact
 //! is not an installable snapshot until the original archive owner has
 //! verified its complete canonical hot/immutable-root closure.
-use std::io;
+use std::{io,sync::Arc};
 use meta_protocol::{receipt_archive_model::snapshot_proof::{AuthorizedSnapshotArchiveReader,VerifiedSnapshotArchive,SnapshotArchiveBudget,verify_hot_archive_disjoint},immutable_index_pages::OriginalIndexReader,immutable_root_ref::ImmutableObjectRef,snapshot_model::{SnapshotLimits,SnapshotManifest},state_model::GroupPlacementIdentity,storage_model::{CodecError,PersistedLogId},command_model::{MetaScopeRoute,InstantValue},receipt_archive_model::{ArchiveRoot,transfer::ArchiveActor}};
 use meta_storage::{GroupDb,SnapshotData as PhysicalSnapshot,SnapshotTransferSource};
 use crate::peer::VerifiedPeer;
@@ -18,11 +18,27 @@ pub trait SnapshotArchiveSession:AuthorizedSnapshotArchiveReader+Send{
  fn local_grants(&mut self)->io::Result<Vec<SnapshotGrantIdentity>>;
  /// Trusted server clock of the independently authenticated role session.
  fn current_clock(&mut self)->io::Result<InstantValue>;
+ /// Pure local trusted clock, shared with actual host/state. This is the
+ /// ONLY capability retained under the physical selector gate.
+ fn local_clock(&self)->Arc<dyn super::TrustedReadClock>;
 }
 /// The concrete host supplies the sole original provider/actor integration.
 /// No default implementation, no per-request override and no "allow all".
 pub trait SnapshotArchiveAuthority:Send+Sync{
- fn open(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest)->io::Result<Box<dyn SnapshotArchiveSession>>;
+ /// Dedicated bounded external provider I/O admission; never the Raft/state
+ /// host pool that a reverse root ReadIndex itself needs.
+ fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>;
+ fn open(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,deadline:super::read_deadline::ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>;
+ /// Same fixed original host provider authority; root recovery has its own
+ /// explicit current role and immutable backup handle, never a fallback to an
+ /// unqualified snapshot read. No default implementation.
+ fn open_root_recovery(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,deadline:super::read_deadline::ReadDeadline)->io::Result<Box<dyn super::root_recovery_local::RootRecoveryArchiveSession>>;
+ /// Read-only hydration of the exact current committed recoverable group
+ /// floor; manifest bytes are obtained from the original immutable version.
+ /// The same fixed provider role authenticates local current authority.
+ fn open_floor_recovery(&self,target:&GroupPlacementIdentity,local:&super::root_recovery_local::LocalRootRecoveryIdentity,floor:&meta_protocol::group_recovery_floor::GroupRecoveryFloor,deadline:super::read_deadline::ReadDeadline)->io::Result<Box<dyn super::root_recovery_local::RootRecoveryArchiveSession>>;
+
+
 }
 struct Session(Box<dyn SnapshotArchiveSession>);
 impl OriginalIndexReader for Session{
@@ -31,31 +47,33 @@ impl OriginalIndexReader for Session{
 impl AuthorizedSnapshotArchiveReader for Session{
  fn require_current_scope(&mut self,route:&MetaScopeRoute,root:&ArchiveRoot,manifest:[u8;32],applied:PersistedLogId)->Result<(),CodecError>{self.0.require_current_scope(route,root,manifest,applied)}
 }
-pub(super) struct FinalGrantCheck{pub(super) grants:Vec<SnapshotGrantIdentity>,pub(super) observed_at:InstantValue,session:Session}
+pub(super) struct FinalGrantCheck{pub(super) grants:Vec<SnapshotGrantIdentity>,pub(super) observed_at:InstantValue,clock:Arc<dyn super::TrustedReadClock>,deadline:super::read_deadline::ReadDeadline}
 impl FinalGrantCheck{
- pub(super) fn require_live(&mut self,minimum:Option<InstantValue>)->io::Result<()>{let now=self.session.0.current_clock()?;now.validate().map_err(err)?;if now.nano%1000!=0||now<self.observed_at||minimum.is_some_and(|d|now>=d){return Err(err("snapshot original grant expired or clock regressed before selector commit"))}self.observed_at=now;Ok(())}
+ pub(super) fn require_live(&mut self,minimum:Option<InstantValue>)->io::Result<()>{let now=self.clock.now()?;now.validate().map_err(err)?;if now.nano%1000!=0||self.deadline.check(now,Some(self.observed_at)).is_err()||minimum.is_some_and(|d|now>=d){return Err(err("snapshot original grant expired or clock regressed before selector commit"))}self.observed_at=now;Ok(())}
 }
-pub(super) struct IncomingProof{proof:VerifiedSnapshotArchive,session:Session,grants:Vec<SnapshotGrantIdentity>,last_observed:Option<InstantValue>}
+pub(super) struct IncomingProof{proof:VerifiedSnapshotArchive,session:Session,grants:Vec<SnapshotGrantIdentity>,last_observed:Option<InstantValue>,permits:Arc<tokio::sync::Semaphore>,deadline:super::read_deadline::ReadDeadline}
 impl IncomingProof{
  pub(super) fn precheck(&mut self)->io::Result<(&[SnapshotGrantIdentity],InstantValue)>{
   if self.session.0.local_grants()?!=self.grants{return Err(err("snapshot original grant changed before staging"))}
-  let now=self.session.0.current_clock()?;now.validate().map_err(err)?;if now.nano%1000!=0||self.last_observed.is_some_and(|t|now<t){return Err(err("snapshot grant precheck clock regressed"))}self.last_observed=Some(now);Ok((&self.grants,now))
+  let now=self.session.0.current_clock()?;now.validate().map_err(err)?;if now.nano%1000!=0||self.deadline.check(now,self.last_observed).is_err(){return Err(err("snapshot grant precheck clock regressed"))}self.last_observed=Some(now);Ok((&self.grants,now))
  }
- /// Consume exact one-use provider proof at the actual selector boundary.
- /// The owner must independently stage exact persisted grant preimages in
- /// the same atomic selector batch; this method cannot authorize a grant.
+ /// Consume the exact one-use provider proof OUTSIDE the state/write gate.
+ /// The selector subsequently compares exact original local grants/role and
+ /// checks only the same local clock under the original pre-WAL gate.
  pub(super) fn consume(mut self,manifest:&[u8],limits:SnapshotLimits)->io::Result<FinalGrantCheck>{
   let current=self.session.0.local_grants()?;
   if current!=self.grants{return Err(err("snapshot install original authorization grant changed"))}
   self.proof.consume_for_selector(manifest,limits,&mut self.session).map_err(err)?;
   if self.session.0.local_grants()?!=self.grants{return Err(err("snapshot install grant changed during final role check"))}
-  let now=self.session.0.current_clock()?;now.validate().map_err(err)?;if now.nano%1000!=0||self.last_observed.is_some_and(|t|now<t){return Err(err("snapshot install actor clock not canonical or regressed"))}
-  Ok(FinalGrantCheck{grants:self.grants,observed_at:now,session:self.session})
+  let now=self.session.0.current_clock()?;now.validate().map_err(err)?;if now.nano%1000!=0||self.deadline.check(now,self.last_observed).is_err(){return Err(err("snapshot install actor clock not canonical or regressed"))}
+  let clock=self.session.0.local_clock();
+  Ok(FinalGrantCheck{grants:self.grants,observed_at:now,clock,deadline:self.deadline})
  }
 }
 pub(super) enum Provenance{
  LocalCaptured(GroupDb),
- Incoming(IncomingProof),
+ IncomingPending(IncomingProof),
+ Incoming(FinalGrantCheck),
  // Explicit isolated test fixture creation only. Never accepted via peer
  // transport or a product initializer; complete canonical closure still runs.
  #[cfg(test)]
@@ -66,20 +84,46 @@ impl SnapshotData{
  pub(super) fn local(physical:PhysicalSnapshot,owner:GroupDb)->Self{Self{physical,provenance:Provenance::LocalCaptured(owner)}}
  #[cfg(test)]
  pub(super) fn fixture(physical:PhysicalSnapshot,owner:GroupDb)->Self{Self{physical,provenance:Provenance::Fixture(owner)}}
- pub(super) fn incoming(mut physical:PhysicalSnapshot,target:&GroupPlacementIdentity,peer:&VerifiedPeer,authority:&dyn SnapshotArchiveAuthority,limits:SnapshotLimits,max_receipt:usize,max_anchors:usize,budget:SnapshotArchiveBudget)->io::Result<Self>{
+ pub(super) fn incoming(mut physical:PhysicalSnapshot,target:&GroupPlacementIdentity,peer:&VerifiedPeer,authority:&dyn SnapshotArchiveAuthority,limits:SnapshotLimits,max_receipt:usize,max_anchors:usize,budget:SnapshotArchiveBudget,deadline:super::read_deadline::ReadDeadline)->io::Result<Self>{
   let raw=physical.manifest().to_vec();let manifest=SnapshotManifest::decode(&raw,limits).map_err(err)?;
   manifest.require_scope(&target.cluster_incarnation,&target.group_id).map_err(err)?;
-  let mut session=Session(authority.open(target,peer,&manifest)?);
+  let mut session=Session(authority.open(target,peer,&manifest,deadline)?);
   let proof=verify_hot_archive_disjoint(physical.read_handle()?,&raw,&target.cluster_incarnation,&target.group_id,limits,max_receipt,max_anchors,budget,&mut session)?;
   let grants=session.0.local_grants()?;
   if grants.iter().any(|g|g.revision==0)||grants.windows(2).any(|w|w[0].route.scope_id>=w[1].route.scope_id){return Err(err("invalid exact snapshot authorization grant roster"))}
   proof.require_route_roster(grants.iter().map(|g|&g.route)).map_err(err)?;
-  Ok(Self{physical,provenance:Provenance::Incoming(IncomingProof{proof,session,grants,last_observed:None})})
+  Ok(Self{physical,provenance:Provenance::IncomingPending(IncomingProof{proof,session,grants,last_observed:None,permits:authority.provider_io_permits(),deadline})})
+ }
+ pub(super) async fn qualify_for_install(self,limits:SnapshotLimits)->io::Result<Self>{
+  let Self{physical,provenance}=self;
+  let Provenance::IncomingPending(mut pending)=provenance else{return Ok(Self{physical,provenance})};
+  let permit=pending.permits.clone().acquire_owned().await.map_err(err)?;
+  tokio::task::spawn_blocking(move||{
+   let _permit=permit;
+   pending.precheck()?;
+   let final_check=pending.consume(physical.manifest(),limits)?;
+   // Session is dropped here; final selected state gate has no provider
+   // client, network/ReadIndex callback or remote mutable capability.
+   Ok(Self{physical,provenance:Provenance::Incoming(final_check)})
+  }).await.map_err(err)?
  }
  pub(super) fn into_parts(self)->(PhysicalSnapshot,Provenance){(self.physical,self.provenance)}
  pub fn prepare_transfer(self,max_bytes:u64,chunk:usize)->io::Result<SnapshotTransferSource>{
   match self.provenance{
-   Provenance::LocalCaptured(_)=>SnapshotTransferSource::prepare(self.physical,max_bytes,chunk),
+   Provenance::LocalCaptured(owner)=>{
+    // A previously captured but superseded artifact must not be advertised.
+    // Local exact current selected bytes only. Initial root's private
+    // recovery backup is not an ordinary Raft replication snapshot.
+    let view=owner.read_view().map_err(err)?;
+    if view.read(meta_storage::Family::HardState,meta_protocol::state_model::SNAPSHOT_SELECTION_KEY).map_err(err)?.as_deref()!=Some(self.physical.manifest()){
+      return Err(err("only current exact locally selected snapshot may be replicated"))
+    }
+    if let Some(raw)=view.read(meta_storage::Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(err)?{
+      let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(err)?;
+      if marker.retention_released.is_none(){return Err(err("initial root private backup cannot be advertised before retention release"))}
+    }
+    drop(view);SnapshotTransferSource::prepare(self.physical,max_bytes,chunk)
+   },
    _=>Err(err("only original selected local snapshot may be replicated")),
   }
  }

@@ -38,6 +38,25 @@ pub(super) fn closure(view:&ReadView<'_>,g:u64,m:&SnapshotManifest,rec:&Validate
   history.require_applied(m.last_applied.ok_or_else(||err("root snapshot lacks applied boundary"))?).map_err(err)?;
   let original=meta_protocol::root_genesis::RootGenesisBody::decode(&history.canonical_genesis).map_err(err)?;
   if original.group.cluster_incarnation!=m.cluster_incarnation||original.group.group_id!=m.group_id{return Err(err("root history physical identity mismatch"))}
+  let applied=m.last_applied.ok_or_else(||err("root capacity lacks applied boundary"))?;
+  if history.marker.retention_released.is_none(){
+   let(_,db)=DirectoryBudget::decode(&get(view,Family::State,root_directory_model::directory_budget_key(g).map_err(err)?)?).map_err(err)?;
+   if db.scopes!=1||db.groups!=1||db.transfers!=0{return Err(err("root unreleased generation contains non-root scope/group/transfer"))}
+  }
+  let cap_key=meta_protocol::root_scope_model::group_capacity_key(g).map_err(err)?;
+  let(cr,cap)=meta_protocol::root_scope_model::GroupScopeCapacity::decode(&get(view,Family::State,cap_key)?).map_err(err)?;checked_rev(cr,m)?;
+  if cap.max_records!=original.max_group_records||cap.max_bytes!=original.max_group_bytes{return Err(err("root group capacity differs from signed original policy"))}
+  let floor_key=meta_protocol::group_recovery_floor::group_recovery_floor_key(g).map_err(err)?;
+  let floor=view.read(Family::State,&floor_key).map_err(err)?;
+  match (&history.marker.retention_released,floor){
+   (None,None)=>(),
+   (Some(released),Some(raw))=>{
+    let floor=meta_protocol::group_recovery_floor::GroupRecoveryFloor::decode(&raw).map_err(err)?;floor.require_applied(applied).map_err(err)?;
+    let proof=meta_protocol::root_genesis::RootGenesisRetentionProof::decode(history.canonical_release.as_deref().ok_or_else(||err("released root lacks exact original proof"))?).map_err(err)?;
+    if floor.cluster_incarnation!=m.cluster_incarnation||floor.group_id!=m.group_id||floor.recorded_at!=released.released_at||floor.proof_sha256!=released.proof_sha256||floor.backup!=proof.backup||floor.membership!=original.group.membership_log_id{return Err(err("root recoverable floor differs from original release proof"))}
+   },
+   _=>return Err(err("root release marker and original recovery floor cardinality differ")),
+  }
   let root=scope(view,g,m,ROOT_DIRECTORY_SCOPE)?;
   if root.home_group_id!=m.group_id||root.state!=root_directory_model::RouteState::Active||root.transfer_id.is_some()||root.parent_id.is_some(){return Err(err("root authority must remain in the exact root group"))}
   let(_,local_root,_)=state_model::decode_route(&get(view,Family::State,state_model::route_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?)?).map_err(err)?;
@@ -80,6 +99,15 @@ pub(super) fn closure(view:&ReadView<'_>,g:u64,m:&SnapshotManifest,rec:&Validate
    DirectoryRelativeValue::Group(v)=>if v.cluster_incarnation!=m.cluster_incarnation{return Err(err("directory group cluster mismatch"))},
    DirectoryRelativeValue::Scope(v)=>{
     group(view,g,m,&v.home_group_id)?;
+    if v.home_group_id==m.group_id{
+     let(_,local,_)=state_model::decode_route(&get(view,Family::State,state_model::route_key(g,&v.stable_scope_id).map_err(err)?)?).map_err(err)?;
+     if local!=v.binding().map_err(err)?{return Err(err("directory scope differs from original local physical route"))}
+    }
+    if v.state==root_directory_model::RouteState::Provisioning{
+     let pending=meta_protocol::root_scope_model::ScopeRecoveryPending::decode(&get(view,Family::State,meta_protocol::root_scope_model::scope_recovery_pending_key(g).map_err(err)?)?).map_err(err)?;
+     let group_raw=get(view,Family::State,root_directory_model::group_key(g,&v.home_group_id).map_err(err)?)?;let(_,descriptor)=GroupDescriptor::decode(&group_raw).map_err(err)?;
+     pending.require_route(v,&descriptor,&group_raw,m.last_applied.ok_or_else(||err("scope recovery missing applied boundary"))?).map_err(err)?;
+    }
     if let Some(parent)=&v.parent_id{
      let (_,budget)=DirectoryBudget::decode(&get(view,Family::State,root_directory_model::directory_budget_key(g).map_err(err)?)?).map_err(err)?;
      // Floyd cycle check, constant memory, bounded by actual committed scope count.
@@ -115,6 +143,16 @@ pub(super) fn closure(view:&ReadView<'_>,g:u64,m:&SnapshotManifest,rec:&Validate
 
    }
    DirectoryRelativeValue::GenesisHistory(h)=>h.require_applied(m.last_applied.ok_or_else(||err("root history missing applied"))?).map_err(err)?,
+   DirectoryRelativeValue::GroupCapacity(cap)=>{
+    if rec.scope_id!=ROOT_DIRECTORY_SCOPE||cap.validate().is_err(){return Err(err("invalid original root group capacity"))}
+   },
+   DirectoryRelativeValue::ScopeRecoveryPending(p)=>{
+    let current=scope(view,g,m,&p.route.scope_id)?;
+    let raw=get(view,Family::State,root_directory_model::group_key(g,&p.route.group_id).map_err(err)?)?;
+    let(rev,descriptor)=GroupDescriptor::decode(&raw).map_err(err)?;checked_rev(rev,m)?;
+    p.require_route(&current,&descriptor,&raw,m.last_applied.ok_or_else(||err("scope pending exact applied absent"))?).map_err(err)?;
+   },
+   DirectoryRelativeValue::GroupRecoveryFloor(floor)=>floor.require_applied(m.last_applied.ok_or_else(||err("group recovery floor lacks applied boundary"))?).map_err(err)?,
    DirectoryRelativeValue::Budget(_)=>(),
   },
   _=>(),
@@ -137,7 +175,7 @@ impl Accounting{
   }
   let (used,which)=match value{
     RelativeValue::Coordinator(v)=>(&mut self.ca[..],match &v.value{CoordinatorRelativeValue::Member(_)=>0,CoordinatorRelativeValue::Retired(_)=>1,CoordinatorRelativeValue::Credential(_)=>2,CoordinatorRelativeValue::Budget(_)=>return Ok(false)}),
-    RelativeValue::Directory(v)=>(&mut self.da[..],match &v.value{DirectoryRelativeValue::Group(_)=>0,DirectoryRelativeValue::Scope(_)=>1,DirectoryRelativeValue::Transfer(_)=>2,DirectoryRelativeValue::Actor(_)=>3,DirectoryRelativeValue::ActorProcess(_)=>return Err(err("root actor process counter path")),DirectoryRelativeValue::Budget(_)|DirectoryRelativeValue::GenesisHistory(_)=>return Ok(false)}),
+    RelativeValue::Directory(v)=>(&mut self.da[..],match &v.value{DirectoryRelativeValue::Group(_)=>0,DirectoryRelativeValue::Scope(_)=>1,DirectoryRelativeValue::Transfer(_)=>2,DirectoryRelativeValue::Actor(_)=>3,DirectoryRelativeValue::ActorProcess(_)=>return Err(err("root actor process counter path")),DirectoryRelativeValue::Budget(_)|DirectoryRelativeValue::GenesisHistory(_)|DirectoryRelativeValue::GroupCapacity(_)|DirectoryRelativeValue::ScopeRecoveryPending(_)|DirectoryRelativeValue::GroupRecoveryFloor(_)=>return Ok(false)}),
     _=>return Ok(false),
   };
   used[which]=used[which].checked_add(1).ok_or_else(||err("authority count overflow"))?;

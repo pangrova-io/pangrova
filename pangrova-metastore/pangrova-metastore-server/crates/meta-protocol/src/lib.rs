@@ -28,3 +28,8 @@ pub mod snapshot_admin_role;
 
 pub mod bootstrap_model;
 #[cfg(all(test,feature="bootstrap-signature"))] mod bootstrap_signature_qualification;
+
+pub mod root_scope_model;
+pub mod root_recovery_anchor;
+
+pub mod group_recovery_floor;

@@ -110,10 +110,57 @@ message PeerRootGenesisAppliedAck {
   bytes initial_membership_sha256 = 9;
 }
 
+
+// Exact committed root backup identity, named by full completion LogId and
+// canonical proof SHA. Receiver obtains original proof from its own applied
+// state, not caller-supplied portable evidence.
+message PeerRootRecoveryRequest {
+  PeerRoute route = 1;
+  RaftLogId completed_at = 2;
+  bytes backup_proof_sha256 = 3;
+  bytes canonical_snapshot_manifest = 4;
+  AnchorInstant absolute_deadline = 5;
+}
+message PeerRootRecoveryAck {
+  PeerRoute reversed_route = 1;
+  bytes process_incarnation = 2;
+  bytes peer_certificate_sha256 = 3;
+  RaftLogId ready_at = 4;
+  RaftLogId local_applied = 5;
+  RaftLogId grant_issued_at = 6;
+  bytes grant_sha256 = 7;
+  bytes role_sha256 = 8;
+  RaftLogId recoverable_snapshot_applied = 9;
+  bytes snapshot_manifest_sha256 = 10;
+  bytes immutable_archive_proof_sha256 = 11;
+  AnchorInstant retained_through = 12;
+}
+
+// Peer-only request for the current original provider role. A follower's
+// local enrollment is discovery only; actual root leader fresh ReadIndex
+// verifies the active provider before any original object request.
+message PeerBackupProviderRoleRequest {
+  PeerRoute route = 1;
+  bytes provider_certificate_sha256 = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+message PeerBackupProviderRoleResponse {
+  PeerRoute reversed_route = 1;
+  bytes process_incarnation = 2;
+  bytes peer_certificate_sha256 = 3;
+  RaftLogId applied = 4;
+  bytes provider_certificate_sha256 = 5;
+  optional uint64 provider_enrollment_revision = 6;
+  bytes provider_enrollment_sha256 = 7;
+  bytes permanent_process_sha256 = 8;
+}
+
 service MetaPeerService {
   rpc Vote(PeerVoteRequest) returns (PeerVoteResponse);
   rpc PreVote(PeerVoteRequest) returns (PeerVoteResponse);
   rpc AppendEntries(PeerAppendRequest) returns (PeerAppendResponse);
   rpc InstallSnapshot(stream PeerSnapshotFrame) returns (PeerSnapshotResponse);
   rpc ReadRootGenesisApplied(PeerRootGenesisAppliedRequest) returns (PeerRootGenesisAppliedAck);
+  rpc ReadRootRecovery(PeerRootRecoveryRequest) returns (PeerRootRecoveryAck);
+  rpc ReadBackupProviderRole(PeerBackupProviderRoleRequest) returns (PeerBackupProviderRoleResponse);
 }

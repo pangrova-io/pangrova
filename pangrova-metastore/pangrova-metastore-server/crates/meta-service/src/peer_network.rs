@@ -49,6 +49,27 @@ impl<R:PeerEndpointResolver> PeerEndpointResolver for Arc<R>{
         self.as_ref().resolve(local,target)
     }
 }
+/// Narrow object-safe host port for the SAME already-constructed actual
+/// peer factory. Root bootstrap and committed restart use their existing
+/// verifier/resolver; the host never constructs a parallel network owner.
+pub trait RootRecoveryPeerClient:Send+Sync{
+ fn provider_role<'a>(&'a self,peer:&'a meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,certificate:[u8;32],
+ deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::receipt_archive_model::root_backup::ProviderIdentity>>+Send+'a>>;
+ fn recover<'a>(&'a self,peer:&'a meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,ready:PersistedLogId,completed:PersistedLogId,
+ backup:&'a meta_protocol::receipt_archive_model::backup_proof::VerifiedBackupCoverage,manifest:&'a [u8],
+ deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::root_genesis::RootGenesisRecoveryAck>>+Send+'a>>;
+}
+impl<R:PeerEndpointResolver> RootRecoveryPeerClient for PeerNetworkFactory<R>{
+ fn provider_role<'a>(&'a self,peer:&'a meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,certificate:[u8;32],
+ deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::receipt_archive_model::root_backup::ProviderIdentity>>+Send+'a>>{
+  Box::pin(self.read_backup_provider_role(peer,membership,certificate,deadline))
+ }
+ fn recover<'a>(&'a self,peer:&'a meta_protocol::root_directory_model::ReplicaNode,membership:PersistedLogId,ready:PersistedLogId,completed:PersistedLogId,
+ backup:&'a meta_protocol::receipt_archive_model::backup_proof::VerifiedBackupCoverage,manifest:&'a [u8],
+ deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->std::pin::Pin<Box<dyn Future<Output=io::Result<meta_protocol::root_genesis::RootGenesisRecoveryAck>>+Send+'a>>{
+  Box::pin(self.collect_root_recovery(peer,membership,ready,completed,backup,manifest,deadline.absolute_deadline(),deadline.monotonic_end()))
+ }
+}
 type Client=wire::meta_peer_service_client::MetaPeerServiceClient<Channel>;
 struct Settings<R>{
     local:GroupPlacementIdentity,resolver:R,roots:Arc<RootCertStore>,provider:Arc<CryptoProvider>,
@@ -118,6 +139,82 @@ impl<R:PeerEndpointResolver> PeerNetworkFactory<R>{
             Ok(meta_protocol::root_genesis::RootGenesisAppliedAck{node_id:remote.placement.node_id,storage_generation:remote.placement.storage_generation,
                 process_incarnation:remote.process_incarnation.clone(),peer_certificate_sha256:remote.peer_certificate_sha256,
                 signed_manifest_sha256:signed,root_genesis_sha256:genesis,initial_membership_sha256:membership,genesis_applied:genesis_id,local_applied:applied})
+        }).await.map_err(|_|unavailable())?
+    }
+    /// Actual current root leader role read; local leader observation only
+    /// names one authenticated peer endpoint. A stale leader returns failure.
+    pub async fn read_backup_provider_role(&self,remote:&meta_protocol::root_directory_model::ReplicaNode,
+        membership:PersistedLogId,certificate:[u8;32],deadline:meta_raft::state_machine::read_deadline::ReadDeadline)
+        ->io::Result<meta_protocol::receipt_archive_model::root_backup::ProviderIdentity>{
+        if !remote.voter||remote.placement.node_id==self.settings.local.node_id||certificate==[0;32]{return Err(unavailable())}
+        let mut connection=PeerConnection{settings:self.settings.clone(),target:remote.placement.node_id,membership_address:remote.peer_endpoint.clone(),channel:None};
+        let end=deadline.monotonic_end();
+        tokio::time::timeout_at(end,async{
+            let(endpoint,mut client)=connection.client().await?;
+            if endpoint.remote!=remote.placement||endpoint.remote_role!=PeerRole::Voter||endpoint.membership_log_id!=membership||
+                endpoint.server_leaf_sha256!=remote.peer_certificate_sha256{return Err(unavailable())}
+            let route=wire_route(&endpoint);
+            let mut req=Request::new(wire::PeerBackupProviderRoleRequest{route:Some(route.clone()),provider_certificate_sha256:certificate.to_vec(),
+                absolute_deadline:Some(super::anchor_service::wire_time(deadline.absolute_deadline()))});
+            req.set_timeout(remaining(end)?);
+            let ack=client.read_backup_provider_role(req).await.map_err(|_|unavailable())?.into_inner();
+            connection.require_current(&endpoint).await?;remaining(end)?;
+            let reverse=wire::PeerRoute{cluster_incarnation:route.cluster_incarnation,group_id:route.group_id,
+                sender_node_id:route.target_node_id,target_node_id:route.sender_node_id,sender_storage_generation:route.target_storage_generation,
+                target_storage_generation:route.sender_storage_generation,membership_revision:route.membership_revision};
+            let applied=meta_raft::codec::log_from_library(&id(required(ack.applied)?).map_err(|_|unavailable())?);
+            if ack.reversed_route!=Some(reverse)||ack.process_incarnation!=remote.process_incarnation||
+                ack.peer_certificate_sha256!=remote.peer_certificate_sha256||ack.provider_certificate_sha256!=certificate||
+                !membership.at_or_before(applied){return Err(unavailable())}
+            let hash=|v:Vec<u8>|->io::Result<[u8;32]>{let v:[u8;32]=v.try_into().map_err(|_|unavailable())?;if v==[0;32]{return Err(unavailable())}Ok(v)};
+            let rev=required(ack.provider_enrollment_revision)?;
+            if rev==0||rev>applied.index{return Err(unavailable())}
+            Ok(meta_protocol::receipt_archive_model::root_backup::ProviderIdentity{certificate_sha256:certificate,enrollment_revision:rev,
+                enrollment_sha256:hash(ack.provider_enrollment_sha256)?,process_sha256:hash(ack.permanent_process_sha256)?})
+        }).await.map_err(|_|unavailable())?
+    }
+    /// Same exact committed peer resolver/pinned TLS connection for the
+    /// current original all-voter recovery backup qualification. No bearer
+    /// proof or generic caller authority; each voter checks own provider bytes.
+    pub async fn collect_root_recovery(&self,remote:&meta_protocol::root_directory_model::ReplicaNode,
+        membership:PersistedLogId,ready:PersistedLogId,completed:PersistedLogId,
+        backup:&meta_protocol::receipt_archive_model::backup_proof::VerifiedBackupCoverage,manifest:&[u8],
+        absolute:meta_protocol::command_model::InstantValue,end:Instant)
+        ->io::Result<meta_protocol::root_genesis::RootGenesisRecoveryAck>{
+        use sha2::{Digest,Sha256};
+        if !remote.voter||remote.placement.node_id==self.settings.local.node_id{return Err(unavailable())}
+        backup.require_selected_manifest(manifest,self.settings.limits.snapshot).map_err(|_|unavailable())?;
+        let commitment=backup.commitment().map_err(|_|unavailable())?;
+        let manifest_sha:[u8;32]=Sha256::digest(manifest).into();
+        let mut connection=PeerConnection{settings:self.settings.clone(),target:remote.placement.node_id,membership_address:remote.peer_endpoint.clone(),channel:None};
+        tokio::time::timeout_at(end,async{
+            let(endpoint,mut client)=connection.client().await?;
+            if endpoint.remote!=remote.placement||endpoint.remote_role!=PeerRole::Voter||endpoint.membership_log_id!=membership||
+                endpoint.server_leaf_sha256!=remote.peer_certificate_sha256{return Err(unavailable())}
+            let route=wire_route(&endpoint);
+            let mut req=Request::new(wire::PeerRootRecoveryRequest{route:Some(route.clone()),completed_at:Some(encode_id(meta_raft::codec::log_to_library(completed))),
+                backup_proof_sha256:commitment.to_vec(),canonical_snapshot_manifest:manifest.to_vec(),absolute_deadline:Some(super::anchor_service::wire_time(absolute))});
+            req.set_timeout(remaining(end)?);
+            let ack=client.read_root_recovery(req).await.map_err(|_|unavailable())?.into_inner();
+            connection.require_current(&endpoint).await?;remaining(end)?;
+            let reverse=wire::PeerRoute{cluster_incarnation:route.cluster_incarnation,group_id:route.group_id,
+                sender_node_id:route.target_node_id,target_node_id:route.sender_node_id,sender_storage_generation:route.target_storage_generation,
+                target_storage_generation:route.sender_storage_generation,membership_revision:route.membership_revision};
+            let decode_id=|v:Option<wire::RaftLogId>|->io::Result<PersistedLogId>{Ok(meta_raft::codec::log_from_library(&crate::peer_service::id(required(v)?).map_err(|_|unavailable())?))};
+            let hash=|v:Vec<u8>|->io::Result<[u8;32]>{let v:[u8;32]=v.try_into().map_err(|_|unavailable())?;if v==[0;32]{return Err(unavailable())}Ok(v)};
+            let local_applied=decode_id(ack.local_applied)?;
+            let grant_issued_at=decode_id(ack.grant_issued_at)?;
+            let retained_through=super::anchor_service::time(required(ack.retained_through)?).map_err(|_|unavailable())?;
+            if ack.reversed_route!=Some(reverse)||ack.process_incarnation!=remote.process_incarnation||
+                ack.peer_certificate_sha256!=remote.peer_certificate_sha256||decode_id(ack.ready_at)?!=ready||
+                decode_id(ack.recoverable_snapshot_applied)?!=backup.applied()||ack.snapshot_manifest_sha256!=manifest_sha||
+                ack.immutable_archive_proof_sha256!=commitment||!completed.at_or_before(local_applied)||
+                !ready.at_or_before(grant_issued_at)||ready.index>=grant_issued_at.index||!grant_issued_at.at_or_before(backup.applied())||
+                retained_through<backup.required_horizon(){return Err(unavailable())}
+            Ok(meta_protocol::root_genesis::RootGenesisRecoveryAck{node_id:remote.placement.node_id,storage_generation:remote.placement.storage_generation,
+                process_incarnation:remote.process_incarnation.clone(),peer_certificate_sha256:remote.peer_certificate_sha256,ready_at:ready,local_applied,grant_issued_at,
+                grant_sha256:hash(ack.grant_sha256)?,role_sha256:hash(ack.role_sha256)?,recoverable_snapshot_applied:backup.applied(),
+                snapshot_manifest_sha256:manifest_sha,immutable_archive_proof_sha256:commitment,retained_through})
         }).await.map_err(|_|unavailable())?
     }
     pub fn new(local:GroupPlacementIdentity,resolver:R,roots:Arc<RootCertStore>,provider:Arc<CryptoProvider>,

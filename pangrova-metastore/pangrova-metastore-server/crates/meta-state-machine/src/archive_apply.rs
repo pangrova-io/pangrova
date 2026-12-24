@@ -77,14 +77,14 @@ pub fn stage_terminal_retirement(view:&ReadView<'_>,generation:u64,previous_id:P
  let transfer_key=state_model::archive_transfer_key(generation,scope).map_err(ioerr)?;let transfer_raw=need(view,Family::State,&transfer_key)?;
  let (transfer_rev,transfer)=ArchiveTransferState::decode(&transfer_raw,limits.max_object_bytes).map_err(ioerr)?;prior(transfer_rev,previous)?;
  if transfer.scope_id!=*scope||transfer.cluster_incarnation!=route.cluster_incarnation{return Err(err("archive transfer current scope/cluster mismatch"))}
- if transfer.active.as_ref().is_none_or(|a|a.sequence!=command.transfer_sequence){return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))}
+ if transfer.active.receipt().is_none_or(|a|a.sequence!=command.transfer_sequence){return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))}
  let mut admin_preimages=super::AdminPreimages::default();
  let Some((_,role_sha,_))=super::require_current_admin(view,generation,&route,&command.actor.actor,&anchor,command.actor.credential_sha256,meta_protocol::snapshot_admin_role::RETENTION,previous_id,membership_limits,stored_clock,clock,&mut admin_preimages)? else{return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))};
  if role_sha!=command.actor.scoped_role_sha256{return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))}
  let safety_key=state_model::archive_safety_key(generation,scope).map_err(ioerr)?;let safety_raw=need(view,Family::State,&safety_key)?;
  let (safety_rev,safety)=ArchiveSafetyBarrier::decode(&safety_raw,limits.max_object_bytes).map_err(ioerr)?;prior(safety_rev,previous)?;
  let verified=match safety.require_current(command.actor,&root,&policy,sha(&route_raw),&route.cluster_incarnation,&route.group_id,previous_id,clock,limits){Ok(v)=>v,Err(_)=>return Ok(StagedRetirement::NotAdmitted(RetentionNotSafe))};
- let active=transfer.active.as_ref().ok_or_else(||err("missing active exact transfer"))?;
+ let active=transfer.active.receipt().ok_or_else(||err("missing active exact transfer"))?;
  let coverage=match (active.receipt.retention(),active.index.as_ref().and_then(|v|v.retention().ok())){(Ok(chunk),Some(index))=>ArchiveInsertCoverage{chunk:chunk.clone(),index:index.clone(),required:verified.required_archive_through,observed_clock:clock},_=>return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))};
  let cleared=match transfer.finish_verified(command.actor,&anchor,clock,&root,command.leaf,&command.new_index_object,limits){Ok(v)=>v,Err(_)=>return Ok(StagedRetirement::NotAdmitted(ActorOrTransferUnavailable))};
  if command.old_path.require_original_namespace(&transfer,limits).is_err(){return Ok(StagedRetirement::NotAdmitted(InvalidProof))}

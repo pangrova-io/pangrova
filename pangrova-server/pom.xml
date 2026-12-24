@@ -19,5 +19,6 @@
         <module>pangrova-server-bootstrap</module>
         <module>pangrova-server-coordinator</module>
         <module>pangrova-server-worker</module>
+        <module>pangrova-server-meta-backup-provider</module>
     </modules>
 </project>

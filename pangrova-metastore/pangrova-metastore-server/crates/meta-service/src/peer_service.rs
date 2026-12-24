@@ -98,11 +98,26 @@ fn encode_append_response(v:AppendResult<MetaConfig>)->wire::PeerAppendResponse{
             log_id:Some(encode_id(log_id)),hint:hint.map(|h|wire::PeerConflictHint{log_ids:h.log_ids.into_iter().map(encode_id).collect()})}),
     };wire::PeerAppendResponse{result:Some(result)}
 }
+// gRPC timeout is an untrusted upper bound, never authority. Canonical
+// sender sets it once from its actual hard RPC budget; absence is rejected.
+fn stream_ttl<T>(request:&Request<T>)->Result<Duration,Status>{
+ let raw=request.metadata().get("grpc-timeout").ok_or_else(||invalid("snapshot sender timeout required"))?.to_str().map_err(|_|invalid("snapshot sender timeout"))?;
+ let (digits,unit)=raw.split_at(raw.len().checked_sub(1).ok_or_else(||invalid("snapshot sender timeout"))?);
+ if digits.is_empty()||digits.len()>8||!digits.bytes().all(|b|b.is_ascii_digit()){return Err(invalid("snapshot sender timeout"))}
+ let n:u64=digits.parse().map_err(|_|invalid("snapshot sender timeout"))?;
+ let nanos=match unit{"H"=>n.checked_mul(3_600_000_000_000),"M"=>n.checked_mul(60_000_000_000),"S"=>n.checked_mul(1_000_000_000),
+ "m"=>n.checked_mul(1_000_000),"u"=>n.checked_mul(1_000),"n"=>Some(n),_=>None}.ok_or_else(||invalid("snapshot sender timeout"))?;
+ if nanos==0{return Err(Status::deadline_exceeded("snapshot sender timeout"))}Ok(Duration::from_nanos(nanos))
+}
+fn wall_upper(start:meta_protocol::command_model::InstantValue,cap:Duration)->Result<meta_protocol::command_model::InstantValue,Status>{
+ let nano=u64::from(start.nano)+u64::from(cap.subsec_nanos());let seconds=cap.as_secs().checked_add(nano/1_000_000_000).and_then(|v|i64::try_from(v).ok()).ok_or_else(||invalid("snapshot deadline overflow"))?;
+ Ok(meta_protocol::command_model::InstantValue{epoch_second:start.epoch_second.checked_add(seconds).ok_or_else(||invalid("snapshot deadline overflow"))?,nano:(nano%1_000_000_000) as u32})
+}
 struct GroupPeer<R>{placement:GroupPlacementIdentity,ingress:PeerIngress<TlsPeerAuthority<R>>,limits:PeerTransportLimits}
 /// A single dedicated listener hosts the exact one/many local Raft owners.
 /// The route is selected only from pre-enrolled actual local placement; every
 /// RPC still resolves authenticated current committed peer authority.
-pub struct PeerService<R>{groups:Arc<RwLock<BTreeMap<Vec<u8>,Arc<GroupPeer<R>>>>>,wire_max:usize,timeout:Duration,admission:Arc<Semaphore>,max_per_connection:usize}
+pub struct PeerService<R>{local_recovery:meta_raft::state_machine::LocalRootRecoveryIdentity,clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,groups:Arc<RwLock<BTreeMap<Vec<u8>,Arc<GroupPeer<R>>>>>,wire_max:usize,timeout:Duration,recovery_timeout:Duration,admission:Arc<Semaphore>,recovery_admission:Arc<Semaphore>,role_admission:Arc<Semaphore>,max_per_connection:usize}
 /// Bounded process-local routing index only. Registration does NOT grant
 /// peer authority: every method still checks the independently committed
 /// resolver and the actual group-owned limits. Same actual Arc is retained.
@@ -125,8 +140,11 @@ impl<R:CommittedPeerResolver> PeerGroupRegistration<R>{
 }
 impl<R:CommittedPeerResolver> PeerService<R>{
     pub fn new(groups:Vec<Arc<RunningGroup>>,resolver:Arc<R>,archive_authority:Arc<dyn SnapshotArchiveAuthority>,max_groups:usize,timeout:Duration,
-        admission:Arc<Semaphore>,max_per_connection:usize)->io::Result<(Self,PeerGroupRegistration<R>)>{
-        if groups.is_empty()||groups.len()>max_groups||timeout.is_zero()||max_per_connection==0||admission.is_closed(){
+        admission:Arc<Semaphore>,max_per_connection:usize,local_recovery:meta_raft::state_machine::LocalRootRecoveryIdentity,
+        clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,recovery_timeout:Duration,recovery_admission:Arc<Semaphore>,role_admission:Arc<Semaphore>)->io::Result<(Self,PeerGroupRegistration<R>)>{
+        if groups.is_empty()||groups.len()>max_groups||timeout.is_zero()||recovery_timeout.is_zero()||max_per_connection==0||admission.is_closed()||recovery_admission.is_closed()||role_admission.is_closed()||
+            Arc::ptr_eq(&admission,&recovery_admission)||Arc::ptr_eq(&admission,&role_admission)||Arc::ptr_eq(&recovery_admission,&role_admission)||
+            local_recovery.process_incarnation.is_empty()||local_recovery.process_incarnation.len()>128||local_recovery.certificate_sha256==[0;32]{
             return Err(io::Error::other("positive bounded peer host/group admission required"))
         }
         let cluster=groups[0].placement().cluster_incarnation.clone();
@@ -135,7 +153,7 @@ impl<R:CommittedPeerResolver> PeerService<R>{
         for group in groups{registration.register(group)?}
         // Fixed canonical cap is already included in actual host-wide
         // reservation. Every group-specific smaller limit is still checked.
-        Ok((Self{groups:index,wire_max:wire::canonical_codec::MAX_WIRE_BYTES,timeout,admission,max_per_connection},registration))
+        Ok((Self{local_recovery,clock,groups:index,wire_max:wire::canonical_codec::MAX_WIRE_BYTES,timeout,recovery_timeout,admission,recovery_admission,role_admission,max_per_connection},registration))
     }
     fn group(&self,claim:&ClaimedRoute)->Result<Arc<GroupPeer<R>>,Status>{
         let map=self.groups.read().map_err(|_|Status::unavailable("peer routing index unavailable"))?;
@@ -195,11 +213,56 @@ impl<R:CommittedPeerResolver> PeerService<R>{
             initial_membership_sha256:ack.initial_membership_sha256.to_vec(),
         })
     }
+    async fn root_recovery_request(&self,request:Request<wire::PeerRootRecoveryRequest>)->Result<wire::PeerRootRecoveryAck,Status>{
+        let leaf=certificate(&request)?;let req=request.into_inner();let route=required(req.route,"peer root recovery route")?;
+        let context=TlsPeerContext{leaf,claim:ClaimedRoute::decode(route.clone())?};
+        let slot=self.group(&context.claim)?;
+        if req.canonical_snapshot_manifest.is_empty()||req.canonical_snapshot_manifest.len()>slot.limits.snapshot.max_manifest_bytes{return Err(invalid("root recovery manifest exceeds actual group bound"))}
+        let commitment:[u8;32]=req.backup_proof_sha256.try_into().map_err(|_|invalid("exact backup proof SHA-256"))?;
+        if commitment==[0;32]{return Err(invalid("zero root backup proof"))}
+        let completion=meta_raft::codec::log_from_library(&id(required(req.completed_at,"original completed full LogId")?)?);
+        let absolute=super::anchor_service::time(required(req.absolute_deadline,"root recovery absolute deadline")?)?;
+        let deadline=meta_raft::state_machine::read_deadline::ReadDeadline::start_recovery(self.clock.now().map_err(peer_error)?,absolute,self.recovery_timeout)
+            .map_err(|_|Status::deadline_exceeded("root recovery deadline"))?;
+        let ack=slot.ingress.root_recovery_ack(&context,self.local_recovery.clone(),completion,commitment,req.canonical_snapshot_manifest,self.clock.clone(),deadline).await.map_err(peer_error)?;
+        if ack.node_id!=context.claim.target.node_id||ack.storage_generation!=context.claim.target.storage_generation||ack.peer_certificate_sha256!=self.local_recovery.certificate_sha256||
+            ack.process_incarnation!=self.local_recovery.process_incarnation||ack.immutable_archive_proof_sha256!=commitment{return Err(Status::permission_denied("root recovery local responder identity differs"))}
+        let log=|v|Some(encode_id(meta_raft::codec::log_to_library(v)));
+        Ok(wire::PeerRootRecoveryAck{
+            reversed_route:Some(wire::PeerRoute{cluster_incarnation:route.cluster_incarnation,group_id:route.group_id,
+                sender_node_id:route.target_node_id,target_node_id:route.sender_node_id,sender_storage_generation:route.target_storage_generation,
+                target_storage_generation:route.sender_storage_generation,membership_revision:route.membership_revision}),
+            process_incarnation:ack.process_incarnation,peer_certificate_sha256:ack.peer_certificate_sha256.to_vec(),
+            ready_at:log(ack.ready_at),local_applied:log(ack.local_applied),grant_issued_at:log(ack.grant_issued_at),
+            grant_sha256:ack.grant_sha256.to_vec(),role_sha256:ack.role_sha256.to_vec(),
+            recoverable_snapshot_applied:log(ack.recoverable_snapshot_applied),snapshot_manifest_sha256:ack.snapshot_manifest_sha256.to_vec(),
+            immutable_archive_proof_sha256:ack.immutable_archive_proof_sha256.to_vec(),retained_through:Some(super::anchor_service::wire_time(ack.retained_through)),
+        })
+    }
+    async fn backup_provider_role_request(&self,request:Request<wire::PeerBackupProviderRoleRequest>)->Result<wire::PeerBackupProviderRoleResponse,Status>{
+        let leaf=certificate(&request)?;let req=request.into_inner();let route=required(req.route,"backup provider root peer route")?;
+        let context=TlsPeerContext{leaf,claim:ClaimedRoute::decode(route.clone())?};let slot=self.group(&context.claim)?;
+        let cert:[u8;32]=req.provider_certificate_sha256.try_into().map_err(|_|invalid("exact provider SHA"))?;
+        if cert==[0;32]{return Err(invalid("zero provider certificate"))}
+        let absolute=super::anchor_service::time(required(req.absolute_deadline,"backup provider role absolute deadline")?)?;
+        let deadline=meta_raft::state_machine::read_deadline::ReadDeadline::start(self.clock.now().map_err(peer_error)?,absolute)
+            .map_err(|_|Status::deadline_exceeded("provider role deadline"))?;
+        let(applied,p)=slot.ingress.backup_provider_role(&context,cert,deadline,self.clock.clone()).await.map_err(peer_error)?;
+        if p.certificate_sha256!=cert{return Err(Status::permission_denied("current provider identity differs"))}
+        Ok(wire::PeerBackupProviderRoleResponse{reversed_route:Some(wire::PeerRoute{cluster_incarnation:route.cluster_incarnation,group_id:route.group_id,
+            sender_node_id:route.target_node_id,target_node_id:route.sender_node_id,sender_storage_generation:route.target_storage_generation,
+            target_storage_generation:route.sender_storage_generation,membership_revision:route.membership_revision}),
+            process_incarnation:self.local_recovery.process_incarnation.clone(),peer_certificate_sha256:self.local_recovery.certificate_sha256.to_vec(),
+            applied:Some(encode_id(meta_raft::codec::log_to_library(applied))),provider_certificate_sha256:p.certificate_sha256.to_vec(),
+            provider_enrollment_revision:Some(p.enrollment_revision),provider_enrollment_sha256:p.enrollment_sha256.to_vec(),permanent_process_sha256:p.process_sha256.to_vec()})
+    }
     async fn snapshot_request(&self,request:Request<Streaming<wire::PeerSnapshotFrame>>)->Result<wire::PeerSnapshotResponse,Status>{
-        let leaf=certificate(&request)?;let mut stream=request.into_inner();
+        let leaf=certificate(&request)?;let started=tokio::time::Instant::now();let sender=stream_ttl(&request)?;let mut stream=request.into_inner();
         use wire::peer_snapshot_frame::Value;
         let first=stream.message().await?.ok_or_else(||invalid("peer snapshot header required"))?;
         let Some(Value::Header(header))=first.value else{return Err(invalid("first peer snapshot frame must be header"))};
+        let left=sender.checked_sub(started.elapsed()).filter(|v|!v.is_zero()).ok_or_else(||Status::deadline_exceeded("snapshot sender timeout"))?.min(self.recovery_timeout);
+        let now=self.clock.now().map_err(peer_error)?;let deadline=meta_raft::state_machine::read_deadline::ReadDeadline::start_recovery(now,wall_upper(now,left)?,left).map_err(|_|Status::deadline_exceeded("snapshot ingress deadline"))?;
         let context=TlsPeerContext{leaf,claim:ClaimedRoute::decode(required(header.route,"peer route presence")?)?};
         let slot=self.group(&context.claim)?;let limits=slot.limits.snapshot;
         let manifest_bytes=meta_protocol::storage_model::max_encoded_envelope_bytes(limits.max_manifest_bytes).map_err(|_|Status::internal("manifest bound overflow"))?;
@@ -213,8 +276,8 @@ impl<R:CommittedPeerResolver> PeerService<R>{
         let meta=SnapshotMetaOf::<MetaConfig>{last_log_id:optional_id(header.last_log_id)?,last_membership:membership};
         let sha:[u8;32]=header.artifact_sha256.try_into().map_err(|_|invalid("raw artifact SHA-256 length"))?;
         let mut receive=slot.ingress.begin_snapshot(&context,vote(required(header.vote,"vote presence")?)?,meta,
-            header.canonical_snapshot_manifest,required(header.artifact_bytes,"artifact byte count presence")?,sha).await.map_err(peer_error)?;
-        while let Some(frame)=stream.message().await?{
+            header.canonical_snapshot_manifest,required(header.artifact_bytes,"artifact byte count presence")?,sha,deadline,self.clock.clone()).await.map_err(peer_error)?;
+        while let Some(frame)=tokio::time::timeout_at(deadline.monotonic_end(),stream.message()).await.map_err(|_|Status::deadline_exceeded("snapshot ingress deadline"))??{
             let Some(Value::Chunk(chunk))=frame.value else{return Err(invalid("unexpected second peer snapshot header or absent chunk"))};
             if chunk.data.is_empty()||chunk.data.len()>slot.limits.max_chunk_bytes{return Err(invalid("peer snapshot chunk size"))}
             receive=receive.write_chunk(required(chunk.offset,"snapshot chunk offset presence")?,chunk.data).await.map_err(peer_error)?;
@@ -254,8 +317,16 @@ impl<R:CommittedPeerResolver> wire::meta_peer_service_server::MetaPeerService fo
         let _permit=self.acquire()?;
         tokio::time::timeout(self.timeout,self.genesis_applied_request(req)).await.map_err(|_|Status::deadline_exceeded("peer root genesis deadline"))?.map(Response::new)
     }
+    async fn read_root_recovery(&self,req:Request<wire::PeerRootRecoveryRequest>)->Result<Response<wire::PeerRootRecoveryAck>,Status>{
+        let _permit=self.recovery_admission.clone().try_acquire_owned().map_err(|_|Status::resource_exhausted("bounded recovery admission"))?;
+        tokio::time::timeout(self.recovery_timeout,self.root_recovery_request(req)).await.map_err(|_|Status::deadline_exceeded("peer root recovery deadline"))?.map(Response::new)
+    }
+    async fn read_backup_provider_role(&self,req:Request<wire::PeerBackupProviderRoleRequest>)->Result<Response<wire::PeerBackupProviderRoleResponse>,Status>{
+        let _permit=self.role_admission.clone().try_acquire_owned().map_err(|_|Status::resource_exhausted("bounded provider role admission"))?;
+        tokio::time::timeout(self.timeout,self.backup_provider_role_request(req)).await.map_err(|_|Status::deadline_exceeded("provider role deadline"))?.map(Response::new)
+    }
     async fn install_snapshot(&self,req:Request<Streaming<wire::PeerSnapshotFrame>>)->Result<Response<wire::PeerSnapshotResponse>,Status>{
-        let _permit=self.acquire()?;
-        tokio::time::timeout(self.timeout,self.snapshot_request(req)).await.map_err(|_|Status::deadline_exceeded("peer deadline"))?.map(Response::new)
+        let _permit=self.recovery_admission.clone().try_acquire_owned().map_err(|_|Status::resource_exhausted("bounded recovery admission"))?;
+        tokio::time::timeout(self.recovery_timeout,self.snapshot_request(req)).await.map_err(|_|Status::deadline_exceeded("peer deadline"))?.map(Response::new)
     }
 }

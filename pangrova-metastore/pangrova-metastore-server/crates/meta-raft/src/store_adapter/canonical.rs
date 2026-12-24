@@ -18,6 +18,7 @@ impl CanonicalLogCodec {
 fn error(e:impl std::fmt::Display)->io::Error {io::Error::other(e.to_string())}
 impl LogCodec<MetaConfig> for CanonicalLogCodec {
     fn id_term(&self,id:&LogIdOf<MetaConfig>)->u64{id.leader_id.term}
+    fn membership_limits(&self)->storage_model::MembershipLimits{self.limits.membership}
     fn vote_term(&self,vote:&VoteOf<MetaConfig>)->u64{vote.leader_id.term}
     fn marker_key(&self,marker:Marker)->&[u8] {
         match marker {

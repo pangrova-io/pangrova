@@ -146,7 +146,24 @@ jobs:
           evidence_status=$?
           python3 "$PROBE/verify-build-provenance.py" run "$RUNNER_TEMP/s08-evidence/actual-tests.log" "$RUNNER_TEMP/s08-evidence/current-build-provenance.json"
           provenance_status=$?
+          # Build and execute the actual sole product CLI even when the raw
+          # official Suite failed; no alternate workspace or cached binary.
+          cargo build --manifest-path "$STORE/Cargo.toml" --locked -p meta-server --bin meta-server --message-format=json > "$RUNNER_TEMP/s08-evidence/product-cli-build.jsonl"
+          cli_status=$?
+          if [ "$cli_status" = 0 ]; then
+            python3 "$PROBE/verify-build-provenance.py" cli "$RUNNER_TEMP/s08-evidence/product-cli-build.jsonl" "$(git rev-parse --show-toplevel)" "$CARGO_TARGET_DIR" "$RUNNER_TEMP/s08-evidence/product-cli-provenance.json"
+            cli_status=$?
+          fi
+          if [ "$cli_status" = 0 ]; then
+            "$CARGO_TARGET_DIR/debug/meta-server" --version > "$RUNNER_TEMP/s08-evidence/product-cli-version.txt"
+            cli_status=$?
+          fi
+          if [ "$cli_status" = 0 ]; then
+            python3 "$PROBE/verify-build-provenance.py" cli-run "$RUNNER_TEMP/s08-evidence/product-cli-provenance.json" "$RUNNER_TEMP/s08-evidence/product-cli-version.txt"
+            cli_status=$?
+          fi
           set -e
+          test "$cli_status" = 0
           test "$cargo_status" = 0
           test "$evidence_status" = 0
           test "$provenance_status" = 0

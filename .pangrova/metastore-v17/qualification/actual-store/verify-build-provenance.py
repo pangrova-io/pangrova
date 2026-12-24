@@ -61,12 +61,43 @@ def verify_run(log,record):
             raise ValueError(f"actual executable changed after verified build: {item['crate']}")
     print(f"actual exact freshly built source-bound executable(s): {len(matches)}/{len(expected)}")
 
+def verify_cli(json_log,source_root,target_root):
+    source_root=source_root.resolve(strict=True);target_root=target_root.resolve(strict=True)
+    expected=(source_root/SOURCE/"meta-server"/"src/main.rs").resolve(strict=True)
+    manifest=(source_root/SOURCE/"meta-server"/"Cargo.toml").resolve(strict=True)
+    matches=[]
+    for line in json_log.splitlines():
+        item=json.loads(line)
+        if item.get("reason")!="compiler-artifact" or not item.get("executable"):
+            continue
+        if item["target"].get("kind")!=["bin"] or item["target"].get("name")!="meta-server":
+            continue
+        executable=Path(item["executable"]).resolve(strict=True)
+        if item.get("fresh") is not False or item.get("profile",{}).get("test") is not False or Path(item["target"]["src_path"]).resolve(strict=True)!=expected or Path(item["manifest_path"]).resolve(strict=True)!=manifest or executable!=(target_root/"debug/meta-server").resolve(strict=True):
+            raise ValueError("actual product CLI source/build/executable provenance differs")
+        matches.append(executable)
+    if len(matches)!=1:
+        raise ValueError("actual product CLI executable missing/duplicate")
+    executable=matches[0]
+    return {"source":str(expected),"manifest":str(manifest),"executable":str(executable),"sha256":sha(executable)}
+
+
 if __name__=="__main__":
     if sys.argv[1]=="build":
         _,_,json_log,root,target,evidence,*expected=sys.argv
         report=verify_build(Path(json_log).read_text(),Path(root),Path(target),expected)
         Path(evidence).write_text(json.dumps(report,sort_keys=True,indent=2)+"\n")
         print(f"fresh exact compiler source and executable roster: {len(expected)}/{len(expected)}")
+    elif sys.argv[1]=="cli":
+        _,_,json_log,root,target,evidence=sys.argv
+        report=verify_cli(Path(json_log).read_text(),Path(root),Path(target))
+        Path(evidence).write_text(json.dumps(report,sort_keys=True,indent=2)+"\n")
+        print("actual freshly built exact product CLI executable")
+    elif sys.argv[1]=="cli-run":
+        _,_,evidence,result=sys.argv
+        report=json.loads(Path(evidence).read_text())
+        if sha(Path(report["executable"]))!=report["sha256"] or Path(result).read_text().splitlines()!=["meta-server 0.0.0"]:
+            raise ValueError("actual product CLI binary/version result differs")
     elif sys.argv[1]=="run":
         _,_,log,evidence=sys.argv
         verify_run(Path(log).read_text(),json.loads(Path(evidence).read_text()))

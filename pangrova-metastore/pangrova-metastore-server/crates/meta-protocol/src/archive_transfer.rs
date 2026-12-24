@@ -41,11 +41,13 @@ pub struct ArchiveNamespace{pub provider:ObjectProvider,pub scope_sha256:Hash,pu
 impl ArchiveNamespace{
  fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{require_object_key(&self.key_prefix)?;p.push(self.provider as u8);p.extend(self.scope_sha256);framed(p,self.key_prefix.as_bytes())?;Ok(())}
  fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{provider:ObjectProvider::read(r)?,scope_sha256:hash(r)?,key_prefix:String::from_utf8(read_frame(r,1024)?).map_err(|_|CodecError::Utf8)?};let mut p=Vec::new();v.append(&mut p)?;Ok(v)}
- pub(super) fn key(&self,cluster:&[u8],scope:&[u8],sequence:u64,kind:SlotKind)->Result<String,CodecError>{
+ pub(super) fn key(&self,cluster:&[u8],scope:&[u8],sequence:u64,kind:SlotKind)->Result<String,CodecError>{self.owned_key(cluster,scope,sequence,match kind{SlotKind::Receipt=>"receipt",SlotKind::Index=>"index"})}
+ pub(crate) fn backup_key(&self,cluster:&[u8],scope:&[u8],sequence:u64,manifest:bool)->Result<String,CodecError>{if scope!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}self.owned_key(cluster,scope,sequence,if manifest{"backup-manifest"}else{"backup-content"})}
+ fn owned_key(&self,cluster:&[u8],scope:&[u8],sequence:u64,tail:&str)->Result<String,CodecError>{
   if sequence==0{return Err(CodecError::Bounds)}opaque(cluster)?;opaque(scope)?;let mut p=Vec::new();framed(&mut p,cluster)?;framed(&mut p,scope)?;
   let mut h=Sha256::new();h.update(NAMESPACE_DOMAIN);h.update(p);let digest:Hash=h.finalize().into();
   let hex=digest.iter().map(|b|format!("{b:02x}")).collect::<String>();
-  let key=format!("{}/{}/{}/{}",self.key_prefix,hex,sequence,match kind{SlotKind::Receipt=>"receipt",SlotKind::Index=>"index"});require_object_key(&key)?;Ok(key)
+  let key=format!("{}/{}/{}/{}",self.key_prefix,hex,sequence,tail);require_object_key(&key)?;Ok(key)
  }
  /// Exact original committed namespace, never inferred from an object URL.
  fn require_committed_ref(&self,cluster:&[u8],scope:&[u8],max_sequence:u64,kind:SlotKind,object:&ImmutableObjectRef,max:u64)->Result<(),CodecError>{
@@ -72,62 +74,82 @@ impl RecoveryVerifiedEvidence{
 }
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct TransferSlot{pub target:ImmutableObjectTarget,pub phase:SlotPhase}
 impl TransferSlot{
- fn append(&self,p:&mut Vec<u8>,max:u64)->Result<(),CodecError>{self.target.append(p,max)?;match &self.phase{
+ pub(crate) fn append(&self,p:&mut Vec<u8>,max:u64)->Result<(),CodecError>{self.target.append(p,max)?;match &self.phase{
   SlotPhase::Reserved=>p.push(0),SlotPhase::Started(a)=>{p.push(1);a.append(p)?;},
   SlotPhase::Acknowledged(a,o)=>{p.push(2);a.append(p)?;self.target.require_matches(o,max)?;o.append(p,max)?;},
   SlotPhase::Verified(a,o,retention)=>{p.push(3);a.append(p)?;self.target.require_matches(o,max)?;o.append(p,max)?;retention.require(o,retention.required_through,retention.observed_at,max)?;retention.append(p)?;}
  }Ok(())}
- fn read(r:&mut Cursor<'_>,max:u64)->Result<Self,CodecError>{let target=ImmutableObjectTarget::read(r,max)?;let phase=match r.u8()?{
+ pub(crate) fn read(r:&mut Cursor<'_>,max:u64)->Result<Self,CodecError>{let target=ImmutableObjectTarget::read(r,max)?;let phase=match r.u8()?{
   0=>SlotPhase::Reserved,1=>SlotPhase::Started(ArchiveAuthority::read(r)?),2=>SlotPhase::Acknowledged(ArchiveAuthority::read(r)?,ImmutableObjectRef::read(r,max)?),3=>SlotPhase::Verified(ArchiveAuthority::read(r)?,ImmutableObjectRef::read(r,max)?,FixedRetentionEvidence::read(r)?),_=>return Err(CodecError::Kind)};
   let v=Self{target,phase};let mut p=Vec::new();v.append(&mut p,max)?;Ok(v)}
- fn require_starter(&self,current:&ArchiveAuthority)->Result<(),CodecError>{
+ pub(crate) fn require_starter(&self,current:&ArchiveAuthority)->Result<(),CodecError>{
   let starter=match &self.phase{SlotPhase::Reserved=>return Ok(()),SlotPhase::Started(a)|SlotPhase::Acknowledged(a,_)|SlotPhase::Verified(a,_,_)=>a};
   if starter.actor.execution_id!=current.actor.execution_id||starter.actor.fencing_token>current.actor.fencing_token||(starter.actor.fencing_token==current.actor.fencing_token&&starter!=current){return Err(CodecError::Inconsistent)}Ok(())
  }
+ pub(crate) fn start_exact(&mut self,actor:&ArchiveAuthority)->Result<(),CodecError>{if !matches!(self.phase,SlotPhase::Reserved){return Err(CodecError::Inconsistent)}self.phase=SlotPhase::Started(actor.clone());Ok(())}
+ pub(crate) fn acknowledge_exact(&mut self,starter:&ArchiveAuthority,original:ImmutableObjectRef,max:u64)->Result<(),CodecError>{self.target.require_matches(&original,max)?;match &self.phase{SlotPhase::Started(a) if a==starter=>self.phase=SlotPhase::Acknowledged(starter.clone(),original),SlotPhase::Acknowledged(a,o)|SlotPhase::Verified(a,o,_) if a==starter&&o==&original=>(),_=>return Err(CodecError::Inconsistent)}Ok(())}
+ pub(crate) fn confirm_exact(&mut self,original:&ImmutableObjectRef,observed_sha256:Hash,retention:FixedRetentionEvidence,required:InstantValue,clock:InstantValue,max:u64)->Result<(),CodecError>{self.target.require_matches(original,max)?;if observed_sha256!=original.content_sha256{return Err(CodecError::Checksum)}retention.require(original,required,clock,max)?;match &self.phase{SlotPhase::Acknowledged(a,o) if o==original=>self.phase=SlotPhase::Verified(a.clone(),o.clone(),retention),SlotPhase::Verified(_,o,prior) if o==original&&prior==&retention=>(),_=>return Err(CodecError::Inconsistent)}Ok(())}
  pub fn retention(&self)->Result<&FixedRetentionEvidence,CodecError>{match &self.phase{SlotPhase::Verified(_,_,e)=>Ok(e),_=>Err(CodecError::Inconsistent)}}
- fn verified(&self)->Result<&ImmutableObjectRef,CodecError>{match &self.phase{SlotPhase::Verified(_,o,_)=>Ok(o),_=>Err(CodecError::Inconsistent)}}
+ pub(crate) fn verified(&self)->Result<&ImmutableObjectRef,CodecError>{match &self.phase{SlotPhase::Verified(_,o,_)=>Ok(o),_=>Err(CodecError::Inconsistent)}}
 }
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct ActiveArchiveTransfer{
  pub sequence:u64,pub actor:ArchiveAuthority,pub root_commitment:Hash,pub operation_id:Vec<u8>,pub receipt_sha256:Hash,
  pub receipt:TransferSlot,pub index:Option<TransferSlot>,
 }
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum ArchiveActiveTransfer{Idle,Receipt(ActiveArchiveTransfer),RootBackup{sequence:u64}}
+impl ArchiveActiveTransfer{
+ pub fn is_idle(&self)->bool{matches!(self,Self::Idle)}
+ pub fn receipt(&self)->Option<&ActiveArchiveTransfer>{if let Self::Receipt(v)=self{Some(v)}else{None}}
+ fn receipt_mut(&mut self)->Option<&mut ActiveArchiveTransfer>{if let Self::Receipt(v)=self{Some(v)}else{None}}
+ pub fn backup_sequence(&self)->Option<u64>{if let Self::RootBackup{sequence}=self{Some(*sequence)}else{None}}
+}
 #[derive(Clone,Debug,Eq,PartialEq)]pub struct ArchiveTransferState{
- pub cluster_incarnation:Vec<u8>,pub scope_id:Vec<u8>,pub namespace:ArchiveNamespace,pub highwater:u64,pub active:Option<ActiveArchiveTransfer>,
+ pub cluster_incarnation:Vec<u8>,pub scope_id:Vec<u8>,pub namespace:ArchiveNamespace,pub highwater:u64,pub active:ArchiveActiveTransfer,
 }
 impl ArchiveTransferState{
  fn payload(&self,max:u64)->Result<Vec<u8>,CodecError>{
   opaque(&self.cluster_incarnation)?;opaque(&self.scope_id)?;let mut p=Vec::new();framed(&mut p,&self.cluster_incarnation)?;framed(&mut p,&self.scope_id)?;self.namespace.append(&mut p)?;p.extend(self.highwater.to_be_bytes());
-  match &self.active{None=>p.push(0),Some(a)=>{
+  match &self.active{ArchiveActiveTransfer::Idle=>p.push(0),ArchiveActiveTransfer::RootBackup{sequence}=>{if *sequence==0||*sequence!=self.highwater||self.scope_id!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE{return Err(CodecError::Inconsistent)}p.push(2);p.extend(sequence.to_be_bytes())},ArchiveActiveTransfer::Receipt(a)=>{
    if a.sequence==0||a.sequence!=self.highwater||a.receipt.target.content_sha256!=a.receipt_sha256{return Err(CodecError::Inconsistent)}opaque(&a.operation_id)?;
    self.namespace.require_target(&self.cluster_incarnation,&self.scope_id,a.sequence,SlotKind::Receipt,&a.receipt.target,max)?;a.receipt.require_starter(&a.actor)?;
    p.push(1);p.extend(a.sequence.to_be_bytes());a.actor.append(&mut p)?;p.extend(a.root_commitment);framed(&mut p,&a.operation_id)?;p.extend(a.receipt_sha256);a.receipt.append(&mut p,max)?;
    match &a.index{None=>p.push(0),Some(v)=>{a.receipt.verified()?;v.require_starter(&a.actor)?;self.namespace.require_target(&self.cluster_incarnation,&self.scope_id,a.sequence,SlotKind::Index,&v.target,max)?;p.push(1);v.append(&mut p,max)?;}}
   }}if p.len()>MAX_TRANSFER_PAYLOAD{return Err(CodecError::Bounds)}Ok(p)
  }
- pub fn encode(&self,revision:u64,max:u64)->Result<Vec<u8>,CodecError>{storage_model::encode(Kind::ArchiveTransferState,revision,super::retention::FEATURE_ARCHIVE,&self.payload(max)?,MAX_TRANSFER_PAYLOAD)}
+ pub fn required_features(&self)->u64{super::retention::FEATURE_ARCHIVE|if self.active.backup_sequence().is_some(){crate::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT}else{0}}
+ pub fn encode(&self,revision:u64,max:u64)->Result<Vec<u8>,CodecError>{storage_model::encode(Kind::ArchiveTransferState,revision,self.required_features(),&self.payload(max)?,MAX_TRANSFER_PAYLOAD)}
  pub fn decode(bytes:&[u8],max:u64)->Result<(u64,Self),CodecError>{
-  let (revision,features,p)=storage_model::decode(Kind::ArchiveTransferState,bytes,super::retention::FEATURE_ARCHIVE,MAX_TRANSFER_PAYLOAD)?;if features!=super::retention::FEATURE_ARCHIVE{return Err(CodecError::Feature)}
+  let (revision,features,p)=storage_model::decode(Kind::ArchiveTransferState,bytes,super::retention::FEATURE_ARCHIVE|crate::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,MAX_TRANSFER_PAYLOAD)?;
   let mut r=Cursor::new(p);let cluster_incarnation=read_frame(&mut r,MAX_OP_ID)?;let scope_id=read_frame(&mut r,MAX_OP_ID)?;let namespace=ArchiveNamespace::read(&mut r)?;let highwater=r.u64()?;
-  let active=match r.u8()?{0=>None,1=>Some(ActiveArchiveTransfer{sequence:r.u64()?,actor:ArchiveAuthority::read(&mut r)?,root_commitment:hash(&mut r)?,operation_id:read_frame(&mut r,MAX_OP_ID)?,receipt_sha256:hash(&mut r)?,receipt:TransferSlot::read(&mut r,max)?,index:match r.u8()?{0=>None,1=>Some(TransferSlot::read(&mut r,max)?),_=>return Err(CodecError::Kind)}}),_=>return Err(CodecError::Kind)};
-  r.finish()?;let v=Self{cluster_incarnation,scope_id,namespace,highwater,active};if v.payload(max)?!=p{return Err(CodecError::NonCanonical)}Ok((revision,v))
+  let active=match r.u8()?{0=>ArchiveActiveTransfer::Idle,1=>ArchiveActiveTransfer::Receipt(ActiveArchiveTransfer{sequence:r.u64()?,actor:ArchiveAuthority::read(&mut r)?,root_commitment:hash(&mut r)?,operation_id:read_frame(&mut r,MAX_OP_ID)?,receipt_sha256:hash(&mut r)?,receipt:TransferSlot::read(&mut r,max)?,index:match r.u8()?{0=>None,1=>Some(TransferSlot::read(&mut r,max)?),_=>return Err(CodecError::Kind)}}),2=>ArchiveActiveTransfer::RootBackup{sequence:r.u64()?},_=>return Err(CodecError::Kind)};
+  r.finish()?;let v=Self{cluster_incarnation,scope_id,namespace,highwater,active};if features!=v.required_features(){return Err(CodecError::Feature)}if v.payload(max)?!=p{return Err(CodecError::NonCanonical)}Ok((revision,v))
  }
- pub(super) fn prior_committed_sequence(&self)->Result<u64,CodecError>{match &self.active{None=>Ok(self.highwater),Some(a) if a.sequence==self.highwater=>self.highwater.checked_sub(1).ok_or(CodecError::Inconsistent),_=>Err(CodecError::Inconsistent)}}
- pub fn next_key(&self,kind:SlotKind)->Result<String,CodecError>{let sequence=match kind{SlotKind::Receipt=>{if self.active.is_some(){return Err(CodecError::Inconsistent)}self.highwater.checked_add(1).ok_or(CodecError::Bounds)?},SlotKind::Index=>self.active.as_ref().ok_or(CodecError::Inconsistent)?.sequence};self.namespace.key(&self.cluster_incarnation,&self.scope_id,sequence,kind)}
+ pub(super) fn prior_committed_sequence(&self)->Result<u64,CodecError>{match &self.active{ArchiveActiveTransfer::Idle=>Ok(self.highwater),ArchiveActiveTransfer::Receipt(a) if a.sequence==self.highwater=>self.highwater.checked_sub(1).ok_or(CodecError::Inconsistent),ArchiveActiveTransfer::RootBackup{sequence} if *sequence==self.highwater=>self.highwater.checked_sub(1).ok_or(CodecError::Inconsistent),_=>Err(CodecError::Inconsistent)}}
+ pub(crate) fn reserve_root_backup(&self,max:u64)->Result<Self,CodecError>{if self.scope_id!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE||!self.active.is_idle(){return Err(CodecError::Inconsistent)}let mut n=self.checked(max)?;n.highwater=n.highwater.checked_add(1).ok_or(CodecError::Bounds)?;n.active=ArchiveActiveTransfer::RootBackup{sequence:n.highwater};n.checked(max)}
+ /// Original next reservation preview only: no physical write permission.
+ pub fn require_next_root_backup_target(&self,sequence:u64,kind:super::root_backup::BackupSlotKind,target:&ImmutableObjectTarget,max_archive_object:u64)->Result<(),CodecError>{
+  let next=self.reserve_root_backup(max_archive_object)?;
+  target.validate(i64::MAX as u64)?;
+  if next.highwater!=sequence||target.provider!=self.namespace.provider||target.scope_sha256!=self.namespace.scope_sha256||target.object_key!=self.namespace.backup_key(&self.cluster_incarnation,&self.scope_id,sequence,kind==super::root_backup::BackupSlotKind::Manifest)?{return Err(CodecError::Inconsistent)}Ok(())
+ }
+ pub(crate) fn complete_root_backup(&self,sequence:u64,max:u64)->Result<Self,CodecError>{if self.active.backup_sequence()!=Some(sequence){return Err(CodecError::Inconsistent)}let mut n=self.checked(max)?;n.active=ArchiveActiveTransfer::Idle;n.checked(max)}
+ pub fn next_key(&self,kind:SlotKind)->Result<String,CodecError>{let sequence=match kind{SlotKind::Receipt=>{if !self.active.is_idle(){return Err(CodecError::Inconsistent)}self.highwater.checked_add(1).ok_or(CodecError::Bounds)?},SlotKind::Index=>self.active.receipt().ok_or(CodecError::Inconsistent)?.sequence};self.namespace.key(&self.cluster_incarnation,&self.scope_id,sequence,kind)}
  fn checked(&self,max:u64)->Result<Self,CodecError>{self.payload(max)?;Ok(self.clone())}
- fn current_active(&self,actor:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue)->Result<&ActiveArchiveTransfer,CodecError>{actor.require_current(anchor,clock)?;let a=self.active.as_ref().ok_or(CodecError::Inconsistent)?;if &a.actor!=actor{return Err(CodecError::Inconsistent)}Ok(a)}
+ fn current_active(&self,actor:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue)->Result<&ActiveArchiveTransfer,CodecError>{actor.require_current(anchor,clock)?;let a=self.active.receipt().ok_or(CodecError::Inconsistent)?;if &a.actor!=actor{return Err(CodecError::Inconsistent)}Ok(a)}
  fn slot_mut(active:&mut ActiveArchiveTransfer,kind:SlotKind)->Result<&mut TransferSlot,CodecError>{match kind{SlotKind::Receipt=>Ok(&mut active.receipt),SlotKind::Index=>active.index.as_mut().ok_or(CodecError::Inconsistent)}}
  pub fn begin(&self,actor:ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,root:&ArchiveRoot,hot_receipt:&[u8],target:ImmutableObjectTarget,limits:ArchiveLimits)->Result<Self,CodecError>{
-  actor.require_current(anchor,clock)?;let mut next=self.checked(limits.max_object_bytes)?;if next.active.is_some()||root.scope_id!=self.scope_id{return Err(CodecError::Inconsistent)}
+  actor.require_current(anchor,clock)?;let mut next=self.checked(limits.max_object_bytes)?;if !next.active.is_idle()||root.scope_id!=self.scope_id{return Err(CodecError::Inconsistent)}
   let receipt=decode_operation_receipt(hot_receipt,limits.max_receipt_payload,limits.max_roster_anchors)?;
   operation_receipt_storage_bytes(&self.scope_id,&receipt,limits.max_receipt_payload)?;
   if target.size_bytes!=i64::try_from(hot_receipt.len()).map_err(|_|CodecError::Bounds)?||target.content_sha256!=sha(hot_receipt){return Err(CodecError::Checksum)}
   let sequence=self.highwater.checked_add(1).ok_or(CodecError::Bounds)?;self.namespace.require_target(&self.cluster_incarnation,&self.scope_id,sequence,SlotKind::Receipt,&target,limits.max_object_bytes)?;
-  next.highwater=sequence;next.active=Some(ActiveArchiveTransfer{sequence,actor,root_commitment:root.commitment(limits)?,operation_id:receipt.operation_id()?.to_vec(),receipt_sha256:sha(hot_receipt),receipt:TransferSlot{target,phase:SlotPhase::Reserved},index:None});next.checked(limits.max_object_bytes)
+  next.highwater=sequence;next.active=ArchiveActiveTransfer::Receipt(ActiveArchiveTransfer{sequence,actor,root_commitment:root.commitment(limits)?,operation_id:receipt.operation_id()?.to_vec(),receipt_sha256:sha(hot_receipt),receipt:TransferSlot{target,phase:SlotPhase::Reserved},index:None});next.checked(limits.max_object_bytes)
  }
  /// Recovery only of same original execution anchor and strictly newer fence.
  /// Never changes an already STARTED slot back to RESERVED.
  pub fn claim_recovery(&self,actor:ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,max:u64)->Result<Self,CodecError>{
-  actor.require_current(anchor,clock)?;let mut n=self.checked(max)?;let a=n.active.as_mut().ok_or(CodecError::Inconsistent)?;
+  actor.require_current(anchor,clock)?;let mut n=self.checked(max)?;let a=n.active.receipt_mut().ok_or(CodecError::Inconsistent)?;
   if actor.actor.execution_id!=a.actor.actor.execution_id||actor.actor.fencing_token<=a.actor.actor.fencing_token{return Err(CodecError::Inconsistent)}a.actor=actor;n.checked(max)
  }
  /// New authority may rebind only a held sequence whose exact original
@@ -146,38 +168,35 @@ impl ArchiveTransferState{
     _=>Err(CodecError::Inconsistent),
    }
   }
-  let mut next=self.checked(limits.max_object_bytes)?;let a=next.active.as_mut().ok_or(CodecError::Inconsistent)?;
+  let mut next=self.checked(limits.max_object_bytes)?;let a=next.active.receipt_mut().ok_or(CodecError::Inconsistent)?;
   known(&mut a.receipt,receipt,required,clock,minimum_observed_at,limits.max_object_bytes)?;
   match &mut a.index{Some(slot)=>known(slot,index,required,clock,minimum_observed_at,limits.max_object_bytes)?,None if index.is_none()=>(),None=>return Err(CodecError::Inconsistent)}
   next.checked(limits.max_object_bytes)
  }
  pub fn start(&self,actor:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,kind:SlotKind,max:u64)->Result<Self,CodecError>{
-  self.current_active(actor,anchor,clock)?;let mut n=self.checked(max)?;let slot=Self::slot_mut(n.active.as_mut().ok_or(CodecError::Inconsistent)?,kind)?;
-  if !matches!(slot.phase,SlotPhase::Reserved){return Err(CodecError::Inconsistent)}slot.phase=SlotPhase::Started(actor.clone());n.checked(max)
+  self.current_active(actor,anchor,clock)?;let mut n=self.checked(max)?;let slot=Self::slot_mut(n.active.receipt_mut().ok_or(CodecError::Inconsistent)?,kind)?;
+  slot.start_exact(actor)?;n.checked(max)
  }
  /// Original exact ACK only. The actual authenticated original starter can
  /// preserve a late one-shot provider ACK even after its lease expired/rebound.
  /// No inferred HEAD, caller-supplied new identity or repeat PUT is allowed.
  pub fn acknowledge(&self,starter:&ArchiveAuthority,kind:SlotKind,original:ImmutableObjectRef,max:u64)->Result<Self,CodecError>{
-  let mut n=self.checked(max)?;let slot=Self::slot_mut(n.active.as_mut().ok_or(CodecError::Inconsistent)?,kind)?;slot.target.require_matches(&original,max)?;
-  match &slot.phase{SlotPhase::Started(a) if a==starter=>slot.phase=SlotPhase::Acknowledged(starter.clone(),original),SlotPhase::Acknowledged(a,o)|SlotPhase::Verified(a,o,_) if a==starter&&o==&original=>(),_=>return Err(CodecError::Inconsistent)}n.checked(max)
+  let mut n=self.checked(max)?;let slot=Self::slot_mut(n.active.receipt_mut().ok_or(CodecError::Inconsistent)?,kind)?;slot.acknowledge_exact(starter,original,max)?;n.checked(max)
  }
  pub fn confirm(&self,actor:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,kind:SlotKind,original:&ImmutableObjectRef,observed_sha256:Hash,retention:FixedRetentionEvidence,required_through:InstantValue,max:u64)->Result<Self,CodecError>{
-  self.current_active(actor,anchor,clock)?;let mut n=self.checked(max)?;let slot=Self::slot_mut(n.active.as_mut().ok_or(CodecError::Inconsistent)?,kind)?;slot.target.require_matches(original,max)?;
-  if observed_sha256!=original.content_sha256{return Err(CodecError::Checksum)}retention.require(original,required_through,clock,max)?;
-  match &slot.phase{SlotPhase::Acknowledged(a,o) if o==original=>slot.phase=SlotPhase::Verified(a.clone(),o.clone(),retention),SlotPhase::Verified(_,o,prior) if o==original&&prior==&retention=>(),_=>return Err(CodecError::Inconsistent)}n.checked(max)
+  self.current_active(actor,anchor,clock)?;let mut n=self.checked(max)?;let slot=Self::slot_mut(n.active.receipt_mut().ok_or(CodecError::Inconsistent)?,kind)?;slot.confirm_exact(original,observed_sha256,retention,required_through,clock,max)?;n.checked(max)
  }
  pub fn reserve_index(&self,actor:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,root:&ArchiveRoot,path:&super::index_pages::OriginalPath,leaf:&ArchiveLeaf,target:ImmutableObjectTarget,limits:ArchiveLimits)->Result<Self,CodecError>{
   let a=self.current_active(actor,anchor,clock)?;if a.index.is_some()||a.root_commitment!=root.commitment(limits)?||leaf.scope_id!=self.scope_id||leaf.operation_id!=a.operation_id||leaf.receipt_sha256!=a.receipt_sha256||leaf.object!=*a.receipt.verified()?||leaf.offset!=0||leaf.length!=leaf.object.size_bytes as u64{return Err(CodecError::Inconsistent)}
   path.require_original_namespace(self,limits)?;let page=super::index_pages::prepare_page(root,path,leaf,limits)?;self.namespace.require_target(&self.cluster_incarnation,&self.scope_id,a.sequence,SlotKind::Index,&target,limits.max_object_bytes)?;
   if target.size_bytes!=i64::try_from(page.len()).map_err(|_|CodecError::Bounds)?||target.content_sha256!=sha(&page){return Err(CodecError::Checksum)}
-  let mut n=self.checked(limits.max_object_bytes)?;n.active.as_mut().ok_or(CodecError::Inconsistent)?.index=Some(TransferSlot{target,phase:SlotPhase::Reserved});n.checked(limits.max_object_bytes)
+  let mut n=self.checked(limits.max_object_bytes)?;n.active.receipt_mut().ok_or(CodecError::Inconsistent)?.index=Some(TransferSlot{target,phase:SlotPhase::Reserved});n.checked(limits.max_object_bytes)
  }
  /// Prepare cleared state ONLY for the same atomic terminal root/counter/hot
  /// receipt batch. The caller must publish this together, never separately.
  pub fn finish_verified(&self,actor:&ArchiveAuthority,anchor:&AnchorState,clock:InstantValue,root:&ArchiveRoot,leaf:&ArchiveLeaf,index:&ImmutableObjectRef,limits:ArchiveLimits)->Result<Self,CodecError>{
   let a=self.current_active(actor,anchor,clock)?;if a.root_commitment!=root.commitment(limits)?||leaf.scope_id!=self.scope_id||leaf.operation_id!=a.operation_id||leaf.receipt_sha256!=a.receipt_sha256||leaf.object!=*a.receipt.verified()?||leaf.offset!=0||leaf.length!=leaf.object.size_bytes as u64||a.index.as_ref().ok_or(CodecError::Inconsistent)?.verified()?!=index{return Err(CodecError::Inconsistent)}
-  let mut n=self.checked(limits.max_object_bytes)?;n.active=None;n.checked(limits.max_object_bytes)
+  let mut n=self.checked(limits.max_object_bytes)?;n.active=ArchiveActiveTransfer::Idle;n.checked(limits.max_object_bytes)
  }
 }
 
@@ -195,7 +214,7 @@ mod tests{
  fn ack(v:&ImmutableObjectTarget,version:&str)->ImmutableObjectRef{ImmutableObjectRef{provider:v.provider,scope_sha256:v.scope_sha256,object_key:v.object_key.clone(),version_id:version.into(),size_bytes:v.size_bytes,content_sha256:v.content_sha256}}
  fn retained(object:&ImmutableObjectRef,observed:i64)->FixedRetentionEvidence{FixedRetentionEvidence::from_provider_observation(object,time(observed),time(200),time(300),limits().max_object_bytes).unwrap()}
  fn initial()->(ArchiveTransferState,ArchiveRoot,Vec<u8>){
-  let scope=b"scope".to_vec();let state=ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:scope.clone(),namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive/qualified".into()},highwater:0,active:None};
+  let scope=b"scope".to_vec();let state=ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:scope.clone(),namespace:ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive/qualified".into()},highwater:0,active:ArchiveActiveTransfer::Idle};
   let root=ArchiveRoot::empty(scope).unwrap();let raw=OperationReceipt::Renewal(PersistedRenewalReceipt{response:TypedResponse::Rejected{operation_id:b"op".to_vec(),intent_sha256:[3;32],applied_revision:8,reason:RenewalRejection::Capacity},absolute_deadline:time(100)}).encode(32768).unwrap();(state,root,raw)
  }
  struct Empty;impl OriginalIndexReader for Empty{fn read_original(&mut self,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{panic!("explicit empty archive")}}
@@ -213,7 +232,7 @@ mod tests{
   assert!(state.finish_verified(&b,&bb,time(12),&root,&leaf,&page_object,limits()).is_err());
   let state=state.reserve_index(&b,&bb,time(12),&root,&path,&leaf,page_target,limits()).unwrap();let state=state.start(&b,&bb,time(13),SlotKind::Index,limits().max_object_bytes).unwrap();let state=state.acknowledge(&b,SlotKind::Index,page_object.clone(),limits().max_object_bytes).unwrap();
   let state=state.confirm(&b,&bb,time(14),SlotKind::Index,&page_object,sha(&page),retained(&page_object,14),time(200),limits().max_object_bytes).unwrap();let encoded=state.encode(14,limits().max_object_bytes).unwrap();assert_eq!(ArchiveTransferState::decode(&encoded,limits().max_object_bytes).unwrap(),(14,state.clone()));
-  let finished=state.finish_verified(&b,&bb,time(14),&root,&leaf,&page_object,limits()).unwrap();assert!(finished.active.is_none());assert_eq!(finished.highwater,1);assert_ne!(finished.next_key(SlotKind::Receipt).unwrap(),chunk_target.object_key);
+  let finished=state.finish_verified(&b,&bb,time(14),&root,&leaf,&page_object,limits()).unwrap();assert!(finished.active.is_idle());assert_eq!(finished.highwater,1);assert_ne!(finished.next_key(SlotKind::Receipt).unwrap(),chunk_target.object_key);
  }
  #[test]fn explicit_recovery_requires_original_ack_current_higher_fence_and_fresh_exact_retention(){
   let(state,root,raw)=initial();let a=actor(1);let aa=anchor(&a,10);let b=actor(2);let bb=anchor(&b,1000);
@@ -233,14 +252,14 @@ mod tests{
   assert!(rebind(&verified,&a,None).is_err());assert!(rebind(&verified,&a,Some(&stale)).is_err());
   let fresh=RecoveryVerifiedEvidence{retention:FixedRetentionEvidence::from_provider_observation(&chunk,time(13),time(220),time(300),limits().max_object_bytes).unwrap(),..stale.clone()};
   let mut wrong=fresh.clone();wrong.original.version_id="foreign".into();assert!(rebind(&verified,&a,Some(&wrong)).is_err());
-  let rebound=rebind(&verified,&a,Some(&fresh)).unwrap();let active=rebound.active.unwrap();assert_eq!(active.actor,b);
-  assert!(matches!(active.receipt.phase,SlotPhase::Verified(starter,original,evidence) if starter==a&&original==chunk&&evidence==fresh.retention));
+  let rebound=rebind(&verified,&a,Some(&fresh)).unwrap();let active=rebound.active.receipt().unwrap();assert_eq!(active.actor,b);
+  assert!(matches!(&active.receipt.phase,SlotPhase::Verified(starter,original,evidence) if starter==&a&&original==&chunk&&evidence==&fresh.retention));
  }
  #[test]fn unknown_started_is_not_replayed_or_reused_and_foreign_actor_rejected(){
   let (state,root,raw)=initial();let a=actor(1);let aa=anchor(&a,10);let target=target(&state,SlotKind::Receipt,&raw);let mut wrong=target.clone();wrong.object_key.push('x');assert!(state.begin(a.clone(),&aa,time(2),&root,&raw,wrong,limits()).is_err());
   let state=state.begin(a.clone(),&aa,time(2),&root,&raw,target.clone(),limits()).unwrap();let state=state.start(&a,&aa,time(3),SlotKind::Receipt,limits().max_object_bytes).unwrap();
   assert!(state.begin(a.clone(),&aa,time(4),&root,&raw,target,limits()).is_err());assert!(state.next_key(SlotKind::Receipt).is_err());
   let mut foreign=actor(2);foreign.actor.execution_id="foreign".into();let foreign_anchor=anchor(&foreign,100);assert!(state.claim_recovery(foreign,&foreign_anchor,time(11),limits().max_object_bytes).is_err());
-  let raw=state.encode(4,limits().max_object_bytes).unwrap();let recovered=ArchiveTransferState::decode(&raw,limits().max_object_bytes).unwrap().1;assert_eq!(recovered,state);assert!(matches!(recovered.active.unwrap().receipt.phase,SlotPhase::Started(_)));
+  let raw=state.encode(4,limits().max_object_bytes).unwrap();let recovered=ArchiveTransferState::decode(&raw,limits().max_object_bytes).unwrap().1;assert_eq!(recovered,state);assert!(matches!(&recovered.active.receipt().unwrap().receipt.phase,SlotPhase::Started(_)));
  }
 }

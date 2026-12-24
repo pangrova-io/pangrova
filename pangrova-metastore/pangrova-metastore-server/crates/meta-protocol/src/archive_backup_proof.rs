@@ -41,6 +41,14 @@ impl VerifiedBackupCoverage{
   verified.require(expected_cluster,expected_group,applied.index,required,clock).map_err(err)?;Ok(verified)
  }
  pub fn applied(&self)->PersistedLogId{self.applied}
+ /// Exact immutable original provider references; no lookup or current
+ /// authority is inferred from these data. Requalification opens only these.
+ pub fn original_refs(&self)->(&ImmutableObjectRef,&ImmutableObjectRef){(&self.manifest,&self.content)}
+ pub fn original_retention(&self)->(&FixedRetentionEvidence,&FixedRetentionEvidence){(&self.manifest_retention,&self.content_retention)}
+ pub fn minimum_retained_through(&self)->InstantValue{self.manifest_retention.retained_through.min(self.content_retention.retained_through)}
+ /// Digest of the one complete canonical retained backup proof.
+ pub fn commitment(&self)->Result<Hash,CodecError>{let mut p=b"PANGROVA-META-VERIFIED-BACKUP-COVERAGE-V1\0".to_vec();self.append(&mut p)?;Ok(sha(&p))}
+
  pub fn required_horizon(&self)->InstantValue{self.manifest_retention.required_through.min(self.content_retention.required_through)}
  pub fn require_selected_manifest(&self,selected:&[u8],limits:SnapshotLimits)->Result<(),CodecError>{
   let m=SnapshotManifest::decode(selected,limits)?;m.require_scope(&self.cluster,&self.group)?;

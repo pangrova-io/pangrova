@@ -10,6 +10,7 @@ pub const MIN_ARCHIVE_COMMAND_BYTES:usize=2*1024*1024;
 
 #[derive(Clone,Debug)]
 pub enum ArchiveAction{
+ RootBackup(super::root_backup::RootBackupAction),
  AdvanceWatermark,
  IssueSafetyBarrier{backup:super::backup_proof::VerifiedBackupCoverage},
  RebindRecoveryBarrier{sequence:u64,prior_barrier_sha256:Hash,backup:super::backup_proof::VerifiedBackupCoverage,receipt:Option<RecoveryVerifiedEvidence>,index:Option<RecoveryVerifiedEvidence>},
@@ -32,6 +33,7 @@ fn read_bytes<'a>(r:&mut Cursor<'a>,max:usize)->Result<&'a[u8],CodecError>{let n
 impl ArchiveAction{
  fn encode(&self,limits:ArchiveLimits)->Result<Vec<u8>,CodecError>{
   let mut p=Vec::new();match self{
+   Self::RootBackup(v)=>v.append(&mut p)?,
    Self::AdvanceWatermark=>p.push(8),
    Self::IssueSafetyBarrier{backup}=>{p.push(9);backup.append(&mut p)?;},
    Self::RebindRecoveryBarrier{sequence,prior_barrier_sha256,backup,receipt,index}=>{p.push(10);seq(&mut p,*sequence)?;if *prior_barrier_sha256==[0;32]{return Err(CodecError::Inconsistent)}p.extend(prior_barrier_sha256);backup.append(&mut p)?;optional_evidence(&mut p,receipt,limits.max_object_bytes)?;optional_evidence(&mut p,index,limits.max_object_bytes)?;},
@@ -46,6 +48,7 @@ impl ArchiveAction{
  }
  fn decode(raw:&[u8],limits:ArchiveLimits)->Result<Self,CodecError>{
   let mut r=Cursor::new(raw);let action=match r.u8()?{
+   tag@11..=17=>Self::RootBackup(super::root_backup::RootBackupAction::read(tag,&mut r)?),
    8=>Self::AdvanceWatermark,
    9=>Self::IssueSafetyBarrier{backup:super::backup_proof::VerifiedBackupCoverage::read(&mut r)?},
    10=>Self::RebindRecoveryBarrier{sequence:r.u64()?,prior_barrier_sha256:hash(&mut r)?,backup:super::backup_proof::VerifiedBackupCoverage::read(&mut r)?,receipt:read_evidence(&mut r,limits.max_object_bytes)?,index:read_evidence(&mut r,limits.max_object_bytes)?},
@@ -68,7 +71,11 @@ impl ArchiveControlCommand{
  pub fn new(route:MetaScopeRoute,activation_version:u64,observed_at:InstantValue,expected_root:Hash,expected_policy_sha256:Hash,actor:&ArchiveAuthority,action:&ArchiveAction,limits:ArchiveLimits)->Result<Self,CodecError>{let mut a=Vec::new();actor.append(&mut a)?;let c=Self{route,activation_version,observed_at,expected_root,expected_policy_sha256,actor:a,action:action.encode(limits)?};c.decode_for_policy(limits)?;Ok(c)}
  pub fn decode_for_policy(&self,limits:ArchiveLimits)->Result<(ArchiveAuthority,ArchiveAction),CodecError>{
   self.route.validate()?;self.observed_at.validate()?;if self.observed_at.nano%1000!=0||self.activation_version==0{return Err(CodecError::Bounds)}let mut r=Cursor::new(&self.actor);let actor=ArchiveAuthority::read(&mut r)?;r.finish()?;let action=ArchiveAction::decode(&self.action,limits)?;
-  match &action{ArchiveAction::ReserveIndex{leaf,..}|ArchiveAction::Retire{leaf,..} if leaf.scope_id!=self.route.scope_id=>return Err(CodecError::Inconsistent),_=>()};Ok((actor,action))
+  match &action{ArchiveAction::RootBackup(_) if self.route.scope_id!=crate::root_directory_model::ROOT_DIRECTORY_SCOPE=>return Err(CodecError::Inconsistent),ArchiveAction::ReserveIndex{leaf,..}|ArchiveAction::Retire{leaf,..} if leaf.scope_id!=self.route.scope_id=>return Err(CodecError::Inconsistent),_=>()};Ok((actor,action))
+ }
+ pub fn is_root_backup_control(&self,max_command_bytes:usize)->Result<bool,CodecError>{
+  let (_,action)=self.decode_for_policy(Self::hard(max_command_bytes))?;
+  Ok(self.route.scope_id==crate::root_directory_model::ROOT_DIRECTORY_SCOPE&&matches!(action,ArchiveAction::RootBackup(_)))
  }
  fn hard(max:usize)->ArchiveLimits{ArchiveLimits{max_object_bytes:8*1024*1024,max_receipt_payload:max,max_roster_anchors:max/40+1,max_leaf_bytes:authenticated_index::MAX_LEAF_BYTES}}
  pub(crate) fn encode_payload(&self,max:usize)->Result<Vec<u8>,CodecError>{

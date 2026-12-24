@@ -64,18 +64,18 @@ pub struct NativeSuiteBuilder<SM,F,Fut> {
 impl<SM,F,Fut> NativeSuiteBuilder<SM,F,Fut>
 where SM:RaftStateMachine<MetaConfig>, F:Fn(FreshGroup)->Fut+Send+Sync,
       Fut:Future<Output=io::Result<(GroupDb,SM)>>+Send {
+    /// Only the original upstream transfer fixture uses explicit voters
+    /// [1,2,3] and two actual replicas. Other cases retain fresh identities.
+    #[cfg(test)]
+    pub(super) fn with_transfer_voters(self)->Self{
+        self.next.store(1,Ordering::Release);self
+    }
     pub fn new(codec:CanonicalLogCodec,limits:StoreLimits,permits:Arc<Semaphore>,state_factory:F)->io::Result<Self>{
         let root=SuiteDirectory::fresh()?;
         let cluster_incarnation=root.0.file_name().ok_or_else(||io::Error::other("missing fixture root component"))?
             .to_str().ok_or_else(||io::Error::other("invalid fixture identity"))?.as_bytes().to_vec();
         Ok(Self{root,next:AtomicU64::new(0),codec,limits,cluster_incarnation,
             group_id:b"official-suite-fixture-group".to_vec(),permits,state_factory,_state:PhantomData})
-    }
-    /// Only the original upstream transfer fixture uses explicit voters
-    /// [1,2,3] and two actual replicas. Other cases retain fresh identities.
-    #[cfg(test)]
-    pub(super) fn with_transfer_voters(self)->Self{
-        self.next.store(1,Ordering::Release);self
     }
     pub fn fixture_scope(&self)->(&[u8],&[u8]){(&self.cluster_incarnation,&self.group_id)}
     /// Invoke the **unmodified upstream** suite against the real owners.
@@ -248,7 +248,13 @@ mod concrete {
             move|fresh|create(fresh,c,factory_permits.clone())).unwrap();
         let cap=LiveHorizon::new(3,2).unwrap();
         let(_guard,mut log,mut state)=builder.build().await.unwrap();
-        log.arm_live(&state,cap).await.unwrap();
+        struct HorizonFixtureClock;
+        impl crate::state_machine::TrustedReadClock for HorizonFixtureClock{fn now(&self)->io::Result<meta_protocol::command_model::InstantValue>{Ok(meta_protocol::command_model::InstantValue{epoch_second:100,nano:0})}}
+        let recovery=crate::node::GroupRecoveryRuntime{placement:state.qualification_placement(),clock:Arc::new(HorizonFixtureClock),
+            authority:Arc::new(crate::state_machine::snapshot_install_qualification::DenySnapshotAuthority),
+            local:crate::state_machine::LocalRootRecoveryIdentity{process_incarnation:b"horizon-fixture".to_vec(),certificate_sha256:[1;32]},
+            recovery_timeout:std::time::Duration::from_secs(30)};
+        log.arm_live(&state,cap,recovery).await.unwrap();
         let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();
         assert!(log.append(vec![e(0,0),e(1,1),e(1,2),e(1,3),e(1,4)],IOFlushed::signal(tx)).await
             .unwrap_err().to_string().contains("horizon exhausted"));
@@ -300,25 +306,26 @@ mod concrete {
         let blank=EntryOf::<MetaConfig>{log_id:id,payload:openraft::entry::EntryPayload::Blank};leader.apply(futures_util::stream::iter([Ok((blank,None))])).await.unwrap();
         let mut built=leader.get_snapshot_builder().await;built.build_snapshot().await.unwrap();drop(built);
         let peer=crate::peer::VerifiedPeer{placement:source_place,process_incarnation:b"fixture-peer".to_vec(),role:crate::peer::PeerRole::Voter,membership_log_id:PersistedLogId{term:1,node_id:1,index:3}};
+        let make_deadline=||crate::state_machine::read_deadline::ReadDeadline::start_recovery(admin::t(1000),admin::t(2000),std::time::Duration::from_secs(120)).unwrap();
         let authority=Arc::new(FixtureSnapshotAuthority{target:destination.clone(),identities:identities.clone(),clock:admin::t(1002),expire_on_sample:None});
         let receiver=target.snapshot_receiver(16).await.unwrap();let foreign=leader.snapshot_receiver(16).await.unwrap();assert!(!receiver.same_owner(&foreign));
         let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let meta=snapshot.meta.clone();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,16).unwrap();let manifest=source.manifest().to_vec();let bytes=source.artifact_bytes();let digest=source.artifact_sha256();
         let mut missing=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){missing=missing.chunk(offset,chunk).await.unwrap();}
-        let owned=missing.finish(destination.clone(),peer.clone(),authority.clone()).await.unwrap();assert!(target.install_snapshot(&meta,owned).await.unwrap_err().to_string().contains("existing co-located grant authority"));assert_eq!(target.applied_state().await.unwrap().0,None);
+        let owned=missing.finish(destination.clone(),peer.clone(),authority.clone(),make_deadline()).await.unwrap();assert!(target.install_snapshot(&meta,owned).await.unwrap_err().to_string().contains("existing co-located grant authority"));assert_eq!(target.applied_state().await.unwrap().0,None);
         let permit_seed=target.fixture_snapshot(Some(admin::id(10)),seed.membership,seed.records).await.unwrap();target.install_snapshot(&permit_seed.meta,permit_seed.snapshot).await.unwrap();
         let(genuine,target_prior)=admin::issue(&target,&seed.routes,&destination,11,admin::t(1001),admin::t(1010),20).await;assert_eq!(target_prior,prior);assert_eq!(genuine,identities);
         let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,16).unwrap();
         assert!(receiver.begin(&meta,manifest.clone(),bytes+1,digest).await.is_err());let broken=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();let(_,chunk)=source.next_chunk().unwrap().unwrap();assert!(broken.chunk(1,chunk.clone()).await.is_err());
         let mut wrong=digest;wrong[0]^=1;let mut receive=receiver.begin(&meta,manifest.clone(),bytes,wrong).await.unwrap();receive=receive.chunk(0,chunk).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
-        assert!(receive.finish(destination.clone(),peer.clone(),authority.clone()).await.err().unwrap().to_string().contains("raw artifact digest mismatch"));assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));
+        assert!(receive.finish(destination.clone(),peer.clone(),authority.clone(),make_deadline()).await.err().unwrap().to_string().contains("raw artifact digest mismatch"));assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));
         let mut stale=identities.clone();stale[0]=SnapshotGrantIdentity{sha256:[9;32],..stale[0].clone()};
         for(scope_grants,clock,expire,reason)in[(stale,admin::t(1002),None,"grant preimage changed"),(identities.clone(),admin::t(1010),None,"Inconsistent"),(identities.clone(),admin::t(1002),Some((3,admin::t(1010))),"expired before physical selector commit")]{
             let auth=Arc::new(FixtureSnapshotAuthority{target:destination.clone(),identities:scope_grants,clock,expire_on_sample:expire});
             let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,16).unwrap();let mut receive=receiver.begin(&meta,manifest.clone(),bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
-            let owned=receive.finish(destination.clone(),peer.clone(),auth).await.unwrap();let denial=target.install_snapshot(&meta,owned).await.unwrap_err();assert!(denial.to_string().contains(reason),"{denial}");assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));
+            let owned=receive.finish(destination.clone(),peer.clone(),auth,make_deadline()).await.unwrap();let denial=target.install_snapshot(&meta,owned).await.unwrap_err();assert!(denial.to_string().contains(reason),"{denial}");assert_eq!(target.applied_state().await.unwrap().0,Some(prior_id));
         }
         let snapshot=leader.get_current_snapshot().await.unwrap().unwrap();let mut source=snapshot.snapshot.prepare_transfer(c.snapshot.max_stream_bytes,16).unwrap();let mut receive=receiver.begin(&meta,manifest,bytes,digest).await.unwrap();while let Some((offset,chunk))=source.next_chunk().unwrap(){receive=receive.chunk(offset,chunk).await.unwrap();}
-        let owned=receive.finish(destination,peer,authority).await.unwrap();target.install_snapshot(&meta,owned).await.unwrap();
+        let owned=receive.finish(destination,peer,authority,make_deadline()).await.unwrap();target.install_snapshot(&meta,owned).await.unwrap();
         assert_eq!(target.applied_state().await.unwrap().0,Some(id));assert_eq!(leader.qualification_records().await.unwrap(),target.qualification_records().await.unwrap());assert_eq!(target.get_current_snapshot().await.unwrap().unwrap().meta,meta);
     }
 

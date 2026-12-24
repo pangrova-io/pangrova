@@ -24,6 +24,10 @@ pub struct GroupDescriptor{
  pub membership_log_id:PersistedLogId,pub minimum_distinct_voter_domains:u8,pub capability_set:u64,
 }
 impl GroupDescriptor{
+ /// Exact current original applied membership, including advanced LogId,
+ /// ordered stable/joint configurations and all voter/learner endpoints.
+ pub fn require_current_membership(&self,actual:&crate::storage_model::PersistedStoredMembership,previous:PersistedLogId)->Result<(),CodecError>{self.validate()?;if !self.membership_log_id.at_or_before(previous)||actual.log_id!=Some(self.membership_log_id)||actual.membership.configs!=self.voter_configs||actual.membership.nodes!=self.replica_nodes.iter().map(|node|(node.placement.node_id,node.peer_endpoint.clone())).collect::<Vec<_>>(){return Err(CodecError::Inconsistent)}Ok(())}
+
  /// Exact stable or joint qualified placement. Actual membership changes
  /// remain committed by OpenRaft, never inferred from a directory codec.
  pub fn validate(&self)->Result<(),CodecError>{
@@ -55,7 +59,7 @@ impl CoverageRange{
  fn validate(&self)->Result<(),CodecError>{match self{Self::SingletonSystem=>Ok(()),Self::Bounded{lower,upper}=>{if lower.len()>128||upper.is_empty()||upper.len()>128||lower>=upper{return Err(CodecError::Bounds)}Ok(())},Self::OpenEnded{lower}=>{if lower.len()>128{return Err(CodecError::Bounds)}Ok(())}}}
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Serialize,Deserialize)]
-pub enum RouteState{Active,Prepared,Copying,CaughtUp,Frozen,Installed,Switched}
+pub enum RouteState{Active,Prepared,Copying,CaughtUp,Frozen,Installed,Switched,Provisioning}
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct ScopeRoute{
  pub cluster_incarnation:Vec<u8>,pub stable_scope_id:Vec<u8>,pub parent_id:Option<Vec<u8>>,pub coverage:CoverageRange,
@@ -68,7 +72,8 @@ impl ScopeRoute{
   if self.owner_epoch==0||self.directory_revision==0||self.authority_epoch==0{return Err(CodecError::Bounds)}
   if let Some(p)=&self.parent_id{exact_id(p)?;if p==&self.stable_scope_id{return Err(CodecError::Inconsistent)}}
   if let Some(t)=&self.transfer_id{exact_id(t)?;}
-  if self.state!=RouteState::Active&&self.transfer_id.is_none(){return Err(CodecError::Inconsistent)}
+  if !matches!(self.state,RouteState::Active|RouteState::Provisioning)&&self.transfer_id.is_none(){return Err(CodecError::Inconsistent)}
+  if self.state==RouteState::Provisioning&&(self.transfer_id.is_some()||self.parent_id.is_some()||self.owner_epoch!=1||self.authority_epoch!=1||self.stable_scope_id==ROOT_DIRECTORY_SCOPE||self.coverage!=CoverageRange::SingletonSystem){return Err(CodecError::Inconsistent)}
   if [crate::worker_model::WORKER_REGISTRY_SCOPE,crate::coordinator_model::COORDINATOR_REGISTRY_SCOPE,ROOT_DIRECTORY_SCOPE,DATASET_CUSTODY_SCOPE,SECURITY_SOURCE_PUBLICATION_SCOPE].contains(&self.stable_scope_id.as_slice())&&self.coverage!=CoverageRange::SingletonSystem{return Err(CodecError::Inconsistent)}Ok(())
  }
  pub fn binding(&self)->Result<MetaScopeRoute,CodecError>{self.validate()?;Ok(MetaScopeRoute{cluster_incarnation:self.cluster_incarnation.clone(),group_id:self.home_group_id.clone(),scope_id:self.stable_scope_id.clone(),owner_epoch:self.owner_epoch,directory_revision:self.directory_revision,authority_epoch:self.authority_epoch})}
@@ -240,7 +245,7 @@ impl ScopeRoute{
   self.validate()?;let mut p=Vec::new();self.binding()?.append(&mut p)?;
   match &self.parent_id{None=>p.push(0),Some(v)=>{p.push(1);framed(&mut p,v)?;}}
   match &self.coverage{CoverageRange::SingletonSystem=>p.push(1),CoverageRange::Bounded{lower,upper}=>{p.push(2);framed(&mut p,lower)?;framed(&mut p,upper)?;},CoverageRange::OpenEnded{lower}=>{p.push(3);framed(&mut p,lower)?;}}
-  p.push(match self.state{RouteState::Active=>1,RouteState::Prepared=>2,RouteState::Copying=>3,RouteState::CaughtUp=>4,RouteState::Frozen=>5,RouteState::Installed=>6,RouteState::Switched=>7});
+  p.push(match self.state{RouteState::Active=>1,RouteState::Prepared=>2,RouteState::Copying=>3,RouteState::CaughtUp=>4,RouteState::Frozen=>5,RouteState::Installed=>6,RouteState::Switched=>7,RouteState::Provisioning=>8});
   match &self.transfer_id{None=>p.push(0),Some(v)=>{p.push(1);framed(&mut p,v)?;}}
   encode(Kind::DirectoryScope,self.directory_revision,FEATURE_ROOT_DIRECTORY,&p,MAX_DIRECTORY_SCOPE_PAYLOAD)
  }
@@ -249,7 +254,7 @@ impl ScopeRoute{
   if features!=FEATURE_ROOT_DIRECTORY{return Err(CodecError::Feature)}
   let mut c=Cursor::new(p);let route=MetaScopeRoute::read(&mut c)?;let parent_id=if read_flag(&mut c)?{Some(read_id(&mut c)?)}else{None};
   let coverage=match c.u8()?{1=>CoverageRange::SingletonSystem,2=>CoverageRange::Bounded{lower:read_frame(&mut c,128)?,upper:read_frame(&mut c,128)?},3=>CoverageRange::OpenEnded{lower:read_frame(&mut c,128)?},_=>return Err(CodecError::NonCanonical)};
-  let state=match c.u8()?{1=>RouteState::Active,2=>RouteState::Prepared,3=>RouteState::Copying,4=>RouteState::CaughtUp,5=>RouteState::Frozen,6=>RouteState::Installed,7=>RouteState::Switched,_=>return Err(CodecError::NonCanonical)};
+  let state=match c.u8()?{1=>RouteState::Active,2=>RouteState::Prepared,3=>RouteState::Copying,4=>RouteState::CaughtUp,5=>RouteState::Frozen,6=>RouteState::Installed,7=>RouteState::Switched,8=>RouteState::Provisioning,_=>return Err(CodecError::NonCanonical)};
   let transfer_id=if read_flag(&mut c)?{Some(read_id(&mut c)?)}else{None};c.finish()?;
   let v=Self{cluster_incarnation:route.cluster_incarnation,stable_scope_id:route.scope_id,parent_id,coverage,home_group_id:route.group_id,owner_epoch:route.owner_epoch,directory_revision:route.directory_revision,authority_epoch:route.authority_epoch,state,transfer_id};
   if v.directory_revision!=rev||v.encode()?!=bytes{return Err(CodecError::NonCanonical)}Ok(v)
@@ -329,7 +334,7 @@ impl DirectoryBudget{
 /// Explicit current role enrollment by verified TLS leaf. No claimant-supplied
 /// authority: this stored root record is checked against the registry cell.
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
-pub enum RootActorRole{Coordinator,Worker,Administrator,AuthenticationIssuer}
+pub enum RootActorRole{Coordinator,Worker,Administrator,AuthenticationIssuer,BackupProvider}
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct RootActorEnrollment{
  pub cluster_incarnation:Vec<u8>,pub certificate_sha256:[u8;32],pub role:RootActorRole,
@@ -341,9 +346,10 @@ impl RootActorEnrollment{
  pub fn encode(&self,rev:u64)->Result<Vec<u8>,CodecError>{
   exact_id(&self.cluster_incarnation)?;nonzero(&self.certificate_sha256)?;text(&self.logical_id)?;text(&self.process_incarnation)?;if self.logical_id.chars().count()>128||self.process_incarnation.chars().count()>64||self.logical_id.contains('\0')||self.process_incarnation.contains('\0'){return Err(CodecError::Bounds)}
   if match (&self.role,&self.worker_admission_domain_id){(RootActorRole::Worker,Some(id))=>!canonical_uuid(id)||!canonical_uuid(&self.process_incarnation),(RootActorRole::Worker,None)|(_,Some(_))=>true,_=>false}{return Err(CodecError::Inconsistent)}
+  if self.role==RootActorRole::BackupProvider&&(self.allowed_scopes.as_slice()!=[ROOT_DIRECTORY_SCOPE.to_vec()]||self.registry_authority_epoch!=self.root_authority_epoch){return Err(CodecError::Inconsistent)}
   if rev==0||self.root_authority_epoch==0||self.registry_authority_epoch==0||self.allowed_scopes.len()>64||self.allowed_scopes.windows(2).any(|w|w[0]>=w[1])||self.active&&self.allowed_scopes.is_empty(){return Err(CodecError::Inconsistent)}
   let mut p=Vec::new();framed(&mut p,&self.cluster_incarnation)?;p.extend(self.certificate_sha256);
-  p.push(match self.role{RootActorRole::Coordinator=>1,RootActorRole::Worker=>2,RootActorRole::Administrator=>3,RootActorRole::AuthenticationIssuer=>4});
+  p.push(match self.role{RootActorRole::Coordinator=>1,RootActorRole::Worker=>2,RootActorRole::Administrator=>3,RootActorRole::AuthenticationIssuer=>4,RootActorRole::BackupProvider=>5});
   framed(&mut p,self.logical_id.as_bytes())?;framed(&mut p,self.process_incarnation.as_bytes())?;match &self.worker_admission_domain_id{None=>p.push(0),Some(id)=>{p.push(1);framed(&mut p,id.as_bytes())?}}put_u64(&mut p,self.root_authority_epoch);put_u64(&mut p,self.registry_authority_epoch);p.push(u8::from(self.active));p.push(self.allowed_scopes.len() as u8);
   for scope in &self.allowed_scopes{exact_id(scope)?;framed(&mut p,scope)?;}
   encode(Kind::RootActorEnrollment,rev,FEATURE_ROOT_DIRECTORY,&p,16384)
@@ -351,7 +357,7 @@ impl RootActorEnrollment{
  pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{
   let(rev,features,p)=decode(Kind::RootActorEnrollment,bytes,FEATURE_ROOT_DIRECTORY,16384)?;if features!=FEATURE_ROOT_DIRECTORY{return Err(CodecError::Feature)}
   let mut c=Cursor::new(p);let cluster_incarnation=read_id(&mut c)?;let certificate_sha256=c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?;
-  let role=match c.u8()?{1=>RootActorRole::Coordinator,2=>RootActorRole::Worker,3=>RootActorRole::Administrator,4=>RootActorRole::AuthenticationIssuer,_=>return Err(CodecError::NonCanonical)};
+  let role=match c.u8()?{1=>RootActorRole::Coordinator,2=>RootActorRole::Worker,3=>RootActorRole::Administrator,4=>RootActorRole::AuthenticationIssuer,5=>RootActorRole::BackupProvider,_=>return Err(CodecError::NonCanonical)};
   let logical_id=read_text(&mut c)?;let process_incarnation=read_text(&mut c)?;let worker_admission_domain_id=if read_flag(&mut c)?{Some(read_text(&mut c)?)}else{None};let root_authority_epoch=c.u64()?;let registry_authority_epoch=c.u64()?;let active=read_flag(&mut c)?;
   let count=c.u8()?;if count>64{return Err(CodecError::Bounds)}let mut allowed_scopes=Vec::with_capacity(count as usize);for _ in 0..count{allowed_scopes.push(read_id(&mut c)?)}c.finish()?;
   let v=Self{cluster_incarnation,certificate_sha256,role,logical_id,process_incarnation,worker_admission_domain_id,root_authority_epoch,registry_authority_epoch,active,allowed_scopes};
@@ -370,7 +376,7 @@ pub struct RootActorProcess{pub certificate_sha256:[u8;32],pub identity:Vec<u8>}
 impl RootActorEnrollment{
  pub fn process_identity(&self)->Result<Vec<u8>,CodecError>{
   self.encode(1)?;let mut p=Vec::new();
-  p.push(match self.role{RootActorRole::Coordinator=>1,RootActorRole::Worker=>2,RootActorRole::Administrator=>3,RootActorRole::AuthenticationIssuer=>4});
+  p.push(match self.role{RootActorRole::Coordinator=>1,RootActorRole::Worker=>2,RootActorRole::Administrator=>3,RootActorRole::AuthenticationIssuer=>4,RootActorRole::BackupProvider=>5});
   framed(&mut p,self.logical_id.as_bytes())?;framed(&mut p,self.process_incarnation.as_bytes())?;
   match &self.worker_admission_domain_id{None=>p.push(0),Some(id)=>{p.push(1);framed(&mut p,id.as_bytes())?}}
   Ok(p)
@@ -382,7 +388,7 @@ impl RootActorProcess{
   nonzero(&self.certificate_sha256)?;let mut c=Cursor::new(&self.identity);let role=c.u8()?;let logical=read_text(&mut c)?;let process=read_text(&mut c)?;
   if logical.chars().count()>128||process.chars().count()>64||logical.contains('\0')||process.contains('\0'){return Err(CodecError::Bounds)}
   let admission=if read_flag(&mut c)?{Some(read_text(&mut c)?)}else{None};c.finish()?;
-  match (role,admission){(2,Some(id)) if canonical_uuid(&id)&&canonical_uuid(&process)=>Ok(()),(1|3|4,None)=>Ok(()),_=>Err(CodecError::Inconsistent)}
+  match (role,admission){(2,Some(id)) if canonical_uuid(&id)&&canonical_uuid(&process)=>Ok(()),(1|3|4|5,None)=>Ok(()),_=>Err(CodecError::Inconsistent)}
  }
  pub fn encode(&self,revision:u64)->Result<Vec<u8>,CodecError>{self.validate()?;if revision==0{return Err(CodecError::Bounds)}let mut p=self.certificate_sha256.to_vec();framed(&mut p,&self.identity)?;encode(Kind::RootActorProcess,revision,FEATURE_ROOT_DIRECTORY,&p,1024)}
  pub fn decode(bytes:&[u8])->Result<(u64,Self),CodecError>{let(rev,features,p)=decode(Kind::RootActorProcess,bytes,FEATURE_ROOT_DIRECTORY,1024)?;if features!=FEATURE_ROOT_DIRECTORY{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let v=Self{certificate_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,identity:read_frame(&mut c,1024)?};c.finish()?;if v.encode(rev)?!=bytes{return Err(CodecError::NonCanonical)}Ok((rev,v))}
@@ -391,7 +397,7 @@ impl RootActorProcess{
 
 
 #[derive(Debug,Eq,PartialEq)]
-pub enum DirectoryRelativeValue{Group(GroupDescriptor),Scope(ScopeRoute),Transfer(Transfer),Budget(DirectoryBudget),Actor(RootActorEnrollment),ActorProcess(RootActorProcess),GenesisHistory(crate::root_genesis::RootGenesisHistory)}
+pub enum DirectoryRelativeValue{Group(GroupDescriptor),Scope(ScopeRoute),Transfer(Transfer),Budget(DirectoryBudget),Actor(RootActorEnrollment),ActorProcess(RootActorProcess),GenesisHistory(crate::root_genesis::RootGenesisHistory),GroupCapacity(crate::root_scope_model::GroupScopeCapacity),ScopeRecoveryPending(crate::root_scope_model::ScopeRecoveryPending),GroupRecoveryFloor(crate::group_recovery_floor::GroupRecoveryFloor)}
 #[derive(Debug,Eq,PartialEq)]
 pub struct DirectoryRelativeRecord{pub revision:u64,pub scope_id:Vec<u8>,pub value:DirectoryRelativeValue}
 pub fn validate_directory_relative_record(auxiliary:bool,key:&[u8],value:&[u8])->Result<DirectoryRelativeRecord,CodecError>{
@@ -405,7 +411,8 @@ pub fn validate_directory_relative_record(auxiliary:bool,key:&[u8],value:&[u8])-
  26=>{let(rev,v)=DirectoryBudget::decode(value)?;(rev,DirectoryRelativeValue::Budget(v))},
  28=>{let id=read_id(&mut c)?;let(rev,v)=RootActorEnrollment::decode(value)?;if id!=v.certificate_sha256{return Err(CodecError::Inconsistent)}(rev,DirectoryRelativeValue::Actor(v))},
  34=>{let id=read_frame(&mut c,1024)?;let(rev,v)=RootActorProcess::decode(value)?;if id!=v.identity{return Err(CodecError::Inconsistent)}(rev,DirectoryRelativeValue::ActorProcess(v))},
- 40=>{let v=crate::root_genesis::RootGenesisHistory::decode(value)?;(v.revision()?,DirectoryRelativeValue::GenesisHistory(v))},_=>return Err(CodecError::Kind)};
+ 39=>{let(rev,v)=crate::root_scope_model::GroupScopeCapacity::decode(value)?;(rev,DirectoryRelativeValue::GroupCapacity(v))},
+ 40=>{let v=crate::root_genesis::RootGenesisHistory::decode(value)?;(v.revision()?,DirectoryRelativeValue::GenesisHistory(v))},42=>{let v=crate::root_scope_model::ScopeRecoveryPending::decode(value)?;(v.created.index,DirectoryRelativeValue::ScopeRecoveryPending(v))},44=>{let v=crate::group_recovery_floor::GroupRecoveryFloor::decode(value)?;(v.recorded_at.index,DirectoryRelativeValue::GroupRecoveryFloor(v))},_=>return Err(CodecError::Kind)};
  c.finish()?;Ok(DirectoryRelativeRecord{revision,scope_id:scope,value})
 }
 

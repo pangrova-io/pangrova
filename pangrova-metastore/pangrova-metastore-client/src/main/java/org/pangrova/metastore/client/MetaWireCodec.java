@@ -14,7 +14,8 @@ import java.util.Arrays;
 import java.util.List;
 
 /** The shared strict original Meta generated-message boundary. */
-final class MetaWireCodec {
+@org.pangrova.common.api.annotation.Internal
+public final class MetaWireCodec {
     private MetaWireCodec() {}
 
     static <T extends Message> T parseCanonical(byte[] wire, Parser<T> parser, int maxBytes) {
@@ -43,6 +44,22 @@ final class MetaWireCodec {
                 requireKnown((Message) entry.getValue());
             }
         }
+    }
+
+    /** The same generated canonical decoder for a private server's bounded incoming frame. */
+    public static <Q extends Message, S extends Message> MethodDescriptor<Q, S> strictIncoming(
+            MethodDescriptor<Q, S> generated, Parser<Q> parser, int maxRequestBytes) {
+        return generated.toBuilder(new MethodDescriptor.Marshaller<Q>() {
+            @Override public InputStream stream(Q value) { return new ByteArrayInputStream(value.toByteArray()); }
+            @Override public Q parse(InputStream stream) {
+                try {
+                    return parseCanonical(stream.readNBytes(maxRequestBytes + 1), parser, maxRequestBytes);
+                } catch (IOException | IllegalArgumentException failure) {
+                    throw Status.INVALID_ARGUMENT.withDescription("Invalid canonical Meta request").withCause(failure)
+                            .asRuntimeException();
+                }
+            }
+        }, generated.getResponseMarshaller()).build();
     }
 
     static <Q extends Message, S extends Message> MethodDescriptor<Q, S> strict(

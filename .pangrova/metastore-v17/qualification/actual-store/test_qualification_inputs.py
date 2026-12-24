@@ -74,6 +74,10 @@ MANDATORY=(
     "state_machine::authority_read::tests::final_actor_expiry_never_publishes_live_or_known_absence",
     "state_machine::native_qualification::actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack",
     "state_machine::native_qualification::actual_colocated_root_admin_issue_grant_and_revoke_prior_authority",
+    "snapshot_artifact::tests::durable_active_capture_and_selected_snapshot_both_survive_gc_and_reopen",
+    "state_machine::root_recovery_local::tests::root_backup_reader_exact_cumulative_bound_and_no_extra_seek",
+    "state_machine::root_recovery_local::tests::actual_root_backup_selected_original_role_grants_and_one_shot_stage",
+    "state_machine::read_deadline::tests::actual_recovery_bound_never_resets_or_widens_ordinary",
 )
 OFFICIAL_STORAGE="official_suite::concrete::actual_unmodified_official_openraft_storage_suite"
 

@@ -1,0 +1,86 @@
+package org.pangrova.server.meta.backup;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.config.PangrovaConfiguration;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.HashMap;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class MetaBackupProviderSettingsTest {
+    @Test void explicitOriginalRouteAndBoundedPrivateSpoolOnly(@TempDir Path directory) throws Exception {
+        var settings = input(directory);
+        String digest = MetaBackupProviderSettings.inspectScope(PangrovaConfiguration.fromYaml(settings));
+        settings.put("meta.backup-provider.storage.scope-sha256", digest);
+        var valid = MetaBackupProviderSettings.from(PangrovaConfiguration.fromYaml(settings));
+        assertEquals(digest, valid.location().revisionScopeSha256());
+        assertEquals(1024, valid.maxObjectBytes());
+        assertTrue(valid.toString().contains("redacted"));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(settings, "meta.backup-provider.storage.scope-sha256", "00".repeat(32))));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(settings, "meta.backup-provider.max-spool-bytes", "1023")));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(settings, "meta.backup-provider.staging-directory", directory.toString())));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(settings, "meta.backup-provider.storage.provider", "LOCAL")));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(settings, "meta.backup-provider.storage.endpoint", "http://storage.example")));
+        var secret = Files.createFile(directory.resolve("secret"));
+        Files.setPosixFilePermissions(secret, PosixFilePermissions.fromString("rw-------"));
+        MetaBackupProviderSettings.requirePrivateFile(secret);
+        Files.setPosixFilePermissions(secret, PosixFilePermissions.fromString("rw-r--r--"));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.requirePrivateFile(secret));
+    }
+
+    private static PangrovaConfiguration changed(Map<String, String> values, String key, String replacement) {
+        var copy = new HashMap<>(values);
+        copy.put(key, replacement);
+        return PangrovaConfiguration.fromYaml(copy);
+    }
+
+    private static Map<String, String> input(Path directory) throws Exception {
+        var process = Files.createDirectory(directory.resolve("process"));
+        var spool = Files.createDirectory(process.resolve("spool"));
+        Files.setPosixFilePermissions(spool, PosixFilePermissions.fromString("rwx------"));
+        var ready = Files.createDirectory(directory.resolve("ready"));
+        var material = Files.createFile(directory.resolve("pem"));
+        var values = new HashMap<String, String>();
+        values.putAll(Map.ofEntries(Map.entry("meta.client.host", "localhost"), Map.entry("meta.client.port", "9876"),
+                Map.entry("meta.client.cluster-incarnation", "01"), Map.entry("meta.client.group-id", "02"),
+                Map.entry("meta.client.scope-id", java.util.HexFormat.of().formatHex(
+                        "system/root-directory/v1".getBytes(java.nio.charset.StandardCharsets.UTF_8))),
+                Map.entry("meta.client.owner-epoch", "1"), Map.entry("meta.client.directory-revision", "1"),
+                Map.entry("meta.client.authority-epoch", "1"), Map.entry("meta.client.root-ca", material.toString()),
+                Map.entry("meta.client.certificate-chain", material.toString()),
+                Map.entry("meta.client.private-key", material.toString()),
+                Map.entry("meta.client.peer-certificate-sha256", "ab".repeat(32))));
+        values.putAll(Map.ofEntries(Map.entry("meta.backup-provider.id", "provider-id"),
+                Map.entry("meta.backup-provider.process-state", process.toString()),
+                Map.entry("meta.backup-provider.enrollment-ready-directory", ready.toString()),
+                Map.entry("meta.backup-provider.staging-directory", spool.toString()),
+                Map.entry("meta.backup-provider.bind-host", "localhost"), Map.entry("meta.backup-provider.port", "9877"),
+                Map.entry("meta.backup-provider.max-operations", "2"),
+                Map.entry("meta.backup-provider.max-object-bytes", "1024"),
+                Map.entry("meta.backup-provider.max-spool-bytes", "2048"),
+                Map.entry("meta.backup-provider.max-call-ms", "5000"),
+                Map.entry("meta.backup-provider.storage.provider", "S3"),
+                Map.entry("meta.backup-provider.storage.scope-name", "exact-provider"),
+                Map.entry("meta.backup-provider.storage.root-uri", "s3://bucket/root"),
+                Map.entry("meta.backup-provider.storage.endpoint", "https://storage.example"),
+                Map.entry("meta.backup-provider.storage.region", "us-east-1"),
+                Map.entry("meta.backup-provider.storage.path-style-access", "true"),
+                Map.entry("meta.backup-provider.storage.sse-type", "AES256"),
+                Map.entry("meta.backup-provider.storage.expected-owner", "123456789012"),
+                Map.entry("meta.backup-provider.storage.access-key-id", "local-fixture-id"),
+                Map.entry("meta.backup-provider.storage.secret-access-key", "local-fixture-secret")));
+        return values;
+    }
+}

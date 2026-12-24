@@ -1,0 +1,193 @@
+package org.pangrova.server.meta.backup;
+
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.object.ObjectStoreProviders;
+import org.pangrova.metastore.client.MetaCallDeadline;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Objects;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Dedicated original SDK owner. Package-private: only the authenticated service may enter
+ * a PUT after the root's exclusive durable admission, or read its exact authorized revision.
+ * This class keeps no reservation, operation or receipt ledger.
+ */
+final class MetaBackupObjectProvider implements AutoCloseable {
+    private static final int CHUNK_BYTES = 64 * 1024;
+    private final ObjectStoreAccessorProvider provider;
+    private final ObjectStoreAccessor accessor;
+    private final ObjectLocation location;
+    private final long maxObjectBytes;
+    private final ScheduledExecutorService cancellation;
+
+    static MetaBackupObjectProvider open(ObjectLocation location, long maxObjectBytes,
+            ScheduledExecutorService cancellation) {
+        var provider = ObjectStoreProviders.openExplicit(location.profile());
+        try {
+            return new MetaBackupObjectProvider(provider, location, maxObjectBytes, cancellation);
+        } catch (RuntimeException | Error failure) {
+            org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, provider);
+            throw failure;
+        }
+    }
+
+    MetaBackupObjectProvider(ObjectStoreAccessorProvider provider, ObjectLocation location,
+            long maxObjectBytes, ScheduledExecutorService cancellation) {
+        this.provider = Objects.requireNonNull(provider);
+        this.location = Objects.requireNonNull(location);
+        this.cancellation = Objects.requireNonNull(cancellation);
+        if (maxObjectBytes <= 0 || location.baseKey().isEmpty()
+                || provider.storageType() != location.profile().type()) {
+            throw new IllegalArgumentException("Invalid explicit backup object provider configuration");
+        }
+        this.maxObjectBytes = maxObjectBytes;
+        accessor = provider.accessor(location.profile());
+        if (!accessor.supportsExactVersionReads() || !accessor.supportsReservedPut(location)) {
+            throw new IllegalArgumentException("Provider does not implement exact reserved immutable object transfer");
+        }
+    }
+
+    /** Pure local target validation, no provider I/O or reservation authority. */
+    void preflight(ExactObjectRevision.Target target) {
+        Objects.requireNonNull(target);
+        if (target.sizeBytes() > maxObjectBytes || target.sizeBytes() <= 0
+                || target.provider() != accessor.storageType()
+                || !Sha256Digests.equalSha256(target.scopeSha256(), location.revisionScopeSha256())) {
+            throw new IllegalArgumentException("Backup target does not match the bounded configured route");
+        }
+        var prefix = location.baseKey() + "/";
+        if (!target.objectKey().startsWith(prefix)) {
+            throw new IllegalArgumentException("Backup target is outside its original scoped prefix");
+        }
+        String relative = target.objectKey().substring(prefix.length());
+        if (!target.equals(accessor.requireReservedPutTarget(location, relative, target.sizeBytes()))) {
+            throw new IllegalArgumentException("Backup target differs from original provider preflight");
+        }
+    }
+
+    /** Exactly one SDK PUT and only its original acknowledged revision. No verification here. */
+    ExactObjectRevision putAdmitted(ExactObjectRevision.Target target, InputStream staged, MetaCallDeadline deadline)
+            throws IOException {
+        preflight(target);
+        String relative = target.objectKey().substring(location.baseKey().length() + 1);
+        var receipt = accessor.putReservedRevision(location, relative, staged, target.sizeBytes(),
+                "application/octet-stream", duration(deadline));
+        deadline.requireLive();
+        if (!target.acknowledged(receipt.versionId()).equals(receipt)) {
+            throw new IOException("Provider acknowledgement differs from the exact original target");
+        }
+        return receipt;
+    }
+
+    record Verification(String sha256, Instant observedAt, Instant retainedThrough) {}
+
+    /** Only after the root persisted original ACK: exact version, encryption, whole bytes and fixed retention. */
+    Verification verifyAcknowledged(ExactObjectRevision receipt, String expectedDigest, Instant requiredThrough,
+            MetaCallDeadline deadline) throws IOException {
+        preflight(target(receipt));
+        Sha256Digests.requireSha256(expectedDigest, "backup content digest");
+        accessor.statReservedRevision(location, receipt, duration(deadline));
+        String observed = read(receipt, 0, receipt.sizeBytes(), deadline, ignored -> {}, (offset, data, count) -> {});
+        if (!Sha256Digests.equalSha256(expectedDigest, observed)) {
+            throw new IOException("Original immutable backup content digest differs");
+        }
+        Instant retained = accessor.requireImmutableRetentionThrough(location, receipt, requiredThrough,
+                duration(deadline));
+        deadline.requireLive();
+        if (retained.isBefore(requiredThrough)) throw new IOException("Original fixed retention not satisfied");
+        return new Verification(observed, Instant.now(), retained);
+    }
+
+    /** A bounded exact historical stream: provider must independently prove current immutable retention. */
+    Verification readRetained(ExactObjectRevision receipt, long offset, long length, Instant requiredThrough,
+            MetaCallDeadline deadline, java.util.function.Consumer<InputStream> opened, ChunkConsumer consumer)
+            throws IOException {
+        preflight(target(receipt));
+        requireRange(receipt, offset, length);
+        Instant retained = accessor.requireImmutableRetentionThrough(location, receipt, requiredThrough,
+                duration(deadline));
+        if (retained.isBefore(requiredThrough)) throw new IOException("Original fixed retention not satisfied");
+        String observed = read(receipt, offset, length, deadline, opened, consumer);
+        // Exact version retention must still be independently observed after the
+        // original physical range stream closed, before terminal proof can escape.
+        Instant retainedAfterRead = accessor.requireImmutableRetentionThrough(location, receipt, requiredThrough,
+                duration(deadline));
+        deadline.requireLive();
+        if (retainedAfterRead.isBefore(requiredThrough) || retainedAfterRead.isBefore(retained)) {
+            throw new IOException("Original fixed retention regressed during read");
+        }
+        return new Verification(observed, Instant.now(), retainedAfterRead);
+    }
+
+    @FunctionalInterface
+    interface ChunkConsumer {
+        void accept(long offset, byte[] data, int length) throws IOException;
+    }
+
+    private String read(ExactObjectRevision receipt, long offset, long length, MetaCallDeadline deadline,
+            java.util.function.Consumer<InputStream> opened, ChunkConsumer consumer) throws IOException {
+        requireRange(receipt, offset, length);
+        var digest = Sha256Digests.sha256();
+        try (var body = accessor.openRevisionRange(location, receipt, offset, length, duration(deadline))) {
+            opened.accept(body);
+            // Actual ExactObjectReadStream close aborts the original provider socket and joins
+            // its sole terminal action. No Future cancellation stands in for provider release.
+            var cancelled = new java.util.concurrent.atomic.AtomicReference<IOException>();
+            var timeout = cancellation.schedule(() -> {
+                try {
+                    body.close();
+                } catch (IOException failure) {
+                    cancelled.set(failure);
+                }
+            }, deadline.remainingNanos(), TimeUnit.NANOSECONDS);
+            try {
+                long cursor = offset;
+                byte[] buffer = new byte[CHUNK_BYTES];
+                long remaining = length;
+                while (remaining > 0) {
+                    deadline.requireLive();
+                    int read = body.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                    if (read <= 0) throw new IOException("Exact backup range ended early");
+                    deadline.requireLive();
+                    digest.update(buffer, 0, read);
+                    consumer.accept(cursor, buffer, read);
+                    cursor += read;
+                    remaining -= read;
+                }
+                if (body.read() != -1) throw new IOException("Exact backup range exceeded its original length");
+                deadline.requireLive();
+                if (cancelled.get() != null) throw cancelled.get();
+            } finally {
+                timeout.cancel(false);
+            }
+        }
+        deadline.requireLive();
+        return java.util.HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static void requireRange(ExactObjectRevision receipt, long offset, long length) {
+        if (offset < 0 || offset > receipt.sizeBytes() || length < 0 || length > receipt.sizeBytes() - offset) {
+            throw new IllegalArgumentException("Backup range is outside its exact original revision");
+        }
+    }
+
+    private static ExactObjectRevision.Target target(ExactObjectRevision receipt) {
+        return new ExactObjectRevision.Target(receipt.provider(), receipt.scopeSha256(), receipt.objectKey(),
+                receipt.sizeBytes());
+    }
+
+    private static Duration duration(MetaCallDeadline deadline) {
+        return Duration.ofNanos(deadline.remainingNanos());
+    }
+
+    @Override public void close() { provider.close(); }
+}

@@ -15,6 +15,7 @@ import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -48,6 +49,7 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
     private final Map<String, CurrentObject> current = new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<Request> requests = new ConcurrentLinkedQueue<>();
     private static final Duration MAX_RESPONSE_HOLD = Duration.ofSeconds(30);
+    private final Map<Version, Instant> complianceRetention = new ConcurrentHashMap<>();
     private final AtomicReference<RangedGetHold> responseHold = new AtomicReference<>();
     private volatile boolean omitPutVersion;
 
@@ -110,6 +112,14 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
     public void omitPutVersion(boolean value) { omitPutVersion = value; }
     public List<CurrentObject> currentObjects() { return List.copyOf(current.values()); }
 
+    /** Explicit fixture-only fixed retention of an existing exact immutable version. */
+    public void protectComplianceVersion(String path, String version, Instant until) {
+        var identity = new Version(path, version);
+        if (!historical.containsKey(identity) || complianceRetention.putIfAbsent(identity, until) != null) {
+            throw new IllegalArgumentException("Compliance fixture requires an existing unsealed version");
+        }
+    }
+
     /** Independently observes fixture-stored historical bytes without opening a provider route. */
     public Optional<StoredObject> historicalObject(String path, String version) {
         byte[] bytes = historical.get(new Version(path, version));
@@ -141,6 +151,10 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
             requests.add(new Request(method, path, scope.observedQuery(), scope.authorization(), scope.token(), count));
             if ("GET".equals(method) && query != null && query.startsWith("versioning")) {
                 sendXml(exchange, 200, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>");
+            } else if ("GET".equals(method) && query != null
+                    && Arrays.stream(query.split("&"))
+                            .anyMatch(q -> q.equals("retention") || q.startsWith("retention="))) {
+                serveRetention(exchange, path, parameters(query).get("versionId"));
             } else if ("PUT".equals(method)) {
                 put(exchange, path, scope.nativeSigned());
             } else if (retirement && "DELETE".equals(method)) {
@@ -155,6 +169,21 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
             } else {
                 read(exchange, method, path, query, bounds);
             }
+        }
+    }
+
+    private void serveRetention(HttpExchange exchange, String path, String version) throws IOException {
+        var identity = new Version(path, version);
+        if (!historical.containsKey(identity)) {
+            sendXml(exchange, 404, "<Error><Code>NoSuchVersion</Code></Error>");
+            return;
+        }
+        var until = complianceRetention.get(identity);
+        if (until == null) {
+            sendXml(exchange, 200, "<Retention><Mode/><RetainUntilDate/></Retention>");
+        } else {
+            sendXml(exchange, 200, "<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>"
+                    + until + "</RetainUntilDate></Retention>");
         }
     }
 
@@ -270,6 +299,11 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
             return;
         }
         String version = parameters(query).get("versionId");
+        var protectedUntil = complianceRetention.get(new Version(path, version));
+        if (protectedUntil != null && Instant.now().isBefore(protectedUntil)) {
+            sendXml(exchange, 403, "<Error><Code>AccessDenied</Code></Error>");
+            return;
+        }
         if (historical.remove(new Version(path, version)) == null) {
             sendXml(exchange, 404, "<Error><Code>NoSuchVersion</Code></Error>");
             return;

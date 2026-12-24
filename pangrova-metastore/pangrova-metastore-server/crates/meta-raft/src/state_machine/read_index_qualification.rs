@@ -66,7 +66,10 @@ impl RaftNetworkV2<MetaConfig> for Peer{
  async fn full_snapshot(&mut self,vote:VoteOf<MetaConfig>,snapshot:SnapshotOf<MetaConfig,Self::SnapshotData>,_:impl Future<Output=ReplicationClosed>+OptionalSend+'static,_:RPCOption)->Result<SnapshotResponse<MetaConfig>,StreamingError<MetaConfig>>{
   let target=self.target().map_err(StreamingError::Unreachable)?;
   let mut source=snapshot.snapshot.prepare_transfer(2*1024*1024,65536).map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))?;
-  let mut receive=target.begin_snapshot(&self.net.local,vote,snapshot.meta,source.manifest().to_vec(),source.artifact_bytes(),source.artifact_sha256())
+  let t=now().map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))?;
+  let absolute=InstantValue{epoch_second:t.epoch_second+30,nano:t.nano};
+  let deadline=crate::state_machine::read_deadline::ReadDeadline::start_recovery(t,absolute,std::time::Duration::from_secs(30)).unwrap();
+  let mut receive=target.begin_snapshot(&self.net.local,vote,snapshot.meta,source.manifest().to_vec(),source.artifact_bytes(),source.artifact_sha256(),deadline,Arc::new(FixtureClock))
       .await.map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))?;
   while let Some((offset,chunk))=source.next_chunk().map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))?{
       receive=receive.write_chunk(offset,chunk).await.map_err(|e|StreamingError::Unreachable(Unreachable::new(&e)))?;
@@ -139,6 +142,7 @@ fn authority_records(route:&MetaScopeRoute,t:InstantValue)->Vec<(SnapshotFamily,
  let proof=meta_protocol::root_genesis::RootGenesisReadyProof{acks:desc.replica_nodes.iter().map(|n|meta_protocol::root_genesis::RootGenesisAppliedAck{node_id:n.placement.node_id,storage_generation:n.placement.storage_generation,process_incarnation:n.process_incarnation.clone(),peer_certificate_sha256:n.peer_certificate_sha256,signed_manifest_sha256:marker.signed_manifest_sha256,root_genesis_sha256:marker.root_genesis_sha256,initial_membership_sha256:marker.initial_membership_sha256,genesis_applied:genesis,local_applied:genesis}).collect()};
  let history=meta_protocol::root_genesis::RootGenesisHistory{marker:meta_protocol::root_genesis::RootGenesisCommitment{ready:Some(meta_protocol::root_genesis::RootGenesisReadyMark{proof_sha256:proof.digest().unwrap(),ready_at:release}),..marker},canonical_genesis:initial.canonical_bytes().unwrap(),canonical_ready:Some(proof.canonical_bytes().unwrap()),canonical_release:None};
  r.push((SnapshotFamily::State,meta_protocol::root_genesis::root_genesis_history_key(g).unwrap(),history.encode().unwrap()));
+ r.push((SnapshotFamily::State,meta_protocol::receipt_archive_model::root_backup::root_backup_key(g).unwrap(),meta_protocol::receipt_archive_model::root_backup::RootBackupTransfer::empty().encode(1).unwrap()));
  let start=r.len();
  let millis=|time:InstantValue|time.epoch_second*1000+i64::from(time.nano/1_000_000);
  for (cert,id,terminal) in [([11;32],"current-coordinator",false),([12;32],"terminal-coordinator",true)]{
@@ -161,7 +165,7 @@ async fn make_node(root:&Root,node:u64,nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureI
  let batch=BatchLimits::new(512,4096,3*1024*1024,32*1024*1024).unwrap();
  let entry=EntryLimits{max_entry_payload_bytes:2*1024*1024+256,max_command_bytes:2*1024*1024,membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::coordinator_model::FEATURE_COORDINATOR|meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT};
  let apply=ApplyLimits{max_anchors:16,max_receipt_bytes:32768,scan_records:17,scan_bytes:1024*1024};
- let snapshot=SnapshotLimits{membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::coordinator_model::FEATURE_COORDINATOR|meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,max_manifest_bytes:65536,max_records:FIXTURE_GROUP_RECORDS,max_stream_bytes:FIXTURE_GROUP_BYTES,max_key_bytes:2048,max_value_bytes:131072};
+ let snapshot=SnapshotLimits{membership,supported_features:FEATURE_RENEW_OWNED|meta_protocol::receipt_archive_model::retention::FEATURE_ARCHIVE|meta_protocol::coordinator_model::FEATURE_COORDINATOR|meta_protocol::root_directory_model::FEATURE_ROOT_DIRECTORY|meta_protocol::snapshot_install_grant::FEATURE_SNAPSHOT_INSTALL_GRANT,max_manifest_bytes:65536,max_records:FIXTURE_GROUP_RECORDS,max_stream_bytes:FIXTURE_GROUP_BYTES,max_key_bytes:2048,max_value_bytes:512*1024};
  let runtime=SnapshotRuntimeLimits{stage_records:16,stage_bytes:2*1024*1024,artifact_files:32,artifact_bytes:32*1024*1024,max_inactive_records:512,max_inactive_bytes:8*1024*1024,gc_records:16,gc_bytes:2*1024*1024,uniqueness_records:FIXTURE_GROUP_RECORDS as usize,uniqueness_bytes:FIXTURE_GROUP_BYTES as usize};
  // Reuse actual canonical maximum grant/role calculation, not a guessed
  // per-row count. Include all three committed receipt quotas and the
@@ -206,8 +210,11 @@ async fn make_node(root:&Root,node:u64,nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureI
  let horizon=crate::live_horizon::LiveHorizon::new(1024,1024).unwrap();
  let local=authority.voters.get(&node).unwrap().clone();
  let expected=crate::codec::stored_from_library(&m);
- Arc::new(crate::node::PreparedGroup::prepare_owned(&placement,config,|guard,_|Ok(InProcess{nodes,blocked,local,guard}),logs,state,horizon).await.unwrap()
-    .authorize_existing(&expected).unwrap().run().bind_peer_authority(authority,Arc::new(super::snapshot_install_qualification::DenySnapshotAuthority)))
+ let archive=Arc::new(super::snapshot_install_qualification::DenySnapshotAuthority);
+ let recovery=crate::node::GroupRecoveryRuntime{placement:placement.clone(),clock:Arc::new(FixtureClock),authority:archive.clone(),
+   local:super::LocalRootRecoveryIdentity{process_incarnation:local.process_incarnation.clone(),certificate_sha256:[(node+1) as u8;32]},recovery_timeout:Duration::from_secs(30)};
+ Arc::new(crate::node::PreparedGroup::prepare_owned(&placement,config,|guard,_|Ok(InProcess{nodes,blocked,local,guard}),logs,state,horizon,recovery).await.unwrap()
+    .authorize_existing(&expected).unwrap().run().bind_peer_authority(authority,archive))
 }
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 async fn actual_three_replica_readindex_same_state_and_partition(){
@@ -236,7 +243,7 @@ async fn actual_three_replica_readindex_same_state_and_partition(){
  let req=|id:&str|ReadRequest{route:route.clone(),execution_id:id.into(),absolute_deadline:shift(now().unwrap(),5),minimum_applied_revision:Some(1)};
  // Actual same-co-located root, registry and target apply state. The same
  // read path performs each fresh quorum barrier, not the test-only grant.
- let auth=|id:&str,cert:[u8;32]|super::authority_read::read_authorized_current_anchor(&leader,&leader,&leader,req(id),cert,Arc::new(FixtureClock));
+ let auth=|id:&str,cert:[u8;32]|{let request=req(id);let deadline=super::read_deadline::ReadDeadline::start(now().unwrap(),request.absolute_deadline).unwrap();super::authority_read::read_authorized_current_anchor(&leader,&leader,&leader,request,cert,deadline,Arc::new(FixtureClock))};
  assert!(matches!(auth("live",[11;32]).await,ReadOutcome::Observation{live:Some(ref a),..} if a.fencing_token==7));
  assert!(matches!(auth("absent",[11;32]).await,ReadOutcome::Observation{live:None,..}));
  for cert in [[12;32],[13;32],[14;32]]{assert_eq!(auth("live",cert).await,ReadOutcome::Unavailable(ReadFailure::PermissionDenied));}

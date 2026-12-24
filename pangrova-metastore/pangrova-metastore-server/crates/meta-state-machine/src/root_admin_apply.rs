@@ -1,0 +1,44 @@
+//! Sole same-root administrator current authority gate for typed root operations.
+use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},root_actor_command::RootActorRejection,root_directory_model::{self,RootActorEnrollment,RootActorRole,RootActorProcess,ScopeRoute,ROOT_DIRECTORY_SCOPE},state_model};
+use meta_storage::{ReadView,AtomicBatch,Family};
+use std::io;
+pub(super) fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
+pub(super) fn need(view:&ReadView<'_>,family:Family,key:&[u8])->io::Result<Vec<u8>>{view.read(family,key).map_err(err)?.ok_or_else(||err("required root authority state missing"))}
+pub(super) fn prior(rev:u64,previous:u64)->io::Result<()>{if rev>previous{return Err(err("root authority record exceeds selected applied boundary"))}Ok(())}
+pub(super) struct CurrentRootAdmin{pub(super) previous:u64,pub(super) route:MetaScopeRoute,pub(super) clock_key:Vec<u8>,pub(super) clock_raw:Vec<u8>,pub(super) administrator:RootActorEnrollment}
+pub(super) fn authorize(view:&ReadView<'_>,g:u64,previous:Option<meta_protocol::storage_model::PersistedLogId>,requested:&MetaScopeRoute,activation_version:u64,certificate:[u8;32],admin_revision:u64,observed:InstantValue,batch:&mut AtomicBatch)->io::Result<Result<CurrentRootAdmin,RootActorRejection>>{
+ let route_key=state_model::route_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?;
+ let route_raw=view.read(Family::State,&route_key).map_err(err)?;
+ batch.compare(Family::State,&route_key,route_raw.as_deref()).map_err(err)?;
+ let Some(route_raw)=route_raw else{return Ok(Err(RootActorRejection::StaleRoute))};
+ let before=previous.ok_or_else(||err("root route before explicit applied baseline"))?;let prev=before.index;
+ let genesis_key=meta_protocol::root_genesis::ROOT_GENESIS_KEY;
+ let raw=need(view,Family::HardState,genesis_key)?;let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(err)?;
+ if marker.committed_at.is_none_or(|id|!id.at_or_before(before))||marker.ready.as_ref().is_none_or(|r|!r.ready_at.at_or_before(before)){return Err(err("root actor command before exact committed signed genesis"))}
+ batch.compare(Family::HardState,genesis_key,Some(&raw)).map_err(err)?;
+
+ let(rr,route,activation)=state_model::decode_route(&route_raw).map_err(err)?;prior(rr,prev)?;
+ if route!=*requested||activation!=activation_version{return Ok(Err(RootActorRejection::StaleRoute))}
+ let directory_key=root_directory_model::scope_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?;
+ let directory_raw=need(view,Family::State,&directory_key)?;
+ let directory=ScopeRoute::decode(&directory_raw).map_err(err)?;prior(directory.directory_revision,prev)?;
+ if directory.binding().map_err(err)?!=route||directory.state!=root_directory_model::RouteState::Active||directory.transfer_id.is_some(){return Ok(Err(RootActorRejection::StaleRoute))}
+ batch.compare(Family::State,&directory_key,Some(&directory_raw)).map_err(err)?;
+ // Actual current administrator on this same root scope, not an external
+ // role bool or caller-authorized revision. Ingress binds cert to mTLS.
+ let administrator_key=root_directory_model::actor_enrollment_key(g,certificate).map_err(err)?;
+ let administrator_raw=view.read(Family::State,&administrator_key).map_err(err)?;
+ batch.compare(Family::State,&administrator_key,administrator_raw.as_deref()).map_err(err)?;
+ let Some(administrator_raw)=administrator_raw else{return Ok(Err(RootActorRejection::PermissionDenied))};
+ let(ar,admin)=RootActorEnrollment::decode(&administrator_raw).map_err(err)?;prior(ar,prev)?;
+ if admin.certificate_sha256!=certificate{return Err(err("root actor credential key mismatch"))}
+ if ar!=admin_revision||!admin.active||admin.role!=RootActorRole::Administrator||admin.cluster_incarnation!=route.cluster_incarnation||admin.root_authority_epoch!=route.authority_epoch||admin.allowed_scopes.binary_search(&ROOT_DIRECTORY_SCOPE.to_vec()).is_err(){return Ok(Err(RootActorRejection::PermissionDenied))}
+ let admin_process=RootActorProcess::for_actor(&admin).map_err(err)?;let admin_process_key=admin_process.key(g).map_err(err)?;
+ let admin_process_raw=need(view,Family::State,&admin_process_key)?;let(pr,process)=RootActorProcess::decode(&admin_process_raw).map_err(err)?;prior(pr,prev)?;
+ if process!=admin_process{return Err(err("root admin process index mismatch"))}
+ batch.compare(Family::State,&admin_process_key,Some(&admin_process_raw)).map_err(err)?;
+ let clock_key=state_model::clock_key(g,ROOT_DIRECTORY_SCOPE).map_err(err)?;
+ let clock_raw=need(view,Family::State,&clock_key)?;let(cr,floor)=state_model::decode_clock(&clock_raw).map_err(err)?;prior(cr,prev)?;
+ if observed<floor{return Ok(Err(RootActorRejection::ClockRegression))}
+ Ok(Ok(CurrentRootAdmin{previous:prev,route,clock_key,clock_raw,administrator:admin}))
+}

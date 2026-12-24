@@ -1,5 +1,10 @@
 pub mod peer_service;
 pub mod peer_tls;
 pub mod peer_network;
-
 pub mod bootstrap_peer;
+pub mod anchor_service;
+pub mod root_recovery_service;
+pub mod backup_authority_service;
+pub mod backup_provider_client;
+pub mod backup_archive_authority;
+pub mod root_backup_supervisor;

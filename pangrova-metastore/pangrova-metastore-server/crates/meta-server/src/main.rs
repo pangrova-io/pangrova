@@ -1,0 +1,71 @@
+//! Sole actual Meta server process. Explicit signed fresh/resume or ordinary
+//! Ready-existing root startup; no fallback creation or old service runtime.
+mod shutdown_signal;
+use std::{io,path::Path,sync::Arc,time::Duration};
+use meta_server::{config::OperatorConfig,bootstrap_input::VerifiedBootstrapInput,current_root_authority::CurrentRootAuthority,
+ runtime::{self,RootStart},system_clock::SystemReadClock};
+use meta_raft::state_machine::{TrustedReadClock,read_deadline::ReadDeadline};
+use meta_protocol::command_model::InstantValue;
+use tokio::time::Instant;
+fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidInput,
+ "usage: meta-server <serve|root-recover|fresh-root|resume-root> <config.json> <root-group-hex> <process-incarnation-hex> [signed-manifest canonical-genesis raw-operator-key operator-key-sha256-hex]")}
+fn end(cap:Duration)->io::Result<Instant>{Instant::now().checked_add(cap).ok_or_else(invalid)}
+fn deadline(clock:&dyn TrustedReadClock,cap:Duration)->io::Result<ReadDeadline>{
+ let t=clock.now()?;let n=u64::from(t.nano)+u64::from(cap.subsec_nanos());
+ let sec=cap.as_secs().checked_add(n/1_000_000_000).and_then(|v|i64::try_from(v).ok()).ok_or_else(invalid)?;
+ let absolute=InstantValue{epoch_second:t.epoch_second.checked_add(sec).ok_or_else(invalid)?,nano:(n%1_000_000_000) as u32};
+ ReadDeadline::start_recovery(t,absolute,cap).map_err(|_|invalid())
+}
+#[tokio::main]
+async fn main()->io::Result<()>{
+ let args=std::env::args().skip(1).collect::<Vec<_>>();
+ if args.as_slice()==["--version"]{println!("meta-server {}",env!("CARGO_PKG_VERSION"));return Ok(())}
+ if ![4,8].contains(&args.len())||args.iter().any(|a|a.len()>4096){return Err(invalid())}
+ let mode=args[0].as_str();
+ if !matches!(mode,"serve"|"root-recover"|"fresh-root"|"resume-root")||
+  (matches!(mode,"fresh-root"|"resume-root")!=(args.len()==8)){return Err(invalid())}
+ let mut signals=shutdown_signal::ShutdownSignals::install()?;
+ // Exactly the qualified one product provider; no alternative crypto
+ // fallback. Also used by tonic standard handshake and signed bootstrap.
+ let provider=rustls::crypto::aws_lc_rs::default_provider();
+ provider.clone().install_default().map_err(|_|io::Error::other("actual TLS crypto provider already installed"))?;
+ let provider=Arc::new(provider);
+ let clock:Arc<dyn TrustedReadClock>=Arc::new(SystemReadClock::default());
+ let current=Arc::new(CurrentRootAuthority::new(clock.clone()));
+ let mut config=OperatorConfig::load(Path::new(&args[1]))?.validate()?;
+ let root_id=OperatorConfig::decode_identity_hex(&args[2])?;
+ let process=OperatorConfig::decode_identity_hex(&args[3])?;
+ let startup=config.startup_timeout();let shutdown=config.shutdown_timeout();let recovery=config.recovery_timeout();let user=config.take_user_listener()?;
+ let host=if matches!(mode,"fresh-root"|"resume-root"){
+  let pin:[u8;32]=OperatorConfig::decode_identity_hex(&args[7])?.try_into().map_err(|_|invalid())?;
+  let input=VerifiedBootstrapInput::load(Path::new(&args[4]),Path::new(&args[5]),Path::new(&args[6]),pin,provider.as_ref(),
+   clock.now()?,meta_protocol::bootstrap_model::MAX_SIGNED_ROOT_BOOTSTRAP_BYTES)?;
+  if input.verified.manifest().descriptor.group_id!=root_id{return Err(invalid())}
+  let mut boot=runtime::start_root(config,if mode=="fresh-root"{RootStart::Fresh}else{RootStart::ResumePending},
+   input.verified,input.command,&process,current,clock.clone(),provider).await?;
+  tokio::select!{
+   result=boot.await_initial_ready(startup)=>{if let Err(e)=result{let _=boot.shutdown().await;return Err(e)}},
+   signal=signals.wait()=>{signal?;return signals.drain(boot.shutdown(),end(shutdown)?).await}
+  }
+  boot.into_committed().await?
+ }else{
+  runtime::start_existing_root(config,&root_id,&process,current,provider,clock.clone()).await?
+ };
+ let host=host.start_user_listener(&root_id,user,clock.clone()).await?;
+ if mode=="root-recover"{
+  let result=tokio::select!{
+   result=host.run_root_recovery(deadline(clock.as_ref(),recovery)?)=>Some(result),
+   signal=signals.wait()=>{signal?;None}
+  };
+  if let Some(result)=result{
+   match result{
+    Ok(out)=>{eprintln!("root recovery release committed at {}",out.released_at.index);
+        if let Err(error)=out.floor_hydration{let stop=end(shutdown)?;let _=signals.drain(host.shutdown_at(stop),stop).await;return Err(error);}
+    },
+    Err(error)=>{let stop=end(shutdown)?;let _=signals.drain(host.shutdown_at(stop),stop).await;return Err(error);}
+   }
+  }else{let stop=end(shutdown)?;return signals.drain(host.shutdown_at(stop),stop).await}
+ }
+ signals.wait().await?;
+ let stop=end(shutdown)?;signals.drain(host.shutdown_at(stop),stop).await
+}

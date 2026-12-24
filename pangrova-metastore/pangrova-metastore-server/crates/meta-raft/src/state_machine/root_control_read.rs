@@ -1,0 +1,52 @@
+//! Current root actor authorization used by actual dedicated admin/provider
+//! ingress. The certificate hash originates from the verified TLS leaf; this
+//! private object cannot be submitted as a bearer authority. Every new apply
+//! rechecks the exact original root actor/role/process and current route.
+use std::{io,sync::Arc};
+use sha2::{Digest,Sha256};
+use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},root_directory_model::{self,RootActorEnrollment,RootActorRole,RootActorProcess,RouteState,ROOT_DIRECTORY_SCOPE},state_model::{self,OperationReceipt,ReceiptBudget},storage_model::PersistedLogId,receipt_archive_model::{ArchiveRoot,retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence}}};
+use meta_storage::{Family,ReadView};
+use super::{StateMachine,apply_core::{Inner,Selected},authority_read::{decode_scope,decode_group,exact_membership,require_ready_root},current_anchor_read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
+use crate::codec::MetaConfig;
+type ActualRaft=openraft::Raft<MetaConfig,StateMachine>;
+fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
+#[derive(Clone)]
+pub(crate) struct CurrentRootActor{
+ pub(crate) route:MetaScopeRoute,pub(crate) activation_version:u64,pub(crate) enrollment:RootActorEnrollment,pub(crate) enrollment_revision:u64,pub(crate) enrollment_sha256:[u8;32],pub(crate) permanent_process_sha256:[u8;32],pub(crate) applied:PersistedLogId,pub(crate) observed:InstantValue,
+}
+pub(super) fn load_root_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,certificate:[u8;32],role:RootActorRole)->io::Result<Result<CurrentRootActor,ReadFailure>>{
+ if certificate==[0;32]{return Ok(Err(ReadFailure::PermissionDenied))}
+ if let Err(e)=require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
+ let Some(directory)=decode_scope(inner,view,selected,ROOT_DIRECTORY_SCOPE,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
+ if directory.state!=RouteState::Active||directory.transfer_id.is_some()||directory.binding().map_err(err)?!=*route{return Ok(Err(ReadFailure::StaleRoute))}
+ if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,route)?{return Ok(Err(e))}
+ let Some(descriptor)=decode_group(inner,view,selected,group,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};if let Err(e)=exact_membership(selected,&descriptor,cluster,group,applied){return Ok(Err(e))}
+ let route_key=state_model::route_key(selected.generation,ROOT_DIRECTORY_SCOPE).map_err(err)?;let Some(route_raw)=view.read(Family::State,&route_key).map_err(err)?else{return inner.corrupt("current root route missing selected record")};let(rr,physical,activation_version)=state_model::decode_route(&route_raw).map_err(err)?;if rr>applied.index||physical!=*route{return inner.corrupt("root route selected preimage mismatch")}
+ let key=root_directory_model::actor_enrollment_key(selected.generation,certificate).map_err(err)?;
+ let Some(raw)=view.read(Family::State,&key).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};let(revision,enrollment)=RootActorEnrollment::decode(&raw).map_err(|e|{inner.db.quarantine();err(e)})?;
+ if revision>applied.index||enrollment.certificate_sha256!=certificate{return inner.corrupt("root current enrollment key/revision mismatch")}
+ let process=RootActorProcess::for_actor(&enrollment).map_err(err)?;let Some(process_raw)=view.read(Family::State,&process.key(selected.generation).map_err(err)?).map_err(err)?else{return inner.corrupt("root current actor missing exact permanent process")};let(pr,index)=RootActorProcess::decode(&process_raw).map_err(|e|{inner.db.quarantine();err(e)})?;
+ if pr>applied.index||index!=process{return inner.corrupt("root current actor process index mismatch")}
+ if !enrollment.active||enrollment.role!=role||enrollment.cluster_incarnation!=cluster||enrollment.root_authority_epoch!=route.authority_epoch||enrollment.registry_authority_epoch!=route.authority_epoch||enrollment.allowed_scopes.binary_search(&ROOT_DIRECTORY_SCOPE.to_vec()).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
+ Ok(Ok(CurrentRootActor{route:route.clone(),activation_version,enrollment,enrollment_revision:revision,enrollment_sha256:Sha256::digest(&raw).into(),permanent_process_sha256:Sha256::digest(&process_raw).into(),applied,observed}))
+}
+fn archive_cut(inner:&Inner,view:&ReadView<'_>,selected:&Selected,applied:PersistedLogId)->io::Result<(ArchiveRoot,meta_protocol::receipt_archive_model::ArchiveLimits)>{let g=selected.generation;let s=ROOT_DIRECTORY_SCOPE;
+ let Some(raw)=view.read(Family::State,&state_model::receipt_budget_key(g,s).map_err(err)?).map_err(err)?else{return inner.corrupt("root receipt budget missing")};let(rev,budget)=ReceiptBudget::decode(&raw).map_err(err)?;if rev>applied.index{return inner.corrupt("root receipt budget future revision")}
+ let Some(raw)=view.read(Family::State,&state_model::archive_retention_key(g,s).map_err(err)?).map_err(err)?else{return inner.corrupt("root archive policy missing")};let(rev,policy)=ArchiveRetentionPolicy::decode(&raw).map_err(err)?;if rev>applied.index||policy.scope_id!=s{return inner.corrupt("root archive policy scope/revision mismatch")};let limits=policy.limits(&budget).map_err(err)?;
+ let Some(raw)=view.read(Family::State,&state_model::archive_root_key(g,s).map_err(err)?).map_err(err)?else{return inner.corrupt("root archive root missing")};let(rev,root)=ArchiveRoot::decode(&raw,limits).map_err(err)?;if rev>applied.index||root.scope_id!=s{return inner.corrupt("root archive scope/revision mismatch")};Ok((root,limits))
+}
+pub(crate) async fn read_current_root_actor(root:&ActualRaft,route:MetaScopeRoute,certificate:[u8;32],role:RootActorRole,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CurrentRootActor,ReadFailure>{let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|load_root_actor(inner,view,selected,cluster,group,applied,observed,&route,certificate,role)).await?;Ok(cut.value)}
+/// Actual root admin mutation preflight. Only an actually selected empty root
+/// can locally produce nonmembership. A nonempty archive requires the real
+/// immutable provider proof path, never absence from an empty local cache.
+pub(crate) async fn prepare_root_admin(root:&ActualRaft,route:MetaScopeRoute,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(CurrentRootActor,Option<ArchiveAdmissionEvidence>),ReadFailure>{let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+ let actor=match load_root_actor(inner,view,selected,cluster,group,applied,observed,&route,certificate,RootActorRole::Administrator)?{Ok(a)=>a,Err(e)=>return Ok(Err(e))};let(root,limits)=archive_cut(inner,view,selected,applied)?;let proof=if root.count==0{Some(root.empty_admission_evidence(limits).map_err(err)?)}else{None};Ok(Ok((actor,proof)))
+ }).await?;Ok(cut.value)}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum RootControlOperationStatus{Receipt(OperationReceipt),KnownMissing{applied:PersistedLogId},Unavailable}
+pub(crate) async fn resolve_root_operation(root:&ActualRaft,route:MetaScopeRoute,certificate:[u8;32],operation:Vec<u8>,intent_sha256:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<RootControlOperationStatus,ReadFailure>{let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+ let _actor=match load_root_actor(inner,view,selected,cluster,group,applied,observed,&route,certificate,RootActorRole::Administrator)?{Ok(a)=>a,Err(e)=>return Ok(Err(e))};let(root,limits)=archive_cut(inner,view,selected,applied)?;let key=state_model::receipt_key(selected.generation,ROOT_DIRECTORY_SCOPE,&operation).map_err(err)?;
+ let Some(raw)=view.read(Family::Auxiliary,&key).map_err(err)?else{return Ok(Ok(if root.count==0{RootControlOperationStatus::KnownMissing{applied}}else{RootControlOperationStatus::Unavailable}))};let receipt=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;
+ if receipt.operation_id().map_err(err)?!=operation||receipt.applied_revision().map_err(err)?>applied.index{return inner.corrupt("root current operation key/revision mismatch")}
+ if receipt.intent_sha256().map_err(err)?!=intent_sha256||!matches!(&receipt,OperationReceipt::RootActor(_)|OperationReceipt::RootRecoveryAnchor(_)){return Ok(Err(ReadFailure::PermissionDenied))}Ok(Ok(RootControlOperationStatus::Receipt(receipt)))
+ }).await?;Ok(cut.value)}

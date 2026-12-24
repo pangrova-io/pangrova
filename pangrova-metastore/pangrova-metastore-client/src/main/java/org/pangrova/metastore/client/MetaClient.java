@@ -104,6 +104,12 @@ public final class MetaClient implements AutoCloseable {
         return new WorkerMembershipSession(this, route, registration, lease);
     }
 
+    /** The dedicated provider reverse port uses the sole authenticated selected channel. */
+    public MetaBackupAuthorityClient backupAuthority(MetaRoute route, String logicalId, String processIncarnation) {
+        requireRoute(route);
+        return new MetaBackupAuthorityClient(channel, route, logicalId, processIncarnation);
+    }
+
     private void requireRoute(MetaRoute route) {
         if (closed.get() || !config.matches(route)) {
             throw new IllegalStateException("Meta endpoint is closed or not the exact directory group");

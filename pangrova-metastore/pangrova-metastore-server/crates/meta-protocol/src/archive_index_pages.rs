@@ -59,7 +59,7 @@ impl OriginalPath{
 }
 pub fn read_path(root:&ArchiveRoot,transfer:&ArchiveTransferState,scope:&[u8],operation:&[u8],reader:&mut impl OriginalIndexReader,limits:ArchiveLimits,read_limits:PathReadLimits)->Result<OriginalPath,CodecError>{
  let commitment=root.commitment(limits)?;transfer.encode(0,limits.max_object_bytes)?;
- if root.scope_id!=scope||transfer.scope_id!=scope||root.count>transfer.prior_committed_sequence()?||transfer.active.as_ref().is_some_and(|a|a.root_commitment!=commitment){return Err(CodecError::Inconsistent)}
+ if root.scope_id!=scope||transfer.scope_id!=scope||root.count>transfer.prior_committed_sequence()?||transfer.active.receipt().is_some_and(|a|a.root_commitment!=commitment){return Err(CodecError::Inconsistent)}
  let domain=ArchiveDomain{scope,limits,transfer:Some(transfer)};
  let path=physical::read_path(&domain,node(root).as_ref(),&identity(scope,operation)?,reader,read_limits)?;
  let path=OriginalPath::from_shared(commitment,scope.to_vec(),path,limits)?;
@@ -88,7 +88,7 @@ mod tests{
  fn limits()->ArchiveLimits{ArchiveLimits{max_object_bytes:1024*1024,max_receipt_payload:32768,max_roster_anchors:16,max_leaf_bytes:8192}}
  fn object(key:&str,bytes:&[u8])->ImmutableObjectRef{ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[1;32],object_key:key.into(),version_id:format!("v-{}",key.replace('/',"-")),size_bytes:bytes.len() as i64,content_sha256:sha(bytes)}}
  fn namespace()->super::super::transfer::ArchiveNamespace{super::super::transfer::ArchiveNamespace{provider:ObjectProvider::S3,scope_sha256:[1;32],key_prefix:"archive".into()}}
- fn transfer(highwater:u64)->ArchiveTransferState{ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:b"scope".to_vec(),namespace:namespace(),highwater,active:None}}
+ fn transfer(highwater:u64)->ArchiveTransferState{ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:b"scope".to_vec(),namespace:namespace(),highwater,active:crate::receipt_archive_model::transfer::ArchiveActiveTransfer::Idle}}
  fn key(sequence:u64,kind:super::super::transfer::SlotKind)->String{namespace().key(b"cluster",b"scope",sequence,kind).unwrap()}
  fn leaf(op:&[u8],sequence:u64)->(ArchiveLeaf,Vec<u8>){
   let receipt=OperationReceipt::Renewal(PersistedRenewalReceipt{response:TypedResponse::Rejected{operation_id:op.to_vec(),intent_sha256:[3;32],applied_revision:8,reason:RenewalRejection::Capacity},absolute_deadline:InstantValue{epoch_second:100,nano:0}});
@@ -128,7 +128,7 @@ mod tests{
   for i in 0..16{root=insert(&root,&mut fixture,format!("cover-{i}").as_bytes(),i);}
   assert_eq!(root.min_retained_through,Some(InstantValue{epoch_second:300,nano:0}));
   let mut reader=Retained{fixture,fail_receipt:false,retention_calls:0};let required=InstantValue{epoch_second:350,nano:0};let now=InstantValue{epoch_second:210,nano:0};
-  let transfer=ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:b"scope".to_vec(),namespace:namespace(),highwater:16,active:None};
+  let transfer=ArchiveTransferState{cluster_incarnation:b"cluster".to_vec(),scope_id:b"scope".to_vec(),namespace:namespace(),highwater:16,active:crate::receipt_archive_model::transfer::ArchiveActiveTransfer::Idle};
   let mut cursor=CoverageCursor::begin(&root,&transfer,required,limits()).unwrap();let budget=CoverageBudget{max_pages:2,max_page_bytes:2*MAX_PAGE_BYTES as u64,max_retention_calls:4,max_logical_receipt_bytes:2*MAX_PAGE_BYTES as u64};let mut steps=0;
   loop{steps+=1;match cursor.step(&root,&transfer,&mut reader,now,limits(),budget).unwrap(){CoverageStep::More{cursor:next,usage}=>{assert!(usage.pages_read<=2&&usage.retention_calls<=4);let checkpoint=next.checkpoint_bytes(&transfer,limits()).unwrap();let reference=object("archive/checkpoint",&checkpoint);cursor=CoverageCursor::restore_selected_checkpoint(&root,&transfer,&reference,&checkpoint,limits()).unwrap();},CoverageStep::Complete{coverage,usage}=>{assert!(usage.pages_read<=2&&usage.retention_calls<=4);assert_eq!(coverage.exact_count(),16);assert_eq!(coverage.minimum(),InstantValue{epoch_second:400,nano:0});assert_eq!(coverage.expected_root(),root.commitment(limits()).unwrap());let renewed=coverage.candidate_root(&root,&transfer,limits()).unwrap();assert_eq!(renewed.tree_sha256,root.tree_sha256);assert_eq!(renewed.version,root.version);assert_ne!(renewed.commitment(limits()).unwrap(),root.commitment(limits()).unwrap());break;}}}
   assert!(steps>=8);assert_eq!(reader.retention_calls,32);

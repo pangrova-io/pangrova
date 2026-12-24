@@ -340,7 +340,7 @@ async fn actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack(){
     let next=ArchiveAction::RebindRecoveryBarrier{sequence:1,prior_barrier_sha256:Sha256::digest(&barrier).into(),backup:backup_for(&mut sm,&route,f.snapshot).await,receipt:None,index:None};
     updated(apply(&sm,22,control(&holder,next,31)).await);
     let transfer_raw=db.read(Family::State,&transfer_key).unwrap().unwrap();let(_,selected)=ArchiveTransferState::decode(&transfer_raw,limits.max_object_bytes).unwrap();
-    assert!(matches!(selected.active.unwrap().receipt.phase,SlotPhase::Acknowledged(starter,o) if starter==actor&&o==chunk));
+    assert!(matches!(&selected.active.receipt().unwrap().receipt.phase,SlotPhase::Acknowledged(starter,o) if starter==&actor&&o==&chunk));
     let(_,new)=ArchiveSafetyBarrier::decode(&db.read(Family::State,&barrier_key).unwrap().unwrap(),limits.max_object_bytes).unwrap();let verified=new.verified.unwrap();assert_eq!(verified.actor,holder);let proof=verified.recovery.unwrap();assert_eq!(proof.sequence,1);assert_eq!(proof.prior_actor,actor);assert_eq!(proof.rebound_transfer_sha256,<Sha256 as Digest>::digest(&transfer_raw).as_slice());
     assert_eq!(db.read(Family::Auxiliary,&hot_key).unwrap(),Some(raw.clone()));
     let(_,root)=ArchiveRoot::decode(&db.read(Family::State,&root_key).unwrap().unwrap(),limits).unwrap();assert_eq!(root.count,0);
@@ -437,7 +437,7 @@ async fn actual_archive_control_root_cas_and_hot_miss_fail_closed(){
     updated(apply(&sm,22,control(ArchiveAction::Confirm{sequence:1,kind:SlotKind::Index,original:index.clone(),observed_sha256:Sha256::digest(&page).into(),retention:FixedRetentionEvidence::from_provider_observation(&index,t(30),t(200),t(300),limits.max_object_bytes).unwrap()},30)).await);
     let finished=apply(&sm,23,control(retire(),30)).await;assert!(matches!(finished,meta_protocol::command_model::TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Retired{..},..}));assert_eq!(db.read(Family::Auxiliary,&hot_key).unwrap(),None);
     let (_,after)=ReceiptBudget::decode(&db.read(Family::State,&budget_key).unwrap().unwrap()).unwrap();assert_eq!(after.used_count,1);assert!(after.used_bytes>0);let (_,root)=ArchiveRoot::decode(&db.read(Family::State,&root_key).unwrap().unwrap(),limits).unwrap();assert_eq!(root.count,1);
-    let (_,transfer)=ArchiveTransferState::decode(&db.read(Family::State,&transfer_key).unwrap().unwrap(),limits.max_object_bytes).unwrap();assert!(transfer.active.is_none());assert_eq!(transfer.highwater,1);
+    let (_,transfer)=ArchiveTransferState::decode(&db.read(Family::State,&transfer_key).unwrap().unwrap(),limits.max_object_bytes).unwrap();assert!(transfer.active.is_idle());assert_eq!(transfer.highwater,1);
     let stale=apply(&sm,24,renew(b"next",31,40,Some(evidence))).await;assert!(matches!(stale,meta_protocol::command_model::TypedResponse::ArchiveUnavailable{..}));
     let mut reader=Page(index,page);
     let archived=read_path(&root,&transfer,scope,b"old",&mut reader,limits,PathReadLimits{max_page_reads:2,max_total_bytes:MAX_PAGE_BYTES as u64}).unwrap();

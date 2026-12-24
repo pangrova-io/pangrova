@@ -98,9 +98,9 @@ pub(super) async fn authorize(root:&ActualRaft,registry:&ActualRaft,target:MetaS
 /// registry and target are actual same-owner Raft handles from trusted host
 /// assembly; the certificate hash is derived from verified mTLS leaf DER.
 /// This is *not* a generic ACL grant or write authorization.
-pub(crate) async fn read_authorized_current_anchor(root:&ActualRaft,registry:&ActualRaft,target:&ActualRaft,request:ReadRequest,certificate:[u8;32],clock:Arc<dyn TrustedReadClock>)->ReadOutcome{
- let now=match clock.now(){Ok(v)=>v,Err(_)=>return ReadOutcome::Unavailable(ReadFailure::Unavailable)};
- let deadline=match ReadDeadline::start(now,request.absolute_deadline){Ok(v)=>v,Err(DeadlineFailure::Exceeded)=>return ReadOutcome::Unavailable(ReadFailure::DeadlineExceeded),Err(DeadlineFailure::ClockRegressed)=>return ReadOutcome::Unavailable(ReadFailure::Unavailable)};
+pub(crate) async fn read_authorized_current_anchor(root:&ActualRaft,registry:&ActualRaft,target:&ActualRaft,request:ReadRequest,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->ReadOutcome{
+ if deadline.absolute!=request.absolute_deadline{return ReadOutcome::Unavailable(ReadFailure::Unavailable)}
+ if let Err(e)=deadline_check(deadline,clock.as_ref(),None){return ReadOutcome::Unavailable(e)}
  let before=match authorize(root,registry,request.route.clone(),certificate,deadline,clock.clone()).await{Ok(v)=>v,Err(e)=>return ReadOutcome::Unavailable(e)};
  let descriptor=before.cut.target_group.clone();let after_first=before.observed;
  let answer=read_current_anchor_checked(target,request.clone(),deadline,clock.clone(),move|selected,cluster,group,applied,observed|{
@@ -198,5 +198,23 @@ pub(crate) async fn read_directory_group(root:&ActualRaft,target_group:Vec<u8>,d
   let Some(root_descriptor)=decode_group(inner,view,selected,group,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
   if let Err(e)=exact_membership(selected,&root_descriptor,cluster,group,applied){return Ok(Err(e))}
   let Some(descriptor)=decode_group(inner,view,selected,&target_group,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};Ok(Ok(descriptor))
+ }).await?;Ok(cut.value)
+}
+
+/// Current selected root route lookup for actual local scope-owner selection.
+/// No known-absent or redirect fallback, and no ordinary provisioning route.
+pub(crate) async fn read_directory_scope(root:&ActualRaft,target_scope:Vec<u8>,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<ScopeRoute,ReadFailure>{
+ let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
+  if let Err(e)=require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
+  let Some(root_scope)=decode_scope(inner,view,selected,ROOT_DIRECTORY_SCOPE,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
+  let root_route=root_scope.binding().map_err(err)?;
+  if root_scope.state!=root_directory_model::RouteState::Active||root_scope.transfer_id.is_some(){return Ok(Err(ReadFailure::Unavailable))}
+  if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&root_route)?{return Ok(Err(e))}
+  let Some(root_descriptor)=decode_group(inner,view,selected,group,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
+  if let Err(e)=exact_membership(selected,&root_descriptor,cluster,group,applied){return Ok(Err(e))}
+  let Some(scope)=decode_scope(inner,view,selected,&target_scope,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};
+  if scope.state!=root_directory_model::RouteState::Active{return Ok(Err(ReadFailure::Unavailable))}
+  let Some(_descriptor)=decode_group(inner,view,selected,&scope.home_group_id,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};
+  Ok(Ok(scope))
  }).await?;Ok(cut.value)
 }

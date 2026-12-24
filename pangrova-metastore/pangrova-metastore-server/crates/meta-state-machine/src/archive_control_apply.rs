@@ -30,7 +30,7 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
  let root_key=state_model::archive_root_key(generation,scope).map_err(ioerr)?;let root_raw=need(view,Family::State,&root_key)?;let(root_rev,root)=ArchiveRoot::decode(&root_raw,limits).map_err(ioerr)?;prior(root_rev,previous)?;
  if root.scope_id!=*scope{return Err(err("archive root scope mismatch"))}let commitment=root.commitment(limits).map_err(ioerr)?;
  let transfer_key=state_model::archive_transfer_key(generation,scope).map_err(ioerr)?;let transfer_raw=need(view,Family::State,&transfer_key)?;let(transfer_rev,transfer)=ArchiveTransferState::decode(&transfer_raw,limits.max_object_bytes).map_err(ioerr)?;prior(transfer_rev,previous)?;
- if transfer.scope_id!=*scope||transfer.cluster_incarnation!=route.cluster_incarnation||transfer.active.as_ref().is_some_and(|a|a.root_commitment!=commitment){return Err(err("archive current transfer identity differs from selected root"))}
+ if transfer.scope_id!=*scope||transfer.cluster_incarnation!=route.cluster_incarnation||transfer.active.receipt().is_some_and(|a|a.root_commitment!=commitment){return Err(err("archive current transfer identity differs from selected root"))}
  let safety_key=state_model::archive_safety_key(generation,scope).map_err(ioerr)?;let safety_raw=need(view,Family::State,&safety_key)?;let(safety_rev,safety)=ArchiveSafetyBarrier::decode(&safety_raw,limits.max_object_bytes).map_err(ioerr)?;prior(safety_rev,previous)?;
  if safety.scope_id!=*scope{return Err(err("archive safety barrier scope mismatch"))}
  let sequence=transfer.highwater;let (actor,action)=match command.decode_for_policy(limits){Ok(v)=>v,Err(_)=>return Ok(deny(revision,sequence,InvalidProof))};
@@ -38,7 +38,13 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
  // Late actual original ACK may survive a separately advanced retention
  // watermark or expired/rebound owner. It still requires same selected root,
  // scope, frozen sequence and exact original authenticated starter.
- if !matches!(&action,ArchiveAction::Acknowledge{..})&&command.expected_policy_sha256!=sha(&policy_raw){return Ok(deny(revision,sequence,StalePolicy))}
+ let original_ack=matches!(&action,ArchiveAction::Acknowledge{..}|ArchiveAction::RootBackup(meta_protocol::receipt_archive_model::root_backup::RootBackupAction::Acknowledge{..}));
+ if !original_ack&&command.expected_policy_sha256!=sha(&policy_raw){return Ok(deny(revision,sequence,StalePolicy))}
+ if scope.as_slice()==meta_protocol::root_directory_model::ROOT_DIRECTORY_SCOPE&&!matches!(&action,ArchiveAction::RootBackup(_)){
+  let raw=need(view,Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY)?;
+  let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(ioerr)?;
+  if marker.retention_released.is_none(){return Ok(deny(revision,sequence,RetentionNotSafe))}
+ }
  if let ArchiveAction::Retire{sequence,leaf,path,index}=&action{
   return Ok(match stage_terminal_retirement(view,generation,previous_id,applied,VerifiedRetirement{route:&route,activation_version:activation,observed_at:clock,actor:&actor,transfer_sequence:*sequence,expected_root:commitment,expected_policy_sha256:command.expected_policy_sha256,old_path:path,leaf,new_index_object:index.clone()},batch,snapshot_limits.membership)?{
    StagedRetirement::Applied(plan)=>response(revision,*sequence,ArchiveControlOutcome::Retired{root_commitment:plan.root.next.commitment(limits).map_err(ioerr)?,receipt_sha256:plan.root.exact_hot_receipt_sha256}),
@@ -49,13 +55,20 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
  // actual ingress separately authenticates the frozen original starter;
  // never infer ACK from a later provider HEAD or reissue PUT.
  let anchor_key=state_model::anchor_key(generation,scope,&actor.actor.execution_id).map_err(ioerr)?;
- let anchor_raw=if matches!(&action,ArchiveAction::Acknowledge{..}){None}else{match view.read(Family::State,&anchor_key).map_err(ioerr)?{Some(v)=>Some(v),None=>return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}};
+ let anchor_raw=if original_ack{None}else{match view.read(Family::State,&anchor_key).map_err(ioerr)?{Some(v)=>Some(v),None=>return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}};
  let anchor=match &anchor_raw{None=>None,Some(raw)=>{let(rev,a)=AnchorState::decode(raw).map_err(ioerr)?;prior(rev,previous)?;if a.anchor.execution_id!=actor.actor.execution_id{return Err(err("archive anchor key identity mismatch"))}if actor.require_current(&a,clock).is_err(){return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}Some(a)}};
  let mut admin_preimages=super::AdminPreimages::default();
- if !matches!(&action,ArchiveAction::Acknowledge{..}){
+ let admin=if !original_ack{
   let a=anchor.as_ref().ok_or_else(||err("archive current scoped admin actor missing"))?;
-  let Some((_,role_sha,_))=super::require_current_admin(view,generation,&route,&actor.actor,a,actor.credential_sha256,meta_protocol::snapshot_admin_role::RETENTION,previous_id,snapshot_limits.membership,stored_clock,clock,&mut admin_preimages)? else{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))};
+  let caps=if matches!(&action,ArchiveAction::RootBackup(_)){meta_protocol::snapshot_admin_role::RETENTION|meta_protocol::snapshot_admin_role::INSTALL}else{meta_protocol::snapshot_admin_role::RETENTION};
+  let Some((role,role_sha,facts))=super::require_current_admin(view,generation,&route,&actor.actor,a,actor.credential_sha256,caps,previous_id,snapshot_limits.membership,stored_clock,clock,&mut admin_preimages)? else{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))};
   if role_sha!=actor.scoped_role_sha256{return Ok(deny(revision,sequence,ActorOrTransferUnavailable))}
+  Some((role,facts))
+ }else{None};
+ if let ArchiveAction::RootBackup(action)=&action{
+  return super::root_backup_apply::stage(view,generation,previous_id,applied,&route,clock,stored_clock,&policy,&transfer,&actor,anchor.as_ref(),admin.as_ref(),&mut admin_preimages,action,
+    &[(&route_key,&route_raw),(&clock_key,&clock_raw),(&budget_key,&budget_raw),(&policy_key,&policy_raw),(&root_key,&root_raw),(&transfer_key,&transfer_raw),(&safety_key,&safety_raw)],
+    &transfer_key,&clock_key,anchor_raw.as_ref().map(|r|(&anchor_key,r)),batch,snapshot_limits,limits.max_object_bytes);
  }
  // Late exact original ACK and explicit recovery claim remain allowed to
  // preserve UNKNOWN even if the retention actor/barrier is unavailable.
@@ -73,10 +86,10 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
   // STARTED slots cannot be rebound or replayed until original ACK appears.
   let mut rebound=None;let mut recovered_hot=None;let mut recovery_binding=None;
   match &action{
-   ArchiveAction::IssueSafetyBarrier{..}=>if transfer.active.is_some(){return Ok(deny(revision,sequence,UnknownHeld))},
+   ArchiveAction::IssueSafetyBarrier{..}=>if !transfer.active.is_idle(){return Ok(deny(revision,sequence,UnknownHeld))},
    ArchiveAction::RebindRecoveryBarrier{sequence:s,prior_barrier_sha256,receipt,index,..}=>{
     let Some(old)=safety.verified.as_ref()else{return Ok(deny(revision,sequence,RetentionNotSafe))};
-    let Some(active)=transfer.active.as_ref()else{return Ok(deny(revision,sequence,UnknownHeld))};
+    let Some(active)=transfer.active.receipt()else{return Ok(deny(revision,sequence,UnknownHeld))};
     if *s!=active.sequence||*prior_barrier_sha256!=sha(&safety_raw)||old.current_covered_root!=commitment||old.route_sha256!=sha(&route_raw)
      ||!old.issued_at.at_or_before(previous_id)||!old.backup.applied().at_or_before(previous_id)||backup_id.index<transfer_rev||until<old.required_archive_through{return Ok(deny(revision,sequence,RetentionNotSafe))}
     let key=state_model::receipt_key(generation,scope,&active.operation_id).map_err(ioerr)?;
@@ -106,7 +119,7 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
    if page.records.is_empty()&&page.has_more{return Err(err("terminal roster cursor made no progress"))}
    for row in page.records{
     let receipt=decode_operation_receipt(&row.value,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;
-    match &receipt{OperationReceipt::Renewal(_)|OperationReceipt::Worker(_)=>{},OperationReceipt::RootActor(_)=>return Ok(deny(revision,sequence,RetentionNotSafe))}
+    match &receipt{OperationReceipt::Renewal(_)|OperationReceipt::Worker(_)=>{},OperationReceipt::RootActor(_)|OperationReceipt::RootScope(_)|OperationReceipt::CoordinatorMembership(_)|OperationReceipt::RootRecoveryAnchor(_)=>return Ok(deny(revision,sequence,RetentionNotSafe))}
     let operation=receipt.operation_id().map_err(ioerr)?;
     if state_model::receipt_key(generation,scope,operation).map_err(ioerr)?!=row.key||receipt.applied_revision().map_err(ioerr)?>previous
      ||receipt.encode(limits.max_receipt_payload).map_err(ioerr)?!=row.value{return Err(err("terminal issuer exact receipt identity mismatch"))}
@@ -140,13 +153,13 @@ pub fn stage_archive_control(view:&ReadView<'_>,generation:u64,previous_id:Optio
  }
  let mut hot:Option<(Vec<u8>,Vec<u8>)>=None;
  let mut next_policy=None;
- let exact_active=|s:u64|transfer.active.as_ref().is_some_and(|a|a.sequence==s);
+ let exact_active=|s:u64|transfer.active.receipt().is_some_and(|a|a.sequence==s);
  let next=match action{
   ArchiveAction::AdvanceWatermark=>{next_policy=Some(match advance_verified_watermark(&policy,&safety,&actor,&root,&budget,sha(&route_raw),&route.cluster_incarnation,&route.group_id,previous_id,clock){Ok(v)=>v,Err(_)=>return Ok(deny(revision,sequence,RetentionNotSafe))});Ok(transfer.clone())},
   ArchiveAction::Begin{operation_id,target}=>{
-   if transfer.active.is_some(){return Ok(deny(revision,sequence,UnknownHeld))}
+   if !transfer.active.is_idle(){return Ok(deny(revision,sequence,UnknownHeld))}
    let key=state_model::receipt_key(generation,scope,&operation_id).map_err(ioerr)?;let Some(raw)=view.read(Family::Auxiliary,&key).map_err(ioerr)? else{return Ok(deny(revision,sequence,HotReceiptUnknown))};
-   let r=decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;if matches!(&r,OperationReceipt::RootActor(_)){return Ok(deny(revision,sequence,RetentionNotSafe))}let rr=r.applied_revision().map_err(ioerr)?;prior(rr,previous)?;if r.operation_id().map_err(ioerr)?!=operation_id{return Err(err("archive begin hot receipt key mismatch"))}
+   let r=decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(ioerr)?;if matches!(&r,OperationReceipt::RootActor(_)|OperationReceipt::RootScope(_)|OperationReceipt::CoordinatorMembership(_)|OperationReceipt::RootRecoveryAnchor(_)){return Ok(deny(revision,sequence,RetentionNotSafe))}let rr=r.applied_revision().map_err(ioerr)?;prior(rr,previous)?;if r.operation_id().map_err(ioerr)?!=operation_id{return Err(err("archive begin hot receipt key mismatch"))}
    if rr>policy.safe_through_revision||r.absolute_deadline().map_err(ioerr)?>=policy.safe_before{return Ok(deny(revision,sequence,RetentionNotSafe))}
    let n=transfer.begin(actor,anchor.as_ref().ok_or_else(||err("archive begin missing selected anchor"))?,clock,&root,&raw,target,limits);hot=Some((key,raw));n
   }

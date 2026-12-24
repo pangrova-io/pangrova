@@ -301,6 +301,54 @@ pub fn validate_coordinator_relative_record(auxiliary:bool,k:&[u8],bytes:&[u8])-
   _=>Err(CodecError::Kind)
  }
 }
+/// The original hard coordinator membership command identity. The actual
+/// root actor certificate and enrollment revision are accepted only after
+/// authentication and rechecked in Apply against the same selected group.
+/// A registry lease never confers the singleton control-loop lease.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum CoordinatorMembershipAction{
+ Register{registration:CoordinatorRegistration,expected:Option<CoordinatorFence>,lease_millis:i64},
+ Renew{expected:CoordinatorFence,lease_millis:i64},
+ BeginDrain{expected:CoordinatorFence},
+ Retire{expected:CoordinatorFence},
+}
+impl CoordinatorMembershipAction{
+ pub fn actor(&self)->&CoordinatorIdentity{match self{Self::Register{registration,..}=>&registration.identity,Self::Renew{expected,..}|Self::BeginDrain{expected}|Self::Retire{expected}=>&expected.identity}}
+ fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{match self{
+  Self::Register{registration,expected,lease_millis}=>{if *lease_millis<=0||expected.as_ref().is_some_and(|f|f.identity.coordinator_id!=registration.identity.coordinator_id){return Err(CodecError::Inconsistent)}p.push(1);append_registration(registration,p)?;match expected{None=>p.push(0),Some(f)=>{p.push(1);append_fence(f,p)?}}p.extend(lease_millis.to_be_bytes());},
+  Self::Renew{expected,lease_millis}=>{if *lease_millis<=0{return Err(CodecError::Bounds)}p.push(2);append_fence(expected,p)?;p.extend(lease_millis.to_be_bytes());},
+  Self::BeginDrain{expected}=>{p.push(3);append_fence(expected,p)?;},Self::Retire{expected}=>{p.push(4);append_fence(expected,p)?;},
+ }Ok(())}
+ fn read(c:&mut Cursor<'_>)->Result<Self,CodecError>{let v=match c.u8()?{1=>Self::Register{registration:read_registration(c)?,expected:if bool_byte(c)?{Some(read_fence(c)?)}else{None},lease_millis:c.u64()? as i64},2=>Self::Renew{expected:read_fence(c)?,lease_millis:c.u64()? as i64},3=>Self::BeginDrain{expected:read_fence(c)?},4=>Self::Retire{expected:read_fence(c)?},_=>return Err(CodecError::Kind)};v.append(&mut Vec::new())?;Ok(v)}
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct CoordinatorMembershipIntent{pub operation_id:Vec<u8>,pub certificate_sha256:[u8;32],pub enrollment_revision:u64,pub absolute_deadline:InstantValue,pub action:CoordinatorMembershipAction}
+impl CoordinatorMembershipIntent{
+ fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{opaque(&self.operation_id)?;self.absolute_deadline.validate()?;if self.certificate_sha256==[0;32]||self.enrollment_revision==0{return Err(CodecError::Bounds)}framed(p,&self.operation_id)?;p.extend(self.certificate_sha256);p.extend(self.enrollment_revision.to_be_bytes());self.absolute_deadline.append(p);self.action.append(p)}
+ fn read(c:&mut Cursor<'_>)->Result<Self,CodecError>{let v=Self{operation_id:read_frame(c,128)?,certificate_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,enrollment_revision:c.u64()?,absolute_deadline:InstantValue::read(c)?,action:CoordinatorMembershipAction::read(c)?};v.append(&mut Vec::new())?;Ok(v)}
+ pub fn digest(&self)->Result<[u8;32],CodecError>{let mut p=b"PANGROVA-META-COORDINATOR-MEMBERSHIP-V1\0".to_vec();self.append(&mut p)?;Ok(Sha256::digest(p).into())}
+}
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub struct CoordinatorMembershipCommand{pub route:MetaScopeRoute,pub canonical_intent:Vec<u8>,pub intent_sha256:[u8;32],pub observed_at:InstantValue,pub activation_version:u64,pub archive_evidence:Option<crate::receipt_archive_model::retention::ArchiveAdmissionEvidence>}
+impl CoordinatorMembershipCommand{
+ pub const REQUIRED_FEATURES:u64=FEATURE_COORDINATOR|crate::receipt_archive_model::retention::FEATURE_ARCHIVE|crate::root_directory_model::FEATURE_ROOT_DIRECTORY;
+ pub fn from_intent(intent:&CoordinatorMembershipIntent,route:MetaScopeRoute,observed_at:InstantValue,activation_version:u64,archive_evidence:Option<crate::receipt_archive_model::retention::ArchiveAdmissionEvidence>)->Result<Self,CodecError>{let mut canonical_intent=Vec::new();intent.append(&mut canonical_intent)?;let v=Self{route,canonical_intent,intent_sha256:intent.digest()?,observed_at,activation_version,archive_evidence};v.intent()?;Ok(v)}
+ pub fn intent(&self)->Result<CoordinatorMembershipIntent,CodecError>{let mut c=Cursor::new(&self.canonical_intent);let v=CoordinatorMembershipIntent::read(&mut c)?;c.finish()?;let mut exact=Vec::new();v.append(&mut exact)?;self.route.validate()?;micros(self.observed_at)?;if self.route.scope_id!=COORDINATOR_REGISTRY_SCOPE||self.activation_version==0||self.observed_at>=v.absolute_deadline||exact!=self.canonical_intent||v.digest()?!=self.intent_sha256{return Err(CodecError::Inconsistent)}Ok(v)}
+ pub fn encode_payload(&self,max:usize)->Result<Vec<u8>,CodecError>{self.intent()?;let mut p=Vec::new();self.route.append(&mut p)?;framed(&mut p,&self.canonical_intent)?;p.extend(self.intent_sha256);self.observed_at.append(&mut p);crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::append_optional(self.archive_evidence.as_ref(),&mut p,max)?;if p.len()>max{return Err(CodecError::Bounds)}Ok(p)}
+ pub fn decode_payload(p:&[u8],activation_version:u64,max:usize)->Result<Self,CodecError>{if p.len()>max{return Err(CodecError::Bounds)}let mut c=Cursor::new(p);let v=Self{route:MetaScopeRoute::read(&mut c)?,canonical_intent:read_frame(&mut c,MAX_COORDINATOR_RECORD_PAYLOAD)?,intent_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,observed_at:InstantValue::read(&mut c)?,archive_evidence:crate::receipt_archive_model::retention::ArchiveAdmissionEvidence::read_optional(&mut c,max)?,activation_version};c.finish()?;v.intent()?;Ok(v)}
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub enum CoordinatorMembershipRejection{PermissionDenied,StaleRoute,ClockRegression,Conflict,Fenced,InvalidTransition,Capacity}
+/// Immutable exact membership receipt. Full static digest and revision are
+/// distinct from registration payload and current lease state. This receipt
+/// records the original result, never an assertion of present liveness.
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub struct CoordinatorMembershipReceipt{pub operation_id:Vec<u8>,pub intent_sha256:[u8;32],pub absolute_deadline:InstantValue,pub applied_revision:u64,pub fence:CoordinatorFence,pub lifecycle:CoordinatorLifecycle,pub static_sha256:[u8;32],pub static_revision:u64,pub expires_at:InstantValue,pub member_version:i64}
+impl CoordinatorMembershipReceipt{
+ pub fn from_member(operation_id:Vec<u8>,intent_sha256:[u8;32],absolute_deadline:InstantValue,applied_revision:u64,member:&CoordinatorMember)->Result<Self,CodecError>{let v=Self{operation_id,intent_sha256,absolute_deadline,applied_revision,fence:member.fence.clone(),lifecycle:member.lifecycle,static_sha256:member.registration.digest()?,static_revision:member.registration_revision,expires_at:member.expires_at,member_version:member.version};v.encode(1024)?;Ok(v)}
+ pub fn encode(&self,max:usize)->Result<Vec<u8>,CodecError>{opaque(&self.operation_id)?;self.absolute_deadline.validate()?;micros(self.expires_at)?;if self.applied_revision==0||self.static_revision==0||self.static_revision>self.applied_revision||self.member_version<=0||[self.intent_sha256,self.static_sha256].contains(&[0;32]){return Err(CodecError::Inconsistent)}let mut p=Vec::new();framed(&mut p,&self.operation_id)?;p.extend(self.intent_sha256);self.absolute_deadline.append(&mut p);append_fence(&self.fence,&mut p)?;p.push(match self.lifecycle{CoordinatorLifecycle::Registered=>1,CoordinatorLifecycle::Ready=>2,CoordinatorLifecycle::Draining=>3,CoordinatorLifecycle::Retired=>4});p.extend(self.static_sha256);p.extend(self.static_revision.to_be_bytes());self.expires_at.append(&mut p);p.extend(self.member_version.to_be_bytes());encode(Kind::CoordinatorReceipt,self.applied_revision,FEATURE_COORDINATOR,&p,max)}
+ pub fn decode(bytes:&[u8],max:usize)->Result<Self,CodecError>{let(rev,f,p)=decode(Kind::CoordinatorReceipt,bytes,FEATURE_COORDINATOR,max)?;if f!=FEATURE_COORDINATOR{return Err(CodecError::Feature)}let mut c=Cursor::new(p);let v=Self{operation_id:read_frame(&mut c,128)?,intent_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,absolute_deadline:InstantValue::read(&mut c)?,applied_revision:rev,fence:read_fence(&mut c)?,lifecycle:match c.u8()?{1=>CoordinatorLifecycle::Registered,2=>CoordinatorLifecycle::Ready,3=>CoordinatorLifecycle::Draining,4=>CoordinatorLifecycle::Retired,_=>return Err(CodecError::NonCanonical)},static_sha256:c.take(32)?.try_into().map_err(|_|CodecError::Truncated)?,static_revision:c.u64()?,expires_at:InstantValue::read(&mut c)?,member_version:c.u64()? as i64};c.finish()?;if v.encode(max)?!=bytes{return Err(CodecError::NonCanonical)}Ok(v)}
+}
 #[cfg(test)]
 mod tests{
  use super::*;
@@ -415,4 +463,17 @@ mod tests{
   assert!(CoordinatorRegistryBudget{credentials:0,..occupied}.encode(3).is_err());
  }
 
+}
+
+#[cfg(test)]
+mod membership_command_tests {
+ use super::*;
+ use crate::{command_model::TypedCommand,state_model::{OperationReceipt,decode_operation_receipt,operation_receipt_storage_bytes}};
+ fn instant(second:i64)->InstantValue{InstantValue{epoch_second:second,nano:0}}
+ fn route()->MetaScopeRoute{MetaScopeRoute{cluster_incarnation:b"cluster".to_vec(),group_id:b"root".to_vec(),scope_id:COORDINATOR_REGISTRY_SCOPE.to_vec(),owner_epoch:1,directory_revision:10,authority_epoch:1}}
+ fn registration(inc:&str)->CoordinatorRegistration{CoordinatorRegistration{identity:CoordinatorIdentity{coordinator_id:"coordinator".into(),incarnation:inc.into()},host:"host".into(),http_port:8080,capabilities:None}}
+ fn intent(action:CoordinatorMembershipAction)->CoordinatorMembershipIntent{CoordinatorMembershipIntent{operation_id:b"operation".to_vec(),certificate_sha256:[1;32],enrollment_revision:11,absolute_deadline:instant(30),action}}
+ #[test]fn membership_command_exact_scope_and_four_action_tags(){let route=route();let registration=registration("one");let first=register(&route,None,None,registration.clone(),false,instant(10),5000,CoordinatorPolicy{max_lease_ms:10000},12).unwrap().member;for action in [CoordinatorMembershipAction::Register{registration,expected:None,lease_millis:5000},CoordinatorMembershipAction::Renew{expected:first.fence.clone(),lease_millis:5000},CoordinatorMembershipAction::BeginDrain{expected:first.fence.clone()},CoordinatorMembershipAction::Retire{expected:first.fence.clone()}]{let i=intent(action);let c=CoordinatorMembershipCommand::from_intent(&i,route.clone(),instant(12),1,None).unwrap();let outer=TypedCommand::CoordinatorMembership(c.clone());let bytes=outer.encode_payload(65536).unwrap();assert_eq!(&bytes[..2],&15u16.to_be_bytes());assert_eq!(TypedCommand::decode_payload(&bytes,outer.required_features(),1,65536).unwrap(),outer);assert!(TypedCommand::decode_payload(&bytes,FEATURE_COORDINATOR,1,65536).is_err());let mut bad=c.clone();bad.route.scope_id=b"wrong".to_vec();assert!(bad.intent().is_err());let mut bad=c;bad.observed_at=i.absolute_deadline;assert!(bad.intent().is_err());}}
+ #[test]fn exact_coordinator_receipt_immutable_and_foreign_scope_rejected(){let route=route();let member=register(&route,None,None,registration("one"),false,instant(10),5000,CoordinatorPolicy{max_lease_ms:10000},12).unwrap().member;let receipt=CoordinatorMembershipReceipt::from_member(b"operation".to_vec(),[3;32],instant(30),12,&member).unwrap();let original=OperationReceipt::CoordinatorMembership(receipt.clone());assert_eq!(decode_operation_receipt(&original.encode(4096).unwrap(),4096,8).unwrap(),original);assert!(operation_receipt_storage_bytes(COORDINATOR_REGISTRY_SCOPE,&original,4096).is_ok());assert!(operation_receipt_storage_bytes(crate::worker_model::WORKER_REGISTRY_SCOPE,&original,4096).is_err());let next=renew(&member,&member.fence,instant(11),5000,CoordinatorPolicy{max_lease_ms:10000}).unwrap();assert!(next.expires_at>receipt.expires_at);assert_eq!(receipt.static_revision,next.registration_revision);let mut invalid=receipt;invalid.static_revision=13;assert!(invalid.encode(4096).is_err());}
+ #[test]fn replacement_requires_exact_prior_fence_and_new_identity(){let route=route();let first=register(&route,None,None,registration("one"),false,instant(10),5000,CoordinatorPolicy{max_lease_ms:10000},12).unwrap().member;let bad=CoordinatorMembershipAction::Register{registration:CoordinatorRegistration{identity:CoordinatorIdentity{coordinator_id:"other".into(),incarnation:"two".into()},host:"host".into(),http_port:8080,capabilities:None},expected:Some(first.fence.clone()),lease_millis:5000};assert!(intent(bad).digest().is_err());let plan=register(&route,Some(&first),Some(&first.fence),registration("two"),false,instant(11),5000,CoordinatorPolicy{max_lease_ms:10000},13).unwrap();assert_eq!(plan.displaced,Some(first.fence));assert_eq!(plan.member.fence.generation,2);assert_eq!(plan.member.lifecycle,CoordinatorLifecycle::Registered);assert!(!plan.member.invalidation_qualified);}
 }

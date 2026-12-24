@@ -38,7 +38,7 @@ impl VerifiedCoverage{
 // Coverage cannot be carried across a new/UNKNOWN transfer, a provider route
 // change, highwater change or a changed original scope.
 fn coverage_transfer(root:&ArchiveRoot,transfer:&ArchiveTransferState,limits:ArchiveLimits)->Result<Hash,CodecError>{
- if transfer.active.is_some()||transfer.scope_id!=root.scope_id||transfer.highwater<root.count{return Err(CodecError::Inconsistent)}
+ if !transfer.active.is_idle()||transfer.scope_id!=root.scope_id||transfer.highwater<root.count{return Err(CodecError::Inconsistent)}
  if let Some(index)=&root.index{transfer.namespace.require_index_ref(&transfer.cluster_incarnation,&transfer.scope_id,transfer.prior_committed_sequence()?,&index.object,limits.max_object_bytes)?;}
  Ok(sha(&transfer.encode(0,limits.max_object_bytes)?))
 }
@@ -54,7 +54,7 @@ impl CoverageCursor{
  /// Restoration requires the original actor's exact *selected* durable
  /// checkpoint reference and independently verified immutable object bytes.
  pub fn checkpoint_bytes(&self,transfer:&ArchiveTransferState,limits:ArchiveLimits)->Result<Vec<u8>,CodecError>{
-  if transfer.active.is_some()||transfer.scope_id!=self.scope||sha(&transfer.encode(0,limits.max_object_bytes)?)!=self.transfer_commitment{return Err(CodecError::Inconsistent)}
+  if !transfer.active.is_idle()||transfer.scope_id!=self.scope||sha(&transfer.encode(0,limits.max_object_bytes)?)!=self.transfer_commitment{return Err(CodecError::Inconsistent)}
   // The DFS stack contains one pending sibling at each distinct remaining
   // height; its canonical prefixes are pairwise disjoint and lower stack
   // entries precede smaller subtrees. A malformed cursor cannot overlap or

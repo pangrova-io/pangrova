@@ -119,7 +119,8 @@ impl RaftStateMachine<MetaConfig> for FixtureState {
                 role:PeerRole::Voter,membership_log_id:PersistedLogId{term:1,node_id:0,index:2}};
             let authority=Arc::new(FixtureSnapshotAuthority{target:dest.clone(),identities:Vec::new(),
                 clock:InstantValue{epoch_second:1000,nano:0},expire_on_sample:None});
-            let verified=incoming.finish(dest,peer,authority).await?;
+            let start=InstantValue{epoch_second:1000,nano:0};let deadline=crate::state_machine::read_deadline::ReadDeadline::start_recovery(start,InstantValue{epoch_second:1120,nano:0},std::time::Duration::from_secs(120)).map_err(|_|io::Error::other("exact transfer fixture deadline"))?;
+            let verified=incoming.finish(dest,peer,authority,deadline).await?;
             return self.actual.install_snapshot(m,verified).await
         }
         self.actual.install_snapshot(m,data).await

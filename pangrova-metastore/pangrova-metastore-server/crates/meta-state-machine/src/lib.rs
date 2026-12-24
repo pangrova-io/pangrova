@@ -20,3 +20,12 @@ pub mod root_genesis_apply;
 
 mod snapshot_admin_apply;
 pub use snapshot_admin_apply::{require_current_admin,AdminPreimages};
+
+mod root_backup_apply;
+pub use root_backup_apply::{require_capture_grants,require_floor_read_grants};
+mod root_admin_apply;
+mod root_scope_apply;
+
+mod coordinator_membership_apply;
+
+mod root_recovery_anchor_apply;

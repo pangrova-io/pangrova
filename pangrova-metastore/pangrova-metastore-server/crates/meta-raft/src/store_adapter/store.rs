@@ -16,6 +16,7 @@ pub enum Marker { Vote, Committed, Purged, First, Last }
 pub trait LogCodec<C: RaftTypeConfig>: Send + Sync + 'static {
     fn marker_key(&self, marker: Marker) -> &[u8];
     fn id_term(&self,id:&LogIdOf<C>)->u64;
+    fn membership_limits(&self)->meta_protocol::storage_model::MembershipLimits;
     fn vote_term(&self,vote:&VoteOf<C>)->u64;
     fn log_key(&self, index: u64) -> [u8;8];
     fn log_end(&self) -> Vec<u8>;
@@ -43,7 +44,7 @@ struct Inner<C: RaftTypeConfig, K> {
     db: GroupDb, codec: K, limits: StoreLimits, permits: Arc<Semaphore>,
     // One ordered local storage submission gate. The sequence invalidates buffered
     // replication pages after destructive changes; it is not a persisted Raft epoch.
-    live:OnceLock<crate::live_horizon::LiveHorizon>, gate: Mutex<u64>, delivery_epoch: AtomicU64, retained_root_bytes:AtomicU64, writer: Arc<tokio::sync::Mutex<()>>, _type: PhantomData<C>,
+    live:OnceLock<crate::live_horizon::LiveHorizon>, live_recovery:OnceLock<crate::recovery_floor_guard::GroupRecoveryRuntime>, gate: Mutex<u64>, delivery_epoch: AtomicU64, retained_root_bytes:AtomicU64, retained_hold:Mutex<Option<RetentionHoldIdentity>>, writer: Arc<tokio::sync::Mutex<()>>, _type: PhantomData<C>,
 }
 pub struct StoreAdapter<C: RaftTypeConfig,K>(Arc<Inner<C,K>>);
 /// Reader handles have no mutation trait or public access to the write owner.
@@ -53,6 +54,9 @@ impl<C:RaftTypeConfig,K> Clone for StoreReader<C,K> {
 }
 fn err(message: &str)->io::Error { io::Error::other(message.to_owned()) }
 fn ioerr(e: impl std::fmt::Display)->io::Error { io::Error::other(e.to_string()) }
+#[derive(Clone,Debug,Eq,PartialEq)]
+enum RetentionHoldIdentity{Genesis([u8;32]),Scope(meta_protocol::storage_model::PersistedLogId)}
+struct RetentionHold{marker:meta_protocol::root_genesis::RootGenesisCommitment,identity:RetentionHoldIdentity}
 struct Meta<C: RaftTypeConfig> {
     first: Option<LogIdOf<C>>, last: Option<LogIdOf<C>>, purged: Option<LogIdOf<C>>,
 }
@@ -104,6 +108,45 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
             .map_err(|_|{self.db.quarantine();err("invalid durable root retention commitment")})?;
         Ok(marker.retention_released.is_none().then_some(marker))
     }
+    fn retention_hold(&self,v:&ReadView<'_>)->io::Result<Option<RetentionHold>>{
+        if let Some(marker)=self.unreleased_root(v)?{
+            let identity=RetentionHoldIdentity::Genesis(marker.signed_manifest_sha256);return Ok(Some(RetentionHold{marker,identity}))
+        }
+        let Some(raw)=v.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(ioerr)?else{return Ok(None)};
+        let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(ioerr)?;
+        let cut=match crate::recovery_floor_guard::selected(v,self.live_recovery.get().map(|c|&c.placement),self.codec.membership_limits())?{
+            crate::recovery_floor_guard::Gate::Proven(cut)|crate::recovery_floor_guard::Gate::Historical(cut)=>cut,
+            _=>return Err(err("released root recovery floor unavailable")),
+        };
+        Ok(cut.pending.map(|p|RetentionHold{marker,identity:RetentionHoldIdentity::Scope(p.created)}))
+    }
+    fn retained_count(&self,m:&Meta<C>)->io::Result<u64>{
+        match (&m.first,&m.last){
+            (Some(f),Some(l))=>l.index().checked_sub(f.index()).and_then(|n|n.checked_add(1)).ok_or_else(||err("retained physical log count overflow")),
+            (None,None)=>Ok(0),_=>self.corrupt("invalid retained log range"),
+        }
+    }
+    fn hold_count(&self,v:&ReadView<'_>,m:&Meta<C>,hold:&RetentionHold)->io::Result<u64>{
+        match &hold.identity{
+            RetentionHoldIdentity::Genesis(_)=>self.root_count(m),
+            RetentionHoldIdentity::Scope(created)=>{
+                let (Some(first),Some(last))=(&m.first,&m.last)else{return self.corrupt("pending scope original creation log absent")};
+                if created.index<first.index()||created.index>last.index(){return self.corrupt("pending scope original creation log no longer retained")}
+                let actual=meta_protocol::storage_model::PersistedLogId::decode(&self.codec.encode_id(&self.read_entry(v,created.index)?.log_id())?).map_err(ioerr)?;
+                if actual!=*created{return self.corrupt("pending scope retained full creation LogId differs")}
+                self.retained_count(m)
+            }
+        }
+    }
+    fn hold_usage(&self,v:&ReadView<'_>,m:&Meta<C>,hold:&RetentionHold)->io::Result<(u64,u64)>{
+        let count=self.hold_count(v,m,hold)?;
+        let mut cached=self.retained_hold.lock().map_err(|_|err("physical retention accounting poisoned"))?;
+        let bytes=if cached.as_ref()==Some(&hold.identity){self.retained_root_bytes.load(Ordering::Acquire)}else{
+            let bytes=match (&m.first,&m.last){(Some(f),Some(l))=>self.retained_range_bytes(v,f.index(),l.index())?,(None,None)=>0,_=>return self.corrupt("invalid retained log range")};
+            self.retained_root_bytes.store(bytes,Ordering::Release);*cached=Some(hold.identity.clone());bytes
+        };
+        self.root_capacity(&hold.marker,count,bytes)?;Ok((count,bytes))
+    }
     fn root_count(&self,m:&Meta<C>)->io::Result<u64>{
         if m.purged.is_some()||m.first.as_ref().is_some_and(|f|f.index()!=0){
             return self.corrupt("unreleased root lost original log prefix")
@@ -138,7 +181,18 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
         let started=Instant::now();
         let v=self.db.read_view().map_err(ioerr)?;
         let m=self.meta(&v)?;
-        let root=self.unreleased_root(&v)?;let mut root_bytes=0u64;
+        let root=self.retention_hold(&v)?;let mut root_bytes=0u64;
+        if let Some(id)=&m.purged{
+            let target=meta_protocol::storage_model::PersistedLogId::decode(&self.codec.encode_id(id)?).map_err(ioerr)?;
+            match crate::recovery_floor_guard::selected(&v,None,self.codec.membership_limits())?{
+                crate::recovery_floor_guard::Gate::Proven(cut)|crate::recovery_floor_guard::Gate::Historical(cut)=>{
+                    if !cut.permits_purge(target)?{return self.corrupt("durable purged prefix exceeds original recovery floor")}
+                },
+                crate::recovery_floor_guard::Gate::Diagnostic=>(), // low-level unactivated official fixtures only
+                crate::recovery_floor_guard::Gate::Held=>return self.corrupt("unreleased group lost retained recovery prefix"),
+            }
+        }
+
         if let (Some(f),Some(l))=(&m.first,&m.last) {
             let mut next=Some(f.index());
             let mut previous=m.purged.clone();
@@ -178,9 +232,10 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
             // interval. Cross-check against the actual state-machine checkpoint
             // and wait_for_recovery in the lifecycle owner, not this log adapter.
         }
-        if let Some(marker)=root{
-            self.root_capacity(&marker,self.root_count(&m)?,root_bytes)?;
+        if let Some(hold)=root{
+            self.root_capacity(&hold.marker,self.hold_count(&v,&m,&hold)?,root_bytes)?;
             self.retained_root_bytes.store(root_bytes,Ordering::Release);
+            *self.retained_hold.lock().map_err(|_|err("physical retention accounting poisoned"))?=Some(hold.identity);
         }
         self.vote()?;
         if started.elapsed()>=self.limits.recovery_timeout {return self.corrupt("durable log recovery scan timed out");}
@@ -207,6 +262,18 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> Inner<C,K> {
         *epoch=next;
         self.delivery_epoch.store(next,Ordering::Release);
         result
+    }
+    fn floor_purge_commit(&self,epoch:&mut u64,b:AtomicBatch,cut:&crate::recovery_floor_guard::FloorCut)->io::Result<bool>{
+        let context=self.live_recovery.get().ok_or_else(||err("physical recovery clock is not armed"))?;
+        let busy=epoch.checked_add(1).ok_or_else(||err("stream generation exhausted"))?;
+        let next=busy.checked_add(1).ok_or_else(||err("stream generation exhausted"))?;
+        self.delivery_epoch.store(busy,Ordering::Release);
+        let result=self.db.commit_checked(b,||{
+            let now=context.clock.now().map_err(|_|meta_storage::GroupError::CommitAdmissionRejected)?;
+            cut.require_time(now).map_err(|_|meta_storage::GroupError::CommitAdmissionRejected)
+        });
+        *epoch=next;self.delivery_epoch.store(next,Ordering::Release);
+        match result.map_err(ioerr)?{CommitOutcome::Applied=>Ok(true),CommitOutcome::CompareFailed=>Ok(false)}
     }
     fn vote(&self)->io::Result<Option<VoteOf<C>>> {
         self.db.read(Family::HardState,self.codec.marker_key(Marker::Vote)).map_err(ioerr)?
@@ -264,7 +331,7 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> StoreAdapter<C,K> {
             codec.max_encoded_vote_bytes()?,markers.map(|m|codec.marker_key(m)),codec.log_key(0).len(),
             codec.log_end().len(),limits.max_entries,limits.max_bytes,limits.page_entries,limits.page_bytes).map_err(ioerr)?;
         db.claim_log_owner().map_err(ioerr)?;
-        let this=Self(Arc::new(Inner{db,codec,limits,permits,live:OnceLock::new(),gate:Mutex::new(0),delivery_epoch:AtomicU64::new(0),retained_root_bytes:AtomicU64::new(0),writer:Arc::new(tokio::sync::Mutex::new(())),_type:PhantomData}));
+        let this=Self(Arc::new(Inner{db,codec,limits,permits,live:OnceLock::new(),live_recovery:OnceLock::new(),gate:Mutex::new(0),delivery_epoch:AtomicU64::new(0),retained_root_bytes:AtomicU64::new(0),retained_hold:Mutex::new(None),writer:Arc::new(tokio::sync::Mutex::new(())),_type:PhantomData}));
         if let Err(e)=this.run(|s,_|s.verify_recovery()).await {this.0.db.quarantine();return Err(e);}
 
         Ok(this)
@@ -298,12 +365,37 @@ impl StoreAdapter<crate::codec::MetaConfig,super::CanonicalLogCodec> {
         let expected=crate::state_machine::physical_identity(placement)?;
         self.run(move|s,_|s.db.require_identity(&expected).map_err(ioerr)).await
     }
-    pub(crate) async fn arm_live(&mut self,state:&crate::state_machine::StateMachine,horizon:crate::live_horizon::LiveHorizon)->io::Result<()>{
-        state.arm_live(self.0.db.clone(),horizon).await?;
+    pub(crate) async fn arm_live(&mut self,state:&crate::state_machine::StateMachine,horizon:crate::live_horizon::LiveHorizon,
+        recovery:crate::recovery_floor_guard::GroupRecoveryRuntime)->io::Result<()>{
+        self.verify_placement(&recovery.placement).await?;
+        // Actual worst seven operations: tombstone+three log IDs and exact
+        // selected-generation/verified-floor/full applied membership preimages.
+        let floor_key=meta_protocol::group_recovery_floor::group_recovery_floor_key(1).map_err(ioerr)?.len();
+        let floor_value=meta_protocol::group_recovery_floor::GroupRecoveryFloor::max_encoded_bytes().map_err(ioerr)?;
+        let selector_key=meta_protocol::state_model::ACTIVE_GENERATION_KEY.len();
+        let selector_value=meta_protocol::state_model::encode_active_generation(1).map_err(ioerr)?.len();
+        let membership_key=meta_protocol::state_model::APPLIED_MEMBERSHIP_KEY.len();
+        let membership_value=meta_protocol::storage_model::max_encoded_envelope_bytes(self.0.codec.membership_limits().max_payload_bytes).map_err(ioerr)?;
+        let codec=&self.0.codec;let id=codec.max_encoded_id_bytes()?;
+        let marker=[Marker::Purged,Marker::First,Marker::Last].into_iter().try_fold(0usize,|n,m|n.checked_add(codec.marker_key(m).len())?.checked_add(id)).ok_or_else(||err("physical floor guard bound overflow"))?;
+        let total=[codec.log_key(0).len(),codec.log_end().len(),marker,floor_key,floor_value,selector_key,selector_value,membership_key,membership_value].into_iter().try_fold(0usize,|n,v|n.checked_add(v)).ok_or_else(||err("physical floor guard bound overflow"))?;
+        let key=[floor_key,selector_key,membership_key,codec.log_end().len(),codec.marker_key(Marker::Purged).len(),codec.marker_key(Marker::First).len(),codec.marker_key(Marker::Last).len()].into_iter().max().ok_or_else(||err("physical floor key bound"))?;
+        if !self.0.limits.batch.covers(7,key,floor_value.max(selector_value).max(membership_value).max(id),total){return Err(err("physical batch cannot cover exact recovery floor purge guard"))}
+        state.arm_live(self.0.db.clone(),horizon,recovery.clone()).await?;
         self.run_write(move|s,_|{
             let v=s.db.read_view().map_err(ioerr)?;let m=s.meta(&v)?;
+            if let Some(purged)=&m.purged{
+                let target=meta_protocol::storage_model::PersistedLogId::decode(&s.codec.encode_id(purged)?).map_err(ioerr)?;
+                let cut=match crate::recovery_floor_guard::selected(&v,Some(&recovery.placement),s.codec.membership_limits())?{
+                    crate::recovery_floor_guard::Gate::Proven(cut)|crate::recovery_floor_guard::Gate::Historical(cut)=>cut,
+                    _=>return Err(err("existing live purged prefix lacks verified original recovery floor")),
+                };
+                if !cut.permits_purge(target)?{return Err(err("existing live purged prefix exceeds verified recovery floor"))}
+                cut.require_time(recovery.clock.now()?)?;
+            }
             for id in [m.first,m.last,m.purged,s.read_id(&v,Marker::Committed)?].into_iter().flatten(){horizon.check_id(&id)?;}
             if let Some(vote)=s.vote()?{horizon.check_vote(&vote)?;}
+            s.live_recovery.set(recovery).map_err(|_|err("live physical recovery context already armed"))?;
             s.live.set(horizon).map_err(|_|err("live Raft log horizon already armed"))
         }).await
     }
@@ -315,16 +407,20 @@ impl StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
     /// unresolved, even if a later collector has a different Ack roster.
     pub(crate) async fn require_no_unresolved_root_control(&self,command:&meta_protocol::command_model::TypedCommand)->io::Result<()>{
         use meta_protocol::command_model::TypedCommand;
-        let genesis=matches!(command,TypedCommand::RootGenesis(_));
-        if !genesis&&!matches!(command,TypedCommand::RootGenesisReady(_)){return Ok(())}
+        let phase=match command{
+            TypedCommand::RootGenesis(_)=>0,TypedCommand::RootGenesisReady(_)=>1,TypedCommand::RootGenesisRetention(_)=>2,
+            _=>return Ok(()),
+        };
         self.0.run(move|s,_|{
             use openraft::entry::EntryPayload;
             let view=s.db.read_view().map_err(ioerr)?;
             let Some(marker)=s.unreleased_root(&view)?else{return Err(err("root bootstrap original retention marker unavailable"))};
-            if (genesis&&marker.committed_at.is_some())||(!genesis&&marker.ready.is_some()){
+            if match phase{0=>marker.committed_at.is_some(),1=>marker.ready.is_some(),2=>marker.retention_released.is_some(),_=>true}{
                 return Err(err("original root bootstrap control already applied; inspect durable marker"))
             }
             let m=s.meta(&view)?;s.root_count(&m)?;
+            let applied=view.read(Family::HardState,meta_protocol::state_model::LAST_APPLIED_KEY).map_err(ioerr)?
+                .map(|raw|meta_protocol::storage_model::PersistedLogId::decode(&raw).map_err(ioerr)).transpose()?;
             let mut cursor=view.log_cursor(ScanStart::Beginning,None).map_err(ioerr)?;let started=Instant::now();
             loop{
                 if started.elapsed()>=s.limits.recovery_timeout{return Err(err("original root control lookup deadline"))}
@@ -332,25 +428,49 @@ impl StoreReader<crate::codec::MetaConfig,super::CanonicalLogCodec>{
                 for row in page.records{
                     let index=u64::from_be_bytes(row.key.as_slice().try_into().map_err(|_|err("root control retained key malformed"))?);
                     let entry=s.decode_entry(&row.value,index)?;
+                    let entry_id=crate::codec::log_from_library(&entry.log_id());
                     let same=match entry.payload{
-                        EntryPayload::Normal(TypedCommand::RootGenesis(_))=>genesis,
-                        EntryPayload::Normal(TypedCommand::RootGenesisReady(_))=>!genesis,
+                        EntryPayload::Normal(TypedCommand::RootGenesis(_))=>phase==0,
+                        EntryPayload::Normal(TypedCommand::RootGenesisReady(_))=>phase==1,
+                        EntryPayload::Normal(TypedCommand::RootGenesisRetention(_))=>phase==2,
                         _=>false,
                     };
-                    if same{return Err(err("original root bootstrap control retained with unresolved outcome; observe marker, do not reissue"))}
+                    if same{
+                        // Stage14 has a deterministic typed rejection for a
+                        // stale proof. Once actual full apply passed that exact
+                        // entry and release marker is still absent, a newly
+                        // qualified proof may be proposed. Unapplied entries
+                        // remain unknown and cannot be resubmitted.
+                        if phase==2&&applied.is_some_and(|id|entry_id.at_or_before(id)){continue}
+                        return Err(err("original root bootstrap control retained with unresolved outcome; observe marker, do not reissue"))
+                    }
                 }
                 if !page.has_more{return Ok(())}
             }
         }).await
     }
-    pub(crate) async fn unreleased_root_capacity(&self)->io::Result<Option<(u64,u64,u64,u64)>>{
-        self.0.run(|s,_|{
-            let view=s.db.read_view().map_err(ioerr)?;
-            let Some(marker)=s.unreleased_root(&view)?else{return Ok(None)};
-            let meta=s.meta(&view)?;let used=s.root_count(&meta)?;
-            let bytes=s.retained_root_bytes.load(Ordering::Acquire);
-            s.root_capacity(&marker,used,bytes)?;
-            Ok(Some((used,bytes,marker.unreleased_max_log_entries,marker.unreleased_max_log_bytes)))
+    pub(crate) async fn root_control_capacity(&self,command:&meta_protocol::command_model::TypedCommand)->io::Result<Option<(u64,u64,u64,u64)>>{
+        let provision=matches!(command,meta_protocol::command_model::TypedCommand::RootScope(_));
+        self.root_capacity_for_proposal(provision).await
+    }
+    #[cfg(test)]
+    pub(crate) async fn observed_retention_capacity(&self)->io::Result<Option<(u64,u64,u64,u64)>>{
+        self.root_capacity_for_proposal(false).await
+    }
+    async fn root_capacity_for_proposal(&self,provision:bool)->io::Result<Option<(u64,u64,u64,u64)>>{
+        self.0.run(move|s,_|{
+            let view=s.db.read_view().map_err(ioerr)?;let meta=s.meta(&view)?;
+            if let Some(hold)=s.retention_hold(&view)?{
+                let(count,bytes)=s.hold_usage(&view,&meta,&hold)?;
+                return Ok(Some((count,bytes,hold.marker.unreleased_max_log_entries,hold.marker.unreleased_max_log_bytes)))
+            }
+            if !provision{return Ok(None)}
+            let raw=view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(ioerr)?.ok_or_else(||err("scope provision requires exact original root signed cap"))?;
+            let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(ioerr)?;
+            if marker.retention_released.is_none(){return Err(err("scope provision before original release"))}
+            let count=s.retained_count(&meta)?;
+            let bytes=match (&meta.first,&meta.last){(Some(f),Some(l))=>s.retained_range_bytes(&view,f.index(),l.index())?,(None,None)=>0,_=>return s.corrupt("invalid retained log range")};
+            s.root_capacity(&marker,count,bytes)?;Ok(Some((count,bytes,marker.unreleased_max_log_entries,marker.unreleased_max_log_bytes)))
         }).await
     }
     pub(crate) async fn verify_startup_state(&self,state:&crate::state_machine::StartupStateReader)
@@ -525,9 +645,8 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
                 let _guard=s.gate.lock().map_err(|_|{s.db.quarantine();err("log submission gate poisoned")})?;
                 let v=s.db.read_view().map_err(ioerr)?;
                 let mut m=s.meta(&v)?;let mut b=s.batch();
-                let root=s.unreleased_root(&v)?;
-                let mut root_bytes=s.retained_root_bytes.load(Ordering::Acquire);
-                if let Some(marker)=&root{s.root_capacity(marker,s.root_count(&m)?,root_bytes)?;}
+                let root=s.retention_hold(&v)?;
+                let mut root_bytes=if let Some(hold)=&root{s.hold_usage(&v,&m,hold)?.1}else{0};
 
                 let mut previous:Option<LogIdOf<C>>=None;
                 for (id,bytes) in records {
@@ -544,12 +663,13 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
                         continue;
                     }
                     if let Some(l)=m.last.as_ref().or(m.purged.as_ref()) {if !follows(l,&id){return Err(err("append would create a log hole or descending advanced LogId"));}}
-                    if let Some(marker)=&root{
-                        let count=i.checked_add(1).ok_or_else(||err("root retained count overflow"))?;
-                        if m.first.is_none()&&i!=0{return s.corrupt("unreleased root initial log must begin at index zero")}
+                    if let Some(hold)=&root{
+                        let first=m.first.as_ref().map_or(i,|f|f.index());
+                        let count=i.checked_sub(first).and_then(|n|n.checked_add(1)).ok_or_else(||err("root retained count overflow"))?;
+                        if matches!(&hold.identity,RetentionHoldIdentity::Genesis(_))&&first!=0{return s.corrupt("unreleased root initial log must begin at index zero")}
                         let charge=u64::try_from(bytes.len().checked_add(8).ok_or_else(||err("root retained row byte overflow"))?).map_err(ioerr)?;
                         root_bytes=root_bytes.checked_add(charge).ok_or_else(||err("root retained bytes overflow"))?;
-                        s.root_capacity(marker,count,root_bytes)?;
+                        s.root_capacity(&hold.marker,count,root_bytes)?;
                     }
                     b.put(Family::RaftLog,&s.key(i),&bytes).map_err(ioerr)?;
                     if m.first.is_none(){m.first=Some(id.clone());}
@@ -582,10 +702,12 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
             }
             let first=m.first.as_ref().expect("anchor validated").index();
             let start=last.as_ref().and_then(|l|l.index().checked_add(1)).unwrap_or(0).max(first);
-            let root=s.unreleased_root(&v)?;
-            let remaining_root_bytes=if root.is_some(){
+            let root=s.retention_hold(&v)?;
+            let remaining_root_bytes=if let Some(hold)=&root{
+                if matches!(&hold.identity,RetentionHoldIdentity::Scope(created) if created.index>=start){return Err(err("truncate would remove committed pending scope creation"))}
+                let (_,bytes)=s.hold_usage(&v,&m,hold)?;
                 let removed=s.retained_range_bytes(&v,start,tail.index())?;
-                Some(s.retained_root_bytes.load(Ordering::Acquire).checked_sub(removed).ok_or_else(||err("root retained byte accounting underflow"))?)
+                Some(bytes.checked_sub(removed).ok_or_else(||err("root retained byte accounting underflow"))?)
             }else{None};
             if start<=first {m.first=None;m.last=None;}
             else {
@@ -603,12 +725,19 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
     async fn purge(&mut self,id:LogIdOf<C>)->io::Result<()> {
         self.run_write(move|s,epoch|{
             s.live_id(&id)?;
+            for _ in 0..3{
             let v=s.db.read_view().map_err(ioerr)?;let mut m=s.meta(&v)?;
-            if let Some(raw)=v.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(ioerr)?{
-                let marker=meta_protocol::root_genesis::RootGenesisCommitment::decode(&raw).map_err(ioerr)?;
-                if marker.retention_released.is_none(){return Err(err("initial root all-voter genesis retention barrier"))}
-            }
             if let Some(p)=&m.purged {if id.index()<p.index(){return Err(err("purge moves backwards"));}if id.index()==p.index(){return if id==*p {Ok(())}else{Err(err("purge boundary log id mismatch"))};}if id<=*p{return Err(err("purge moves backwards in advanced LogId order"));}}
+            let floor=crate::recovery_floor_guard::selected(&v,s.live_recovery.get().map(|c|&c.placement),s.codec.membership_limits())?;
+            let floor=match floor{
+                crate::recovery_floor_guard::Gate::Diagnostic=>None,
+                crate::recovery_floor_guard::Gate::Held|crate::recovery_floor_guard::Gate::Historical(_)=>return Err(err("actual group recovery floor is not currently qualified")),
+                crate::recovery_floor_guard::Gate::Proven(cut)=>{
+                    let target=meta_protocol::storage_model::PersistedLogId::decode(&s.codec.encode_id(&id)?).map_err(ioerr)?;
+                    if !cut.permits_purge(target)?{return Err(err("purge exceeds exact durable recovery floor"))}
+                    Some(cut)
+                }
+            };
             if let (Some(f),Some(l))=(&m.first,&m.last) {
                 if id.index()>=f.index() && id.index()<=l.index() && s.read_entry(&v,id.index())?.log_id()!=id {return Err(err("purge boundary log id mismatch"));}
                 if id.index()>=l.index(){
@@ -620,7 +749,18 @@ impl<C:RaftTypeConfig,K:LogCodec<C>> RaftLogStorage<C> for StoreAdapter<C,K> {
             }
             let mut b=s.batch();b.delete_log_range(&s.key(0),&s.end_key(id.index())).map_err(ioerr)?;
             s.set_id(&mut b,Marker::Purged,Some(&id))?;s.set_id(&mut b,Marker::First,m.first.as_ref())?;s.set_id(&mut b,Marker::Last,m.last.as_ref())?;
-            s.fencing_commit(epoch,b)
+            if let Some(cut)=floor{
+                cut.compare(&mut b)?;
+                if s.floor_purge_commit(epoch,b,&cut)?{
+                    *s.retained_hold.lock().map_err(|_|err("physical retention accounting poisoned"))?=None;
+                    return Ok(())
+                }
+                // Normal concurrent selected floor/selector/membership change:
+                // replan exact preimages under this same ordered log gate.
+                continue
+            }else{return s.fencing_commit(epoch,b)}
+            }
+            Err(err("current recovery floor changed during bounded purge revalidation"))
         }).await
     }
 }

@@ -63,6 +63,7 @@ pub fn seed(mut records:Records,targets:&[GroupPlacementIdentity],target_route:M
  let proof=RootGenesisReadyProof{acks:original_group.replica_nodes.iter().map(|n|RootGenesisAppliedAck{node_id:n.placement.node_id,storage_generation:n.placement.storage_generation,process_incarnation:n.process_incarnation.clone(),peer_certificate_sha256:n.peer_certificate_sha256,signed_manifest_sha256:marker.signed_manifest_sha256,root_genesis_sha256:marker.root_genesis_sha256,initial_membership_sha256:marker.initial_membership_sha256,genesis_applied:genesis,local_applied:genesis}).collect()};
  let history=RootGenesisHistory{marker:RootGenesisCommitment{ready:Some(RootGenesisReadyMark{proof_sha256:proof.digest().map_err(err)?,ready_at:ready}),..marker},canonical_genesis:original.canonical_bytes().map_err(err)?,canonical_ready:Some(proof.canonical_bytes().map_err(err)?),canonical_release:None};
  row(&mut records,root_genesis_history_key(1).map_err(err)?,history.encode().map_err(err)?)?;
+ row(&mut records,meta_protocol::receipt_archive_model::root_backup::root_backup_key(1).map_err(err)?,meta_protocol::receipt_archive_model::root_backup::RootBackupTransfer::empty().encode(baseline).map_err(err)?)?;
 
  records.sort_by(|a,b|(a.0,&a.1).cmp(&(b.0,&b.1)));
  let mut routes=vec![(root,root_actor),(target_route,target_actor)];routes.sort_by(|a,b|a.0.scope_id.cmp(&b.0.scope_id));

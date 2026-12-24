@@ -29,8 +29,8 @@ pub trait HostAuthority:CommittedPeerResolver+PeerEndpointResolver{
     fn authorize_local<'a>(&'a self,placement:&'a GroupPlacementIdentity,actual_peer_leaf_sha256:[u8;32])
         ->impl Future<Output=io::Result<LocalPlacementGrant>>+Send+'a;
 }
-struct Tls{
-    roots:Arc<RootCertStore>,ca:Certificate,identity:Identity,leaf:[u8;32],
+pub(crate) struct Tls{
+    pub(crate) roots:Arc<RootCertStore>,pub(crate) ca:Certificate,pub(crate) identity:Identity,pub(crate) leaf:[u8;32],
 }
 fn parse_certs(bytes:&[u8])->io::Result<Vec<CertificateDer<'static>>>{
     let certs=CertificateDer::pem_slice_iter(bytes).collect::<Result<Vec<_>,_>>().map_err(|_|fail("invalid PEM certificate chain"))?;
@@ -39,7 +39,7 @@ fn parse_certs(bytes:&[u8])->io::Result<Vec<CertificateDer<'static>>>{
     }
     Ok(certs)
 }
-fn trust(material:PeerTlsMaterial)->io::Result<Tls>{
+pub(crate) fn trust(material:PeerTlsMaterial)->io::Result<Tls>{
     let roots=parse_certs(&material.ca)?;
     let mut store=RootCertStore::empty();
     for cert in roots{store.add(cert).map_err(|_|fail("invalid trusted peer CA certificate"))?;}
@@ -56,18 +56,25 @@ pub struct RunningHost{
     groups:BTreeMap<Vec<u8>,Arc<RunningGroup>>,
     peer_stop:Option<oneshot::Sender<()>>,peer_task:Option<JoinHandle<io::Result<()>>>,
     shutdown:Duration,
+    recovery:Option<(meta_service::root_backup_supervisor::RootBackupSupervisor<meta_service::backup_provider_client::RootProviderResolver>,[u8;32])>,
 }
 impl RunningHost{
     pub fn group(&self,group_id:&[u8])->Option<Arc<RunningGroup>>{self.groups.get(group_id).cloned()}
     pub fn group_count(&self)->usize{self.groups.len()}
+    pub async fn run_root_recovery(&self,deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->io::Result<meta_service::root_backup_supervisor::RootBackupRunResult>{
+        let(supervisor,credential)=self.recovery.as_ref().ok_or_else(||fail("actual root recovery owner not bound"))?;
+        supervisor.run(*credential,deadline).await
+    }
     /// Actual peer listener liveness; not a fabricated quorum/readiness flag.
     pub fn peer_running(&self)->bool{self.peer_task.as_ref().is_some_and(|task|!task.is_finished())}
 
     /// No new writes/requests after user/admin listener owners stop admitting;
     /// actual Raft owners shut down, then private peer listener is drained.
     /// An uncertain timeout is an error, not a clean-shutdown claim.
-    pub async fn shutdown(mut self)->io::Result<()>{
-        let end=end_after(self.shutdown)?;
+    pub async fn shutdown(self)->io::Result<()>{
+        let end=end_after(self.shutdown)?;self.shutdown_at(end).await
+    }
+    async fn shutdown_at(mut self,end:Instant)->io::Result<()>{
         let mut problem=None;
         let mut tasks=tokio::task::JoinSet::new();
         for group in self.groups.values().cloned(){tasks.spawn(async move{group.shutdown().await});}
@@ -90,83 +97,6 @@ impl RunningHost{
     }
 }
 
-/// Real recovery/open only. This function does not invent a bootstrap
-/// roster or initialize an empty group on a failed durable reopen.
-pub async fn start_existing<A:HostAuthority>(validated:ValidatedHost,authority:Arc<A>,actual_process_incarnation:&[u8],provider:Arc<CryptoProvider>,archive_authority:Arc<dyn meta_raft::state_machine::SnapshotArchiveAuthority>)->io::Result<RunningHost>{
-    let end=end_after(validated.startup)?;
-    let tls=trust(validated.tls)?;
-    let permits=Arc::new(Semaphore::new(validated.blocking_workers));
-    // Validate all exact local enrolled assignments before opening any group.
-    let mut grants=Vec::with_capacity(validated.groups.len());let mut processes=BTreeMap::new();
-    for spec in &validated.groups{
-        let grant=timeout_at(end,authority.authorize_local(&spec.placement,tls.leaf)).await
-            .map_err(|_|fail("local placement authorization deadline"))??;
-        if grant.placement!=spec.placement||grant.peer_leaf_sha256!=tls.leaf||
-            grant.process_incarnation.is_empty()||grant.process_incarnation.len()>128||grant.process_incarnation!=actual_process_incarnation{
-            return Err(fail("current local placement/certificate enrollment denied"))
-        }
-        let membership_id=grant.membership.log_id.ok_or_else(||fail("existing group lacks authorized committed membership"))?;
-        spec.storage.horizon.check(membership_id.index,membership_id.term)?;
-        processes.insert(spec.placement.group_id.clone(),grant.process_incarnation.clone());grants.push(grant);
-    }
-    let listener=timeout_at(end,TcpListener::bind(validated.peer_bind)).await.map_err(|_|fail("peer listener bind deadline"))??;
-    let mut prepared=Vec::with_capacity(validated.groups.len());
-    for (spec,grant) in validated.groups.into_iter().zip(grants){
-        let local=spec.placement.clone();let resolver=authority.clone();let roots=tls.roots.clone();
-        let crypto=provider.clone();let identity=tls.identity.clone();let io_permits=permits.clone();
-        let connect=validated.connect;
-        let node=timeout_at(end,PreparedGroup::open_existing(&spec.directory,&spec.placement,spec.storage,spec.raft,
-            move|guard,limits|PeerNetworkFactory::new(local,resolver,roots,crypto,identity,guard,limits,connect,io_permits),permits.clone()))
-            .await.map_err(|_|fail("local durable group recovery deadline"))??;
-
-        // Original current authority must still be exact after local open.
-        let current=timeout_at(end,authority.authorize_local(&spec.placement,tls.leaf)).await
-            .map_err(|_|fail("local placement revalidation deadline"))??;
-        if current!=grant{return Err(fail("local group enrollment changed during durable open"))}
-        prepared.push(node.authorize_existing(&grant.membership)?);
-    }
-    // Start only the complete validated roster. All peer communication
-    // reaches one actual listener and the same physical local group owner.
-    let groups:Vec<_>=prepared.into_iter().map(meta_raft::node::AuthorizedExistingGroup::run).collect();
-    let map=groups.iter().map(|g|(g.placement().group_id.clone(),g.clone())).collect::<BTreeMap<_,_>>();
-    let mut running=RunningHost{groups:map,peer_stop:None,peer_task:None,shutdown:validated.shutdown};
-    let service=match PeerService::new(groups,authority.clone(),archive_authority,validated.max_groups,validated.peer_rpc,
-        Arc::new(Semaphore::new(validated.peer_requests)),validated.max_per_connection){
-        Ok((service,_registration))=>service,
-        Err(error)=>{let _=running.shutdown().await;return Err(error);}
-    };
-    let (stop_tx,stop_rx)=oneshot::channel();running.peer_stop=Some(stop_tx);
-    let (ready_tx,ready_rx)=oneshot::channel();
-    let peer_leaf=tls.leaf;
-    let mut peer_task=tokio::spawn(service.serve(listener,tls.identity,tls.ca,ready_tx,async move{let _=stop_rx.await;}));
-    let recovered=async{
-        ready_rx.await.map_err(|_|fail("actual peer TLS listener configuration not confirmed"))?;
-        for group in running.groups.values(){
-            group.wait_for_recovery(remaining(end)?).await?;
-            let grant=authority.authorize_local(group.placement(),peer_leaf).await?;
-            if grant.placement!=*group.placement()||grant.peer_leaf_sha256!=peer_leaf||
-                processes.get(&grant.placement.group_id)!=Some(&grant.process_incarnation){
-                return Err(fail("local exact process enrollment changed during group recovery"))
-            }
-            group.require_current_membership(&grant.membership).await?;
-        }
-        Ok::<_,io::Error>(())
-    };
-    let mut peer_exited=false;
-    let result=tokio::select!{
-        result=timeout_at(end,recovered)=>result.map_err(|_|fail("actual local Raft recovery did not complete before host deadline")).and_then(|v|v),
-        _=&mut peer_task=>{peer_exited=true;Err(fail("actual peer TLS listener exited before host recovery"))}
-    };
-    if !peer_exited{running.peer_task=Some(peer_task);}
-    if let Err(error)=result{let _=running.shutdown().await;return Err(error)}
-    if !running.peer_running(){let _=running.shutdown().await;return Err(fail("actual peer listener unavailable after recovery"))}
-    // ReadIndex/current role checks remain per request; recovery alone is not
-    // a claim every group is leader or has a current reachable quorum.
-    Ok(running)
-}
-
-/// Explicit operator-selected creation or recovery of the exact signed pending
-/// root. Neither mode is entered as a failure fallback from ordinary serve.
 #[derive(Clone,Copy)]
 pub enum RootStart{Fresh,ResumePending}
 
@@ -286,7 +216,7 @@ pub async fn start_root<R:meta_service::bootstrap_peer::CommittedRootPeerResolve
     validated:ValidatedHost,mode:RootStart,
     verified:Arc<meta_protocol::bootstrap_model::VerifiedRootBootstrap>,genesis_command:meta_protocol::root_genesis::RootGenesisCommand,actual_process_incarnation:&[u8],
     current:Arc<R>,clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>,
-    provider:Arc<CryptoProvider>,archive_authority:Arc<dyn meta_raft::state_machine::SnapshotArchiveAuthority>
+    provider:Arc<CryptoProvider>
 )->io::Result<BootstrappingHost<R>>{
     use meta_service::bootstrap_peer::RootPeerTransition;
     use meta_raft::node::{PreparedRootBootstrap,RunningRootBootstrap};
@@ -294,6 +224,9 @@ pub async fn start_root<R:meta_service::bootstrap_peer::CommittedRootPeerResolve
     if validated.groups.len()!=1{return Err(fail("explicit initial root host requires exactly one local group"))}
     let spec=validated.groups.into_iter().next().ok_or_else(||fail("missing local root"))?;
     let tls=trust(validated.tls)?;
+    let assembly=crate::root_provider_assembly::RootProviderAssembly::new(validated.backup_provider,&tls,actual_process_incarnation,spec.storage.snapshot,
+        clock.clone(),provider.clone(),validated.connect,validated.recovery_operation,validated.ack_persistence,validated.provider_io_workers)?;
+    let recovery=assembly.context(spec.placement.clone());
     let now=clock.now()?;
     if genesis_command.digest().map_err(|e|io::Error::other(e.to_string()))?!=verified.manifest().root_genesis_sha256||
         {let body=genesis_command.body().map_err(|e|io::Error::other(e.to_string()))?;body.group!=verified.manifest().descriptor||body.unreleased_max_log_entries!=verified.manifest().unreleased_max_log_entries||body.unreleased_max_log_bytes!=verified.manifest().unreleased_max_log_bytes}{return Err(fail("exact original signed root genesis body required"))}
@@ -314,18 +247,20 @@ pub async fn start_root<R:meta_service::bootstrap_peer::CommittedRootPeerResolve
     };
     let prepared:PreparedRootBootstrap=timeout_at(end,async{
         match mode{
-            RootStart::Fresh=>PreparedGroup::prepare_new_root(&spec.directory,&spec.placement,spec.storage,spec.raft,network,permits,verified.clone(),&genesis_command,tls.leaf,actual_process_incarnation,now).await,
-            RootStart::ResumePending=>PreparedGroup::resume_pending_root(&spec.directory,&spec.placement,spec.storage,spec.raft,network,permits,verified.clone(),&genesis_command,tls.leaf,actual_process_incarnation,now).await,
+            RootStart::Fresh=>PreparedGroup::prepare_new_root(&spec.directory,&spec.placement,spec.storage,spec.raft,network,permits,verified.clone(),&genesis_command,tls.leaf,actual_process_incarnation,now,recovery).await,
+            RootStart::ResumePending=>PreparedGroup::resume_pending_root(&spec.directory,&spec.placement,spec.storage,spec.raft,network,permits,verified.clone(),&genesis_command,tls.leaf,actual_process_incarnation,now,recovery).await,
         }
     }).await.map_err(|_|fail("actual signed root preparation deadline"))??;
     let collector=collector.get().ok_or_else(||fail("actual root peer factory absent"))?.clone();
     let RunningRootBootstrap{group,initializer,genesis,ready}=prepared.run();
     let map=BTreeMap::from([(group.placement().group_id.clone(),group.clone())]);
-    let mut running=RunningHost{groups:map,peer_stop:None,peer_task:None,shutdown:validated.shutdown};
+    let mut running=RunningHost{groups:map,peer_stop:None,peer_task:None,shutdown:validated.shutdown,recovery:None};
     let startup=async{
         resolver.bind(group.clone()).await?;
-        let (service,_registration)=PeerService::new(vec![group.clone()],resolver,archive_authority,validated.max_groups,validated.peer_rpc,
-            Arc::new(Semaphore::new(validated.peer_requests)),validated.max_per_connection)?;
+        running.recovery=Some((assembly.bind(group.clone(),Arc::new(collector.clone()))?,assembly.admin_certificate()));
+        let (service,_registration)=PeerService::new(vec![group.clone()],resolver,assembly.authority(),validated.max_groups,validated.peer_rpc,
+            Arc::new(Semaphore::new(validated.peer_requests)),validated.max_per_connection,assembly.local(),clock.clone(),validated.recovery_operation,
+            Arc::new(Semaphore::new(validated.peer_recovery_requests)),Arc::new(Semaphore::new(validated.peer_role_requests)))?;
         let (stop_tx,stop_rx)=oneshot::channel();running.peer_stop=Some(stop_tx);
         let (ready_tx,ready_rx)=oneshot::channel();
         running.peer_task=Some(tokio::spawn(service.serve(listener,tls.identity,tls.ca,ready_tx,async move{let _=stop_rx.await;})));
@@ -353,35 +288,46 @@ pub async fn start_root<R:meta_service::bootstrap_peer::CommittedRootPeerResolve
     Ok(BootstrappingHost{running,root:group,verified,proposer,ready:Some(ready),genesis_command,collector,operation_timeout:validated.peer_rpc,clock})
 }
 
-/// Explicit ordinary restart of an already released root on its current
+/// Explicit ordinary restart of an Ready committed root on its current
 /// durable enrolled process. A root cannot need its own quorum before its
 /// authenticated Raft peer listener starts. This is not an unsigned
 /// bootstrap, not a stale static roster, and never a fallback from failure.
 pub async fn start_existing_root<R:HostAuthority+meta_service::bootstrap_peer::CommittedRootPeerResolver>(
     mut validated:ValidatedHost,root_group_id:&[u8],actual_process_incarnation:&[u8],current:Arc<R>,provider:Arc<CryptoProvider>,
-    archive_authority:Arc<dyn meta_raft::state_machine::SnapshotArchiveAuthority>
+    clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>
 )->io::Result<RunningHost>{
     let end=end_after(validated.startup)?;
     let root_index=validated.groups.iter().position(|v|v.placement.group_id==root_group_id).ok_or_else(||fail("explicit current local root placement absent"))?;
     let spec=validated.groups.remove(root_index);
     let tls=trust(validated.tls)?;
+    let assembly=crate::root_provider_assembly::RootProviderAssembly::new(validated.backup_provider,&tls,actual_process_incarnation,spec.storage.snapshot,
+        clock.clone(),provider.clone(),validated.connect,validated.recovery_operation,validated.ack_persistence,validated.provider_io_workers)?;
+    let recovery=assembly.context(spec.placement.clone());
     let permits=Arc::new(Semaphore::new(validated.blocking_workers));
     let listener=timeout_at(end,TcpListener::bind(validated.peer_bind)).await.map_err(|_|fail("root peer listener bind deadline"))??;
+    let collector=Arc::new(std::sync::OnceLock::new());
     let network={
+        let capture=collector.clone();
         let local=spec.placement.clone();let resolver=current.clone();let roots=tls.roots.clone();
         let crypto=provider.clone();let identity=tls.identity.clone();let io_permits=permits.clone();let connect=validated.connect;
-        move|guard,limits|PeerNetworkFactory::new(local,resolver,roots,crypto,identity,guard,limits,connect,io_permits)
+        move|guard,limits|{
+            let factory=PeerNetworkFactory::new(local,resolver,roots,crypto,identity,guard,limits,connect,io_permits)?;
+            capture.set(factory.clone()).map_err(|_|fail("actual root peer factory already constructed"))?;Ok(factory)
+        }
     };
-    let prepared=timeout_at(end,PreparedGroup::open_existing(&spec.directory,&spec.placement,spec.storage,spec.raft,network,permits.clone()))
+    let prepared=timeout_at(end,PreparedGroup::open_existing(&spec.directory,&spec.placement,spec.storage,spec.raft,network,permits.clone(),recovery))
         .await.map_err(|_|fail("actual existing root recovery deadline"))??;
     let authorized=timeout_at(end,prepared.authorize_existing_root(tls.leaf,actual_process_incarnation))
         .await.map_err(|_|fail("actual local root enrolled process authorization deadline"))??;
     let group=authorized.run();
-    let mut running=RunningHost{groups:BTreeMap::from([(group.placement().group_id.clone(),group.clone())]),peer_stop:None,peer_task:None,shutdown:validated.shutdown};
+    let mut running=RunningHost{groups:BTreeMap::from([(group.placement().group_id.clone(),group.clone())]),peer_stop:None,peer_task:None,shutdown:validated.shutdown,recovery:None};
     let startup=async{
         current.bind_local_root(group.clone())?;
-        let (service,registration)=PeerService::new(vec![group.clone()],current.clone(),archive_authority,validated.max_groups,validated.peer_rpc,
-            Arc::new(Semaphore::new(validated.peer_requests)),validated.max_per_connection)?;
+        let factory=collector.get().ok_or_else(||fail("actual root peer factory absent"))?.clone();
+        running.recovery=Some((assembly.bind(group.clone(),Arc::new(factory))?,assembly.admin_certificate()));
+        let (service,registration)=PeerService::new(vec![group.clone()],current.clone(),assembly.authority(),validated.max_groups,validated.peer_rpc,
+            Arc::new(Semaphore::new(validated.peer_requests)),validated.max_per_connection,assembly.local(),clock.clone(),validated.recovery_operation,
+            Arc::new(Semaphore::new(validated.peer_recovery_requests)),Arc::new(Semaphore::new(validated.peer_role_requests)))?;
         let (stop_tx,stop_rx)=oneshot::channel();running.peer_stop=Some(stop_tx);
         let (ready_tx,ready_rx)=oneshot::channel();
         running.peer_task=Some(tokio::spawn(service.serve(listener,tls.identity.clone(),tls.ca,ready_tx,async move{let _=stop_rx.await;})));
@@ -403,7 +349,7 @@ pub async fn start_existing_root<R:HostAuthority+meta_service::bootstrap_peer::C
             let local=spec.placement.clone();let resolver=current.clone();let roots=tls.roots.clone();
             let crypto=provider.clone();let identity=tls.identity.clone();let io_permits=permits.clone();let connect=validated.connect;
             let prepared=PreparedGroup::open_existing(&spec.directory,&spec.placement,spec.storage,spec.raft,
-                move|guard,limits|PeerNetworkFactory::new(local,resolver,roots,crypto,identity,guard,limits,connect,io_permits),permits.clone()).await?;
+                move|guard,limits|PeerNetworkFactory::new(local,resolver,roots,crypto,identity,guard,limits,connect,io_permits),permits.clone(),assembly.context(spec.placement.clone())).await?;
             if current.authorize_local(&spec.placement,tls.leaf).await?!=grant{return Err(fail("colocated group enrollment changed during durable open"))}
             let node=prepared.authorize_existing(&grant.membership)?.run();
             // Put the running owner under host shutdown custody *before*
@@ -423,4 +369,85 @@ pub async fn start_existing_root<R:HostAuthority+meta_service::bootstrap_peer::C
     let result=timeout_at(end,startup).await.map_err(|_|fail("actual existing root listener/recovery deadline")).and_then(|v|v);
     if let Err(error)=result{let _=running.shutdown().await;return Err(error)}
     Ok(running)
+}
+
+pub struct RunningUserHost{
+    host:RunningHost,
+    stop:Option<oneshot::Sender<()>>,
+    task:JoinHandle<io::Result<()>>,
+}
+impl RunningUserHost{
+    pub async fn run_root_recovery(&self,deadline:meta_raft::state_machine::read_deadline::ReadDeadline)->io::Result<meta_service::root_backup_supervisor::RootBackupRunResult>{
+        self.host.run_root_recovery(deadline).await
+    }
+
+    pub fn user_running(&self)->bool{!self.task.is_finished()&&self.host.peer_running()}
+    pub async fn shutdown(self)->io::Result<()>{
+        let end=end_after(self.host.shutdown)?;self.shutdown_at(end).await
+    }
+    pub async fn shutdown_at(mut self,end:Instant)->io::Result<()>{
+        let mut failed=false;
+        if let Some(stop)=self.stop.take(){let _=stop.send(());}
+        // Stop new user calls before shutting down any Raft owner. The same
+        // deadline governs both stages, no second time window on cancellation.
+        match timeout_at(end,&mut self.task).await{
+            Ok(Ok(Ok(())))=>{},
+            _=>{self.task.abort();failed=true;}
+        }
+        let result=self.host.shutdown_at(end).await;
+        if failed||Instant::now()>=end{return Err(fail("actual user/peer/Raft host shutdown not confirmed"))}
+        result
+    }
+}
+pub struct UserListenerConfig{
+    pub(crate) bind:std::net::SocketAddr,
+    pub(crate) tls:PeerTlsMaterial,
+    pub(crate) max_groups:usize,
+    pub(crate) requests:usize,
+    pub(crate) admin_requests:usize,pub(crate) provider_control_requests:usize,
+    pub(crate) per_connection:usize,
+    pub(crate) max_message_bytes_total:usize,
+    pub(crate) startup:Duration,
+}
+impl RunningHost{
+    pub async fn start_user_listener(self,root_group_id:&[u8],cfg:UserListenerConfig,
+        clock:Arc<dyn meta_raft::state_machine::TrustedReadClock>)->io::Result<RunningUserHost>{
+        // Only the host's exact Arc roster, not a second independently
+        // configured group map. Caller route still checked by each service.
+        let run=async{
+            if cfg.bind.port()==0||cfg.max_groups==0||self.groups.len()>cfg.max_groups||
+                cfg.requests==0||cfg.requests>Semaphore::MAX_PERMITS||cfg.admin_requests==0||cfg.provider_control_requests==0||cfg.per_connection==0||
+                cfg.per_connection>cfg.requests||cfg.requests.checked_add(cfg.admin_requests).and_then(|n|n.checked_add(cfg.provider_control_requests)).and_then(|n|n.checked_mul(16*1024)).is_none_or(|v|v>cfg.max_message_bytes_total){
+                return Err(fail("invalid finite user listener admission"));
+            }
+            let root=self.group(root_group_id).ok_or_else(||fail("exact local root owner missing"))?;
+            let tls=trust(cfg.tls)?;
+            let end=end_after(cfg.startup)?;
+            let service=meta_service::anchor_service::AnchorService::new(root.clone(),self.groups.values().cloned().collect(),
+                cfg.max_groups,clock.clone(),Arc::new(Semaphore::new(cfg.requests)))?;
+            let admin=meta_service::root_recovery_service::RootRecoveryService::new(root.clone(),clock.clone(),Arc::new(Semaphore::new(cfg.admin_requests)));
+            let provider=meta_service::backup_authority_service::BackupAuthorityService::new(root,clock,Arc::new(Semaphore::new(cfg.provider_control_requests)));
+            let listener=timeout_at(end,TcpListener::bind(cfg.bind)).await.map_err(|_|fail("user listener bind deadline"))??;
+            let (stop,recv)=oneshot::channel();let (ready,started)=oneshot::channel();
+            let mut task=tokio::spawn(async move{
+                use tonic::transport::{Server,ServerTlsConfig};
+                let tls=ServerTlsConfig::new().identity(tls.identity).client_ca_root(tls.ca).client_auth_optional(false);
+                let router=Server::builder().concurrency_limit_per_connection(cfg.per_connection).tls_config(tls).map_err(|_|fail("user TLS config rejected"))?
+                    .add_service(service.into_server()).add_service(admin.into_server()).add_service(provider.into_server());
+                ready.send(()).map_err(|_|fail("user startup no longer waiting"))?;
+                router.serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener),async move{let _=recv.await;}).await
+                    .map_err(|_|fail("actual user/admin/provider TLS listener stopped"))
+            });
+            if !matches!(timeout_at(end,started).await,Ok(Ok(())))||task.is_finished(){
+                let _=stop.send(());
+                if timeout_at(end,&mut task).await.is_err(){task.abort();}
+                return Err(fail("actual user listener startup not confirmed"));
+            }
+            Ok((stop,task))
+        }.await;
+        match run{
+            Ok((stop,task))=>Ok(RunningUserHost{host:self,stop:Some(stop),task}),
+            Err(e)=>{let _=self.shutdown().await;Err(e)}
+        }
+    }
 }

@@ -10,13 +10,37 @@ pub enum DeadlineFailure{Exceeded,ClockRegressed}
 pub struct ReadDeadline{pub(crate) start_wall:InstantValue,pub(crate) absolute:InstantValue,pub(crate) end:Instant}
 impl ReadDeadline{
  pub fn start(start_wall:InstantValue,absolute:InstantValue)->Result<Self,DeadlineFailure>{
-  if start_wall.validate().is_err()||absolute.validate().is_err(){return Err(DeadlineFailure::ClockRegressed)}
-  let n=(i128::from(absolute.epoch_second)-i128::from(start_wall.epoch_second))*1_000_000_000+i128::from(absolute.nano)-i128::from(start_wall.nano);
-  if n<=0{return Err(DeadlineFailure::Exceeded)}
-  let bound=Duration::from_nanos(n.min(5_000_000_000) as u64);
-  let end=Instant::now().checked_add(bound).ok_or(DeadlineFailure::Exceeded)?;
+  Self::start_bounded(start_wall,absolute,Duration::from_secs(5))
+ }
+ /// Explicit local qualified recovery-operation bound. Same one absolute
+ /// wall/monotonic deadline, never reset by provider chunks or peer stages.
+ pub fn start_recovery(start_wall:InstantValue,absolute:InstantValue,local_cap:Duration)->Result<Self,DeadlineFailure>{
+  Self::start_bounded(start_wall,absolute,local_cap)
+ }
+ fn wall_budget(wall:InstantValue,absolute:InstantValue,cap:Duration)->Result<Duration,DeadlineFailure>{
+  if wall.validate().is_err()||absolute.validate().is_err(){return Err(DeadlineFailure::ClockRegressed)}
+  let n=(i128::from(absolute.epoch_second)-i128::from(wall.epoch_second))*1_000_000_000+i128::from(absolute.nano)-i128::from(wall.nano);
+  if n<=0||cap.is_zero(){return Err(DeadlineFailure::Exceeded)}
+  let n=(n as u128).min(cap.as_nanos());
+  let secs=u64::try_from(n/1_000_000_000).map_err(|_|DeadlineFailure::Exceeded)?;
+  Ok(Duration::new(secs,(n%1_000_000_000) as u32))
+ }
+ fn start_bounded(start_wall:InstantValue,absolute:InstantValue,cap:Duration)->Result<Self,DeadlineFailure>{
+  let budget=Self::wall_budget(start_wall,absolute,cap)?;
+  let end=Instant::now().checked_add(budget).ok_or(DeadlineFailure::Exceeded)?;
   Ok(Self{start_wall,absolute,end})
  }
+ pub fn shorten_recovery_to(self,wall:InstantValue,upper:InstantValue)->Result<Self,DeadlineFailure>{
+  self.check(wall,None)?;upper.validate().map_err(|_|DeadlineFailure::ClockRegressed)?;
+  let absolute=self.absolute.min(upper);
+  let budget=Self::wall_budget(wall,absolute,self.end.saturating_duration_since(Instant::now()))?;
+  let end=Instant::now().checked_add(budget).ok_or(DeadlineFailure::Exceeded)?.min(self.end);
+  Ok(Self{start_wall:self.start_wall,absolute,end})
+ }
+ pub fn monotonic_end(self)->Instant{self.end}
+ pub fn remaining_monotonic(self)->Duration{self.end.saturating_duration_since(Instant::now())}
+ pub fn absolute_deadline(self)->InstantValue{self.absolute}
+ pub fn shorten_to(self,wall:InstantValue,upper:InstantValue)->Result<Self,DeadlineFailure>{self.check(wall,None)?;upper.validate().map_err(|_|DeadlineFailure::ClockRegressed)?;let cap=InstantValue{epoch_second:self.start_wall.epoch_second.checked_add(5).ok_or(DeadlineFailure::Exceeded)?,nano:self.start_wall.nano};let absolute=self.absolute.min(upper).min(cap);let n=(i128::from(absolute.epoch_second)-i128::from(wall.epoch_second))*1_000_000_000+i128::from(absolute.nano)-i128::from(wall.nano);if n<=0{return Err(DeadlineFailure::Exceeded)}let end=Instant::now().checked_add(Duration::from_nanos(n.min(5_000_000_000) as u64)).ok_or(DeadlineFailure::Exceeded)?.min(self.end);Ok(Self{start_wall:self.start_wall,absolute,end})}
  pub fn check(self,wall:InstantValue,observed:Option<InstantValue>)->Result<(),DeadlineFailure>{
   if wall.validate().is_err(){return Err(DeadlineFailure::ClockRegressed)}
   if Instant::now()>=self.end||wall>=self.absolute{return Err(DeadlineFailure::Exceeded)}
@@ -26,6 +50,17 @@ impl ReadDeadline{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[tokio::test]
+ async fn actual_recovery_bound_never_resets_or_widens_ordinary(){
+   let start=InstantValue{epoch_second:100,nano:0};let absolute=InstantValue{epoch_second:160,nano:0};
+   let ordinary=ReadDeadline::start(start,absolute).unwrap();
+   let recovery=ReadDeadline::start_recovery(start,absolute,Duration::from_secs(30)).unwrap();
+   assert!(ordinary.remaining_monotonic()<=Duration::from_secs(5));
+   assert!(recovery.remaining_monotonic()>Duration::from_secs(20));
+   let shortened=recovery.shorten_recovery_to(InstantValue{epoch_second:110,nano:0},InstantValue{epoch_second:120,nano:0}).unwrap();
+   assert!(shortened.monotonic_end()<=recovery.monotonic_end());assert!(shortened.remaining_monotonic()<=Duration::from_secs(10));
+   assert!(recovery.shorten_recovery_to(InstantValue{epoch_second:99,nano:0},absolute).is_err());
+ }
  #[tokio::test]
  async fn actual_late_ready_and_clock_regression_rejected(){
    let start=InstantValue{epoch_second:100,nano:0};
