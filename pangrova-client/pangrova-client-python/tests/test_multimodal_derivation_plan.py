@@ -17,6 +17,7 @@ try:
     from multimodal_derivation_plan import (
         RetainedMediaDerivationSource, RetainedMediaInputs, execute, plan, publish_verified_outputs,
         publish_stage_verified_outputs, publish_stage_verified_outputs_and_confirm, verify_against_full,
+        publish_paged_stage_verified_outputs_and_confirm,
     )
 finally:
     sys.path.remove(str(_examples))
@@ -311,6 +312,283 @@ class DerivationExecutionTest(unittest.TestCase):
         self.assertTrue(sql[0].startswith("CREATE TRAINING DATASET lake.training.samples VERSION 3 AS '"))
         self.assertIn("proof '' v1", sql[0])
         self.assertEqual(sql[1], "PUBLISH TRAINING DATASET lake.training.samples VERSION 3")
+
+    def test_three_format_paged_derived_stage_and_external_cas_tls(self):
+        from base64 import b64encode
+        from contextlib import closing
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import socket
+        import ssl
+        from threading import Thread
+        from urllib.parse import parse_qs, urlsplit
+        from pangrova import Client, ConnectionError
+        from pangrova.dataset import DatasetPhysicalRead, DatasetReadError, DatasetSourceVersion, SnapshotDatasetManifest
+        from pangrova.dataset_external_media import ExternalMediaMember, ExternalMediaPageSelection
+        from pangrova.dataset_media_declaration import build_media_declaration
+        from pangrova.dataset_physical import PhysicalDatasetCheckpoint
+        from pangrova.files import FileSpace
+        from pangrova.integrations import ApplicationCheckpoint, InputSelection, PhysicalInputShard, ReadBudget
+        from pangrova.integrations._output import StageOutputIntent, VerifiedStageArtifact
+        from pangrova.stage import StageSource
+        from stage_output_fixture import ExternalStageAuthorityFixture
+        from test_client import CoordinatorFixture
+
+        versions = self.source_versions(camera={"snapshot": "1"*64}, audio={"snapshot": "1"*64})
+        self.jobs = self.jobs | {f"output-{i:02}": recipe({"sample": "audio"}) for i in range(6)}
+        incremental, _ = self.compute(versions)
+        full, _ = self.compute(versions, full=True)
+        physical = DatasetPhysicalRead("source-occurrence-locator-v1", "5"*64, 8)
+        inputs = tuple(DatasetSourceVersion("lake.raw." + name, fmt, "3") for name, fmt in
+                       (("frames", "ICEBERG"), ("labels", "PAIMON"), ("telemetry", "LANCE")))
+        original = SnapshotDatasetManifest("lake", "training", "raw_frames", 1, "1"*64, "2"*64,
+                                           ("sample_id",), 4102444800000, inputs, physical)
+        source_members = tuple(ExternalMediaMember(f"clip-{i:02}", 0, 1, "a"*64, inputs[i % 2].source_id)
+                               for i in range(9))
+        original_pages = tuple(ExternalMediaPageSelection(original, "6"*64, source_members[i:i+8],
+                                    "dataset-proof-external-s3-v2", 9) for i in (0, 8))
+        shard = PhysicalInputShard(InputSelection(original, "PHYSICAL", original.columns,
+                                   ReadBudget(8, 4096, 4, 1, 10)), PhysicalDatasetCheckpoint("5"*64, "d"*64))
+        initial = ApplicationCheckpoint.begin(shard, "original-owner")
+        candidate = initial.next(replace(shard.start, confirmed_position=7, exhausted=True))
+        stage_id = "11111111-1111-1111-1111-111111111111"
+        target_id = "22222222-2222-2222-2222-222222222222"
+        space = FileSpace("stages", "lake", "data", "out")
+        raw = {row.job: row.payload for row in incremental.receipts}
+        artifacts = tuple(VerifiedStageArtifact(space, StageSource("outputs/" + row.job, "v-" + row.job,
+                                                                  len(row.payload)),
+                                                row.output_sha256, "application/octet-stream")
+                          for row in incremental.receipts)
+        intent = StageOutputIntent(candidate, incremental.candidate_sha256, stage_id, target_id, artifacts)
+        members = sorted([
+            {"memberId": row.job, "stageId": stage_id, "stageRevision": "2026-01-01T00:00:00Z",
+             "profileName": "owned", "profileIncarnation": "33333333-3333-3333-3333-333333333333",
+             "profileRevision": 1, "path": "outputs/" + row.job,
+             "object": {"provider": "S3", "scopeSha256": "4"*64, "objectKey": "owned/" + row.job,
+                        "versionId": "v-" + row.job, "sizeBytes": len(row.payload)},
+             "objectSha256": row.output_sha256, "offset": 0, "length": len(row.payload)}
+            for row in incremental.receipts], key=lambda member: member["memberId"])
+        declarations = tuple({"members": members[i:i+8]} for i in (0, 8))
+        with build_media_declaration(declarations) as prepared:
+            header = prepared.header
+        destination_source = DatasetSourceVersion("lake.raw.derived_labels", "ICEBERG", "6")
+        destination = SnapshotDatasetManifest("lake", "training", "labels", 3, "e"*64, "9"*64,
+                                              ("sample_id",), original.retention_until_epoch_ms,
+                                              (destination_source,))
+        output_root = "f"*64
+        definition = {"read_strategy": "SNAPSHOT",
+                      "source_snapshots": {destination_source.source_id: destination_source.snapshot},
+                      "source_query": "SELECT sample_id FROM lake.raw.derived_labels",
+                      "schema": {"sample_id": "BIGINT"}, "lineage": [destination_source.source_id],
+                      "retention_until_epoch_ms": original.retention_until_epoch_ms,
+                      "external_media": header,
+                      "external_media_derivation": {
+                          "original": {"catalog": original.catalog, "schema": original.schema,
+                                       "dataset": original.name, "version": original.version,
+                                       "manifestSha256": original.manifest_sha256, "mediaRootSha256": "6"*64},
+                          "supersedes": None, "programVersion": "fixture-1", "modelSha256": None,
+                          "outputDeclaration": header, "annotationApprovals": [{
+                              "annotationId": stage_id, "eventId": target_id, "annotationSha256": "8"*64}],
+                          "programSha256": "7"*64, "parametersSha256": incremental.candidate_sha256,
+                          "outputSchemaSha256": "9"*64}}
+        fixture = CoordinatorFixture()
+        fixture.state, fixture.drained = "FINISHED", True
+        stage_status = dict(importId=intent.request.import_id, state="PUBLISHED", requestedSources=len(artifacts),
+                            discoveredSources=len(artifacts), manifestSha256="b"*64,
+                            requestSha256=intent.request.request_sha256())
+        orig = "/v1/training-datasets/lake/training/raw_frames/versions/1"
+        out = "/v1/training-datasets/lake/training/labels/versions/3"
+        stage = "/v1/stage-imports/" + intent.request.import_id
+        state = {}
+
+        def manifest_wire(value):
+            body = dict(catalog=value.catalog, schema=value.schema, name=value.name, version=value.version,
+                        state="PUBLISHED", readStrategy="SNAPSHOT", readCapability="SNAPSHOT_SQL",
+                        manifestSha256=value.manifest_sha256, schemaSha256=value.schema_sha256,
+                        columns=list(value.columns), retentionUntilEpochMs=value.retention_until_epoch_ms,
+                        sourceVersions=[{"sourceId": item.source_id, "format": item.format,
+                                         "snapshot": item.snapshot} for item in value.source_versions])
+            if value.physical_read is not None:
+                body["physicalRead"] = {"contractVersion": physical.contract_version,
+                                        "planSha256": physical.plan_sha256, "maxPageRows": physical.max_page_rows}
+            return body
+
+        def media_page(dataset, root, roster, query):
+            page = int(query["page"][0])
+            assert query["manifestSha256"] == [dataset.manifest_sha256]
+            if page:
+                assert query["mediaRootSha256"] == [root]
+            return dict(manifestSha256=dataset.manifest_sha256, mediaRootSha256=root, page=page,
+                        nextPage=1 if page == 0 else None, proofFormat="dataset-proof-external-s3-v2",
+                        memberCount=9, members=roster[page*8:page*8+8])
+
+        def progress():
+            complete = state["published"]
+            return dict(header=header, declaredPages=len(state["declared"]),
+                        verifiedPages=2 if complete else 0, state="PUBLISHED" if complete else "DEFINED",
+                        authorityGeneration=1 if complete else 0, authorityCheckedPages=2 if complete else 0,
+                        qualityProofPages=0, qualityRequired=False, qualityScannedMembers=0,
+                        derivedAuthority=dict(generation=1 if complete else 0, inputPages=2, predecessorPages=0,
+                                              inputCheckedPages=2 if complete else 0, predecessorCheckedPages=0))
+
+        def response(method, raw_path, body):
+            parsed = urlsplit(raw_path)
+            path, query = parsed.path, parse_qs(parsed.query)
+            if path == orig:
+                return 200, manifest_wire(original)
+            if path == orig + "/external-media":
+                roster = [dict(memberId=m.member_id, offset=m.offset, length=m.length,
+                               objectSha256=m.object_sha256, sourceId=m.source_id) for m in source_members]
+                if state["mode"] == "wrong_input":
+                    roster[-1]["sourceId"] = inputs[-1].source_id
+                return 200, media_page(original, "6"*64, roster, query)
+            if path == stage:
+                return 200, stage_status
+            if path == stage + "/sources":
+                return 200, dict(status=stage_status, offset=0, nextOffset=None, sources=[
+                    dict(ordinal=i, phase="PUBLISHED", relativePath=item.source.relative_path,
+                         sourceSha256="c"*64, sizeBytes=item.source.size_bytes, contentSha256=item.content_sha256,
+                         mimeType=item.mime_type, discoveryFailureCode=None) for i, item in enumerate(intent.artifacts)])
+            if path == "/v1/query/submit":
+                if body["query"].startswith("CREATE"):
+                    state["creates"] += 1
+                    if state["mode"] == "lost_create":
+                        return None, None
+                else:
+                    assert len(state["declared"]) == 2
+                    state["publishes"] += 1
+                    state["published"] = True
+                    if state["mode"] == "lost_publish":
+                        return None, None
+                return 200, fixture.receipt(body)
+            if path.endswith("/state"):
+                return 200, fixture.status()
+            if path == out + "/external-media/declaration":
+                state["observes"] += 1
+                return 200, progress()
+            if path.startswith(out + "/external-media/declaration/"):
+                ordinal = int(path.rsplit("/", 1)[-1])
+                assert method == "PUT" and ordinal == len(state["declared"])
+                assert body["declaration"] == declarations[ordinal]
+                state["declared"].append(ordinal)
+                if state["mode"] == "lost_page":
+                    return None, None
+                return 200, header
+            if path == out:
+                assert state["published"]
+                return 200, manifest_wire(destination)
+            if path == out + "/external-media":
+                roster = [{k: item[k] for k in ("memberId", "offset", "length", "objectSha256")} for item in members]
+                return 200, media_page(destination, output_root, roster, query)
+            if path == out + "/external-media/window":
+                data = raw[body["memberId"]][body["offset"]:body["offset"]+body["length"]]
+                if state["mode"] == "bad_output":
+                    data = bytes([data[0] ^ 1]) + data[1:]
+                return 200, dict(manifestSha256=destination.manifest_sha256, mediaRootSha256=output_root,
+                                 memberId=body["memberId"], offset=body["offset"],
+                                 data=b64encode(data).decode(), windowSha256=hashlib.sha256(data).hexdigest())
+            return 404, {"message": "Unexpected fixture route"}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def handle_wire(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                status, payload = response(self.command, self.path, json.loads(body) if body else None)
+                if status is None:
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_PUT = handle_wire
+
+        class Owner(ExternalStageAuthorityFixture):
+            def reserve_paged_publication(self, previous, exact, proposal):
+                with closing(sqlite3.connect(self.path)) as con, con:
+                    con.execute("BEGIN IMMEDIATE")
+                    if self._owned(con, previous) != self._wire(exact):
+                        raise DatasetReadError("Original application attempt changed")
+                    con.execute("CREATE TABLE IF NOT EXISTS proposal (slot INTEGER PRIMARY KEY, digest TEXT)")
+                    return con.execute("INSERT OR IGNORE INTO proposal VALUES (1,?)", (proposal,)).rowcount == 1
+
+            def commit_verified_paged_stage_output(self, previous, updated, exact, status, retained, proposal):
+                with closing(sqlite3.connect(self.path)) as con, con:
+                    con.execute("BEGIN IMMEDIATE")
+                    if self._owned(con, previous) != self._wire(exact):
+                        raise DatasetReadError("Original application attempt changed")
+                    assert all(page.dataset == destination for page in retained)
+                    assert con.execute("SELECT digest FROM proposal WHERE slot=1").fetchone() == (proposal,)
+                    con.execute("CREATE TABLE result (key TEXT, stage TEXT, manifest TEXT, root TEXT)")
+                    con.execute("INSERT INTO result VALUES (?,?,?,?)",
+                                (updated.output_key, status.manifest_sha256, destination.manifest_sha256,
+                                 retained[0].media_root_sha256))
+                    if state["mode"] == "unknown_cas_no_commit":
+                        raise IOError("application CAS failed")
+                    assert con.execute("UPDATE original_application SET checkpoint=?, pending=NULL "
+                                       "WHERE checkpoint=? AND pending=?",
+                                       (updated.wire(), previous.wire(), self._wire(exact))).rowcount == 1
+                if state["mode"] == "unknown_cas_committed":
+                    raise IOError("application CAS reply lost")
+                return updated
+
+        tls = _examples.parents[1] / "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls"
+        cert, key = str(tls / "localhost-cert.pem"), str(tls / "localhost-key.pem")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            with Client(f"https://localhost:{server.server_port}", token="fixture", ca_file=cert,
+                        query_timeout=5, max_retries=0) as client:
+                for mode in ("wrong_input", "lost_create", "lost_page", "lost_publish", "bad_output",
+                             "unknown_cas_no_commit", "unknown_cas_committed", "positive"):
+                    with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                        state.clear()
+                        state.update(mode=mode, creates=0, publishes=0, declared=[], observes=0, published=False)
+                        owner = Owner(Path(directory) / "app.db")
+                        owner.enroll(initial)
+                        owner.reserve_stage_output(initial, intent)
+
+                        def call():
+                            return publish_paged_stage_verified_outputs_and_confirm(
+                                client, "lake.training.labels", 3, definition, declarations, incremental, full,
+                                source_shard=shard, original_pages=original_pages, stage_intent=intent,
+                                authority=owner, previous=initial)
+
+                        if mode == "positive":
+                            result, retained, confirmed = call()
+                            self.assertEqual(result, incremental)
+                            self.assertEqual(confirmed, candidate)
+                            self.assertEqual(len(retained), 2)
+                            self.assertEqual(state["declared"], [0, 1])
+                        else:
+                            with self.assertRaises((ValueError, ConnectionError, IOError, DatasetReadError)):
+                                call()
+                            if mode.startswith("lost_"):
+                                self.assertGreaterEqual(state["observes"], 1)
+                                counts = state["creates"], state["publishes"], len(state["declared"])
+                                with self.assertRaisesRegex(ValueError, "already attempted"):
+                                    call()
+                                self.assertEqual(counts, (state["creates"], state["publishes"], len(state["declared"])))
+                        with sqlite3.connect(owner.path) as con:
+                            checkpoint = con.execute("SELECT checkpoint FROM original_application").fetchone()[0]
+                            self.assertEqual(checkpoint, candidate.wire() if mode in
+                                             ("positive", "unknown_cas_committed") else initial.wire())
+                            exists = con.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='result'").fetchone()[0]
+                            self.assertEqual(exists, int(mode in ("positive", "unknown_cas_committed")))
+                        self.assertEqual(state["creates"], int(mode != "wrong_input"))
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
 
     def test_positive_ordinary_stage_receipts_join_exact_original_derivation_only(self):
         from base64 import b64encode

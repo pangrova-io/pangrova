@@ -401,6 +401,46 @@ def _ordinary_destination_identity(definition):
     return sources, frozenset(schema), retention
 
 
+def _original_stage_members(members, stage_intent):
+    from pangrova.dataset_external_media import ExternalMediaMember
+    from pangrova.dataset_media_declaration import canonical_declaration
+
+    by_path = {item.source.relative_path: item for item in stage_intent.artifacts}
+    if len(by_path) != len(members) or not 1 <= len(by_path) <= 128:
+        raise ValueError("Stage receipts must cover each ordinary derived media member exactly once")
+    used, physical, scopes, output_members = set(), set(), set(), []
+    for member in members:
+        # Retain the original canonical declaration contract and its strict
+        # per-member limits. Provider scope/Stage-to-object mapping itself is
+        # verified by the existing Coordinator/Worker, never client-imputed.
+        canonical_declaration({"members": [member]})
+        path = member["path"]
+        artifact = by_path.get(path)
+        obj = member["object"]
+        alias = (obj["provider"], obj["scopeSha256"], obj["objectKey"], obj["versionId"])
+        scopes.add((member["stageId"], member["stageRevision"], member["profileName"],
+                    member["profileIncarnation"], member["profileRevision"],
+                    obj["provider"], obj["scopeSha256"]))
+        if (artifact is None or path in used or alias in physical
+                or member["stageId"] != stage_intent.stage_id
+                or obj["versionId"] != artifact.source.immutable_version_id
+                or obj["sizeBytes"] != artifact.source.size_bytes or not artifact.source.size_bytes
+                or member["objectSha256"] != artifact.content_sha256
+                or member["offset"] != 0 or member["length"] != artifact.source.size_bytes):
+            raise ValueError("Prepared ordinary derived artifact differs from the exact original Stage receipt")
+        used.add(path)
+        physical.add(alias)
+        output_members.append(ExternalMediaMember(member["memberId"], member["offset"],
+                                                member["length"], member["objectSha256"]))
+    if len(scopes) != 1 or used != set(by_path):
+        raise ValueError("All derived artifacts must share one exact original Stage/profile scope")
+    output_members = tuple(sorted(output_members, key=lambda member: member.member_id.encode("utf-8")))
+    if sum(member.length for member in output_members) > _MAX_BYTE_BUDGET:
+        raise ValueError("Ordinary derived output exceeds the bounded original application work budget")
+
+    return output_members
+
+
 def publish_stage_verified_outputs(client, qualified_name, version, definition, incremental, independent_full,
                                    *, source_shard, original_media, stage_intent, verification_timeout=60):
     """Join known positive ordinary Stage receipts to the existing derivation publication.
@@ -412,9 +452,7 @@ def publish_stage_verified_outputs(client, qualified_name, version, definition, 
     """
     from pangrova.dataset import SnapshotDatasetManifest
     from pangrova.dataset_client import get_snapshot_dataset_manifest
-    from pangrova.dataset_external_media import (ExternalMediaManifest, ExternalMediaMember,
-                                                  read_external_media_window)
-    from pangrova.dataset_media_declaration import canonical_declaration
+    from pangrova.dataset_external_media import ExternalMediaManifest, read_external_media_window
     from pangrova.integrations import PhysicalInputShard, StageOutputIntent, require_published_stage_output
     from pangrova.stage import StageClient
 
@@ -450,38 +488,7 @@ def publish_stage_verified_outputs(client, qualified_name, version, definition, 
             or stage_intent.transform_sha256 != accepted.candidate_sha256):
         raise ValueError("Original input shard, lineage or verified transform differs from Stage output intent")
 
-    by_path = {item.source.relative_path: item for item in stage_intent.artifacts}
-    if len(by_path) != len(declaration["members"]) or not 1 <= len(by_path) <= 128:
-        raise ValueError("Stage receipts must cover each ordinary derived media member exactly once")
-    used, physical, scopes, output_members = set(), set(), set(), []
-    for member in declaration["members"]:
-        # Retain the original canonical declaration contract and its strict
-        # per-member limits. Provider scope/Stage-to-object mapping itself is
-        # verified by the existing Coordinator/Worker, never client-imputed.
-        canonical_declaration({"members": [member]})
-        path = member["path"]
-        artifact = by_path.get(path)
-        obj = member["object"]
-        alias = (obj["provider"], obj["scopeSha256"], obj["objectKey"], obj["versionId"])
-        scopes.add((member["stageId"], member["stageRevision"], member["profileName"],
-                    member["profileIncarnation"], member["profileRevision"],
-                    obj["provider"], obj["scopeSha256"]))
-        if (artifact is None or path in used or alias in physical
-                or member["stageId"] != stage_intent.stage_id
-                or obj["versionId"] != artifact.source.immutable_version_id
-                or obj["sizeBytes"] != artifact.source.size_bytes or not artifact.source.size_bytes
-                or member["objectSha256"] != artifact.content_sha256
-                or member["offset"] != 0 or member["length"] != artifact.source.size_bytes):
-            raise ValueError("Prepared ordinary derived artifact differs from the exact original Stage receipt")
-        used.add(path)
-        physical.add(alias)
-        output_members.append(ExternalMediaMember(member["memberId"], member["offset"],
-                                                member["length"], member["objectSha256"]))
-    if len(scopes) != 1 or used != set(by_path):
-        raise ValueError("All derived artifacts must share one exact original Stage/profile scope")
-    output_members = tuple(sorted(output_members, key=lambda member: member.member_id.encode("utf-8")))
-    if sum(member.length for member in output_members) > _MAX_BYTE_BUDGET:
-        raise ValueError("Ordinary derived output exceeds the bounded original application work budget")
+    output_members = _original_stage_members(declaration["members"], stage_intent)
 
     current = get_snapshot_dataset_manifest(client, dataset.catalog, dataset.schema, dataset.name, dataset.version)
     if current != dataset:
@@ -564,6 +571,221 @@ def publish_stage_verified_outputs_and_confirm(
     confirmed = checkpoint_store.confirm_stage_output(
         previous, StageClient(client), stage_intent,
         lambda connection, output_key, status: write(connection, output_key, status, retained))
+    return accepted, retained, confirmed
+
+
+def _paged_media_readback(client, dataset, expected, root, remaining):
+    """Compare each canonical page under current authority, never flatten a grant."""
+    from pangrova.dataset_external_media import iter_external_media_selections
+
+    pages = []
+    count = sum(len(page) for page in expected)
+    with closing(iter_external_media_selections(client, dataset, timeout=remaining())) as stream:
+        for ordinal, page in enumerate(stream):
+            if (ordinal >= len(expected) or page.proof_format != "dataset-proof-external-s3-v2"
+                    or page.member_count != count or page.members != expected[ordinal]
+                    or (root is not None and page.media_root_sha256 != root)):
+                raise ValueError("Current paged media proof differs from the exact frozen roster")
+            root = page.media_root_sha256
+            pages.append(page)
+    if len(pages) != len(expected):
+        raise ValueError("Current paged media proof is incomplete")
+    return tuple(pages)
+
+
+def publish_paged_stage_verified_outputs(
+        client, qualified_name, version, definition, declaration_pages, incremental, independent_full, *,
+        source_shard, original_pages, stage_intent, reserve_publication, verification_timeout=60):
+    """Publish one ordinary paged three-format derivation through the original owner.
+
+    The caller supplies bounded exact protected source-page observations and the
+    already-acknowledged output Stage intent. No Stage, approval, or Dataset
+    write authority is created here. reserve_publication must atomically record
+    the exact application-owned proposal before its first CREATE and return
+    True only for that first attempt. Any uncertain mutation stops the operation;
+    declaration progress alone cannot identify the full normalized SQL proposal.
+    """
+    from pangrova.dataset import SnapshotDatasetManifest
+    from pangrova.dataset_client import get_snapshot_dataset_manifest
+    from pangrova.dataset_external_media import ExternalMediaPageSelection, read_external_media_window
+    from pangrova.dataset_media_declaration import (append_media_declaration, build_media_declaration,
+                                                    canonical_declaration, publish_paged_media)
+    from pangrova.integrations import PhysicalInputShard, StageOutputIntent, require_published_stage_output
+    from pangrova.stage import StageClient
+
+    if (type(verification_timeout) not in (int, float) or not isfinite(verification_timeout)
+            or not 0 < verification_timeout <= 600):
+        raise ValueError("Explicit bounded derived output readback timeout required")
+    if (not callable(reserve_publication)
+            or not isinstance(source_shard, PhysicalInputShard) or not isinstance(stage_intent, StageOutputIntent)
+            or not isinstance(source_shard.selection.manifest, SnapshotDatasetManifest)
+            or type(original_pages) is not tuple or not 1 <= len(original_pages) <= 16
+            or any(not isinstance(page, ExternalMediaPageSelection) for page in original_pages)
+            or type(declaration_pages) is not tuple or not 1 <= len(declaration_pages) <= 16):
+        raise ValueError("Only bounded exact physical input and ordinary paged declarations are admitted")
+    dataset = source_shard.selection.manifest
+    input_root = original_pages[0].media_root_sha256
+    input_count = sum(len(page.members) for page in original_pages)
+    if (len(dataset.source_versions) != 3
+            or {source.format for source in dataset.source_versions} != {"ICEBERG", "PAIMON", "LANCE"}
+            or any(page.dataset != dataset or page.media_root_sha256 != input_root
+                   or page.proof_format != "dataset-proof-external-s3-v2" or page.member_count != input_count
+                   for page in original_pages)
+            or len({member.member_id for page in original_pages for member in page.members}) != input_count):
+        raise ValueError("Exact original ordinary three-format paged input is required")
+    if type(definition) is not dict:
+        raise ValueError("Prepared ordinary derived Dataset definition required")
+    encoded = json.dumps(definition, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
+    if len(encoded.encode("utf-8")) > 1024 * 1024:
+        raise ValueError("Derived definition exceeds the original Coordinator declaration limit")
+    frozen = json.loads(encoded)
+    recipe = frozen.get("external_media_derivation")
+    header = frozen.get("external_media")
+    if (type(header) is not dict or type(recipe) is not dict
+            or set(recipe) != {"original", "supersedes", "programVersion", "programSha256", "parametersSha256",
+                               "modelSha256", "outputSchemaSha256", "annotationApprovals", "outputDeclaration"}
+            or recipe["modelSha256"] is not None or recipe["supersedes"] is not None
+            or recipe["outputDeclaration"] != header
+            or frozen.get("read_strategy") != "SNAPSHOT"):
+        raise ValueError("Only the original one-level ordinary paged derivation recipe is admitted")
+    target_sources, target_columns, retention = _ordinary_destination_identity(frozen)
+    if set(target_sources) & {source.source_id for source in dataset.source_versions}:
+        raise ValueError("Derived output must use an independent retained destination table")
+    original = recipe["original"]
+    if (type(original) is not dict or original != {
+            "catalog": dataset.catalog, "schema": dataset.schema, "dataset": dataset.name,
+            "version": dataset.version, "manifestSha256": dataset.manifest_sha256,
+            "mediaRootSha256": input_root}):
+        raise ValueError("Original paged derivation lineage differs from the exact input")
+
+    # Use the original bounded execution/roster verifier for both declaration
+    # layouts. The temporary inline view below is never sent to the server.
+    declarations = tuple(json.loads(canonical_declaration(page)) for page in declaration_pages)
+    if any(set(page) != {"members"} for page in declarations):
+        raise ValueError("No managed publication or multi-source output association is qualified here")
+    members = [member for page in declarations for member in page["members"]]
+    inline = {**frozen, "external_media": {"members": members},
+              "external_media_derivation": {**recipe, "outputMembers":
+                  {member["memberId"]: member["objectSha256"] for member in members}}}
+    accepted, _, _ = _prepare_publication(qualified_name, version, inline, incremental, independent_full)
+    stage_intent.candidate.require_shard(source_shard)
+    if (accepted.input_manifests != frozenset({dataset.manifest_sha256})
+            or stage_intent.transform_sha256 != accepted.candidate_sha256):
+        raise ValueError("Original paged lineage or verified transform differs from Stage output intent")
+    output_members = _original_stage_members(members, stage_intent)
+    expected_output = tuple(output_members[i:i + 8] for i in range(0, len(output_members), 8))
+    deadline = monotonic() + verification_timeout
+
+    def remaining():
+        result = deadline - monotonic()
+        if result <= 0:
+            raise TimeoutError("Paged derived readback deadline exceeded")
+        return result
+
+    destination = tuple(qualified_name.split("."))
+    with build_media_declaration(declarations) as prepared:
+        if prepared.header != header:
+            raise ValueError("Prepared paged declaration differs from its original root")
+        current = get_snapshot_dataset_manifest(client, dataset.catalog, dataset.schema, dataset.name, dataset.version)
+        if current != dataset:
+            raise ValueError("Current source differs from the exact original paged input")
+        expected_input = tuple(page.members for page in original_pages)
+        if _paged_media_readback(client, current, expected_input, input_root, remaining) != original_pages:
+            raise ValueError("Current original paged media differs from its qualified input")
+        require_published_stage_output(StageClient(client), stage_intent)
+        release = _digest({"name": qualified_name, "version": version, "prepared_definition": encoded})
+        payload = encoded.replace("'", "''")
+        if reserve_publication(release) is not True:
+            raise ValueError("Original Dataset proposal already attempted; inspect only its durable receipt")
+        try:
+            client.execute_update(
+                f"CREATE TRAINING DATASET {qualified_name} VERSION {version} AS '{payload}'",
+                idempotency_key=f"derive-create-{release}", timeout=remaining())
+            for ordinal, declaration, siblings in prepared.pages():
+                append_media_declaration(client, *destination, version, header, ordinal, declaration, siblings,
+                                         timeout=remaining())
+            progress = publish_paged_media(client, *destination, version, header, timeout=remaining())
+        except Exception:
+            # No repeat mutation. Current public progress reveals the exact
+            # root/count, but not the complete normalized SQL recipe. It is
+            # deliberately not treated as proof that an uncertain CREATE ran.
+            try:
+                from pangrova.dataset_client import _version_path
+                client._request_json("GET", _version_path(*destination, version) + "/external-media/declaration",
+                                     timeout=remaining(), response_limit=8192)
+            except Exception:
+                pass
+            raise
+        if (progress["qualityRequired"] or progress["authorityCheckedPages"] != len(expected_output)
+                or progress["derivedAuthority"]["inputPages"] != len(original_pages)
+                or progress["derivedAuthority"]["predecessorPages"] != 0):
+            raise ValueError("Original published paged proof differs from the qualified ordinary derivation")
+    output = get_snapshot_dataset_manifest(client, *destination, version)
+    if (output.schema_sha256 != recipe["outputSchemaSha256"] or frozenset(output.columns) != target_columns
+            or {source.source_id: source.snapshot for source in output.source_versions} != target_sources
+            or len(output.source_versions) != 1 or output.source_versions[0].format != "ICEBERG"
+            or output.retention_until_epoch_ms != retention):
+        raise ValueError("Current paged output differs from the exact independent Iceberg destination")
+    retained = _paged_media_readback(client, output, expected_output, None, remaining)
+    for page in retained:
+        for member in page.members:
+            digest = hashlib.sha256()
+            for offset in range(0, member.length, 65536):
+                digest.update(read_external_media_window(client, page, member.member_id, offset=offset,
+                                                        length=min(65536, member.length - offset),
+                                                        timeout=remaining()))
+            if digest.hexdigest() != member.object_sha256:
+                raise ValueError("Protected paged derived bytes differ from exact verified output")
+    if _paged_media_readback(client, output, expected_output, retained[0].media_root_sha256, remaining) != retained:
+        raise ValueError("Current paged output authority changed before confirmation")
+    remaining()
+    return accepted, retained
+
+
+def publish_paged_stage_verified_outputs_and_confirm(
+        client, qualified_name, version, definition, declaration_pages, incremental, independent_full, *,
+        source_shard, original_pages, stage_intent, authority, previous, verification_timeout=60):
+    """Join fresh paged readback to one original external application Stage CAS.
+
+    The same authority's commit_verified_paged_stage_output is its original atomic transaction,
+    including its derived Dataset receipt and candidate cursor. Its prior
+    reserve_paged_publication atomically freezes one exact proposal before SQL.
+    It must compare previous and the saved intent and proposal and return the exact committed candidate. No
+    independent cursor or retry after an unknown CAS is permitted.
+    """
+    from pangrova.integrations import ApplicationCheckpoint, confirm_stage_output_with_authority
+    from pangrova.stage import StageClient
+
+    if (not isinstance(previous, ApplicationCheckpoint)
+            or not callable(getattr(authority, "pending_stage_output", None))
+            or not callable(getattr(authority, "commit_verified_paged_stage_output", None))
+            or not callable(getattr(authority, "reserve_paged_publication", None))):
+        raise ValueError("Original external application confirmation owner required")
+    previous.require_shard(source_shard)
+    if authority.pending_stage_output(previous) != stage_intent:
+        raise ValueError("Exact original durable Stage attempt required before paged publication")
+    proposal = None
+
+    def reserve(release):
+        nonlocal proposal
+        if authority.reserve_paged_publication(previous, stage_intent, release) is not True:
+            return False
+        proposal = release
+        return True
+
+    accepted, retained = publish_paged_stage_verified_outputs(
+        client, qualified_name, version, definition, declaration_pages, incremental, independent_full,
+        source_shard=source_shard, original_pages=original_pages, stage_intent=stage_intent,
+        reserve_publication=reserve, verification_timeout=verification_timeout)
+
+    class Confirmation:
+        def pending_stage_output(self, original):
+            return authority.pending_stage_output(original)
+
+        def commit_verified_stage_output(self, original, candidate, exact, status):
+            return authority.commit_verified_paged_stage_output(original, candidate, exact, status, retained, proposal)
+
+    confirmed = confirm_stage_output_with_authority(Confirmation(), previous, StageClient(client), stage_intent)
     return accepted, retained, confirmed
 
 
