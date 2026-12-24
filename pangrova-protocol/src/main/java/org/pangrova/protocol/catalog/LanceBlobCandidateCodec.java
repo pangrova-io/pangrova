@@ -412,6 +412,10 @@ public final class LanceBlobCandidateCodec {
                     "SDK candidate observation differs from its original retained selection");
         }
         requireOriginalFieldRows(inventory, result);
+        if (selection.hasAppendBase() && selection.getAppendBase().hasFieldSegmentSeal()
+                && !result.getFieldRows(0).hasSegmentSeal()) {
+            throw new IllegalArgumentException("Blob APPEND cannot omit its inherited segment commitment");
+        }
         return result;
     }
 

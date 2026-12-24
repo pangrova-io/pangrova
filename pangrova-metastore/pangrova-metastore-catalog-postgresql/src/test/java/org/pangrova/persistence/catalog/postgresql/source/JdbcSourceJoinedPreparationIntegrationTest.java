@@ -829,6 +829,18 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .setPhysicalSchemaSha256(inventory.getPhysicalSchemaSha256())
                 .setSemanticSchemaSha256(inventory.getSemanticSchemaSha256())
                 .setRows(inventory.getRows()).addFieldRows(fieldRows).build();
+        if (selection.wireSelection().hasAppendBase()
+                && selection.wireSelection().getAppendBase().hasFieldSegmentSeal()) {
+            var dropped = actual.toBuilder().setFieldRows(0,
+                    actual.getFieldRows(0).toBuilder().clearSegmentSeal()).build();
+            assertThatThrownBy(() -> authority.observeBlobCandidate(reservation, observer.invocation(),
+                    original, dropped.toByteArray())).isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cannot omit its inherited segment commitment");
+            assertThat(authority.reopenBlobCandidate(reservation)).isEmpty();
+            try (var connection = fixture.source().getConnection()) {
+                assertThat(JdbcLanceBlobStages.originalReadersJoined(connection, reservation)).isFalse();
+            }
+        }
         var observed = authority.observeBlobCandidate(reservation, observer.invocation(),
                 original, actual.toByteArray());
         assertThat(observed.candidate()).isEqualTo(candidate);
