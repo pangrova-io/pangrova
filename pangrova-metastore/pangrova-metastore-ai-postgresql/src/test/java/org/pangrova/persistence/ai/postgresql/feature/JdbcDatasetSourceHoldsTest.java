@@ -280,7 +280,20 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         verifyMultiSourceDerivedWitness(MigratedPostgres.create());
     }
 
+    @Test
+    void threeSourceDerivedWitnessSealsAndReopensItsOwnOutput() throws SQLException {
+        verifyThreeSourceDerivedWitness(MigratedPostgres.create());
+    }
+
+    static void verifyThreeSourceDerivedWitness(DataSource db) throws SQLException {
+        verifyMultiSourceDerivedWitness(db, true);
+    }
+
     static void verifyMultiSourceDerivedWitness(DataSource db) throws SQLException {
+        verifyMultiSourceDerivedWitness(db, false);
+    }
+
+    private static void verifyMultiSourceDerivedWitness(DataSource db, boolean threeSources) throws SQLException {
         var first = new Source("cat.raw.a", "4", "ICEBERG", "uuid-a", "s3://bucket/a", "schema-a");
         var second = new Source("cat.raw.b", "7", "LANCE", "uuid-b", "s3://bucket/b", "schema-b");
         var members = java.util.stream.IntStream.range(0, 9).mapToObj(i -> {
@@ -288,11 +301,13 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
             return new DatasetExternalMediaManifest.DeclaredMember("sample-" + i, java.util.UUID.randomUUID(),
                     NOW, "media", java.util.UUID.randomUUID(), 1, "witness-" + i, object, SHA, 0, 10);
         }).toList();
-        // The second source contributes labels but no Stage members. Its
-        // exact original hold and SELECT obligation must still be enrolled.
-        var pages = pagedMedia(members, first.id(), first.id());
+        // The third source (or second in the original fixture) contributes labels
+        // but no Stage members. Its original hold and SELECT remain enrolled.
+        var third = new Source("cat.raw.c", "9", "ICEBERG", "uuid-c", "s3://bucket/c", "schema-c");
+        var sources = threeSources ? List.of(first, second, third) : List.of(first, second);
+        var pages = pagedMedia(members, first.id(), threeSources ? second.id() : first.id());
         var store = store(db);
-        var enrolled = enrollPagedMedia(store, "multi_ancestor_input", first, second, pages.header());
+        var enrolled = enrollPagedMedia(store, "multi_ancestor_input", sources, pages.header());
         var key = enrolled.definition().key();
         for (var page : pages.pages()) {
             store.appendMediaDeclarationPage(key, enrolled.logical().definitionSha256(), "owner", page, NOW);
@@ -302,6 +317,11 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         assertThatThrownBy(() -> store.nextPagedMediaProof(key, enrolled.intent(), NOW))
                 .hasMessageContaining("retained");
         store.confirmSourceHold(key, enrolled.intent(), enrolled.holds().get(1), ignored -> {}, NOW);
+        if (threeSources) {
+            assertThatThrownBy(() -> store.nextPagedMediaProof(key, enrolled.intent(), NOW))
+                    .hasMessageContaining("retained");
+            store.confirmSourceHold(key, enrolled.intent(), enrolled.holds().get(2), ignored -> {}, NOW);
+        }
         String manifest = TrainingDatasetLifecycleStore.publishedVectorManifest(
                 enrolled.definition(), enrolled.logical(), enrolled.intent(),
                 DeferredAuthorizationScopeCodec.sha256(enrolled.intent().authorizationScope()), enrolled.holds());
@@ -319,7 +339,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         }
         store.markPagedSnapshotPublished(key, publication, enrolled.intent(), witness, NOW);
         assertThat(store.sourceHolds(key)).extracting(status -> status.hold().source().id())
-                .containsExactly(first.id(), second.id());
+                .containsExactlyElementsOf(sources.stream().map(Source::id).toList());
         JdbcDatasetPagedMediaDeclarationTest.verifyOriginalMultiSourceWitness(
                 db, key, enrolled.logical(), publication, NOW);
     }
@@ -352,28 +372,50 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
 
     private static EnrolledPagedMedia enrollPagedMedia(JdbcTrainingDatasetLifecycleStore store, String name,
             Source first, Source second, DatasetMediaPageDeclaration.Header header) {
+        return enrollPagedMedia(store, name, List.of(first, second), header);
+    }
+
+    private static EnrolledPagedMedia enrollPagedMedia(JdbcTrainingDatasetLifecycleStore store, String name,
+            List<Source> sources, DatasetMediaPageDeclaration.Header header) {
         var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", name), 1);
+        var first = sources.get(0);
         var definition = mediaDefinition(key, first);
-        var a = new DatasetSourceHold(first, SHA, "manifest-a", definition.pinOwner());
-        var b = secondary(definition, second);
-        var old = catalog(key, first, second);
+        var holds = new java.util.ArrayList<DatasetSourceHold>();
+        holds.add(new DatasetSourceHold(first, SHA, "manifest-a", definition.pinOwner()));
+        sources.subList(1, sources.size()).forEach(source -> holds.add(secondary(definition, source)));
+        var old = catalog(key, first, sources.get(1));
         var mapper = org.pangrova.common.json.JsonMapperFactory.shared();
         var document = (com.fasterxml.jackson.databind.node.ObjectNode)
                 org.pangrova.common.json.CanonicalJsonMapper.readValueUnchecked(
                         old.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
         document.put("read_strategy", "SNAPSHOT");
-        document.put("source_query", "SELECT id AS label FROM cat.raw.a UNION ALL SELECT id FROM cat.raw.b");
-        document.putArray("lineage").add(first.id()).add(second.id());
+        document.put("source_query", sources.stream().map(source -> "SELECT id AS label FROM " + source.id())
+                .collect(java.util.stream.Collectors.joining(" UNION ALL ")));
+        var snapshots = document.putObject("source_snapshots");
+        var lineage = document.putArray("lineage");
+        sources.forEach(source -> {
+            snapshots.put(source.id(), source.snapshot());
+            lineage.add(source.id());
+        });
+        var sourceSnapshots = sources.stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                Source::id, Source::snapshot));
+        old = new TrainingDatasetVersion(old.id(), old.version(), old.ownerPrincipal(), sourceSnapshots,
+                old.featureVersions(), old.labelColumn(), old.normalizedPlan(), old.normalizedPlanSha256(),
+                old.splitKind(), old.splitSeed(), old.splitSpecJson(), old.schemaJson(), lineage.toString(),
+                old.definitionJson(), old.definitionSha256(), NOW);
         document.set("external_media", mapper.valueToTree(header));
         document.set("source_consistency", org.pangrova.ai.control.feature.DatasetSourceConsistencyEvidence.reference(
                 document.path("source_snapshots"), SHA));
         var logical = mediaLogical(old, document);
         var target = new TablePermission(new QualifiedTableName("lake", "ml", name), Set.of(),
                 Privilege.ALTER, AuthorizedReadMode.NONE, PolicySnapshot.empty());
-        var scope = new DeferredAuthorizationScope(List.of(select("a"), select("b"), target), Optional.empty());
+        var permissions = new java.util.ArrayList<TablePermission>();
+        sources.forEach(source -> permissions.add(select(source.id().substring("cat.raw.".length()))));
+        permissions.add(target);
+        var scope = new DeferredAuthorizationScope(permissions, Optional.empty());
         var intent = new Intent("owner", scope);
-        store.createWithSources(logical, definition, List.of(a, b), false, NOW);
-        return new EnrolledPagedMedia(definition, logical, intent, List.of(a, b));
+        store.createWithSources(logical, definition, holds, false, NOW);
+        return new EnrolledPagedMedia(definition, logical, intent, List.copyOf(holds));
     }
 
     /** Independently exercises the same original trigger, bypassing Java's application guard. */

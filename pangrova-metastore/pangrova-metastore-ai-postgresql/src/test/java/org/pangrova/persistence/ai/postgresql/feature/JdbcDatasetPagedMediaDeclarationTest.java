@@ -1690,6 +1690,35 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         assertThat(complete.complete()).isTrue();
         assertThat(reopened.externalMediaPage(targetKey, 0)).isEmpty();
         assertThat(reopened.find(targetKey).orElseThrow().state()).isEqualTo(TrainingDatasetState.PUBLISHING);
+        // The existing internal output owner has its own independent root and
+        // output hold; the complete input vector cannot replace its proof.
+        var outputProof = provePagedDerivedFixture(reopened, target, output, false);
+        assertThatThrownBy(() -> reopened.markPagedDerivedSnapshotPublished(
+                targetKey, target.publication(), target.intent(), outputProof, null, now))
+                .hasMessageContaining("multi-source association cohort");
+        assertThatThrownBy(() -> reopened.markPagedDerivedSnapshotPublished(
+                targetKey, target.publication(), target.intent(), outputProof, initial, now))
+                .hasMessageContaining("current paged source authorities");
+        assertThat(reopened.externalMediaPage(targetKey, 0)).isEmpty();
+        var published = reopened.markPagedDerivedSnapshotPublished(targetKey, target.publication(), target.intent(),
+                outputProof, complete, now);
+        assertThat(published.state()).isEqualTo(TrainingDatasetState.PUBLISHED);
+        var finalStore = JdbcDatasetReadBatchLookupTest.store(db);
+        assertThat(finalStore.sourceHolds(targetKey)).hasSize(1);
+        assertThat(finalStore.sourceHolds(sourceKey)).hasSize(logical.sourceSnapshots().size());
+        String outputRoot = finalStore.externalMediaPage(targetKey, 0).orElseThrow().rootSha256();
+        assertThat(outputRoot).isNotEqualTo(root);
+        for (var originalPage : output.pages()) {
+            assertThat(finalStore.externalMediaDeclarationPage(targetKey, originalPage.ordinal())).contains(originalPage);
+            var actual = finalStore.externalMediaPage(targetKey, originalPage.ordinal()).orElseThrow();
+            assertThat(actual.rootSha256()).isEqualTo(outputRoot);
+            assertThat(actual.definitionSha256()).isEqualTo(target.logical().definitionSha256());
+            originalPage.declaration().require(new DatasetExternalMediaManifest(
+                    target.logical().definitionSha256(), actual.retainThrough(), actual.members()));
+        }
+        assertThat(finalStore.externalMediaApprovalChainAvailable(
+                targetKey, target.publication().manifestSha256(), now)).isTrue();
+        finalStore.requirePublishedDerivedMediaAuthority(targetKey, complete.subjectSha256(), now);
         try (var c = db.getConnection()) {
             assertThatThrownBy(() -> JdbcDatasetMediaApprovalChain.requireSupportedDelivery(c, targetKey))
                     .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class)

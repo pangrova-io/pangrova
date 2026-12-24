@@ -1469,10 +1469,7 @@ public final class JdbcTrainingDatasetLifecycleStore
                 // Protect the entire immutable data ancestry, including approvals on a
                 // remote ancestor. The target's existing exclusive lock is already held.
                 JdbcDatasetMediaApprovalChain.lockRows(connection, key);
-                requireOriginalDerivedMediaCustody(connection, key, definition, now);
-                if (derivedAuthority != null || JdbcDatasetDerivedMediaAuthority.requires(connection, key)) {
-                    JdbcDatasetDerivedMediaAuthority.requireSeal(connection, key, version, derivedAuthority, now);
-                }
+                requireOriginalDerivedMediaCustody(connection, key, version, definition, paged, derivedAuthority, now);
             }
             if (!paged && ((expectedQuality != null) != quality.isPresent()
                     || (quality.isPresent() && media.isEmpty()))) {
@@ -1550,8 +1547,9 @@ public final class JdbcTrainingDatasetLifecycleStore
         });
     }
 
-    private static void requireOriginalDerivedMediaCustody(Connection connection, Key target,
-            com.fasterxml.jackson.databind.JsonNode definition, Instant now) throws SQLException {
+    private static void requireOriginalDerivedMediaCustody(Connection connection, Key target, Version targetVersion,
+            com.fasterxml.jackson.databind.JsonNode definition, boolean pagedOutput,
+            DatasetDerivedMediaAuthority derivedAuthority, Instant now) throws SQLException {
         var original = definition.required("external_media_derivation").required("original");
         var version = original.required("version");
         if (!version.isIntegralNumber() || !version.canConvertToLong()) {
@@ -1571,10 +1569,18 @@ public final class JdbcTrainingDatasetLifecycleStore
         var logical = JdbcDatasetDefinitions.requireLogical(connection, input);
         var sourceDefinition = CanonicalJsonMapper.readValueUnchecked(
                 logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
-        if (org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.multi(sourceDefinition)) {
-            throw new IllegalStateException("Derived media cannot borrow the multi-source association cohort");
-        }
         var mediaDefinition = sourceDefinition.required("external_media");
+        if (org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation.multi(sourceDefinition)) {
+            // The bounded ordinary paged original can only be used by the paged
+            // single-source output. The exact current original vector and every
+            // committed leaf are proved by the existing derived owner below.
+            // Inline, managed multi-source and Native generated paths are not admitted.
+            if (!pagedOutput || targetVersion.definition().publicSnapshotVector()
+                    || !DatasetMediaPageDeclaration.isPaged(mediaDefinition)
+                    || derivedAuthority == null || derivedAuthority.inputPages() == 0) {
+                throw new IllegalStateException("Derived media cannot borrow the multi-source association cohort");
+            }
+        }
         var root = JdbcDatasetExternalMediaRoots.findPage(connection, input, 0).orElseThrow();
         if (!root.rootSha256().equals(original.required("mediaRootSha256").asText())
                 || !root.definitionSha256().equals(logical.definitionSha256())) {
@@ -1584,6 +1590,12 @@ public final class JdbcTrainingDatasetLifecycleStore
             var declaration = DatasetExternalMediaManifest.Declaration.readExact(mediaDefinition.toString());
             JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
                     connection, input, source.definition().source(), source.definition().pinOwner(), declaration);
+        }
+        if (derivedAuthority != null || JdbcDatasetDerivedMediaAuthority.requires(connection, target)) {
+            // This is the same original seal, not an independent admission. It
+            // revalidates all retained owners and current per-page progress in
+            // the original locked transaction before the output root can exist.
+            JdbcDatasetDerivedMediaAuthority.requireSeal(connection, target, targetVersion, derivedAuthority, now);
         }
     }
 
