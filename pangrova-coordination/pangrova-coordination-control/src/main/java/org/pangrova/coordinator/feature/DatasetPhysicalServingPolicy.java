@@ -20,7 +20,14 @@ public final class DatasetPhysicalServingPolicy {
     /** Original release evidence and exact immutable Native inventory accepted by that release. */
     public record Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
             String nativeInventorySha256, Set<Set<ConnectorFormat>> sourceCohorts,
-            Set<ConnectorFormat> independentS3Targets) {
+            Set<ConnectorFormat> independentS3Targets,
+            java.util.Map<ConnectorFormat, Set<String>> independentOssTargets) {
+        public Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
+                String nativeInventorySha256, Set<Set<ConnectorFormat>> sourceCohorts,
+                Set<ConnectorFormat> independentS3Targets) {
+            this(coordinatorArtifactSha256, acceptanceEvidenceSha256, nativeInventorySha256, sourceCohorts,
+                    independentS3Targets, java.util.Map.of());
+        }
         public Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
                 String nativeInventorySha256, Set<Set<ConnectorFormat>> sourceCohorts) {
             this(coordinatorArtifactSha256, acceptanceEvidenceSha256, nativeInventorySha256, sourceCohorts, Set.of());
@@ -35,7 +42,14 @@ public final class DatasetPhysicalServingPolicy {
             sourceCohorts = sourceCohorts.stream().map(Set::copyOf)
                     .collect(java.util.stream.Collectors.toUnmodifiableSet());
             independentS3Targets = Set.copyOf(independentS3Targets);
-            if ((sourceCohorts.isEmpty() && independentS3Targets.isEmpty())
+            independentOssTargets = independentOssTargets.entrySet().stream().collect(
+                    java.util.stream.Collectors.toUnmodifiableMap(java.util.Map.Entry::getKey,
+                            entry -> Set.copyOf(entry.getValue())));
+            if (independentOssTargets.values().stream().anyMatch(workers -> workers.isEmpty()
+                    || workers.stream().anyMatch(worker -> !worker.matches("[A-Za-z0-9._-]{1,128}")))) {
+                throw new IllegalArgumentException("Typed OSS target requires an exact independently enrolled Worker");
+            }
+            if ((sourceCohorts.isEmpty() && independentS3Targets.isEmpty() && independentOssTargets.isEmpty())
                     || sourceCohorts.stream().anyMatch(Set::isEmpty)) {
                 throw new IllegalArgumentException("Qualified physical release requires explicit source cohorts");
             }
@@ -44,6 +58,11 @@ public final class DatasetPhysicalServingPolicy {
         @Override
         public Set<ConnectorFormat> independentS3Targets() {
             return Set.copyOf(independentS3Targets);
+        }
+
+        @Override
+        public java.util.Map<ConnectorFormat, Set<String>> independentOssTargets() {
+            return java.util.Map.copyOf(independentOssTargets);
         }
 
         @Override
@@ -80,7 +99,8 @@ public final class DatasetPhysicalServingPolicy {
             Optional<ObservedTypedCandidate> observedTypedCandidate) {
         if (List.of(release, singletonRelease, terminalExportRelease, computeExportRelease,
                 publicMaterializedRelease, singletonTerminalExportRelease, publicS3BlobReadRelease).stream()
-                .anyMatch(role -> role.filter(proof -> !proof.independentS3Targets().isEmpty()).isPresent())) {
+                .anyMatch(role -> role.filter(proof -> !proof.independentS3Targets().isEmpty()
+                        || !proof.independentOssTargets().isEmpty()).isPresent())) {
             throw new IllegalArgumentException("Independent typed storage evidence cannot authorize another role");
         }
         this.observedTypedCandidate = observedTypedCandidate;
@@ -288,6 +308,22 @@ public final class DatasetPhysicalServingPolicy {
                     .map(Qualification::nativeInventorySha256);
         } catch (IllegalArgumentException unsupported) {
             return Optional.empty();
+        }
+    }
+
+    Optional<String> typedIndependentOssInventory(List<TrainingDatasetStatementService.SourceVersion> sources) {
+        return typedIndependentOssWorkers(sources).isEmpty() ? Optional.empty()
+                : typedMaterializedRelease.map(Qualification::nativeInventorySha256);
+    }
+
+    Set<String> typedIndependentOssWorkers(List<TrainingDatasetStatementService.SourceVersion> sources) {
+        if (sources.size() != 1) return Set.of();
+        try {
+            var format = ConnectorFormat.fromFormatName(sources.get(0).format());
+            return typedMaterializedRelease.map(proof -> proof.independentOssTargets().getOrDefault(format, Set.of()))
+                    .orElseGet(Set::of);
+        } catch (IllegalArgumentException unsupported) {
+            return Set.of();
         }
     }
 

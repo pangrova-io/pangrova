@@ -97,6 +97,8 @@ public final class PangrovaWorkerMain {
                 datasets.blobFlightEnrollment(config.workerId())
                         .ifPresent(bootstrap::installQualifiedRetainedBlobFlight);
                 datasets.tensorEnrollment().ifPresent(bootstrap::installQualifiedOriginalOssTensorRead);
+                datasets.typedOssTargetEnrollment(config.workerId())
+                        .ifPresent(bootstrap::installQualifiedTypedOssTarget);
                 exactStage.ifPresent(role -> role.install(bootstrap));
                 retainedStageFile.ifPresent(bootstrap::installQualifiedRetainedStageFileRead);
                 datasets.paimonSnapshotHistory().map(PangrovaWorkerMain::paimonSnapshotHistoryQualification)

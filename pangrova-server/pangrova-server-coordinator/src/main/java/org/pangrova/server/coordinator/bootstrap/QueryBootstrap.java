@@ -907,7 +907,8 @@ final class QueryBootstrap {
                         artifactStores.exchanges(metadataDataSource),
                         artifactStores.multipart(metadataDataSource),
                         queryDispatcher.dagEngine(), this::validateArtifactSnapshot,
-                        this::prepareArtifactReadReceipts, this::terminalExportInventory, this::computeExportInventory),
+                        this::prepareArtifactReadReceipts, this::terminalExportInventory, this::computeExportInventory,
+                        this::typedOssWorkers),
                 new org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings(
                         config.artifactDispatchLease(), config.artifactDispatchRetryDelay(),
                         config.artifactDispatchMaxInFlight()),
@@ -959,6 +960,11 @@ final class QueryBootstrap {
     private java.util.Optional<String> terminalExportInventory(org.pangrova.generation.api.job.GenerationJob job) {
         var training = queryExecutionBootstrap.trainingDatasetService();
         return training == null ? java.util.Optional.empty() : training.terminalExportInventory(job);
+    }
+
+    private java.util.Set<String> typedOssWorkers(org.pangrova.generation.api.job.GenerationJob job) {
+        var training = queryExecutionBootstrap.trainingDatasetService();
+        return training == null ? java.util.Set.of() : training.typedOssWorkers(job);
     }
 
     private java.util.Optional<String> computeExportInventory(org.pangrova.generation.api.job.GenerationJob job) {

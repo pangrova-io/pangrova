@@ -122,7 +122,28 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
             java.util.function.Function<org.pangrova.generation.api.job.GenerationJob,
                     Optional<String>> terminalQualification,
             java.util.function.Function<org.pangrova.generation.api.job.GenerationJob,
-                    Optional<String>> computeQualification) {
+                    Optional<String>> computeQualification,
+            java.util.function.Function<org.pangrova.generation.api.job.GenerationJob,
+                    java.util.Set<String>> typedOssWorkers) {
+        public Dependencies(GenerationJobStore store, TaskScheduler scheduler, WorkerManager workerManager,
+                TaskDispatcher taskDispatcher, CoordinatorTaskTracker taskTracker, String coordinatorId,
+                LongSupplier epochSupplier, GenerationExecutionOwnership executionOwnership,
+                org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore stages,
+                org.pangrova.persistence.generation.api.exchange.GenerationStageExchangeStore exchanges,
+                GenerationMultipartJournal multipartJournal,
+                org.pangrova.coordinator.query.execution.dispatch.dag.DAGDispatchEngine dagEngine,
+                Consumer<org.pangrova.generation.api.job.GenerationJob> snapshotValidator,
+                org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation
+                        .CandidatePlanner receiptPlanner,
+                java.util.function.Function<org.pangrova.generation.api.job.GenerationJob,
+                        Optional<String>> terminalQualification,
+                java.util.function.Function<org.pangrova.generation.api.job.GenerationJob,
+                        Optional<String>> computeQualification) {
+            this(store, scheduler, workerManager, taskDispatcher, taskTracker, coordinatorId, epochSupplier,
+                    executionOwnership, stages, exchanges, multipartJournal, dagEngine, snapshotValidator,
+                    receiptPlanner, terminalQualification, computeQualification, job -> java.util.Set.of());
+        }
+
         public Dependencies(GenerationJobStore store, TaskScheduler scheduler, WorkerManager workerManager,
                 TaskDispatcher taskDispatcher, CoordinatorTaskTracker taskTracker, String coordinatorId,
                 LongSupplier epochSupplier, GenerationExecutionOwnership executionOwnership,
@@ -211,7 +232,8 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.sourceReads = new org.pangrova.coordinator.query.execution.dispatch.dag.control
                 .DurableSourceReadPreparation(snapshotValidator, clock, dependencies.receiptPlanner(),
-                        dependencies.terminalQualification(), dependencies.computeQualification());
+                        dependencies.terminalQualification(), dependencies.computeQualification(),
+                        dependencies.typedOssWorkers());
         this.requestFactory = new GenerationDispatchRequestFactory(dependencies.stages(), traceContexts, sourceReads);
         var runtime = new org.pangrova.coordinator.query.execution.dispatch.dag.control
                 .DurableStageRuntime.Dependencies(
@@ -431,10 +453,12 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         GenerationDispatchRequestFactory.PreparedRequest prepared =
                 requestFactory.prepare(lease, now);
         var support = sourceReads.workerSupport(prepared.evidence().job(), prepared.request());
+        var typedOss = sourceReads.typedOssWorkerSupport(prepared.evidence().job(), prepared.request().taskRequest());
         List<WorkerInfo> candidates = scheduler.eligibleWorkersForTenant(
                 prepared.maxMemoryBytes(), workerManager.getActiveWorkers(), lease.tenantId()).stream()
                 .filter(candidate -> unreservedMemory(candidate) >= prepared.maxMemoryBytes())
                 .filter(candidate -> support.test(candidate.capabilityInventory()))
+                .filter(typedOss)
                 .filter(candidate -> sourceReads.artifactOutputWorkerMatches(
                         lease.tenantId(), prepared.request().taskRequest(), candidate))
                 .toList();

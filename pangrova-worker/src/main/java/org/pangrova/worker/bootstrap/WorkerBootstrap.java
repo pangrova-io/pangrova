@@ -216,6 +216,18 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Independent public ordered typed OSS artifact role, not the private qualification toggle. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedTypedOssTarget(org.pangrova.worker.catalog.TypedOssTargetRole role) {
+        lifecycle.beginConfiguration();
+        try {
+            requireNativeIndexHost();
+            ((WorkerCatalogRuntime) refs.catalogResourceResolver()).installTypedOssTarget(role);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Independent public tensor qualification cannot replace the original selected owner. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedOriginalOssTensorRead(
@@ -561,6 +573,7 @@ public final class WorkerBootstrap {
                 role.requireInventory(config.workerId(), refs.nativeCapabilityInventory()));
         if (refs.catalogResourceResolver() instanceof WorkerCatalogRuntime catalogs) {
             catalogs.requireSdkWriteInventory(refs.nativeCapabilityInventory());
+            catalogs.requireTypedOssTargetInventory(config.workerId(), refs.nativeCapabilityInventory());
         }
         refs.requireOfficialIndexInventory();
         WorkerResourceBootstrap.startNativeMetrics(refs, observability);

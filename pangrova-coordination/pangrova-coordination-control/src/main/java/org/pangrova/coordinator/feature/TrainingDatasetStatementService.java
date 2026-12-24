@@ -320,8 +320,8 @@ public final class TrainingDatasetStatementService {
         validator = new TrainingDatasetDefinitionValidator(generatedExports.isPresent());
         retention = new TrainingDatasetSourceRetention(catalogs, paimonSourceAuthority);
         qualification = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs, retention);
-        storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version,
-                lifecycle.sourceHolds(version.definition().key()).size(), independentS3Target(version));
+        storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrentTarget(catalogs, version,
+                lifecycle.sourceHolds(version.definition().key()).size(), independentTarget(version));
         physicalManifestPlanner = (read, lifecycleClock, expectedPlan) -> DatasetPhysicalSplitPlan.prepareStored(
                 read, catalogs, retention, lifecycle, lifecycleClock, expectedPlan);
         partitionManifestPlanner = (read, lifecycleClock, expectedPlan) -> DatasetNativePartitionPlan.prepare(
@@ -730,10 +730,14 @@ public final class TrainingDatasetStatementService {
             var cohort = members.stream().map(DatasetSourceHold::source).toList();
             if (mode == DatasetCreationMode.PUBLIC && cohort.size() == 1
                     && !TrainingDatasetSourceRetention.name(primary.source()).catalog().equals(id.catalogName())
-                    && servingPolicy.typedIndependentS3Inventory(
-                            cohort.stream().map(SourceVersion::from).toList()).isPresent()) {
-                persistedDefinition = validator.enrollIndependentTypedS3Target(definition,
-                        planner.exactS3Target(id.catalogName(), id.tenantId()));
+                    && (planner.independentOssDestination()
+                            ? servingPolicy.typedIndependentOssInventory(cohort.stream().map(SourceVersion::from)
+                                    .toList()).isPresent()
+                            : servingPolicy.typedIndependentS3Inventory(cohort.stream().map(SourceVersion::from)
+                                    .toList()).isPresent())) {
+                boolean oss = planner.independentOssDestination();
+                persistedDefinition = validator.enrollIndependentTypedTarget(definition,
+                        planner.exactTypedTarget(id.catalogName(), id.tenantId(), oss), oss);
             }
             requireTypedDefinitionInventory(persistedDefinition.canonicalJson(), cohort, key);
         }
@@ -2078,7 +2082,8 @@ public final class TrainingDatasetStatementService {
                 version.definition().privateMaterializedVector(statuses.size()),
                 typedMaterialized(logical.schemaJson(), version.definition().strategy())
                         ? Optional.of(requireTypedDefinitionInventory(logical.definitionJson(), sources(statuses), key))
-                        : Optional.empty(), DatasetTypedMaterializedQualification.independentS3Target(logical));
+                        : Optional.empty(), DatasetTypedMaterializedQualification.independentTarget(logical),
+                typedOssWorkers(version, sources(statuses)));
         statuses.forEach(member -> {
             checkOwner.run();
             retention.validate(version, member, statuses.size());
@@ -2449,8 +2454,8 @@ public final class TrainingDatasetStatementService {
         var definition = switch (mode) {
             case MATERIALIZED_QUALIFICATION -> validator.validateMaterializedQualification(candidate.definitionJson());
             case TYPED_MATERIALIZED_QUALIFICATION -> validator.restoreTypedMaterializedQualification(candidate);
-            default -> DatasetTypedMaterializedQualification.independentS3Target(candidate).isPresent()
-                    ? validator.restoreIndependentTypedS3Target(candidate)
+            default -> DatasetTypedMaterializedQualification.independentTarget(candidate).isPresent()
+                    ? validator.restoreIndependentTypedTarget(candidate)
                     : validator.validatePublic(candidate.definitionJson(),
                     version.definition().publicMaterializedVector(stored.size())
                             && servingPolicy.publicMaterializedEnabled(), servingPolicy.typedMaterializedEnabled());
@@ -2470,10 +2475,12 @@ public final class TrainingDatasetStatementService {
             if (mode == DatasetCreationMode.MATERIALIZED_QUALIFICATION) {
                 var target = version.definition().key().id();
                 planner.validateMaterializedDestination(target.catalogName(), target.tenantId());
-            } else if (version.definition().publicMaterializedVector(stored.size())
-                    || DatasetTypedMaterializedQualification.independentS3Target(candidate).isPresent()) {
+            } else if (version.definition().publicMaterializedVector(stored.size())) {
                 var target = version.definition().key().id();
                 planner.validatePublicMaterializedDestination(target.catalogName(), target.tenantId());
+            } else if (DatasetTypedMaterializedQualification.independentTarget(candidate).isPresent()) {
+                requireTypedDefinitionInventory(candidate.definitionJson(), sources(stored),
+                        version.definition().key());
             } else {
                 planner.validateTrainingStorage(definition.primary().name(), contexts.get(0).connector());
             }
@@ -2489,7 +2496,8 @@ public final class TrainingDatasetStatementService {
         var output = validator.verifyCompiled(definition, compiled);
         if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
             requireTypedCompilation(compiled, contexts.size());
-            requireTypedDefinitionInventory(candidate.definitionJson(), sources(stored), version.definition().key());
+            requireTypedDefinitionInventory(candidate.definitionJson(), sources(stored),
+                        version.definition().key());
         }
         if (!output.sha256().equals(version.definition().outputSchemaSha256())
                 || !compiled.outputNames().equals(version.definition().columns())
@@ -2819,7 +2827,9 @@ public final class TrainingDatasetStatementService {
             if (compute) return Optional.empty();
             var version = requireExportVersion(job);
             var storage = storageAuthority.requireCurrent(version);
-            if (!storage.getRequireS3Version() || storage.getExactRevisionScopeSha256().size() != 32) {
+            if (storage.getExactRevisionScopeSha256().size() != 32 || (!storage.getRequireS3Version()
+                    && independentTarget(version).filter(
+                            DatasetTypedMaterializedQualification.IndependentTarget::oss).isEmpty())) {
                 return Optional.empty();
             }
             return Optional.of(requireTypedVersionInventory(version, sources(lifecycle.sourceHolds(
@@ -3015,13 +3025,22 @@ public final class TrainingDatasetStatementService {
         if (!typed.isEmpty()) {
             inventory = Optional.of(requireTypedVersionInventory(version, sources(lifecycle.sourceHolds(key))));
         }
-        return new PublishedPage(version, manifest, page, snapshots, inventory, typed);
+        return new PublishedPage(version, manifest, page, snapshots, inventory, typed,
+                typedOssWorkers(version, sources(lifecycle.sourceHolds(key))));
     }
 
     public record PublishedPage(Version version, GenerationManifest manifest,
                                 TrainingDatasetLifecycleStore.IndexedPage page, Map<String, String> sourceSnapshots,
                                 Optional<String> qualifiedNativeInventory,
-                                List<org.pangrova.protocol.v2.ResultColumnLogicalType> logicalTypes) {
+                                List<org.pangrova.protocol.v2.ResultColumnLogicalType> logicalTypes,
+                                java.util.Set<String> typedOssWorkers) {
+        public PublishedPage(Version version, GenerationManifest manifest,
+                TrainingDatasetLifecycleStore.IndexedPage page, Map<String, String> sourceSnapshots,
+                Optional<String> qualifiedNativeInventory,
+                List<org.pangrova.protocol.v2.ResultColumnLogicalType> logicalTypes) {
+            this(version, manifest, page, sourceSnapshots, qualifiedNativeInventory, logicalTypes, java.util.Set.of());
+        }
+
         public PublishedPage(Version version, GenerationManifest manifest,
                 TrainingDatasetLifecycleStore.IndexedPage page, Map<String, String> sourceSnapshots,
                 Optional<String> qualifiedNativeInventory) {
@@ -3037,7 +3056,11 @@ public final class TrainingDatasetStatementService {
             sourceSnapshots = Map.copyOf(sourceSnapshots);
             Objects.requireNonNull(qualifiedNativeInventory);
             logicalTypes = List.copyOf(logicalTypes);
+            typedOssWorkers = java.util.Set.copyOf(typedOssWorkers);
         }
+
+        @Override
+        public java.util.Set<String> typedOssWorkers() { return java.util.Set.copyOf(typedOssWorkers); }
 
         @Override
         public List<org.pangrova.protocol.v2.ResultColumnLogicalType> logicalTypes() {
@@ -3590,22 +3613,24 @@ public final class TrainingDatasetStatementService {
         return requireTypedDefinitionInventory(logical.definitionJson(), sources, key);
     }
 
-    private Optional<String> independentS3Target(Version version) {
+    private Optional<DatasetTypedMaterializedQualification.IndependentTarget> independentTarget(Version version) {
         var key = version.definition().key();
-        return DatasetTypedMaterializedQualification.independentS3Target(
+        return DatasetTypedMaterializedQualification.independentTarget(
                 catalog.findTrainingDataset(key.id(), key.version()).orElseThrow());
     }
 
     private String requireTypedDefinitionInventory(String canonical, List<Source> sources, Key key) {
-        var independent = DatasetTypedMaterializedQualification.independentS3Target(canonical);
+        var independent = DatasetTypedMaterializedQualification.independentTarget(canonical);
         if (independent.isPresent()) {
             if (sources.size() != 1 || !"s3".equals(java.net.URI.create(sources.get(0).location()).getScheme())
                     || TrainingDatasetSourceRetention.name(sources.get(0)).catalog().equals(key.id().catalogName())
-                    || !independent.orElseThrow().equals(planner.exactS3Target(
-                            key.id().catalogName(), key.id().tenantId()))) {
+                    || !independent.orElseThrow().binding().equals(planner.exactTypedTarget(
+                            key.id().catalogName(), key.id().tenantId(), independent.orElseThrow().oss()))) {
                 throw invalid("Independent typed Dataset requires its exact enrolled target deployment");
             }
-            return servingPolicy.typedIndependentS3Inventory(sources.stream().map(SourceVersion::from).toList())
+            var cohort = sources.stream().map(SourceVersion::from).toList();
+            return (independent.orElseThrow().oss() ? servingPolicy.typedIndependentOssInventory(cohort)
+                    : servingPolicy.typedIndependentS3Inventory(cohort))
                     .orElseThrow(() -> invalid("Independent typed Dataset requires its signed storage-pair release"));
         }
         var candidate = DatasetTypedMaterializedQualification.inventory(canonical);
@@ -3615,6 +3640,21 @@ public final class TrainingDatasetStatementService {
             throw invalid("Private typed qualification differs from its observed exact original inventory");
         }
         return candidate.orElseThrow();
+    }
+
+    private java.util.Set<String> typedOssWorkers(Version version, List<Source> sources) {
+        if (independentTarget(version).filter(
+                DatasetTypedMaterializedQualification.IndependentTarget::oss).isEmpty()) return java.util.Set.of();
+        var workers = servingPolicy.typedIndependentOssWorkers(sources.stream().map(SourceVersion::from).toList());
+        if (workers.isEmpty()) throw invalid("Typed OSS target lacks its signed Worker cohort");
+        return workers;
+    }
+
+    /** Durable task placement uses the same immutable version and currently signed provider-pair owner. */
+    public java.util.Set<String> typedOssWorkers(GenerationJob job) {
+        if (!typedJob(job)) return java.util.Set.of();
+        var version = requireExportVersion(job);
+        return typedOssWorkers(version, sources(lifecycle.sourceHolds(version.definition().key())));
     }
 
     private String requireTypedMaterializedSources(List<Source> sources) {

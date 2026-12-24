@@ -89,6 +89,18 @@ class TrustedTypedMaterializedDatasetReleaseTest {
                 .hasMessageContaining("storage-pair");
         assertThatThrownBy(() -> new TrustedReleaseEvidence.Acceptance(ordinary, release, artifacts, "ordinary",
                 "a".repeat(64), Set.of(pair))).hasMessageContaining("canonical S3 singleton");
+        var oss = new TrustedReleaseEvidence.Acceptance(typed, release, artifacts, "typed-oss",
+                digest(pairedReport), Set.of("ICEBERG:S3:OSS:INDEPENDENT_TARGET_V2:worker-1"));
+        var ossSignature = Signature.getInstance("Ed25519");
+        ossSignature.initSign(keys.getPrivate());
+        ossSignature.update(oss.canonicalPayload());
+        Files.write(pairedPath, JsonMapperFactory.create().writeValueAsBytes(
+                Map.of("version", 1, "release", release, "workerArtifact", worker.toString(),
+                        "nativeLibrary", library.toString(), "registeredWorkerInventory", inventory.toString(),
+                        "proofs", List.of(Map.of("acceptance", oss,
+                                "signature", Base64.getEncoder().encodeToString(ossSignature.sign()),
+                                "report", pairedReport.toString())))));
+        assertThat(DatasetReleaseDeployment.verify(key, pairedPath, coordinator).policy(Optional.empty())).isPresent();
         Files.writeString(inventory, "changed registered Worker bytes");
         final Path signed = manifest;
         assertThatThrownBy(() -> DatasetReleaseDeployment.verify(key, signed, coordinator))

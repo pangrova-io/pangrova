@@ -185,6 +185,34 @@ class RetainedExportReadLayoutTest {
         assertThat(unavailable.workerSupport(job(), request).test(inventory)).isTrue();
     }
 
+    @Test
+    void typedOssPlacementRejectsSameInventoryWorkerOutsideSignedCohort() {
+        var inventory = org.pangrova.protocol.v2.CapabilityInventory.newBuilder()
+                .setNativeEngineVersion("actual-test-worker").build();
+        String sha = org.pangrova.common.crypto.Sha256Digests.sha256Hex(inventory.toByteArray());
+        var preparation = new DurableSourceReadPreparation(ignored -> {}, Clock.fixed(NOW, ZoneOffset.UTC),
+                (job, candidates) -> List.of(), job -> java.util.Optional.of(sha),
+                job -> java.util.Optional.empty(), job -> java.util.Set.of("worker-1"));
+        var oss = org.pangrova.protocol.v2.ArtifactWriteBinding.newBuilder().setArtifactType("TABULAR_EXPORT")
+                .setStorageAuthority(org.pangrova.protocol.v2.ArtifactStorageAuthority.newBuilder()
+                        .setExactRevisionProvider(org.pangrova.protocol.v2.ExactObjectRevisionRef.Provider.PROVIDER_OSS)
+                        .setRootUri("oss://target/exports"))
+                .addTabularOutputLogicalTypes(org.pangrova.protocol.v2.ResultColumnLogicalType.newBuilder()
+                        .setColumnIndex(0).setLogicalType(org.pangrova.protocol.type.VectorLogicalType.create(3))).build();
+        var issued = request(split(1)).taskRequest().toBuilder()
+                .addOperatorBindings(org.pangrova.protocol.v2.OperatorBinding.newBuilder().setOutputArtifact(oss)).build();
+        var one = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active("worker-1", "localhost", 1, 2);
+        var other = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active("worker-2", "localhost", 1, 2);
+        var placement = preparation.typedOssWorkerSupport(job(), issued);
+        assertThat(placement.test(one)).isTrue();
+        assertThat(placement.test(other)).isFalse();
+        var unavailable = new DurableSourceReadPreparation(ignored -> {}, Clock.fixed(NOW, ZoneOffset.UTC),
+                (job, candidates) -> List.of());
+        assertThatThrownBy(() -> unavailable.typedOssWorkerSupport(job(), issued))
+                .hasMessageContaining("independently enrolled Worker cohort").isInstanceOf(RuntimeException.class);
+        assertThat(unavailable.typedOssWorkerSupport(job(), request(split(1)).taskRequest()).test(other)).isTrue();
+    }
+
     private static GenerationJob job() {
         return new GenerationJob("tenant", "job", "training-dataset/test", GenerationOutputTypeIds.TABULAR_EXPORT,
                 "generation", SOURCE, "1", GenerationExecutionKind.EXPORT,

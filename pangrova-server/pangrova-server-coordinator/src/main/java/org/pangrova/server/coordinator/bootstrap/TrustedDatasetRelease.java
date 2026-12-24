@@ -284,13 +284,23 @@ public record TrustedDatasetRelease(
                                 cohort.substring(0, cohort.length() - suffix.length())))
                         .collect(Collectors.toUnmodifiableSet())
                 : Set.<ConnectorFormat>of();
+        String ossDelimiter = ":S3:OSS:INDEPENDENT_TARGET_V2:";
+        var ossTargets = new java.util.HashMap<ConnectorFormat, Set<String>>();
+        if (expected == TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED) {
+            acceptance.cohorts().stream().filter(cohort -> cohort.contains(ossDelimiter)).forEach(cohort -> {
+                int delimiter = cohort.indexOf(ossDelimiter);
+                var format = ConnectorFormat.fromFormatName(cohort.substring(0, delimiter));
+                ossTargets.computeIfAbsent(format, ignored -> new TreeSet<>())
+                        .add(cohort.substring(delimiter + ossDelimiter.length()));
+            });
+        }
         return new DatasetPhysicalServingPolicy.Qualification(acceptance.artifacts().coordinatorSha256(),
                 acceptance.acceptanceSha256(), acceptance.artifacts().inventorySha256(),
                 acceptance.cohorts().stream().filter(cohort ->
                         expected != TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED
-                        || !cohort.endsWith(suffix))
+                        || (!cohort.endsWith(suffix) && !cohort.contains(ossDelimiter)))
                         .map(TrustedDatasetRelease::sourceCohort).collect(Collectors.toUnmodifiableSet()),
-                independent);
+                independent, ossTargets);
     }
 
     // A cohort is one exact sorted set of existing canonical format names, joined by colons.

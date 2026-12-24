@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification.IndependentTarget;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
@@ -99,6 +100,13 @@ final class TrainingDatasetStorageAuthority {
 
     static ArtifactStorageAuthority requireCurrent(CatalogRegistry catalogs, Version version, int memberCount,
             Optional<String> independentS3Target) {
+        return requireCurrentTarget(catalogs, version, memberCount, independentS3Target.map(binding ->
+                new IndependentTarget(
+                        binding, false)));
+    }
+
+    static ArtifactStorageAuthority requireCurrentTarget(CatalogRegistry catalogs, Version version, int memberCount,
+            Optional<IndependentTarget> targetBinding) {
         var export = version.export().orElseThrow();
         try {
             var stored = ArtifactStorageAuthority.parseFrom(
@@ -107,6 +115,9 @@ final class TrainingDatasetStorageAuthority {
                 ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(stored);
             }
             var definition = version.definition();
+            boolean typedOss = targetBinding.filter(
+                    IndependentTarget::oss)
+                    .isPresent();
             boolean privateMaterialized = definition.privateMaterializedVector(memberCount);
             var primary = TrainingDatasetSourceRetention.name(definition.source());
             var target = definition.key().id();
@@ -114,16 +125,17 @@ final class TrainingDatasetStorageAuthority {
             // New private publications are bound to the Dataset destination. Preserve an already
             // issued source-bound authority only for its original reclamation/replay obligation.
             boolean publicMaterialized = definition.publicMaterializedVector(memberCount);
-            if (independentS3Target.isPresent() && (memberCount != 1
+            if (targetBinding.isPresent() && (memberCount != 1
                     || definition.strategy() != org.pangrova.ai.control.enums.TrainingDatasetReadStrategy.MATERIALIZED
                     || definition.publicSourceVector() || definition.privateSingletonQualification()
                     || primary.catalog().equals(target.catalogName())
-                    || !stored.getRequireS3Version() || stored.getExactRevisionScopeSha256().size() != 32
+                    || (typedOss ? !ArtifactStorageAuthorityContract.isOssCandidate(stored)
+                            : !stored.getRequireS3Version()) || stored.getExactRevisionScopeSha256().size() != 32
                     || !org.pangrova.common.crypto.Sha256Digests.matchesSha256(stored.getCatalog().toByteArray(),
-                            independentS3Target.orElseThrow()))) {
+                            targetBinding.orElseThrow().binding()))) {
                 throw new IllegalStateException("Independent typed target differs from its frozen storage authority");
             }
-            String expectedStorageCatalog = publicMaterialized || independentS3Target.isPresent()
+            String expectedStorageCatalog = publicMaterialized || targetBinding.isPresent()
                     ? target.catalogName()
                     : definition.retainedMaterializedVector(memberCount) && target.catalogName().equals(storageCatalog)
                             ? target.catalogName() : primary.catalog();
@@ -135,7 +147,7 @@ final class TrainingDatasetStorageAuthority {
                 throw new IllegalStateException("Dataset artifact destination differs from its frozen owner");
             }
             var deployment = RetainedCatalogDeployment.open(catalogs, expectedStorageCatalog, target.tenantId());
-            var actual = bindDeployment(deployment, stored.getRootUri(), privateMaterialized);
+            var actual = bindDeployment(deployment, stored.getRootUri(), privateMaterialized || typedOss);
             // Historical deployments deliberately did not persist a filesystem scope proof.
             // Never upgrade an old receipt by interpreting the current configuration as newly observed evidence.
             if (stored.getExactRevisionScopeSha256().isEmpty()) {

@@ -401,6 +401,23 @@ class PhysicalLocatorPagePlanTest {
     }
 
     @Test
+    void independentOssTargetOnlyAdmitsItsExactSignedWorkerCohort() {
+        String artifact = "1".repeat(64);
+        var format = org.pangrova.connector.api.enums.ConnectorFormat.ICEBERG;
+        var one = List.of(new TrainingDatasetStatementService.SourceVersion("lake.db.docs", "ICEBERG", "7"));
+        var proof = new DatasetPhysicalServingPolicy.Qualification(artifact, "2".repeat(64), "3".repeat(64),
+                Set.of(), Set.of(), java.util.Map.of(format, Set.of("worker-a", "worker-b")));
+        var policy = DatasetPhysicalServingPolicy.unavailable().withQualifiedTypedMaterialized(artifact, proof);
+        assertThat(policy.typedIndependentOssInventory(one)).contains("3".repeat(64));
+        assertThat(policy.typedIndependentOssWorkers(one)).containsExactlyInAnyOrder("worker-a", "worker-b");
+        assertThat(policy.typedIndependentS3Inventory(one)).isEmpty();
+        assertThat(policy.typedMaterializedInventory(one)).isEmpty();
+        assertThat(policy.typedIndependentOssWorkers(List.of(new TrainingDatasetStatementService.SourceVersion(
+                "lake.db.docs", "LANCE", "7")))).isEmpty();
+        assertThat(policy.typedIndependentOssWorkers(List.of(one.get(0), one.get(0)))).isEmpty();
+    }
+
+    @Test
     void observedTypedCandidateIsNotSignedPublicMaterialization() {
         String artifact = "1".repeat(64);
         String inventory = "3".repeat(64);

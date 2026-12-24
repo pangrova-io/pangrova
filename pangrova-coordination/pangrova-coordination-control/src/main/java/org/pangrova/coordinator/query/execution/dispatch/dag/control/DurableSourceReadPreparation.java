@@ -31,6 +31,7 @@ public final class DurableSourceReadPreparation {
     private final Clock clock;
     private final CandidatePlanner receiptPlanner;
     private final Function<GenerationJob, Optional<String>> terminalQualification;
+    private final Function<GenerationJob, java.util.Set<String>> typedOssWorkers;
     private final Function<GenerationJob, Optional<String>> computeQualification;
 
     /** Exact metadata only, not the independent Native task admission. */
@@ -66,6 +67,16 @@ public final class DurableSourceReadPreparation {
     public DurableSourceReadPreparation(Consumer<GenerationJob> snapshotValidator, Clock clock,
             CandidatePlanner receiptPlanner, Function<GenerationJob, Optional<String>> terminalQualification,
             Function<GenerationJob, Optional<String>> computeQualification) {
+        this(snapshotValidator, clock, receiptPlanner, terminalQualification, computeQualification,
+                job -> java.util.Set.of());
+    }
+
+    /** All three qualifications originate at the same durable Dataset release owner. */
+    public DurableSourceReadPreparation(Consumer<GenerationJob> snapshotValidator, Clock clock,
+            CandidatePlanner receiptPlanner, Function<GenerationJob, Optional<String>> terminalQualification,
+            Function<GenerationJob, Optional<String>> computeQualification,
+            Function<GenerationJob, java.util.Set<String>> typedOssWorkers) {
+        this.typedOssWorkers = Objects.requireNonNull(typedOssWorkers);
         this.terminalQualification = Objects.requireNonNull(terminalQualification, "terminal qualification");
         this.computeQualification = Objects.requireNonNull(computeQualification, "compute qualification");
         this.snapshotValidator = Objects.requireNonNull(snapshotValidator, "snapshotValidator");
@@ -160,6 +171,23 @@ public final class DurableSourceReadPreparation {
         return nativeIndexPlacement.matches(tenant, request, candidate)
                 && generatedPlacement.matches(tenant, request, candidate)
                 && generatedReads.matches(tenant, request.getOperatorBindingsList(), candidate);
+    }
+
+    /** Preserve the signed provider-pair Worker cohort in the original job placement predicate. */
+    public java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> typedOssWorkerSupport(
+            GenerationJob job, org.pangrova.protocol.v2.TaskRequest request) {
+        boolean oss = request.getOperatorBindingsList().stream().anyMatch(binding -> {
+            var output = binding.getOutputArtifact();
+            return output.hasStorageAuthority() && output.getArtifactType().equals("TABULAR_EXPORT")
+                    && output.getTabularOutputLogicalTypesCount() != 0
+                    && org.pangrova.protocol.storage.ArtifactStorageAuthorityContract
+                            .isOssCandidate(output.getStorageAuthority());
+        });
+        if (!oss) return worker -> true;
+        var ids = java.util.Set.copyOf(typedOssWorkers.apply(job));
+        if (ids.isEmpty()) throw new GenerationSourceUnsupportedException(
+                "Typed OSS export has no independently enrolled Worker cohort");
+        return worker -> worker.workerExecutionIdentity() != null && ids.contains(worker.workerId());
     }
 
     /** Resolve the release proof after the original database claim; actual candidate filtering is purely local. */

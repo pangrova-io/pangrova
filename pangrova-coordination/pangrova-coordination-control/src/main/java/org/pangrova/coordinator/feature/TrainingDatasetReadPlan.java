@@ -102,7 +102,9 @@ final class TrainingDatasetReadPlan {
         boolean candidate = admission == MaterializedReadAdmission.QUALIFICATION;
         boolean oss = org.pangrova.protocol.storage.ArtifactStorageAuthorityContract.isOssCandidate(
                 read.getStorageAuthority());
-        if (oss && (!candidate || !publication.version().definition()
+        boolean publicTypedOss = !candidate && oss && !publication.typedOssWorkers().isEmpty()
+                && !publication.logicalTypes().isEmpty() && publication.qualifiedNativeInventory().isPresent();
+        if (oss && !publicTypedOss && (!candidate || !publication.version().definition()
                 .privateMaterializedVector(publication.sourceSnapshots().size()))) {
             throw new IllegalArgumentException("OSS materialized Dataset requires private retained qualification");
         }
@@ -116,7 +118,7 @@ final class TrainingDatasetReadPlan {
         read.addAllSourceLogicalTypes(types).setSourceLogicalTypesSha256(
                 org.pangrova.protocol.type.TabularVectorSchemaContract.commitment(source, types));
         var detail = read.build();
-        var validatedOutput = candidate ? TrainingReadContract.validateQualifiedCandidate(detail)
+        var validatedOutput = candidate || publicTypedOss ? TrainingReadContract.validateQualifiedCandidate(detail)
                 : TrainingReadContract.validate(detail);
         if (TrainingReadContract.objectBytes(detail) != page.fullObjectBytes()) {
             throw new IllegalStateException("Training page bytes differ from verified object ranges");

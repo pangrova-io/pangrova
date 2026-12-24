@@ -229,15 +229,20 @@ final class TrainingDatasetDefinitionValidator {
     }
 
     Definition enrollIndependentTypedS3Target(Definition base, String binding) {
+        return enrollIndependentTypedTarget(base, binding, false);
+    }
+
+    Definition enrollIndependentTypedTarget(Definition base, String binding, boolean oss) {
         if (base.strategy() != TrainingDatasetReadStrategy.MATERIALIZED || base.sources().size() != 1
                 || !hasVectorDeclaration(base.schemaJson()) || !Sha256Digests.isSha256Hex(binding)
                 || DatasetTypedMaterializedQualification.inventory(base.canonicalJson()).isPresent()
-                || DatasetTypedMaterializedQualification.independentS3Target(base.canonicalJson()).isPresent()) {
+                || DatasetTypedMaterializedQualification.independentTarget(base.canonicalJson()).isPresent()) {
             throw invalid("Independent typed target requires its original singleton VECTOR declaration");
         }
         try {
             var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(base.canonicalJson());
-            tree.put(DatasetTypedMaterializedQualification.INDEPENDENT_S3_TARGET, binding);
+            tree.put(oss ? DatasetTypedMaterializedQualification.INDEPENDENT_OSS_TARGET
+                    : DatasetTypedMaterializedQualification.INDEPENDENT_S3_TARGET, binding);
             String canonical = CanonicalJsonMapper.writeValueAsString(DatasetDefinitionJson.canonicalize(tree));
             return new Definition(base.sources(), base.query(), base.schemaJson(), base.lineageJson(),
                     base.retentionUntil(), canonical, Sha256Digests.sha256Hex(canonical), base.strategy());
@@ -248,12 +253,18 @@ final class TrainingDatasetDefinitionValidator {
 
     Definition restoreIndependentTypedS3Target(
             org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion logical) {
-        var binding = DatasetTypedMaterializedQualification.independentS3Target(logical).orElseThrow();
+        return restoreIndependentTypedTarget(logical);
+    }
+
+    Definition restoreIndependentTypedTarget(
+            org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion logical) {
+        var target = DatasetTypedMaterializedQualification.independentTarget(logical).orElseThrow();
         try {
             var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(logical.definitionJson());
-            tree.remove(DatasetTypedMaterializedQualification.INDEPENDENT_S3_TARGET);
+            tree.remove(target.oss() ? DatasetTypedMaterializedQualification.INDEPENDENT_OSS_TARGET
+                    : DatasetTypedMaterializedQualification.INDEPENDENT_S3_TARGET);
             var base = validatePublic(CanonicalJsonMapper.writeValueAsString(tree), false, true);
-            var restored = enrollIndependentTypedS3Target(base, binding);
+            var restored = enrollIndependentTypedTarget(base, target.binding(), target.oss());
             if (!restored.sha256().equals(logical.definitionSha256())
                     || !restored.sourceSnapshots().equals(logical.sourceSnapshots())) {
                 throw invalid("Independent typed target differs from its original immutable Dataset");

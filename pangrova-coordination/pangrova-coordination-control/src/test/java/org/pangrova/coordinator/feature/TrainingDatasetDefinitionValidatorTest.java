@@ -993,6 +993,26 @@ class TrainingDatasetDefinitionValidatorTest {
                 .hasMessageContaining("original singleton");
     }
 
+    @Test
+    void independentOssTypedTargetHasDistinctImmutableProviderMarker() {
+        String fixture = DEFINITION.replace("id,label", "payload")
+                .replace("\"id\":\"BIGINT\",\"label\":\"VARCHAR\"", "\"payload\":\"VECTOR(3)\"");
+        var configured = new TrainingDatasetDefinitionValidator(true);
+        String binding = "a".repeat(64);
+        var base = configured.validatePublic(fixture, false, true);
+        var enrolled = configured.enrollIndependentTypedTarget(base, binding, true);
+        assertThat(configured.restoreIndependentTypedTarget(stored(enrolled, enrolled.canonicalJson())))
+                .isEqualTo(enrolled);
+        var marker = org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification.independentTarget(
+                enrolled.canonicalJson()).orElseThrow();
+        assertThat(marker.oss()).isTrue();
+        assertThat(marker.binding()).isEqualTo(binding);
+        assertThatThrownBy(() -> configured.validatePublic(enrolled.canonicalJson(), false, true))
+                .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+        assertThatThrownBy(() -> configured.enrollIndependentTypedTarget(enrolled, binding, false))
+                .hasMessageContaining("original singleton");
+    }
+
     private static io.substrait.proto.NamedStruct vectorSchema(io.substrait.proto.Type physicalType) {
         return io.substrait.proto.NamedStruct.newBuilder().addNames("payload")
                 .setStruct(io.substrait.proto.Type.Struct.newBuilder()

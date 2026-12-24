@@ -50,6 +50,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     private final Optional<ConfiguredIcebergRole> configuredIceberg;
     private volatile Optional<IcebergIssuedTaskRuntime> issuedIceberg = Optional.empty();
     private final boolean trainingArtifactQualification;
+    private volatile Optional<TypedOssTargetRole> typedOssTarget = Optional.empty();
     private final boolean ordinaryFileTransport;
     private volatile RealtimeStageFactory realtimeStageFactory;
     private org.pangrova.worker.file.ObjectStoreAccessorFactory realtimeStores;
@@ -196,6 +197,23 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         return open(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory,
                 plugins -> Optional.empty(), true, false);
     }
+
+    /** Installed from the existing verified Dataset release before any task can be admitted. */
+    @Internal
+    public synchronized void installTypedOssTarget(TypedOssTargetRole role) {
+        if (trainingArtifactQualification || typedOssTarget.isPresent() || !taskBindings.isEmpty()) {
+            throw new IllegalStateException(
+                    "Typed OSS target cannot borrow private qualification or change a live role");
+        }
+        typedOssTarget = Optional.of(java.util.Objects.requireNonNull(role));
+    }
+
+    @Internal
+    public void requireTypedOssTargetInventory(String workerId, String inventory) {
+        typedOssTarget.ifPresent(role -> role.requireInventory(workerId, inventory));
+    }
+
+    Optional<TypedOssTargetRole> typedOssTarget() { return typedOssTarget; }
 
     boolean trainingArtifactQualification() {
         return trainingArtifactQualification;
@@ -997,7 +1015,8 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     /** Artifact-only lease, not an ordinary source, connector write or storage capability grant. */
     CatalogControlLease leaseQualifiedTrainingArtifact(ArtifactStorageAuthority authority, SecurityContext security) {
-        if (!trainingArtifactQualification || !ArtifactStorageAuthorityContract.isOssCandidate(authority)
+        if ((!trainingArtifactQualification && typedOssTarget.isEmpty())
+                || !ArtifactStorageAuthorityContract.isOssCandidate(authority)
                 || security.getTenantId().isBlank() || security.getPrincipal().isBlank()) {
             throw new IllegalArgumentException("Private materialized artifact qualification is not installed");
         }

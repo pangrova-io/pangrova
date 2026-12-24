@@ -237,6 +237,41 @@ class TrainingDatasetStorageAuthorityTest {
         }
     }
 
+    @Test
+    void independentTypedOssTargetReopensExactProviderNotS3OrPrivateAlias() {
+        var source = s3Catalog("source", "s3://source-bucket/warehouse", 1);
+        var target = new CatalogDescriptor("target", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                Map.of("warehouse", "oss://target-bucket/warehouse",
+                        "native.storage.oss.endpoint", "https://localhost:9000", "native.storage.oss.region", "cn-hangzhou",
+                        "native.storage.oss.path-style-access", "true", "native.storage.oss.tls-enabled", "true"),
+                "", Set.of("tenant"), "target-instance", 1);
+        var store = new TestDeployments();
+        var catalogs = new org.pangrova.metadata.catalog.registry.CatalogRegistry(
+                org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores(), store,
+                TestHandle::new, null, null);
+        try {
+            catalogs.register(source);
+            catalogs.register(target);
+            var bound = TrainingDatasetStorageAuthority.bindDeployment(
+                    org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(catalogs, "target", "tenant"),
+                    "oss://target-bucket/warehouse/exports/v2/generation", true);
+            String marker = org.pangrova.common.crypto.Sha256Digests.sha256Hex(bound.getCatalog().toByteArray());
+            var version = typedVersion(bound);
+            var declared = new org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification.IndependentTarget(
+                    marker, true);
+            assertThat(TrainingDatasetStorageAuthority.requireCurrentTarget(catalogs, version, 1,
+                    Optional.of(declared))).isEqualTo(bound);
+            assertThat(TrainingDatasetStorageAuthority.exactLocation(bound, target, Map.of()).profile().type())
+                    .isEqualTo(StorageType.OSS);
+            assertThatThrownBy(() -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version, 1,
+                    Optional.of(marker))).hasMessageContaining("frozen storage authority");
+            assertThatThrownBy(() -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version, 1))
+                    .hasMessageContaining("frozen owner");
+        } finally {
+            catalogs.shutdown();
+        }
+    }
+
     private static CatalogDescriptor s3Catalog(String name, String warehouse, long revision) {
         return new CatalogDescriptor(name, CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
                 Map.of("warehouse", warehouse, "native.storage.s3.endpoint", "https://localhost:9000",

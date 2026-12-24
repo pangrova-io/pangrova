@@ -12,7 +12,33 @@ public final class DatasetTypedMaterializedQualification {
 
     public static final String INDEPENDENT_S3_TARGET = "typed_materialized_s3_target_v2";
 
+    public static final String INDEPENDENT_OSS_TARGET = "typed_materialized_oss_target_v2";
+
     private DatasetTypedMaterializedQualification() {}
+
+    public record IndependentTarget(String binding, boolean oss) {}
+
+    /** One versioned target, never both provider markers. */
+    public static Optional<IndependentTarget> independentTarget(String canonicalDefinition) {
+        JsonNode root = CanonicalJsonMapper.readValueUnchecked(canonicalDefinition, JsonNode.class);
+        var s3 = independentS3Target(canonicalDefinition);
+        var oss = root.get(INDEPENDENT_OSS_TARGET);
+        if (oss == null) return s3.map(binding -> new IndependentTarget(binding, false));
+        if (root.has(FIELD) || s3.isPresent() || !oss.isTextual() || !Sha256Digests.isSha256Hex(oss.textValue())
+                || !oss.textValue().equals(oss.textValue().toLowerCase(java.util.Locale.ROOT))) {
+            throw new IllegalArgumentException("Invalid independent typed OSS target binding");
+        }
+        return Optional.of(new IndependentTarget(oss.textValue(), true));
+    }
+
+    /** Checks the original immutable definition before reading its exact provider and binding. */
+    public static Optional<IndependentTarget> independentTarget(FeatureCatalogStore.TrainingDatasetVersion logical) {
+        if (!Sha256Digests.matchesSha256(logical.definitionJson().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                logical.definitionSha256())) {
+            throw new IllegalArgumentException("Typed Dataset definition differs from its frozen digest");
+        }
+        return independentTarget(logical.definitionJson());
+    }
 
     /** Frozen server-owned target catalog binding, not a public request or signed release by itself. */
     public static Optional<String> independentS3Target(String canonicalDefinition) {

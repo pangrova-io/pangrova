@@ -66,8 +66,11 @@ public final class WorkerNativeStorageTasks {
             return catalogs.prepareOrdinaryFile(request);
         }
         CanonicalTaskRequests.requireTaskReadersSupported(request);
-        boolean qualification = catalogs != null && catalogs.trainingArtifactQualification();
-        var trainingRead = directTrainingRead(request, qualification);
+        boolean privateQualification = catalogs != null && catalogs.trainingArtifactQualification();
+        var typedRole = catalogs == null ? Optional.<TypedOssTargetRole>empty() : catalogs.typedOssTarget();
+        var trainingRead = directTrainingRead(request, privateQualification || typedRole.isPresent());
+        boolean qualification = privateQualification || typedRole.filter(role -> role.permits(request, trainingRead))
+                .isPresent();
         var candidates = qualifiedArtifactBindings(request, trainingRead, qualification, originalArtifactOutput);
         var bindings = connectorBindings(request);
         var connectorCatalogs = java.util.Set.copyOf(bindings.keySet());

@@ -199,6 +199,40 @@ class TrainingDatasetReadPlanTest {
     }
 
     @Test
+    void signedTypedOssOrdinaryReadUsesOriginalExactVersionAndProjectedVector() throws Exception {
+        String scope = "c".repeat(64);
+        var revision = new ExactObjectRevision(StorageType.OSS, scope, "export/generation/a.arrow", "original", 100);
+        var output = new GenerationOutput("object-a", "oss://acceptance/export/generation/a.arrow",
+                "TABULAR_DATA", "a", 0, GenerationOutputScope.WORK_UNIT, 100, 3,
+                "b".repeat(64), "", "", Optional.of(revision));
+        var vector = org.pangrova.protocol.type.VectorLogicalType.create(3);
+        var logical = List.of(org.pangrova.protocol.v2.ResultColumnLogicalType.newBuilder()
+                .setColumnIndex(1).setLogicalType(vector).build());
+        var schema = NamedStruct.newBuilder().addAllNames(List.of("id", "embedding"))
+                .setStruct(Type.Struct.newBuilder().setNullability(Type.Nullability.NULLABILITY_REQUIRED)
+                        .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder()
+                                .setNullability(Type.Nullability.NULLABILITY_REQUIRED)))
+                        .addTypes(vector.getSubstraitType())).build();
+        var sources = java.util.Map.of("cat.db.source", "5");
+        var fixture = publication(List.of(output), ByteString.copyFrom(java.util.HexFormat.of().parseHex(scope)),
+                sources, schema, List.of("id", "embedding"), logical);
+        var page = fixture.page(0, 3);
+        var signed = new TrainingDatasetStatementService.PublishedPage(page.version(), page.manifest(),
+                page.page(), sources, Optional.of("f".repeat(64)), logical, Set.of("worker-1"));
+        var planned = TrainingDatasetReadPlan.create(signed, "ordinary", 0, 3, List.of("embedding"));
+        var detail = Plan.parseFrom(planned.bytes()).getRelations(0).getRoot().getInput()
+                .getExtensionLeaf().getDetail().unpack(RelationDetailEnvelope.class).getTrainingRead();
+        assertThat(ObjectRevisionCodec.decode(detail.getObjectRanges(0).getObject().getExactRevision()))
+                .isEqualTo(revision);
+        assertThat(planned.projectedLogicalTypes()).hasSize(1);
+        assertThat(planned.objectBytes()).isEqualTo(100);
+        var unsigned = new TrainingDatasetStatementService.PublishedPage(page.version(), page.manifest(),
+                page.page(), sources, Optional.of("f".repeat(64)), logical);
+        assertThatThrownBy(() -> TrainingDatasetReadPlan.create(unsigned, "ordinary", 0, 3, List.of("embedding")))
+                .hasMessageContaining("private retained qualification");
+    }
+
+    @Test
     void rejectsChangedObjectVersionAndProjectionRatherThanRegeneratingManifest() {
         var publication = publication(List.of(FIRST, SECOND));
         var changed = new PublicationFixture(publication.version(),

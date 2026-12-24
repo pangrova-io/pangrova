@@ -18,6 +18,7 @@
  */
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification.IndependentTarget;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.common.text.Utf8Order;
 import java.util.Map;
@@ -171,10 +172,27 @@ final class DurableTabularExportPlanner {
     }
 
     String exactS3Target(String catalog, String tenant) {
+        return exactTypedTarget(catalog, tenant, false);
+    }
+
+    boolean independentOssDestination() {
+        return "oss".equals(TrainingDatasetStorageAuthority.canonicalRoot(baseArtifactUri + "/v2", true).getScheme());
+    }
+
+    String exactTypedTarget(String catalog, String tenant, boolean oss) {
         var storage = TrainingDatasetStorageAuthority.bindDeployment(
-                RetainedCatalogDeployment.open(catalogs, catalog, tenant), baseArtifactUri + "/v2", false);
-        requirePublicMaterializedDestination(storage);
+                RetainedCatalogDeployment.open(catalogs, catalog, tenant), baseArtifactUri + "/v2", oss);
+        requireTypedDestination(storage, oss);
         return Sha256Digests.sha256Hex(storage.getCatalog().toByteArray());
+    }
+
+    private static void requireTypedDestination(ArtifactStorageAuthority storage, boolean oss) {
+        if (!oss) {
+            requirePublicMaterializedDestination(storage);
+        } else if (!org.pangrova.protocol.storage.ArtifactStorageAuthorityContract.isOssCandidate(storage)
+                || storage.getExactRevisionScopeSha256().size() != 32) {
+            throw validation("Typed Dataset requires an independently qualified exact OSS output destination");
+        }
     }
 
     private static void requirePublicMaterializedDestination(ArtifactStorageAuthority storage) {
@@ -225,13 +243,15 @@ final class DurableTabularExportPlanner {
             List<RetainedTrainingExportSources.Member> members, boolean materializedVector,
             boolean privateMaterialized, Optional<String> typedInventory) {
         return prepareRetained(feature, requestedBy, compiled, members, materializedVector,
-                privateMaterialized, typedInventory, Optional.empty());
+                privateMaterialized, typedInventory, Optional.empty(), java.util.Set.of());
     }
 
     Prepared prepareRetained(ExportDefinition feature, String requestedBy, AuthorizedRelation compiled,
             List<RetainedTrainingExportSources.Member> members, boolean materializedVector,
-            boolean privateMaterialized, Optional<String> typedInventory, Optional<String> independentS3Target) {
-        if (independentS3Target.isPresent() && (members.size() != 1 || materializedVector || privateMaterialized
+            boolean privateMaterialized, Optional<String> typedInventory,
+            Optional<IndependentTarget> targetBinding,
+            java.util.Set<String> typedOssWorkers) {
+        if (targetBinding.isPresent() && (members.size() != 1 || materializedVector || privateMaterialized
                 || typedInventory.isEmpty() || feature.catalog().equals(
                         TrainingDatasetSourceRetention.name(members.get(0).hold().source()).catalog()))) {
             throw validation("Independent typed export requires one retained input and a distinct authorized target");
@@ -248,7 +268,8 @@ final class DurableTabularExportPlanner {
             throw validation("Training export primary differs from its canonical source vector");
         }
         return prepare(feature, primary.hold().source().snapshot(), primary.session(), requestedBy, compiled, members,
-                Optional.empty(), materializedVector, privateMaterialized, typedInventory, independentS3Target);
+                Optional.empty(), materializedVector, privateMaterialized, typedInventory,
+                targetBinding, typedOssWorkers);
     }
 
     private Prepared prepare(ExportDefinition feature, String sourceSnapshot, ConnectorSession connectorSession,
@@ -256,14 +277,18 @@ final class DurableTabularExportPlanner {
             Optional<SnapshotGenerationSplitPlanner.ProtectedSource> featureSource,
             boolean materializedVector, boolean privateMaterialized, Optional<String> typedInventory) {
         return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, members, featureSource,
-                materializedVector, privateMaterialized, typedInventory, Optional.empty());
+                materializedVector, privateMaterialized, typedInventory, Optional.empty(), java.util.Set.of());
     }
 
     private Prepared prepare(ExportDefinition feature, String sourceSnapshot, ConnectorSession connectorSession,
             String requestedBy, AuthorizedRelation compiled, List<RetainedTrainingExportSources.Member> members,
             Optional<SnapshotGenerationSplitPlanner.ProtectedSource> featureSource,
             boolean materializedVector, boolean privateMaterialized, Optional<String> typedInventory,
-            Optional<String> independentS3Target) {
+            Optional<IndependentTarget> targetBinding,
+            java.util.Set<String> typedOssWorkers) {
+        boolean typedOss = targetBinding.filter(
+                IndependentTarget::oss).isPresent();
+        if (typedOss != !typedOssWorkers.isEmpty()) throw validation("Typed OSS target lacks its signed Workers");
         Objects.requireNonNull(feature, "feature must not be null");
         Objects.requireNonNull(connectorSession, "connectorSession must not be null");
         requireText(sourceSnapshot, "sourceSnapshot");
@@ -278,16 +303,16 @@ final class DurableTabularExportPlanner {
         }
         // Output ownership is independent of source ordering for retained materialized vectors.
         // The actual target ALTER is part of the immutable deferred authorization scope below.
-        var destination = members.isEmpty() ? null : materializedVector || independentS3Target.isPresent()
+        var destination = members.isEmpty() ? null : materializedVector || targetBinding.isPresent()
                 ? RetainedCatalogDeployment.open(catalogs, feature.catalog(), feature.tenantId())
                 : members.get(0).deployment();
         var storageScope = destination == null ? null : TrainingDatasetStorageAuthority.bindDeployment(
-                destination, baseArtifactUri + "/v2", privateMaterialized);
-        if (materializedVector && !privateMaterialized || independentS3Target.isPresent()) {
-            requirePublicMaterializedDestination(storageScope);
+                destination, baseArtifactUri + "/v2", privateMaterialized || typedOss);
+        if (materializedVector && !privateMaterialized || targetBinding.isPresent()) {
+            requireTypedDestination(storageScope, typedOss);
         }
-        independentS3Target.ifPresent(binding -> {
-            if (!Sha256Digests.matchesSha256(storageScope.getCatalog().toByteArray(), binding)) {
+        targetBinding.ifPresent(binding -> {
+            if (!Sha256Digests.matchesSha256(storageScope.getCatalog().toByteArray(), binding.binding())) {
                 throw validation("Independent typed target deployment changed after definition enrollment");
             }
         });
@@ -363,16 +388,13 @@ final class DurableTabularExportPlanner {
         Optional<TrainingDatasetStorageAuthority.DeclaredProfile> declaredProfile = Optional.empty();
         if (storageScope != null) {
             storage = TrainingDatasetStorageAuthority.bindDeployment(destination, identity.stagingUri(),
-                    privateMaterialized);
+                    privateMaterialized || typedOss);
             if (!storage.getCatalog().equals(storageScope.getCatalog())
                     || storage.getRequireS3Version() != storageScope.getRequireS3Version()
                     || storage.getExactRevisionProvider() != storageScope.getExactRevisionProvider()) {
                 throw validation("Training Dataset storage deployment changed during export preparation");
             }
-            if (!logicalTypes.isEmpty() && (!storage.getRequireS3Version()
-                    || storage.getExactRevisionScopeSha256().size() != 32)) {
-                throw validation("Typed Dataset requires its independently qualified exact S3 output storage");
-            }
+            if (!logicalTypes.isEmpty()) requireTypedDestination(storage, typedOss);
             declaredProfile = TrainingDatasetStorageAuthority.requireDeclaredProfile(
                     storage, destination.descriptor(), profiles);
             var ordered = output.toBuilder().setStorageAuthority(storage)
@@ -399,7 +421,7 @@ final class DurableTabularExportPlanner {
         }
         OperatorBinding sink = sinkBuilder.build();
         generatedPreparation.ifPresent(generated ->
-                requireGeneratedWorker(feature.tenantId(), generated, sink, typedInventory));
+                requireGeneratedWorker(feature.tenantId(), generated, sink, typedInventory, typedOssWorkers));
         var prepared = FeatureExportStageGraph.prepare(compiled.stageGraph(), identity.jobId(), splits, sink,
                 MAX_ATTEMPTS, allocation, fixedAllocation, sourceReadBudget, generatedRelational);
         List<GenerationPage> pages = prepared.pages();
@@ -474,7 +496,7 @@ final class DurableTabularExportPlanner {
     }
 
     private void requireGeneratedWorker(String tenant, GeneratedPreparation generated, OperatorBinding sink,
-            Optional<String> typedInventory) {
+            Optional<String> typedInventory, java.util.Set<String> typedOssWorkers) {
         var bindings = new java.util.ArrayList<>(generated.relational().operatorBindings());
         if (bindings.stream().anyMatch(binding -> !binding.getCapability().equals(
                 BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef()))) {
@@ -484,6 +506,7 @@ final class DurableTabularExportPlanner {
         bindings.add(sink);
         java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> admissible = worker ->
                 worker != null && worker.workerExecutionIdentity() != null && requiredBytes > 0
+                        && (typedOssWorkers.isEmpty() || typedOssWorkers.contains(worker.workerId()))
                         && worker.capabilityInventory().getImmutableArtifactCacheCapacityBytes() >= requiredBytes
                         && typedInventory.map(digest -> Sha256Digests.matchesSha256(
                                 worker.capabilityInventory().toByteArray(), digest)).orElse(true)

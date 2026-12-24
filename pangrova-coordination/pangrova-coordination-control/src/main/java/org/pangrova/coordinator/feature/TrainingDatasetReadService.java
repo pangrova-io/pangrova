@@ -1854,7 +1854,9 @@ public final class TrainingDatasetReadService {
                                 BuiltInCapabilityCatalog.tabularExportTypedVectorPlanRef(),
                                 BuiltInCapabilityCatalog.tabularExportFormat()))
                         && publication.qualifiedNativeInventory().map(digest ->
-                                Sha256Digests.matchesSha256(inventory.toByteArray(), digest)).orElse(true));
+                                Sha256Digests.matchesSha256(inventory.toByteArray(), digest)).orElse(true),
+                candidate -> publication.typedOssWorkers().isEmpty()
+                        || publication.typedOssWorkers().contains(candidate.workerId()));
         var worker = placement.worker();
         var grant = placement.grant().toBuilder().setObjectStoreReadBytes(plan.objectBytes()).build();
         Instant now = clock.instant();
@@ -1922,7 +1924,12 @@ public final class TrainingDatasetReadService {
 
     static PageWorker selectPageWorker(WorkerSelector selector, String tenant, long objectBytes,
             Predicate<CapabilityInventory> supportsPage) {
-        var worker = selectPageCandidate(selector, tenant, objectBytes, supportsPage, candidate -> true);
+        return selectPageWorker(selector, tenant, objectBytes, supportsPage, candidate -> true);
+    }
+
+    private static PageWorker selectPageWorker(WorkerSelector selector, String tenant, long objectBytes,
+            Predicate<CapabilityInventory> supportsPage, Predicate<WorkerInfo> eligible) {
+        var worker = selectPageCandidate(selector, tenant, objectBytes, supportsPage, eligible);
         try {
             return recheckPageWorker(selector, worker, objectBytes);
         } catch (NoAvailableWorkerException departed) {
@@ -1930,7 +1937,7 @@ public final class TrainingDatasetReadService {
             // opportunity to use another qualified live incarnation.
             try {
                 var replacement = selectPageCandidate(selector, tenant, objectBytes, supportsPage,
-                        candidate -> !sameWorkerIncarnation(worker, candidate));
+                        candidate -> eligible.test(candidate) && !sameWorkerIncarnation(worker, candidate));
                 return recheckPageWorker(selector, replacement, objectBytes);
             } catch (NoAvailableWorkerException unavailable) {
                 if (unavailable != departed) departed.addSuppressed(unavailable);

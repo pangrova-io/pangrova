@@ -306,7 +306,8 @@ public final class DurableStageRuntime {
                 throw new IllegalStateException("Durable partition resource grant differs from its bound stage");
             }
             long work = placementWork(task);
-            var qualified = eligible.stream().filter(worker ->
+            var typedOss = dependencies.sourceReads().typedOssWorkerSupport(evidence.job(), task);
+            var qualified = eligible.stream().filter(typedOss).filter(worker ->
                     dependencies.sourceReads().artifactOutputWorkerMatches(job.tenantId(), task, worker)).toList();
             var leastLoaded = WorkerPlacementWork.leastLoaded(qualified, task.getOperatorBindingsList(),
                     work, windowWork, dependencies.localPlacementLoad());
@@ -321,8 +322,10 @@ public final class DurableStageRuntime {
             TaskScheduler placement, Map<WorkerExecutionIdentity, Double> windowWork) {
         long memory = execution.authority().dispatchSpec().maxMemoryBytes();
         var support = dependencies.sourceReads().workerSupport(task.evidence().job(), request);
+        var typedOss = dependencies.sourceReads().typedOssWorkerSupport(task.evidence().job(), request.taskRequest());
         var eligible = placement.eligibleWorkersForTenant(memory, dependencies.workers().getActiveWorkers(),
                 job.tenantId()).stream().filter(worker -> support.test(worker.capabilityInventory()))
+                .filter(typedOss)
                 .filter(worker -> dependencies.sourceReads().artifactOutputWorkerMatches(
                         job.tenantId(), request.taskRequest(), worker)).toList();
         long work = placementWork(request.taskRequest());
