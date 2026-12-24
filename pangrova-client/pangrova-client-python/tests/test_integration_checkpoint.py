@@ -183,6 +183,32 @@ class CheckpointTest(unittest.TestCase):
             with sqlite3.connect(incompatible) as con:
                 self.assertEqual(len(con.execute("PRAGMA table_info(pangrova_application_checkpoint)").fetchall()), 5)
 
+    def test_obsolete_four_column_owner_is_rejected_without_mutating_existing_database(self):
+        fixture = IntegrationContractTest()
+        fixture.setUp()
+        initial = ApplicationCheckpoint.begin(fixture.select().shard(0, 1), "original")
+        with TemporaryDirectory() as path:
+            db = Path(path) / "obsolete.db"
+            with sqlite3.connect(db) as con:
+                con.execute("""CREATE TABLE pangrova_application_checkpoint (
+                    selection TEXT NOT NULL, shard TEXT NOT NULL, epoch INTEGER NOT NULL,
+                    wire TEXT NOT NULL, PRIMARY KEY(selection, shard, epoch))""")
+                con.execute("INSERT INTO pangrova_application_checkpoint VALUES (?, ?, ?, ?)",
+                            (initial.selection_digest, initial.shard_id, initial.epoch, initial.wire()))
+                con.execute("CREATE TABLE application_records(value TEXT)")
+                con.execute("INSERT INTO application_records VALUES ('preserved')")
+                schema = con.execute("SELECT sql FROM sqlite_schema ORDER BY name").fetchall()
+                rows = con.execute("SELECT * FROM pangrova_application_checkpoint").fetchall()
+
+            with self.assertRaisesRegex(DatasetReadError, "control schema"):
+                LocalCheckpointStore(db)
+
+            with sqlite3.connect(db) as con:
+                self.assertEqual(con.execute("SELECT sql FROM sqlite_schema ORDER BY name").fetchall(), schema)
+                self.assertEqual(con.execute("SELECT * FROM pangrova_application_checkpoint").fetchall(), rows)
+                self.assertEqual(con.execute("SELECT * FROM application_records").fetchall(), [("preserved",)])
+                self.assertEqual(len(con.execute("PRAGMA table_info(pangrova_application_checkpoint)").fetchall()), 4)
+
     def test_two_real_connections_one_wins(self):
         fixture = IntegrationContractTest()
         fixture.setUp()

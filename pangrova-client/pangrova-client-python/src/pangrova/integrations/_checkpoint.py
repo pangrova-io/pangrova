@@ -157,11 +157,8 @@ class LocalCheckpointStore:
             con.execute("""CREATE TABLE IF NOT EXISTS main.pangrova_application_checkpoint (
                         selection TEXT NOT NULL, shard TEXT NOT NULL, epoch INTEGER NOT NULL, wire TEXT NOT NULL,
                         pending_stage_output TEXT, PRIMARY KEY(selection, shard, epoch))""")
-            # The original four-column owner may be upgraded transactionally.
-            # Never silently adopt a differently keyed application table.
-            legacy = self._require_owner_schema(con, allow_legacy=True)
-            if legacy:
-                con.execute("ALTER TABLE main.pangrova_application_checkpoint ADD COLUMN pending_stage_output TEXT")
+            # Require the one current control schema. Never migrate or adopt
+            # an incompatible application-owned table implicitly.
             self._require_owner_schema(con)
 
     @staticmethod
@@ -169,13 +166,13 @@ class LocalCheckpointStore:
         return checkpoint.selection_digest, checkpoint.shard_id, checkpoint.epoch
 
     @staticmethod
-    def _require_owner_schema(con, *, allow_legacy=False):
+    def _require_owner_schema(con):
         columns = tuple((row[1], row[2].upper(), row[3], row[4], row[5])
                         for row in con.execute("PRAGMA main.table_info(pangrova_application_checkpoint)"))
-        legacy = (("selection", "TEXT", 1, None, 1), ("shard", "TEXT", 1, None, 2),
-                  ("epoch", "INTEGER", 1, None, 3), ("wire", "TEXT", 1, None, 0))
-        current = legacy + (("pending_stage_output", "TEXT", 0, None, 0),)
-        if columns != current and not (allow_legacy and columns == legacy):
+        current = (("selection", "TEXT", 1, None, 1), ("shard", "TEXT", 1, None, 2),
+                   ("epoch", "INTEGER", 1, None, 3), ("wire", "TEXT", 1, None, 0),
+                   ("pending_stage_output", "TEXT", 0, None, 0))
+        if columns != current:
             raise DatasetReadError("Unexpected original application checkpoint control schema")
         owner = con.execute("""SELECT type FROM main.sqlite_schema
                              WHERE name='pangrova_application_checkpoint' COLLATE NOCASE""").fetchone()
@@ -186,7 +183,6 @@ class LocalCheckpointStore:
         if con.execute("""SELECT 1 FROM main.sqlite_schema WHERE type='trigger'
                        AND tbl_name='pangrova_application_checkpoint' COLLATE NOCASE LIMIT 1""").fetchone():
             raise DatasetReadError("Application checkpoint control-table triggers are not supported")
-        return columns == legacy
 
     def _begin_mutation(self, con):
         con.execute("BEGIN IMMEDIATE")
