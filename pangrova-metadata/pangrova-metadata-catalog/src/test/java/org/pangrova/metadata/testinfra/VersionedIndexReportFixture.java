@@ -80,6 +80,14 @@ public final class VersionedIndexReportFixture implements AutoCloseable {
                 job.tenantId(), job.stagingUri(), authority, original);
     }
 
+    /** Canonical original stage binding bytes for metadata tests without protocol ownership. */
+    public static byte[] originalBindings(GenerationJob job) {
+        return org.pangrova.protocol.v2.OperatorBindingSet.newBuilder()
+                .addBindings(org.pangrova.protocol.v2.OperatorBinding.newBuilder()
+                        .setOutputArtifact(outputTemplate(job)))
+                .build().toByteArray();
+    }
+
     public GenerationPageCompletion publish(GenerationJob job, GenerationLease lease,
             List<GenerationOutput> descriptions, Instant now) {
         URI root = URI.create(job.stagingUri());
