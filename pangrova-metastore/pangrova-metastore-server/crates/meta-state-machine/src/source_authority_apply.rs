@@ -150,7 +150,7 @@ impl Selected<'_, '_>{
   let Some(raw)=self.get(state_model::authoritative_anchor_key(self.generation,execution).map_err(err)?)?else{return Ok(None)};
   let(revision,anchor)=AnchorState::decode(&raw).map_err(err)?;prior(revision,self.previous)?;
   if anchor.anchor.execution_id!=execution||anchor.anchor.owner_id!=owner||anchor.anchor.owner_incarnation!=incarnation||anchor.anchor.fencing_token!=fence{return Ok(None)}
-  let Some(raw)=self.get(state_model::authoritative_owner_index_key(self.generation,owner,incarnation,execution).map_err(err)?)?else{return Ok(None)};
+  let Some(raw)=self.get_family(Family::Auxiliary,state_model::authoritative_owner_index_key(self.generation,owner,incarnation,execution).map_err(err)?)?else{return Ok(None)};
   let(index_rev,index)=state_model::OwnerIndex::decode(&raw).map_err(err)?;prior(index_rev,self.previous)?;
   if index_rev!=revision||index.token!=fence||index.version!=anchor.version{return Err(err("global execution anchor/owner index mismatch"))}
   Ok(Some(anchor))
@@ -1051,11 +1051,14 @@ mod physical_authority_tests {
   assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);assert!(check("query","owner","inc",3).unwrap().is_none());
   let mut b=AtomicBatch::new(limits);b.put(Family::State,&key,&anchor.encode(5).unwrap()).unwrap();
   assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);assert!(check("query","owner","inc",3).unwrap().is_none());
-  let mut b=AtomicBatch::new(limits);b.put(Family::State,&index,&state_model::OwnerIndex{token:2,version:4}.encode(5).unwrap()).unwrap();
-  assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);assert!(check("query","owner","inc",3).is_err());
-  let mut b=AtomicBatch::new(limits);b.put(Family::State,&index,&state_model::OwnerIndex{token:3,version:4}.encode(6).unwrap()).unwrap();
-  assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);assert!(check("query","owner","inc",3).is_err());
+  // Even a byte-exact index in the wrong family must not grant authority.
   let mut b=AtomicBatch::new(limits);b.put(Family::State,&index,&state_model::OwnerIndex{token:3,version:4}.encode(5).unwrap()).unwrap();
+  assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);assert!(check("query","owner","inc",3).unwrap().is_none());
+  let mut b=AtomicBatch::new(limits);b.delete(Family::State,&index).unwrap();b.put(Family::Auxiliary,&index,&state_model::OwnerIndex{token:2,version:4}.encode(5).unwrap()).unwrap();
+  assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);assert!(check("query","owner","inc",3).is_err());
+  let mut b=AtomicBatch::new(limits);b.put(Family::Auxiliary,&index,&state_model::OwnerIndex{token:3,version:4}.encode(6).unwrap()).unwrap();
+  assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);assert!(check("query","owner","inc",3).is_err());
+  let mut b=AtomicBatch::new(limits);b.put(Family::Auxiliary,&index,&state_model::OwnerIndex{token:3,version:4}.encode(5).unwrap()).unwrap();
   assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
   assert_eq!(check("query","owner","inc",3).unwrap(),Some(anchor));
   assert!(check("query","owner","inc",2).unwrap().is_none());
