@@ -1546,6 +1546,59 @@ pub(crate) mod tests {
         seal.finish().unwrap()
     }
 
+    /// Candidate hierarchy over the actual independently re-observed SDK sidecar.
+    /// The local private receipt below is only a fixture identity, never an
+    /// authenticated S3/OSS receipt or permission to enable a larger profile.
+    async fn qualification_extent(prepared: &PreparedManagedBlob,
+            observed: &ObservedManagedBlobCandidate, field: i32)
+            -> super::super::hierarchical_extent::Extent {
+        use super::super::hierarchical_extent::{Child, Extent, LeafObservation};
+        let sidecar = prepared.segment_manifest.as_ref().unwrap();
+        let path = prepared.stage.root().clone().join("_pangrova")
+            .join("extent-fixture").join(format!("{}.segments", prepared.manifest.version));
+        let store = Arc::new(crate::write::physical_stage::BoundedStore::private_metadata(
+            path.clone(), sidecar.bytes.len() as u64));
+        store.put(&path, sidecar.bytes.clone().into()).await.unwrap();
+        let stat = observe(store.as_ref(), &path, None).await.unwrap();
+        let object = ExactObject::new(store, stat, 64 * 1024).unwrap();
+        let content = digest_object(&object).await.unwrap();
+        let retained_bytes = object.stream_range(0..object.size(), 64 * 1024).await.unwrap()
+            .try_collect::<Vec<_>>().await.unwrap().concat();
+        assert_eq!(retained_bytes, sidecar.bytes);
+        observed.require_segment_manifest(field, &retained_bytes).unwrap();
+        let scope: [u8; 32] = Sha256::digest(prepared.stage.root().as_ref().as_bytes()).into();
+        let mut fixture_receipt = Sha256::new();
+        fixture_receipt.update(b"pangrova.test-only.local-exact-extent-receipt\0");
+        fixture_receipt.update(scope);
+        fixture_receipt.update(prepared.manifest.version.to_be_bytes());
+        fixture_receipt.update(prepared.manifest_sha256);
+        fixture_receipt.update(object.size().to_be_bytes());
+        fixture_receipt.update(content);
+        let receipt = fixture_receipt.finalize().into();
+        let child = |proof| Child { first: 0, rows: prepared.manifest.next_row_id,
+            version: prepared.manifest.version, bytes: object.size(), receipt, content, proof };
+        let producer = Extent { scope, field: field as u32, version: prepared.manifest.version,
+            level: 1, first: 0, rows: prepared.manifest.next_row_id,
+            children: vec![child(prepared.tree_proofs.get(&field).unwrap().digest())] };
+        let reader = Extent { children: vec![child(observed.tree_proofs.get(&field).unwrap().digest())],
+            ..producer.clone() };
+        let bytes = producer.encode().unwrap();
+        let hash = Sha256::digest(&bytes).into();
+        assert_eq!(Extent::require_root(&bytes, hash, scope, field as u32, prepared.manifest.version,
+            prepared.manifest.next_row_id), Some(reader.clone()));
+        let proof = observed.tree_proofs.get(&field).unwrap().digest();
+        let original_leaf = LeafObservation { scope, field: field as u32,
+            version: observed.manifest.version, first: 0, rows: observed.manifest.next_row_id,
+            receipt, bytes: &retained_bytes, proof };
+        assert!(reader.require_leaf(0, &original_leaf));
+        assert!(!reader.require_leaf(0, &LeafObservation { proof: [0; 32], ..original_leaf }));
+        assert!(!reader.require_leaf(0, &LeafObservation { receipt: [0; 32], ..original_leaf }));
+        assert!(!reader.require_leaf(0, &LeafObservation { first: 1, ..original_leaf }));
+        assert!(!reader.require_leaf(0, &LeafObservation { scope: [0; 32], ..original_leaf }));
+        assert_eq!(reader.encode(), Some(bytes));
+        reader
+    }
+
     /// Exercise the same production uncommitted APPEND preparation against
     /// actual exact local CREATE output, not a synthetic manifest. This
     /// fixture is private SDK evidence; provider/PG ownership is separate.
@@ -1585,6 +1638,7 @@ pub(crate) mod tests {
             assert_eq!(old_independent.field_rows().unwrap(), vec![(field,
                 ObservedManagedBlobCandidate::rows_sha256(&row_facts))]);
             old_independent.require_segment_manifest(field, &old.segment_manifest.as_ref().unwrap().bytes).unwrap();
+            let old_extent = qualification_extent(&old, &old_independent, field).await;
             let base_facts = ManagedBlobParentExpectation {
                 membership: &old_intent, version: 1, rows: 4, manifest_sha256: old.manifest_sha256,
                 physical_schema_sha256: old.physical_schema_sha256,
@@ -1646,6 +1700,13 @@ pub(crate) mod tests {
             assert_eq!(next_independent.field_rows().unwrap(), vec![(field,
                 ObservedManagedBlobCandidate::rows_sha256(&all_facts))]);
             next_independent.require_segment_manifest(field, &next.segment_manifest.as_ref().unwrap().bytes).unwrap();
+            let next_extent = qualification_extent(&next, &next_independent, field).await;
+            // Both versions are partial tails: the successor independently
+            // re-observed the original rows and may not reuse the old receipt.
+            assert_ne!(old_extent.children[0].receipt, next_extent.children[0].receipt);
+            assert_ne!(old_extent.children[0].proof, next_extent.children[0].proof);
+            assert_ne!(old_extent.children[0].content, next_extent.children[0].content);
+
 
             assert_eq!(next.manifest.version, 2);
             assert_eq!(next.manifest.next_row_id, 8);

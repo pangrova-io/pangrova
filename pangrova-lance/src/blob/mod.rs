@@ -24,6 +24,9 @@ mod segment_manifest;
 #[cfg(feature = "official-candidate")]
 mod segment_tree_seal;
 
+#[cfg(all(feature = "official-candidate", test))]
+mod hierarchical_extent;
+
 #[cfg(feature = "official-candidate")]
 pub(crate) mod stage_lease;
 
