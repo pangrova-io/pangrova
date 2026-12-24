@@ -6,7 +6,6 @@ from decimal import Decimal
 import importlib.util
 import json
 from pathlib import Path
-import re
 import sys
 
 
@@ -94,43 +93,13 @@ def classify(base, current, same_jar):
             "unqualified": unqualified, "review_required": review, "cases": result}
 
 
-def jar_hash(value):
-    if not re.fullmatch(r"[a-f0-9]{64}", value):
-        raise argparse.ArgumentTypeError("expected lowercase SHA-256")
-    return value
-
-
-def associated_hashes(directory):
-    expected = {"base.jar", "candidate.jar"}
-    seen = {}
-    for line in (directory / "harness-sha256.txt").read_text(encoding="utf-8").splitlines():
-        raw, name = line.split()
-        if name not in expected or name in seen:
-            raise ValueError("incomplete or ambiguous harness SHA-256 receipt")
-        seen[name] = jar_hash(raw)
-    if seen.keys() != expected:
-        raise ValueError("incomplete harness SHA-256 receipt")
-    cpus = set()
-    for index, role in enumerate(("base", "candidate", "candidate", "base"), start=1):
-        label = f"phase{index}-{role}"
-        phase = (directory / f"{label}.resources.jsonl").read_text(encoding="utf-8").splitlines()
-        if len(phase) < 3:
-            raise ValueError(f"{label}: incomplete phase receipt")
-        metadata = json.loads(phase[0], object_pairs_hook=GATE.unique_object)["metadata"]
-        summary = json.loads(phase[-1], object_pairs_hook=GATE.unique_object)["summary"]
-        if metadata["phase"] != label or metadata["jar_sha256"] != seen[f"{role}.jar"] or summary["status"] != 0:
-            raise ValueError(f"{label}: invalid phase executable or completion receipt")
-        cpu = metadata["expected_cpu"]
-        if type(cpu) is not int or cpu < 0 or cpu not in metadata["collector_affinity"]:
-            raise ValueError(f"{label}: invalid CPU affinity evidence")
-        cpus.add(cpu)
-        count = summary["sample_count"]
-        if type(count) is not int or count < 2 or any(
-                summary["available_samples"].get(field) != count for field in ("cpu_ticks", "throttled_usec")):
-            raise ValueError(f"{label}: unavailable CPU or cgroup telemetry")
-    if len(cpus) != 1:
-        raise ValueError("the four JMH phases used different logical CPUs")
-    return seen["base.jar"], seen["candidate.jar"]
+def associated_hashes(directory, base, candidate):
+    """Qualification requires the complete predeclared paired cohort."""
+    spec = importlib.util.spec_from_file_location(
+        "paired_jmh", Path(__file__).with_name("run-jmh-paired.py"))
+    paired = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(paired)
+    return paired.validate(directory, base, candidate)
 
 
 def main():
@@ -140,7 +109,7 @@ def main():
     parser.add_argument("--evidence-dir", required=True, type=Path)
     args = parser.parse_args()
     try:
-        base_hash, candidate_hash = associated_hashes(args.evidence_dir)
+        base_hash, candidate_hash = associated_hashes(args.evidence_dir, args.base, args.candidate)
         report = classify(args.base, args.candidate, base_hash == candidate_hash)
     except (ValueError, KeyError, TypeError, ArithmeticError, OSError, argparse.ArgumentTypeError) as error:
         print(f"INVALID_EVIDENCE: {error}", file=sys.stderr)

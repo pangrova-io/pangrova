@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -56,7 +57,8 @@ class NativeToolchainTest(unittest.TestCase):
         github_path.touch()
         env = dict(self.env, GITHUB_ENV=str(github_env), GITHUB_PATH=str(github_path),
                    TRACE=str(self.root / "trace"), LLVM_PREFIX=str(self.root / "llvm"),
-                   TEST_SDKROOT=str(self.root / "macos sdk"), RUNNER_TEMP=str(self.root))
+                   TEST_SDKROOT=str(self.root / "macos sdk"), RUNNER_TEMP=str(self.root),
+                   GITHUB_ACTION_PATH=str(action_path.parent))
         result = subprocess.run(["bash", "-e", "-c", action_script(name, action_path)], env=env,
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -118,9 +120,113 @@ exit 1
                                 env=env, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
 
+    def fake_flex_prefix(self, prefix):
+        self.executable(prefix / "bin/flex", """
+if [ "$1" = "--version" ]; then echo "flex 2.7.21"; exit 0; fi
+printf 'generate %s\n' "$*" >> "$TRACE"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then shift; printf "%s\n" "fixture scanner" > "$1"; exit 0; fi
+  shift
+done
+exit 1
+""")
+        (prefix / "include").mkdir(parents=True, exist_ok=True)
+        (prefix / "include/FlexLexer.h").write_text("fixture header\n")
+        (prefix / "lib").mkdir(parents=True, exist_ok=True)
+        (prefix / "lib/libfl.a").write_text("fixture runtime\n")
+
+    def test_flex_probe_compiles_links_runs_and_rejects_wrong_header(self):
+        gcc, gxx, ar = map(shutil.which, ("gcc", "g++", "ar"))
+        if not all((gcc, gxx, ar)):
+            self.skipTest("actual local compiler and static archiver unavailable")
+        self.macos_tooling()
+        prefix = self.root / "flex"
+        self.executable(prefix / "bin/flex", r"""
+if [ "$1" = "--version" ]; then echo "flex 2.7.21"; exit 0; fi
+case "$*" in
+  *scanner.cpp*)
+    printf '%s\n' '#include <FlexLexer.h>' 'int main() { return 0; }' > scanner.cpp.tmp
+    mv scanner.cpp.tmp scanner.cpp ;;
+  *scanner.c*)
+    printf '%s\n' 'extern int yywrap(void); int main(void){return yywrap()==1?0:1;}' > "$2" ;;
+  *) exit 1 ;;
+esac
+""")
+        header = prefix / "include/FlexLexer.h"
+        header.write_text("#define YY_FLEXLEXER_MAJOR_VERSION 2\n"
+                          "#define YY_FLEXLEXER_MINOR_VERSION 7\n"
+                          "#define YY_FLEXLEXER_SUBMINOR_VERSION 21\n")
+        source = self.root / "runtime.c"
+        source.write_text("int yywrap(void) {return 1;}\n")
+        obj = self.root / "runtime.o"
+        subprocess.run([gcc, "-c", str(source), "-o", str(obj)], check=True)
+        (prefix / "lib/libfl.a").unlink()
+        subprocess.run([ar, "rcs", str(prefix / "lib/libfl.a"), str(obj)], check=True)
+        compiler = self.root / "llvm17/bin"
+        self.executable(compiler / "clang", f"exec {shlex.quote(gcc)} \"$@\"")
+        self.executable(compiler / "clang++", f"exec {shlex.quote(gxx)} \"$@\"")
+        self.executable(self.bin / "curl", "exit 22")
+        env = dict(self.env, TRACE=str(self.root / "trace"), RUNNER_TEMP=str(self.root),
+                   PANGROVA_LLVM_PREFIX=str(compiler.parent),
+                   PANGROVA_BISON_BIN=str(self.root / "bison/bin/bison"),
+                   SDKROOT=str(self.root), MACOSX_DEPLOYMENT_TARGET="13.0")
+        script = ACTION.parent / "install-macos-flex.sh"
+        result = subprocess.run(["bash", str(script)], env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(prefix))
+        header.write_text(header.read_text().replace("MINOR_VERSION 7", "MINOR_VERSION 6"))
+        result = subprocess.run(["bash", str(script)], env=env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("static assertion failed", result.stderr)
+
+    def fake_flex_release(self, failure=""):
+        archive = self.root / "flex-release.tar.gz"
+        source = self.root / "release/flex-2.7.21"
+        (source / "src").mkdir(parents=True)
+        self.executable(source / "configure", """
+printf '%s\n' "$*" >> "$TRACE"
+test "$FLEX_FAILURE" != configure || exit 1
+for arg in "$@"; do
+  case "$arg" in --prefix=*) printf '%s\n' "${arg#--prefix=}" > prefix ;;
+  esac
+done
+""")
+        template = self.root / "template-flex"
+        self.fake_flex_prefix(template)
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(source, arcname="flex-2.7.21")
+        self.executable(self.bin / "curl", """
+printf 'download %s\n' "$*" >> "$TRACE"
+test "$FLEX_FAILURE" != download || exit 22
+while [ "$#" -gt 0 ] && [ "$1" != "--output" ]; do shift; done
+test "$#" -ge 2 || exit 1
+cp "$FLEX_FIXTURE_ARCHIVE" "$2"
+""")
+        self.executable(self.bin / "shasum", """
+printf '%s\n' "$*" >> "$TRACE"
+read -r digest archive
+printf 'digest %s\n' "$digest" >> "$TRACE"
+test "$digest" = f85b538f997f50e3f391b87d051021aad41c4335b61a43bf82e82659044bb361 &&
+  test -f "$archive" && test "$FLEX_FAILURE" != checksum && tar -tzf "$archive" >/dev/null
+""")
+        self.executable(self.bin / "make", """
+printf 'make %s\n' "$*" >> "$TRACE"
+test "$FLEX_FAILURE" != build || exit 1
+for arg in "$@"; do
+  case "$arg" in DESTDIR=*) destination="${arg#DESTDIR=}";; esac
+done
+if [ -n "${destination:-}" ]; then
+  prefix="$(cat prefix)"
+  mkdir -p "$(dirname "$destination$prefix")"
+  cp -R "$FLEX_TEMPLATE" "$destination$prefix"
+  if [ "$FLEX_FAILURE" = header ]; then rm "$destination$prefix/include/FlexLexer.h"; fi
+fi
+""")
+        self.env.update(FLEX_FIXTURE_ARCHIVE=str(archive), FLEX_TEMPLATE=str(template), FLEX_FAILURE=failure)
+
     def macos_tooling(self, llvm_formula="llvm@17", bison_installed=True, flex_installed=True):
         for name in ("cmake", "ninja", "autoconf", "automake", "glibtoolize",
-                     "pkg-config", "flex"):
+                     "pkg-config", "flex", "m4"):
             self.executable(self.bin / name, "exit 0")
         self.executable(self.bin / "bison", 'echo "bison (GNU Bison) 2.3"')
         bison = self.root / "bison/bin/bison"
@@ -128,16 +234,31 @@ exit 1
             self.executable(bison, 'echo "bison (GNU Bison) 3.8.2"')
         flex = self.root / "flex/bin/flex"
         if flex_installed:
-            self.executable(flex, 'echo "flex 2.6.4"')
-            flex_header = self.root / "flex/include/FlexLexer.h"
-            flex_header.parent.mkdir(parents=True)
-            flex_header.touch()
+            self.fake_flex_prefix(self.root / "flex")
         prefix = self.root / llvm_formula.replace("@", "")
-        self.executable(prefix / "bin/clang++",
-                        'echo "Homebrew clang version 17.0.6"')
+        compiler = """
+if [ "$1" = "--version" ]; then echo "Homebrew clang version 17.0.6"; exit 0; fi
+printf 'compile %s\n' "$*" >> "$TRACE"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then
+    shift
+    printf '%s\n' '#!/bin/sh' 'exit 0' > "$1"
+    chmod +x "$1"
+    exit 0
+  fi
+  shift
+done
+exit 1
+"""
+        self.executable(prefix / "bin/clang++", compiler)
+        self.executable(prefix / "bin/clang", compiler)
         self.executable(self.bin / "brew", f"""
 printf 'auto-update=%s install-upgrade=%s\\n' "${{HOMEBREW_NO_AUTO_UPDATE:-}}" "${{HOMEBREW_NO_INSTALL_UPGRADE:-}}" >> "$TRACE"
 printf '%s\\n' "$*" >> "$TRACE"
+if [ "$1" = "--cache" ]; then
+  printf '%s\n' "${{FLEX_CACHE_PATH:-}}"
+  exit 0
+fi
 if [ "$1" = "--prefix" ]; then
   case "$2" in
     {llvm_formula}) printf '%s\\n' "{prefix}" ;;
@@ -156,15 +277,13 @@ if [ "$1" = "install" ] && [ "$2" = "bison" ]; then
   chmod +x "$HOME/bison/bin/bison"
 fi
 if [ "$1" = "install" ] && [ "$2" = "flex" ]; then
-  mkdir -p "$HOME/flex/bin" "$HOME/flex/include"
-  printf '%s\\n' '#!/bin/sh' 'echo "flex 2.6.4"' > "$HOME/flex/bin/flex"
-  chmod +x "$HOME/flex/bin/flex"
-  touch "$HOME/flex/include/FlexLexer.h"
+  echo "unexpected rolling Homebrew Flex install" >&2
+  exit 1
 fi
 """)
         sdk_root = self.root / "macos sdk"
         (sdk_root / "usr/include").mkdir(parents=True)
-        self.executable(self.bin / "xcrun", 'printf "%s\\n" "$TEST_SDKROOT"')
+        self.executable(self.bin / "xcrun", 'if [ "$1" = "lipo" ]; then exit 0; fi; printf "%s\\n" "$TEST_SDKROOT"')
         return sdk_root, prefix
 
     def test_macos_action_exports_the_selected_llvm_prefix(self):
@@ -176,7 +295,7 @@ fi
         self.assertNotIn("ccache", trace)
         self.assertNotIn("update --quiet", trace)
         self.assertEqual(environment, f"PANGROVA_LLVM_PREFIX={prefix}\nSDKROOT={sdk_root}\n"
-                                      "MACOSX_DEPLOYMENT_TARGET=13.0\n")
+                                      f"MACOSX_DEPLOYMENT_TARGET=13.0\nPANGROVA_FLEX_PREFIX={self.root / 'flex'}\n")
         self.assertIn(f"{prefix / 'bin'}\n", path)
         self.assertIn(f"{self.root / 'bison/bin'}\n", path)
         self.assertNotIn("install bison\n", trace)
@@ -253,19 +372,68 @@ test "$#" -eq 5 && test "$1" = lipo && test -x "$2" &&
         self.assertIn("install bison\n", trace)
         self.assertIn(f"{self.root / 'bison/bin'}\n", path)
 
-    def test_macos_action_installs_flex_when_only_the_system_executable_exists(self):
+    def test_macos_action_never_installs_rolling_homebrew_flex(self):
         self.macos_tooling(flex_installed=False)
-        _, path, trace = self.run_action("Install build tools (macOS)")
-        self.assertIn("install flex\n", trace)
-        self.assertIn(f"{self.root / 'flex/bin'}\n", path)
-        self.assertTrue((self.root / "flex/include/FlexLexer.h").is_file())
+        self.fake_flex_release()
+        environment, path, trace = self.run_action("Install build tools (macOS)")
+        qualified = self.root / ".pangrova-tools/flex-2.7.21"
+        self.assertNotIn("install flex", trace)
+        self.assertIn(f"PANGROVA_FLEX_PREFIX={qualified}\n", environment)
+        self.assertIn(f"{qualified / 'bin'}\n", path)
+        self.assertTrue((qualified / "include/FlexLexer.h").is_file())
+        self.assertIn("flex-2.7.21.tar.gz", trace)
+        self.assertIn("--disable-nls", trace)
+
+    def test_flex_source_cache_reuse_is_exact_and_read_only(self):
+        self.macos_tooling(flex_installed=False)
+        self.fake_flex_release()
+        self.env["FLEX_CACHE_PATH"] = self.env["FLEX_FIXTURE_ARCHIVE"]
+        original = Path(self.env["FLEX_CACHE_PATH"]).read_bytes()
+        _, _, trace = self.run_action("Install build tools (macOS)")
+        self.assertIn("--cache --build-from-source flex", trace)
+        self.assertNotIn("download --proto", trace)
+        self.assertEqual(Path(self.env["FLEX_CACHE_PATH"]).read_bytes(), original)
+
+    def test_nonmatching_flex_source_cache_is_not_modified_or_used(self):
+        self.macos_tooling(flex_installed=False)
+        self.fake_flex_release()
+        cache = self.root / "other-version.tar.gz"
+        cache.write_bytes(b"not the pinned release")
+        self.env["FLEX_CACHE_PATH"] = str(cache)
+        _, _, trace = self.run_action("Install build tools (macOS)")
+        self.assertIn("download --proto", trace)
+        self.assertEqual(cache.read_bytes(), b"not the pinned release")
+
+    def test_flex_source_failures_never_export_unqualified_prefix(self):
+        for failure in ("download", "checksum", "configure", "build", "header"):
+            with self.subTest(failure=failure):
+                fixture = NativeToolchainTest()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                fixture.macos_tooling(flex_installed=False)
+                fixture.fake_flex_release(failure)
+                github_env = fixture.root / "github-env"
+                github_path = fixture.root / "github-path"
+                env = dict(fixture.env, GITHUB_ENV=str(github_env), GITHUB_PATH=str(github_path),
+                           TRACE=str(fixture.root / "trace"), LLVM_PREFIX=str(fixture.root / "llvm"),
+                           TEST_SDKROOT=str(fixture.root / "macos sdk"), RUNNER_TEMP=str(fixture.root),
+                           GITHUB_ACTION_PATH=str(ACTION.parent))
+                result = subprocess.run(["bash", "-e", "-c", action_script("Install build tools (macOS)")],
+                                        env=env, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(github_env.exists())
+                self.assertFalse(github_path.exists())
+                trace = (fixture.root / "trace").read_text()
+                self.assertNotIn("install flex", trace)
+                if failure in ("download", "checksum"):
+                    self.assertNotIn("--disable-nls", trace)
 
     def test_macos_action_prefers_an_installed_newer_llvm_without_installing(self):
         _, prefix = self.macos_tooling(llvm_formula="llvm@18")
         environment, path, _ = self.run_action("Install build tools (macOS)")
         self.assertEqual(environment, f"PANGROVA_LLVM_PREFIX={prefix}\n"
                                       f"SDKROOT={self.root / 'macos sdk'}\n"
-                                      "MACOSX_DEPLOYMENT_TARGET=13.0\n")
+                                      f"MACOSX_DEPLOYMENT_TARGET=13.0\nPANGROVA_FLEX_PREFIX={self.root / 'flex'}\n")
         self.assertIn(f"{prefix / 'bin'}\n", path)
 
     def bootstrap(self, prefix=None, sdkroot=None, full=False, build_deps=False, arch="arm64"):

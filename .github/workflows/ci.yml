@@ -700,16 +700,9 @@ jobs:
           printf 'base=%s\ncandidate=%s\nevent_base=%s\nevent_head=%s\n' \
             "$(git -C jmh-base rev-parse HEAD)" "$GITHUB_SHA" "$EVENT_BASE_SHA" "$EVENT_HEAD_SHA" \
             > target/jmh/revisions.txt
-          # Use the same allowed logical CPU for all four independent JVM sweeps.
+          # The same logical CPU, complete cases, four original forks per case.
           cpu="$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')"
-          printf 'cpu=%s\norder=base,candidate,candidate,base\n' "$cpu" > target/jmh/sampling.txt
-          measure() {
-            python3 pangrova-testing/pangrova-testing-benchmark/scripts/record-jmh-resources.py \
-              --phase "$2" --cpu "$cpu" --jar "$1" --receipt "target/jmh/$2.resources.jsonl" -- \
-              java --add-opens=java.base/java.nio=ALL-UNNAMED -jar "$1" \
-              -f 1 -wi 2 -i 3 -t 1 -foe true -jvmArgsAppend '-Xms512m -Xmx512m' \
-              -rf json -rff "target/jmh/$2.json"
-          }
+          printf 'cpu=%s\norder=paired ABBA,BAAB; alternate by frozen case index\n' "$cpu" > target/jmh/sampling.txt
           executables="$RUNNER_TEMP/jmh-executables"
           mkdir -p "$executables"
           canonicalizer=pangrova-testing/pangrova-testing-benchmark/scripts/canonical-jmh-jar.py
@@ -717,10 +710,9 @@ jobs:
           python3 "$canonicalizer" "jmh-base/$jar" "$executables/base.jar"
           python3 "$canonicalizer" "$jar" "$executables/candidate.jar"
           (cd "$executables" && sha256sum base.jar candidate.jar) > target/jmh/harness-sha256.txt
-          measure "$executables/base.jar" phase1-base
-          measure "$executables/candidate.jar" phase2-candidate
-          measure "$executables/candidate.jar" phase3-candidate
-          measure "$executables/base.jar" phase4-base
+          python3 pangrova-testing/pangrova-testing-benchmark/scripts/run-jmh-paired.py \
+            --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
+            --cpu "$cpu" --evidence-dir target/jmh
           pool=pangrova-testing/pangrova-testing-benchmark/scripts/pool-jmh-sweeps.py
           python3 "$pool" target/jmh/phase1-base.json target/jmh/phase4-base.json target/jmh/base.json
           python3 "$pool" target/jmh/phase2-candidate.json target/jmh/phase3-candidate.json target/jmh/candidate.json

@@ -8,10 +8,10 @@ from statistics import fmean
 import sys
 
 
-def sweep(path):
+def sweep(path, expected_count=36):
     rows = json.loads(Path(path).read_text())
-    if not isinstance(rows, list) or len(rows) != 36:
-        raise ValueError(f"{path}: expected all 36 JMH cases")
+    if not isinstance(rows, list) or len(rows) != expected_count:
+        raise ValueError(f"{path}: expected all {expected_count} JMH cases")
     keyed = {}
     for row in rows:
         key = row["benchmark"], tuple(sorted(row.get("params", {}).items())), row["mode"]
@@ -26,8 +26,8 @@ def sweep(path):
     return keyed
 
 
-def pool(first, second):
-    left, right = sweep(first), sweep(second)
+def pool(first, second, expected_count=36):
+    left, right = sweep(first, expected_count), sweep(second, expected_count)
     if left.keys() != right.keys():
         raise ValueError("paired JMH sweeps contain different cases")
     output = []
