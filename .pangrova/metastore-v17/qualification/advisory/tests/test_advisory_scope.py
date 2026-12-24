@@ -1,0 +1,81 @@
+"""Actual local Git scope tests; not a scanner or advisory qualification."""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+import unittest
+
+SELECTOR = Path(__file__).resolve().parents[1] / "select-advisory-scope.sh"
+
+
+class AdvisoryScopeTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.git("init", "-q")
+        self.git("config", "user.email", "probe@example.invalid")
+        self.git("config", "user.name", "Probe")
+        self.git("config", "core.hooksPath", "/dev/null")
+        self.base = self.commit(".pangrova/metastore-v17/qualification/rust/Cargo.lock", "lock A")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.root), *args], text=True).strip()
+
+    def commit(self, filename, content):
+        path = self.root / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+        self.git("add", filename)
+        self.git("commit", "-qm", "fixture")
+        return self.git("rev-parse", "HEAD")
+
+    def assert_scope(self, before, expected_sha, expected, action="synchronize", event="pull_request"):
+        output = self.root / "scope-output"
+        output.write_text("")
+        result = subprocess.run(
+            ["bash", str(SELECTOR)],
+            env={**os.environ, "EXPECTED_SHA": expected_sha, "EVENT_NAME": event,
+                 "EVENT_ACTION": action, "BEFORE_SHA": before, "GITHUB_OUTPUT": str(output)},
+            cwd=self.root, capture_output=True, text=True, check=False,
+        )
+        if expected is None:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("selected=true", output.read_text())
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"tested-sha={expected_sha}", output.read_text())
+            self.assertIn(f"selected={str(expected).lower()}", output.read_text())
+
+    def test_lock_change(self):
+        head = self.commit(".pangrova/metastore-v17/qualification/rust/Cargo.lock", "lock B")
+        self.assert_scope(self.base, head, True)
+
+    def test_advisory_source_change(self):
+        head = self.commit(".pangrova/metastore-v17/qualification/advisory/run-rustsec-probe.sh", "test")
+        self.assert_scope(self.base, head, True)
+
+    def test_native_only_change(self):
+        head = self.commit(".pangrova/metastore-v17/qualification/rust/src/lib.rs", "test")
+        self.assert_scope(self.base, head, False)
+
+    def test_unrelated_change(self):
+        head = self.commit("unrelated.txt", "file")
+        self.assert_scope(self.base, head, False)
+
+    def test_advisory_workflow_change(self):
+        head = self.commit(".github/workflows/metastore-r0-rust-advisory.yml", "test")
+        self.assert_scope(self.base, head, True)
+
+    def test_manual(self):
+        self.assert_scope("", self.base, True, action="", event="workflow_dispatch")
+
+    def test_missing_before(self):
+        self.assert_scope("f" * 40, self.base, None)
+
+    def test_wrong_checkout(self):
+        self.assert_scope(self.base, "a" * 40, None)
+
+
+if __name__ == "__main__":
+    unittest.main()
