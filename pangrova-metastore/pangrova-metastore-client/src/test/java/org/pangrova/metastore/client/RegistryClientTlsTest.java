@@ -12,6 +12,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerRequest;
+import org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerResponse;
+import org.pangrova.protocol.meta.v1.WorkerTelemetryPeerGrant;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.GetWorkerRequest;
 import org.pangrova.protocol.meta.v1.GetWorkerResponse;
@@ -173,6 +176,9 @@ final class RegistryClientTlsTest {
         volatile boolean changedStatic;
         volatile boolean wrongStatic;
         final AtomicInteger points = new AtomicInteger();
+        volatile int telemetryMode;
+        volatile int privateMode;
+        final AtomicInteger privateReads = new AtomicInteger();
 
         @Override
         public void mutateWorkerRegistration(WorkerMutationRequest request,
@@ -275,6 +281,62 @@ final class RegistryClientTlsTest {
             if (cutMode == 2) selected.setObservedAt(at(now.plusSeconds(1)));
             if (cutMode == 3) selected.setExpiresAt(at(now.plusMillis(750)));
             return selected.build();
+        }
+
+        @Override
+        public void verifyWorkerTelemetryPeer(VerifyWorkerTelemetryPeerRequest request,
+                                              StreamObserver<VerifyWorkerTelemetryPeerResponse> out) {
+            var response = VerifyWorkerTelemetryPeerResponse.newBuilder();
+            if (telemetryMode == 5) {
+                response.setUnavailable(WorkerUnavailable.newBuilder()
+                        .setReason(WorkerUnavailable.Reason.PERMISSION_DENIED));
+            } else {
+                var ready = lease(registration("a", telemetryMode == 2 ? 3 : 2), registered,
+                        8, 1, telemetryMode == 3 ? WorkerLifecycle.WORKER_DRAINING : WorkerLifecycle.WORKER_READY);
+                if (telemetryMode == 4) {
+                    ready = ready.toBuilder().setCommittedExpiresAt(at(Instant.now().minusMillis(5))).build();
+                }
+                response.setGrant(WorkerTelemetryPeerGrant.newBuilder().setCut(cut(request.getAbsoluteDeadline(), 10))
+                        .setLease(ready).setOriginalLeafSha256(telemetryMode == 1
+                                ? ByteString.copyFrom(new byte[32]) : request.getOriginalLeafSha256())
+                        .setRootAuthorityEpoch(2).setRootApplied(log(12))
+                        .setRootEnrollmentRevision(telemetryMode == 6 ? 13 : 11));
+            }
+            out.onNext(response.build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void verifyWorkerPrivatePeer(org.pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerRequest request,
+                StreamObserver<org.pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerResponse> out) {
+            privateReads.incrementAndGet();
+            var response = org.pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerResponse.newBuilder();
+            if (privateMode == 5) {
+                response.setUnavailable(WorkerUnavailable.newBuilder()
+                        .setReason(WorkerUnavailable.Reason.PERMISSION_DENIED));
+            } else {
+                var ready = lease(registration("a", privateMode == 2 ? 3 : 2), registered, 8, 1,
+                        privateMode == 3 ? WorkerLifecycle.WORKER_DRAINING : WorkerLifecycle.WORKER_READY);
+                if (privateMode == 4) {
+                    ready = ready.toBuilder().setCommittedExpiresAt(at(Instant.now().minusMillis(5))).build();
+                }
+                var selectedCut = cut(request.getAbsoluteDeadline(), 10);
+                if (privateMode == 10) {
+                    selectedCut = selectedCut.toBuilder().setObservedAt(at(Instant.now().plusSeconds(1))).build();
+                }
+                response.setObservation(org.pangrova.protocol.meta.v1.WorkerPrivatePeerObservation.newBuilder()
+                        .setCut(selectedCut).setLease(ready)
+                        .setOriginalLeafSha256(privateMode == 1 ? DIGEST : request.getOriginalLeafSha256())
+                        .setRootAuthorityEpoch(2).setRootApplied(log(12))
+                        .setRootEnrollmentRevision(privateMode == 6 ? 13 : 11)
+                        .setCapabilityInventorySha256(privateMode == 9 ? DIGEST
+                                : WorkerRegistryIntentCodec.sha256(registration("a", 2).getCapabilityInventory()))
+                        .setCoordinator(privateMode == 7 ? privateCoordinator().toBuilder().setToken(2).build()
+                                : privateCoordinator())
+                        .setPurposeValue(privateMode == 8 ? 2 : request.getPurposeValue()));
+            }
+            out.onNext(response.build());
+            out.onCompleted();
         }
 
         @Override
@@ -673,6 +735,95 @@ final class RegistryClientTlsTest {
                 f.service.releaseRenew.countDown();
                 executor.shutdownNow();
             }
+        }
+    }
+
+    @Test void telemetryPeerProofBindsExactOriginalLeafIdentityRootCutAndLiveReadyLease() throws Exception {
+        try (var f = new Fixture()) {
+            var request = VerifyWorkerTelemetryPeerRequest.newBuilder().setRoute(WIRE_ROUTE)
+                    .setOriginalLeafSha256(ByteString.copyFrom(new byte[]{
+                            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}))
+                    .setExpected(identity("a", 2)).setAbsoluteDeadline(expires()).build();
+            var verified = (WorkerTelemetryVerification.Verified) f.client.verifyWorkerTelemetryPeer(ROUTE, request);
+            assertEquals(request.getOriginalLeafSha256(), verified.claim().getOriginalLeafSha256());
+            assertThrows(IllegalStateException.class, verified::claim);
+            for (int mode : new int[]{1, 2, 3, 4, 6}) {
+                f.service.telemetryMode = mode;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> f.client.verifyWorkerTelemetryPeer(ROUTE, request)).getStatus().getCode());
+            }
+            f.service.telemetryMode = 5;
+            assertTrue(f.client.verifyWorkerTelemetryPeer(ROUTE, request)
+                    instanceof WorkerTelemetryVerification.Unavailable);
+        }
+    }
+
+    private static org.pangrova.protocol.meta.v1.CoordinatorProcessFence privateCoordinator() {
+        return org.pangrova.protocol.meta.v1.CoordinatorProcessFence.newBuilder()
+                .setIdentity(org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity.newBuilder()
+                        .setCoordinatorId("coordinator").setIncarnation("one"))
+                .setGeneration(1).setToken(1).build();
+    }
+
+    @Test void actualPrivatePeerBindsOriginalLeafCurrentProcessCoordinatorPurposeAndOneUse() throws Exception {
+        try (var f = new Fixture()) {
+            ByteString leaf = WorkerRegistryIntentCodec.sha256(ByteString.copyFromUtf8("original TLS fixture leaf"));
+            var base = org.pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerRequest.newBuilder()
+                    .setRoute(WIRE_ROUTE).setOriginalLeafSha256(leaf).setPurposeValue(1).setAbsoluteDeadline(expires());
+            var current = (WorkerPrivatePeerVerification.Verified) f.client.verifyWorkerPrivatePeer(
+                    ROUTE, privateCoordinator(), base.build());
+            assertEquals(identity("a", 2), current.claim().getLease().getFence().getIdentity());
+            assertThrows(IllegalStateException.class, current::claim);
+            base.setExpected(identity("a", 2));
+            var exact = (WorkerPrivatePeerVerification.Verified) f.client.verifyWorkerPrivatePeer(
+                    ROUTE, privateCoordinator(), base.clone().setAbsoluteDeadline(expires()).build());
+            assertEquals(privateCoordinator(), exact.claim().getCoordinator());
+            for (int mode : new int[]{1, 2, 3, 4, 6, 7, 8, 9, 10}) {
+                f.service.privateMode = mode;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> f.client.verifyWorkerPrivatePeer(ROUTE, privateCoordinator(),
+                                base.clone().setAbsoluteDeadline(expires()).build())).getStatus().getCode());
+            }
+            f.service.privateMode = 5;
+            assertTrue(f.client.verifyWorkerPrivatePeer(ROUTE, privateCoordinator(),
+                    base.clone().setAbsoluteDeadline(expires()).build()) instanceof WorkerPrivatePeerVerification.Unavailable);
+            int calls = f.service.privateReads.get();
+            assertThrows(IllegalArgumentException.class, () -> f.client.verifyWorkerPrivatePeer(ROUTE,
+                    privateCoordinator(), base.clone().setPurposeValue(0).setAbsoluteDeadline(expires()).build()));
+            assertEquals(calls, f.service.privateReads.get());
+        }
+    }
+
+    @Test void heldPrivateProofCannotExtendOriginalMonotonicDeadlineAfterWallRollback() throws Exception {
+        try (var f = new Fixture()) {
+            var leaf = WorkerRegistryIntentCodec.sha256(ByteString.copyFromUtf8("original leaf"));
+            var request = org.pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerRequest.newBuilder()
+                    .setRoute(WIRE_ROUTE).setOriginalLeafSha256(leaf).setPurposeValue(1)
+                    .setAbsoluteDeadline(expires()).build();
+            var observation = ((WorkerPrivatePeerVerification.Verified)
+                    f.client.verifyWorkerPrivatePeer(ROUTE, privateCoordinator(), request)).claim();
+            var wall = new java.util.concurrent.atomic.AtomicReference<>(Instant.now());
+            var mono = new java.util.concurrent.atomic.AtomicLong();
+            var constructor = MetaCallDeadline.class.getDeclaredConstructor(Instant.class, Duration.class,
+                    java.util.function.Supplier.class, java.util.function.LongSupplier.class);
+            constructor.setAccessible(true);
+            var deadline = constructor.newInstance(wall.get().plusSeconds(20), Duration.ofSeconds(2),
+                    (java.util.function.Supplier<Instant>) wall::get,
+                    (java.util.function.LongSupplier) mono::get);
+            var held = new WorkerPrivatePeerVerification.Verified(observation, deadline);
+            deadline.requireLive();
+            wall.set(wall.get().minusMillis(1));
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    held::claim).getStatus().getCode());
+            assertThrows(IllegalStateException.class, held::claim);
+            var cap = constructor.newInstance(wall.get().plusSeconds(20), Duration.ofSeconds(2),
+                    (java.util.function.Supplier<Instant>) wall::get,
+                    (java.util.function.LongSupplier) mono::get);
+            var afterCap = new WorkerPrivatePeerVerification.Verified(observation, cap);
+            mono.set(Duration.ofSeconds(2).toNanos());
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    afterCap::claim).getStatus().getCode());
         }
     }
 

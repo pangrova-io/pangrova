@@ -1,0 +1,556 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.meta.v1.CoordinatorBeginDrain;
+import org.pangrova.protocol.meta.v1.CoordinatorCommitInvalidation;
+import org.pangrova.protocol.meta.v1.WorkerWatchPosition;
+import org.pangrova.protocol.meta.v1.WorkerReadCut;
+import org.pangrova.protocol.meta.v1.CoordinatorMarkReady;
+import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
+import org.pangrova.protocol.meta.v1.CoordinatorMembershipMutationRequest;
+import org.pangrova.protocol.meta.v1.CoordinatorMembershipReceipt;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.CoordinatorRegister;
+import org.pangrova.protocol.meta.v1.CoordinatorRegistration;
+import org.pangrova.protocol.meta.v1.CoordinatorRenew;
+import org.pangrova.protocol.meta.v1.CoordinatorRetire;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+
+/** One local Coordinator's original hard lease. This is not the cache-readiness or singleton-control authority. */
+@Internal
+public final class CoordinatorMembershipSession {
+    private static final Duration HARD_OPERATION_BUDGET = Duration.ofSeconds(10);
+    private final CoordinatorMembershipClient client;
+    private final CoordinatorRegistration registration;
+    private final Duration lease;
+    private final long leaseMillis;
+    private CoordinatorMembershipMutationRequest pending;
+    private CoordinatorMembershipReceipt current;
+    private MetaCallDeadline leaseDeadline;
+    private boolean terminal;
+    private final Object admissionMonitor = new Object();
+    // Expected own identity only. The actual private peer RPC independently reopens current root/registry authority.
+    private volatile CoordinatorProcessFence expectedPrivateFence;
+    private volatile Admission registeredAdmission;
+    private volatile Admission readyAdmission;
+    private boolean catalogReady;
+    private long localReadEpoch = 1;
+    private long pendingReadEpoch;
+    private Optional<WorkerWatchPosition> catalogPosition = Optional.empty();
+    private WorkerReadCut catalogCut;
+    private WorkerReadCut pendingCatalogCut;
+
+    CoordinatorMembershipSession(CoordinatorMembershipClient client, CoordinatorRegistration registration,
+            Duration lease) {
+        this.client = Objects.requireNonNull(client);
+        this.registration = Objects.requireNonNull(registration);
+        CoordinatorMembershipIntentCodec.registrationSha256(registration);
+        this.lease = Objects.requireNonNull(lease);
+        leaseMillis = lease.toMillis();
+        if (leaseMillis <= 0) throw new IllegalArgumentException("Invalid Coordinator hard lease");
+    }
+
+    /** Single existing bounded hard operation budget for host scheduling and serialized membership. */
+    public static Duration hardOperationBudget() {
+        return HARD_OPERATION_BUDGET;
+    }
+
+    /** Explicit initial or original predecessor identity; no locally inferred takeover. */
+    public synchronized CoordinatorMembershipReceipt register(Optional<CoordinatorProcessFence> predecessor,
+            Instant deadline) {
+        requireAvailable();
+        if (current != null) throw new IllegalStateException("Coordinator membership already initialized");
+        var register = CoordinatorRegister.newBuilder().setRegistration(registration).setLeaseMillis(leaseMillis);
+        predecessor.ifPresent(expected -> {
+            CoordinatorMembershipIntentCodec.requireFence(expected);
+            if (!expected.getIdentity().getCoordinatorId().equals(registration.getIdentity().getCoordinatorId())
+                    || expected.getIdentity().equals(registration.getIdentity())) {
+                throw new IllegalArgumentException("Invalid explicit original Coordinator predecessor");
+            }
+            register.setExpected(expected);
+        });
+        return enter(base().setRegister(register).build(), deadline);
+    }
+
+    /** Read under a fixed complete catalog cut; hard renewals may continue while
+     * the original verified descriptors are fetched and installed.
+     */
+    public VerifiedCoordinatorCatalogBaseline readCatalogBaseline(
+            CoordinatorCatalogBaselineClient.Limits limits, Instant deadline) {
+        CoordinatorMembershipReceipt member;
+        long epoch;
+        synchronized (this) {
+            requireAvailable();
+            requireLive();
+            epoch = invalidateLocalCatalog();
+            member = current;
+        }
+        return client.readCatalogBaseline(member, limits, deadline).boundToReadEpoch(epoch);
+    }
+
+    /** Current original provider policy for an actual fixed baseline, without a fresh workflow anchor. */
+    public VerifiedCoordinatorCatalogConfigPolicy readCatalogConfigPolicy(
+            VerifiedCoordinatorCatalogBaseline baseline) {
+        return readCatalogConfigPolicy(baseline.cut(), baseline.workflowDeadline(), baseline.localReadEpoch());
+    }
+
+    /** Same original selected policy for an actual incremental interval. */
+    public VerifiedCoordinatorCatalogConfigPolicy readCatalogConfigPolicy(
+            VerifiedCoordinatorCatalogInvalidation interval) {
+        return readCatalogConfigPolicy(interval.cut(), interval.workflowDeadline(), interval.localReadEpoch());
+    }
+
+    /** Fresh actual same-source policy after complete local baseline installation, before MarkReady. */
+    public void confirmCatalogConfigPolicy(VerifiedCoordinatorCatalogBaseline baseline,
+            VerifiedCoordinatorCatalogConfigPolicy first) {
+        CoordinatorCatalogConfigPolicyClient.requireUnchanged(first, readCatalogConfigPolicy(baseline));
+    }
+
+    /** Fresh actual same-source policy after exact local incremental installation, before CommitInvalidation. */
+    public void confirmCatalogConfigPolicy(VerifiedCoordinatorCatalogInvalidation interval,
+            VerifiedCoordinatorCatalogConfigPolicy first) {
+        CoordinatorCatalogConfigPolicyClient.requireUnchanged(first, readCatalogConfigPolicy(interval));
+    }
+
+    private VerifiedCoordinatorCatalogConfigPolicy readCatalogConfigPolicy(
+            WorkerReadCut cut, MetaCallDeadline workflow, long epoch) {
+        CoordinatorMembershipReceipt member;
+        synchronized (this) {
+            requireAvailable();
+            requireLive();
+            requireCurrentInstall(epoch, workflow::requireLive);
+            member = current;
+        }
+        var result = client.readCatalogConfigPolicy(member, cut, workflow);
+        requireCurrentInstall(epoch, workflow::requireLive);
+        if (!registeredLeaseLive()) {
+            throw new IllegalStateException("Current Coordinator hard admission unavailable for catalog config");
+        }
+        return result;
+    }
+
+    /** Only the host's actual cache owner calls this after complete verified local installation. */
+    public synchronized CoordinatorMembershipReceipt markReady(VerifiedCoordinatorCatalogBaseline installed,
+            Instant deadline) {
+        requireAvailable();
+        requireLive();
+        if (current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED
+                && current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY) {
+            throw new IllegalStateException("Coordinator cannot install a new catalog baseline");
+        }
+        if (installed.localReadEpoch() != readEpoch()) {
+            throw new IllegalStateException("Superseded local baseline before Coordinator readiness");
+        }
+        installed.requireLive();
+        var complete = installed.complete();
+        pendingCatalogCut = installed.cut();
+        return enter(base().setMarkReady(CoordinatorMarkReady.newBuilder().setExpected(current.getFence())
+                .setBaseline(complete.getBaseline()).setCompletedSeal(complete.getCompletedSeal())).build(),
+                boundedDeadline(deadline, installed.cut(), installed.workflowDeadline()),
+                () -> requireCurrentInstall(installed.localReadEpoch(), installed::requireLive));
+    }
+
+    /** Read only the journal interval selected by the same durable member's installed watermark. */
+    public VerifiedCoordinatorCatalogInvalidation readCatalogInvalidation(int maximumBytes, Instant deadline) {
+        CoordinatorMembershipReceipt member;
+        Optional<WorkerWatchPosition> previous;
+        WorkerReadCut previousCut;
+        long epoch;
+        synchronized (this) {
+            requireAvailable();
+            requireLive();
+            if (catalogCut == null || current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY) {
+                throw new IllegalStateException("Exact complete local catalog baseline required");
+            }
+            epoch = invalidateLocalCatalog();
+            member = current;
+            previous = catalogPosition;
+            previousCut = catalogCut;
+        }
+        var result = client.readCatalogInvalidation(member, previous, maximumBytes, deadline);
+        var next = result.cut();
+        if (!previousCut.getRoute().equals(next.getRoute()) || previousCut.getGeneration() != next.getGeneration()
+                || previousCut.getActivationVersion() != next.getActivationVersion()
+                || !RegistryReplyCodec.covers(previousCut.getApplied(), next.getApplied())) {
+            throw new IllegalStateException("Catalog activation changed; complete resync required");
+        }
+        for (var event : result.records()) {
+            var producing = event.getPosition().getProducingLog();
+            if (!RegistryReplyCodec.covers(previousCut.getApplied(), producing)
+                    || Long.compareUnsigned(producing.getIndex(), previousCut.getApplied().getIndex()) <= 0) {
+                throw new IllegalStateException("Catalog event was already inside the installed previous cut");
+            }
+        }
+        return result.boundToReadEpoch(epoch);
+    }
+
+    /** Only the original cache owner invokes this after exact local interval installation. */
+    public synchronized CoordinatorMembershipReceipt commitInvalidation(
+            VerifiedCoordinatorCatalogInvalidation installed, Instant deadline) {
+        requireAvailable();
+        requireLive();
+        if (catalogCut == null || current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY
+                || installed.localReadEpoch() != readEpoch()) {
+            throw new IllegalStateException("Exact current local invalidation installation required");
+        }
+        installed.requireLive();
+        var page = installed.page();
+        pendingCatalogCut = installed.cut();
+        return enter(base().setCommitInvalidation(CoordinatorCommitInvalidation.newBuilder()
+                .setExpected(current.getFence()).setProgress(page.getProgress())
+                .setCompletedSeal(page.getCompletedSeal())).build(),
+                boundedDeadline(deadline, installed.cut(), installed.workflowDeadline()),
+                () -> requireCurrentInstall(installed.localReadEpoch(), installed::requireLive));
+    }
+
+    private static Instant boundedDeadline(Instant requested, WorkerReadCut cut, MetaCallDeadline workflow) {
+        Instant sampled = Instant.now();
+        Instant monotonicExpiry = sampled.plusNanos(workflow.remainingNanos());
+        Instant expiry = CurrentAnchorReplyCodec.decodeInstant(cut.getExpiresAt());
+        if (monotonicExpiry.isBefore(expiry)) expiry = monotonicExpiry;
+        return requested.isAfter(expiry) ? expiry : requested;
+    }
+
+    /** Close local catalog readiness immediately; never wait on the request serialization monitor. */
+    public void invalidateCatalogReadiness() { invalidateLocalCatalog(); }
+
+    private long invalidateLocalCatalog() {
+        synchronized (admissionMonitor) {
+            readyAdmission = null;
+            catalogReady = false;
+            localReadEpoch = Math.incrementExact(localReadEpoch);
+            return localReadEpoch;
+        }
+    }
+
+    private long readEpoch() {
+        synchronized (admissionMonitor) {
+            return localReadEpoch;
+        }
+    }
+
+    private void requireCurrentInstall(long expectedEpoch, Runnable requireDeadline) {
+        requireDeadline.run();
+        if (expectedEpoch != readEpoch()) {
+            throw new IllegalStateException("Superseded local catalog installation");
+        }
+    }
+
+    private long suspendForRpc() {
+        synchronized (admissionMonitor) {
+            readyAdmission = null;
+            registeredAdmission = null;
+            return localReadEpoch;
+        }
+    }
+
+    private record Admission(MetaCallDeadline deadline, CoordinatorProcessFence fence,
+            CoordinatorMemberLifecycle lifecycle) {
+        boolean live() {
+            try {
+                deadline.requireLive();
+                return true;
+            } catch (RuntimeException expired) {
+                return false;
+            }
+        }
+    }
+
+    /** Current hard Ready and the same still-installed local baseline. No network/long monitor. */
+    public boolean readyLeaseLive() {
+        Admission observed = readyAdmission;
+        return observed != null && observed.live() && observed == readyAdmission;
+    }
+
+    /**
+     * Select exactly one pending-status lookup or a fresh renewal under the current
+     * mutation owner. The absolute budget is sampled only after any competing
+     * catalog mutation physically exits this same serialization boundary.
+     */
+    public synchronized Optional<CoordinatorMembershipReceipt> maintainLease() {
+        Instant deadline = Instant.now().plus(HARD_OPERATION_BUDGET);
+        return pending != null ? resolvePending(deadline) : Optional.of(renew(deadline));
+    }
+
+    /** Renew only the live current original process lease. */
+    public synchronized CoordinatorMembershipReceipt renew(Instant deadline) {
+        requireAvailable();
+        requireLive();
+        return enter(base().setRenew(CoordinatorRenew.newBuilder().setExpected(current.getFence())
+                .setLeaseMillis(leaseMillis)).build(), deadline);
+    }
+
+    /** Stop membership readiness without claiming physical drain. */
+    public synchronized CoordinatorMembershipReceipt beginDrain(Instant deadline) {
+        requireAvailable();
+        requireLive();
+        if (current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED
+                && current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY) {
+            throw new IllegalStateException("Coordinator cannot begin another drain");
+        }
+        return enter(base().setBeginDrain(CoordinatorBeginDrain.newBuilder().setExpected(current.getFence())).build(),
+                deadline);
+    }
+
+    /** Retiring the registry member proves no physical query, task or provider drain. */
+    public synchronized CoordinatorMembershipReceipt retire(Instant deadline) {
+        requireAvailable();
+        requireLive();
+        if (current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING) {
+            throw new IllegalStateException("Coordinator must first enter original drain");
+        }
+        return enter(base().setRetire(CoordinatorRetire.newBuilder().setExpected(current.getFence())).build(),
+                deadline);
+    }
+
+    /** Exact original operation only; missing or unavailable remains suspended and never resends. */
+    public synchronized Optional<CoordinatorMembershipReceipt> resolvePending(Instant statusDeadline) {
+        if (pending == null || terminal) throw new IllegalStateException("No unresolved Coordinator operation");
+        var response = client.resolve(pending, capHardDeadline(statusDeadline, null));
+        return response.hasReceipt() ? Optional.of(accept(response.getReceipt())) : Optional.empty();
+    }
+
+    /** The exact last acknowledged own identity for fresh private peer correlation, never authorization. */
+    public CoordinatorProcessFence expectedPrivatePeerFence() {
+        var expected = expectedPrivateFence;
+        if (expected == null) {
+            throw new IllegalStateException("No exact acknowledged Coordinator process for private peer verification");
+        }
+        return expected;
+    }
+
+    /** Only a currently Ready Coordinator with the installed original catalog may produce new query identity. */
+    public VerifiedCoordinatorSourceActor requireNewQueryOwner(ExecutionOwnerClient executions,
+            ExecutionAnchor expected, MetaCallDeadline workflow) {
+        return readSourceActor(executions, expected, workflow, true);
+    }
+
+    /** Existing entered operations may finish under a still-live Ready/Draining exact original owner.
+     * The actual server must independently validate the original operation and its journal/fence. */
+    public VerifiedCoordinatorSourceActor requireExistingExecutionOwner(ExecutionOwnerClient executions,
+            ExecutionAnchor expected, MetaCallDeadline workflow) {
+        return readSourceActor(executions, expected, workflow, false);
+    }
+
+    private VerifiedCoordinatorSourceActor readSourceActor(ExecutionOwnerClient executions,
+            ExecutionAnchor expected, MetaCallDeadline workflow, boolean newQuery) {
+        Objects.requireNonNull(executions);
+        Objects.requireNonNull(expected);
+        Objects.requireNonNull(workflow);
+        Admission admitted = newQuery ? readyAdmission : registeredAdmission;
+        requireSourceAdmission(admitted, newQuery, workflow);
+        var identity = admitted.fence().getIdentity();
+        if (!expected.ownerId().equals(identity.getCoordinatorId())
+                || !expected.ownerIncarnation().equals(identity.getIncarnation())
+                || !client.sharesSelectedExecutionOwner(executions, admitted.fence())) {
+            throw new IllegalArgumentException("Different original selected Coordinator/ExecutionOwner channel");
+        }
+        workflow.limit(Instant.now().plusNanos(admitted.deadline().remainingNanos()));
+        Instant deadline = capHardDeadline(Instant.now().plusNanos(workflow.remainingNanos()), admitted.deadline());
+        var self = client.readEnrollment(deadline);
+        if (!self.hasEnrollment() || !self.getEnrollment().getIdentity().equals(identity)) {
+            throw new IllegalStateException("Current exact Coordinator enrollment unavailable");
+        }
+        requireSourceAdmission(admitted, newQuery, workflow);
+        var observed = executions.read(expected.executionId(), deadline);
+        if (!observed.hasObservation() || !observed.getObservation().hasOwner()
+                || newQuery && observed.getObservation().getOwner().getRecoveryDrainState() != 0) {
+            throw new IllegalStateException("Current exact original execution owner unavailable");
+        }
+        var observation = observed.getObservation();
+        var actual = observation.getOwner().getAnchor();
+        Instant acquired = CurrentAnchorReplyCodec.decodeInstant(actual.getAcquiredAt());
+        Instant expires = CurrentAnchorReplyCodec.decodeInstant(actual.getExpiresAt());
+        Instant sampled = CurrentAnchorReplyCodec.decodeInstant(observation.getObservedAt());
+        if (!actual.getExecutionId().equals(expected.executionId())
+                || !actual.getOwnerId().equals(expected.ownerId())
+                || !actual.getOwnerIncarnation().equals(expected.ownerIncarnation())
+                || actual.getFencingToken() != expected.fencingToken() || !acquired.equals(expected.acquiredAt())
+                || !expires.isAfter(sampled) || !expires.isAfter(Instant.now())) {
+            throw new IllegalStateException("Original execution owner no longer holds the exact live anchor");
+        }
+        workflow.limit(expires);
+        requireSourceAdmission(admitted, newQuery, workflow);
+        var selected = self.getEnrollment();
+        var owner = new SourceCatalogIntentCodec.DdlOwner(new ExecutionAnchor(actual.getExecutionId(),
+                actual.getOwnerId(), actual.getOwnerIncarnation(), actual.getFencingToken(), acquired, expires),
+                java.util.HexFormat.of().formatHex(selected.getCertificateSha256().toByteArray()),
+                selected.getEnrollmentRevision());
+        return new VerifiedCoordinatorSourceActor(owner, () -> requireSourceAdmission(admitted, newQuery, workflow));
+    }
+
+    private void requireSourceAdmission(Admission admitted, boolean newQuery, MetaCallDeadline workflow) {
+        workflow.requireLive();
+        if (admitted == null || !admitted.live()
+                || admitted.lifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY
+                        && (newQuery || admitted.lifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING)
+                || admitted != (newQuery ? readyAdmission : registeredAdmission)) {
+            throw new IllegalStateException("Current exact Coordinator hard admission unavailable");
+        }
+    }
+
+    /** Identity inputs selected by real current reads, not authorization or proof of an entered effect. */
+    public static final class VerifiedCoordinatorSourceActor {
+        private final SourceCatalogIntentCodec.DdlOwner owner;
+        private final Runnable requireCurrent;
+
+        private VerifiedCoordinatorSourceActor(SourceCatalogIntentCodec.DdlOwner owner, Runnable requireCurrent) {
+            this.owner = owner;
+            this.requireCurrent = requireCurrent;
+        }
+
+        public SourceCatalogIntentCodec.DdlOwner owner() {
+            requireCurrent.run();
+            return owner;
+        }
+    }
+
+    /** A known live exact hard lease, not new SQL, task or singleton-control authority. */
+    public boolean registeredLeaseLive() {
+        Admission observed = registeredAdmission;
+        return observed != null && observed.live() && observed == registeredAdmission;
+    }
+
+    public synchronized boolean hasUnresolvedOperation() {
+        return pending != null;
+    }
+
+    private CoordinatorMembershipReceipt enter(CoordinatorMembershipMutationRequest action, Instant deadline) {
+        return enter(action, deadline, () -> {});
+    }
+
+    private CoordinatorMembershipReceipt enter(CoordinatorMembershipMutationRequest action, Instant deadline,
+            Runnable beforeMutation) {
+        long readEpochAtEntry = suspendForRpc();
+        // One cap covers both the exact enrollment round trip and mutation. A catalog workflow
+        // may materialize for longer outside this monitor, but cannot monopolize hard renewal here.
+        deadline = capHardDeadline(deadline, current == null ? null : leaseDeadline);
+        var selected = client.readEnrollment(deadline);
+        if (!selected.hasEnrollment()) throw new IllegalStateException("Current Coordinator enrollment unavailable");
+        var original = client.prepare(action, selected.getEnrollment(), deadline);
+        if (current != null) requireLive();
+        // Freeze before exactly one direct request. A transport exception or
+        // unavailable response cannot authorize any alternate operation.
+        beforeMutation.run();
+        pending = original;
+        pendingReadEpoch = readEpochAtEntry;
+        var response = client.mutate(original);
+        if (response.hasReceipt()) return accept(response.getReceipt());
+        if (response.hasRejected()) {
+            if (response.getRejected().getReasonValue() == 8
+                    && (original.getActionCase() == CoordinatorMembershipMutationRequest.ActionCase.MARK_READY
+                    || original.getActionCase()
+                            == CoordinatorMembershipMutationRequest.ActionCase.COMMIT_INVALIDATION)) {
+                pending = null;
+                invalidateCatalogReadiness();
+                catalogCut = null;
+                pendingCatalogCut = null;
+                synchronized (admissionMonitor) {
+                    publishAdmission();
+                }
+                throw new IllegalStateException("Exact catalog proof superseded; fresh complete baseline required");
+            }
+            terminal = true;
+            expectedPrivateFence = null;
+            pending = null;
+            leaseDeadline = null;
+            throw new IllegalStateException("Coordinator membership rejected: " + response.getRejected().getReason());
+        }
+        throw new IllegalStateException("Coordinator membership acknowledgement unavailable");
+    }
+
+    private static Instant capHardDeadline(Instant requested, MetaCallDeadline currentLease) {
+        Instant now = Instant.now();
+        Instant bounded = now.plus(HARD_OPERATION_BUDGET);
+        if (currentLease != null) {
+            Instant leaseExpiry = now.plusNanos(currentLease.remainingNanos());
+            if (leaseExpiry.isBefore(bounded)) bounded = leaseExpiry;
+        }
+        return requested.isBefore(bounded) ? requested : bounded;
+    }
+
+    private CoordinatorMembershipReceipt accept(CoordinatorMembershipReceipt receipt) {
+        if (pending == null || !pending.getOperationId().equals(receipt.getOperationId())
+                || !CoordinatorMembershipIntentCodec.digestEquals(pending.getIntentSha256(), receipt.getIntentSha256())
+                || !receipt.getFence().getIdentity().equals(registration.getIdentity())) {
+            throw new IllegalStateException("Foreign Coordinator receipt");
+        }
+        if (current != null && (!current.getFence().equals(receipt.getFence())
+                || Long.compareUnsigned(receipt.getAppliedRevision(), current.getAppliedRevision()) <= 0
+                || current.getMemberVersion() == Long.MAX_VALUE
+                || receipt.getMemberVersion() != current.getMemberVersion() + 1
+                || receipt.getRegistrationRevision() != current.getRegistrationRevision()
+                || !CoordinatorMembershipIntentCodec.digestEquals(receipt.getRegistrationSha256(),
+                        current.getRegistrationSha256()))) {
+            throw new IllegalStateException("Coordinator receipt changed exact current process or registration");
+        }
+        Instant expiry = CurrentAnchorReplyCodec.decodeInstant(receipt.getExpiresAt());
+        Instant oldExpiry = current == null ? null : CurrentAnchorReplyCodec.decodeInstant(current.getExpiresAt());
+        if (oldExpiry != null && (expiry.isBefore(oldExpiry)
+                || pending.getActionCase() != CoordinatorMembershipMutationRequest.ActionCase.RENEW
+                && !expiry.equals(oldExpiry))) {
+            throw new IllegalStateException("Coordinator receipt extended retirement or regressed lease");
+        }
+        if (!expiry.equals(oldExpiry)) {
+            leaseDeadline = expiry.isAfter(Instant.now()) ? MetaCallDeadline.start(expiry, lease) : null;
+        }
+        synchronized (admissionMonitor) {
+            if (pending.getActionCase() == CoordinatorMembershipMutationRequest.ActionCase.MARK_READY
+                    || pending.getActionCase() == CoordinatorMembershipMutationRequest.ActionCase.COMMIT_INVALIDATION) {
+                catalogReady = pendingReadEpoch == localReadEpoch
+                        && receipt.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY;
+                catalogCut = catalogReady ? pendingCatalogCut : null;
+                pendingCatalogCut = null;
+                if (pending.getActionCase() == CoordinatorMembershipMutationRequest.ActionCase.MARK_READY) {
+                    var baseline = pending.getMarkReady().getBaseline();
+                    catalogPosition = baseline.hasNewest() ? Optional.of(baseline.getNewest()) : Optional.empty();
+                } else {
+                    var progress = pending.getCommitInvalidation().getProgress();
+                    catalogPosition = progress.hasTo() ? Optional.of(progress.getTo()) : Optional.empty();
+                }
+            }
+            current = receipt;
+            pending = null;
+            terminal = receipt.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED;
+            expectedPrivateFence = terminal ? null : receipt.getFence();
+            if (terminal) leaseDeadline = null;
+            if (receipt.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY) catalogReady = false;
+            publishAdmission();
+        }
+        return receipt;
+    }
+
+    /** Caller holds only the short admission monitor (and the existing mutation serialization monitor). */
+    private void publishAdmission() {
+        registeredAdmission = terminal || pending != null || current == null || leaseDeadline == null
+                ? null : new Admission(leaseDeadline, current.getFence(), current.getLifecycle());
+        readyAdmission = catalogReady && current != null
+                && current.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY
+                ? registeredAdmission : null;
+    }
+
+    private static CoordinatorMembershipMutationRequest.Builder base() {
+        return CoordinatorMembershipMutationRequest.newBuilder()
+                .setOperationId(ByteString.copyFromUtf8(UUID.randomUUID().toString()));
+    }
+
+    private void requireAvailable() {
+        if (terminal || pending != null) throw new IllegalStateException("Coordinator membership closed or unresolved");
+    }
+
+    private void requireLive() {
+        // Only mutation-serialized callers use internal last known receipt. A failed enrollment read
+        // closes public admission, but may be retried before its exact known lease expires.
+        if (terminal || pending != null || current == null || leaseDeadline == null) {
+            throw new IllegalStateException("No live exact Coordinator lease");
+        }
+        leaseDeadline.requireLive();
+    }
+}

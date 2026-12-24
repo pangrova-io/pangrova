@@ -2,6 +2,12 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerRequest;
+import org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerResponse;
+import org.pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerRequest;
+import org.pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerResponse;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.WorkerPrivatePeerObservation;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.GetWorkerRequest;
 import org.pangrova.protocol.meta.v1.GetWorkerResponse;
@@ -185,6 +191,84 @@ final class RegistryReplyCodec {
                     && WorkerRegistryIntentCodec.sha256(full).equals(lease.getRegistrationRecordSha256()),
                     "receipt static identity does not match original registration");
         }
+    }
+
+    static VerifyWorkerTelemetryPeerResponse telemetryPeer(VerifyWorkerTelemetryPeerRequest request,
+            VerifyWorkerTelemetryPeerResponse response) {
+        if (response.hasUnavailable()) {
+            unavailable(response.getUnavailable());
+            return response;
+        }
+        require(response.hasGrant(), "missing exact Worker telemetry peer observation");
+        var grant = response.getGrant();
+        require(grant.hasCut() && grant.hasLease() && grant.hasRootAuthorityEpoch()
+                && grant.getRootAuthorityEpoch() != 0 && grant.hasRootApplied()
+                && grant.hasRootEnrollmentRevision() && grant.getRootEnrollmentRevision() != 0
+                && grant.getOriginalLeafSha256().equals(request.getOriginalLeafSha256()),
+                "incomplete or foreign Worker telemetry peer observation");
+        requireLog(grant.getRootApplied());
+        require(Long.compareUnsigned(grant.getRootEnrollmentRevision(), grant.getRootApplied().getIndex()) <= 0,
+                "Worker enrollment exceeds current root read");
+        requireCut(grant.getCut(), request.getRoute(), request.getAbsoluteDeadline());
+        var lease = grant.getLease();
+        requireLease(lease);
+        require(lease.getFence().getIdentity().equals(request.getExpected())
+                && lease.getLifecycle() == WorkerLifecycle.WORKER_READY
+                && Long.compareUnsigned(lease.getRevision(), grant.getCut().getApplied().getIndex()) <= 0,
+                "Worker telemetry peer is not the exact current Ready process");
+        requireLiveTelemetryPeer(response);
+        return response;
+    }
+
+    static void requireLiveTelemetryPeer(VerifyWorkerTelemetryPeerResponse response) {
+        if (response.hasGrant()) {
+            var grant = response.getGrant();
+            requireLiveCut(grant.getCut());
+            require(Instant.now().isBefore(time(grant.getLease().getCommittedExpiresAt()))
+                    && time(grant.getCut().getObservedAt()).isBefore(time(grant.getLease().getCommittedExpiresAt())),
+                    "Worker telemetry peer hard lease is not live");
+        }
+    }
+
+    static VerifyWorkerPrivatePeerResponse privatePeer(CoordinatorProcessFence expectedCoordinator,
+            VerifyWorkerPrivatePeerRequest request, VerifyWorkerPrivatePeerResponse response) {
+        if (response.hasUnavailable()) {
+            unavailable(response.getUnavailable());
+            return response;
+        }
+        require(response.hasObservation(), "missing exact current private Worker peer");
+        var member = response.getObservation();
+        require(member.hasCut() && member.hasLease() && member.hasCoordinator()
+                && member.hasRootAuthorityEpoch() && member.getRootAuthorityEpoch() != 0
+                && member.hasRootApplied() && member.hasRootEnrollmentRevision()
+                && member.getRootEnrollmentRevision() != 0
+                && CoordinatorMembershipIntentCodec.digestEquals(
+                        member.getOriginalLeafSha256(), request.getOriginalLeafSha256())
+                && member.getCoordinator().equals(expectedCoordinator)
+                && member.getPurposeValue() == request.getPurposeValue(),
+                "foreign private Worker peer purpose, certificate or Coordinator");
+        requireLog(member.getRootApplied());
+        require(member.getRootApplied().getIndex() != 0
+                && Long.compareUnsigned(member.getRootEnrollmentRevision(), member.getRootApplied().getIndex()) <= 0,
+                "private Worker enrollment exceeds exact root read");
+        CoordinatorMembershipIntentCodec.nonzeroDigest(member.getCapabilityInventorySha256());
+        requireCut(member.getCut(), request.getRoute(), request.getAbsoluteDeadline());
+        var lease = member.getLease();
+        requireLease(lease);
+        require((!request.hasExpected() || lease.getFence().getIdentity().equals(request.getExpected()))
+                && lease.getLifecycle() == WorkerLifecycle.WORKER_READY
+                && Long.compareUnsigned(lease.getRevision(), member.getCut().getApplied().getIndex()) <= 0,
+                "private Worker peer is not the exact current Ready process");
+        requireLivePrivatePeer(member);
+        return response;
+    }
+
+    static void requireLivePrivatePeer(WorkerPrivatePeerObservation member) {
+        requireLiveCut(member.getCut());
+        Instant expiry = time(member.getLease().getCommittedExpiresAt());
+        require(Instant.now().isBefore(expiry) && time(member.getCut().getObservedAt()).isBefore(expiry)
+                && !time(member.getCut().getExpiresAt()).isAfter(expiry),
+                "private Worker peer hard lease is not live");
     }
 
     static GetWorkerResponse point(GetWorkerRequest request, GetWorkerResponse response) {

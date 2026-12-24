@@ -174,13 +174,55 @@ public final class RegistryDiscovery implements AutoCloseable {
 
     /** Fresh original point observation for the exact registered process; not a cached authorization. */
     public org.pangrova.protocol.meta.v1.GetWorkerResponse point(String id, WorkerProcessFence expected,
-                                                                Instant deadline) {
+                                                                LogId minimumApplied, Instant deadline) {
         synchronized (this) {
             if (closed) throw new IllegalStateException("Registry discovery closed");
         }
         return client.getWorker(route, GetWorkerRequest.newBuilder()
                 .setRoute(CurrentAnchorReplyCodec.encodeRoute(route))
-                .setWorkerId(id).setExpected(expected).setAbsoluteDeadline(at(deadline)).build());
+                .setWorkerId(id).setExpected(expected).setMinimumApplied(wireLog(minimumApplied))
+                .setAbsoluteDeadline(at(deadline)).build());
+    }
+
+    /** Fresh selected hard identity lookup. The caller must distinguish known absence from unavailable. */
+    public org.pangrova.protocol.meta.v1.GetWorkerResponse currentPoint(String workerId, Instant deadline) {
+        synchronized (this) {
+            requireOpen();
+        }
+        return client.getWorker(route, GetWorkerRequest.newBuilder()
+                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setWorkerId(workerId)
+                .setAbsoluteDeadline(at(deadline)).build());
+    }
+
+    /** Internal Coordinator receiver: same authenticated selected channel, no separately selected certificate map. */
+    public WorkerTelemetryVerification verifyWorkerTelemetryPeer(com.google.protobuf.ByteString originalLeaf,
+            org.pangrova.protocol.meta.v1.WorkerProcessIdentity expected, Instant deadline) {
+        synchronized (this) {
+            requireOpen();
+        }
+        return client.verifyWorkerTelemetryPeer(route,
+                org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerRequest.newBuilder()
+                        .setRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setOriginalLeafSha256(originalLeaf)
+                        .setExpected(expected).setAbsoluteDeadline(at(deadline)).build());
+    }
+
+    /** Actual private identity read from the same selected channel; no soft roster or local cache grant. */
+    public WorkerPrivatePeerVerification verifyWorkerPrivatePeer(com.google.protobuf.ByteString originalLeaf,
+            org.pangrova.protocol.meta.v1.CoordinatorProcessFence coordinator,
+            java.util.Optional<org.pangrova.protocol.meta.v1.WorkerProcessIdentity> expected,
+            org.pangrova.protocol.meta.v1.WorkerPrivatePeerPurpose purpose, Instant deadline) {
+        synchronized (this) {
+            requireOpen();
+        }
+        var request = org.pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerRequest.newBuilder()
+                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setOriginalLeafSha256(originalLeaf)
+                .setPurpose(purpose).setAbsoluteDeadline(at(deadline));
+        expected.ifPresent(request::setExpected);
+        var verified = client.verifyWorkerPrivatePeer(route, coordinator, request.build());
+        synchronized (this) {
+            requireOpen();
+        }
+        return verified;
     }
 
     private Member reopen(WorkerLease expected, WorkerReadCut minimum, Instant deadline) {

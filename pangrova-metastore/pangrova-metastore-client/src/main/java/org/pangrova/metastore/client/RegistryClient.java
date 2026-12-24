@@ -14,6 +14,11 @@ import org.pangrova.protocol.meta.v1.ListWorkersRequest;
 import org.pangrova.protocol.meta.v1.ListWorkersResponse;
 import org.pangrova.protocol.meta.v1.ResolveWorkerOperationRequest;
 import org.pangrova.protocol.meta.v1.ResolveWorkerOperationResponse;
+import org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerRequest;
+import org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerResponse;
+import org.pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerRequest;
+import org.pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerResponse;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.WatchWorkersRequest;
 import org.pangrova.protocol.meta.v1.WatchWorkersResponse;
 import org.pangrova.protocol.meta.v1.WorkerMutationRequest;
@@ -49,6 +54,12 @@ final class RegistryClient {
     private static final MethodDescriptor<ResolveWorkerOperationRequest, ResolveWorkerOperationResponse> RESOLVE =
             MetaWireCodec.strict(WorkerRegistryServiceGrpc.getResolveWorkerOperationMethod(),
                     ResolveWorkerOperationResponse.parser(), MAX_CONTROL_FRAME);
+    private static final MethodDescriptor<VerifyWorkerTelemetryPeerRequest, VerifyWorkerTelemetryPeerResponse>
+            TELEMETRY_PEER = MetaWireCodec.strict(WorkerRegistryServiceGrpc.getVerifyWorkerTelemetryPeerMethod(),
+                    VerifyWorkerTelemetryPeerResponse.parser(), MAX_CONTROL_FRAME);
+    private static final MethodDescriptor<VerifyWorkerPrivatePeerRequest, VerifyWorkerPrivatePeerResponse>
+            PRIVATE_PEER = MetaWireCodec.strict(WorkerRegistryServiceGrpc.getVerifyWorkerPrivatePeerMethod(),
+                    VerifyWorkerPrivatePeerResponse.parser(), MAX_CONTROL_FRAME);
     private static final MethodDescriptor<GetWorkerRequest, GetWorkerResponse> GET = MetaWireCodec.strict(
             WorkerRegistryServiceGrpc.getGetWorkerMethod(), GetWorkerResponse.parser(), MAX_CHANNEL_MESSAGE_BYTES);
     private static final MethodDescriptor<ListWorkersRequest, ListWorkersResponse> LIST = MetaWireCodec.strict(
@@ -92,6 +103,38 @@ final class RegistryClient {
         WorkerRegistryIntentCodec.requireOpaque(request.getOperationId());
         WorkerRegistryIntentCodec.requireDigest(request.getIntentSha256());
         return unary(RESOLVE, request, deadline, response -> RegistryReplyCodec.resolve(request, response));
+    }
+
+    VerifyWorkerTelemetryPeerResponse verifyTelemetryPeer(MetaRoute route,
+                                                          VerifyWorkerTelemetryPeerRequest request) {
+        var absolute = RegistryReplyCodec.requireRoute(route, request.getRoute(), request.getAbsoluteDeadline());
+        var deadline = MetaCallDeadline.start(absolute, CALL_CAP);
+        requireWire(request, MAX_CONTROL_FRAME);
+        WorkerRegistryIntentCodec.requireDigest(request.getOriginalLeafSha256());
+        WorkerRegistryIntentCodec.identity(request.getExpected());
+        return unary(TELEMETRY_PEER, request, deadline,
+                response -> RegistryReplyCodec.telemetryPeer(request, response));
+    }
+
+    WorkerPrivatePeerVerification verifyPrivatePeer(MetaRoute route, CoordinatorProcessFence expectedCoordinator,
+            VerifyWorkerPrivatePeerRequest request) {
+        var absolute = RegistryReplyCodec.requireRoute(route, request.getRoute(), request.getAbsoluteDeadline());
+        var deadline = MetaCallDeadline.start(absolute, CALL_CAP);
+        requireWire(request, MAX_CONTROL_FRAME);
+        CoordinatorMembershipIntentCodec.requireFence(expectedCoordinator);
+        CoordinatorMembershipIntentCodec.nonzeroDigest(request.getOriginalLeafSha256());
+        if (request.hasExpected()) WorkerRegistryIntentCodec.identity(request.getExpected());
+        require(request.getPurposeValue() == 1 || request.getPurposeValue() == 2,
+                "invalid private Worker peer purpose");
+        var response = unary(PRIVATE_PEER, request, deadline,
+                result -> RegistryReplyCodec.privatePeer(expectedCoordinator, request, result));
+        if (response.hasUnavailable()) {
+            return new WorkerPrivatePeerVerification.Unavailable(response.getUnavailable());
+        }
+        var observation = response.getObservation();
+        deadline.limit(CurrentAnchorReplyCodec.decodeInstant(observation.getCut().getExpiresAt()));
+        deadline.limit(CurrentAnchorReplyCodec.decodeInstant(observation.getLease().getCommittedExpiresAt()));
+        return new WorkerPrivatePeerVerification.Verified(observation, deadline);
     }
 
     GetWorkerResponse get(MetaRoute route, GetWorkerRequest request) {
@@ -162,6 +205,12 @@ final class RegistryClient {
             }
             if (result instanceof ResolveWorkerOperationResponse receipt && receipt.hasAbsent()) {
                 RegistryReplyCodec.requireLiveCut(receipt.getAbsent().getCut());
+            }
+            if (result instanceof VerifyWorkerTelemetryPeerResponse telemetry) {
+                RegistryReplyCodec.requireLiveTelemetryPeer(telemetry);
+            }
+            if (result instanceof VerifyWorkerPrivatePeerResponse peer && peer.hasObservation()) {
+                RegistryReplyCodec.requireLivePrivatePeer(peer.getObservation());
             }
             return result;
         } catch (IllegalArgumentException failure) {

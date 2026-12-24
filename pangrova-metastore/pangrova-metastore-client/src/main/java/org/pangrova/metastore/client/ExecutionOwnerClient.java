@@ -1,0 +1,321 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import com.google.protobuf.Message;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.MethodDescriptor;
+import io.grpc.Status;
+import io.grpc.stub.ClientCalls;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.CurrentAnchorUnavailable;
+import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationReceipt;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerServiceGrpc;
+import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
+import org.pangrova.protocol.meta.v1.ReadExecutionOwnershipRequest;
+import org.pangrova.protocol.meta.v1.ReadExecutionOwnershipResponse;
+import org.pangrova.protocol.meta.v1.ResolveExecutionOwnerRequest;
+import org.pangrova.protocol.meta.v1.ResolveExecutionOwnerResponse;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.Objects;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+
+import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
+
+/** Direct exact owner operations through the one selected MetaClient; no partial production store adapter. */
+@Internal
+public final class ExecutionOwnerClient {
+    private static final ByteString SCOPE = ByteString.copyFromUtf8("system/execution-owner/v1");
+    private static final int MAX_FRAME = RegistryClient.MAX_CHANNEL_MESSAGE_BYTES;
+    private static final Duration CAP = Duration.ofSeconds(10);
+    private static final MethodDescriptor<ReadExecutionOwnershipRequest, ReadExecutionOwnershipResponse> READ =
+            MetaWireCodec.strict(ExecutionOwnerServiceGrpc.getReadExecutionOwnershipMethod(),
+                    ReadExecutionOwnershipResponse.parser(), MAX_FRAME);
+    private static final MethodDescriptor<ExecutionOwnerMutationRequest, ExecutionOwnerMutationResponse> MUTATE =
+            MetaWireCodec.strict(ExecutionOwnerServiceGrpc.getMutateExecutionOwnerMethod(),
+                    ExecutionOwnerMutationResponse.parser(), MAX_FRAME);
+    private static final MethodDescriptor<ResolveExecutionOwnerRequest, ResolveExecutionOwnerResponse> RESOLVE =
+            MetaWireCodec.strict(ExecutionOwnerServiceGrpc.getResolveExecutionOwnerMethod(),
+                    ResolveExecutionOwnerResponse.parser(), MAX_FRAME);
+    private final Channel selected;
+    private final MetaRoute route;
+    private final CoordinatorProcessFence owner;
+    private final int maxAnchors;
+    private final Map<String, ExecutionOwnerOperation> pending = new HashMap<>();
+
+    ExecutionOwnerClient(Channel selected, MetaRoute route, CoordinatorProcessFence owner, int maxAnchors) {
+        this.selected = Objects.requireNonNull(selected);
+        this.route = Objects.requireNonNull(route);
+        this.owner = Objects.requireNonNull(owner);
+        this.maxAnchors = maxAnchors;
+        CoordinatorMembershipIntentCodec.requireFence(owner);
+        require(maxAnchors > 0 && CurrentAnchorReplyCodec.encodeRoute(route).getScopeId().equals(SCOPE),
+                "Missing exact selected execution owner scope/bound");
+    }
+
+    boolean sharesSelectedCoordinator(Channel channel, CoordinatorProcessFence expectedOwner) {
+        return selected == channel && owner.equals(expectedOwner);
+    }
+
+    boolean matches(MetaRoute expectedRoute, CoordinatorProcessFence expectedOwner, int expectedCap) {
+        return route.equals(expectedRoute) && owner.equals(expectedOwner) && maxAnchors == expectedCap;
+    }
+
+    /** Exact current persisted row, even expired/yielded; typed unavailable is not known absence. */
+    public ReadExecutionOwnershipResponse read(String executionId, Instant deadline) {
+        ExecutionOwnerIntentCodec.requireExecution(executionId);
+        var request = ReadExecutionOwnershipRequest.newBuilder()
+                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setExecutionId(executionId)
+                .setAbsoluteDeadline(at(deadline.truncatedTo(ChronoUnit.MICROS))).build();
+        return unary(READ, request, CurrentAnchorReplyCodec.decodeInstant(request.getAbsoluteDeadline()), response -> {
+            switch (response.getResultCase()) {
+                case OBSERVATION -> {
+                    var observation = response.getObservation();
+                    require(observation.getRoute().equals(request.getRoute())
+                            && observation.getExecutionId().equals(executionId)
+                            && observation.hasApplied(), "Wrong persisted ownership observation");
+                    requireApplied(observation.getApplied());
+                    Instant observed = requireObserved(observation.getObservedAt(), request.getAbsoluteDeadline());
+                    switch (observation.getValueCase()) {
+                        case OWNER -> {
+                            requirePersisted(observation.getOwner(), executionId);
+                            require(!CurrentAnchorReplyCodec.decodeInstant(
+                                    observation.getOwner().getAnchor().getAcquiredAt()).isAfter(observed),
+                                    "Ownership acquired after exact observed cut");
+                        }
+                        case MISSING -> { }
+                        default -> throw new IllegalArgumentException("Missing exact ownership status");
+                    }
+                }
+                case UNAVAILABLE -> requireUnavailable(response.getUnavailable());
+                default -> throw new IllegalArgumentException("Missing exact execution read");
+            }
+        });
+    }
+
+    /** Freeze one original typed operation and allow at most one submission. */
+    public ExecutionOwnerOperation begin(ExecutionOwnerMutationRequest action, Instant originalDeadline) {
+        require(!action.hasRoute() && !action.hasOwner() && !action.hasAbsoluteDeadline()
+                && action.getIntentSha256().isEmpty(), "Expected a new unbound execution action, not an old intent");
+        var draft = action.toBuilder().setRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setOwner(owner)
+                .setAbsoluteDeadline(at(originalDeadline.truncatedTo(ChronoUnit.MICROS))).clearIntentSha256().build();
+        var original = draft.toBuilder().setIntentSha256(ExecutionOwnerIntentCodec.digest(draft)).build();
+        requireOriginal(original);
+        return new ExecutionOwnerOperation(this, original);
+    }
+
+    /** Local bounded suppression only, never an ownership or missing-receipt authority. */
+    synchronized void claim(ExecutionOwnerOperation operation, String execution) {
+        if (pending.containsKey(execution) || pending.size() >= maxAnchors
+                || (execution.isEmpty() ? !pending.isEmpty() : pending.containsKey(""))) {
+            throw new IllegalStateException(
+                    "Original execution operation still unresolved or local pending bound reached");
+        }
+        pending.put(execution, operation);
+    }
+
+    synchronized void settled(ExecutionOwnerOperation operation, String execution) {
+        if (!pending.remove(execution, operation)) {
+            throw new IllegalStateException("Different original pending operation");
+        }
+    }
+
+    ExecutionOwnerMutationResponse mutate(ExecutionOwnerMutationRequest original) {
+        requireOriginal(original);
+        Instant absolute = CurrentAnchorReplyCodec.decodeInstant(original.getAbsoluteDeadline());
+        return unary(MUTATE, original, absolute, response -> {
+            switch (response.getResultCase()) {
+                case RECEIPT -> requireReceipt(original, response.getReceipt());
+                case REJECTED -> require(response.getRejected().getReasonValue() > 0
+                        && response.getRejected().getReasonValue() <= 6, "Unknown execution rejection");
+                case UNAVAILABLE -> requireUnavailable(response.getUnavailable());
+                default -> throw new IllegalArgumentException("Missing execution mutation result");
+            }
+        });
+    }
+
+    ResolveExecutionOwnerResponse resolve(ExecutionOwnerMutationRequest original, Instant statusDeadline) {
+        requireOriginal(original);
+        var request = ResolveExecutionOwnerRequest.newBuilder().setOriginal(original)
+                .setStatusDeadline(at(statusDeadline.truncatedTo(ChronoUnit.MICROS))).build();
+        return unary(RESOLVE, request, CurrentAnchorReplyCodec.decodeInstant(request.getStatusDeadline()), response -> {
+            switch (response.getResultCase()) {
+                case RECEIPT -> requireReceipt(original, response.getReceipt());
+                case MISSING -> {
+                    var missing = response.getMissing();
+                    require(missing.getOperationId().equals(original.getOperationId())
+                            && CoordinatorMembershipIntentCodec.digestEquals(missing.getIntentSha256(),
+                                    original.getIntentSha256()), "Different original execution operation");
+                    requireApplied(missing.getApplied());
+                    requireObserved(missing.getObservedAt(), request.getStatusDeadline());
+                }
+                case UNAVAILABLE -> requireUnavailable(response.getUnavailable());
+                default -> throw new IllegalArgumentException("Missing execution resolve result");
+            }
+        });
+    }
+
+    private void requireOriginal(ExecutionOwnerMutationRequest request) {
+        require(request.getRoute().equals(CurrentAnchorReplyCodec.encodeRoute(route))
+                && request.getOwner().equals(owner)
+                && CoordinatorMembershipIntentCodec.digestEquals(request.getIntentSha256(),
+                        ExecutionOwnerIntentCodec.digest(request)), "Foreign or changed exact execution intent");
+        if (request.hasClaimExpired()) {
+            long count = Integer.toUnsignedLong(request.getClaimExpired().getMaxBatch());
+            require(count > 0 && count <= maxAnchors, "Expired claim exceeds selected local response bound");
+        }
+    }
+
+    private void requireReceipt(ExecutionOwnerMutationRequest original, ExecutionOwnerMutationReceipt receipt) {
+        require(receipt.getOperationId().equals(original.getOperationId())
+                && CoordinatorMembershipIntentCodec.digestEquals(receipt.getIntentSha256(), original.getIntentSha256())
+                && receipt.getOriginalDeadline().equals(original.getAbsoluteDeadline())
+                && receipt.hasAppliedRevision() && receipt.getAppliedRevision() != 0
+                && Long.compareUnsigned(receipt.getAppliedRevision(), route.directoryRevision()) >= 0
+                && receipt.hasOwner() && receipt.getOwner().equals(owner), "Foreign exact execution receipt");
+        if (original.hasRenewOwned()) {
+            if (receipt.hasOwnedLeaseCapacity()) return;
+            require(receipt.hasRenewedOwned(), "Unexpected atomic renewal result");
+            requireBulkRoster(receipt.getRenewedOwned().getAnchorsList(), maxAnchors, 0);
+            return;
+        }
+        if (original.hasYieldOwned()) {
+            if (receipt.hasOwnedLeaseCapacity()) return;
+            require(receipt.hasYieldedOwned() && receipt.getYieldedOwned().hasCount()
+                    && Integer.toUnsignedLong(receipt.getYieldedOwned().getCount()) <= maxAnchors,
+                    "Missing or oversized atomic yield result");
+            return;
+        }
+        if (original.hasClaimExpired()) {
+            require(receipt.hasClaimedExpired(), "Unexpected expired claim result");
+            requireBulkRoster(receipt.getClaimedExpired().getAnchorsList(),
+                    original.getClaimExpired().getMaxBatch(), original.getClaimExpired().getLeaseMillis());
+            return;
+        }
+        require(receipt.hasAnchor(), "Missing exact individual execution receipt");
+        var persisted = receipt.getAnchor();
+        var anchor = persisted.getAnchor();
+        requirePersisted(persisted, original.getExecutionId());
+        requireOwn(anchor);
+        var acquired = CurrentAnchorReplyCodec.decodeInstant(anchor.getAcquiredAt());
+        var expires = CurrentAnchorReplyCodec.decodeInstant(anchor.getExpiresAt());
+        switch (original.getActionCase()) {
+            case ACQUIRE_FRESH -> require(persisted.getVersion() == 1 && persisted.getRecoveryDrainState() == 0
+                    && expires.equals(acquired.plusMillis(original.getAcquireFresh().getLeaseMillis())),
+                    "Different fresh execution receipt");
+            case REPLACE_EXPIRED -> {
+                var old = original.getReplaceExpired().getExpected();
+                require(old.getVersion() < Long.MAX_VALUE && persisted.getVersion() == old.getVersion() + 1
+                        && anchor.getFencingToken() > old.getFencingToken() && persisted.getRecoveryDrainState() == 1
+                        && expires.equals(acquired.plusMillis(original.getReplaceExpired().getLeaseMillis())),
+                        "Different exact replacement receipt");
+            }
+            case YIELD_OWNER -> {
+                var old = original.getYieldOwner().getExpected();
+                require(old.getVersion() < Long.MAX_VALUE && persisted.getVersion() == old.getVersion() + 1
+                        && anchor.getFencingToken() == old.getFencingToken()
+                        && anchor.getOwnerId().equals(old.getOwnerId())
+                        && anchor.getOwnerIncarnation().equals(old.getOwnerIncarnation())
+                        && !expires.isAfter(Instant.now()), "Different exact yielded owner");
+            }
+            default -> throw new IllegalArgumentException("Unexpected individual execution action");
+        }
+    }
+
+    private void requireBulkRoster(List<CurrentExecutionAnchor> anchors, int bound, long claimLeaseMillis) {
+        require(anchors.size() <= bound && anchors.size() <= maxAnchors, "Oversized atomic owner roster");
+        ByteString previous = null;
+        Instant commonExpiry = null;
+        var tokens = new HashSet<Long>();
+        for (var anchor : anchors) {
+            requireAnchor(anchor, anchor.getExecutionId());
+            requireOwn(anchor);
+            var acquired = CurrentAnchorReplyCodec.decodeInstant(anchor.getAcquiredAt());
+            var expires = CurrentAnchorReplyCodec.decodeInstant(anchor.getExpiresAt());
+            ByteString id = ByteString.copyFromUtf8(anchor.getExecutionId());
+            require(tokens.add(anchor.getFencingToken()) && expires.isAfter(acquired)
+                    && (commonExpiry == null || commonExpiry.equals(expires))
+                    && (claimLeaseMillis == 0 || expires.equals(acquired.plusMillis(claimLeaseMillis)))
+                    && (previous == null || ByteString.unsignedLexicographicalComparator()
+                            .compare(previous, id) < 0), "Different atomic roster, token or grant expiry");
+            previous = id;
+            commonExpiry = expires;
+        }
+    }
+
+    private void requireOwn(CurrentExecutionAnchor anchor) {
+        require(anchor.getOwnerId().equals(owner.getIdentity().getCoordinatorId())
+                && anchor.getOwnerIncarnation().equals(owner.getIdentity().getIncarnation()), "Foreign receipt owner");
+    }
+
+    private static void requirePersisted(PersistedExecutionOwnership value, String executionId) {
+        require(value.hasAnchor() && value.hasVersion() && value.getVersion() > 0 && value.hasRecoveryDrainState()
+                && value.getRecoveryDrainState() >= 0 && value.getRecoveryDrainState() <= 2,
+                "Missing exact persisted ownership fields");
+        requireAnchor(value.getAnchor(), executionId);
+    }
+
+    private static void requireAnchor(CurrentExecutionAnchor anchor, String executionId) {
+        ExecutionOwnerIntentCodec.requireExecution(executionId);
+        ExecutionOwnerIntentCodec.requireIdentity(anchor.getOwnerId(), anchor.getOwnerIncarnation());
+        var acquired = CurrentAnchorReplyCodec.decodeInstant(anchor.getAcquiredAt());
+        var expiry = CurrentAnchorReplyCodec.decodeInstant(anchor.getExpiresAt());
+        ExecutionOwnerIntentCodec.requireMicros(acquired);
+        ExecutionOwnerIntentCodec.requireMicros(expiry);
+        require(anchor.getExecutionId().equals(executionId) && anchor.hasFencingToken() && anchor.getFencingToken() > 0
+                && !expiry.isBefore(acquired), "Different exact persisted execution");
+    }
+
+    private void requireApplied(org.pangrova.protocol.meta.v1.RaftLogId log) {
+        RegistryReplyCodec.requireLog(log);
+        require(log.getIndex() != 0 && Long.compareUnsigned(log.getIndex(), route.directoryRevision()) >= 0,
+                "Missing or regressed actual persisted execution revision");
+    }
+
+    private static Instant requireObserved(AnchorInstant observed, AnchorInstant deadline) {
+        var time = CurrentAnchorReplyCodec.decodeInstant(observed);
+        ExecutionOwnerIntentCodec.requireMicros(time);
+        require(!time.isAfter(Instant.now()) && time.isBefore(CurrentAnchorReplyCodec.decodeInstant(deadline)),
+                "Future or expired exact ownership observation");
+        return time;
+    }
+
+    private static void requireUnavailable(CurrentAnchorUnavailable unavailable) {
+        require(unavailable.getReasonValue() > 0 && unavailable.getReasonValue() <= 5,
+                "Unknown exact execution authority unavailable reason");
+    }
+
+    private static AnchorInstant at(Instant instant) {
+        return AnchorInstant.newBuilder().setEpochSecond(instant.getEpochSecond()).setNano(instant.getNano()).build();
+    }
+
+    private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request, Instant absolute,
+            Consumer<S> validation) {
+        var deadline = MetaCallDeadline.start(absolute, CAP);
+        var response = ClientCalls.blockingUnaryCall(selected, method, CallOptions.DEFAULT.withDeadlineAfter(
+                deadline.remainingNanos(), TimeUnit.NANOSECONDS), request);
+        deadline.requireLive();
+        try {
+            validation.accept(response);
+            deadline.requireLive();
+            return response;
+        } catch (IllegalArgumentException | java.time.DateTimeException | ArithmeticException malformed) {
+            throw Status.DATA_LOSS.withDescription("Invalid exact execution owner result").withCause(malformed)
+                    .asRuntimeException();
+        }
+    }
+}
