@@ -6245,6 +6245,7 @@ file {
     field { name: "total_bytes" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "totalBytes" }
     field { name: "members" number: 11 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobStageInventory.Member" json_name: "members" }
     field { name: "blob_field_ids" number: 12 label: LABEL_REPEATED type: TYPE_INT32 json_name: "blobFieldIds" }
+    field { name: "producer_segment_seal" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobRowSegmentSeal" json_name: "producerSegmentSeal" }
     nested_type {
       name: "Member"
       field { name: "role" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceBlobStageInventory.Member.Role" json_name: "role" }

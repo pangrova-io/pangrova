@@ -485,8 +485,10 @@ The independent candidate observer also records an additive V2 stable-row
 segment commitment in its existing bounded field receipt (distinct from
 Lance's Blob v2 encoding). Each segment covers exactly 256 stable-ID facts,
 except the final partial segment; null and present empty media remain distinct.
-Only the segment count and 32-byte root are recorded, not per-row or per-segment
-metastore records. The original whole-row V1 seal remains mandatory. APPEND
+The original producer records the locally reopened count and 32-byte root
+in its existing canonical stage inventory; the independent retained observer
+must reproduce it from the actual provider-qualified payloads. No per-row or
+per-segment metastore records are added. The original whole-row V1 seal remains mandatory. APPEND
 independently reopens and verifies the complete retained parent and its original
 V1 seal; if the prior receipt contains the segment root, it must match the
 same inherited payload observations. Previous V1-only receipts remain

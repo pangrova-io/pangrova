@@ -1208,6 +1208,9 @@ message LanceBlobStageInventory {
   // Stable official field IDs in the exact original manifest schema order.
   // The existing qualified publication producer still requires one field.
   repeated int32 blob_field_ids = 12;
+  // Original producer's locally reopened root, independently checked by the
+  // retained provider observer. V1 member digest framing is unchanged.
+  LanceBlobRowSegmentSeal producer_segment_seal = 13;
 }
 
 message PrepareRealtimeEventInitializationRequest {

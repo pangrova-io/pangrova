@@ -259,6 +259,7 @@ pub(crate) struct PreparedManagedBlob {
     pub(crate) physical_schema_sha256: [u8; 32],
     pub(crate) semantic_schema_sha256: [u8; 32],
     blob_field_ids: Vec<i32>,
+    segment_roots: BTreeMap<i32, (u32, [u8; 32])>,
     pub(crate) transaction_relative_path: String,
     pub(crate) transaction_bytes: Vec<u8>,
     pub(crate) transaction_sha256: [u8; 32],
@@ -268,6 +269,12 @@ pub(crate) struct PreparedManagedBlob {
     stage: Arc<GeneratedStageStore>,
 }
 impl PreparedManagedBlob {
+    /// Producer commitment comes from the same original independent local stage reopen.
+    pub(crate) fn segment_root(&self, field: i32) -> Result<(u32, [u8; 32])> {
+        self.segment_roots.get(&field).copied()
+            .ok_or_else(|| invalid("Missing prepared managed Blob segment root"))
+    }
+
     /// Stable field IDs in the immutable SDK manifest schema order.
     pub(crate) fn blob_field_ids(&self) -> &[i32] { &self.blob_field_ids }
 
@@ -858,7 +865,7 @@ async fn prepare_managed_blob_fields(
     }
     Ok(PreparedManagedBlob {
         manifest: reopened, manifest_bytes, manifest_sha256, physical_schema_sha256, semantic_schema_sha256,
-        blob_field_ids,
+        blob_field_ids, segment_roots: actual.segment_roots,
         transaction_relative_path, transaction_bytes,
         transaction_sha256, members, objects, stage,
     })

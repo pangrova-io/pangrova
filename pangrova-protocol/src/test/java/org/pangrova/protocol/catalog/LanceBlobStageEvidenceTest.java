@@ -267,6 +267,30 @@ class LanceBlobStageEvidenceTest {
     }
 
     @Test
+    void originalProducerRootMustBeReproducedByTheIndependentObservation() {
+        var seal = org.pangrova.protocol.v2.LanceBlobRowSegmentSeal.newBuilder()
+                .setFormatVersion(2).setSegmentCount(1).setRootSha256(bytes("ab".repeat(32))).build();
+        var inventory = original().toBuilder().setProducerSegmentSeal(seal).build();
+        assertThat(verify(inventory).inventory()).isEqualTo(inventory);
+        var field = LanceBlobCandidateObserveResult.FieldRows.newBuilder().setFieldId(0)
+                .setRowsSha256(bytes("d1".repeat(32)));
+        var observation = LanceBlobCandidateObserveResult.newBuilder().setRows(inventory.getRows())
+                .addFieldRows(field).build();
+        LanceBlobCandidateCodec.requireOriginalFieldRows(original(), observation);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalFieldRows(inventory, observation))
+                .hasMessageContaining("differs from its original producer");
+        field.setSegmentSeal(seal.toBuilder().setRootSha256(bytes("ac".repeat(32))));
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalFieldRows(inventory,
+                observation.toBuilder().setFieldRows(0, field).build()))
+                .hasMessageContaining("differs from its original producer");
+        LanceBlobCandidateCodec.requireOriginalFieldRows(inventory,
+                observation.toBuilder().setFieldRows(0, field.setSegmentSeal(seal)).build());
+        assertThatThrownBy(() -> verify(inventory.toBuilder()
+                .setProducerSegmentSeal(seal.toBuilder().setSegmentCount(2)).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void originalSegmentSealRejectsWrongVersionExtentDigestAndUnknownFields() {
         var seal = org.pangrova.protocol.v2.LanceBlobRowSegmentSeal.newBuilder()
                 .setFormatVersion(2).setSegmentCount(2).setRootSha256(bytes("ab".repeat(32))).build();

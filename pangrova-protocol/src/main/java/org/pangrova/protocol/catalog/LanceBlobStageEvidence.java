@@ -249,7 +249,11 @@ public final class LanceBlobStageEvidence {
             throw new IllegalArgumentException("Invalid managed Blob inventory size");
         }
         try {
-            return LanceBlobStageInventory.parseFrom(bytes);
+            var inventory = LanceBlobStageInventory.parseFrom(bytes);
+            if (inventory.hasProducerSegmentSeal()) {
+                LanceBlobCandidateCodec.requireSegmentSeal(inventory.getRows(), inventory.getProducerSegmentSeal());
+            }
+            return inventory;
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Invalid Native managed Blob inventory", malformed);
         }

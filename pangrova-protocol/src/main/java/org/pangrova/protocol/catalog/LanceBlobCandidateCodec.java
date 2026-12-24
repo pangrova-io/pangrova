@@ -438,6 +438,14 @@ public final class LanceBlobCandidateCodec {
         if (field.hasSegmentSeal()) {
             requireSegmentSeal(inventory.getRows(), field.getSegmentSeal());
         }
+        if (inventory.hasProducerSegmentSeal()) {
+            var expected = inventory.getProducerSegmentSeal();
+            requireSegmentSeal(inventory.getRows(), expected);
+            if (!field.hasSegmentSeal() || !java.security.MessageDigest.isEqual(
+                    expected.getRootSha256().toByteArray(), field.getSegmentSeal().getRootSha256().toByteArray())) {
+                throw new IllegalArgumentException("SDK candidate segment root differs from its original producer");
+            }
+        }
         if (!field.hasFieldId() || field.getFieldId() != inventory.getBlobFieldIds(0)
                 || field.getRowsSha256().size() != 32 || !field.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("SDK candidate field rows differ from the original inventory field");

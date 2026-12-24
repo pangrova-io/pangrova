@@ -514,6 +514,17 @@ std::string LanceBlobStageTransfer::describeSealedInventory() const {
   result.set_semantic_schema_sha256(info_.semantic_schema_sha256, sizeof(info_.semantic_schema_sha256));
   // IDs were frozen from the actual SDK stage before the first member.
   for (int32_t fieldId : blobFieldIds_) result.add_blob_field_ids(fieldId);
+  // The original admitted producer remains singleton. The retained observer
+  // must independently reproduce this root from provider-qualified payloads.
+  uint32_t segmentCount = 0;
+  uint8_t rootSha256[32]{};
+  if (lance_ffi_blob_stage_field_segment_seal(stage_.get(), 0, &segmentCount, rootSha256) != 0) {
+    throw sdkFailure("Getting original managed Blob producer segment seal");
+  }
+  auto* seal = result.mutable_producer_segment_seal();
+  seal->set_format_version(2);
+  seal->set_segment_count(segmentCount);
+  seal->set_root_sha256(rootSha256, sizeof(rootSha256));
   result.set_version(info_.version);
   result.set_rows(info_.row_count);
   result.set_total_bytes(info_.total_bytes);

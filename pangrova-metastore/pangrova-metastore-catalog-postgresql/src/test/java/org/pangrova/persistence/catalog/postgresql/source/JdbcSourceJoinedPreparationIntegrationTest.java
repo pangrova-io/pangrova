@@ -829,13 +829,26 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .setPhysicalSchemaSha256(inventory.getPhysicalSchemaSha256())
                 .setSemanticSchemaSha256(inventory.getSemanticSchemaSha256())
                 .setRows(inventory.getRows()).addFieldRows(fieldRows).build();
+        if (inventory.hasProducerSegmentSeal()) {
+            var wrongRoot = actual.toBuilder().setFieldRows(0, actual.getFieldRows(0).toBuilder()
+                    .setSegmentSeal(testSegmentSeal().toBuilder().setRootSha256(
+                            ByteString.copyFrom(HexFormat.of().parseHex("24".repeat(32)))))).build();
+            assertThatThrownBy(() -> authority.observeBlobCandidate(reservation, observer.invocation(),
+                    original, wrongRoot.toByteArray())).isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("differs from its original producer");
+            assertThat(authority.reopenBlobCandidate(reservation)).isEmpty();
+            try (var connection = fixture.source().getConnection()) {
+                assertThat(JdbcLanceBlobStages.originalReadersJoined(connection, reservation)).isFalse();
+            }
+        }
         if (selection.wireSelection().hasAppendBase()
                 && selection.wireSelection().getAppendBase().hasFieldSegmentSeal()) {
             var dropped = actual.toBuilder().setFieldRows(0,
                     actual.getFieldRows(0).toBuilder().clearSegmentSeal()).build();
             assertThatThrownBy(() -> authority.observeBlobCandidate(reservation, observer.invocation(),
                     original, dropped.toByteArray())).isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("cannot omit its inherited segment commitment");
+                    .hasMessageContaining(inventory.hasProducerSegmentSeal()
+                            ? "differs from its original producer" : "cannot omit its inherited segment commitment");
             assertThat(authority.reopenBlobCandidate(reservation)).isEmpty();
             try (var connection = fixture.source().getConnection()) {
                 assertThat(JdbcLanceBlobStages.originalReadersJoined(connection, reservation)).isFalse();
@@ -878,7 +891,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
             digest.update(ByteBuffer.allocate(8).putLong(member.getSizeBytes()).array());
             digest.update(member.getSha256().asReadOnlyByteBuffer());
         }
-        return LanceBlobStageInventory.newBuilder()
+        var inventory = LanceBlobStageInventory.newBuilder()
                 .setPublicationIntentSha256(ByteString.copyFrom(HexFormat.of().parseHex(reservation.fingerprint())))
                 .setTransactionUuid(ByteString.copyFrom(ByteBuffer.allocate(16)
                         .putLong(transaction.getMostSignificantBits()).putLong(transaction.getLeastSignificantBits())
@@ -889,7 +902,13 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .setInventorySha256(ByteString.copyFrom(digest.digest()))
                 .setPhysicalSchemaSha256(ByteString.copyFrom(reservation.base().schemaSha256()))
                 .setSemanticSchemaSha256(ByteString.copyFrom(SCHEMA_BYTES))
-                .addAllMembers(members).build().toByteArray();
+                .addAllMembers(members);
+        // Test-only new producer evidence on CREATE and ordinary APPEND; the one-row held
+        // APPEND keeps the earlier V2 observer-only historical format for monotonicity coverage.
+        if (reservation.base().datasetUri().startsWith("oss://") && rows > 1) {
+            inventory.setProducerSegmentSeal(testSegmentSeal());
+        }
+        return inventory.build().toByteArray();
     }
 
     private static Member stageMember(Member.Role role, String path, String text) {
