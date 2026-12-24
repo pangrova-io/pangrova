@@ -73,10 +73,20 @@ class JdbcLanceBlobExtentClosureMigrationTest {
             count = number(c, "SELECT data_count FROM managed_source_exact_closure_seals WHERE fingerprint=?", legacy);
             digest = text(c, "SELECT data_sha256 FROM managed_source_exact_closure_seals WHERE fingerprint=?", legacy);
         }
+        var packed = Flyway.configure().dataSource(source).locations("classpath:db/migration").target("430").load();
+        assertThat(packed.migrate().migrationsExecuted).isOne();
+        assertThat(packed.info().current().getVersion().getVersion()).isEqualTo("430");
+        assertLegacySeal(source, legacy, count, digest);
         var upgraded = Flyway.configure().dataSource(source).locations("classpath:db/migration").load();
         assertThat(upgraded.migrate().migrationsExecuted).isOne();
         upgraded.validate();
         assertThat(upgraded.migrate().migrationsExecuted).isZero();
+        assertLegacySeal(source, legacy, count, digest);
+        verifyExtentChain(source, legacy, false);
+    }
+
+    private static void assertLegacySeal(DataSource source, String legacy, long count, String digest)
+            throws SQLException {
         try (var c = source.getConnection()) {
             assertThat(number(c, "SELECT data_count FROM managed_source_exact_closure_seals WHERE fingerprint=?", legacy))
                     .isEqualTo(count);
@@ -87,7 +97,6 @@ class JdbcLanceBlobExtentClosureMigrationTest {
                     WHERE fingerprint=? AND data_bytes IS NULL
                     """, legacy)).isOne();
         }
-        verifyExtentChain(source, legacy, false);
     }
 
     private static void verifyExtentChain(DataSource source, String legacy, boolean oss) throws SQLException {
@@ -420,43 +429,51 @@ class JdbcLanceBlobExtentClosureMigrationTest {
                     stage_bytes,metadata_bytes) VALUES(?,?,?,1,65536,65536)
                 """, candidate.id(), candidate.producer(), candidate.txn());
         execute(c, """
-                UPDATE managed_lance_blob_stages SET inventory_bytes=?,member_count=4 WHERE fingerprint=?
+                UPDATE managed_lance_blob_stages SET inventory_bytes=?,member_count=3 WHERE fingerprint=?
                 """, new byte[]{1}, candidate.id());
         String pack = "_pangrova/blob-extents/" + candidate.id() + "/" + PACK_SHA + ".bin";
         String data = "data/" + candidate.id() + ".lance";
         String transaction = "_transactions/" + number(c,
                 "SELECT base_version FROM managed_source_publications WHERE fingerprint=?", candidate.id())
                 + "-" + candidate.txn() + ".txn";
-        var slots = List.of(new Slot("MANIFEST", candidate.manifest(), 3, hex(1)),
+        var prefix = List.of(new Slot("MANIFEST", candidate.manifest(), 3, hex(1)),
                 new Slot("TRANSACTION", transaction, 2, hex(2)),
-                new Slot("DATA", data, ADDED_BYTES, hex(3)), new Slot("EXTENT_PACK", pack, 100, PACK_SHA));
-        assertThatThrownBy(() -> insertSlot(c, candidate, 3, new Slot(
+                new Slot("DATA", data, ADDED_BYTES, hex(3)));
+        var packSlot = new Slot("EXTENT_PACK", pack, 100, PACK_SHA);
+        assertThatThrownBy(() -> insertSlot(c, candidate, 2, new Slot(
                 "SEGMENT_MANIFEST", "_pangrova/blob-segments/" + candidate.id() + "/" + PACK_SHA + ".bin", 100, PACK_SHA)))
                 .isInstanceOf(SQLException.class).hasMessageContaining("original sealed inventory");
-        assertThatThrownBy(() -> insertSlot(c, candidate, 3, new Slot("EXTENT_PACK", pack + ".wrong", 100, PACK_SHA)))
+        assertThatThrownBy(() -> insertSlot(c, candidate, 2, new Slot("EXTENT_PACK", pack + ".wrong", 100, PACK_SHA)))
                 .isInstanceOf(SQLException.class).hasMessageContaining("original sealed inventory");
-        assertThatThrownBy(() -> insertSlot(c, candidate, 3, new Slot("EXTENT_PACK", pack, 1048577, PACK_SHA)))
+        assertThatThrownBy(() -> insertSlot(c, candidate, 2, new Slot("EXTENT_PACK", pack, 1048577, PACK_SHA)))
                 .isInstanceOf(SQLException.class).hasMessageContaining("original sealed inventory");
-        for (int i = 0; i < slots.size(); i++) {
-            var slot = slots.get(i);
-            insertSlot(c, candidate, i, slot);
-            execute(c, "UPDATE managed_lance_blob_stage_members SET state='STARTED' WHERE fingerprint=? AND ordinal=?",
-                    candidate.id(), i);
-            execute(c, """
-                    UPDATE managed_lance_blob_stage_members SET state='ACKNOWLEDGED',version_id=?
-                    WHERE fingerprint=? AND ordinal=?
-                    """, candidate.execution() + "-version-" + i, candidate.id(), i);
-            execute(c, "UPDATE managed_lance_blob_stage_members SET state='VERIFIED' WHERE fingerprint=? AND ordinal=?",
-                    candidate.id(), i);
-            execute(c, """
-                    INSERT INTO managed_source_objects(fingerprint,relative_path,size_bytes,purpose) VALUES(?,?,?,'SOURCE')
-                    """, candidate.id(), slot.path(), slot.bytes());
+        insertSlot(c, candidate, 0, prefix.get(0));
+        assertThatThrownBy(() -> startSlot(c, candidate, 0)).isInstanceOf(SQLException.class)
+                .hasMessageContaining("complete reserved original inventory");
+        assertThatThrownBy(() -> freezeFinalInventory(c, candidate, 4)).isInstanceOf(SQLException.class)
+                .hasMessageContaining("complete verified original prefix");
+        assertThatThrownBy(() -> insertSlot(c, candidate, 2, packSlot)).isInstanceOf(SQLException.class)
+                .hasMessageContaining("terminal slot after the verified original prefix");
+        for (int i = 1; i < prefix.size(); i++) {
+            insertSlot(c, candidate, i, prefix.get(i));
         }
+        for (int i = 0; i < prefix.size(); i++) {
+            verifySlot(c, candidate, i, prefix.get(i));
+        }
+        assertThatThrownBy(() -> retireStage(c, candidate)).isInstanceOf(SQLException.class)
+                .hasMessageContaining("terminal verified pack");
+        assertThatThrownBy(() -> freezeFinalInventory(c, candidate, 5)).isInstanceOf(SQLException.class)
+                .hasMessageContaining("complete verified original prefix");
+        assertThatThrownBy(() -> freezeFinalInventory(c, candidate, 3)).isInstanceOf(SQLException.class)
+                .hasMessageContaining("complete verified original prefix");
+        reserveFinalPack(c, candidate, packSlot);
+        assertThatThrownBy(() -> retireStage(c, candidate)).isInstanceOf(SQLException.class)
+                .hasMessageContaining("every original verified member");
         String secondPack = "_pangrova/blob-extents/" + candidate.id() + "/" + hex(9) + ".bin";
         assertThatThrownBy(() -> insertSlot(c, candidate, 2, new Slot("EXTENT_PACK", secondPack, 100, hex(9))))
                 .isInstanceOf(SQLException.class).hasMessageContaining("original sealed inventory");
-        execute(c, "UPDATE managed_lance_blob_stages SET retirement_bytes=? WHERE fingerprint=?", RETIREMENT,
-                candidate.id());
+        verifySlot(c, candidate, 3, packSlot);
+        retireStage(c, candidate);
         drain(c, candidate.producer(), RETIREMENT);
         issue(c, candidate, candidate.observer(), "https://observer.invalid");
         execute(c, "UPDATE managed_lance_blob_stages SET candidate_observer_invocation_id=? WHERE fingerprint=?",
@@ -477,6 +494,59 @@ class JdbcLanceBlobExtentClosureMigrationTest {
                 SELECT fingerprint,relative_path,provider,scope_sha256,object_key,version_id,bytes,sha256
                 FROM managed_lance_blob_stage_members WHERE fingerprint=? AND role<>'TRANSACTION'
                 """, candidate.id());
+    }
+
+    private static void freezeFinalInventory(Connection c, ExtentCandidate candidate, int count) throws SQLException {
+        execute(c, """
+                UPDATE managed_lance_blob_stages SET inventory_bytes=?,member_count=? WHERE fingerprint=?
+                """, new byte[]{2}, count, candidate.id());
+    }
+
+    /** The original stage update and terminal reservation are one transaction. */
+    private static void reserveFinalPack(Connection c, ExtentCandidate candidate, Slot pack) throws SQLException {
+        c.setAutoCommit(false);
+        try {
+            freezeFinalInventory(c, candidate, 4);
+            var boundary = c.setSavepoint();
+            assertThatThrownBy(() -> freezeFinalInventory(c, candidate, 5)).isInstanceOf(SQLException.class)
+                    .hasMessageContaining("complete verified original prefix");
+            c.rollback(boundary);
+            c.releaseSavepoint(boundary);
+            boundary = c.setSavepoint();
+            assertThatThrownBy(() -> insertSlot(c, candidate, 3,
+                    new Slot("DATA", "data/" + candidate.id() + "-extra.lance", 1, hex(4))))
+                    .isInstanceOf(SQLException.class).hasMessageContaining("prefix must be reserved before");
+            c.rollback(boundary);
+            c.releaseSavepoint(boundary);
+            insertSlot(c, candidate, 3, pack);
+            c.commit();
+        } finally {
+            c.rollback();
+            c.setAutoCommit(true);
+        }
+    }
+
+    private static void startSlot(Connection c, ExtentCandidate candidate, int ordinal) throws SQLException {
+        execute(c, "UPDATE managed_lance_blob_stage_members SET state='STARTED' WHERE fingerprint=? AND ordinal=?",
+                candidate.id(), ordinal);
+    }
+
+    private static void verifySlot(Connection c, ExtentCandidate candidate, int ordinal, Slot slot) throws SQLException {
+        startSlot(c, candidate, ordinal);
+        execute(c, """
+                UPDATE managed_lance_blob_stage_members SET state='ACKNOWLEDGED',version_id=?
+                WHERE fingerprint=? AND ordinal=?
+                """, candidate.execution() + "-version-" + ordinal, candidate.id(), ordinal);
+        execute(c, "UPDATE managed_lance_blob_stage_members SET state='VERIFIED' WHERE fingerprint=? AND ordinal=?",
+                candidate.id(), ordinal);
+        execute(c, """
+                INSERT INTO managed_source_objects(fingerprint,relative_path,size_bytes,purpose) VALUES(?,?,?,'SOURCE')
+                """, candidate.id(), slot.path(), slot.bytes());
+    }
+
+    private static void retireStage(Connection c, ExtentCandidate candidate) throws SQLException {
+        execute(c, "UPDATE managed_lance_blob_stages SET retirement_bytes=? WHERE fingerprint=?", RETIREMENT,
+                candidate.id());
     }
 
     private static void insertSlot(Connection c, ExtentCandidate candidate, int ordinal, Slot slot) throws SQLException {
