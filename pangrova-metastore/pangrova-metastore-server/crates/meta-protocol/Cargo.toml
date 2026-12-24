@@ -25,3 +25,6 @@ tonic = { workspace = true, optional = true }
 sha2.workspace = true
 prost-build = { workspace = true, optional = true }
 tonic-prost-build = { workspace = true, optional = true }
+
+[dev-dependencies]
+aws-lc-rs.workspace = true
