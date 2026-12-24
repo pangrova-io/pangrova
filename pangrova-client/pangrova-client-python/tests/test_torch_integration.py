@@ -290,6 +290,65 @@ class TorchFlightTest(unittest.TestCase):
                              - selection.shard(1, 2).request.start)
 
 
+    def test_original_committed_empty_rank_restores_real_cpu_state_without_source_progress(self):
+        from hashlib import sha256
+        from dataclasses import replace
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from pangrova.integrations.torch_checkpoint import TorchCPUState
+        from pangrova.integrations.torch_collective import TorchCollectivePlan, TorchCollectiveStep, TorchRankReceipt
+        from pangrova.dataset import DatasetReadError
+        from test_torch_collective import _DurableApplicationFixture, _rank_receipt
+        from pangrova.integrations import ApplicationCheckpoint
+
+        selection = InputSelection(self.manifest, "MATERIALIZED", ("id",), self.budget, 0, 7)
+        previous = ApplicationCheckpoint.begin(selection.shard(0, 1), "rank-0", epoch=7)
+        plan = TorchCollectivePlan("c" * 64, "d" * 64, 7, 1, 1, ((previous,), ()))
+        with TemporaryDirectory() as directory:
+            # Empty rank has no input cursor, yet its own exact optimizer and
+            # RNG payload remain in the original complete collective receipt.
+            torch.manual_seed(781)
+            model = torch.nn.Linear(2, 1)
+            optimizer = torch.optim.SGD(model.parameters(), lr=0.2, momentum=0.9)
+            model(torch.ones((2, 2))).square().mean().backward()
+            optimizer.step()
+            payload = TorchCPUState.capture(model, optimizer, max_bytes=65536)
+            active_state = (b"active-model", b"active-rng")
+            active = _rank_receipt(plan, 0, *active_state)
+            idle = TorchRankReceipt(plan.plan_sha256, 1, sha256(payload.model_optimizer).hexdigest(),
+                                    len(payload.model_optimizer), sha256(payload.torch_rng).hexdigest(),
+                                    len(payload.torch_rng), ())
+            step = TorchCollectiveStep(plan, (active, idle))
+            authority = _DurableApplicationFixture(Path(directory) / "external.sqlite")
+            authority.enroll(plan, {sha256(data).hexdigest(): data
+                                    for data in (*active_state, payload.model_optimizer, payload.torch_rng)})
+            from pangrova.integrations.torch_collective import commit_collective_step
+            digest = commit_collective_step(step, authority)
+            confirmed = authority.lookup(digest)
+            self.assertEqual(confirmed.receipts[1].checkpoints, ())
+            restored_model = torch.nn.Linear(2, 1)
+            restored_optimizer = torch.optim.SGD(restored_model.parameters(), lr=1.0, momentum=0.9)
+            payload.restore_rank(confirmed, 1, restored_model, restored_optimizer, max_bytes=65536)
+            for actual, wanted in zip(restored_model.parameters(), model.parameters(), strict=True):
+                self.assertTrue(torch.equal(actual, wanted))
+            self.assertEqual(restored_optimizer.param_groups[0]["lr"], 0.2)
+            self.assertTrue(torch.equal(next(iter(restored_optimizer.state.values()))["momentum_buffer"],
+                                        next(iter(optimizer.state.values()))["momentum_buffer"]))
+            self.assertEqual(bytes(torch.get_rng_state().tolist()), payload.torch_rng)
+            with self.assertRaises(DatasetReadError):
+                replace(payload, torch_rng=b"changed").verify_rank(confirmed, 1, max_bytes=65536)
+            with self.assertRaises(DatasetReadError):
+                payload.verify_rank(confirmed, 0, max_bytes=65536)
+            with self.assertRaises(DatasetReadError):
+                payload.verify_rank(confirmed, 1, max_bytes=1)
+            with self.assertRaises(ValueError):
+                payload.verify_rank(confirmed, 2, max_bytes=65536)
+            wrong_size = replace(idle, model_optimizer_bytes=idle.model_optimizer_bytes + 1)
+            wrong_step = TorchCollectiveStep(plan, (active, wrong_size))
+            with self.assertRaises(DatasetReadError):
+                payload.verify_rank(wrong_step, 1, max_bytes=65536)
+            self.assertEqual(authority.lookup(digest), confirmed)
+
     def test_real_torchrun_ddp_exact_source_and_synchronous_optimizer(self):
         self.flight.rows = [2**53 + i + 1 for i in range(8)]
         self.rest.manifest.update(splitRowCounts={"all": 8})

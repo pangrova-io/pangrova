@@ -56,13 +56,33 @@ class TorchCPUState:
         return previous.next(cursor, model_state_sha256=sha256(self.model_optimizer).hexdigest(),
                              random_state_sha256=sha256(self.torch_rng).hexdigest())
 
-    def verify(self, checkpoint, *, max_bytes):
+    def _verify_artifacts(self, model_sha256, rng_sha256, *, max_bytes, sizes=None):
         if (type(max_bytes) is not int or max_bytes <= 0 or
                 type(self.model_optimizer) is not bytes or type(self.torch_rng) is not bytes or
                 len(self.model_optimizer) + len(self.torch_rng) > max_bytes or
-                sha256(self.model_optimizer).hexdigest() != checkpoint.model_state_sha256 or
-                sha256(self.torch_rng).hexdigest() != checkpoint.random_state_sha256):
+                sha256(self.model_optimizer).hexdigest() != model_sha256 or
+                sha256(self.torch_rng).hexdigest() != rng_sha256 or
+                (sizes is not None and sizes != (len(self.model_optimizer), len(self.torch_rng)))):
             raise DatasetReadError("Training state does not match the confirmed application receipt")
+
+    def verify(self, checkpoint, *, max_bytes):
+        self._verify_artifacts(checkpoint.model_state_sha256, checkpoint.random_state_sha256, max_bytes=max_bytes)
+
+    def verify_rank(self, confirmed_step, rank, *, max_bytes):
+        """Verify that this CPU payload matches the original rank receipt.
+
+        The calling application must independently establish the exact committed
+        collective step with its original durable authority. This method
+        validates bytes only; a valid proposal is not a commit. Empty/idle
+        input ranks still have exact training-state artifacts.
+        """
+        from .torch_collective import TorchCollectiveStep
+        if (not isinstance(confirmed_step, TorchCollectiveStep) or type(rank) is not int
+                or not 0 <= rank < len(confirmed_step.receipts)):
+            raise ValueError("Original confirmed collective step and rank are required")
+        receipt = confirmed_step.receipts[rank]
+        self._verify_artifacts(receipt.model_optimizer_sha256, receipt.rng_sha256, max_bytes=max_bytes,
+                               sizes=(receipt.model_optimizer_bytes, receipt.rng_bytes))
 
     def restore(self, checkpoint, model, optimizer, *, max_bytes):
         """Restore trusted local payloads into freshly constructed CPU objects.
@@ -71,6 +91,22 @@ class TorchCPUState:
         Restricted weights-only loading avoids unrestricted Python pickle.
         """
         self.verify(checkpoint, max_bytes=max_bytes)
+        self._restore_verified(model, optimizer)
+
+    def restore_rank(self, confirmed_step, rank, model, optimizer, *, max_bytes):
+        """Restore trusted CPU model/optimizer/RNG from the exact committed rank.
+
+        The application, not this method, establishes collective commit,
+        membership and distributed optimizer synchronization. No CUDA state
+        or global synchronization is inferred. No source cursor is advanced.
+        """
+        if any(p.device.type != "cpu" for p in model.parameters()) or any(
+                b.device.type != "cpu" for b in model.buffers()):
+            raise ValueError("CPU reference cannot claim CUDA checkpoint coverage")
+        self.verify_rank(confirmed_step, rank, max_bytes=max_bytes)
+        self._restore_verified(model, optimizer)
+
+    def _restore_verified(self, model, optimizer):
         value = torch.load(BytesIO(self.model_optimizer), weights_only=True, map_location="cpu")
         if type(value) is not dict or set(value) != {"model", "optimizer"}:
             raise DatasetReadError("Invalid training-state payload")
