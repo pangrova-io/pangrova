@@ -88,6 +88,7 @@ final class JdbcLanceBlobStages {
             throws SQLException {
         if (!reference.datasetUri().startsWith("oss://") || reference.version() <= 0
                 || reference.exactRevisionScopeSha256().isBlank()) return false;
+        JdbcSourceExactClosures.requireLegacySourceProfile(c, reference, accepted);
         try (var query = c.prepareStatement("""
                 SELECT EXISTS(SELECT 1 FROM managed_lance_blob_stages WHERE fingerprint=?) AS enrolled,
                     EXISTS(SELECT 1 FROM managed_lance_blob_stages b
@@ -153,6 +154,7 @@ final class JdbcLanceBlobStages {
 
     static LanceBlobStageEvidence.AcceptedField acceptedField(Connection connection,
             AcceptedSourceSnapshot source) throws SQLException {
+        JdbcSourceExactClosures.requireLegacySourceProfile(connection, source, true);
         try (var query = connection.prepareStatement("""
                 SELECT b.inventory_bytes FROM managed_lance_blob_stages b
                 JOIN managed_source_publications p USING (fingerprint)

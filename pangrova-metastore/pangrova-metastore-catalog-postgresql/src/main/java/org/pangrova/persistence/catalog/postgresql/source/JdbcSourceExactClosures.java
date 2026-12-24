@@ -816,6 +816,37 @@ final class JdbcSourceExactClosures {
         if (enrolled(connection, reservation)) {
             throw new IllegalStateException("Exact closure cohort requires a qualified Native producer");
         }
+        if (reservation.baseSnapshot().isPresent()) {
+            requireLegacySourceProfile(connection, reservation.baseSnapshot().orElseThrow(), true);
+        }
+    }
+
+    /** An absent historical closure remains absent; a known newer profile is never absent. */
+    static void requireLegacySourceProfile(Connection connection, AcceptedSourceSnapshot reference,
+            boolean requireAccepted) throws SQLException {
+        requireTransaction(connection);
+        try (var query = connection.prepareStatement("""
+                SELECT p.*,i.protocol AS closure_protocol
+                FROM managed_source_publications p JOIN managed_source_exact_closure_intents i USING(fingerprint)
+                WHERE p.fingerprint=? AND p.state IN ('PREPARED','ACCEPTED')
+                    AND (NOT ? OR p.state='ACCEPTED') FOR SHARE OF p
+                """)) {
+            query.setString(1, reference.membershipId());
+            query.setBoolean(2, requireAccepted);
+            try (var row = query.executeQuery()) {
+                if (row.next()) {
+                    requireAcceptedIdentity(reference, row);
+                    requireLegacyClosureProtocol(row.getInt("closure_protocol"));
+                }
+            }
+        }
+    }
+
+    private static void requireLegacyClosureProtocol(int protocol) {
+        if (protocol != SourceExactClosureAck.PROTOCOL) {
+            throw new IllegalStateException(
+                    "Extent-pack source requires its typed accepted closure reader or producer");
+        }
     }
 
     private static boolean enrolled(Connection connection, SourcePublicationReservation reservation)
@@ -825,8 +856,8 @@ final class JdbcSourceExactClosures {
             query.setString(1, reservation.fingerprint());
             try (var row = query.executeQuery()) {
                 if (!row.next()) return false;
+                requireLegacyClosureProtocol(row.getInt("protocol"));
                 if (!reservation.exactRevisionScopeSha256().equals(row.getString("scope_sha256"))
-                        || row.getInt("protocol") != SourceExactClosureAck.PROTOCOL
                         || !sameMembership(baseMembership(reservation), java.util.Objects.toString(
                                 row.getString("base_membership"), ""))) {
                     throw new IllegalArgumentException("Exact closure enrollment replay differs");
@@ -958,9 +989,11 @@ final class JdbcSourceExactClosures {
     static Optional<AcceptedSourceClosure> accepted(Connection connection, AcceptedSourceSnapshot reference)
             throws SQLException {
         requireTransaction(connection);
-        try (var query = connection.prepareStatement("SELECT p.*,s.data_count,s.data_sha256,r.relative_path,"
+        try (var query = connection.prepareStatement("SELECT p.*,i.protocol AS closure_protocol,"
+                + "s.data_count,s.data_sha256,r.relative_path,"
                 + "r.provider,r.scope_sha256,r.object_key,r.version_id,r.size_bytes,r.content_sha256 "
                 + "FROM managed_source_publications p JOIN managed_source_exact_closure_seals s USING(fingerprint) "
+                + "JOIN managed_source_exact_closure_intents i USING(fingerprint) "
                 + "JOIN managed_source_exact_closure_receipts r ON r.fingerprint=s.fingerprint "
                 + "AND r.relative_path=s.manifest_relative_path WHERE p.fingerprint=? "
                 + "AND p.state='ACCEPTED' FOR SHARE OF p")) {
@@ -968,6 +1001,7 @@ final class JdbcSourceExactClosures {
             try (var row = query.executeQuery()) {
                 if (!row.next()) return Optional.empty();
                 requireAcceptedIdentity(reference, row);
+                requireLegacyClosureProtocol(row.getInt("closure_protocol"));
                 JdbcLanceBlobRetention.requireReadable(connection, reference.membershipId());
                 var receipt = readReceipt(row, reference.datasetUri());
                 receipt.toMembershipReceipt(new CatalogObjectMembership.Scope(reference.exactRevisionScopeSha256(),

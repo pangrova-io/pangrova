@@ -516,6 +516,11 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         return exerciseOriginalManagedBlob(publish, oss, MigratedPostgres.create());
     }
 
+    /** Real original legacy ownership and publication fixture for the extent migration tests. */
+    static String createAcceptedLegacyBlobFixture(DataSource source, boolean oss) throws Exception {
+        return exerciseOriginalManagedBlob(true, oss, source).reservation().fingerprint();
+    }
+
     private static Fixture exerciseOriginalManagedBlob(boolean publish, boolean oss, DataSource source)
             throws Exception {
         var fixture = fixture(true, oss, source);
