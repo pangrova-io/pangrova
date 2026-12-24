@@ -6,7 +6,6 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -20,6 +19,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.transport.http.client.HttpClientFactory;
 import org.pangrova.common.client.constants.ApiVersion;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.worker.exception.WorkerMembershipFencedException;
+import org.pangrova.worker.transport.WorkerMembershipControlExchange;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -76,6 +77,7 @@ public class HeartbeatSender {
     private volatile int consecutiveFailures;
     private volatile Runnable reRegistrationCallback;
     private volatile Runnable degradationCallback;
+    private volatile Runnable recoveryCallback;
     private volatile Runnable fencedCallback;
     private final AtomicBoolean fenced = new AtomicBoolean();
     private volatile LongConsumer coordinatorEpochObserver;
@@ -189,11 +191,16 @@ public class HeartbeatSender {
 
     /**
      * Sets a callback invoked when the worker enters degraded mode after
-     * {@link #DEGRADATION_THRESHOLD} consecutive heartbeat failures.
-     * The callback should stop accepting new tasks and drain existing ones.
+     * {@link #DEGRADATION_THRESHOLD} consecutive unconfirmed heartbeats, or explicit missing registration.
+     * Suspends new admission without claiming existing work has physically drained.
      */
     public void setDegradationCallback(Runnable callback) {
-        this.degradationCallback = callback;
+        this.degradationCallback = checkNotNull(callback, "degradation callback must not be null");
+    }
+
+    /** Reopens the same temporary admission gate only after a confirmed exact heartbeat. */
+    public void setRecoveryCallback(Runnable callback) {
+        this.recoveryCallback = checkNotNull(callback, "recovery callback must not be null");
     }
 
     /**
@@ -243,15 +250,12 @@ public class HeartbeatSender {
 
     void sendHeartbeat() {
         if (fenced.get()) return;
-        HeartbeatRequest payload = collectPayload();
-        if (payload == null) {
-            return;
+        try {
+            HeartbeatRequest payload = checkNotNull(payloadSupplier.get(), "heartbeat payload");
+            postHeartbeat(mapper.writeValueAsBytes(payload));
+        } catch (RuntimeException | java.io.IOException failure) {
+            recordFailureAndLog(failure);
         }
-        byte[] body = serialize(payload);
-        if (body == null) {
-            return;
-        }
-        postHeartbeat(body);
     }
 
     /**
@@ -262,24 +266,6 @@ public class HeartbeatSender {
         long base = config.intervalMs();
         long jitter = base / 10;
         return ThreadLocalRandom.current().nextLong(base - jitter, base + jitter + 1);
-    }
-
-    private HeartbeatRequest collectPayload() {
-        try {
-            return payloadSupplier.get();
-        } catch (RuntimeException e) {
-            LOG.warn("event=heartbeat_payload_failed error={}", e.getMessage());
-            return null;
-        }
-    }
-
-    private byte[] serialize(HeartbeatRequest payload) {
-        try {
-            return mapper.writeValueAsBytes(payload);
-        } catch (Exception e) {
-            LOG.warn("event=heartbeat_serialize_failed error={}", e.getMessage());
-            return null;
-        }
     }
 
     private void postHeartbeat(byte[] body) {
@@ -295,17 +281,17 @@ public class HeartbeatSender {
         }
         HttpRequest request = builder.build();
         try {
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-            handleResponse(response);
+            handleResponse(WorkerMembershipControlExchange.send(httpClient, request, HTTP_TIMEOUT));
         } catch (java.io.IOException e) {
             recordFailureAndLog(e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            if (running.get()) recordFailureAndLog(e);
             LOG.warn("event=heartbeat_interrupted workerId={}", config.workerId());
         }
     }
 
-    private void handleResponse(HttpResponse<String> response) {
+    private void handleResponse(WorkerMembershipControlExchange.Reply response) {
         if (response.statusCode() == HTTP_OK) {
             handleSuccessResponse(response.body());
         } else if (response.statusCode() == HTTP_CONFLICT) {
@@ -327,22 +313,29 @@ public class HeartbeatSender {
                 observer.accept(epoch);
             }
         } catch (Exception e) {
-            int failures = ++consecutiveFailures;
+            int failures = nextFailure();
             LOG.warn("event=heartbeat_control_response_invalid workerId={} "
                             + "consecutiveFailures={} error={}",
                     config.workerId(), failures, e.getMessage());
             checkDegradationThreshold(failures);
             return;
         }
+        if (fenced.get()) return;
+        if (degraded.get()) {
+            try {
+                checkNotNull(recoveryCallback, "recovery callback must be wired").run();
+                degraded.set(false);
+                LOG.info("event=heartbeat_degradation_cleared workerId={}", config.workerId());
+            } catch (RuntimeException failure) {
+                recordFailureAndLog(failure);
+                return;
+            }
+        }
         if (consecutiveFailures > 0) {
             LOG.info("event=heartbeat_recovered workerId={} previousFailures={}",
                     config.workerId(), consecutiveFailures);
         }
         consecutiveFailures = 0;
-        if (degraded.compareAndSet(true, false)) {
-            LOG.info("event=heartbeat_degradation_cleared workerId={}", config.workerId());
-            invokeCallbackSafely(reRegistrationCallback, "reregistration_after_recovery_failed");
-        }
     }
 
     private void handleConflictResponse(String body) {
@@ -350,13 +343,7 @@ public class HeartbeatSender {
             var response = mapper.readValue(body, org.pangrova.protocol.rest.worker.WorkerControlResponse.class);
             response.requireStatus("error");
             if ("fenced".equals(response.action())) {
-                // Run the actual admission seal before recording terminal state. If it fails,
-                // the next heartbeat retries instead of treating an unsealed Worker as fenced.
-                Runnable callback = checkNotNull(fencedCallback, "fenced callback must be wired");
-                callback.run();
-                fenced.set(true);
-                degraded.set(true);
-                LOG.error("event=worker_incarnation_fenced workerId={}", config.workerId());
+                fenceMembership();
             } else if ("re-register".equals(response.action())) {
                 handleReRegistrationResponse();
             } else {
@@ -369,15 +356,37 @@ public class HeartbeatSender {
     }
 
     private void handleReRegistrationResponse() {
-        // C-WK-01/C-WK-03: Coordinator doesn't know this worker.
-        // Trigger re-registration so the worker becomes schedulable.
+        // Explicit absence requires suspending admission before the conditional repair,
+        // and even a repair ACK is not the next confirmed resource heartbeat.
+        suspendMembership();
         LOG.warn("event=heartbeat_reregister_required workerId={}", config.workerId());
-        consecutiveFailures = 0;
-        invokeCallbackSafely(reRegistrationCallback, "reregistration_callback_failed");
+        try {
+            checkNotNull(reRegistrationCallback, "registration repair callback must be wired").run();
+        } catch (WorkerMembershipFencedException terminal) {
+            fenceMembership();
+        } catch (RuntimeException unknown) {
+            recordFailureAndLog(unknown);
+        }
+    }
+
+    private void fenceMembership() {
+        // Seal actual admission before recording terminal state. If this fails, retry confirmation.
+        checkNotNull(fencedCallback, "fenced callback must be wired").run();
+        fenced.set(true);
+        degraded.set(true);
+        LOG.error("event=worker_incarnation_fenced workerId={}", config.workerId());
+    }
+
+    private void suspendMembership() {
+        if (!degraded.get()) {
+            checkNotNull(degradationCallback, "degradation callback must be wired").run();
+            degraded.set(true);
+            LOG.warn("event=worker_membership_suspended workerId={}", config.workerId());
+        }
     }
 
     private void handleErrorResponse(int statusCode) {
-        int failures = ++consecutiveFailures;
+        int failures = nextFailure();
         if (failures >= FAILURE_ESCALATION_THRESHOLD) {
             LOG.error("event=heartbeat_sustained_failure statusCode={} workerId={} consecutiveFailures={}",
                     statusCode, config.workerId(), failures);
@@ -388,8 +397,8 @@ public class HeartbeatSender {
         checkDegradationThreshold(failures);
     }
 
-    private void recordFailureAndLog(java.io.IOException e) {
-        int failures = ++consecutiveFailures;
+    private void recordFailureAndLog(Exception e) {
+        int failures = nextFailure();
         if (failures >= FAILURE_ESCALATION_THRESHOLD) {
             LOG.error("event=heartbeat_sustained_failure workerId={} consecutiveFailures={} error={}",
                     config.workerId(), failures, e.getMessage());
@@ -400,36 +409,21 @@ public class HeartbeatSender {
         checkDegradationThreshold(failures);
     }
 
-    private void invokeCallbackSafely(Runnable callback, String failureEvent) {
-        if (callback == null) {
-            return;
-        }
-        try {
-            callback.run();
-        } catch (Exception e) {
-            LOG.error("event={} workerId={} error={}",
-                    failureEvent, config.workerId(), e.getMessage(), e);
-        }
+    private int nextFailure() {
+        if (consecutiveFailures < DEGRADATION_THRESHOLD) consecutiveFailures++;
+        return consecutiveFailures;
     }
 
-    /**
-     * Enters degraded mode when consecutive failures reach the threshold.
-     * In degraded mode the worker stops accepting new tasks and drains existing ones.
-     * Recovery occurs when a heartbeat succeeds, triggering re-registration.
-     */
+    /** Sustained unconfirmed membership suspends new work; only a confirmed heartbeat restores it. */
     private void checkDegradationThreshold(int failures) {
-        if (failures >= DEGRADATION_THRESHOLD && degraded.compareAndSet(false, true)) {
-            LOG.error("event=heartbeat_degradation_entered workerId={} consecutiveFailures={} threshold={}",
-                    config.workerId(), failures, DEGRADATION_THRESHOLD);
-            Runnable callback = degradationCallback;
-            if (callback != null) {
-                try {
-                    callback.run();
-                } catch (Exception e) {
-                    LOG.error("event=degradation_callback_failed workerId={} error={}",
-                            config.workerId(), e.getMessage(), e);
-                }
+        if (failures >= DEGRADATION_THRESHOLD && !degraded.get()) {
+            try {
+                suspendMembership();
+            } catch (RuntimeException failure) {
+                LOG.error("event=degradation_callback_failed workerId={} error={}",
+                        config.workerId(), failure.getMessage(), failure);
             }
         }
     }
+
 }

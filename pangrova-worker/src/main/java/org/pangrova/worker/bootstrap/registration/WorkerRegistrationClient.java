@@ -5,7 +5,6 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.time.Duration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -18,6 +17,8 @@ import org.pangrova.transport.http.client.HttpClientFactory;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.rest.worker.WorkerControlResponse;
+import org.pangrova.worker.exception.WorkerMembershipFencedException;
+import org.pangrova.worker.transport.WorkerMembershipControlExchange;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -119,6 +120,11 @@ public final class WorkerRegistrationClient implements AutoCloseable {
         return sendControlRequest(builder.build(), "register");
     }
 
+    /** A lost response still belongs to this client's original exact registration attempt. */
+    public boolean hasAttemptedRegistration() {
+        return registration.get() != null;
+    }
+
     /** Withdraws this client's exact attempted registration, never a later process using its ID. */
     public void deregister(String workerId) {
         RegistrationTarget target = registration.get();
@@ -159,8 +165,7 @@ public final class WorkerRegistrationClient implements AutoCloseable {
 
     private boolean trySendDeregister(HttpRequest request, String workerId, int attempt) {
         try {
-            HttpResponse<String> response = httpClient.send(
-                    request, HttpResponse.BodyHandlers.ofString());
+            var response = WorkerMembershipControlExchange.send(httpClient, request, HTTP_TIMEOUT);
             if (HttpResponseCheck.isSuccess(response.statusCode())) {
                 mapper.readValue(response.body(), WorkerControlResponse.class).requireStatus("deregistered");
                 LOG.info("event=worker_deregistration_ack workerId={} body={}",
@@ -182,8 +187,7 @@ public final class WorkerRegistrationClient implements AutoCloseable {
 
     private WorkerControlResponse sendControlRequest(HttpRequest request, String operation) {
         try {
-            HttpResponse<String> response = httpClient.send(
-                    request, HttpResponse.BodyHandlers.ofString());
+            var response = WorkerMembershipControlExchange.send(httpClient, request, HTTP_TIMEOUT);
             if (HttpResponseCheck.isSuccess(response.statusCode())) {
                 LOG.info("event=worker_{}_succeeded statusCode={}", operation, response.statusCode());
                 WorkerControlResponse controlResponse = mapper.readValue(
@@ -191,6 +195,11 @@ public final class WorkerRegistrationClient implements AutoCloseable {
                 controlResponse.requireStatus("registered");
                 controlResponse.requireCoordinatorEpoch();
                 return controlResponse;
+            }
+            if (response.statusCode() == java.net.HttpURLConnection.HTTP_CONFLICT) {
+                var conflict = mapper.readValue(response.body(), WorkerControlResponse.class);
+                conflict.requireStatus("error");
+                if ("fenced".equals(conflict.action())) throw new WorkerMembershipFencedException();
             }
             LOG.warn("event=worker_{}_http_error statusCode={} body={}",
                     operation, response.statusCode(), response.body());

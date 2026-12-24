@@ -32,6 +32,116 @@ class TaskAdmissionRegistryTest {
     private static final Clock NOW = Clock.fixed(Instant.ofEpochMilli(1000), ZoneOffset.UTC);
 
     @Test
+    void temporaryMembershipSuspensionUsesTheOriginalReservationGateAndRetainsCleanup() {
+        var registry = new TaskAdmissionRegistry(3, NOW);
+        var task = request("paused-original", 2000);
+        var pending = registry.reserve(task, "pending");
+        assertThat(registry.inFlightTaskCount()).isOne();
+        registry.suspendMembership();
+        assertThat(registry.acceptingAdmissions()).isFalse();
+        assertThatThrownBy(() -> registry.reserve(request("paused-new", 2000), "new"))
+                .isInstanceOf(TaskAdmissionException.class);
+        assertThatThrownBy(() -> pending.publish(() -> { throw new AssertionError("no publication"); }))
+                .isInstanceOf(TaskAdmissionException.class);
+        var seal = sealRequest(task);
+        assertThat(registry.seal(seal, true).noOwnerExited()).isFalse();
+        assertThat(registry.inFlightTaskCount()).isOne();
+        pending.rejectedBeforeOwnership(new IllegalStateException("Actual fixture setup did not enter"));
+        assertThat(registry.seal(seal, true).noOwnerExited()).isTrue();
+        assertThat(registry.inFlightTaskCount()).isZero();
+
+        registry.resumeMembership();
+        assertThat(registry.acceptingAdmissions()).isTrue();
+        var next = registry.reserve(request("resumed", 2000), "resumed-worker");
+        registry.closeAdmissions();
+        assertThatThrownBy(registry::resumeMembership).isInstanceOf(IllegalStateException.class);
+        assertThat(registry.acceptingAdmissions()).isFalse();
+        assertThatThrownBy(() -> next.publish(() -> { throw new AssertionError("terminal gate"); }))
+                .isInstanceOf(TaskAdmissionException.class);
+        next.rejectedBeforeOwnership(new IllegalStateException("Actual fixture setup did not enter"));
+        assertThat(registry.inFlightTaskCount()).isZero();
+    }
+
+    @Test
+    void actualTaskOwnerBlocksNativeAdmissionButCanSealExactNoOwnerWhilePausedOrFenced() {
+        try (var manager = TaskManager.forHttpWiringOnly()) {
+            manager.requireControlEpochHandshake();
+            manager.observeControlEpoch(7);
+            var attempt = TaskAttemptId.newBuilder().setQueryOrJobId("membership-execution")
+                    .setTaskId("membership-unsent").setPlanEpoch(1).setFencingToken(1).setControlEpoch(7)
+                    .setWorkerExecutionIdentity(manager.workerExecutionIdentity().toProto())
+                    .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
+                            .setOwnerIncarnation("process").setFencingToken(1)).build();
+            manager.verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
+            manager.currentAdmissionOwner().verifyCurrentOwner(attempt);
+            var seal = org.pangrova.protocol.v2.TaskAdmissionSealRequest.newBuilder()
+                    .setProtocol(org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
+                    .setAttempt(attempt).setDeadlineEpochMs(System.currentTimeMillis() + 60_000)
+                    .setCanonicalRequestChecksum(org.pangrova.protocol.v2.Checksum.newBuilder()
+                            .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
+                            .setDigest(com.google.protobuf.ByteString.copyFrom(new byte[32]))).build();
+            manager.suspendMembershipAdmission();
+            assertThatThrownBy(() -> manager.currentAdmissionOwner().verifyCurrentOwner(attempt))
+                    .isInstanceOf(org.pangrova.worker.exception.ControlEpochFenceException.class);
+            var receipt = manager.sealAdmission(seal).orElseThrow();
+            assertThat(receipt.getAttempt()).isEqualTo(attempt);
+            assertThat(receipt.getExecutionDrainState()).isEqualTo(
+                    org.pangrova.protocol.v2.ExecutionDrainState
+                            .EXECUTION_DRAIN_STATE_ADMISSION_CLOSED_WITHOUT_NATIVE_OWNER);
+            assertThat(manager.getInFlightTaskCount()).isZero();
+            manager.resumeMembershipAdmission();
+            manager.currentAdmissionOwner().verifyCurrentOwner(attempt);
+            manager.fenceAdmission();
+            assertThatThrownBy(manager::resumeMembershipAdmission).isInstanceOf(IllegalStateException.class);
+            assertThat(manager.sealAdmission(seal)).contains(receipt); // exact cleanup remains available.
+            var another = seal.toBuilder().setAttempt(attempt.toBuilder().setTaskId("membership-unsent-next")).build();
+            assertThat(manager.sealAdmission(another).orElseThrow().getExecutionDrainState()).isEqualTo(
+                    org.pangrova.protocol.v2.ExecutionDrainState
+                            .EXECUTION_DRAIN_STATE_ADMISSION_CLOSED_WITHOUT_NATIVE_OWNER);
+            assertThat(manager.getInFlightTaskCount()).isZero();
+        }
+    }
+
+    @Test
+    void membershipSuspensionSerializesWithOriginalPublicationLock() throws Exception {
+        var registry = new TaskAdmissionRegistry(3, NOW);
+        var task = request("entered-publication", 2000);
+        var pending = registry.reserve(task, "pending");
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var suspendStarted = new java.util.concurrent.CountDownLatch(1);
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var publication = executor.submit(() -> pending.publish(() -> {
+                entered.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("fixture deadline");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(interrupted);
+                }
+            }));
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            var pause = executor.submit(() -> {
+                suspendStarted.countDown();
+                registry.suspendMembership();
+            });
+            assertThat(suspendStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(pause.isDone()).isFalse();
+            release.countDown();
+            publication.get(5, TimeUnit.SECONDS);
+            pause.get(5, TimeUnit.SECONDS);
+            assertThat(registry.acceptingAdmissions()).isFalse();
+            assertThatThrownBy(() -> registry.reserve(request("after-pause", 2000), "other"))
+                    .isInstanceOf(TaskAdmissionException.class);
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
     void retainedFileTransferRequiresTheExactLiveNativeReservationBeforeHandoff() {
         var clock = new AdmissionClock(1000);
         var registry = new TaskAdmissionRegistry(3, clock);

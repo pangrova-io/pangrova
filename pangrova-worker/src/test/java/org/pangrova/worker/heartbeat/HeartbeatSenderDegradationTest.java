@@ -65,6 +65,43 @@ class HeartbeatSenderDegradationTest {
     }
 
     @Test
+    void knownMissingRegistrationPausesBeforeRepairAndFailedRepairNeverClearsIt() throws Exception {
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/worker/heartbeat", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            byte[] body = "{\"status\":\"error\",\"action\":\"re-register\"}"
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(409, body.length);
+            try (var output = exchange.getResponseBody()) { output.write(body); }
+        });
+        server.start();
+        var executor = newExecutor();
+        var sender = new HeartbeatSender(new HeartbeatConfig(
+                "http://127.0.0.1:" + server.getAddress().getPort(), "w-missing", 1000),
+                () -> new HeartbeatRequest("w-missing", "NONE", 0, 0, 1024, HEARTBEAT_IDENTITY), executor);
+        AtomicBoolean paused = new AtomicBoolean();
+        AtomicInteger repairs = new AtomicInteger();
+        sender.setDegradationCallback(() -> paused.set(true));
+        sender.setReRegistrationCallback(() -> {
+            repairs.incrementAndGet();
+            throw new IllegalStateException("fixture repair outcome unknown");
+        });
+        try {
+            sender.sendHeartbeat();
+            assertThat(paused.get()).isTrue();
+            assertThat(sender.isDegraded()).isTrue();
+            assertThat(repairs.get()).isEqualTo(1);
+            for (int i = 0; i < HeartbeatSender.DEGRADATION_THRESHOLD + 1; i++) sender.sendHeartbeat();
+            assertThat(sender.isDegraded()).isTrue();
+            assertThat(paused.get()).isTrue();
+        } finally {
+            sender.stop();
+            executor.shutdownNow();
+            server.stop(0);
+        }
+    }
+
+    @Test
     void notDegradedInitially() {
         ScheduledExecutorService executor = newExecutor();
         HeartbeatConfig config = new HeartbeatConfig("http://localhost:9999", "w-init", 1000);

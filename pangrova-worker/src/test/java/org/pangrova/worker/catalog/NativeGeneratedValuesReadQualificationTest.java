@@ -46,7 +46,8 @@ class NativeGeneratedValuesReadQualificationTest {
 
     @Test
     void distinctOriginalOverlaysCannotMultiplyOneWorkerRoleMaximum(@TempDir Path root) throws Exception {
-        var fences = new WorkerAdmissionFences(ProcessIncarnationStore.open(Files.createDirectory(root.resolve("owner"))));
+        var fences = new WorkerAdmissionFences(ProcessIncarnationStore.open(Files.createDirectory(root.resolve("owner"))),
+                () -> true);
         fences.observeEpoch(1);
         var owner = ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
                 .setOwnerIncarnation("incarnation").setFencingToken(1).build();

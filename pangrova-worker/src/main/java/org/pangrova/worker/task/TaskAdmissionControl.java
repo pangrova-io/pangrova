@@ -27,7 +27,8 @@ final class TaskAdmissionControl {
                 || owner.taskAdmissions.knownIdentity(request);
         if (existingCleanup) owner.verifyExistingCleanupControlEpoch(attempt.getControlEpoch());
         else {
-            owner.verifyControlEpochForAdmission(attempt.getControlEpoch());
+            // Exact authenticated sealing is not admission, even when membership is suspended.
+            owner.verifyCurrentSealControlEpoch(attempt.getControlEpoch());
             owner.verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
         }
         var sealed = owner.taskAdmissions.seal(request, existingCleanup);
