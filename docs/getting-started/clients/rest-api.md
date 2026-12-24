@@ -1312,12 +1312,14 @@ read close before using the result. Closing early requests cancellation; it
 does not prove physical drain. Do not fall back to REST on a failed Flight read.
 
 The Java SDK validates the binary schema before returning a cursor. For one
-detached result after confirmed completion, use
+detached result after confirmed physical drain, use
 `client.trainingDatasets().readBlobWindowFlight(status, window, timeout)`.
 The Python SDK's `pangrova.dataset_blob.read_dataset_blob_window_flight`
-returns the same detached window using the optional Arrow dependency, only
-after the originating query's actual physical drain is confirmed within the
-original admission and operation deadline. A close intent is not enough.
+returns the same detached window using the optional Arrow dependency. Both
+detached operations verify the originating query's actual physical drain
+within the original admission and operation deadline. A close intent is not
+enough; the generic streaming cursor still exposes its observed completion
+flag rather than inferring physical drain.
 
 ### Ordinary snapshot read
 
