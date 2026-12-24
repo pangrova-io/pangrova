@@ -1835,7 +1835,7 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
 
     /** Exercises the existing internal metadata witness only; public derived delivery stays denied. */
     static void verifyOriginalMultiSourceWitness(DataSource db, Key sourceKey, TrainingDatasetVersion logical,
-            SnapshotPublication publication, Instant now) throws SQLException {
+            SnapshotPublication publication, Instant now, boolean recursive) throws SQLException {
         var store = JdbcDatasetReadBatchLookupTest.store(db);
         var source = store.find(sourceKey).orElseThrow();
         var original = new QualityInput(sourceKey, logical, source.intent().orElseThrow(), publication,
@@ -1916,12 +1916,65 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         assertThat(finalStore.externalMediaApprovalChainAvailable(
                 targetKey, target.publication().manifestSha256(), now)).isTrue();
         finalStore.requirePublishedDerivedMediaAuthority(targetKey, complete.subjectSha256(), now);
-        verifyReadAncestryQualification(db, finalStore, target, complete, subject, sourceKey, approved, now);
+        if (recursive) {
+            verifyOrdinaryRecursiveRead(db, finalStore, target, output, outputRoot, subject, sourceKey, approved, now);
+        } else {
+            verifyReadAncestryQualification(db, finalStore, target, complete, subject, sourceKey, approved, now);
+        }
         try (var c = db.getConnection()) {
             assertThatThrownBy(() -> JdbcDatasetMediaApprovalChain.requireSupportedDelivery(c, targetKey))
                     .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class)
                     .hasMessageContaining("current original Stage ancestry qualification");
         }
+    }
+
+    private static void verifyOrdinaryRecursiveRead(DataSource db, JdbcTrainingDatasetLifecycleStore store,
+            QualityInput input, CommittedPages output, String outputRoot,
+            org.pangrova.security.api.identity.UserIdentity subject, Key sourceKey,
+            DatasetExternalMediaAnnotation.Command approved, Instant now) throws SQLException {
+        var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "recursive_ordinary_output"), 1);
+        var recipe = pagedDerivedRecipe(store, input, outputRoot, output.header());
+        var target = preparePagedDerivedFixture(store, key, output, recipe, false);
+        String subjectSha = DatasetDerivedMediaAuthority.subjectSha256(subject);
+        var witness = completeDerivedWitness(store, target,
+                store.beginDerivedMediaAuthority(key, target.intent(), subjectSha, now));
+        var outputProof = provePagedDerivedFixture(store, target, output, false);
+        // The descendant's current direct input proof is not a substitute for the original ancestor's own proof.
+        var foreign = completeDerivedWitness(store, input, store.beginDerivedMediaAuthority(
+                input.key(), input.intent(), "f".repeat(64), now));
+        assertThat(foreign.complete()).isTrue();
+        assertThatThrownBy(() -> store.markPagedDerivedSnapshotPublished(key, target.publication(), target.intent(),
+                outputProof, witness, now)).hasMessageContaining("current paged source authorities");
+        assertThat(store.externalMediaPage(key, 0)).isEmpty();
+        completeDerivedWitness(store, input, store.beginDerivedMediaAuthority(input.key(), input.intent(), subjectSha, now));
+        assertThat(store.markPagedDerivedSnapshotPublished(key, target.publication(), target.intent(),
+                outputProof, witness, now).state()).isEqualTo(TrainingDatasetState.PUBLISHED);
+        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(db);
+        var bound = prepareBoundDerivedRead(store, anchors, key, target.publication().manifestSha256(),
+                target.intent(), subject, witness, "recursive-derived-reader", now);
+        assertThat(store.requireCurrentSnapshotRead(bound.request(), now).state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.ACTIVE);
+        completeDerivedWitness(store, input, store.beginDerivedMediaAuthority(
+                input.key(), input.intent(), "f".repeat(64), now));
+        assertThatThrownBy(() -> store.requireCurrentSnapshotRead(bound.request(), now))
+                .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+        assertThat(store.requestCloseIfAuthorizationRevoked(bound.request(), now).orElseThrow().state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.CLOSING);
+        assertThat(anchors.releaseLocallyDrainedQuery(bound.anchor())).isTrue();
+        assertThat(store.reconcileSnapshotRead(bound.request(), now)).isTrue();
+        completeDerivedWitness(store, input, store.beginDerivedMediaAuthority(input.key(), input.intent(), subjectSha, now));
+        var restored = prepareBoundDerivedRead(store, anchors, key, target.publication().manifestSha256(),
+                target.intent(), subject, witness, "recursive-derived-reader-restored", now);
+        var withdrawn = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), approved.annotationId(),
+                approved.eventId(), DatasetExternalMediaAnnotation.Action.WITHDRAW,
+                approved.target(), approved.annotationSha256());
+        store.appendExternalMediaAnnotation(sourceKey, withdrawn, "reviewer", now);
+        assertThatThrownBy(() -> store.requireCurrentSnapshotRead(restored.request(), now))
+                .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+        assertThat(store.requestCloseIfAuthorizationRevoked(restored.request(), now).orElseThrow().state())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.CLOSING);
+        assertThat(anchors.releaseLocallyDrainedQuery(restored.anchor())).isTrue();
+        assertThat(store.reconcileSnapshotRead(restored.request(), now)).isTrue();
     }
 
     private static void verifyReadAncestryQualification(DataSource db, JdbcTrainingDatasetLifecycleStore store,

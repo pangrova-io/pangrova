@@ -285,6 +285,15 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         verifyThreeSourceDerivedWitness(MigratedPostgres.create());
     }
 
+    @Test
+    void ordinaryRecursivePagedOutputRetainsEveryOriginalStageOwner() throws SQLException {
+        verifyRecursiveThreeSourceDerivedWitness(MigratedPostgres.create());
+    }
+
+    static void verifyRecursiveThreeSourceDerivedWitness(DataSource db) throws SQLException {
+        verifyMultiSourceDerivedWitness(db, true, true);
+    }
+
     static void verifyThreeSourceDerivedWitness(DataSource db) throws SQLException {
         verifyMultiSourceDerivedWitness(db, true);
     }
@@ -294,6 +303,11 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
     }
 
     private static void verifyMultiSourceDerivedWitness(DataSource db, boolean threeSources) throws SQLException {
+        verifyMultiSourceDerivedWitness(db, threeSources, false);
+    }
+
+    private static void verifyMultiSourceDerivedWitness(DataSource db, boolean threeSources, boolean recursive)
+            throws SQLException {
         var first = new Source("cat.raw.a", "4", "ICEBERG", "uuid-a", "s3://bucket/a", "schema-a");
         var second = new Source("cat.raw.b", "7", "LANCE", "uuid-b", "s3://bucket/b", "schema-b");
         var members = java.util.stream.IntStream.range(0, 9).mapToObj(i -> {
@@ -341,7 +355,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         assertThat(store.sourceHolds(key)).extracting(status -> status.hold().source().id())
                 .containsExactlyElementsOf(sources.stream().map(Source::id).toList());
         JdbcDatasetPagedMediaDeclarationTest.verifyOriginalMultiSourceWitness(
-                db, key, enrolled.logical(), publication, NOW);
+                db, key, enrolled.logical(), publication, NOW, recursive);
     }
 
     private record PagedMedia(DatasetMediaPageDeclaration.Header header,

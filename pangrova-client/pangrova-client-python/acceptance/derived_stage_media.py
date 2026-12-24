@@ -20,8 +20,9 @@ with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
             flight_ca_file=os.environ["PANGROVA_FLIGHT_CA"],
             flight_certificate_file=os.environ["PANGROVA_FLIGHT_CERT"],
             flight_key_file=os.environ["PANGROVA_FLIGHT_KEY"]) as client:
-    if mode in ("paged_publish", "multi_paged_publish"):
-        published_name = "raw_media" if mode == "paged_publish" else "paged_derived_multi_media"
+    if mode in ("paged_publish", "multi_paged_publish", "recursive_paged_publish"):
+        published_name = {"paged_publish": "raw_media", "multi_paged_publish": "paged_derived_multi_media",
+                          "recursive_paged_publish": "paged_recursive_media"}[mode]
         header = json.loads(raw_digest)
         declarations = json.loads(raw_root)
         with build_media_declaration(declarations) as original:
@@ -35,21 +36,25 @@ with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
         print("Stage derived SQL/Flight and media mode=" + mode)
         sys.exit(0)
 
-    if mode in ("multi_paged_read", "multi_paged_deny"):
+    if mode in ("multi_paged_read", "multi_paged_deny", "recursive_paged_read", "recursive_paged_deny"):
         from pangrova.dataset import DatasetSourceVersion
-        dataset = get_snapshot_dataset_manifest(client, "spec_catalog", "default", "paged_derived_multi_media", 1)
+        recursive = mode.startswith("recursive_")
+        name = "paged_recursive_media" if recursive else "paged_derived_multi_media"
+        table = "recursive_labels" if recursive else "derived_labels"
+        member_prefix = "recursive" if recursive else "derived"
+        dataset = get_snapshot_dataset_manifest(client, "spec_catalog", "default", name, 1)
         assert dataset.manifest_sha256 == derived_digest
         assert dataset.source_versions == (DatasetSourceVersion(
-            "spec_catalog.default.derived_labels", "ICEBERG", raw_digest),)
-        expected_ids = [f"derived-{i:02d}" for i in range(9)]
-        if mode == "multi_paged_deny":
-            expected = b"transformed-derived-00"
+            "spec_catalog.default." + table, "ICEBERG", raw_digest),)
+        expected_ids = [f"{member_prefix}-{i:02d}" for i in range(9)]
+        if mode.endswith("_deny"):
+            expected = ("transformed-" + expected_ids[0]).encode()
             stale = ExternalMediaManifest(dataset, derived_root, (
-                ExternalMediaMember("derived-00", 0, len(expected), sha256(expected).hexdigest()),
+                ExternalMediaMember(expected_ids[0], 0, len(expected), sha256(expected).hexdigest()),
             ), "dataset-proof-external-s3-v2", 9)
             for action in (
                 lambda: discover_external_media(client, dataset),
-                lambda: read_external_media_window(client, stale, "derived-00", offset=0, length=1),
+                lambda: read_external_media_window(client, stale, expected_ids[0], offset=0, length=1),
                 lambda: open_snapshot_dataset(client, dataset),
             ):
                 try:
@@ -73,7 +78,7 @@ with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
             with open_snapshot_dataset(client, dataset) as stream:
                 for batch in stream:
                     rows.extend(batch.column(0).to_pylist())
-            assert rows == [42], rows
+            assert rows == ([43] if recursive else [42]), rows
         print("Stage derived SQL/Flight and media mode=" + mode)
         sys.exit(0)
 

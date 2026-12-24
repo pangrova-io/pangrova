@@ -266,20 +266,102 @@ final class IndependentMultiSourceMediaAssertion {
         api = new IndependentDatasetSnapshotE2ETest.Api(processes);
         processes.verifyInstalledDerivedStageMedia("multi_paged_read", Long.toString(snapshot), "", manifest, root);
         IndependentDerivedStageMediaE2ETest.requireBoundFlight(processes, api, path, manifest, List.of(42L));
-        var opened = api.json("POST", path + "/open-snapshot", mapper.createObjectNode().put("manifestSha256", manifest));
+        var recursive = verifyRecursivePagedDerived(processes, storage, profile, path, manifest, root, horizon);
+        var opened = api.json("POST", path + "/open-snapshot",
+                mapper.createObjectNode().put("manifestSha256", manifest));
         String readId = opened.required("readId").asText();
+        var nestedOpened = api.json("POST", recursive.path() + "/open-snapshot",
+                mapper.createObjectNode().put("manifestSha256", recursive.manifest()));
+        String nestedReadId = nestedOpened.required("readId").asText();
         String subject = org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority.subjectSha256(
                 processes.authenticatedFixtureActor());
         IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, readId, subject, "ACTIVE");
+        IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, nestedReadId, subject, "ACTIVE");
         api.json("POST", sourcePath + "/external-media/annotation-events",
                 IndependentDerivedStageMediaE2ETest.command(annotation, java.util.UUID.randomUUID(), approved,
                         "WITHDRAW", digest, target));
         org.awaitility.Awaitility.await("withdrawal drains the exact original derived reader")
-                .atMost(Duration.ofSeconds(60)).untilAsserted(() ->
-                        IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, readId, subject, "DRAINED"));
+                .atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
+                    IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, readId, subject, "DRAINED");
+                    IndependentDerivedStageMediaE2ETest.requireBoundReadRow(processes, nestedReadId, subject, "DRAINED");
+                });
         int beforeDenied = storage.retainedMediaRequests();
         processes.verifyInstalledDerivedStageMedia("multi_paged_deny", Long.toString(snapshot), "", manifest, root);
+        processes.verifyInstalledDerivedStageMedia("recursive_paged_deny", Long.toString(recursive.snapshot()), "",
+                recursive.manifest(), recursive.root());
         assertThat(storage.retainedMediaRequests()).isEqualTo(beforeDenied);
+    }
+
+    private record RecursiveMedia(String path, String manifest, String root, long snapshot) {}
+
+    private static RecursiveMedia verifyRecursivePagedDerived(IndependentLocalProcesses processes,
+            IndependentStageStorage storage, org.pangrova.file.api.profile.StorageProfileRevision profile,
+            String sourcePath, String sourceManifest, String sourceRoot, Instant horizon) throws Exception {
+        var mapper = JsonMapperFactory.shared();
+        var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+        var db = processes.metadataDataSource();
+        String table = "spec_catalog.default.recursive_labels";
+        processes.command("CREATE TABLE " + table + " (id BIGINT)", FLIGHT);
+        processes.command("INSERT INTO " + table + " VALUES (43)", FLIGHT);
+        long snapshot;
+        try (var c = processes.openJdbc(); var query = c.createStatement();
+                var rows = query.executeQuery("SELECT snapshot_id FROM " + table + "$refs WHERE name='main'")) {
+            assertThat(rows.next()).isTrue();
+            snapshot = rows.getLong(1);
+            assertThat(rows.next()).isFalse();
+        }
+        processes.command("CREATE EXTERNAL STAGE spec_catalog.default.recursive_landing URL = '"
+                + storage.stageLocation() + "/recursive' STORAGE_PROFILE = '" + IndependentStageStorage.PROFILE
+                + "'", FLIGHT);
+        var grants = new JdbcGrantStore(db);
+        for (String role : List.of("spec_process_operator", "spec_target_insert")) {
+            grants.addGrant(PrivilegeGrant.of(role, Privilege.USAGE_STAGE,
+                    "STAGE", "spec_catalog", "default", "recursive_landing", null));
+        }
+        var stage = new JdbcFileSpaceRegistry(db).find(FileSpaceType.STAGE,
+                "spec_catalog", "default", "recursive_landing").orElseThrow();
+        var members = new java.util.ArrayList<DatasetExternalMediaManifest.DeclaredMember>();
+        for (int i = 0; i < 9; i++) {
+            String id = "recursive-%02d".formatted(i);
+            members.add(IndependentDerivedStageMediaE2ETest.retainedAt(storage, stage, profile,
+                    horizon.plusSeconds(60), id, ".json",
+                    ("transformed-" + id).getBytes(java.nio.charset.StandardCharsets.UTF_8), "input/recursive"));
+        }
+        var left = new DatasetMediaPageDeclaration.Page(0,
+                new DatasetExternalMediaManifest.Declaration(members.subList(0, 8)), List.of());
+        var right = new DatasetMediaPageDeclaration.Page(1,
+                new DatasetExternalMediaManifest.Declaration(members.subList(8, 9)), List.of());
+        var header = new DatasetMediaPageDeclaration.Header(DatasetMediaPageDeclaration.FORMAT, 9,
+                DatasetMediaPageDeclaration.combine(
+                        DatasetMediaPageDeclaration.leafSha256(0, 8, left.canonicalWire()),
+                        DatasetMediaPageDeclaration.leafSha256(1, 1, right.canonicalWire())));
+        String name = "spec_catalog.default.paged_recursive_media";
+        String path = "/v1/training-datasets/spec_catalog/default/paged_recursive_media/versions/1";
+        var definition = mapper.createObjectNode().put("source_query", "SELECT id FROM " + table)
+                .put("retention_until_epoch_ms", horizon.toEpochMilli()).put("read_strategy", "SNAPSHOT");
+        definition.putObject("source_snapshots").put(table, Long.toString(snapshot));
+        definition.putObject("schema").put("id", "BIGINT");
+        definition.putArray("lineage").add(table);
+        definition.set("external_media", mapper.valueToTree(header));
+        var recipe = definition.putObject("external_media_derivation").put("programVersion", "labels-v2")
+                .put("programSha256", "3".repeat(64)).put("parametersSha256", "4".repeat(64))
+                .putNull("modelSha256").putNull("supersedes")
+                .put("outputSchemaSha256", api.get(sourcePath).required("schemaSha256").asText());
+        recipe.set("outputDeclaration", mapper.valueToTree(header));
+        recipe.putObject("original").put("catalog", "spec_catalog").put("schema", "default")
+                .put("dataset", "paged_derived_multi_media").put("version", 1).put("manifestSha256", sourceManifest)
+                .put("mediaRootSha256", sourceRoot);
+        processes.query("CREATE TRAINING DATASET " + name + " VERSION 1 AS '"
+                + definition.toString().replace("'", "''") + "'", FLIGHT);
+        processes.verifyInstalledDerivedStageMedia("recursive_paged_publish", mapper.writeValueAsString(header),
+                mapper.writeValueAsString(List.of(left.declaration(), right.declaration())), "", "");
+        String manifest = api.get(path).required("manifestSha256").asText();
+        String root = api.get(path + "/external-media?manifestSha256=" + manifest).required("mediaRootSha256").asText();
+        assertThat(root).isNotEqualTo(sourceRoot);
+        processes.command("INSERT INTO " + table + " VALUES (100)", FLIGHT);
+        processes.verifyInstalledDerivedStageMedia("recursive_paged_read", Long.toString(snapshot), "", manifest, root);
+        IndependentDerivedStageMediaE2ETest.requireBoundFlight(processes, api, path, manifest, List.of(43L));
+        return new RecursiveMedia(path, manifest, root, snapshot);
     }
 
     private static DatasetMediaPageDeclaration.Page pagedDeclaration(
