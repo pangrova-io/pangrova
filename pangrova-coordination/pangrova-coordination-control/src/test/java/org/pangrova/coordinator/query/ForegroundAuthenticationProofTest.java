@@ -51,6 +51,7 @@ class ForegroundAuthenticationProofTest {
                     }
                     @Override public void bindRequest(ForegroundQueryRequest ignored) {}
                     @Override public void bindAdmission(ForegroundQueryAdmission ignored) {}
+                    @Override public void bindSessionRequest(ForegroundSqlSessionRequest ignored) {}
                 };
                 assertThatThrownBy(() -> actual.requireIssuedForegroundProof(forged, admission))
                         .isInstanceOf(SecurityException.class);
@@ -63,6 +64,40 @@ class ForegroundAuthenticationProofTest {
                 actual.close();
                 assertThatThrownBy(() -> actual.requireIssuedForegroundProof(proof, admission))
                         .isInstanceOf(SecurityException.class);
+            }
+        }
+    }
+
+    @Test
+    void actualSignedSqlSessionProofIsOneExactOperationNotAQueryOrDifferentTenant() throws Exception {
+        try (var signedIssuer = new SignedOidcIssuer()) {
+            var oauth = new OAuth2Authenticator();
+            oauth.init(Map.of("issuerUri", signedIssuer.uri(), "audience", "pangrova"));
+            try (var actual = new AuthenticationManager(List.of(oauth))) {
+                var valid = actual.authenticateForeground(request(signedIssuer.token("pangrova", true)));
+                var proof = valid.proof().orElseThrow();
+                var open = new ForegroundAuthenticationProof.ForegroundSqlSessionRequest("tenant", "alice",
+                        ForegroundAuthenticationProof.SessionOperation.OPEN, "a".repeat(64));
+                assertThatThrownBy(() -> actual.requireIssuedForegroundSessionProof(proof, open))
+                        .isInstanceOf(SecurityException.class);
+                proof.bindSessionRequest(open);
+                assertThat(actual.requireIssuedForegroundSessionProof(proof, open)).isEqualTo(valid.result().userIdentity());
+                var moved = new ForegroundAuthenticationProof.ForegroundSqlSessionRequest("another-tenant", "alice",
+                        ForegroundAuthenticationProof.SessionOperation.OPEN, "a".repeat(64));
+                assertThatThrownBy(() -> actual.requireIssuedForegroundSessionProof(proof, moved))
+                        .isInstanceOf(SecurityException.class);
+                var closed = new ForegroundAuthenticationProof.ForegroundSqlSessionRequest("tenant", "alice",
+                        ForegroundAuthenticationProof.SessionOperation.CLOSE, "b".repeat(64));
+                assertThatThrownBy(() -> actual.requireIssuedForegroundSessionProof(proof, closed))
+                        .isInstanceOf(SecurityException.class);
+                assertThatThrownBy(() -> proof.bindSessionRequest(closed)).isInstanceOf(SecurityException.class);
+                var query = new ForegroundAuthenticationProof.ForegroundQueryRequest("query", "alice",
+                        UUID.randomUUID(), 0, "a".repeat(64));
+                assertThatThrownBy(() -> proof.bindRequest(query)).isInstanceOf(SecurityException.class);
+                var queryProof = actual.authenticateForeground(request(signedIssuer.token("pangrova", true)))
+                        .proof().orElseThrow();
+                queryProof.bindRequest(query);
+                assertThatThrownBy(() -> queryProof.bindSessionRequest(open)).isInstanceOf(SecurityException.class);
             }
         }
     }

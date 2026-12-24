@@ -176,6 +176,7 @@ public class AuthenticationManager implements AutoCloseable {
         private final UserIdentity identity;
         private ForegroundQueryRequest request;
         private ForegroundQueryAdmission admission;
+        private ForegroundSqlSessionRequest sessionRequest;
 
         private IssuedForegroundProof(AuthenticationManager issuer, UserIdentity identity) {
             this.issuer = issuer;
@@ -189,7 +190,8 @@ public class AuthenticationManager implements AutoCloseable {
 
         @Override
         public synchronized void bindRequest(ForegroundQueryRequest binding) {
-            if (issuer.closed.get() || request != null || !identity.principal().equals(binding.principal())) {
+            if (issuer.closed.get() || request != null || sessionRequest != null
+                    || !identity.principal().equals(binding.principal())) {
                 throw new SecurityException("Foreground request cannot be bound");
             }
             request = binding;
@@ -197,10 +199,24 @@ public class AuthenticationManager implements AutoCloseable {
 
         @Override
         public synchronized void bindAdmission(ForegroundQueryAdmission binding) {
-            if (issuer.closed.get() || admission != null || !binding.request().equals(request)) {
+            if (issuer.closed.get() || admission != null || sessionRequest != null
+                    || !binding.request().equals(request)) {
                 throw new SecurityException("Foreground admission cannot be bound");
             }
             admission = binding;
+        }
+
+        @Override
+        public synchronized void bindSessionRequest(ForegroundSqlSessionRequest binding) {
+            if (issuer.closed.get() || request != null || admission != null || sessionRequest != null
+                    || !identity.principal().equals(binding.principal())) {
+                throw new SecurityException("Foreground SQL session request cannot be bound");
+            }
+            sessionRequest = binding;
+        }
+
+        private synchronized boolean matchesSession(ForegroundSqlSessionRequest expected) {
+            return sessionRequest != null && sessionRequest.equals(expected);
         }
 
         private synchronized boolean matches(ForegroundQueryAdmission expected) {
@@ -243,6 +259,16 @@ public class AuthenticationManager implements AutoCloseable {
         if (closed.get() || !(proof instanceof IssuedForegroundProof issued) || issued.issuer != this
                 || !issued.matches(expected)) {
             throw new SecurityException("Original foreground authentication proof is unavailable");
+        }
+        return issued.identity();
+    }
+
+    /** Validate the exact original parsed SQL session operation from this configured genuine issuer. */
+    public UserIdentity requireIssuedForegroundSessionProof(ForegroundAuthenticationProof proof,
+            ForegroundAuthenticationProof.ForegroundSqlSessionRequest expected) {
+        if (closed.get() || !(proof instanceof IssuedForegroundProof issued) || issued.issuer != this
+                || !issued.matchesSession(expected)) {
+            throw new SecurityException("Original foreground SQL session proof is unavailable");
         }
         return issued.identity();
     }

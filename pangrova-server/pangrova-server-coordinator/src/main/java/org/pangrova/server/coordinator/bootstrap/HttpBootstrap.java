@@ -79,7 +79,7 @@ final class HttpBootstrap {
         this.coordinatorBootstrap = coordinatorBootstrap;
         this.metadataService = metadataService;
         this.trainingDatasetsResource = queryBootstrap.trainingDatasetsResource();
-        this.sqlSessionResource = queryBootstrap.sqlSessionResource();
+        this.sqlSessionResource = queryBootstrap.sqlSessionResource(authenticationManager);
         this.stageImportsResource = queryBootstrap.stageImportsResource();
         this.stageImportSourceResource = queryBootstrap.stageImportSourceResource();
         this.tenantResolver = queryBootstrap.tenantResolver();

@@ -178,6 +178,47 @@ class SqlSessionResourceIntegrationTest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void publicIdentityWithoutOriginalForegroundAuthenticationCannotOpenReadOrClose() throws Exception {
+        verifyUnattested(MigratedPostgres.create());
+    }
+
+    static void verifyUnattested(DataSource source) throws Exception {
+        var tenants = new JdbcTenantStore(source);
+        String tenantId = "unattested-session-tenant-" + UUID.randomUUID();
+        String principal = "unattested-session-principal-" + UUID.randomUUID();
+        tenants.createTenant(new Tenant(tenantId, "SQL session authentication fixture", TenantStatus.ACTIVE,
+                new ResourceQuota(0, 10, 10, 0, 0, 0, 0, 0), List.of(), List.of(), null, Map.of(),
+                Instant.EPOCH, principal));
+        tenants.addUserToTenant(tenantId, principal, TenantRole.MEMBER);
+        var owner = new SqlSessionState.Owner(tenantId, principal);
+        var store = new JdbcSqlSessionStore(source);
+        SqlSessionRevisionResponse opened;
+        String operation = UUID.randomUUID().toString();
+        try (var authenticated = new HttpFixture(source, principal)) {
+            opened = success(authenticated.post(OPEN, KEY));
+        }
+        var selected = store.set(owner, new SqlSessionState.Mutation(operation,
+                new SqlSessionState.Selection(opened.sessionId(), opened.revision()), "schema", "analytics"));
+        try (var bypass = new HttpFixture(source, principal, null, null, null, null, true)) {
+            assertThat(bypass.post(OPEN, "unattested-open").statusCode()).isEqualTo(401);
+            String path = ROOT + "/" + opened.sessionId();
+            assertThat(bypass.get(path).statusCode()).isEqualTo(401);
+            assertThat(bypass.get(path + "/receipts/" + operation).statusCode()).isEqualTo(401);
+            assertThat(bypass.delete(path).statusCode()).isEqualTo(401);
+        }
+        assertThat(store.activeHead(owner, opened.sessionId())).isEqualTo(selected);
+        try (var connection = source.getConnection();
+                var count = connection.prepareStatement("SELECT count(*) FROM sql_sessions WHERE tenant_id=? AND principal=?")) {
+            count.setString(1, tenantId);
+            count.setString(2, principal);
+            try (var rows = count.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getLong(1)).isEqualTo(1);
+            }
+        }
+    }
+
     private static SqlSessionRevisionResponse success(HttpResponse<String> response) throws Exception {
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.headers().firstValue("Cache-Control")).hasValue("no-store");
@@ -212,11 +253,16 @@ class SqlSessionResourceIntegrationTest extends ContainerTestBase {
 
         HttpFixture(DataSource source, String principal, org.pangrova.query.runtime.QueryManager queries,
                 String coordinatorId, String incarnation, QueryPeerRouting peers) throws Exception {
-            authentication = new AuthenticationManager(List.of(new FixtureAuthenticator(principal)));
+            this(source, principal, queries, coordinatorId, incarnation, peers, false);
+        }
+
+        HttpFixture(DataSource source, String principal, org.pangrova.query.runtime.QueryManager queries,
+                String coordinatorId, String incarnation, QueryPeerRouting peers, boolean bypass) throws Exception {
+            authentication = new AuthenticationManager(List.of(new FixtureAuthenticator(principal, bypass)));
             var config = new ResourceConfig();
             config.register(new AuthenticationFilter(authentication));
             config.register(new SqlSessionResource(new JdbcSqlSessionStore(source),
-                    new TenantResolver(new JdbcTenantStore(source))));
+                    new TenantResolver(new JdbcTenantStore(source)), authentication));
             if (queries != null) {
                 config.register(new QueryResource(queries, null, null,
                         new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(),
@@ -286,8 +332,14 @@ class SqlSessionResourceIntegrationTest extends ContainerTestBase {
 
     private static final class FixtureAuthenticator implements Authenticator {
         private final String principal;
+        private final boolean bypass;
 
-        private FixtureAuthenticator(String principal) { this.principal = principal; }
+        private FixtureAuthenticator(String principal, boolean bypass) {
+            this.principal = principal;
+            this.bypass = bypass;
+        }
+
+        @Override public boolean bypassesAuthentication() { return bypass; }
         @Override public String getName() { return "sql-session-fixture"; }
         @Override public void init(Map<String, String> config) { }
         @Override public AuthenticationResult authenticate(AuthenticationRequest request) {

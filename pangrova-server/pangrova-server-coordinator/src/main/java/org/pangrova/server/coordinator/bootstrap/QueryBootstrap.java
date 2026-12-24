@@ -1287,8 +1287,9 @@ final class QueryBootstrap {
         return metricsProvider;
     }
 
-    SqlSessionResource sqlSessionResource() {
-        return sqlSessions == null ? null : new SqlSessionResource(sqlSessions, moduleBootstrap.getTenantResolver());
+    SqlSessionResource sqlSessionResource(org.pangrova.security.authentication.AuthenticationManager authentication) {
+        return sqlSessions == null ? null
+                : new SqlSessionResource(sqlSessions, moduleBootstrap.getTenantResolver(), authentication);
     }
 
     AccessControl accessControl() { return accessControl; }
