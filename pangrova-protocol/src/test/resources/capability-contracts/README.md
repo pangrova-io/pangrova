@@ -614,3 +614,20 @@ These are separate CI runs. Their merge candidates share the same first parent,
 with identical Native, protocol, dependency and build configuration trees.
 The independent exports are byte-identical. This confirms the fixture update;
 it does not replace the current CI run's platform validation.
+
+### Generated-value v3 and multi-input relation capture (2026-12-24)
+
+The tracked catalogue is now the exact unmodified 784322-byte exporter output,
+SHA-256 `5fb8a3fc769aafac2e03d20752a97c4934d15636f82f286f8741c1c05a785371`,
+from Linux ARM [capture 17800119054](https://github.com/pangrova-io/pangrova/actions/runs/51647457712/artifacts/17800119054)
+(source revision `d8a86c840f2f1e2c67490f69477bf52cffe95ea1`, job 159646090882,
+ZIP SHA-256 `3c5e65d071f0725e0f6644a9b0b1dd78d7740d9d67e9cece6a76ed6320f03a43`).
+
+Decoding the prior and current captures shows the new `ExtensionMultiRel` and
+Generated Values build 3.0.0 / artifact format 3 with required third `model_input`
+VARCHAR argument. These are declared by the current C++ inventory and Java
+capability catalog and implemented by the original Native conversion and planner
+paths. All 978 registered function contracts and definitions are unchanged.
+The descriptor identities and manifest commitment match the current protocol
+rebinding rule. This refresh does not waive strict platform-export equality or
+substitute for current native test qualification.
